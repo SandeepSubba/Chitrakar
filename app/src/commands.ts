@@ -318,3 +318,12 @@ export function restoreChord(
 /** Whether a command fires while the caret is in a field. */
 export const firesWhileTyping = (id: CommandId): boolean =>
   COMMANDS.some((c) => c.id === id && "typing" in c && c.typing);
+
+/** Whether a command runs again while its keys are held. Those that
+ * write a file, open a window or begin a new document run once a press:
+ * held past the system's repeat delay, Ctrl+S saved a file at every
+ * repeat (seven downloads for one press). Undo, zooming and moving in
+ * the stack go on as a held key asks. */
+export function repeatsWhileHeld(id: CommandId): boolean {
+  return COMMANDS.find((c) => c.id === id)?.group !== "File";
+}

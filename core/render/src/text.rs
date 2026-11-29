@@ -102,6 +102,9 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
     // the memory went.
     FontRef::try_from_slice(&bytes).map_err(|e| e.to_string())?;
     rustybuzz::Face::from_slice(&bytes, 0).ok_or("not a font the shaper can read")?;
+    if let Some(why) = composites_past_reason(&bytes) {
+        return Err(why);
+    }
     if let Ok(map) = registry().read() {
         if map.get(name).is_some_and(|f| f.bytes == bytes) {
             return Ok(());
@@ -126,6 +129,134 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
         .insert(name.to_string(), fonts);
     FACES_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// The most pieces one glyph may be drawn from, all its composites
+/// opened out. A real face's most elaborate letter is a few dozen.
+const GLYPH_PIECES_MOST: u64 = 4096;
+
+/// Why a face's composite glyphs are past drawing, if they are: a glyph
+/// made of another glyph twice, that one of the next twice and so on is
+/// two to the power of the chain's length in outlines — a face changed
+/// in fifty bytes a glyph stopped the engine at its first letter, or
+/// held the page for minutes turning one letter to outlines. A glyph
+/// that is made of itself is refused too. A face with no `glyf` table
+/// (CFF outlines) has no composites to open out.
+pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
+    let be16 = |at: usize| -> Option<u16> {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let be32 = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // The table directory of the first face in the file.
+    let tables = be16(4)? as usize;
+    let find = |tag: &[u8; 4]| -> Option<(usize, usize)> {
+        (0..tables).find_map(|i| {
+            let at = 12 + i * 16;
+            (bytes.get(at..at + 4)? == tag)
+                .then(|| Some((be32(at + 8)? as usize, be32(at + 12)? as usize)))
+                .flatten()
+        })
+    };
+    let (glyf, glyf_len) = find(b"glyf")?;
+    let (loca, _) = find(b"loca")?;
+    let (head, _) = find(b"head")?;
+    let (maxp, _) = find(b"maxp")?;
+    let long = be16(head + 50)? != 0;
+    let count = be16(maxp + 4)? as usize;
+    let span = |g: usize| -> Option<(usize, usize)> {
+        let (a, b) = if long {
+            (
+                be32(loca + g * 4)? as usize,
+                be32(loca + g * 4 + 4)? as usize,
+            )
+        } else {
+            (
+                be16(loca + g * 2)? as usize * 2,
+                be16(loca + g * 2 + 2)? as usize * 2,
+            )
+        };
+        (a <= b && b <= glyf_len).then_some((glyf + a, glyf + b))
+    };
+    // The glyphs a composite is drawn from, in its own order.
+    let parts = |g: usize| -> Vec<usize> {
+        let mut out = Vec::new();
+        let Some((a, b)) = span(g) else {
+            return out;
+        };
+        if b - a < 10 || be16(a).is_none_or(|n| (n as i16) >= 0) {
+            return out;
+        }
+        let mut at = a + 10;
+        while let (Some(flags), Some(child)) = (be16(at), be16(at + 2)) {
+            out.push(child as usize);
+            at += 4 + if flags & 0x0001 != 0 { 4 } else { 2 };
+            at += if flags & 0x0008 != 0 {
+                2
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0080 != 0 {
+                8
+            } else {
+                0
+            };
+            if flags & 0x0020 == 0 || at >= b || out.len() > 1024 {
+                break;
+            }
+        }
+        out
+    };
+    // Pieces each glyph opens out to, worked out once each; `None` while
+    // a glyph is being worked out, so one reached again is a loop.
+    let mut pieces: Vec<Option<Option<u64>>> = vec![None; count];
+    for start in 0..count {
+        if pieces[start].is_some() {
+            continue;
+        }
+        let mut stack: Vec<(usize, Vec<usize>, u64)> = vec![(start, parts(start), 0)];
+        pieces[start] = Some(None);
+        while let Some((g, mut left, sum)) = stack.pop() {
+            match left.pop() {
+                None => {
+                    let total = if sum == 0 { 1 } else { sum };
+                    if total > GLYPH_PIECES_MOST {
+                        return Some(format!(
+                            "a glyph in this face is drawn from more than {GLYPH_PIECES_MOST} pieces, past what is drawn"
+                        ));
+                    }
+                    pieces[g] = Some(Some(total));
+                    if let Some(up) = stack.last_mut() {
+                        up.2 = up.2.saturating_add(total);
+                    }
+                }
+                Some(child) if child >= count => {
+                    stack.push((g, left, sum));
+                }
+                Some(child) => match pieces[child] {
+                    Some(Some(n)) => stack.push((g, left, sum.saturating_add(n))),
+                    Some(None) => {
+                        return Some("a glyph in this face is drawn from itself".to_string())
+                    }
+                    None => {
+                        if stack.len() > 64 {
+                            return Some(
+                                "a glyph in this face is nested past what is drawn".to_string(),
+                            );
+                        }
+                        stack.push((g, left, sum));
+                        pieces[child] = Some(None);
+                        stack.push((child, parts(child), 0));
+                    }
+                },
+            }
+        }
+    }
+    None
 }
 
 /// Counted up each time a face is registered or replaced, for what keeps
@@ -4434,5 +4565,62 @@ mod tests {
         let raster = rasterize(&spec("", 32.0));
         assert!(raster.width >= 1 && raster.height >= 1);
         assert!(raster.coverage.iter().all(|c| *c == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod composite_bombs {
+    use super::*;
+
+    /// The bundled face with glyphs `from..=to` each rewritten as a
+    /// composite of the next glyph twice: two to the power of the chain's
+    /// length in outlines, in a few bytes a glyph.
+    fn chained(from: usize, to: usize) -> Vec<u8> {
+        let mut b = FONT_BYTES.to_vec();
+        let be16 = |b: &[u8], at: usize| u16::from_be_bytes([b[at], b[at + 1]]) as usize;
+        let be32 = |b: &[u8], at: usize| {
+            u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+        };
+        let table = |b: &[u8], tag: &[u8]| {
+            (0..be16(b, 4))
+                .map(|i| 12 + i * 16)
+                .find(|at| &b[*at..*at + 4] == tag)
+                .map(|at| be32(b, at + 8))
+                .unwrap()
+        };
+        let (glyf, loca, head) = (table(&b, b"glyf"), table(&b, b"loca"), table(&b, b"head"));
+        let long = be16(&b, head + 50) != 0;
+        let start = |b: &[u8], g: usize| {
+            if long {
+                be32(b, loca + g * 4)
+            } else {
+                be16(b, loca + g * 2) * 2
+            }
+        };
+        for g in from..=to {
+            let (a, end) = (glyf + start(&b, g), glyf + start(&b, g + 1));
+            assert!(end - a >= 26, "glyph {g} has room for two parts");
+            let next = (g + 1) as u16;
+            let mut rec = vec![0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0];
+            // MORE_COMPONENTS | ARGS_ARE_XY_VALUES | words, then the last.
+            for flags in [0x0023u16, 0x0003u16] {
+                rec.extend_from_slice(&flags.to_be_bytes());
+                rec.extend_from_slice(&next.to_be_bytes());
+                rec.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            b[a..a + rec.len()].copy_from_slice(&rec);
+        }
+        b
+    }
+
+    #[test]
+    fn a_face_whose_glyphs_double_down_a_chain_is_refused() {
+        assert_eq!(composites_past_reason(FONT_BYTES), None, "the bundled face");
+        // Twenty-four links: sixteen million outlines for one letter.
+        let why = composites_past_reason(&chained(36, 59)).expect("refused");
+        assert!(why.contains("pieces"), "{why}");
+        assert!(register_font("Bomb", chained(36, 59)).is_err());
+        // A short chain — sixty-four pieces — is a face like any other.
+        assert_eq!(composites_past_reason(&chained(36, 41)), None);
     }
 }

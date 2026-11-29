@@ -395,7 +395,7 @@ export function ExportDialog({
     const most = set ? 3 : 1;
     const side = format === "webp" ? 16383 : 30000;
     if (largestW * most > side || largestH * most > side || largestW * most * largestH * most > 100_000_000) {
-      return `That comes to ${largestW * most} × ${largestH * most}, which is past what can be held at once (${side.toLocaleString("en")} a side${
+      return `That comes to ${largestW * most} × ${largestH * most}, which is past what can be held at once (${side.toLocaleString()} a side${
         format === "webp" ? " in a WebP" : ""
       }, 100 megapixels).`;
     }

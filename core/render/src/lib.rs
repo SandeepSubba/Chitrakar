@@ -10626,12 +10626,29 @@ fn coverage_at(doc: &Document, m: MaskRef<'_>, x: u32, y: u32) -> f32 {
                         && (lx as u32) < res.width
                         && (ly as u32) < res.height =>
                 {
-                    let i = ((ly as u32 * res.width + lx as u32) * 4) as usize;
+                    // Between its pixels, as the picture under it is: read
+                    // at the nearest, a matte made from a photograph went
+                    // over it in blocks wherever it was drawn larger than
+                    // its own pixels (an export at 3×, a page resized, a
+                    // zoom past 100%), a soft edge a staircase, and a
+                    // thousandth of a pixel's move flipped an edge pixel
+                    // whole. Its edge pixels stand to the edge, as before.
                     let lum = |v: u8| chitrakar_color::srgb_to_linear(v as f32 / 255.0);
-                    let luma = 0.2126 * lum(res.rgba8[i])
-                        + 0.7152 * lum(res.rgba8[i + 1])
-                        + 0.0722 * lum(res.rgba8[i + 2]);
-                    luma * (res.rgba8[i + 3] as f32 / 255.0)
+                    let (w, h) = (res.width as i64, res.height as i64);
+                    let texel = |i: i64, j: i64| {
+                        let k = ((j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) * 4) as usize;
+                        let luma = 0.2126 * lum(res.rgba8[k])
+                            + 0.7152 * lum(res.rgba8[k + 1])
+                            + 0.0722 * lum(res.rgba8[k + 2]);
+                        luma * (res.rgba8[k + 3] as f32 / 255.0)
+                    };
+                    let (sx, sy) = (lx - 0.5, ly - 0.5);
+                    let (fx0, fy0) = (sx.floor(), sy.floor());
+                    let (tx, ty) = (sx - fx0, sy - fy0);
+                    let (i, j) = (fx0 as i64, fy0 as i64);
+                    let top = texel(i, j) * (1.0 - tx) + texel(i + 1, j) * tx;
+                    let bottom = texel(i, j + 1) * (1.0 - tx) + texel(i + 1, j + 1) * tx;
+                    top * (1.0 - ty) + bottom * ty
                 }
                 _ => 0.0,
             }
@@ -20943,6 +20960,59 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(worst < 1e-4, "{what}, its edge moved by {worst}");
         }
+    }
+
+    /// An image mask drawn larger than its own pixels is read between them,
+    /// as the picture under it is: a black-to-white pair blown up twenty
+    /// times is a ramp across the middle, not two blocks.
+    #[test]
+    fn an_image_mask_magnified_is_smooth() {
+        let mut doc = Document::new(40, 20, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: filled_rect("shape", 40.0, 20.0, RED),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        let pair = doc.add_resource(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+        let mask = Mask {
+            kind: MaskKind::Raster {
+                resource_id: pair,
+                width: 2,
+                height: 1,
+                transform: Transform {
+                    a: 20.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 20.0,
+                    e: 0.0,
+                    f: 0.0,
+                },
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        let row = mask_plane_over(
+            &doc,
+            &mask,
+            Transform::default(),
+            ClipRect {
+                x0: 0,
+                y0: 10,
+                x1: 40,
+                y1: 11,
+            },
+            (40, 20),
+        );
+        // Each end stands at its own pixel's value; between the two
+        // pixels' middles (x 10 to 30) it climbs a step at every pixel.
+        assert!(row[2] < 0.01 && row[37] > 0.99, "{row:?}");
+        for x in 11..29 {
+            assert!(row[x + 1] > row[x], "climbs at {x}: {row:?}");
+        }
+        let _ = id;
     }
 
     /// A feathered image mask is a picture of what it lets through, in its

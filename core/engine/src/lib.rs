@@ -133,12 +133,14 @@ struct Clipboard {
     /// other layer, and a copy is only taken to follow the one there
     /// that is this one (a document saved and opened again).
     followed: std::collections::HashMap<NodeId, String>,
-    /// The look of every style a copied layer followed, by name, as it
-    /// was when copied: pasted back, a layer follows the style kept
-    /// under that name only if it is still that look. A style forgotten
-    /// and another kept under its name (the panel names them alike) is
-    /// another look, and the pasted layer was restyled by it.
-    styles: std::collections::HashMap<String, String>,
+    /// Every style a copied layer followed, by name, with how many times
+    /// that name had been forgotten when it was copied
+    /// (`Session::styles_forgotten`): pasted back, a layer follows the
+    /// style under that name only if it is still the same style — kept
+    /// again in place, brought up to date, it is; forgotten and another
+    /// kept under its name (the panel names them alike) it is not, and
+    /// the pasted layer was restyled by a look it never had.
+    styles: std::collections::HashMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -783,6 +785,12 @@ pub struct Session {
     /// the first picture placed on it is placed, not opened in its place
     /// at its own size, as it is on the page the editor starts with.
     page_kept: bool,
+    /// How many times each style name has been forgotten in this
+    /// session: a layer copied while following a name follows it again
+    /// when pasted only if the style under it is the one it followed —
+    /// kept again in place (its look brought up to date), not forgotten
+    /// and another kept under the name.
+    styles_forgotten: std::collections::HashMap<String, u64>,
     cache: Option<Surface>,
     /// Reused scratch surface for padded region renders under filters.
     scratch: Option<Surface>,
@@ -964,6 +972,7 @@ impl Session {
             redo: Vec::new(),
             cleared_redo: None,
             page_kept: false,
+            styles_forgotten: Default::default(),
             cache: None,
             scratch: None,
             stale: None,
@@ -2349,7 +2358,10 @@ impl Session {
         if let [only] = ordered.as_slice() {
             let node = self.doc.node(*only)?;
             let t = node.transform;
-            if matches!(node.kind, NodeKind::Raster(_))
+            // (Nor its corners moved: a picture in perspective merged is the
+            // perspective laid into its pixels, and merging one did nothing
+            // and said nothing.)
+            if matches!(&node.kind, NodeKind::Raster(r) if r.projective().is_none())
                 && node.effects.is_empty()
                 && node.mask.is_none()
                 && node.opacity >= 1.0
@@ -6840,13 +6852,14 @@ impl Session {
         })
     }
 
-    /// The look of each style a copied layer follows, as text, by name.
-    fn collect_styles(&self, clip: &ClipNode, out: &mut std::collections::HashMap<String, String>) {
+    /// Each style a copied layer follows, by name, with how many times
+    /// that name had been forgotten.
+    fn collect_styles(&self, clip: &ClipNode, out: &mut std::collections::HashMap<String, u64>) {
         if let Some(name) = &clip.node.style {
-            if let Some(kept) = self.doc.styles().iter().find(|k| &k.name == name) {
+            if self.doc.styles().iter().any(|k| &k.name == name) {
                 out.insert(
                     name.clone(),
-                    serde_json::to_string(&kept.look).unwrap_or_default(),
+                    self.styles_forgotten.get(name).copied().unwrap_or(0),
                 );
             }
         }
@@ -6885,7 +6898,10 @@ impl Session {
             };
             out.push_str(&depth.to_string());
             out.push(':');
-            out.push_str(&serde_json::to_string(&node.kind).unwrap_or_default());
+            // The whole layer — where it stands, whether it shows, how —
+            // not its kind alone: a group of the same kinds of layer laid
+            // out otherwise was taken for the one copied.
+            out.push_str(&serde_json::to_string(node).unwrap_or_default());
             out.push('\n');
             if depth < chitrakar_doc::MAX_DEPTH {
                 if let Ok(children) = self.doc.children_of(at) {
@@ -7040,25 +7056,15 @@ impl Session {
         // another kept under its name follows nothing: that is another
         // look (`Clipboard::styles`).
         let foreign = clip.from != self.origin;
-        let kept: std::collections::HashMap<&str, String> = self
-            .doc
-            .styles()
-            .iter()
-            .map(|s| {
-                (
-                    s.name.as_str(),
-                    serde_json::to_string(&s.look).unwrap_or_default(),
-                )
-            })
-            .collect();
+        let kept: std::collections::HashSet<&str> =
+            self.doc.styles().iter().map(|s| s.name.as_str()).collect();
         for cmd in &mut cmds {
             if let Command::AddNode { node, .. } = cmd {
                 if node.style.as_deref().is_some_and(|s| {
                     foreign
-                        || match (kept.get(s), clip.styles.get(s)) {
-                            (Some(now), Some(was)) => now != was,
-                            _ => true,
-                        }
+                        || !kept.contains(s)
+                        || clip.styles.get(s).copied()
+                            != Some(self.styles_forgotten.get(s).copied().unwrap_or(0))
                 }) {
                     node.style = None;
                 }
@@ -10125,6 +10131,7 @@ impl Session {
         if styles.len() == self.doc.styles().len() {
             return Err(EngineError::BadCommand(format!("no style called {name}")));
         }
+        *self.styles_forgotten.entry(name.to_string()).or_default() += 1;
         // Its followers keep the look and follow nothing.
         let mut cmds = vec![Command::SetStyles { styles }];
         for id in self.followers_of(name) {
@@ -11471,7 +11478,14 @@ impl Session {
             // hidden, so the file looks as the page does.
             // A hidden one hides nothing: its picture is not shown, and
             // the file was left blank.
-            if applies && node.visible && rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255) {
+            // (Not under a clipped one: its picture is clipped to the
+            // same base, and outside it what it was made from is all that
+            // shows — as on the page, where it changed nothing there.)
+            if applies
+                && !node.clipped
+                && node.visible
+                && rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255)
+            {
                 note(
                     "under an adjustment over see-through pixels, the layers it was made from are kept hidden",
                     notes,
@@ -11492,6 +11506,13 @@ impl Session {
                 if own_mask {
                     layer.mask = self.psd_mask(id);
                 }
+            } else {
+                // A clipped adjustment's picture is clipped to the same
+                // base, so it shows only where the adjustment did, and a
+                // layer clipped above it is still held to that base:
+                // unclipped, the picture covered the page and the layer
+                // above was held to it, showing past the base.
+                layer.clipped = node.clipped;
             }
             layer.visible = node.visible;
             out.push(PsdOutItem::Layer(layer));
@@ -13079,8 +13100,16 @@ impl Session {
     pub fn place_svg(&mut self, bytes: &[u8], name: &str) -> Result<NodeId, EngineError> {
         let imported = chitrakar_codecs::import_svg(bytes).map_err(EngineError::BadCommand)?;
         if imported.shapes.is_empty() && imported.images.is_empty() {
+            // What it held that could not be read is why, when it is.
             return Err(EngineError::BadCommand(
-                "the SVG holds nothing to draw".into(),
+                match imported
+                    .notes
+                    .iter()
+                    .find(|n| n.contains("could not be read"))
+                {
+                    Some(why) => format!("the SVG holds nothing else to draw: {why}"),
+                    None => "the SVG holds nothing to draw".into(),
+                },
             ));
         }
         // The pictures and the soft masks' pixels pooled first, so each
@@ -24736,6 +24765,20 @@ mod tests {
         let refused = b.paste(None).unwrap_err().to_string();
         assert!(refused.contains("copy that layer too"), "{refused}");
         assert_eq!(a.paste(None).unwrap().len(), 1);
+
+        // Nor where the group there holds the same kinds of layer laid
+        // out otherwise: the same red rect, moved.
+        let mut b = Session::new(40, 20, ColorMode::Rgb);
+        let red_b = add_rect(&mut b, "red", 10.0, 10.0);
+        let logo_b = b.group_nodes(&[red_b], "Logo").unwrap();
+        assert_eq!(logo_b, logo);
+        b.apply(Command::SetTransform {
+            id: red_b,
+            transform: Transform::translation(20.0, 5.0),
+        })
+        .unwrap();
+        let refused = b.paste(None).unwrap_err().to_string();
+        assert!(refused.contains("copy that layer too"), "{refused}");
     }
 
     /// A layer pasted into a document without the style it follows
@@ -24769,6 +24812,22 @@ mod tests {
         a.keep_style("Style 1", other).unwrap();
         let again = a.paste(None).unwrap()[0];
         assert_eq!(a.document().node(again).unwrap().style, None);
+
+        // Kept again in place under its name — the way a style is brought
+        // up to date — it is the same style, and a follower copied before
+        // follows it when pasted.
+        a.copy_node(other).unwrap();
+        a.apply(Command::SetOpacity {
+            id: other,
+            opacity: 0.25,
+        })
+        .unwrap();
+        a.keep_style("Style 1", other).unwrap();
+        let kept = a.paste(None).unwrap()[0];
+        assert_eq!(
+            a.document().node(kept).unwrap().style.as_deref(),
+            Some("Style 1")
+        );
     }
 
     /// A style given to layers already wearing it, and kept again as it
@@ -32505,6 +32564,82 @@ mod tests {
     /// kept but hidden: shown, it would lay its half-strength pixels down
     /// a second time under the picture and the file would look darker
     /// than the page.
+    /// A picture with its corners moved, merged on its own, is the
+    /// perspective laid into new pixels — a step, a new layer — not
+    /// nothing at all because it was already a picture.
+    #[test]
+    fn a_cornered_picture_merged_alone_lays_its_corners_in() {
+        let mut s = Session::new(40, 40, ColorMode::Rgb);
+        let pic = s
+            .place_rendered(20, 20, [200u8, 50, 50, 255].repeat(400), "photo")
+            .unwrap();
+        let json = s
+            .corners_command(
+                pic,
+                Some([[0.0, 0.0], [20.0, 4.0], [20.0, 16.0], [0.0, 20.0]]),
+            )
+            .unwrap();
+        let cmd: Command = serde_json::from_str(&json).unwrap();
+        s.apply(cmd).unwrap();
+        assert!(s.raster_corners(pic).unwrap().1, "in perspective");
+        let steps = s.history_labels().0.len();
+        let merged = s.merge_layers(&[pic]).unwrap();
+        assert_ne!(merged, pic);
+        assert_eq!(s.history_labels().0.len(), steps + 1);
+        assert!(
+            !s.raster_corners(merged).unwrap().1,
+            "the corners are in its pixels"
+        );
+    }
+
+    /// A clipped adjustment's PSD picture is clipped to the same base,
+    /// and a layer clipped above it stays held to that base: the picture
+    /// went unclipped over the whole page, and the layer above was held
+    /// to it, showing past the base.
+    #[test]
+    fn a_clipped_adjustments_psd_picture_keeps_the_run_clipped() {
+        use chitrakar_codecs::psd::{read_psd, PsdItem};
+        let mut s = Session::new(20, 20, ColorMode::Rgb);
+        add_rect(&mut s, "Ground", 20.0, 20.0);
+        add_rect(&mut s, "Base", 8.0, 8.0);
+        let root = s.document().root();
+        let mut adjust = Node::adjustment(
+            "Brighter",
+            chitrakar_doc::Adjustment::Exposure { stops: 1.0 },
+        );
+        adjust.clipped = true;
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 2,
+            node: Box::new(adjust),
+        })
+        .unwrap();
+        let top = add_rect(&mut s, "Top", 20.0, 20.0);
+        s.apply(Command::SetClipped {
+            id: top,
+            clipped: true,
+        })
+        .unwrap();
+        let f = read_psd(&s.export_psd().unwrap().0).unwrap();
+        let clipped: Vec<(String, bool, bool)> = f
+            .items
+            .iter()
+            .map(|i| match i {
+                PsdItem::Pixels(p) => (p.name.clone(), p.clipped, p.visible),
+                PsdItem::Group { name, .. } => (name.clone(), false, true),
+            })
+            .collect();
+        assert_eq!(
+            clipped,
+            [
+                ("Ground".to_string(), false, true),
+                ("Base".to_string(), false, true),
+                ("Brighter (applied)".to_string(), true, true),
+                ("Top".to_string(), true, true),
+            ]
+        );
+    }
+
     #[test]
     fn a_psd_stamp_over_see_through_pixels_hides_what_it_was_made_from() {
         use chitrakar_codecs::psd::{read_psd, PsdItem};

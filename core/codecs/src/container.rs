@@ -498,14 +498,23 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // there is: the document opens and says which layers name what it
         // does not hold (`missing_pictures`). One damaged mask's picture
         // refused the whole document, every other layer with it.
-        let mut png = Vec::new();
-        let Ok(mut entry) = zip.by_name(written) else {
+        // Read no further than a PNG of the picture the manifest says
+        // could be: its pixels whole, with room for PNG's own framing. An
+        // entry of four megabytes that inflated to four gigabytes was read
+        // to the end, and the engine kept the memory.
+        let Some(most) = doc
+            .resource(&id)
+            .map(|r| (r.width as u64) * (r.height as u64) * 4 * 101 / 100 + (1 << 20))
+        else {
             continue;
         };
-        if entry.read_to_end(&mut png).is_err() {
+        let mut png = Vec::new();
+        let Ok(entry) = zip.by_name(written) else {
+            continue;
+        };
+        if entry.take(most + 1).read_to_end(&mut png).is_err() || png.len() as u64 > most {
             continue;
         }
-        drop(entry);
         let Ok(img) = crate::decode(&png) else {
             continue;
         };
@@ -532,9 +541,17 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // failing the open; its text falls back to the bundled face.
         // And one that cannot be read, the same — said, as a damaged raw
         // original is.
-        let read = zip.by_name(&named(&font.file)).ok().and_then(|mut entry| {
+        // No face is larger than this; an entry that inflates past it is
+        // not one, and is not read to its end.
+        const FACE_MOST: u64 = 64 << 20;
+        let read = zip.by_name(&named(&font.file)).ok().and_then(|entry| {
             let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes).ok().map(|_| bytes)
+            entry
+                .take(FACE_MOST + 1)
+                .read_to_end(&mut bytes)
+                .ok()
+                .filter(|_| bytes.len() as u64 <= FACE_MOST)
+                .map(|_| bytes)
         });
         match read {
             Some(bytes) => fonts.push((font.name, bytes)),
@@ -677,6 +694,38 @@ mod tests {
         // The document itself still holds them: undo may want them back.
         assert_eq!(doc.resources().count(), 3);
         assert_eq!(doc.originals().count(), 2);
+    }
+
+    /// A picture's entry that inflates far past what the picture could be
+    /// is not read to its end: the picture is left out (said missing),
+    /// and the document opens. Read whole, one of four megabytes that
+    /// inflated to four gigabytes held the engine's memory.
+    #[test]
+    fn a_picture_entry_inflating_past_its_picture_is_left_out() {
+        let mut doc = Document::new(16, 16, ColorMode::Rgb);
+        let red = doc.add_resource(2, 2, [255, 0, 0, 255].repeat(4));
+        showing(&mut doc, &red, None);
+        let whole = save_chitra(&doc).unwrap();
+        // The same file with the picture's entry swapped for 40 MB of
+        // nothing, which deflates to a few kilobytes.
+        let mut zip = ZipArchive::new(Cursor::new(&whole[..])).unwrap();
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..zip.len() {
+            let mut e = zip.by_index(i).unwrap();
+            let name = e.name().to_string();
+            let mut body = Vec::new();
+            e.read_to_end(&mut body).unwrap();
+            out.start_file(&name, SimpleFileOptions::default()).unwrap();
+            if name.starts_with("resources/") {
+                out.write_all(&vec![0u8; 40 << 20]).unwrap();
+            } else {
+                out.write_all(&body).unwrap();
+            }
+        }
+        let bomb = out.finish().unwrap().into_inner();
+        assert!(bomb.len() < 1 << 20, "small on disk: {}", bomb.len());
+        let opened = load_chitra(&bomb).unwrap();
+        assert!(opened.resource(&red).unwrap().rgba8.is_empty(), "left out");
     }
 
     /// A draft's fonts are stored, not deflated — they are written after

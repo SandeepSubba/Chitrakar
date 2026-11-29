@@ -378,6 +378,12 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // SVGs carry their bold face that way, and bold text came back in
         // the regular weight.
         for (family, face) in carried_faces(data) {
+            // Not a face whose glyphs open out past drawing: one carried
+            // in a style sheet took the engine's memory to over a gigabyte
+            // and the file came in as nothing.
+            if chitrakar_render::text::composites_past_reason(&face).is_some() {
+                continue;
+            }
             let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
             fonts.load_font_data(face);
             // Known by the name its rule gives it as well as its own: by
@@ -414,7 +420,19 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     opt.font_family = "DejaVu Sans".to_string();
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
     let mut got = Gathered::default();
+    REFUSED_PICTURES.with(|n| n.set(0));
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
+    let mut notes = notes;
+    match REFUSED_PICTURES.with(|n| n.replace(0)) {
+        0 => {}
+        1 => notes.push(
+            "a picture in it could not be read (damaged, or past 150 megapixels) and is left out"
+                .into(),
+        ),
+        n => notes.push(format!(
+            "{n} pictures in it could not be read (damaged, or past 150 megapixels) and are left out"
+        )),
+    }
     Ok(ImportedSvg {
         width: tree.size().width(),
         height: tree.size().height(),
@@ -1131,6 +1149,11 @@ fn points_under(node: usvg::roxmltree::Node) -> usize {
         .max(1)
 }
 
+/// The most reading a file's style sheets may take, as their length in
+/// bytes times their declarations: about ten thousand short rules, read
+/// in under a second.
+const SVG_STYLE_WORK_MOST: u64 = 4_000_000_000;
+
 fn past_reason(data: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(data).ok()?;
     let options = usvg::roxmltree::ParsingOptions {
@@ -1140,6 +1163,28 @@ fn past_reason(data: &[u8]) -> Option<String> {
     // What will not parse here will not parse for the reader either,
     // which says so in its own words.
     let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    // Style sheets are read in time that grows as their declarations
+    // times their length (the CSS reader counts its place from the
+    // sheet's start at every declaration): a sheet of 50,000 rules, under
+    // a megabyte, held the page for half a minute. Past what reads in
+    // about a second, it is said so. A sheet carrying a face as a data
+    // address is long with few declarations, and reads at once.
+    let (mut length, mut declarations) = (0usize, 0usize);
+    for sheet in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .flat_map(|n| n.children())
+        .filter_map(|c| c.text())
+    {
+        length += sheet.len();
+        declarations += sheet.bytes().filter(|b| matches!(b, b';' | b'}')).count();
+    }
+    if (length as u64).saturating_mul(declarations as u64) > SVG_STYLE_WORK_MOST {
+        return Some(format!(
+            "this file's style sheets are {} KB in {declarations} declarations, past what the editor reads in reason",
+            length / 1024
+        ));
+    }
     // Text comes in as the outlines of its letters, a few thousand
     // numbers each: eight thousand letters took a quarter of a minute and
     // a 28 MB document, and half a million never came in at all. Past
@@ -3256,6 +3301,11 @@ fn without_drawio_warning(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+thread_local! {
+    /// Pictures the file carries that could not be read, this import.
+    static REFUSED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn picture_of(
     img: &usvg::Image,
     kind: &usvg::ImageKind,
@@ -3266,7 +3316,16 @@ fn picture_of(
     // inside an SVG has none: the engine carries a WebP encoder only, a
     // decoder being 190 KB more of WebAssembly for something rare.
     let decoded = match kind {
-        usvg::ImageKind::PNG(data) | usvg::ImageKind::JPEG(data) => crate::decode(data).ok()?,
+        usvg::ImageKind::PNG(data) | usvg::ImageKind::JPEG(data) => match crate::decode(data) {
+            Ok(d) => d,
+            // Counted, to be said: a damaged picture, or one past what
+            // the editor holds, was left out without a word, and a file
+            // of nothing else was "nothing to draw".
+            Err(_) => {
+                REFUSED_PICTURES.with(|n| n.set(n.get() + 1));
+                return None;
+            }
+        },
         _ => return None,
     };
     if decoded.width == 0 || decoded.height == 0 {
@@ -5050,6 +5109,47 @@ mod tests {
         let cmds = imported.into_commands(&mut out, root, 0, first);
         out.apply(Command::Batch(cmds)).unwrap();
         out
+    }
+
+    /// A picture the file carries that cannot be read is said to be left
+    /// out, not dropped without a word.
+    #[test]
+    fn a_picture_that_cannot_be_read_is_said() {
+        let png = crate::encode_png(4, 4, &[200u8; 64]).unwrap();
+        let cut = crate::svg::base64_for_tests(&png[..png.len() - 30]);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="5" height="5"/><image width="10" height="10" href="data:image/png;base64,{cut}"/></svg>"#
+        );
+        let imported = import_svg(svg.as_bytes()).unwrap();
+        assert_eq!(imported.images.len(), 0);
+        assert!(
+            imported
+                .notes
+                .iter()
+                .any(|n| n.contains("could not be read")),
+            "{:?}",
+            imported.notes
+        );
+    }
+
+    /// A style sheet of fifty thousand short rules is refused in words
+    /// rather than read for half a minute; one carrying a face as a data
+    /// address, long with few declarations, is read.
+    #[test]
+    fn a_huge_style_sheet_is_said_to_be_past_reading() {
+        let rules: String = (0..50_000)
+            .map(|i| format!(".c{i}{{fill:#123456}}"))
+            .collect();
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>{rules}</style><rect class="c1" width="5" height="5"/></svg>"#
+        );
+        let said = past_reason(svg.as_bytes()).expect("refused");
+        assert!(said.contains("style sheets"), "{said}");
+        let face = "A".repeat(2_000_000);
+        let carried = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>@font-face{{font-family:"F";src:url(data:font/ttf;base64,{face}) format("truetype")}}</style><rect width="5" height="5"/></svg>"#
+        );
+        assert!(past_reason(carried.as_bytes()).is_none());
     }
 
     /// A pattern whose tile is not a whole number of pixels shows no seams:

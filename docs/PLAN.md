@@ -192,6 +192,10 @@ without reading anything else.*
      lone live copy drawing another document's group, a copy's shadow
      left out of the PDF, a styled article seconds a keystroke, every
      tablet tap on a corner a step.
+     The sixtieth: a translated page going white at a zoom, a matte
+     magnified in blocks, a clipped run spilling out of its base in a
+     PSD, Ctrl+S held saving seven files, a keyboard's Delete on a
+     child row taking its group.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13120,6 +13124,89 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixtieth audit (November 2026).** Its check of round 59: a
+  keyboard's Delete on a row reached inside a picked group took the
+  whole group (a row is its Delete's only when the focus arrived on it
+  after the layers were picked, so after Select all it goes with the
+  group, and after an arrow key it is that row's); a follower copied,
+  its style then kept again in place, pasted following nothing (only a
+  name forgotten and kept anew is another style); a lone live copy
+  pasted where a group of the same kinds of layer laid out otherwise
+  had its original's id drew that group (what a copy follows is told by
+  its layers whole); Corners was offered on a dashed rect bordered
+  outside, which is round whatever is asked; a right or middle press on
+  the rail left its scroll held; Ungroup with two groups picked
+  ungrouped the first alone (every picked group, in one step). Limits:
+  a frame of ten thousand pixels exported after one of forty
+  megapixels can stop the engine, the memory the first left too broken
+  up for the second (a reload first); text in our SVGs still sets wider
+  or narrower than its underlines in Chromium; a dashed sharp rect's
+  dash through its first corner leaves a notch on the page and in the
+  PDF; the crash draft of a document carrying 24 MB of faces writes 24
+  MB after each edit; a 20,000-letter article of 800 runs takes a third
+  of a second a keystroke.
+  Its editing pass, compositing and retouching a portrait and a product
+  shot: a layer clipped above a clipped adjustment or filter spilled
+  out of its base in a PSD, the adjustment's picture written unclipped
+  over the page (clipped to the same base, what it was made from kept
+  showing outside it); an image mask was read at its nearest pixel, so
+  a matte drawn larger than itself — an export at 3×, a page resized, a
+  zoom past 100% — came in blocks and a thousandth of a pixel's move
+  flipped its edge (read between its pixels, on every renderer, since
+  they share the reading); Duplicate of a group of pictures (a
+  photograph with an adjustment Only on it, a frequency-separation
+  pair) was nudged twelve pixels (in place, as a picture is); Merge
+  layers on one picture in perspective did nothing and said nothing (it
+  lays the corners in). Limits: every heal or clone layer adds its
+  reach to every redraw, so a stroke over a photograph with eight of
+  them redraws most of the view (a quarter of a second at 24
+  megapixels); there is no Linear light, Add or Subtract blend, so
+  frequency separation cannot give the photograph back exactly; masks
+  are brushed at full strength, with no flow; there is no Apply mask,
+  Merge down, Stamp visible, Liquify, or carrying a mask to another
+  layer; light above white carried through a clipped run comes out of
+  a PSD clipped; the heal's source stays where it was Alt-clicked for
+  every stroke.
+  Its files pass, hostile and careless files: a face whose
+  glyphs were each the next twice over — fifty bytes a glyph changed —
+  stopped the engine at its first letter, in a .chitra or a share, and
+  carried in an SVG took a gigabyte (a face whose glyphs open out past
+  four thousand pieces, or into themselves, is refused, and passed over
+  in an SVG); an SVG's style sheet was read in time growing as its
+  declarations times its length, and fifty thousand rules held the page
+  for half a minute (past what reads in a second it is refused in
+  words); a .chitra's picture entry that inflated to four gigabytes was
+  read to its end (no further than a PNG of the picture could be, and a
+  face no further than 64 MB); a picture inside an SVG that could not
+  be read was left out without a word (said, and said as why a file of
+  nothing else holds nothing to draw); forty damaged files dropped
+  together were forty windows to dismiss (one); Select all over thirty
+  thousand layers took half a minute, each row asking a list whether
+  it was picked (a set). Limits: a 3 KB PDF whose forms each draw the
+  next four times holds the page while it is drawn, the PDF reader
+  working on the page's own thread; a PDF the reader cannot draw (a
+  dash of a hundred-thousandth) holds the page seconds before it is
+  called damaged; a PNG whose colour profile inflates to two gigabytes
+  opens and leaves the memory taken; refusals of TIFFs, cube files and
+  empty files are in their readers' own words; SVG text pasted with an
+  internal DTD subset does nothing; a hand-edited .chitra whose root is
+  a shape, or whose layers are orphaned, opens without a word; absurd
+  lensfun terms are taken; a hundred thousand rects in an SVG take a
+  minute and a half to open.
+  Its interface pass, three people — someone working in German,
+  Japanese and Arabic, a power user over a compressed four hours, and a
+  first visit on a small laptop: a page translator that had wrapped the
+  bare "%" beside the zoom box blanked the whole editor at the next zoom
+  (in an element of its own, and anything else that goes wrong while
+  the editor draws itself is said with a way back to the draft); Ctrl+S
+  or Ctrl+E held saved or exported once a key repeat (what writes a
+  file or opens a window runs once a press); a jump in the History list
+  let go of what was picked (kept, as undo keeps it); ninety comps
+  pushed the layers below the window (their row scrolls); sizes in
+  refusals were written with English thousands for every reader (in the
+  reader's own). Limits: Delete after keeping a comp does nothing, and
+  after showing one it forgets the comp; the Gradient tool drawn over
+  no shape says nothing.
   **A fifty-ninth audit (November 2026).** Its check of round 58: the room past a
   frame's edge was asked for by reserving it first, which grew the
   engine's memory to its ceiling — memory a page never gets back — and

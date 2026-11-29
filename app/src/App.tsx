@@ -56,6 +56,7 @@ import {
   firesWhileTyping,
   onAMac,
   macWords,
+  repeatsWhileHeld,
   type CommandId,
 } from "./commands";
 import { ExportDialog } from "./ExportDialog";
@@ -10281,18 +10282,17 @@ export function App() {
         // On a layer's row the keyboard has reached but not picked, Delete
         // is that layer's, as Shift+F10 there is: it deleted the one
         // picked elsewhere.
-        // Nor one inside a picked group, which goes with its group: after
-        // Select all, Delete on a row in a group took that one layer.
+        // Reached, that is, since the layers were picked: a row the focus
+        // was already on when Select all picked its group goes with the
+        // group, where Delete took that one layer.
         const row = from?.matches(".layer-list li[data-id]") ? from : null;
         const rowId = row ? Number(row.getAttribute("data-id")) : NaN;
-        const pickedWithin = (id: NodeId) => {
-          for (let at: NodeId | undefined = id, n = 0; at !== undefined && n < 300; n++) {
-            if (selectionSet.includes(at)) return true;
-            at = layers.find((l) => l.id === at)?.parent;
-          }
-          return false;
-        };
-        if (row && Number.isFinite(rowId) && !pickedWithin(rowId as NodeId)) {
+        if (
+          row &&
+          Number.isFinite(rowId) &&
+          !selectionSet.includes(rowId as NodeId) &&
+          reachedRow.current === rowId
+        ) {
           deleteSelected(rowId as NodeId);
           return;
         }
@@ -10311,11 +10311,31 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  /** The layer row the keyboard's focus last arrived on since the layers
+   * were picked: where Delete is that row's rather than the picked ones'
+   * (the key handler above). Picking anew forgets it. */
+  const reachedRow = useRef<number | null>(null);
+  useEffect(() => {
+    reachedRow.current = null;
+  }, [selected, multiSel]);
+  useEffect(() => {
+    const arrived = (e: FocusEvent) => {
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      if (el?.matches(".layer-list li[data-id]")) reachedRow.current = Number(el.getAttribute("data-id"));
+    };
+    window.addEventListener("focusin", arrived);
+    return () => window.removeEventListener("focusin", arrived);
+  }, []);
+
   /** All picked layers: primary selection plus ctrl-clicked extras. */
   const selectionSet =
     selected === null
       ? multiSel
       : [selected, ...multiSel.filter((id) => id !== selected)];
+  /** The same, to ask of: each of thirty thousand rows asking an array
+   * whether it was picked made Select all take half a minute. */
+  const pickedSet = useMemo(() => new Set<NodeId>(selectionSet), [selected, multiSel]);
+  const multiSet = useMemo(() => new Set<NodeId>(multiSel), [multiSel]);
   /** What a move, an alignment or a flip acts on: a locked layer is
    * picked and read like any other, but nothing shifts it, and a layer
    * inside a picked group is already travelling with the group — acting
@@ -10853,7 +10873,7 @@ export function App() {
   const clipSelection = () => {
     if (!session || selectionSet.length === 0) return;
     const rows = layers.filter(
-      (l) => selectionSet.includes(l.id) && l.index > 0,
+      (l) => pickedSet.has(l.id) && l.index > 0,
     );
     if (rows.length === 0) return;
     const clipped = !rows[0].clipped;
@@ -10880,15 +10900,26 @@ export function App() {
 
   const ungroupSelection = () => {
     if (!session || selected === null) return;
+    // Every picked group, not the first alone: the others were let go of
+    // from the selection and left as they were.
+    const groups = selectionSet.filter((id) => layers.find((l) => l.id === id)?.kind === "group");
     // The chord pressed over a layer that is not a group asks nothing:
     // an alert box saying so was a window to dismiss for a no-op.
-    if (layers.find((l) => l.id === selected)?.kind !== "group") return;
-    if (!copiesAllow([selected], "ungrouping", true)) return;
-    // What was in it stays picked, as Group leaves the group picked: with
-    // nothing picked, the Duplicate or Delete that came next did nothing.
-    const freed = layers.filter((l) => l.parent === selected).map((l) => l.id);
+    if (groups.length === 0) return;
+    if (!copiesAllow(groups, "ungrouping", true)) return;
+    // What was in them stays picked, as Group leaves the group picked:
+    // with nothing picked, the Duplicate or Delete that came next did
+    // nothing. Layers picked beside the groups stay picked too.
+    const freed = [
+      ...selectionSet.filter((id) => !groups.includes(id)),
+      ...layers.filter((l) => groups.includes(l.parent as NodeId)).map((l) => l.id),
+    ];
     try {
-      session.ungroup_node(selected);
+      // One step for them all, as they were picked together.
+      groups.forEach((g, k) => {
+        session.ungroup_node(g);
+        if (k > 0) session.merge_last();
+      });
       setSelected(freed[0] ?? null);
       setMultiSel(freed.slice(1));
       refresh(session);
@@ -11524,8 +11555,12 @@ export function App() {
     if (!session || delta === 0) return;
     const fromList = !!document.activeElement?.closest(".history");
     session.jump(delta);
-    setSelected(null);
-    setMultiSel([]);
+    // What was picked and is still there stays picked, as it does across
+    // an undo: a jump of one row in the list let go of it, and an arrow
+    // key straight after did nothing.
+    const alive = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id as NodeId));
+    setSelected((prev) => (prev !== null && alive.has(prev) ? prev : null));
+    setMultiSel((prev) => prev.filter((id) => alive.has(id)));
     refresh(session);
     // From the keyboard, the focus goes with the step now current: the
     // rows are drawn afresh, and it stayed on the row in the same place,
@@ -11644,7 +11679,7 @@ export function App() {
   // Something has to be under a layer for it to be clipped to it, so the
   // bottom-most layer of a parent cannot be.
   const clippable = layers.some(
-    (l) => selectionSet.includes(l.id) && l.index > 0,
+    (l) => pickedSet.has(l.id) && l.index > 0,
   );
   // Adjustment and filter layers act on everything below them and have no
   // box of their own; everything else, groups included, can be moved,
@@ -12117,10 +12152,17 @@ export function App() {
     // pixels, every duplicate-and-retouch (a copy blurred, a high pass
     // over it) came out misaligned. A shape is nudged, so the copy can
     // be seen to be there.
-    const inPlace = ids.every((id) => {
+    // And a group of them, wherever they are inside it — a photograph
+    // with an adjustment Only on it, a frequency-separation pair — which
+    // came out twelve pixels off the photograph it was made over.
+    const pictorial = (id: NodeId, depth = 0): boolean => {
       const k = layers.find((l) => l.id === id)?.kind;
-      return k === "raster" || k === "paint" || k === "clone" || k === "adjustment" || k === "filter";
-    });
+      if (k === "raster" || k === "paint" || k === "clone" || k === "adjustment" || k === "filter") return true;
+      if (k !== "group" || depth > 64) return false;
+      const inside = layers.filter((l) => l.parent === id);
+      return inside.length > 0 && inside.every((l) => pictorial(l.id, depth + 1));
+    };
+    const inPlace = ids.every((id) => pictorial(id));
     try {
       const copies = Array.from(
         session.duplicate_nodes(new Float64Array(ids), !inPlace),
@@ -13533,7 +13575,7 @@ export function App() {
   /** The other picked layers developed from raw files, which the picked
    * one's settings can be given to. */
   const developedOthers = layers.filter(
-    (l) => l.developed && l.id !== selected && multiSel.includes(l.id),
+    (l) => l.developed && l.id !== selected && multiSet.has(l.id),
   );
   /** Give the picked layer's develop settings to the other picked raw
    * layers — Lightroom's Sync: a run of photographs taken under one light
@@ -13811,11 +13853,33 @@ export function App() {
       }
       const unread: string[] = [];
       const unopened: string[] = [];
+      // Several placed at once say what went wrong with them once, when
+      // the last is placed: forty damaged files dropped together were
+      // forty windows to dismiss, one after another.
+      const placed = files.filter((_, i) => kinds[i] && kinds[i] !== "document");
+      // (Not with a raw among them, which waits on the develop window and
+      // whatever it has to say.)
+      const gathering = placed.length > 1 && !placed.some((f) => ["raw", "pdf"].includes(kinds[files.indexOf(f)] ?? ""));
+      const gathered: string[] = [];
+      const own = window.alert;
+      if (gathering) window.alert = (m?: unknown) => void gathered.push(String(m ?? ""));
       files.forEach((file, i) => {
         if (kinds[i] === "document") unopened.push(named(file));
         else if (kinds[i]) placeImageFile(file);
         else unread.push(named(file));
       });
+      if (gathering) {
+        placing.current = placing.current.then(
+          () => {
+            window.alert = own;
+            if (gathered.length === 1) alert(gathered[0]);
+            else if (gathered.length > 1) alert(`${gathered.length} of the ${placed.length} files were not placed:\n\n${gathered.join("\n")}`);
+          },
+          () => {
+            window.alert = own;
+          },
+        );
+      }
       if (unread.length > 0) {
         alert(
           `${unread.length === 1 ? `${unread[0]} is not` : `${unread.join(", ")} are not`} a picture, a drawing or a document the editor can read.`,
@@ -14869,6 +14933,22 @@ export function App() {
   }
   const menusRef = useRef(menus);
   menusRef.current = menus;
+  // A held chord that writes a file or opens a window is pressed once:
+  // its repeats are kept from every handler (the window's capture phase
+  // hears them first). A chord given to a menu row is the same.
+  useEffect(() => {
+    const onRepeat = (e: KeyboardEvent) => {
+      if (!e.repeat) return;
+      const chord = chordFromEvent(e);
+      const fired = chords.byChord[chord];
+      if ((fired && !repeatsWhileHeld(fired)) || chords.menuByChord[chord]) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("keydown", onRepeat, true);
+    return () => window.removeEventListener("keydown", onRepeat, true);
+  }, [chords]);
   // A chord a person gave a menu row runs that row, from wherever the
   // row is in the menus — the same lookup the system menu bar uses —
   // and not while a field has the caret, like every chord but undo.
@@ -15404,7 +15484,11 @@ export function App() {
             aria-label="Zoom"
             title="How far in the view is, as a percentage"
           />
-          %
+          {/* In an element of its own: the box beside it is made anew at
+              every zoom and put down before this, and a page translator
+              that had wrapped a bare "%" left React nothing to put it
+              before — the whole editor went blank. */}
+          <span translate="no">%</span>
         </label>
 
         {/* The file inputs live here, outside the menus, so they stay mounted
@@ -15946,6 +16030,15 @@ export function App() {
             };
             window.addEventListener("click", letGo, { once: true, capture: true });
             window.addEventListener("pointercancel", letGo, { once: true, capture: true });
+            // A right or middle press never clicks: let go of when it
+            // lifts, after any click it does make has picked its tool.
+            window.addEventListener(
+              "pointerup",
+              () => window.setTimeout(() => {
+                if (railPressed.current === taken) railPressed.current = null;
+              }, 100),
+              { once: true, capture: true },
+            );
           }}
           aria-label="Tools"
           // As tall as the window leaves below where it was put: held to
@@ -18247,7 +18340,7 @@ export function App() {
                 className={[
                   l.id === selected
                     ? "selected"
-                    : multiSel.includes(l.id)
+                    : multiSet.has(l.id)
                       ? "multi"
                       : "",
                   searching && !found.has(l.id as number) ? "context" : "",
@@ -18268,7 +18361,7 @@ export function App() {
                 tabIndex={0}
                 // A row with no role has no "selected" to say, so a
                 // picked row is said to be the current one.
-                aria-current={l.id === selected || multiSel.includes(l.id) ? "true" : undefined}
+                aria-current={l.id === selected || multiSet.has(l.id) ? "true" : undefined}
                 // Tab reaches a row; Enter picks it (with Ctrl or Shift,
                 // adds it) and F2 renames it. Not Space nor the arrows: a
                 // row keeps the caret after a click, and Space held pans
@@ -19761,7 +19854,7 @@ function NewDocDialog({
         {size("Height", h, setH)}
         {clamped && (
           <p className="modal-note" role="status">
-            A page can be up to {MAX_SIDE.toLocaleString("en")} pixels a side and{" "}
+            A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and{" "}
             {MAX_PIXELS / 1_000_000} megapixels — this one will be made {madeW} × {madeH}.
           </p>
         )}
@@ -21599,8 +21692,8 @@ function ScalePageDialog({
         )}
         {Number.isFinite(factor) && !fits && (
           <p className="modal-aside" role="alert">
-            A page can be up to {MAX_SIDE.toLocaleString("en")} pixels a side and 100 megapixels;{" "}
-            {nw.toLocaleString("en")} × {nh.toLocaleString("en")} is past that.
+            A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and 100 megapixels;{" "}
+            {nw.toLocaleString()} × {nh.toLocaleString()} is past that.
           </p>
         )}
         <p className="modal-aside">
@@ -24666,7 +24759,11 @@ function KindProps({
                   // A rect's plain border is drawn as a distance from its
                   // edge, round at every outer corner whatever is asked;
                   // its dashes are lines, and turn as they are told.
-                  ("Rect" in v.shape && v.shape.Rect.radius <= 0 && (v.stroke!.dash ?? []).length > 0)),
+                  // (and outside the rect its band is round again).
+                  ("Rect" in v.shape &&
+                    v.shape.Rect.radius <= 0 &&
+                    (v.stroke!.dash ?? []).length > 0 &&
+                    v.stroke!.align !== "Outside")),
             )
             .map(([label, key, choices]) => (
             <label className="row" key={key}>
