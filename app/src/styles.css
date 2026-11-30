@@ -2115,6 +2115,16 @@ body {
 .grad-handle,
 .grad-stop {
   transform: translate(-50%, -50%);
+  /* As large as the interface's size makes everything else, about its
+     own middle, which is where it is placed. */
+  scale: var(--ui-scale, 1);
+}
+
+/* An icon's size is said in pixels where it is drawn, and grown with the
+   interface's size (`prefs.uiScale`). */
+.icon {
+  width: calc(var(--icon, 18px) * var(--ui-scale, 1));
+  height: calc(var(--icon, 18px) * var(--ui-scale, 1));
 }
 
 /* Over the guides (whose layer is 1, and comes before them): a shape
@@ -4965,8 +4975,19 @@ button.fold:hover {
   .ramp-preview,
   .grade-wheel,
   #engine-page,
-  #engine-canvas {
+  #engine-canvas,
+  /* The checkerboard that says "transparent" is drawn with gradients,
+     which high contrast takes away: a transparent PNG in Export's
+     picture showed as solid black or white. */
+  .export-preview img,
+  .export-preview > span {
     forced-color-adjust: none;
+  }
+  /* The panel's edge says it has the focus by a tint alone, which is
+     taken away here, and nothing was left to say so. */
+  .panel-edge:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }
 

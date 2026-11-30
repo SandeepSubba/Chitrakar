@@ -25,7 +25,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NumberField } from "./NumberField";
 import { Icon, type IconName } from "./icons";
-import { SUBJECT_MODEL, fetchSubjectModel, forgetSubjectModel, hasSubjectModel } from "./subject";
+import {
+  SUBJECT_MODEL,
+  fetchSubjectModel,
+  forgetSubjectModel,
+  hasSubjectModel,
+  stopSubjectFetch,
+  subjectFetching,
+  wasStopped,
+} from "./subject";
 import { isTauri } from "./nativeMenu";
 import { said } from "./imports";
 import {
@@ -75,7 +83,7 @@ const GROUPS: { id: Group; label: string; icon: IconName }[] = [
   { id: "general", label: "General", icon: "units" },
   { id: "appearance", label: "Appearance", icon: "palette" },
   { id: "tools", label: "Tools", icon: "brush" },
-  { id: "keys", label: "Keys", icon: "text" },
+  { id: "keys", label: "Keys", icon: "keyboard" },
   { id: "guides", label: "Guides & grid", icon: "fit" },
   { id: "selection", label: "Selection", icon: "marquee" },
   { id: "colour", label: "Colour", icon: "proof" },
@@ -179,9 +187,27 @@ export function PreferencesDialog({
   /** Whether the subject model is kept in this browser (null while it is
    * being looked for), and how much of it is fetched while it is. */
   const [subjectKept, setSubjectKept] = useState<boolean | null>(null);
-  const [subjectFetched, setSubjectFetched] = useState<number | null>(null);
+  // A download started here and left running when the window closed is
+  // shown again when it opens, and joined rather than started twice.
+  const [subjectFetched, setSubjectFetched] = useState<number | null>(subjectFetching);
+  const fetchSubject = async () => {
+    setSubjectFetched(subjectFetching() ?? 0);
+    try {
+      await fetchSubjectModel(setSubjectFetched);
+      setSubjectKept(true);
+    } catch (err) {
+      if (!wasStopped(err)) alert(`The subject model could not be downloaded: ${said(err)}.`);
+    } finally {
+      setSubjectFetched(null);
+    }
+  };
   useEffect(() => {
-    if (group === "selection" && !isTauri()) void hasSubjectModel().then(setSubjectKept);
+    if (group === "selection" && !isTauri()) {
+      void hasSubjectModel().then(setSubjectKept);
+      if (subjectFetching() !== null) void fetchSubject();
+    }
+    // Looked for each time the page is opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [group]);
   const lensInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -839,6 +865,9 @@ export function PreferencesDialog({
                         <>
                           <progress max={1} value={subjectFetched} />
                           <span className="hint">{Math.round(subjectFetched * 100)}%</span>
+                          <button className="mask-button" onClick={stopSubjectFetch}>
+                            Stop
+                          </button>
                         </>
                       ) : subjectKept ? (
                         <>
@@ -857,17 +886,7 @@ export function PreferencesDialog({
                         <button
                           className="mask-button"
                           disabled={subjectKept === null}
-                          onClick={async () => {
-                            setSubjectFetched(0);
-                            try {
-                              await fetchSubjectModel(setSubjectFetched);
-                              setSubjectKept(true);
-                            } catch (err) {
-                              alert(`The subject model could not be downloaded: ${said(err)}.`);
-                            } finally {
-                              setSubjectFetched(null);
-                            }
-                          }}
+                          onClick={() => void fetchSubject()}
                         >
                           Download ({Math.round(SUBJECT_MODEL.bytes / 1e6)} MB)
                         </button>

@@ -368,7 +368,23 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 return Some(usvg::ImageKind::PNG(std::sync::Arc::new(upright)));
             }
         }
-        (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opts)
+        let kind = (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opts);
+        // One the reader does not know the kind of (a BMP, an AVIF) is
+        // counted as one the engine cannot read: it was left out unsaid.
+        if kind.is_none() {
+            OTHER_PICTURES.with(|n| n.set(n.get() + 1));
+        }
+        kind
+    });
+    // A picture the file links to beside it, rather than carrying, is
+    // nowhere the editor can reach — a page has no folder beside the
+    // file — and natively it would be read from wherever the process
+    // happened to be. Left out the same everywhere, and said: it was
+    // left out without a word, and a file of nothing else was "nothing
+    // to draw".
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| {
+        LINKED_PICTURES.with(|n| n.set(n.get() + 1));
+        None
     });
     {
         let fonts = opt.fontdb_mut();
@@ -418,9 +434,11 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         fonts.set_monospace_family("DejaVu Sans");
     }
     opt.font_family = "DejaVu Sans".to_string();
+    REFUSED_PICTURES.with(|n| n.set(0));
+    OTHER_PICTURES.with(|n| n.set(0));
+    LINKED_PICTURES.with(|n| n.set(0));
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
     let mut got = Gathered::default();
-    REFUSED_PICTURES.with(|n| n.set(0));
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
     let mut notes = notes;
     match REFUSED_PICTURES.with(|n| n.replace(0)) {
@@ -431,6 +449,26 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         ),
         n => notes.push(format!(
             "{n} pictures in it could not be read (damaged, or past 150 megapixels) and are left out"
+        )),
+    }
+    match OTHER_PICTURES.with(|n| n.replace(0)) {
+        0 => {}
+        1 => notes.push(
+            "a picture in it could not be read (a WebP, GIF or drawing, which the editor does not read inside an SVG — a PNG or JPEG it does) and is left out"
+                .into(),
+        ),
+        n => notes.push(format!(
+            "{n} pictures in it could not be read (WebP, GIF or drawings, which the editor does not read inside an SVG — PNG and JPEG it does) and are left out"
+        )),
+    }
+    match LINKED_PICTURES.with(|n| n.replace(0)) {
+        0 => {}
+        1 => notes.push(
+            "a picture it links to beside it, rather than carrying, could not be read and is left out"
+                .into(),
+        ),
+        n => notes.push(format!(
+            "{n} pictures it links to beside it, rather than carrying, could not be read and are left out"
         )),
     }
     Ok(ImportedSvg {
@@ -1169,17 +1207,29 @@ fn past_reason(data: &[u8]) -> Option<String> {
     // a megabyte, held the page for half a minute. Past what reads in
     // about a second, it is said so. A sheet carrying a face as a data
     // address is long with few declarations, and reads at once.
-    let (mut length, mut declarations) = (0usize, 0usize);
+    // Each sheet is read from its own start, so that part of the work is
+    // each sheet's length times its own declarations, added up: taken as
+    // all their length times all their declarations, fifty sheets of a
+    // thousand rules each, read in half a second, were refused. And after
+    // each sheet every rule read so far is sorted again, so twenty
+    // thousand sheets of one rule each held the page for three seconds:
+    // that is counted too, at about what a rule's sorting costs.
+    let (mut length, mut declarations, mut rules, mut work) = (0usize, 0usize, 0u64, 0u64);
     for sheet in doc
         .descendants()
         .filter(|n| n.has_tag_name("style"))
         .flat_map(|n| n.children())
         .filter_map(|c| c.text())
     {
+        let said = sheet.bytes().filter(|b| matches!(b, b';' | b'}')).count();
         length += sheet.len();
-        declarations += sheet.bytes().filter(|b| matches!(b, b';' | b'}')).count();
+        declarations += said;
+        rules += sheet.bytes().filter(|b| *b == b'}').count() as u64;
+        work = work
+            .saturating_add((sheet.len() as u64).saturating_mul(said as u64))
+            .saturating_add(rules.saturating_mul(30));
     }
-    if (length as u64).saturating_mul(declarations as u64) > SVG_STYLE_WORK_MOST {
+    if work > SVG_STYLE_WORK_MOST {
         return Some(format!(
             "this file's style sheets are {} KB in {declarations} declarations, past what the editor reads in reason",
             length / 1024
@@ -3304,6 +3354,10 @@ fn without_drawio_warning(data: &[u8]) -> Option<Vec<u8>> {
 thread_local! {
     /// Pictures the file carries that could not be read, this import.
     static REFUSED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pictures of a kind the engine does not read (WebP, GIF), this import.
+    static OTHER_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pictures the file links to rather than carries, this import.
+    static LINKED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn picture_of(
@@ -3326,7 +3380,17 @@ fn picture_of(
                 return None;
             }
         },
-        _ => return None,
+        // A WebP or GIF: said, as a damaged one is.
+        usvg::ImageKind::WEBP(_) | usvg::ImageKind::GIF(_) => {
+            OTHER_PICTURES.with(|n| n.set(n.get() + 1));
+            return None;
+        }
+        // A drawing inside the drawing: usvg has read it as a tree of its
+        // own, which this walk does not go into.
+        _ => {
+            OTHER_PICTURES.with(|n| n.set(n.get() + 1));
+            return None;
+        }
     };
     if decoded.width == 0 || decoded.height == 0 {
         return None;
@@ -5132,6 +5196,32 @@ mod tests {
         );
     }
 
+    /// A GIF the file carries, and a picture it links to beside it, are
+    /// said to be left out too: both went without a word.
+    #[test]
+    fn a_gif_and_a_linked_picture_are_said() {
+        // The smallest GIF there is: one pixel.
+        let gif = crate::svg::base64_for_tests(&[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255,
+            0x21, 0xf9, 4, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b,
+        ]);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image width="10" height="10" href="data:image/gif;base64,{gif}"/><image width="10" height="10" href="beside.png"/></svg>"#
+        );
+        let imported = import_svg(svg.as_bytes()).unwrap();
+        assert_eq!(imported.images.len(), 0);
+        assert!(
+            imported.notes.iter().any(|n| n.contains("GIF")),
+            "{:?}",
+            imported.notes
+        );
+        assert!(
+            imported.notes.iter().any(|n| n.contains("links to")),
+            "{:?}",
+            imported.notes
+        );
+    }
+
     /// A style sheet of fifty thousand short rules is refused in words
     /// rather than read for half a minute; one carrying a face as a data
     /// address, long with few declarations, is read.
@@ -5150,6 +5240,31 @@ mod tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>@font-face{{font-family:"F";src:url(data:font/ttf;base64,{face}) format("truetype")}}</style><rect width="5" height="5"/></svg>"#
         );
         assert!(past_reason(carried.as_bytes()).is_none());
+
+        // The same work spread over many sheets: fifty of a thousand rules
+        // read in half a second, and are read; twenty thousand of one rule
+        // each are sorted again after every one, and are not.
+        let sheets = |count: usize, each: usize| {
+            let body: String = (0..count)
+                .map(|s| {
+                    let rules: String = (0..each)
+                        .map(|r| format!(".c{s}_{r}{{fill:#123456}}"))
+                        .collect();
+                    format!("<style>{rules}</style>")
+                })
+                .collect();
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{body}<rect class="c0_1" width="5" height="5"/></svg>"#
+            )
+        };
+        assert!(
+            past_reason(sheets(50, 1000).as_bytes()).is_none(),
+            "fifty sheets"
+        );
+        assert!(
+            past_reason(sheets(20_000, 1).as_bytes()).is_some(),
+            "twenty thousand sheets"
+        );
     }
 
     /// A pattern whose tile is not a whole number of pixels shows no seams:

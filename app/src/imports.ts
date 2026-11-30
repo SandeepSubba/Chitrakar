@@ -220,7 +220,9 @@ export function said(err: unknown): string {
       /failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module/i,
       // Reload, not just try again: a browser keeps a module that failed
       // to load as failed for as long as the page is open.
-      "the part of the editor that reads it has not been downloaded yet — connect to the internet and reload the editor, then try again",
+      // Or, online, a window opened before an update, whose reader the
+      // update has replaced: "connect to the internet" was no help there.
+      "the part of the editor that reads it could not be loaded — it has not been downloaded yet, or the editor has been updated since this window was opened. Reload the editor (online, if you are not), then try again",
     ],
     // Any other download the browser could not make: after the one above,
     // which is the same words about a part of the editor.

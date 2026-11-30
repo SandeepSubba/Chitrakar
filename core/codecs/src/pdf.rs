@@ -318,12 +318,24 @@ fn bled_frames(doc: &Document, bleed: f32) -> Result<Document, PdfError> {
         }
         let (x0, y0) = (t.e, t.f);
         let (x1, y1) = (t.e + width * t.a, t.f + height * t.d);
-        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
-        // How far each side goes on, in the frame's own units.
-        let left = if near(x0, 0.0) { bleed / t.a } else { 0.0 };
-        let top = if near(y0, 0.0) { bleed / t.d } else { 0.0 };
-        let right = if near(x1, pw) { bleed / t.a } else { 0.0 };
-        let bottom = if near(y1, ph) { bleed / t.d } else { 0.0 };
+        // How far each side goes on, in the frame's own units: from where
+        // it stands to the bleed's edge, for a side on the page's edge or
+        // past it but short of the bleed's. Only one on the edge used to
+        // grow: a frame pulled a little past the trim, as designers do to
+        // be sure of it, left a white band in the bleed.
+        let reach = |edge: f32, page: f32, outward: f32| -> f32 {
+            // How far past the page's edge the side already stands.
+            let past = (edge - page) * outward;
+            if past > -0.5 && past < bleed {
+                bleed - past.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let left = reach(x0, 0.0, -1.0) / t.a;
+        let top = reach(y0, 0.0, -1.0) / t.d;
+        let right = reach(x1, pw, 1.0) / t.a;
+        let bottom = reach(y1, ph, 1.0) / t.d;
         if left + top + right + bottom == 0.0 {
             continue;
         }
@@ -4434,6 +4446,48 @@ mod tests {
     /// A frame over the whole page reaches out by the bleed for the whole
     /// page printed, on the sides it meets the page's edge, and its layers
     /// stay where they were on the page; a frame inside the page is left.
+    /// A frame pulled a little past the page's edge grows to the bleed's
+    /// edge as one on it does; one already past the bleed is left as it
+    /// is. Only one exactly on the edge grew, and a frame ten pixels past
+    /// it left a white band in the bleed.
+    #[test]
+    fn a_frame_past_the_pages_edge_bleeds_to_the_bleeds_edge() {
+        let mut doc = Document::new(300, 200, chitrakar_color::ColorMode::Rgb);
+        let past = add(
+            &mut doc,
+            chitrakar_doc::Node::artboard("past", 320.0, 220.0, None),
+            [-10.0, -10.0],
+        );
+        let far = add(
+            &mut doc,
+            chitrakar_doc::Node::artboard("far", 340.0, 240.0, None),
+            [-20.0, -20.0],
+        );
+        let bled = bled_frames(&doc, 15.0).unwrap();
+        let reach = |id| {
+            let n = bled.node(id).unwrap();
+            let NodeKind::Artboard { width, height, .. } = n.kind else {
+                panic!()
+            };
+            [
+                n.transform.e,
+                n.transform.f,
+                n.transform.e + width,
+                n.transform.f + height,
+            ]
+        };
+        let [x0, y0, x1, y1] = reach(past);
+        assert!(
+            (x0 + 15.0).abs() < 1e-3 && (y0 + 15.0).abs() < 1e-3,
+            "to the bleed's edge: {x0}, {y0}"
+        );
+        assert!(
+            (x1 - 315.0).abs() < 1e-3 && (y1 - 215.0).abs() < 1e-3,
+            "{x1}, {y1}"
+        );
+        assert_eq!(reach(far), [-20.0, -20.0, 320.0, 220.0], "already past it");
+    }
+
     #[test]
     fn a_frame_at_the_pages_edge_bleeds_with_the_page() {
         let mut doc = Document::new(300, 200, chitrakar_color::ColorMode::Rgb);

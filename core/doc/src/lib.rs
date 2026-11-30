@@ -554,6 +554,14 @@ impl TextLook {
 pub struct KeptStyle {
     pub name: String,
     pub look: Look,
+    /// Which style this is, apart from its name: kept again in place it
+    /// keeps it, and one forgotten and another kept under the same name
+    /// is given another. What a layer copied while following the style
+    /// is pasted back to follow only if it is still the same style —
+    /// an undo bringing a forgotten style back brings it back too. Files
+    /// written before this say none, which is one style per name.
+    #[serde(default)]
+    pub id: u64,
 }
 
 /// An immutable source image (8-bit sRGB RGBA). The original bytes a raster

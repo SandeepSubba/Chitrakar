@@ -621,6 +621,18 @@ pub fn node_visual_bounds(doc: &Document, id: NodeId) -> Result<Bounds, DocError
     visual_box(doc, id, ancestor_space(doc, id))
 }
 
+/// The upright box round what a layer draws in a space of the caller's
+/// choosing: `outer` carries the layer's parent space into it. A layer
+/// in a turned frame, boxed in the frame's own axes, is what lining it up
+/// with the frame's sides needs.
+pub fn node_visual_bounds_in(
+    doc: &Document,
+    id: NodeId,
+    outer: Transform,
+) -> Result<Bounds, DocError> {
+    visual_box(doc, id, outer)
+}
+
 /// The upright box on the page round what a layer draws, its own corners
 /// carried through the whole of `outer` (the space it is placed in) and
 /// its own transform at once, and a group's children each through theirs.
@@ -10584,6 +10596,18 @@ fn bare_coverage(m: MaskRef<'_>, x: u32, y: u32) -> f32 {
     }
 }
 
+/// Each 8-bit sRGB value's linear light, worked out once.
+fn srgb8_to_linear_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (v, out) in t.iter_mut().enumerate() {
+            *out = chitrakar_color::srgb_to_linear(v as f32 / 255.0);
+        }
+        t
+    })
+}
+
 fn coverage_at(doc: &Document, m: MaskRef<'_>, x: u32, y: u32) -> f32 {
     let Some(mask) = m.mask else {
         return 1.0;
@@ -10633,7 +10657,12 @@ fn coverage_at(doc: &Document, m: MaskRef<'_>, x: u32, y: u32) -> f32 {
                     // zoom past 100%), a soft edge a staircase, and a
                     // thousandth of a pixel's move flipped an edge pixel
                     // whole. Its edge pixels stand to the edge, as before.
-                    let lum = |v: u8| chitrakar_color::srgb_to_linear(v as f32 / 255.0);
+                    // Four texels a pixel, three channels each, through
+                    // the curve: worked out every time, a matte over a
+                    // 24-megapixel picture took seconds to draw. The same
+                    // numbers, looked up.
+                    let table = srgb8_to_linear_table();
+                    let lum = |v: u8| table[v as usize];
                     let (w, h) = (res.width as i64, res.height as i64);
                     let texel = |i: i64, j: i64| {
                         let k = ((j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) * 4) as usize;

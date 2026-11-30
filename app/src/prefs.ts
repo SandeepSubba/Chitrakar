@@ -561,7 +561,22 @@ function once<T extends { name: string }>() {
 
 export function writePrefs(p: Prefs) {
   try {
-    const text = JSON.stringify(p);
+    // What this build does not know is carried through as it was: a
+    // newer version's settings, stored beside these, were erased by an
+    // older tab the moment it wrote — and every tab writes when another
+    // changes a setting.
+    let kept: Record<string, unknown> = {};
+    try {
+      const stored = JSON.parse(localStorage.getItem(KEY) ?? "null");
+      if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+        for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
+          if (!(k in DEFAULTS)) kept[k] = v;
+        }
+      }
+    } catch {
+      kept = {};
+    }
+    const text = JSON.stringify({ ...kept, ...p });
     // Only what changed: written back unchanged, an answer to another
     // tab's change would be one more change for it to answer.
     if (localStorage.getItem(KEY) !== text) localStorage.setItem(KEY, text);

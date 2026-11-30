@@ -354,6 +354,7 @@ pub fn everything() -> Fixture {
     // holds one.
     doc.apply(Command::SetStyles {
         styles: vec![KeptStyle {
+            id: 0,
             name: "warm".into(),
             look: Look {
                 fill: Some(chitrakar_color::AuthoredColor::Srgb {
@@ -4755,6 +4756,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
         },
         Command::SetStyles {
             styles: vec![KeptStyle {
+                id: 0,
                 name: "cool".into(),
                 look: Look {
                     fill: Some(AuthoredColor::Srgb {

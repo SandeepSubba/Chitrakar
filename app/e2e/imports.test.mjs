@@ -128,6 +128,10 @@ check(
   "a reader not fetched while offline is said in words",
 );
 check(
+  said(new TypeError("Failed to fetch dynamically imported module: http://x/assets/chitrakar_pdf_in-1.js")).includes("updated since this window was opened"),
+  "and one an update has replaced, online, is said as that",
+);
+check(
   said("Error: invalid command: Format error decoding Png: CRC error: expected 0xabd4fb1c").includes("damaged"),
   "a decoder's CRC is a damaged file",
 );

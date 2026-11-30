@@ -202,9 +202,21 @@ impl std::fmt::Debug for CmykCms {
     }
 }
 
+/// No press profile is larger than this — the largest, with every table at
+/// its finest, are a few megabytes — and one a document can be given is
+/// one a saved file brings back.
+pub const PROFILE_MOST: usize = 64 << 20;
+
 impl CmykCms {
     /// Parse ICC bytes; errors unless the profile's device space is CMYK.
     pub fn new(icc: &[u8]) -> Result<Self, String> {
+        if icc.len() > PROFILE_MOST {
+            return Err(format!(
+                "it is {} MB, past the {} MB a press profile may be",
+                icc.len() >> 20,
+                PROFILE_MOST >> 20
+            ));
+        }
         let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("{e:?}"))?;
         if profile.color_space != DataColorSpace::Cmyk {
             return Err(format!(
@@ -306,7 +318,20 @@ impl ProofCms {
         for chunk in pixels.chunks_mut(CHUNK * 4) {
             let n = chunk.len() / 4;
             rgb.clear();
-            for px in chunk.as_chunks::<4>().0 {
+            // A press prints on paper: what is see-through is seen over
+            // white, as the separation lays it down, and proofed as that.
+            // Proofed as its own colour, a red faded to 30% on a page with
+            // no ground showed redder than it prints and was flagged out
+            // of gamut, where the same tint over a white shape was not.
+            for px in chunk.as_chunks_mut::<4>().0.iter_mut() {
+                if px[3] < 255 {
+                    let a = px[3] as f32 / 255.0;
+                    for c in &mut px[..3] {
+                        let lin = crate::srgb_to_linear(*c as f32 / 255.0) * a + (1.0 - a);
+                        *c = (crate::linear_to_srgb(lin).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    px[3] = 255;
+                }
                 rgb.extend_from_slice(&[
                     px[0] as f32 / 255.0,
                     px[1] as f32 / 255.0,
@@ -519,6 +544,23 @@ mod tests {
         let mut px = vec![0u8, 0, 255, 255];
         proof.proof_rgba8(&mut px, true);
         assert_eq!(&px[0..3], &[128, 128, 128], "gamut mark applied");
+
+        // A faded red on bare paper is proofed as the tint it prints, the
+        // same as that tint laid over white, and is not flagged.
+        let a = 77u8;
+        let lin = crate::srgb_to_linear(1.0) * (a as f32 / 255.0) + (1.0 - a as f32 / 255.0);
+        let g = crate::srgb_to_linear(0.0) * (a as f32 / 255.0) + (1.0 - a as f32 / 255.0);
+        let tint = [
+            (crate::linear_to_srgb(lin) * 255.0).round() as u8,
+            (crate::linear_to_srgb(g) * 255.0).round() as u8,
+            (crate::linear_to_srgb(g) * 255.0).round() as u8,
+            255,
+        ];
+        let mut faded = vec![255u8, 0, 0, a];
+        proof.proof_rgba8(&mut faded, true);
+        let mut over_white = tint.to_vec();
+        proof.proof_rgba8(&mut over_white, true);
+        assert_eq!(faded, over_white, "proofed over paper");
 
         assert!(ProofCms::new(&display_p3_profile_bytes()).is_err());
     }

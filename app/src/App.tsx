@@ -115,7 +115,7 @@ import {
   lensProfileTexts,
 } from "./lensProfiles";
 import { developElsewhere, startDeveloper } from "./developer";
-import { SUBJECT_MODEL, fetchSubjectModel, hasSubjectModel, subjectMatte } from "./subject";
+import { SUBJECT_MODEL, fetchSubjectModel, hasSubjectModel, stopSubjectFetch, subjectFetching, subjectMatte, wasStopped } from "./subject";
 import {
   Adjustment,
   BlendMode,
@@ -2411,12 +2411,18 @@ export function App() {
   const [subjectAskNoMore, setSubjectAskNoMore] = useState(false);
   const subjectFetchedRef = useRef(subjectFetched);
   subjectFetchedRef.current = subjectFetched;
-  // Escape puts the offer away, as it does every other window — but not
-  // the model while it is coming down.
+  // Escape puts the offer away, as it does every other window; while the
+  // model is coming down it stops the download first, which puts the
+  // window away when the download says it has stopped. A stalled
+  // connection held the window for good: nothing in it could be pressed.
   useEffect(() => {
     if (subjectOffer === null) return;
     const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || subjectFetchedRef.current !== null) return;
+      if (e.key !== "Escape") return;
+      if (subjectFetchedRef.current !== null) {
+        stopSubjectFetch();
+        return;
+      }
       setSubjectOffer(null);
       setSubjectAskNoMore(false);
     };
@@ -2770,7 +2776,30 @@ export function App() {
     const rail = railRef.current;
     const was = railPressed.current;
     railPressed.current = null;
-    if (!rail || was === null || window.matchMedia("(max-width: 640px)").matches) return;
+    if (!rail || window.matchMedia("(max-width: 640px)").matches) return;
+    // A tool picked by its key is brought into sight on the rail, which
+    // only scrolls itself: what Crop brings in at the rail's end scrolled
+    // it, and the next tool picked by its key was pressed above the top,
+    // with no tool in hand to be seen.
+    if (was === null) {
+      const show = () => {
+        const on = [...rail.querySelectorAll<HTMLElement>(".tool[aria-pressed=\"true\"]")].find(
+          (el) => !el.closest(".tool-flyout"),
+        );
+        if (!on) return;
+        const r = on.getBoundingClientRect();
+        const top = r.top - rail.getBoundingClientRect().top - rail.clientTop + rail.scrollTop;
+        const bottom = top + r.height;
+        if (top < rail.scrollTop) rail.scrollTop = top;
+        else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight;
+      };
+      show();
+      requestAnimationFrame(() => {
+        show();
+        requestAnimationFrame(show);
+      });
+      return;
+    }
     const hold = () => {
       if (rail.scrollTop !== was) rail.scrollTop = was;
     };
@@ -2884,6 +2913,11 @@ export function App() {
    * guess at, and a menu cannot show a gesture. */
   const [showKeys, setShowKeys] = useState(false);
   const [layers, setLayers] = useState<LayerInfo[]>([]);
+  /** Each layer by its id: asked of every picked layer, a search
+   * through every layer for each made Select all over thirty thousand
+   * layers take seconds. */
+  const layerOf = useMemo(() => new Map(layers.map((l) => [l.id as number, l])), [layers]);
+  const layerAt = (id: number | null | undefined) => (id == null ? undefined : layerOf.get(id));
   const [selected, setSelected] = useState<NodeId | null>(null);
   const [cmyk, setCmyk] = useState(false);
   /** Which top-level menu is open, if any. */
@@ -3038,6 +3072,11 @@ export function App() {
       root.setProperty("--slider", accentAsText(prefs.sliderColor, light ? "#f2f2f5" : "#2a2a30", 3));
     } else root.removeProperty("--slider");
     root.fontSize = prefs.uiScale === 1 ? "" : `${16 * prefs.uiScale}px`;
+    // And what is sized in pixels — the icons, the grabs on the canvas —
+    // by the same: the largest size gave an icon-only bar and rail whose
+    // icons were no larger than before.
+    if (prefs.uiScale === 1) root.removeProperty("--ui-scale");
+    else root.setProperty("--ui-scale", String(prefs.uiScale));
     // Said on the root too, for the bar: what it gives up and when is
     // decided by the window's width, which a larger interface fills
     // sooner.
@@ -3426,6 +3465,12 @@ export function App() {
   useEffect(() => {
     if (tool !== "Crop") setCropFrame(null);
   }, [tool]);
+  /** The tool in hand now, for a drag begun with another: a key pressed
+   * mid-crop put the crop down, and the drag drew its frame again on
+   * the next move and kept it when let go, a frame with no tool to take
+   * it or let it go. */
+  const toolNow = useRef(tool);
+  toolNow.current = tool;
   /** Extra layers picked with ctrl/cmd-click, beyond the primary selection. */
   const [multiSel, setMultiSel] = useState<NodeId[]>([]);
   /** The region being dragged out, while it is being dragged. Only the
@@ -5089,6 +5134,14 @@ export function App() {
         // Something in flight is all Escape means: a drag of a region
         // or a new marquee let go of, the region picked before it stays.
         if (cancelGesture()) return;
+        // In a narrow window the layers are a sheet laid over the page,
+        // and Escape puts it away, as it does every other thing laid
+        // over the page; it went on letting go of the picked layer
+        // under it instead.
+        if (narrow && panelOpen) {
+          setPanelOpen(false);
+          return;
+        }
         // Escape lets go of the region first when there is one and a
         // marquee is in hand: that is what the key was last used for,
         // and the layers being picked is not what the user is looking
@@ -5187,6 +5240,8 @@ export function App() {
     keys,
     chords,
     selected,
+    narrow,
+    panelOpen,
   ]);
 
   // Keep the viewport measurement in step with the element it describes.
@@ -5294,7 +5349,9 @@ export function App() {
   // whole app — rather than nothing. The canvas has its own below.
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) e.preventDefault();
+      // Over a window the browser's, as its zoom keys are: a window too
+      // small to read had no way to be made larger.
+      if ((e.ctrlKey || e.metaKey) && !aWindowIsUp()) e.preventDefault();
     };
     window.addEventListener("wheel", onWheel, { passive: false });
     return () => window.removeEventListener("wheel", onWheel);
@@ -6474,7 +6531,7 @@ export function App() {
     // the first frame's layer, where that frame cut it away.
     const frameOf = (id: NodeId | undefined): number => {
       for (let hops = 0; id !== undefined && hops <= layers.length; hops++) {
-        const l = layers.find((x) => x.id === id);
+        const l = layerAt(id);
         if (!l) return -1;
         if (l.kind === "artboard") return l.id;
         id = l.parent as NodeId | undefined;
@@ -7421,7 +7478,7 @@ export function App() {
       // "Resize canvas to 1382x983".
       session.apply_as(
         JSON.stringify({ ResizeCanvas: { width: cw, height: ch, dx: -cx, dy: -cy } }),
-        `Crop to ${cw} × ${ch}`,
+        `Crop to ${(cw).toLocaleString()} × ${(ch).toLocaleString()}`,
       );
     } catch (err) {
       alert(`Crop: ${said(err)}`);
@@ -7594,6 +7651,11 @@ export function App() {
       return;
     }
     if (cropEditRef.current) {
+      // A frame being moved when the crop was put down goes with it.
+      if (toolNow.current !== "Crop") {
+        cropEditRef.current = null;
+        return;
+      }
       const [x, y] = docPoint(e);
       setCropFrame(editedCrop(cropEditRef.current, x, y));
       return;
@@ -7884,6 +7946,7 @@ export function App() {
       }
     }
     if (drag.tool === "Crop") {
+      if (toolNow.current !== "Crop") return;
       // The frame where it is being dragged, on the page; the overlay
       // carries it to the screen.
       setCropFrame(cropBox(drag));
@@ -8346,7 +8409,7 @@ export function App() {
       // Enter, a double-click in it or the bar's Crop takes it. A press
       // that drew nothing lets any frame go.
       const box = cropBox(drag);
-      setCropFrame(enough && box[2] >= 1 && box[3] >= 1 ? box : null);
+      setCropFrame(enough && box[2] >= 1 && box[3] >= 1 && toolNow.current === "Crop" ? box : null);
       return;
     }
     if (!enough) return;
@@ -10139,11 +10202,14 @@ export function App() {
         // window brought up the browser's "save page", Ctrl+J its
         // downloads. A field's own keys (select all, copy, undo) stay
         // the field's.
+        // Nor the zoom keys, which over a window are the browser's: a
+        // window too small to read could not be made larger, Interface
+        // size stopping where it does.
         const held = chords.byChord[chordFromEvent(e)];
         if (
           held &&
           (e.ctrlKey || e.metaKey) &&
-          !["select-all", "copy", "cut", "paste", "undo", "redo"].includes(held)
+          !["select-all", "copy", "cut", "paste", "undo", "redo", "zoom-in", "zoom-out", "zoom-fit"].includes(held)
         )
           e.preventDefault();
         return;
@@ -10343,17 +10409,17 @@ export function App() {
    * one asked and a flip that flips it back. */
   /** Whether the picked layers can be grouped: they share a parent. */
   const groupable =
-    new Set(withoutNested(selectionSet).map((id) => layers.find((l) => l.id === id)?.parent)).size <= 1;
+    new Set(withoutNested(selectionSet).map((id) => layerAt(id)?.parent)).size <= 1;
   /** Whether a layer is held still: locked itself, or inside a locked
    * group or frame, whose lock holds what is in it. Read off the layer's
    * own lock alone, a child of a locked group still took handles,
    * nudges, flips and alignment. */
   const heldByLock = (id: NodeId | null): boolean => {
-    let at = layers.find((l) => l.id === id);
+    let at = layerAt(id);
     for (let depth = 0; at && depth < 256; depth++) {
       if (at.locked) return true;
       const up = at.parent;
-      at = layers.find((l) => l.id === up);
+      at = layerAt(up);
     }
     return false;
   };
@@ -10443,6 +10509,19 @@ export function App() {
       // Only where the keyboard brought the focus (`dataset.keys`): a row
       // pressed with the mouse picks its layer, and the arrows then nudge
       // it, as they do everywhere else in the editor.
+      // In the History list the arrows go through its steps: they nudged
+      // the picked layer, which was a step of its own, and the steps the
+      // list was there to go back to were thrown away.
+      const stepRow = e.target instanceof Element ? e.target.closest<HTMLElement>(".history button[data-step]") : null;
+      if (stepRow) {
+        e.preventDefault();
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+          const rows = [...document.querySelectorAll<HTMLElement>(".history button[data-step]")];
+          const at = rows.indexOf(stepRow);
+          rows[Math.max(0, Math.min(rows.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
+        }
+        return;
+      }
       const row = e.target instanceof Element ? e.target.closest<HTMLElement>(".layer-list li[data-id]") : null;
       if (row && row.dataset.keys === "1") {
         e.preventDefault();
@@ -10902,7 +10981,7 @@ export function App() {
     if (!session || selected === null) return;
     // Every picked group, not the first alone: the others were let go of
     // from the selection and left as they were.
-    const groups = selectionSet.filter((id) => layers.find((l) => l.id === id)?.kind === "group");
+    const groups = selectionSet.filter((id) => layerAt(id)?.kind === "group");
     // The chord pressed over a layer that is not a group asks nothing:
     // an alert box saying so was a window to dismiss for a no-op.
     if (groups.length === 0) return;
@@ -10910,22 +10989,31 @@ export function App() {
     // What was in them stays picked, as Group leaves the group picked:
     // with nothing picked, the Duplicate or Delete that came next did
     // nothing. Layers picked beside the groups stay picked too.
-    const freed = [
-      ...selectionSet.filter((id) => !groups.includes(id)),
-      ...layers.filter((l) => groups.includes(l.parent as NodeId)).map((l) => l.id),
-    ];
-    try {
-      // One step for them all, as they were picked together.
-      groups.forEach((g, k) => {
+    // One step for them all, as they were picked together. A group that
+    // cannot be dissolved stays a group, picked, and is said: the others
+    // were dissolved all the same while the panel and the selection went
+    // on showing them as groups, until the next edit drew them.
+    const done: NodeId[] = [];
+    const refused: string[] = [];
+    for (const g of groups) {
+      try {
         session.ungroup_node(g);
-        if (k > 0) session.merge_last();
-      });
+        if (done.length > 0) session.merge_last();
+        done.push(g);
+      } catch (err) {
+        refused.push(`${layerAt(g)?.name ?? "A group"}: ${said(err)}`);
+      }
+    }
+    const freed = [
+      ...selectionSet.filter((id) => !done.includes(id)),
+      ...layers.filter((l) => done.includes(l.parent as NodeId)).map((l) => l.id),
+    ];
+    if (done.length > 0) {
       setSelected(freed[0] ?? null);
       setMultiSel(freed.slice(1));
       refresh(session);
-    } catch (err) {
-      alert(`Ungroup: ${said(err)}`);
     }
+    if (refused.length > 0) alert(`Ungroup: ${refused.join("\n")}`);
   };
 
   /** Anchor editing: index of the path anchor being dragged, with the
@@ -12156,7 +12244,7 @@ export function App() {
     // with an adjustment Only on it, a frequency-separation pair — which
     // came out twelve pixels off the photograph it was made over.
     const pictorial = (id: NodeId, depth = 0): boolean => {
-      const k = layers.find((l) => l.id === id)?.kind;
+      const k = layerAt(id)?.kind;
       if (k === "raster" || k === "paint" || k === "clone" || k === "adjustment" || k === "filter") return true;
       if (k !== "group" || depth > 64) return false;
       const inside = layers.filter((l) => l.parent === id);
@@ -13837,7 +13925,9 @@ export function App() {
         if (pictures.length > 0) {
           const many = pictures.length > 1;
           told.push(
-            `${pictures.join(", ")} ${many ? "were" : "was"} not placed: drop ${many ? "them" : "it"} again onto the document to place ${many ? "them" : "it"}.`,
+            // Not "drop it again": files the system hands over, or a
+            // share, were never dropped.
+            `${pictures.join(", ")} ${many ? "were" : "was"} not placed: place ${many ? "them" : "it"} in it with File › Place…, or by dropping ${many ? "them" : "it"} onto the page.`,
           );
         }
         // A document is opened one at a time: a second dropped beside it
@@ -13880,14 +13970,18 @@ export function App() {
           },
         );
       }
+      // Said straight away, past the gathering: gathered, they were
+      // counted among the pictures that were not placed ("3 of the 2
+      // files"), though they were never pictures to place.
       if (unread.length > 0) {
-        alert(
+        own.call(
+          window,
           `${unread.length === 1 ? `${unread[0]} is not` : `${unread.join(", ")} are not`} a picture, a drawing or a document the editor can read.`,
         );
       }
       // Another document beside one that would not open: one at a time.
       if (unopened.length > 0) {
-        alert(`${unopened.join(", ")} ${unopened.length > 1 ? "were" : "was"} not opened: open one document at a time.`);
+        own.call(window, `${unopened.join(", ")} ${unopened.length > 1 ? "were" : "was"} not opened: open one document at a time.`);
       }
     })();
   };
@@ -14938,7 +15032,9 @@ export function App() {
   // hears them first). A chord given to a menu row is the same.
   useEffect(() => {
     const onRepeat = (e: KeyboardEvent) => {
-      if (!e.repeat) return;
+      // A key held in a field is the field's: a letter a person gave a
+      // menu row typed once and then stopped, however long it was held.
+      if (!e.repeat || isTextEntry(e.target)) return;
       const chord = chordFromEvent(e);
       const fired = chords.byChord[chord];
       if ((fired && !repeatsWhileHeld(fired)) || chords.menuByChord[chord]) {
@@ -15743,7 +15839,8 @@ export function App() {
           className="modal-scrim"
           onPointerDown={() => {
             // Put away like any other window, except while the model is
-            // on its way down.
+            // on its way down: a click beside the window is too easy a
+            // way to throw away most of 176 MB. Cancel and Escape stop it.
             if (subjectFetched !== null) return;
             setSubjectOffer(null);
             setSubjectAskNoMore(false);
@@ -15786,8 +15883,13 @@ export function App() {
             )}
             <div className="modal-actions">
               <button
-                disabled={subjectFetched !== null}
                 onClick={() => {
+                  // Stopping the download puts the window away once it
+                  // has stopped.
+                  if (subjectFetched !== null) {
+                    stopSubjectFetch();
+                    return;
+                  }
                   setSubjectOffer(null);
                   setSubjectAskNoMore(false);
                 }}
@@ -15811,12 +15913,16 @@ export function App() {
                 disabled={subjectFetched !== null || subjectAskNoMore}
                 onClick={async () => {
                   const id = subjectOffer;
-                  setSubjectFetched(0);
+                  // One begun in Preferences is joined, not begun again.
+                  setSubjectFetched(subjectFetching() ?? 0);
                   try {
                     await fetchSubjectModel(setSubjectFetched);
                   } catch (err) {
                     setSubjectFetched(null);
                     setSubjectOffer(null);
+                    setSubjectAskNoMore(false);
+                    // Stopped on purpose, nothing is picked: Cancel.
+                    if (wasStopped(err)) return;
                     alert(`The subject model could not be downloaded: ${said(err)}. The subject is picked by colour instead.`);
                     subjectByColour(id);
                     return;
@@ -18603,7 +18709,7 @@ export function App() {
               whole page wherever it is put. */}
           {selectionSet.length >= 1 &&
             selectionSet.some((id) => {
-              const k = layers.find((l) => l.id === id)?.kind;
+              const k = layerAt(id)?.kind;
               return k !== "adjustment" && k !== "filter";
             }) && (
             <div className="align-bar" role="group" aria-label="Align layers">
@@ -18965,7 +19071,7 @@ export function App() {
                   unit="%"
                   mixed={
                     opacityDraft === null &&
-                    selectionSet.some((id) => layers.find((l) => l.id === id)?.opacity !== selectedLayer.opacity)
+                    selectionSet.some((id) => layerAt(id)?.opacity !== selectedLayer.opacity)
                   }
                 />
                 <input
@@ -18999,7 +19105,7 @@ export function App() {
                   aria-label="Layer opacity"
                   aria-valuetext={
                     opacityDraft === null &&
-                    selectionSet.some((id) => layers.find((l) => l.id === id)?.opacity !== selectedLayer.opacity)
+                    selectionSet.some((id) => layerAt(id)?.opacity !== selectedLayer.opacity)
                       ? "Mixed"
                       : `${Math.round((opacityDraft ?? selectedLayer.opacity) * 100)}%`
                   }
@@ -19012,7 +19118,7 @@ export function App() {
                   // shown as the first one's mode, choosing that mode
                   // changed nothing, and the others kept theirs.
                   value={
-                    new Set(selectionSet.filter(blends).map((id) => layers.find((l) => l.id === id)?.blend)).size > 1
+                    new Set(selectionSet.filter(blends).map((id) => layerAt(id)?.blend)).size > 1
                       ? ""
                       : selectedLayer.blend
                   }
@@ -19855,7 +19961,7 @@ function NewDocDialog({
         {clamped && (
           <p className="modal-note" role="status">
             A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and{" "}
-            {MAX_PIXELS / 1_000_000} megapixels — this one will be made {madeW} × {madeH}.
+            {(MAX_PIXELS / 1_000_000).toLocaleString()} megapixels — this one will be made {madeW.toLocaleString()} × {madeH.toLocaleString()}.
           </p>
         )}
         <label className="row">
@@ -21099,8 +21205,8 @@ function PdfDialog({
         <p className="modal-aside" role="status" aria-label="Page size">
           {ok
             ? down < 1
-              ? `${(w / 72).toFixed(2)} × ${(h / 72).toFixed(2)} in, drawn at ${pw} × ${ph} px and taken down to about ${lw} × ${lh}, a hundred megapixels`
-              : `${(w / 72).toFixed(2)} × ${(h / 72).toFixed(2)} in, comes in at ${pw} × ${ph} px` +
+              ? `${(w / 72).toFixed(2)} × ${(h / 72).toFixed(2)} in, drawn at ${(pw).toLocaleString()} × ${(ph).toLocaleString()} px and taken down to about ${(lw).toLocaleString()} × ${(lh).toLocaleString()}, a hundred megapixels`
+              : `${(w / 72).toFixed(2)} × ${(h / 72).toFixed(2)} in, comes in at ${(pw).toLocaleString()} × ${(ph).toLocaleString()} px` +
                 (k < dpi / 72 ? " — as large as a page is drawn" : "")
             : `A page from 1 to ${sizes.length}.`}
         </p>
@@ -21692,7 +21798,7 @@ function ScalePageDialog({
         )}
         {Number.isFinite(factor) && !fits && (
           <p className="modal-aside" role="alert">
-            A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and 100 megapixels;{" "}
+            A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and {(100).toLocaleString()} megapixels;{" "}
             {nw.toLocaleString()} × {nh.toLocaleString()} is past that.
           </p>
         )}
@@ -24207,6 +24313,12 @@ function KindProps({
             }}
             aria-label="Font"
           >
+            {/* A face the block names and this machine does not have is
+                listed as what it is: the box showed the face it falls back
+                to, and choosing that face changed nothing. */}
+            {t.font && !fonts.includes(t.font) && (
+              <option value={t.font}>{t.font} (missing)</option>
+            )}
             {fonts.map((n) => (
               <option key={n} value={n}>
                 {n}
@@ -24300,7 +24412,7 @@ function KindProps({
             </option>
             {sizes.map(([name, w, h], i) => (
               <option key={name} value={i}>
-                {name.includes("×") ? name : `${name} (${w} × ${h})`}
+                {name.includes("×") ? name : `${name} (${(w).toLocaleString()} × ${(h).toLocaleString()})`}
               </option>
             ))}
           </select>

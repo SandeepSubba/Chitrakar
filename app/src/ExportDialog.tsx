@@ -395,14 +395,14 @@ export function ExportDialog({
     const most = set ? 3 : 1;
     const side = format === "webp" ? 16383 : 30000;
     if (largestW * most > side || largestH * most > side || largestW * most * largestH * most > 100_000_000) {
-      return `That comes to ${largestW * most} × ${largestH * most}, which is past what can be held at once (${side.toLocaleString()} a side${
+      return `That comes to ${(largestW * most).toLocaleString()} × ${(largestH * most).toLocaleString()}, which is past what can be held at once (${side.toLocaleString()} a side${
         format === "webp" ? " in a WebP" : ""
-      }, 100 megapixels).`;
+      }, ${(100).toLocaleString()} megapixels).`;
     }
     const drawnAt =
       Math.max(scale, ...(area === "regions" ? ats.map((i) => scaleFor(i)) : [])) * most;
     if (!roomFor(largestW * most, largestH * most, drawnAt)) {
-      return `That comes to ${largestW * most} × ${largestH * most}, more than there is memory left to draw at once with this document open. Make it smaller (a long edge, or a lower scale)${
+      return `That comes to ${(largestW * most).toLocaleString()} × ${(largestH * most).toLocaleString()}, more than there is memory left to draw at once with this document open. Make it smaller (a long edge, or a lower scale)${
         set ? ", or export one size at a time" : ""
       }.`;
     }
@@ -1002,10 +1002,10 @@ export function ExportDialog({
             {!spec.scales
               ? "as drawn"
               : set
-                ? `${outW} × ${outH} px, ×2, ×3`
+                ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, ×2, ×3`
                 : area === "regions"
-                  ? `${outW} × ${outH} px, and each other region's own`
-                  : `${outW} × ${outH} px${capped ? ` — as large as it goes, ${+scale.toFixed(2)} times the page` : ""}`}
+                  ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, and each other region's own`
+                  : `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px${capped ? ` — as large as it goes, ${+scale.toFixed(2)} times the page` : ""}`}
           </span>
         </div>
 

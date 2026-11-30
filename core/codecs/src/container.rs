@@ -27,7 +27,7 @@ pub enum ContainerError {
     Io(#[from] std::io::Error),
     #[error("manifest error: {0}")]
     Manifest(#[from] serde_json::Error),
-    #[error("unsupported format version {found} (this build reads up to {supported})")]
+    #[error("made by a newer version of the editor (its format is {found}; this one reads up to {supported}): open it in that version, or update this one")]
     UnsupportedVersion { found: u32, supported: u32 },
     #[error("{}", bad_canvas(*width, *height))]
     BadCanvas { width: u32, height: u32 },
@@ -395,9 +395,18 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
             .map(|(written, _)| written.clone())
             .unwrap_or_else(|| wanted.to_string())
     };
+    // Read no further than any document's could be: a manifest of four
+    // kilobytes that inflated to gigabytes was read to its end first.
+    const MANIFEST_MOST: u64 = 512 << 20;
     let mut manifest_json = String::new();
     zip.by_name(&named(MANIFEST_PATH))?
+        .take(MANIFEST_MOST + 1)
         .read_to_string(&mut manifest_json)?;
+    if manifest_json.len() as u64 > MANIFEST_MOST {
+        return Err(ContainerError::Io(std::io::Error::other(
+            "its manifest is past what any document's could be",
+        )));
+    }
     // A manifest saved by a text editor that begins it with a byte-order
     // mark was refused as damaged.
     let value: serde_json::Value =
@@ -474,14 +483,25 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // One that cannot be read is left out, as a picture's is: the
         // layer keeps its development and says its raw file is missing.
         // A flipped bit in a 40-megabyte raw refused the whole document.
-        let mut bytes = Vec::new();
-        let Ok(mut entry) = zip.by_name(written) else {
-            continue;
-        };
-        if entry.read_to_end(&mut bytes).is_err() {
+        // And one the document does not name is not read at all, nor one
+        // past any camera's file: an entry that inflated to gigabytes
+        // was read to its end before its bytes were found not to match.
+        const ORIGINAL_MOST: u64 = 1 << 30;
+        if !doc.originals().any(|(named, _)| named == id) {
             continue;
         }
-        drop(entry);
+        let mut bytes = Vec::new();
+        let Ok(entry) = zip.by_name(written) else {
+            continue;
+        };
+        if entry
+            .take(ORIGINAL_MOST + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > ORIGINAL_MOST
+        {
+            continue;
+        }
         // Kept only when they are the bytes the manifest names: a file
         // that has been tampered with is not developed from.
         doc.restore_original_bytes(id, bytes);
@@ -523,12 +543,18 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         doc.restore_resource_bytes(&id, img.rgba8);
     }
     let mut lost = Vec::new();
-    if let Ok(mut entry) = zip.by_name(&named(CMYK_PROFILE_PATH)) {
+    if let Ok(entry) = zip.by_name(&named(CMYK_PROFILE_PATH)) {
         let mut icc = Vec::new();
+        // No press profile is near this; one that inflates past it is
+        // not one, and is not read to its end.
+        let mut entry = entry.take(chitrakar_color::cms::PROFILE_MOST as u64 + 1);
         // Best effort: a profile that cannot be read, or no longer
         // parses, is dropped rather than the document — and said, since
         // the next save goes without it.
-        if entry.read_to_end(&mut icc).is_err() || doc.set_cmyk_profile(icc).is_err() {
+        if entry.read_to_end(&mut icc).is_err()
+            || icc.len() > chitrakar_color::cms::PROFILE_MOST
+            || doc.set_cmyk_profile(icc).is_err()
+        {
             lost.push(
                 "its press profile could not be read and is left out; load it again with Load press profile…"
                     .to_string(),
@@ -543,7 +569,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // original is.
         // No face is larger than this; an entry that inflates past it is
         // not one, and is not read to its end.
-        const FACE_MOST: u64 = 64 << 20;
+        const FACE_MOST: u64 = chitrakar_render::text::FACE_MOST as u64;
         let read = zip.by_name(&named(&font.file)).ok().and_then(|entry| {
             let mut bytes = Vec::new();
             entry

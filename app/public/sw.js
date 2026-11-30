@@ -94,6 +94,28 @@ async function answer(req) {
     if (got.ok) await keepIt(cache, req, got.clone());
     return got;
   }
+  // The page itself, kept, answers if the network has not within a few
+  // seconds: a connection that stalled rather than failed showed nothing
+  // for minutes, where offline the kept page opened at once. The fetch
+  // goes on, and keeps what it brings for the next visit.
+  if (req.mode === "navigate") {
+    const kept =
+      (await cache.match(req, { ignoreSearch: true })) ?? (await cache.match(new URL("./", self.location.href).href));
+    if (kept) {
+      const fresh = fromNetwork(cache, req);
+      fresh.catch(() => {});
+      const late = new Promise((done) => setTimeout(() => done(null), PAGE_WAIT_MS));
+      const first = await Promise.race([fresh.catch(() => null), late]);
+      return first ?? kept;
+    }
+  }
+  return fromNetwork(cache, req);
+}
+
+/** How long the page waits on the network before the kept page answers. */
+const PAGE_WAIT_MS = 4000;
+
+async function fromNetwork(cache, req) {
   try {
     const got = await fetch(req);
     if (got.ok) await keepIt(cache, req, got.clone());
@@ -133,7 +155,13 @@ self.addEventListener("message", (e) => {
       // build had kept, and the editor opened blank offline. A page that
       // does not say when it was opened (an older build's) prunes nothing.
       const since = typeof e.data?.since === "number" ? e.data.since : -Infinity;
-      for (const req of await cache.keys()) {
+      // And nothing while another window is open: it may be of the last
+      // build, still asking for its readers by their old names, and a PDF
+      // dropped on it after an update could not be opened, online or off.
+      // Pruned on a later visit, with the window alone.
+      const windows = await self.clients.matchAll({ type: "window" });
+      const alone = windows.length <= 1;
+      for (const req of alone ? await cache.keys() : []) {
         if (!named(req.url) || stays(req.url)) continue;
         const kept = Number((await cache.match(req))?.headers.get("X-Kept-At") ?? 0);
         if (kept < since) await cache.delete(req);

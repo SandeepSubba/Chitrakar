@@ -4,6 +4,7 @@
  * sprite sheet so the bundle stays a single file and nothing loads late. */
 
 export type IconName =
+  | "keyboard"
   | "palette"
   | "move"
   | "hand"
@@ -718,6 +719,14 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M15.5 5.5h-11v11" />
     </>
   ),
+  // A keyboard: what the Keys page of Preferences is about, where the
+  // Text tool's "T" was taken for the Text tool.
+  keyboard: (
+    <>
+      <rect x="2.5" y="6.5" width="19" height="11" rx="2" />
+      <path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M6 13.5h.01M18 13.5h.01M9 14h6" />
+    </>
+  ),
   trash: (
     <>
       <path d="M4.5 7h15" />
@@ -735,6 +744,8 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       className="icon"
       width={size}
       height={size}
+      // Grown with the interface's size (`--ui-scale`, styles.css).
+      style={{ "--icon": `${size}px` } as React.CSSProperties}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"

@@ -2038,6 +2038,29 @@ assert(
   (await page.locator(".panel ul li", { hasText: "Path" }).count()) === 2,
   "and the newest step brings them all back",
 );
+// The arrows on a step go through the list: they nudged the picked layer,
+// a step of its own, and the undone steps below were thrown away.
+{
+  await page.locator(".panel ul li", { hasText: "Path" }).first().click();
+  const steps = page.locator(".history li:not(.history-start):not(.history-more) button");
+  const n = await steps.count();
+  await steps.nth(n - 2).click();
+  await page.waitForTimeout(250);
+  const futures = await page.locator(".history li.future").count();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(250);
+  assert(
+    (await page.locator(".history li.future").count()) === futures && futures >= 1,
+    "arrows in the history nudge nothing and keep the undone steps",
+  );
+  assert(
+    await page.evaluate(() => document.activeElement?.textContent === document.querySelectorAll(".history li:not(.history-start):not(.history-more) button")[document.querySelectorAll(".history li:not(.history-start):not(.history-more) button").length - 3]?.textContent),
+    "and the up arrow went to the step above",
+  );
+  await page.locator(".history button").last().click();
+  await page.waitForTimeout(250);
+}
 
 // 8t. Anchor editing: drag the triangle's apex; one undo reverts it.
 await page.locator(".panel ul li", { hasText: "Path" }).nth(1).click(); // triangle
@@ -10097,6 +10120,12 @@ assert(
   await toggle.click();
   await page.waitForTimeout(300);
   assert(!(await panel.isVisible()), "and the button puts them away again");
+  // And Escape, as it puts away everything else laid over the page.
+  await toggle.click();
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+  assert(!(await panel.isVisible()), "Escape puts the layers away");
 
   // A phone: the tool rail goes along the bottom, where a thumb is.
   await page.setViewportSize({ width: 390, height: 844 });
@@ -12843,6 +12872,51 @@ assert(
   await page.waitForTimeout(300);
   assert((await page.locator(".ants").count()) === 0, "the colour pick is let go of");
 
+  // A download that does not come can be stopped: a stalled connection
+  // held the window at its percentage with nothing in it to press.
+  await page.route(MODEL_URL, () => {});
+  lastDialog = "";
+  await page.click('button[aria-label="Select subject"]');
+  await offer.waitFor();
+  await offer.locator("button.primary").click();
+  await page.waitForTimeout(400);
+  assert((await offer.locator("progress").count()) === 1, "the download is under way");
+  await offer.locator('button:text-is("Cancel")').click();
+  await page.waitForTimeout(500);
+  assert(
+    (await offer.count()) === 0 && lastDialog === "" && (await page.locator(".ants").count()) === 0,
+    `Cancel stops it, and nothing is picked or said (${lastDialog})`,
+  );
+  // Begun in Preferences, it is still there when they open again, and is
+  // not begun a second time beside the first.
+  let asked = 0;
+  await page.unroute(MODEL_URL);
+  await page.route(MODEL_URL, () => {
+    asked++;
+  });
+  await page.keyboard.press("Control+Comma");
+  await page.waitForSelector('[role=dialog][aria-label="Preferences"]');
+  await page.click('.prefs-rail button[aria-label="Selection"]');
+  await page.waitForTimeout(300);
+  await prefsWin.locator('button:text-is("Download (176 MB)")').click();
+  await page.waitForTimeout(300);
+  await page.click('.modal-actions .primary:text-is("Done")');
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+Comma");
+  await page.waitForSelector('[role=dialog][aria-label="Preferences"]');
+  await page.click('.prefs-rail button[aria-label="Selection"]');
+  await page.waitForTimeout(300);
+  assert(
+    (await prefsWin.locator("progress").count()) === 1 && asked === 1,
+    `a download left running shows again, and once (${asked} asked)`,
+  );
+  await prefsWin.locator('button:text-is("Stop")').click();
+  await page.waitForTimeout(400);
+  assert((await prefsWin.textContent()).includes("Download (176 MB)"), "and Stop stops it");
+  await page.click('.modal-actions .primary:text-is("Done")');
+  await page.waitForTimeout(200);
+  await page.unroute(MODEL_URL);
+
   // A model kept: asked without being offered, and answered by it.
   await page.evaluate(
     async ([url, b64]) => {
@@ -13752,7 +13826,7 @@ assert(
   const down = Math.sqrt(100_000_000 / (30000 * 5000));
   const [mw, mh] = [Math.floor(30000 * down), Math.floor(5000 * down)];
   assert(
-    said.includes("100 megapixels") && said.includes(`${mw} \u00d7 ${mh}`),
+    said.includes("100 megapixels") && said.includes(`${mw.toLocaleString("en-US")} \u00d7 ${mh.toLocaleString("en-US")}`),
     `saying what will be made instead (${said})`,
   );
   // The millimetre reading under the resolution describes the document
@@ -14702,6 +14776,33 @@ assert(
   const swatches = await pp.locator(".toolbar .palette .swatch").evaluateAll((all) => new Set(all.map((s) => Math.round(s.getBoundingClientRect().y))).size);
   assert(swatches <= 1, `the palette lies in a row (${swatches} rows)`);
   await phone.close();
+}
+
+// 11i0. A setting this build does not know — a newer version's, stored
+// beside these — is carried through when this build writes its own: it
+// was erased the moment a tab of this version wrote, and every tab
+// writes when another changes a setting.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  await ctx.addInitScript(() => {
+    if (!sessionStorage.getItem("seeded")) {
+      sessionStorage.setItem("seeded", "1");
+      localStorage.setItem("chitrakar:prefs", JSON.stringify({ futureField: { x: 1 }, paintWidth: 77 }));
+    }
+  });
+  const fp = await ctx.newPage();
+  await fp.goto("http://localhost:8123/");
+  await fp.waitForSelector("#engine-canvas");
+  await fp.waitForTimeout(600);
+  await fp.reload();
+  await fp.waitForSelector("#engine-canvas");
+  await fp.waitForTimeout(600);
+  const stored = await fp.evaluate(() => JSON.parse(localStorage.getItem("chitrakar:prefs") ?? "{}"));
+  assert(
+    stored.futureField?.x === 1 && stored.paintWidth === 77,
+    `a setting this build does not know is kept beside its own (${JSON.stringify(stored).slice(0, 120)})`,
+  );
+  await ctx.close();
 }
 
 // 11i. One finger on a tablet: it draws, as a mouse does, until a pen
@@ -17090,7 +17191,13 @@ assert(
 {
   await newDocument(400, 300, "rgb");
   await page.keyboard.press("Escape");
-  const b = await page.locator("#engine-page").boundingBox();
+  // A draft offered after the reload a few blocks back comes in over the
+  // page when it is looked for, and moves the page down under the
+  // pointer: put away first, and the page measured again before it is
+  // clicked.
+  const offer = page.locator('button:text-is("Discard")');
+  if (await offer.count()) await offer.first().click();
+  let b = await page.locator("#engine-page").boundingBox();
   const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
   await pickTool("Brush");
   await page.locator('input[aria-label="Brush width"]').fill("6");
@@ -17131,6 +17238,7 @@ assert(
   // Pick it and double-click on the outline, midway along a segment where
   // the curve is furthest from the straight line between two anchors.
   await pickTool("Move");
+  b = await page.locator("#engine-page").boundingBox();
   await page.mouse.click(...at(...along[0]));
   await page.waitForTimeout(250);
   const anchorsBefore = await page.locator(".anchor").count();
@@ -17773,7 +17881,7 @@ assert(
   // what it comes to in pixels.
   await page.click('.export-scales .preset:text-is("2\u00d7")');
   assert(
-    (await page.textContent('[aria-label="Scale"] .hint')).includes("1280"),
+    (await page.textContent('[aria-label="Scale"] .hint')).includes("1,280"),
     "twice across is said in pixels before it is made",
   );
   const twoPng = await weight();
@@ -17817,7 +17925,7 @@ assert(
   await page.waitForTimeout(200);
   assert(
     (await longBox.inputValue()) === "1024" &&
-      (await page.textContent('[aria-label="Scale"] .hint')).includes("1024 \u00d7 768"),
+      (await page.textContent('[aria-label="Scale"] .hint')).includes("1,024 \u00d7 768"),
     `a long edge typed a key at a time is the number typed (${await longBox.inputValue()})`,
   );
   // Further than the engine scales a page (sixteen times), the window
@@ -17829,7 +17937,8 @@ assert(
   // Sixteen times, or less where the engine's memory will not draw that
   // much at once (the browser gives it 4 GB, less what the page holds):
   // either way the size it will really write, in the page's proportions.
-  const [, capW, capH] = (capHint.match(/(\d+) \u00d7 (\d+)/) ?? []).map(Number);
+  // Written with its thousands grouped, as every size the editor says is.
+  const [, capW, capH] = (capHint.replace(/,/g, "").match(/(\d+) \u00d7 (\d+)/) ?? []).map(Number);
   assert(
     capW <= 10240 && capW >= 4000 && Math.abs(capW / capH - 4 / 3) < 0.01 && capHint.includes("as large as it goes"),
     `a long edge past sixteen times the page says what it comes to (${capHint})`,
@@ -20854,6 +20963,17 @@ assert(
   };
   await pickTool("Crop");
   await page.locator('select[aria-label="Crop ratio"]').selectOption("Free");
+  // Another tool taken up by its key in the middle of the drag: the drag
+  // drew its frame again and kept it, with the move tool in hand.
+  await page.mouse.move(...at(100, 100));
+  await page.mouse.down();
+  await page.mouse.move(...at(200, 200), { steps: 4 });
+  await page.keyboard.press("v");
+  await page.mouse.move(...at(300, 260), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  assert((await page.locator(".crop-frame").count()) === 0, "a tool taken mid-drag lets the crop frame go");
+  await pickTool("Crop");
   await dragDoc(100, 100, 400, 300);
   assert((await page.locator(".crop-handle").count()) === 8, "a kept frame has eight handles");
   assert(await page.locator('button.tool-commit[title^="Crop to the frame"]').isVisible(), "and the bar offers to take it");
@@ -20911,6 +21031,28 @@ assert(
   await dragDoc(100, 100, 300, 300);
   await pickTool("Move");
   assert((await page.locator(".crop-frame").count()) === 0, "putting the crop tool down lets its frame go");
+  // On a window shorter than the rail, a tool picked by its key is in
+  // sight on it: what Crop brings in at the rail's end scrolled it, and
+  // Move, picked next, was pressed above its top.
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await page.waitForTimeout(300);
+  await page.mouse.click(...at(400, 300));
+  for (const key of ["c", "v", "m", "v"]) {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(150);
+    const seen = await page.evaluate(() => {
+      const rail = document.querySelector(".toolbar");
+      const on = [...rail.querySelectorAll('.tool[aria-pressed="true"]')].find((el) => !el.closest(".tool-flyout"));
+      if (!on) return "none";
+      const r = on.getBoundingClientRect();
+      const box = rail.getBoundingClientRect();
+      return r.top >= box.top - 1 && r.bottom <= box.bottom + 1 ? "seen" : `${r.top}..${r.bottom} in ${box.top}..${box.bottom}`;
+    });
+    assert(seen === "seen", `the tool "${key}" picks is in sight on the rail (${seen})`);
+  }
+  await page.setViewportSize(size);
+  await page.waitForTimeout(300);
 }
 
 // 9cs. Gradient masks — Lightroom's graduated and radial filters, which

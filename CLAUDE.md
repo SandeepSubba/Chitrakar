@@ -189,7 +189,9 @@ In a browser the built page is an installable app:
 service worker, `app/public/sw.js`, registered by `src/offline.ts` only
 in a production build outside the shell. It keeps what a visit loads
 so the editor opens offline — content-named `assets/` cache-first,
-everything else network-first — and takes shares posted to
+everything else network-first, the page itself falling back to its kept
+copy after four seconds; nothing is pruned while a second window is
+open, since it may be the last build's — and takes shares posted to
 `share-target`, opening the page with `?shared` (`takeShared`). Drops,
 shares and launches all go through `takeFiles` in App.tsx. Smoke
 11e–11g; the suite's main page runs under the worker too.
@@ -253,7 +255,10 @@ Styles (`Document::styles`, `Command::SetStyles`, a `KeptStyle` holding
 a `Look`) are the palette's shape for a whole look — fill, stroke,
 gradient, effects, opacity, blend, and how text is set when taken off
 text — kept by name and given to layers by name through
-`Session::apply_style`. A layer given one follows it (`Node::style`,
+`Session::apply_style`; each has an identity of its own (`KeptStyle::id`),
+kept when it is kept again in place, new when a name is kept anew, which
+is how a layer copied while following a style is told whether to follow
+it when pasted. A layer given one follows it (`Node::style`,
 `Command::SetStyleLink`): keeping the style again under the same name
 gives its new look to every follower in the same step, forgetting it
 lets them go with their look, and the panel's Detach lets one go. A style keeps its colours *flat*

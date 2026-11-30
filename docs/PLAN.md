@@ -196,6 +196,10 @@ without reading anything else.*
      magnified in blocks, a clipped run spilling out of its base in a
      PSD, Ctrl+S held saving seven files, a keyboard's Delete on a
      child row taking its group.
+     The sixty-first: a font bomb let in by a collection, a see-through
+     base shown twice in a PSD, a newer build's settings erased by an
+     older tab, a stalled model download with no way out, a frame past
+     the trim bleeding white.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13124,6 +13128,97 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-first audit (November 2026).** Its check of round 60: the
+  check on a face's glyphs could be got round three ways — a face inside
+  a collection (.ttc), a face listing its glyph table twice with a
+  harmless one first, and a glyph of more than 1024 pieces — and the
+  engine stopped at the first letter (every face of a collection is
+  checked, a face listing one of its tables twice is refused, and
+  pieces are counted to the end); a clipped adjustment's PSD picture
+  over a see-through base showed the base twice (over a base with any
+  see-through pixel the run is written as before, the stamp in the
+  run's place); a style forgotten and the forgetting undone, or kept,
+  undone and another kept under its name, was told apart by a count of
+  forgettings that undo never took back (each kept style has an
+  identity of its own in the document, `KeptStyle::id`, which undo
+  brings back with it); the arrows after a jump in the History list
+  nudged the picked layers and threw the undone steps away (they go
+  through the list); Ungroup with one of several groups refusing
+  dissolved the others and left the panel showing them (each refused
+  one is said and stays, the rest dissolved in one step); Select all
+  over thirty thousand layers was no faster, three lookups searching
+  every layer for each picked one (by id); the SVG style-sheet refusal
+  refused a sprite of many small sheets that read in a tenth of a
+  second (each sheet counted on its own, and the sorting after each
+  counted too); a smooth image mask doubled a 24-megapixel export's
+  time (its curve looked up); a .chitra whose raw original, press
+  profile or manifest inflated to gigabytes was read to its end (each
+  held to what it could be: 1 GB, 64 MB, 512 MB; a face or profile
+  past what reopens is refused when added); a drop of several files
+  counted the unreadable among the pictures not placed; a key held in a
+  field typed once when its letter was given to a menu row; sizes in
+  refusals were half in the reader's digits; an SVG whose pictures were
+  WebP, GIF or linked said "nothing to draw" with no reason (said, each
+  kind); a live copy pasted where its original was only locked or given
+  a style was refused. Limits: one picture used twice through `<use>`
+  is counted as two not read.
+  Its editing pass, print production: a frame reaching a little past
+  the page's edge bled less than one on it, a white band in the bleed
+  (taken to the bleed's edge from wherever it reaches); the soft proof
+  and gamut warning proofed a see-through pixel on a bare page as its
+  own colour, not over paper (over white, as the press lays it down);
+  aligning one layer in a turned frame used the box round the frame,
+  and top or bottom left most of it clipped away (to the frame's own
+  sides). Limits: a frame inside a group does not bleed; typing W on a
+  turned layer shears it, X Y W and H reading the page's box; paper
+  white separates to a trace of ink through moxcms with some profiles;
+  a picture's own resolution is not read on placing and nothing says a
+  picture's effective resolution; a stroke, text and palette entries
+  have no ink sliders of their own; there is no overprint; stroke
+  width, the grid and the effects' fields are in pixels whatever the
+  units; the size lock is on to begin with; an emptied Bleed field
+  shows "05" on its way to 5.
+  Its files pass, files and settings across versions: a build read its
+  preferences back field by field and wrote them over the stored ones,
+  so an older tab open beside a newer erased every setting it did not
+  know (kept as they were); text in a face neither the machine nor the
+  file has opened without a word and the Font box named the bundled
+  face (said on opening, and the box names it, missing); a file of a
+  newer format was refused in the reader's own words (said as made by
+  a newer version). Limits: the format's version has not moved since
+  September, so an older build drops what it does not know without a
+  word, and so does this one with a newer file's fields; a draft
+  restored by a build from before drafts were in pieces comes back
+  without its pictures, and a tab from before draft slots writes over
+  this one's; a raw developed in an older build and developed again
+  differs by up to six levels; masks drawn larger than themselves,
+  grain and brush edges draw differently from older builds, as meant.
+  Its interface pass — a low-vision person, a teacher on a projector,
+  someone working offline in the installed app: a subject-model download
+  that stalled held its window for good, nothing in it pressable (Cancel
+  and Escape stop it, and a download that brings nothing for thirty
+  seconds is given up); one begun in Preferences was lost when it closed
+  and begun again beside itself (one download, shown again and joined,
+  with Stop); on a connection that stalled rather than failed, the
+  installed app showed nothing for minutes (the kept page answers after
+  four seconds); a window of the last build lost its PDF reader to the
+  new build's pruning, and was told to connect to the internet (nothing
+  is pruned while another window is open, and the words say an update);
+  a tool key pressed during a crop drag left a dead frame on the page
+  (the drag lets it go); a tool picked by its key could be pressed out
+  of sight on the rail (scrolled into it); the browser's zoom keys and
+  Ctrl+wheel were dead over a window (the browser's there); Interface
+  size grew the text and not the icons or the grabs on the canvas
+  (both, by `--ui-scale`); in forced colours the panel edge's focus and
+  Export's checkerboard went (outlined, and kept); a system's files
+  opened beside a document were told to be "dropped again"; Escape did
+  not put away the layers sheet in a narrow window; the Keys page wore
+  the Text tool's icon. Limits: the zoom keys over the canvas zoom the
+  picture, and Interface size stops at 125%; Preferences at 400% leaves
+  its settings a slit between its fixed title and footer; a failed
+  download starts again from nothing; the keys sheet's text is small
+  on a projector; text-spacing overrides spill "+ Adjust" and Comps'
+  "+".
   **A sixtieth audit (November 2026).** Its check of round 59: a
   keyboard's Delete on a row reached inside a picked group took the
   whole group (a row is its Delete's only when the focus arrived on it

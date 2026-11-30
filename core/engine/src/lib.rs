@@ -133,13 +133,12 @@ struct Clipboard {
     /// other layer, and a copy is only taken to follow the one there
     /// that is this one (a document saved and opened again).
     followed: std::collections::HashMap<NodeId, String>,
-    /// Every style a copied layer followed, by name, with how many times
-    /// that name had been forgotten when it was copied
-    /// (`Session::styles_forgotten`): pasted back, a layer follows the
-    /// style under that name only if it is still the same style — kept
-    /// again in place, brought up to date, it is; forgotten and another
-    /// kept under its name (the panel names them alike) it is not, and
-    /// the pasted layer was restyled by a look it never had.
+    /// Every style a copied layer followed, by name, with which style it
+    /// was (`KeptStyle::id`): pasted back, a layer follows the style under
+    /// that name only if it is still the same style — kept again in place,
+    /// brought up to date, it is; forgotten (or its keeping undone) and
+    /// another kept under its name (the panel names them alike) it is
+    /// not, and the pasted layer was restyled by a look it never had.
     styles: std::collections::HashMap<String, u64>,
 }
 
@@ -785,12 +784,9 @@ pub struct Session {
     /// the first picture placed on it is placed, not opened in its place
     /// at its own size, as it is on the page the editor starts with.
     page_kept: bool,
-    /// How many times each style name has been forgotten in this
-    /// session: a layer copied while following a name follows it again
-    /// when pasted only if the style under it is the one it followed —
-    /// kept again in place (its look brought up to date), not forgotten
-    /// and another kept under the name.
-    styles_forgotten: std::collections::HashMap<String, u64>,
+    /// How many styles this session has kept, which a new style's
+    /// identity is worked out from (`KeptStyle::id`).
+    styles_kept: u64,
     cache: Option<Surface>,
     /// Reused scratch surface for padded region renders under filters.
     scratch: Option<Surface>,
@@ -972,7 +968,7 @@ impl Session {
             redo: Vec::new(),
             cleared_redo: None,
             page_kept: false,
-            styles_forgotten: Default::default(),
+            styles_kept: 0,
             cache: None,
             scratch: None,
             stale: None,
@@ -6852,15 +6848,11 @@ impl Session {
         })
     }
 
-    /// Each style a copied layer follows, by name, with how many times
-    /// that name had been forgotten.
+    /// Each style a copied layer follows, by name, with which it is.
     fn collect_styles(&self, clip: &ClipNode, out: &mut std::collections::HashMap<String, u64>) {
         if let Some(name) = &clip.node.style {
-            if self.doc.styles().iter().any(|k| &k.name == name) {
-                out.insert(
-                    name.clone(),
-                    self.styles_forgotten.get(name).copied().unwrap_or(0),
-                );
+            if let Some(kept) = self.doc.styles().iter().find(|k| &k.name == name) {
+                out.insert(name.clone(), kept.id);
             }
         }
         for child in &clip.children {
@@ -6901,7 +6893,16 @@ impl Session {
             // The whole layer — where it stands, whether it shows, how —
             // not its kind alone: a group of the same kinds of layer laid
             // out otherwise was taken for the one copied.
-            out.push_str(&serde_json::to_string(node).unwrap_or_default());
+            // But not what leaves its drawing alone: locked, or given a
+            // style by name, the layer a copy followed is the same layer,
+            // and a copy pasted back into the document it came from after
+            // that was refused as having lost what it follows.
+            let mut seen = serde_json::to_value(node).unwrap_or_default();
+            if let Some(fields) = seen.as_object_mut() {
+                fields.remove("locked");
+                fields.remove("style");
+            }
+            out.push_str(&seen.to_string());
             out.push('\n');
             if depth < chitrakar_doc::MAX_DEPTH {
                 if let Ok(children) = self.doc.children_of(at) {
@@ -7056,15 +7057,16 @@ impl Session {
         // another kept under its name follows nothing: that is another
         // look (`Clipboard::styles`).
         let foreign = clip.from != self.origin;
-        let kept: std::collections::HashSet<&str> =
-            self.doc.styles().iter().map(|s| s.name.as_str()).collect();
+        let kept: std::collections::HashMap<&str, u64> = self
+            .doc
+            .styles()
+            .iter()
+            .map(|s| (s.name.as_str(), s.id))
+            .collect();
         for cmd in &mut cmds {
             if let Command::AddNode { node, .. } = cmd {
                 if node.style.as_deref().is_some_and(|s| {
-                    foreign
-                        || !kept.contains(s)
-                        || clip.styles.get(s).copied()
-                            != Some(self.styles_forgotten.get(s).copied().unwrap_or(0))
+                    foreign || !kept.contains_key(s) || clip.styles.get(s) != kept.get(s)
                 }) {
                     node.style = None;
                 }
@@ -7280,6 +7282,44 @@ impl Session {
         page
     }
 
+    /// The page-space move that lines a layer up with a side or the middle
+    /// of the turned frame it sits in, worked out in the frame's own axes;
+    /// `None` when it is in no frame, or one standing upright.
+    fn aligned_in_turned_frame(&self, id: NodeId, mode: &str) -> Option<[f32; 2]> {
+        let mut at = self.doc.parent_of(id);
+        let frame = loop {
+            let up = at?;
+            if let Ok(NodeKind::Artboard { width, height, .. }) = self.doc.node(up).map(|n| &n.kind)
+            {
+                break (up, *width, *height);
+            }
+            at = self.doc.parent_of(up);
+        };
+        let (fid, fw, fh) = frame;
+        let placed = chitrakar_render::ancestor_space(&self.doc, fid)
+            .compose(self.doc.node(fid).ok()?.transform);
+        if placed.b.abs() < 1e-6 && placed.c.abs() < 1e-6 {
+            return None;
+        }
+        let into = chitrakar_render::invert(placed)?
+            .compose(chitrakar_render::ancestor_space(&self.doc, id));
+        let Bounds::Rect(x0, y0, x1, y1) =
+            chitrakar_render::node_visual_bounds_in(&self.doc, id, into).ok()?
+        else {
+            return None;
+        };
+        let (dx, dy) = match mode {
+            "left" => (-x0, 0.0),
+            "right" => (fw - x1, 0.0),
+            "center-h" => ((fw - x0 - x1) / 2.0, 0.0),
+            "top" => (0.0, -y0),
+            "bottom" => (0.0, fh - y1),
+            "middle-v" => (0.0, (fh - y0 - y1) / 2.0),
+            _ => return None,
+        };
+        Some([placed.a * dx + placed.c * dy, placed.b * dx + placed.d * dy])
+    }
+
     pub fn align_nodes(&mut self, ids: &[NodeId], mode: &str) -> Result<(), EngineError> {
         self.align_nodes_to(ids, mode, AlignTo::Selection)
     }
@@ -7351,6 +7391,19 @@ impl Session {
         match mode {
             "left" | "center-h" | "right" | "top" | "middle-v" | "bottom" => {
                 for (id, b) in &boxes {
+                    // Lined up with a turned frame's own sides, in its own
+                    // axes: lined up with the upright box round it on the
+                    // page, a box aligned to its top went mostly outside it
+                    // and was cut away.
+                    let to_frame = matches!(to, AlignTo::Page)
+                        || (matches!(to, AlignTo::Selection) && boxes.len() == 1);
+                    if let Some(delta) = to_frame
+                        .then(|| self.aligned_in_turned_frame(*id, mode))
+                        .flatten()
+                    {
+                        deltas.push((*id, delta[0], delta[1]));
+                        continue;
+                    }
                     // Each to its own frame or page, to the key, or to
                     // the box round them all.
                     let union = match to {
@@ -10062,9 +10115,27 @@ impl Session {
             .filter(|f| *f != id)
             .collect();
         let mut cmds = self.look_commands(&look, &others)?;
+        // Kept again in place it is the same style; kept anew, another.
+        let style_id = match styles.iter().find(|s| s.name == name) {
+            Some(had) if had.id != 0 => had.id,
+            _ => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                name.hash(&mut h);
+                serde_json::to_string(&look)
+                    .unwrap_or_default()
+                    .hash(&mut h);
+                self.origin.hash(&mut h);
+                self.styles_kept.hash(&mut h);
+                self.doc.styles().len().hash(&mut h);
+                h.finish().max(1)
+            }
+        };
+        self.styles_kept += 1;
         let kept = chitrakar_doc::KeptStyle {
             name: name.to_string(),
             look,
+            id: style_id,
         };
         match styles.iter_mut().find(|s| s.name == name) {
             Some(had) => *had = kept,
@@ -10131,7 +10202,6 @@ impl Session {
         if styles.len() == self.doc.styles().len() {
             return Err(EngineError::BadCommand(format!("no style called {name}")));
         }
-        *self.styles_forgotten.entry(name.to_string()).or_default() += 1;
         // Its followers keep the look and follow nothing.
         let mut cmds = vec![Command::SetStyles { styles }];
         for id in self.followers_of(name) {
@@ -11478,14 +11548,15 @@ impl Session {
             // hidden, so the file looks as the page does.
             // A hidden one hides nothing: its picture is not shown, and
             // the file was left blank.
-            // (Not under a clipped one: its picture is clipped to the
-            // same base, and outside it what it was made from is all that
-            // shows — as on the page, where it changed nothing there.)
-            if applies
-                && !node.clipped
-                && node.visible
-                && rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255)
-            {
+            // A clipped one's picture is clipped to the same base where
+            // the picture is solid; outside the base what it was made from
+            // is all that shows, as on the page. Over see-through pixels
+            // (a cut-out's soft edge, a faded base) a clipped picture would
+            // show the base twice, so there it is as any other's: over
+            // what it was made from, hidden.
+            let see_through = rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
+            let clip_stamp = applies && node.clipped && !see_through;
+            if applies && node.visible && see_through {
                 note(
                     "under an adjustment over see-through pixels, the layers it was made from are kept hidden",
                     notes,
@@ -11512,7 +11583,7 @@ impl Session {
                 // layer clipped above it is still held to that base:
                 // unclipped, the picture covered the page and the layer
                 // above was held to it, showing past the base.
-                layer.clipped = node.clipped;
+                layer.clipped = clip_stamp;
             }
             layer.visible = node.visible;
             out.push(PsdOutItem::Layer(layer));
@@ -13101,16 +13172,25 @@ impl Session {
         let imported = chitrakar_codecs::import_svg(bytes).map_err(EngineError::BadCommand)?;
         if imported.shapes.is_empty() && imported.images.is_empty() {
             // What it held that could not be read is why, when it is.
-            return Err(EngineError::BadCommand(
-                match imported
+            return Err(EngineError::BadCommand({
+                let why: Vec<&str> = imported
                     .notes
                     .iter()
-                    .find(|n| n.contains("could not be read"))
-                {
-                    Some(why) => format!("the SVG holds nothing else to draw: {why}"),
-                    None => "the SVG holds nothing to draw".into(),
-                },
-            ));
+                    .filter(|n| n.contains("could not be read"))
+                    .map(String::as_str)
+                    .collect();
+                if why.is_empty() {
+                    "the SVG holds nothing to draw".into()
+                } else {
+                    // Its pictures were all it held: said as that,
+                    // every reason, where "nothing else to draw" said
+                    // one and left the rest to be guessed.
+                    format!(
+                        "the SVG holds nothing the editor can draw but pictures, and {}",
+                        why.join("; ")
+                    )
+                }
+            }));
         }
         // The pictures and the soft masks' pixels pooled first, so each
         // has a resource id before any layer names it. Pooling is
@@ -14128,6 +14208,35 @@ impl Session {
         session
             .import_notes
             .extend(std::mem::take(&mut opened.lost));
+        // Text set in a face neither this machine nor the file has is drawn
+        // in the bundled face; said, rather than opening as though nothing
+        // had changed, its Font box showing the bundled face's name.
+        let mut absent: Vec<String> = Vec::new();
+        for (_, node) in session.doc.nodes() {
+            if let NodeKind::Text(spec) = &node.kind {
+                for name in std::iter::once(&spec.font)
+                    .chain(spec.runs.iter().filter_map(|r| r.font.as_ref()))
+                {
+                    if !name.is_empty()
+                        && name != chitrakar_render::text::DEFAULT_FONT
+                        && !has_font(name)
+                        && !absent.contains(name)
+                        && !session
+                            .import_notes
+                            .iter()
+                            .any(|n| n.contains(&format!("\"{name}\"")))
+                    {
+                        absent.push(name.clone());
+                    }
+                }
+            }
+        }
+        absent.sort();
+        for name in absent {
+            session.import_notes.push(format!(
+                "its text in \"{name}\", a face this machine does not have and the file does not carry, is shown in the bundled face"
+            ));
+        }
         if held > 0 {
             session.import_notes.push(format!(
                 "{held} layer effect{} asked for more than can be drawn, and {} held to what can",
@@ -24781,6 +24890,28 @@ mod tests {
         assert!(refused.contains("copy that layer too"), "{refused}");
     }
 
+    /// A live copy pasted into the same document opened again, whose
+    /// original has been locked and given a style since, still has what it
+    /// follows: neither changes how the original is drawn.
+    #[test]
+    fn a_copy_still_follows_an_original_locked_or_styled() {
+        let mut a = Session::new(20, 20, ColorMode::Rgb);
+        let rect = add_rect(&mut a, "r", 10.0, 10.0);
+        let copy = a.make_instance(rect).unwrap();
+        a.copy_node(copy).unwrap();
+        let mut b = Session::load(&a.save().unwrap()).unwrap();
+        b.apply(Command::SetLocked {
+            id: rect,
+            locked: true,
+        })
+        .unwrap();
+        b.keep_style("Style 1", rect).unwrap();
+        assert!(
+            b.paste(None).is_ok(),
+            "locked and styled, it is the same layer"
+        );
+    }
+
     /// A layer pasted into a document without the style it follows
     /// follows nothing there.
     #[test]
@@ -24827,6 +24958,33 @@ mod tests {
         assert_eq!(
             a.document().node(kept).unwrap().style.as_deref(),
             Some("Style 1")
+        );
+
+        // Forgotten and the forgetting undone, it is the same style again.
+        a.copy_node(other).unwrap();
+        a.forget_style("Style 1").unwrap();
+        a.undo().unwrap();
+        let undone = a.paste(None).unwrap()[0];
+        assert_eq!(
+            a.document().node(undone).unwrap().style.as_deref(),
+            Some("Style 1"),
+            "a forgetting undone"
+        );
+
+        // A style whose keeping is undone, and another kept under the
+        // name, is not the one a layer copied before followed.
+        let mut c = Session::new(20, 20, ColorMode::Rgb);
+        let first = add_rect(&mut c, "first", 10.0, 10.0);
+        c.keep_style("Style 1", first).unwrap();
+        c.copy_node(first).unwrap();
+        c.undo().unwrap();
+        let second = add_rect(&mut c, "second", 4.0, 4.0);
+        c.keep_style("Style 1", second).unwrap();
+        let stranger = c.paste(None).unwrap()[0];
+        assert_eq!(
+            c.document().node(stranger).unwrap().style,
+            None,
+            "a keeping undone and another kept"
         );
     }
 
@@ -32564,6 +32722,83 @@ mod tests {
     /// kept but hidden: shown, it would lay its half-strength pixels down
     /// a second time under the picture and the file would look darker
     /// than the page.
+    /// A layer alone in a turned frame lines up with the frame's own
+    /// sides: aligned to its top it sits along the top, wholly inside.
+    /// Lined up with the upright box round the frame on the page, most
+    /// of it went outside and was cut away.
+    #[test]
+    fn a_layer_in_a_turned_frame_aligns_to_the_frames_own_sides() {
+        let mut s = Session::new(400, 400, ColorMode::Rgb);
+        let root = s.document().root();
+        let frame = s.document().peek_next_id();
+        let mut f = Node::artboard("card", 200.0, 120.0, None);
+        let r = 30f32.to_radians();
+        f.transform = Transform {
+            a: r.cos(),
+            b: r.sin(),
+            c: -r.sin(),
+            d: r.cos(),
+            e: 150.0,
+            f: 60.0,
+        };
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(f),
+        })
+        .unwrap();
+        let bx = s.document().peek_next_id();
+        let mut b = *filled_rect("box", 40.0, 30.0);
+        b.transform = Transform::translation(80.0, 45.0);
+        s.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: Box::new(b),
+        })
+        .unwrap();
+        s.align_nodes(&[bx], "top").unwrap();
+        s.align_nodes(&[bx], "left").unwrap();
+        let t = s.document().node(bx).unwrap().transform;
+        assert!(
+            t.e.abs() < 1e-3 && t.f.abs() < 1e-3,
+            "at the frame's corner: {t:?}"
+        );
+    }
+
+    /// Text set in a face neither the machine nor the file has is said
+    /// when the document opens, by the face's name.
+    #[test]
+    fn text_in_a_face_nobody_has_is_said_on_opening() {
+        let mut s = Session::new(100, 40, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "Hello",
+            20.0,
+            AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        spec.font = "Helvetica Neue Nowhere".into();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text("t", spec)),
+        })
+        .unwrap();
+        let opened = Session::load(&s.save().unwrap()).unwrap();
+        assert!(
+            opened
+                .import_notes()
+                .iter()
+                .any(|n| n.contains("\"Helvetica Neue Nowhere\"") && n.contains("does not have")),
+            "{:?}",
+            opened.import_notes()
+        );
+    }
+
     /// A picture with its corners moved, merged on its own, is the
     /// perspective laid into new pixels — a step, a new layer — not
     /// nothing at all because it was already a picture.

@@ -78,7 +78,19 @@ pub fn glyphs_a_reader_may_ask(face_bytes: &[u8], text: &str) -> std::collection
 /// Make a face available under `name` for the rest of the process. The
 /// bytes are kept for good: a registered font is referenced from every
 /// text block that names it, so there is no moment it could be dropped.
+/// No face is larger than this: the biggest families there are, every
+/// script of them in one collection, are well under it. Said here so a
+/// face that can be added is one a saved file can bring back.
+pub const FACE_MOST: usize = 64 << 20;
+
 pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
+    if bytes.len() > FACE_MOST {
+        return Err(format!(
+            "this face is {} MB, past the {} MB a face may be",
+            bytes.len() >> 20,
+            FACE_MOST >> 20
+        ));
+    }
     // The bundled face answers to its own name and to none: a face
     // registered under either would be listed and never drawn.
     if name.trim().is_empty() || name == DEFAULT_FONT {
@@ -140,9 +152,27 @@ const GLYPH_PIECES_MOST: u64 = 4096;
 /// two to the power of the chain's length in outlines — a face changed
 /// in fifty bytes a glyph stopped the engine at its first letter, or
 /// held the page for minutes turning one letter to outlines. A glyph
-/// that is made of itself is refused too. A face with no `glyf` table
-/// (CFF outlines) has no composites to open out.
+/// that is made of itself is refused too, and one made of more pieces
+/// than any letter is. Every face of a collection (.ttc) is asked, and a
+/// face that lists a table it needs twice is refused: the renderer and
+/// this could each have read a different one. A face with no `glyf`
+/// table (CFF outlines) has no composites to open out.
 pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
+    let be32 = |at: usize| -> Option<usize> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    if bytes.starts_with(b"ttcf") {
+        let faces = be32(8)?.min(4096);
+        return (0..faces).find_map(|k| face_composites_past(bytes, be32(12 + k * 4)?));
+    }
+    face_composites_past(bytes, 0)
+}
+
+/// `composites_past_reason` for the one face whose table directory starts
+/// at `dir`.
+fn face_composites_past(bytes: &[u8], dir: usize) -> Option<String> {
     let be16 = |at: usize| -> Option<u16> {
         bytes
             .get(at..at + 2)
@@ -153,11 +183,19 @@ pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
             .get(at..at + 4)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     };
-    // The table directory of the first face in the file.
-    let tables = be16(4)? as usize;
+    let tables = be16(dir + 4)? as usize;
+    let record = |i: usize| dir + 12 + i * 16;
+    for tag in [b"glyf", b"loca", b"head", b"maxp"] {
+        let listed = (0..tables)
+            .filter(|&i| bytes.get(record(i)..record(i) + 4) == Some(&tag[..]))
+            .count();
+        if listed > 1 {
+            return Some("this face lists one of its tables twice".to_string());
+        }
+    }
     let find = |tag: &[u8; 4]| -> Option<(usize, usize)> {
         (0..tables).find_map(|i| {
-            let at = 12 + i * 16;
+            let at = record(i);
             (bytes.get(at..at + 4)? == tag)
                 .then(|| Some((be32(at + 8)? as usize, be32(at + 12)? as usize)))
                 .flatten()
@@ -183,18 +221,22 @@ pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
         };
         (a <= b && b <= glyf_len).then_some((glyf + a, glyf + b))
     };
-    // The glyphs a composite is drawn from, in its own order.
-    let parts = |g: usize| -> Vec<usize> {
+    // The glyphs a composite is drawn from, in its own order; `None` for
+    // one of more pieces than any letter is drawn from.
+    let parts = |g: usize| -> Option<Vec<usize>> {
         let mut out = Vec::new();
         let Some((a, b)) = span(g) else {
-            return out;
+            return Some(out);
         };
         if b - a < 10 || be16(a).is_none_or(|n| (n as i16) >= 0) {
-            return out;
+            return Some(out);
         }
         let mut at = a + 10;
         while let (Some(flags), Some(child)) = (be16(at), be16(at + 2)) {
             out.push(child as usize);
+            if out.len() as u64 > GLYPH_PIECES_MOST {
+                return None;
+            }
             at += 4 + if flags & 0x0001 != 0 { 4 } else { 2 };
             at += if flags & 0x0008 != 0 {
                 2
@@ -205,11 +247,16 @@ pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
             } else {
                 0
             };
-            if flags & 0x0020 == 0 || at >= b || out.len() > 1024 {
+            if flags & 0x0020 == 0 || at >= b {
                 break;
             }
         }
-        out
+        Some(out)
+    };
+    let too_many = || {
+        Some(format!(
+            "a glyph in this face is drawn from more than {GLYPH_PIECES_MOST} pieces, past what is drawn"
+        ))
     };
     // Pieces each glyph opens out to, worked out once each; `None` while
     // a glyph is being worked out, so one reached again is a loop.
@@ -218,16 +265,17 @@ pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
         if pieces[start].is_some() {
             continue;
         }
-        let mut stack: Vec<(usize, Vec<usize>, u64)> = vec![(start, parts(start), 0)];
+        let Some(first) = parts(start) else {
+            return too_many();
+        };
+        let mut stack: Vec<(usize, Vec<usize>, u64)> = vec![(start, first, 0)];
         pieces[start] = Some(None);
         while let Some((g, mut left, sum)) = stack.pop() {
             match left.pop() {
                 None => {
                     let total = if sum == 0 { 1 } else { sum };
                     if total > GLYPH_PIECES_MOST {
-                        return Some(format!(
-                            "a glyph in this face is drawn from more than {GLYPH_PIECES_MOST} pieces, past what is drawn"
-                        ));
+                        return too_many();
                     }
                     pieces[g] = Some(Some(total));
                     if let Some(up) = stack.last_mut() {
@@ -248,9 +296,12 @@ pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
                                 "a glyph in this face is nested past what is drawn".to_string(),
                             );
                         }
+                        let Some(next) = parts(child) else {
+                            return too_many();
+                        };
                         stack.push((g, left, sum));
                         pieces[child] = Some(None);
-                        stack.push((child, parts(child), 0));
+                        stack.push((child, next, 0));
                     }
                 },
             }
@@ -4571,6 +4622,13 @@ mod tests {
 #[cfg(test)]
 mod composite_bombs {
     use super::*;
+
+    /// A face past what a saved file brings back is not added.
+    #[test]
+    fn a_face_past_the_most_is_not_added() {
+        let said = super::register_font("Huge", vec![0; super::FACE_MOST + 1]).unwrap_err();
+        assert!(said.contains("past the"), "{said}");
+    }
 
     /// The bundled face with glyphs `from..=to` each rewritten as a
     /// composite of the next glyph twice: two to the power of the chain's
