@@ -511,10 +511,13 @@ fn sized_in_print(data: &[u8]) -> bool {
     let root = tree.root_element();
     ["width", "height"].iter().any(|name| {
         root.attribute(*name).is_some_and(|v| {
+            // The unit is the letters after the number, all of them: "vmin"
+            // ends in "in" and is no inch.
             let v = v.trim().to_ascii_lowercase();
-            ["mm", "cm", "in", "pt", "pc"]
-                .iter()
-                .any(|unit| v.ends_with(unit))
+            let unit = v.trim_start_matches(|c: char| {
+                c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e')
+            });
+            ["mm", "cm", "in", "pt", "pc"].contains(&unit)
         })
     })
 }
@@ -1349,6 +1352,20 @@ fn past_reason(data: &[u8]) -> Option<String> {
                     plain.push(c);
                 }
                 _ => plain.push(c),
+            }
+        }
+        // And as the reader itself reads them: its own parser asked for the
+        // rules it will match, each counted by the steps down it takes. A
+        // reading of one's own can always be told apart from the reader's —
+        // an apostrophe in an unquoted `url(it's)` hid the rule after it
+        // from the reading above — so the reader's is asked as well.
+        for rule in simplecss::StyleSheet::parse(sheet).rules {
+            let down = format!("{:?}", rule.selector).matches("Descendant").count();
+            if down > 3 && ways(down) > SVG_SELECTOR_WAYS_MOST {
+                return Some(
+                    "a style rule in this file reaches down through its nesting more ways than the editor reads in reason"
+                        .to_string(),
+                );
             }
         }
         let mut selectors_of = Vec::new();
@@ -7328,6 +7345,11 @@ mod tests {
             let hidden = nested(32, 14).replacen(&format!("x{steps}{{fill:red}}"), &sheet, 1);
             assert!(hidden.contains(&sheet));
             assert!(past_reason(hidden.as_bytes()).is_some(), "{sheet}");
+        }
+        // Nor behind an apostrophe the reader does not take for a string.
+        for before in ["a{fill:url(it's)}", "a{fill:f(')}", "a{fill:~'}"] {
+            let hidden = nested(32, 14).replacen("<style>", &format!("<style>{before} "), 1);
+            assert!(past_reason(hidden.as_bytes()).is_some(), "{before}");
         }
         // A comment holding a quote leaves what follows as it was.
         let quoted = nested(20, 8).replacen("<style>", "<style>/* it's */ ", 1);

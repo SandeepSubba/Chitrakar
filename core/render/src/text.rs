@@ -389,74 +389,124 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
         }
         Some((out, data + offset(count)?))
     };
-    // A DICT: each operator with the numbers before it.
-    let dict = |d: &[u8]| -> Vec<(u16, Vec<f64>)> {
-        let (mut out, mut nums, mut i) = (Vec::new(), Vec::new(), 0usize);
+    // A DICT read as the outliner reads one: each operator with its
+    // operands, or `None` for operands one of which cannot be read. Real
+    // numbers are read as numbers — taken for nought, an offset written
+    // as one pointed the count at nothing and the face was let in — and
+    // past 48 operands no more are kept.
+    let dict = |d: &[u8]| -> Vec<(u16, Option<Vec<f64>>)> {
+        let (mut out, mut nums, mut i) = (Vec::new(), Some(Vec::new()), 0usize);
         while i < d.len() {
             let b = d[i];
-            match b {
-                0..=27 => {
-                    let op = if b == 12 {
-                        i += 1;
-                        1200 + d.get(i).copied().unwrap_or(0) as u16
-                    } else {
-                        b as u16
-                    };
+            if b <= 27 || b == 31 || b == 255 {
+                let op = if b == 12 {
                     i += 1;
-                    out.push((op, std::mem::take(&mut nums)));
-                }
+                    match d.get(i) {
+                        Some(&x) => 1200 + x as u16,
+                        None => break,
+                    }
+                } else {
+                    b as u16
+                };
+                i += 1;
+                out.push((op, nums.replace(Vec::new())));
+                continue;
+            }
+            let value: Option<f64> = match b {
                 28 => {
-                    let v = d
-                        .get(i + 1..i + 3)
-                        .map_or(0, |x| i16::from_be_bytes([x[0], x[1]]));
-                    nums.push(v as f64);
+                    let Some(x) = d.get(i + 1..i + 3) else { break };
                     i += 3;
+                    Some(i16::from_be_bytes([x[0], x[1]]) as f64)
                 }
                 29 => {
-                    let v = d
-                        .get(i + 1..i + 5)
-                        .map_or(0, |x| i32::from_be_bytes([x[0], x[1], x[2], x[3]]));
-                    nums.push(v as f64);
+                    let Some(x) = d.get(i + 1..i + 5) else { break };
                     i += 5;
+                    Some(i32::from_be_bytes([x[0], x[1], x[2], x[3]]) as f64)
                 }
                 30 => {
                     i += 1;
-                    while i < d.len() && d[i] & 0x0f != 0x0f && d[i] >> 4 != 0x0f {
+                    let (mut text, mut ok, mut ended) = (String::new(), true, false);
+                    while i < d.len() {
+                        let byte = d[i];
                         i += 1;
+                        for nibble in [byte >> 4, byte & 15] {
+                            if nibble == 15 {
+                                ended = true;
+                                break;
+                            }
+                            match nibble {
+                                0..=9 => text.push((b'0' + nibble) as char),
+                                10 => text.push('.'),
+                                11 => text.push('E'),
+                                12 => text.push_str("E-"),
+                                14 => text.push('-'),
+                                _ => ok = false,
+                            }
+                        }
+                        if ended {
+                            break;
+                        }
                     }
-                    i += 1;
-                    nums.push(0.0);
+                    (ok && ended && text.len() <= 64)
+                        .then(|| text.parse::<f64>().ok())
+                        .flatten()
                 }
                 32..=246 => {
-                    nums.push(b as f64 - 139.0);
                     i += 1;
+                    Some(b as f64 - 139.0)
                 }
                 247..=250 => {
-                    nums.push(
-                        ((b as f64 - 247.0) * 256.0)
-                            + d.get(i + 1).copied().unwrap_or(0) as f64
-                            + 108.0,
-                    );
+                    let Some(&x) = d.get(i + 1) else { break };
                     i += 2;
+                    Some((b as f64 - 247.0) * 256.0 + x as f64 + 108.0)
                 }
-                251..=254 => {
-                    nums.push(
-                        -((b as f64 - 251.0) * 256.0)
-                            - d.get(i + 1).copied().unwrap_or(0) as f64
-                            - 108.0,
-                    );
+                _ => {
+                    let Some(&x) = d.get(i + 1) else { break };
                     i += 2;
+                    Some(-(b as f64 - 251.0) * 256.0 - x as f64 - 108.0)
                 }
-                _ => i += 1,
-            }
+            };
+            nums = match (nums, value) {
+                (Some(mut n), Some(v)) => {
+                    if n.len() < 48 {
+                        n.push(v);
+                    }
+                    Some(n)
+                }
+                _ => None,
+            };
         }
         out
     };
-    let get = |d: &[(u16, Vec<f64>)], op: u16| -> Option<Vec<f64>> {
+    type Dict = [(u16, Option<Vec<f64>>)];
+    // An operator's operands as the outliner takes them, where it is said
+    // more than once: the last, in the top DICT and a CFF Private alike.
+    let last = |d: &Dict, op: u16| -> Option<Option<Vec<f64>>> {
+        d.iter()
+            .rev()
+            .find(|(o, _)| *o == op)
+            .map(|(_, n)| n.clone())
+    };
+    let first = |d: &Dict, op: u16| -> Option<Option<Vec<f64>>> {
         d.iter().find(|(o, _)| *o == op).map(|(_, n)| n.clone())
     };
-    let at = |v: f64| -> Option<usize> { (v >= 0.0 && v.is_finite()).then_some(v as usize) };
-    // The top DICT, and the global subroutines after it.
+    let offset = |n: &Option<Vec<f64>>| -> Option<usize> {
+        let n = n.as_ref()?;
+        (n.len() == 1)
+            .then(|| usize::try_from(n[0] as i32).ok())
+            .flatten()
+    };
+    let range = |n: &Option<Vec<f64>>| -> Option<(usize, usize)> {
+        let n = n.as_ref()?;
+        if n.len() != 2 {
+            return None;
+        }
+        let len = usize::try_from(n[0] as i32).ok()?;
+        let start = usize::try_from(n[1] as i32).ok()?;
+        Some((start, start.checked_add(len)?))
+    };
+    // The top DICT, and the global subroutines after it. What the outliner
+    // cannot read draws nothing at all, and is let in.
     let hdr = *t.get(2)? as usize;
     let (top, gsubrs) = if cff2 {
         let len = be16(3)?;
@@ -469,78 +519,118 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
         let &(a, b) = tops.first()?;
         (dict(&t[a..b]), index(strings_end, false)?.0)
     };
-    let charstrings = index(at(*get(&top, 17)?.last()?)?, cff2)?.0;
-    // A private DICT's own subroutines.
-    let locals_of = |sizes: &[f64]| -> Vec<(usize, usize)> {
-        let (Some(&size), Some(&off)) = (sizes.first(), sizes.get(1)) else {
-            return Vec::new();
+    // Every CharStrings it says must be read; the last is the one.
+    let mut charstrings_at = None;
+    for (op, n) in &top {
+        if *op == 17 {
+            charstrings_at = Some(offset(n)?);
+        }
+    }
+    let charstrings = index(charstrings_at.filter(|&at| at != 0)?, cff2)?.0;
+    // A Private DICT's own subroutines, at `range`: `None` where the
+    // outliner finds none, and an outer `None` where it reads no glyph.
+    let locals_at =
+        |(start, end): (usize, usize), last_subrs: bool| -> Option<Option<Vec<(usize, usize)>>> {
+            let private = dict(t.get(start..end)?);
+            let subrs = if last_subrs {
+                last(&private, 19)
+            } else {
+                first(&private, 19)
+            };
+            let Some(rel) = subrs.as_ref().and_then(offset) else {
+                return Some(None);
+            };
+            let Some(at) = start.checked_add(rel) else {
+                return Some(None);
+            };
+            Some(Some(index(at, cff2)?.0))
         };
-        let (Some(size), Some(off)) = (at(size), at(off)) else {
-            return Vec::new();
-        };
-        let Some(private) = off.checked_add(size).and_then(|end| t.get(off..end)) else {
-            return Vec::new();
-        };
-        get(&dict(private), 19)
-            .and_then(|n| n.last().copied())
-            .and_then(at)
-            .and_then(|rel| index(off + rel, cff2))
-            .map(|(subrs, _)| subrs)
-            .unwrap_or_default()
-    };
-    // One set of local subroutines, or one for each font DICT of a CID
-    // face, with which glyph reads which. A face is CID-keyed as the
-    // outliner reads it — by its ROS, not by its having an FDArray: a
-    // face that listed an FDArray of empty Privates and no ROS was asked
-    // of no subroutines here and drawn from all of its own there.
-    let cid = cff2 || get(&top, 1230).is_some();
+    // Which set of local subroutines each glyph reads, as the outliner
+    // finds it: a plain CFF face's Private; a CID-keyed one's (it has an
+    // ROS) through its FDSelect, the first range that holds the glyph;
+    // and a CFF2 face's, for every glyph, the first font DICT whose
+    // Private has any — its FDSelect is not read. A glyph the outliner
+    // finds none for has none.
     let mut sets: Vec<Vec<(usize, usize)>> = Vec::new();
-    let mut set_of_glyph: Option<Vec<u16>> = None;
-    if cid {
-        let fd_array = get(&top, 1236)
-            .and_then(|n| n.last().copied())
-            .and_then(at)?;
-        for (a, b) in index(fd_array, cff2)?.0 {
-            let fd = dict(&t[a..b]);
-            sets.push(get(&fd, 18).map(|n| locals_of(&n)).unwrap_or_default());
-        }
-        if let Some(sel) = get(&top, 1237).and_then(|n| n.last().copied()).and_then(at) {
-            let n = charstrings.len();
-            let mut fds = vec![0u16; n];
-            match *t.get(sel)? {
-                0 => {
-                    for (g, fd) in fds.iter_mut().enumerate() {
-                        *fd = *t.get(sel + 1 + g)? as u16;
-                    }
+    let mut set_of_glyph: Option<Vec<usize>> = None;
+    let n = charstrings.len();
+    if cff2 {
+        if let Some(fds) = last(&top, 1236).as_ref().and_then(offset) {
+            for (a, b) in index(fds, true)?.0 {
+                let fd = dict(&t[a..b]);
+                let Some(private) = first(&fd, 18).as_ref().and_then(range) else {
+                    continue;
+                };
+                t.get(private.0..private.1)?;
+                if let Some(subrs) = locals_at(private, false)? {
+                    sets.push(subrs);
+                    break;
                 }
-                3 => {
-                    let ranges = be16(sel + 1)?;
-                    for r in 0..ranges {
-                        let first = be16(sel + 3 + r * 3)?;
-                        let fd = *t.get(sel + 5 + r * 3)? as u16;
-                        let end = be16(sel + 6 + r * 3)?.min(n);
-                        for f in fds.iter_mut().take(end).skip(first) {
-                            *f = fd;
-                        }
-                    }
-                }
-                4 => {
-                    let ranges = be32(sel + 1)?;
-                    for r in 0..ranges.min(t.len() / 6) {
-                        let first = be32(sel + 5 + r * 6)?;
-                        let fd = be16(sel + 9 + r * 6)? as u16;
-                        let end = be32(sel + 11 + r * 6)?.min(n);
-                        for f in fds.iter_mut().take(end).skip(first) {
-                            *f = fd;
-                        }
-                    }
-                }
-                _ => return None,
             }
-            set_of_glyph = Some(fds);
         }
-    } else {
-        sets.push(get(&top, 18).map(|n| locals_of(&n)).unwrap_or_default());
+    } else if last(&top, 1230).is_some() {
+        let charset = last(&top, 15).as_ref().and_then(offset);
+        let fd_array = last(&top, 1236).as_ref().and_then(offset);
+        let fd_select = last(&top, 1237).as_ref().and_then(offset);
+        let (Some(charset), Some(fd_array), Some(sel)) = (charset, fd_array, fd_select) else {
+            return None;
+        };
+        if charset <= 2 {
+            return None;
+        }
+        for (a, b) in index(fd_array, false)?.0 {
+            let fd = dict(&t[a..b]);
+            let subrs = first(&fd, 18)
+                .as_ref()
+                .and_then(range)
+                .and_then(|r| locals_at(r, true).flatten())
+                .unwrap_or_default();
+            sets.push(subrs);
+        }
+        let mut fds = vec![usize::MAX; n];
+        match *t.get(sel)? {
+            0 => {
+                t.get(sel + 1..sel + 1 + n)?;
+                for (g, fd) in fds.iter_mut().enumerate() {
+                    *fd = t[sel + 1 + g] as usize;
+                }
+            }
+            3 => {
+                let ranges = be16(sel + 1).unwrap_or(0);
+                if ranges > 0 {
+                    for (g, fd) in fds.iter_mut().enumerate() {
+                        // The first range that holds it, as the outliner
+                        // looks: where ranges overlap, the last one won here.
+                        let mut found = usize::MAX;
+                        let Some(mut prev_first) = be16(sel + 3) else {
+                            break;
+                        };
+                        let Some(mut prev_fd) = t.get(sel + 5).map(|&f| f as usize) else {
+                            break;
+                        };
+                        for r in 1..=ranges {
+                            let Some(cur_first) = be16(sel + 3 + r * 3) else {
+                                break;
+                            };
+                            if (prev_first..cur_first).contains(&g) {
+                                found = prev_fd;
+                                break;
+                            }
+                            let Some(&f) = t.get(sel + 5 + r * 3) else {
+                                break;
+                            };
+                            prev_fd = f as usize;
+                            prev_first = cur_first;
+                        }
+                        *fd = found;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        set_of_glyph = Some(fds);
+    } else if let Some(private) = last(&top, 18).as_ref().and_then(range) {
+        sets.push(locals_at(private, true)?.unwrap_or_default());
     }
     // Where an accented letter's two glyphs are (`seac`): its codes read
     // through the standard encoding to names, and the names found in the
@@ -548,12 +638,7 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
     let charset = if cff2 {
         None
     } else {
-        Some(
-            get(&top, 15)
-                .and_then(|n| n.last().copied())
-                .and_then(at)
-                .unwrap_or(0),
-        )
+        Some(last(&top, 15).as_ref().and_then(offset).unwrap_or(0))
     };
     // A number off the outliner's stack as it makes it an integer: a
     // float of single precision cut toward zero, when it is in range.
@@ -616,9 +701,9 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
     // The variation regions each of a CFF2 face's variation data sets
     // has (its `vsindex` picks one), which `blend` reads its deltas by.
     let regions: Vec<Option<u16>> = if cff2 {
-        get(&top, 24)
-            .and_then(|n| n.last().copied())
-            .and_then(at)
+        last(&top, 24)
+            .as_ref()
+            .and_then(offset)
             .map(|off| {
                 let ivs = off + 2;
                 let count = if be16(ivs) == Some(1) {
@@ -959,7 +1044,7 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
     for g in 0..charstrings.len() {
         let set = set_of_glyph
             .as_ref()
-            .map_or(0, |f| f.get(g).copied().unwrap_or(0) as usize);
+            .map_or(0, |f| f.get(g).copied().unwrap_or(usize::MAX));
         let locals = sets.get(set).unwrap_or(&none);
         let start = State {
             stems: 0,
@@ -5361,6 +5446,62 @@ mod composite_bombs {
     /// and the values its `blend` leaves. Each was let in and stopped the
     /// engine drawing its letter; each is refused, and the same faces
     /// without the trick are letters like any other.
+    /// Faces whose DICTs point the count at other subroutines than the
+    /// outliner reads: an offset written as a real number, taken for
+    /// nought; a key said twice, where the outliner keeps the last; and a
+    /// CFF2 face whose locals the outliner takes from its first font DICT
+    /// with any, whatever its FDSelect says. Each was let in and held the
+    /// engine half a minute at its first letter; each is refused, and the
+    /// ordinary faces beside them — a variable CFF2 among them — are let in.
+    #[test]
+    fn faces_that_point_the_count_elsewhere_through_their_dicts_are_refused() {
+        let decode = |s: &str| -> Vec<u8> {
+            let table: Vec<u8> =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_vec();
+            let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+            for c in s.bytes().filter(|c| *c != b'=') {
+                acc = acc << 6 | table.iter().position(|t| *t == c).unwrap() as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((acc >> bits) as u8);
+                }
+            }
+            out
+        };
+        let bombs: &[(&str, &str)] = &[
+            ("x-cff1-int", "T1RUTwAJABAAAACAQ0ZGIGewqQIAAACcAAABck9TLzJBOEHfAAACEAAAAGBjbWFwAAwAlgAAAnAAAAA0aGVhZDOMAwEAAAKkAAAANmhoZWEDIf86AAAC3AAAACRobXR4AlgAAAAAAwAAAAAKbWF4cAAEUAAAAAMMAAAABm5hbWVTOk90AAADFAAAAFdwb3N0AAMAAAAAA2wAAAAgAQAEBAABBAAAAAEAAAACWAABBAAAAAEAAAASHQAAADARHQAAAAYdAAAAgRIAAAAAAAQEAAAAAQAAAA4AAAAdAAAALAAAADvv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOHQAAAAYTAAkEAAAAAQAAABkAAAAxAAAASQAAAGEAAAB5AAAAkQAAAKkAAADBAAAAwSEKIQohCiEKIQohCiEKIQohCiEKIQohCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiYKJgomCiYKJgomCiYKJgomCiYKJgomCicKJwonCicKJwonCicKJwonCicKJwonCigKKAooCigKKAooCigKKAooCigKKAooCgAAAAMCWAGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAABBAEMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABD//8AAABB////wAABAAAAAAABAAAAAQAABgonP18PPPUAAwPoAAAAAOc1zXEAAAAA5zXNcQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAlgAAAAAAAAAAAAAAABQAAAEAAAAAAAEADYAAQAAAAAAAQAEAAAAAQAAAAAAAgAHAAQAAwABBAkAAQAIAAsAAwABBAkAAgAOABNCb21iUmVndWxhcgBCAG8AbQBiAFIAZQBnAHUAbABhAHIAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("x-cff1-real-charstrings", "T1RUTwAJABAAAACAQ0ZGIPcoh9MAAACcAAABcU9TLzJBOEHfAAACEAAAAGBjbWFwAAwAlgAAAnAAAAA0aGVhZDOMAwEAAAKkAAAANmhoZWEDIf86AAAC3AAAACRobXR4AlgAAAAAAwAAAAAKbWF4cAAEUAAAAAMMAAAABm5hbWVTOk90AAADFAAAAFdwb3N0AAMAAAAAA2wAAAAgAQAEBAABBAAAAAEAAAACWAABBAAAAAEAAAARHkeg/xEdAAAABh0AAACAEgAAAAAABAQAAAABAAAADgAAAB0AAAAsAAAAO+/vFffABvfAB/vABg4gCu/vFffABvfAB/vABg4gCu/vFffABvfAB/vABg4gCu/vFffABvfAB/vABg4dAAAABhMACQQAAAABAAAAGQAAADEAAABJAAAAYQAAAHkAAACRAAAAqQAAAMEAAADBIQohCiEKIQohCiEKIQohCiEKIQohCiEKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIwojCiMKIwojCiMKIwojCiMKIwojCiMKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJwonCicKJwonCicKJwonCicKJwonCicKKAooCigKKAooCigKKAooCigKKAooCigKAAAAAAMCWAGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAABBAEMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABD//8AAABB////wAABAAAAAAABAAAAAQAABgonP18PPPUAAwPoAAAAAOc1zXEAAAAA5zXNcQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAlgAAAAAAAAAAAAAAABQAAAEAAAAAAAEADYAAQAAAAAAAQAEAAAAAQAAAAAAAgAHAAQAAwABBAkAAQAIAAsAAwABBAkAAgAOABNCb21iUmVndWxhcgBCAG8AbQBiAFIAZQBnAHUAbABhAHIAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("x-cff1-real-subrs", "T1RUTwAJABAAAACAQ0ZGIG177T8AAACcAAABcE9TLzJBOEHfAAACDAAAAGBjbWFwAAwAlgAAAmwAAAA0aGVhZDOMAwEAAAKgAAAANmhoZWEDIf86AAAC2AAAACRobXR4AlgAAAAAAvwAAAAKbWF4cAAEUAAAAAMIAAAABm5hbWVTOk90AAADEAAAAFdwb3N0AAMAAAAAA2gAAAAgAQAEBAABBAAAAAEAAAACWAABBAAAAAEAAAASHQAAADARHQAAAAQdAAAAgRIAAAAAAAQEAAAAAQAAAA4AAAAdAAAALAAAADvv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOHkoPEwAJBAAAAAEAAAAZAAAAMQAAAEkAAABhAAAAeQAAAJEAAACpAAAAwQAAAMEhCiEKIQohCiEKIQohCiEKIQohCiEKIQoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgojCiMKIwojCiMKIwojCiMKIwojCiMKIwokCiQKJAokCiQKJAokCiQKJAokCiQKJAolCiUKJQolCiUKJQolCiUKJQolCiUKJQomCiYKJgomCiYKJgomCiYKJgomCiYKJgonCicKJwonCicKJwonCicKJwonCicKJwooCigKKAooCigKKAooCigKKAooCigKKAoAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAEAAAABAAAGCic/Xw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAECWAAAAAAAAAAAAAAAAFAAAAQAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+            ("x-cff1-two-charstrings", "T1RUTwAJABAAAACAQ0ZGICyMJJYAAACcAAABw09TLzJBOEHfAAACYAAAAGBjbWFwAAwAlgAAAsAAAAA0aGVhZDOMAwEAAAL0AAAANmhoZWEDIf86AAADLAAAACRobXR4AlgAAAAAA1AAAAAKbWF4cAAEUAAAAANcAAAABm5hbWVTOk90AAADZAAAAFdwb3N0AAMAAAAAA7wAAAAgAQAEBAABBAAAAAEAAAACWAABBAAAAAEAAAAYHQAAAIcRHQAAADYRHQAAAAYdAAAA0hIAAAAAAAQEAAAAAQAAAA4AAAAdAAAALAAAADvv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOAAQEAAAAAQAAAA4AAAAbAAAAKAAAADXv7xX3wAb3wAf7wAYO7+8V98AG98AH+8AGDu/vFffABvfAB/vABg7v7xX3wAb3wAf7wAYOHQAAAAYTAAkEAAAAAQAAABkAAAAxAAAASQAAAGEAAAB5AAAAkQAAAKkAAADBAAAAwSEKIQohCiEKIQohCiEKIQohCiEKIQohCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiYKJgomCiYKJgomCiYKJgomCiYKJgomCicKJwonCicKJwonCicKJwonCicKJwonCigKKAooCigKKAooCigKKAooCigKKAooCgAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAEAAAABAAAGCic/Xw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAECWAAAAAAAAAAAAAAAAFAAAAQAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+            ("x-cff1-two-privates", "T1RUTwAJABAAAACAQ0ZGIOQfpTcAAACcAAABt09TLzJBOEHfAAACVAAAAGBjbWFwAAwAlgAAArQAAAA0aGVhZDOMAwEAAALoAAAANmhoZWEDIf86AAADIAAAACRobXR4AlgAAAAAA0QAAAAKbWF4cAAEUAAAAANQAAAABm5hbWVTOk90AAADWAAAAFdwb3N0AAMAAAAAA7AAAAAgAQAEBAABBAAAAAEAAAACWAABBAAAAAEAAAAdHQAAADsRHQAAAAYdAAAAjBIdAAAABh0AAADGEgAAAAAABAQAAAABAAAADgAAAB0AAAAsAAAAO+/vFffABvfAB/vABg4gCu/vFffABvfAB/vABg4gCu/vFffABvfAB/vABg4gCu/vFffABvfAB/vABg4dAAAABhMACQQAAAABAAAAAgAAAAMAAAAEAAAABQAAAAYAAAAHAAAACAAAAAkAAAAKCwsLCwsLCwsLHQAAAAYTAAkEAAAAAQAAABkAAAAxAAAASQAAAGEAAAB5AAAAkQAAAKkAAADBAAAAwSEKIQohCiEKIQohCiEKIQohCiEKIQohCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiYKJgomCiYKJgomCiYKJgomCiYKJgomCicKJwonCicKJwonCicKJwonCicKJwonCigKKAooCigKKAooCigKKAooCigKKAooCgAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAEAAAABAAAGCic/Xw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAECWAAAAAAAAAAAAAAAAFAAAAQAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+            ("x-cff1-two-subrs", "T1RUTwAJABAAAACAQ0ZGII6k1d4AAACcAAABrE9TLzJBOEHfAAACSAAAAGBjbWFwAAwAlgAAAqgAAAA0aGVhZDOMAwEAAALcAAAANmhoZWEDIf86AAADFAAAACRobXR4AlgAAAAAAzgAAAAKbWF4cAAEUAAAAANEAAAABm5hbWVTOk90AAADTAAAAFdwb3N0AAMAAAAAA6QAAAAgAQAEBAABBAAAAAEAAAACWAABBAAAAAEAAAASHQAAADARHQAAAAwdAAAAgRIAAAAAAAQEAAAAAQAAAA4AAAAdAAAALAAAADvv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOIArv7xX3wAb3wAf7wAYOHQAAAAwTHQAAAEATAAkEAAAAAQAAAAIAAAADAAAABAAAAAUAAAAGAAAABwAAAAgAAAAJAAAACgsLCwsLCwsLCwAJBAAAAAEAAAAZAAAAMQAAAEkAAABhAAAAeQAAAJEAAACpAAAAwQAAAMEhCiEKIQohCiEKIQohCiEKIQohCiEKIQoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgojCiMKIwojCiMKIwojCiMKIwojCiMKIwokCiQKJAokCiQKJAokCiQKJAokCiQKJAolCiUKJQolCiUKJQolCiUKJQolCiUKJQomCiYKJgomCiYKJgomCiYKJgomCiYKJgonCicKJwonCicKJwonCicKJwonCicKJwooCigKKAooCigKKAooCigKKAooCigKKAoAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAEAAAABAAAGCic/Xw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAECWAAAAAAAAAAAAAAAAFAAAAQAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+            ("x-cff2-fd0-empty", "T1RUTwAKABAAAACQQ0ZGMgmFg0cAAACsAAABpU9TLzJBOEHfAAACVAAAAGBjbWFwAAwAlgAAArQAAAA0ZnZhcnzxaZIAAALoAAAAJGhlYWRo2NXOAAADDAAAADZoaGVhAyH/OgAAA0QAAAAkaG10eAJYAAAAAANoAAAACm1heHAABFAAAAADdAAAAAZuYW1lNwkYrwAAA3wAAABacG9zdABQACUAAAPYAAAAKgIABQATHQAAABwRHQAAAGsMJB0AAAGFGAAAAAAAAAAEBAAAAAEAAAANAAAAGwAAACkAAAA37+8V98AG98AH+8AGIArv7xX3wAb3wAf7wAYgCu/vFffABvfAB/vABiAK7+8V98AG98AH+8AGAAAAAgQAAAABAAAADAAAABcdAAAAAB0AAACSEh0AAAAGHQAAAJISHQAAAAYTAAAACQQAAAABAAAAGQAAADEAAABJAAAAYQAAAHkAAACRAAAAqQAAAMEAAADBIQohCiEKIQohCiEKIQohCiEKIQohCiEKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIwojCiMKIwojCiMKIwojCiMKIwojCiMKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJwonCicKJwonCicKJwonCicKJwonCicKKAooCigKKAooCigKKAooCigKKAooCigKAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAEAAAAQAAIAAQAUAAAACHdnaHQAZAAAAZAAAAOEAAAAAAEAAAEAAAABAAA7Vvl8Xw889QADA+gAAAAA5zXNuQAAAADnNc25AAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAECWAAAAAAAAAAAAAAAAFAAAAQAAAAAAAQANgABAAAAAAABAAUAAAABAAAAAAACAAcABQADAAEECQABAAoADAADAAEECQACAA4AFkJvbWJWUmVndWxhcgBCAG8AbQBiAFYAUgBlAGcAdQBsAGEAcgAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAACQAJQAmAAA="),
+            ("x-cff2-fdselect-benign", "T1RUTwAKABAAAACQQ0ZGMjJks7sAAACsAAAB509TLzJBOEHfAAAClAAAAGBjbWFwAAwAlgAAAvQAAAA0ZnZhcnzxaZIAAAMoAAAAJGhlYWRo2NXOAAADTAAAADZoaGVhAyH/OgAAA4QAAAAkaG10eAJYAAAAAAOoAAAACm1heHAABFAAAAADtAAAAAZuYW1lNwkYrwAAA7wAAABacG9zdABQACUAAAQYAAAAKgIABQAaHQAAACMRHQAAAHIMJB0AAAHHGB0AAACZDCUAAAAAAAAABAQAAAABAAAADQAAABsAAAApAAAAN+/vFffABvfAB/vABiAK7+8V98AG98AH+8AGIArv7xX3wAb3wAf7wAYgCu/vFffABvfAB/vABgAAAAIEAAAAAQAAAAwAAAAXHQAAAAYdAAAAoRIdAAAABh0AAAGUEgMAAQAAAQAEHQAAAAYTAAAACQQAAAABAAAAGQAAADEAAABJAAAAYQAAAHkAAACRAAAAqQAAAMEAAADBIQohCiEKIQohCiEKIQohCiEKIQohCiEKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIwojCiMKIwojCiMKIwojCiMKIwojCiMKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJwonCicKJwonCicKJwonCicKJwonCicKKAooCigKKAooCigKKAooCigKKAooCigKHQAAAAYTAAAACQQAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAMCWAGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAABBAEMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABD//8AAABB////wAABAAAAAAABAAAAEAACAAEAFAAAAAh3Z2h0AGQAAAGQAAADhAAAAAABAAABAAAAAQAAO1b5fF8PPPUAAwPoAAAAAOc1zbkAAAAA5zXNuQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAlgAAAAAAAAAAAAAAABQAAAEAAAAAAAEADYAAQAAAAAAAQAFAAAAAQAAAAAAAgAHAAUAAwABBAkAAQAKAAwAAwABBAkAAgAOABZCb21iVlJlZ3VsYXIAQgBvAG0AYgBWAFIAZQBnAHUAbABhAHIAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAkACUAJgAA"),
+            ("x-cff2-fdselect-bomb", "T1RUTwAKABAAAACQQ0ZGMjJksrsAAACsAAAB509TLzJBOEHfAAAClAAAAGBjbWFwAAwAlgAAAvQAAAA0ZnZhcnzxaZIAAAMoAAAAJGhlYWRo2NXOAAADTAAAADZoaGVhAyH/OgAAA4QAAAAkaG10eAJYAAAAAAOoAAAACm1heHAABFAAAAADtAAAAAZuYW1lNwkYrwAAA7wAAABacG9zdABQACUAAAQYAAAAKgIABQAaHQAAACMRHQAAAHIMJB0AAAHHGB0AAACZDCUAAAAAAAAABAQAAAABAAAADQAAABsAAAApAAAAN+/vFffABvfAB/vABiAK7+8V98AG98AH+8AGIArv7xX3wAb3wAf7wAYgCu/vFffABvfAB/vABgAAAAIEAAAAAQAAAAwAAAAXHQAAAAYdAAAAoRIdAAAABh0AAAGUEgMAAQAAAAAEHQAAAAYTAAAACQQAAAABAAAAGQAAADEAAABJAAAAYQAAAHkAAACRAAAAqQAAAMEAAADBIQohCiEKIQohCiEKIQohCiEKIQohCiEKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIwojCiMKIwojCiMKIwojCiMKIwojCiMKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJwonCicKJwonCicKJwonCicKJwonCicKKAooCigKKAooCigKKAooCigKKAooCigKHQAAAAYTAAAACQQAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAMCWAGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAABBAEMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABD//8AAABB////wAABAAAAAAABAAAAEAACAAEAFAAAAAh3Z2h0AGQAAAGQAAADhAAAAAABAAABAAAAAQAAO1b5fF8PPPUAAwPoAAAAAOc1zbkAAAAA5zXNuQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAlgAAAAAAAAAAAAAAABQAAAEAAAAAAAEADYAAQAAAAAAAQAFAAAAAQAAAAAAAgAHAAUAAwABBAkAAQAKAAwAAwABBAkAAgAOABZCb21iVlJlZ3VsYXIAQgBvAG0AYgBWAFIAZQBnAHUAbABhAHIAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAkACUAJgAA"),
+            ("x-cff2-one-fd", "T1RUTwAKABAAAACQQ0ZGMndtTBMAAACsAAABlk9TLzJBOEHfAAACRAAAAGBjbWFwAAwAlgAAAqQAAAA0ZnZhcnzxaZIAAALYAAAAJGhlYWRo2NXOAAAC/AAAADZoaGVhAyH/OgAAAzQAAAAkaG10eAJYAAAAAANYAAAACm1heHAABFAAAAADZAAAAAZuYW1lNwkYrwAAA2wAAABacG9zdABQACUAAAPIAAAAKgIABQATHQAAABwRHQAAAGsMJB0AAAF2GAAAAAAAAAAEBAAAAAEAAAANAAAAGwAAACkAAAA37+8V98AG98AH+8AGIArv7xX3wAb3wAf7wAYgCu/vFffABvfAB/vABiAK7+8V98AG98AH+8AGAAAAAQQAAAABAAAADB0AAAAGHQAAAIMSHQAAAAYTAAAACQQAAAABAAAAGQAAADEAAABJAAAAYQAAAHkAAACRAAAAqQAAAMEAAADBIQohCiEKIQohCiEKIQohCiEKIQohCiEKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIwojCiMKIwojCiMKIwojCiMKIwojCiMKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJwonCicKJwonCicKJwonCicKJwonCicKKAooCigKKAooCigKKAooCigKKAooCigKAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQ///AAAAQf///8AAAQAAAAAAAQAAABAAAgABABQAAAAId2dodABkAAABkAAAA4QAAAAAAQAAAQAAAAEAADtW+XxfDzz1AAMD6AAAAADnNc25AAAAAOc1zbkAAAAAAAAAAAAAAAMAAgAAAAAAAAABAAADIP84AAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQJYAAAAAAAAAAAAAAAAUAAABAAAAAAABAA2AAEAAAAAAAEABQAAAAEAAAAAAAIABwAFAAMAAQQJAAEACgAMAAMAAQQJAAIADgAWQm9tYlZSZWd1bGFyAEIAbwBtAGIAVgBSAGUAZwB1AGwAYQByAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAJAAlACYAAA=="),
+        ];
+        for (name, face) in bombs {
+            assert!(
+                super::composites_past_reason(&decode(face)).is_some(),
+                "{name} is refused"
+            );
+        }
+        let fine: &[(&str, &str)] = &[
+            ("x-cff2-benign", "T1RUTwAKABAAAACQQ0ZGMoIaFOkAAACsAAAAvk9TLzJBOEHfAAABbAAAAGBjbWFwAAwAlgAAAcwAAAA0ZnZhcnzxaZIAAAIAAAAAJGhlYWRo2NXOAAACJAAAADZoaGVhAyH/OgAAAlwAAAAkaG10eAJYAAAAAAKAAAAACm1heHAABFAAAAACjAAAAAZuYW1lNwkYrwAAApQAAABacG9zdABQACUAAALwAAAAKgIABQATHQAAABwRHQAAAGcMJB0AAACeGAAAAAAAAAAEBAAAAAEAAAANAAAAGwAAACcAAAAz7+8V98AG98AH+8AGIArv7xX3wAb3wAf7wAbv7xX3wAb3wAf7wAbv7xX3wAb3wAf7wAYAAAABBAAAAAEAAAAMHQAAAAYdAAAAfxIdAAAABhMAAAABBAAAAAEAAAAN7+8V98AG98AH+8AGAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQ///AAAAQf///8AAAQAAAAAAAQAAABAAAgABABQAAAAId2dodABkAAABkAAAA4QAAAAAAQAAAQAAAAEAADtW+XxfDzz1AAMD6AAAAADnNc25AAAAAOc1zbkAAAAAAAAAAAAAAAMAAgAAAAAAAAABAAADIP84AAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQJYAAAAAAAAAAAAAAAAUAAABAAAAAAABAA2AAEAAAAAAAEABQAAAAEAAAAAAAIABwAFAAMAAQQJAAEACgAMAAMAAQQJAAIADgAWQm9tYlZSZWd1bGFyAEIAbwBtAGIAVgBSAGUAZwB1AGwAYQByAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAJAAlACYAAA=="),
+            ("var-cff2", "T1RUTwAMAIAAAwBAQ0ZGMgEttnsAAAKEAAAA00hWQVIAFAAlAAADWAAAACpPUy8yP+tB3wAAATAAAABgU1RBVHhwaIwAAAOEAAAAHGNtYXAAeQBbAAABnAAAADxmdmFye8VpkgAAA6AAAAAkaGVhZC/aKF4AAADMAAAANmhoZWEFegHEAAABBAAAACRobXR4ArwAlgAAAZAAAAAMbWF4cAAFUAAAAAEoAAAABm5hbWWtfpYpAAAB2AAAAH5wb3N0AFEAKAAAAlgAAAAsAAEAAAABAACtNjfEXw889QADA+gAAAAA5zXyYQAAAADnNfJhADIAAAImArwAAAADAAIAAAAAAAAAAQAAAyD/OAAAAlgAMgAyAiYAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAUAAAADAlgAZAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAIABDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAJYADIAMgAyADIAMgAAAAIAAAADAAAAFAADAAEAAAAUAAQAKAAAAAYABAABAAIAIABD//8AAAAgAEH////k/8AAAQAAAAAAAAAAAAYATgABAAAAAAABAAMAAAABAAAAAAACAAcAAwABAAAAAAEAAAYACgADAAEECQABAAYAEAADAAEECQACAA4AFgADAAEECQEAAAwAJFZhclJlZ3VsYXJXZWlnaHQAVgBhAHIAUgBlAGcAdQBsAGEAcgBXAGUAaQBnAGgAdAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAAACQAJQAmAAMCAAUACPdcDCS8EZwYAAAAAAAeAAEAAAAMAAEAAAAWAAEAAQAAQABAAAAAAAAAAQAAAAAABQEBJEdqjY29Fsf3IIwQ+VBP+yCMEAbb9yCMEP1QFfg4+yCMEAb7jvlQBb0Wx/cgjBD5UE/7IIwQBtv3IIwQ/VAV+Dj7IIwQBvuO+VAFvRbH9yCMEPlQT/sgjBAG2/cgjBD9UBX4OPsgjBAG+475UAW9Fsf3IIwQ+VBP+yCMEAbb9yCMEP1QFfg4+yCMEAb7jvlQBQAAAAEBAQWL92cSAAABAAAAAAAUAAAAAAAAAAAAAAAAAAEAAAAMAAEAAAAQAAEAAAAFAAAAAAAAAAEAAQAIAAEAAAAUAAAAAAAAAAJ3Z2h0AQAAAAABAAAAEAACAAEAFAAAAAh3Z2h0AGQAAABkAAADhAAAAAABAA=="),
+            ("m-bold", "T1RUTwAJAIAAAwAQQ0ZGIOQhS8IAAAIQAAAApE9TLzJBF0HfAAABAAAAAGBjbWFwAHkAWwAAAbQAAAA8aGVhZC/aKF4AAACcAAAANmhoZWEFegHEAAAA1AAAACRobXR4ArwAlgAAArQAAAAMbWF4cAAFUAAAAAD4AAAABm5hbWXqHSduAAABYAAAAFRwb3N0AAMAAAAAAfAAAAAgAAEAAAABAABXDX//Xw889QADA+gAAAAA5zXyYQAAAADnNfJhADIAAAImArwAAAADAAIAAAAAAAAAAQAAAyD/OAAAAlgAMgAyAiYAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAUAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAIABDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAMAAAABAAAAAAACAAcAAwADAAEECQABAAYACgADAAEECQACAA4AEFZhclJlZ3VsYXIAVgBhAHIAUgBlAGcAdQBsAGEAcgAAAAIAAAADAAAAFAADAAEAAAAUAAQAKAAAAAYABAABAAIAIABD//8AAAAgAEH////k/8AAAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAEAQABAQEEVmFyAAEBARP4GwK9i/i6+VAFuA+L9zgSvxEAAQEBBFZhcgAAAQAiAgABAAAFAQEaM0xlaPjsvRb3XPlQ+1wG93D9UBX3rAb7jvlQBQ747L0W91z5UPtcBvdw/VAV96wG+475UAUO+Oy9Fvdc+VD7XAb3cP1QFfesBvuO+VAFDvjsvRb3XPlQ+1wG93D9UBX3rAb7jvlQBQ747A4CWAAyADIAMgAyADI="),
+            ("m-light", "T1RUTwAJAIAAAwAQQ0ZGIIo6980AAAIQAAAAmE9TLzJBF0HfAAABAAAAAGBjbWFwAHkAWwAAAbQAAAA8aGVhZC/aKF4AAACcAAAANmhoZWEFegHEAAAA1AAAACRobXR4ArwAlgAAAqgAAAAMbWF4cAAFUAAAAAD4AAAABm5hbWXqHSduAAABYAAAAFRwb3N0AAMAAAAAAfAAAAAgAAEAAAABAAAK2igBXw889QADA+gAAAAA5zXyYQAAAADnNfJhADIAAAImArwAAAADAAIAAAAAAAAAAQAAAyD/OAAAAlgAMgAyAiYAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAUAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAIABDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAMAAAABAAAAAAACAAcAAwADAAEECQABAAYACgADAAEECQACAA4AEFZhclJlZ3VsYXIAVgBhAHIAUgBlAGcAdQBsAGEAcgAAAAIAAAADAAAAFAADAAEAAAAUAAQAKAAAAAYABAABAAIAIABD//8AAAAgAEH////k/8AAAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAEAQABAQEEVmFyAAEBARP4GwK9i/i6+VAFuA+L9ywSvxEAAQEBBFZhcgAAAQAiAgABAAAFAQEXLUNZXPjsvRbH+VBPBtv9UBX4OAb7jvlQBQ747L0Wx/lQTwbb/VAV+DgG+475UAUO+Oy9Fsf5UE8G2/1QFfg4BvuO+VAFDvjsvRbH+VBPBtv9UBX4OAb7jvlQBQ747A4CWAAyADIAMgAyADI="),
+        ];
+        for (name, face) in fine {
+            assert_eq!(
+                super::composites_past_reason(&decode(face)),
+                None,
+                "{name} is a letter"
+            );
+        }
+    }
+
     #[test]
     fn faces_that_hide_their_calls_in_what_the_outliner_carries_are_refused() {
         let decode = |s: &str| -> Vec<u8> {

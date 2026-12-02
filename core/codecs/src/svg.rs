@@ -2685,7 +2685,30 @@ fn css_family(name: &str) -> String {
                 _ => false,
             }
     };
-    if !name.is_empty() && name.split(' ').all(word) {
+    // Nor a name CSS keeps for a kind of face: a face named "Serif" left
+    // bare is the reader's own serif.
+    let generic = [
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "math",
+        "emoji",
+        "fangsong",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+        "inherit",
+        "initial",
+        "unset",
+        "revert",
+        "default",
+    ]
+    .contains(&name.to_ascii_lowercase().as_str());
+    if !name.is_empty() && !generic && name.split(' ').all(word) {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
@@ -2772,6 +2795,11 @@ mod tests {
         assert_eq!(css_family("My --font"), "\"My --font\"");
         assert_eq!(css_family("A  B"), "\"A  B\"");
         assert_eq!(css_family("Café"), "\"Café\"");
+        assert_eq!(
+            css_family("Serif"),
+            "\"Serif\"",
+            "not the reader's own serif"
+        );
     }
 
     /// A layer named like an id the writer gives its own definitions is

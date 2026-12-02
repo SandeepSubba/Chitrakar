@@ -86,7 +86,10 @@ then places the pixels it gets back (`place_raw_pixels` and its kin).
 on the pinned toolchain: RUSTC_BOOTSTRAP for `-Z build-std` (hence
 rust-src in rust-toolchain.toml), its own target folder, and the
 shared-memory linker flags. It writes to `app/public/wasm-threads`,
-served unbundled, because a bundler breaks the pool's self-spawning.
+served unbundled, because a bundler breaks the pool's self-spawning; a
+build moves it into `wasm-threads/<hash of its files>/` (`threadsPlace`
+in vite.config.ts), which the worker asks for by `__THREADS__`, so a
+page of one build never runs another build's engine.
 Shared memory needs a cross-origin isolated page, so the dev server,
 the smoke harness, the benches, the shell (`tauri.conf.json`) and the
 service worker all send COOP/COEP. A page without them develops on its

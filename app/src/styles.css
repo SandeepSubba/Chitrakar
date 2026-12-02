@@ -4873,9 +4873,16 @@ button.fold:hover {
   image-rendering: pixelated;
 }
 .develop-settings {
-  max-height: min(70vh, 40rem);
-  overflow-y: auto;
   padding-right: 0.25rem;
+}
+/* Its own scroller beside the picture; on a phone the window is the one
+   scroller, and with this as well a phone held upright had Detail and
+   Lens under the buttons until both were scrolled. */
+@media (min-width: 641px) {
+  .develop-settings {
+    max-height: min(70vh, 40rem);
+    overflow-y: auto;
+  }
 }
 /* Develop settings kept by name, as chips above the histogram. */
 .develop-presets {

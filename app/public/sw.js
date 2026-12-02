@@ -38,7 +38,9 @@ function isolated(res) {
   for (const [k, v] of Object.entries(ISOLATION)) headers.set(k, v);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
-const named = (url) => /\/assets\//.test(new URL(url).pathname);
+// And the threaded engine's folder of a build, named by its contents
+// (vite.config.ts `threadsPlace`).
+const named = (url) => /\/assets\/|\/wasm-threads\/[0-9a-f]{12}\//.test(new URL(url).pathname);
 
 // A share from another app's share sheet arrives as a form posted here
 // (`share_target` in the manifest), which no page can receive: the files

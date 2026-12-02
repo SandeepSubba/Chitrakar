@@ -107,7 +107,7 @@ import { PreferencesDialog, type PrefGroup } from "./PreferencesDialog";
 import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
 import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
-import { guardSession } from "./engineGuard";
+import { draftsAreKept, guardSession } from "./engineGuard";
 import {
   addLensFiles,
   forgetLensFile,
@@ -628,10 +628,12 @@ function draftDb(): Promise<IDBDatabase | null> {
       };
       req.onerror = () => {
         forget();
+        draftsAreKept(false);
         resolve(null);
       };
     } catch {
       forget();
+      draftsAreKept(false);
       resolve(null);
     }
   });
@@ -640,13 +642,39 @@ function draftDb(): Promise<IDBDatabase | null> {
 /** The parts this tab has seen on disk: what a draft written in a hurry
  * may list without writing them. */
 const partsOnDisk = new Set<string>();
+/** Parts one tab sweeps away are said to the others, which took them to
+ * be on disk still: a tab that placed a picture another had just let go
+ * of listed its part without writing it, and the draft came back
+ * without the picture. */
+const partsGone: BroadcastChannel | null =
+  typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("chitrakar:draft-parts") : null;
+partsGone?.addEventListener("message", (e: MessageEvent) => {
+  const gone = (e.data as { gone?: unknown } | null)?.gone;
+  if (Array.isArray(gone)) for (const n of gone) if (typeof n === "string") partsOnDisk.delete(n);
+});
+function sayPartsGone(names: string[]) {
+  if (names.length) partsGone?.postMessage({ gone: names });
+}
+/** What is kept beside the draft, so a restored document comes back as
+ * what it was and not only as its layers: `name`, what it was called;
+ * `path`, the file it had in the desktop shell, so Save writes back to
+ * it; `saved`, whether that file already held it. Written with the draft
+ * in the same step. */
+type DraftNotes = { name: string; path: string; saved: boolean };
+function noteRecords(notes: DraftNotes): [string, string][] {
+  return [
+    [slotKey(draftSlot, "name"), notes.name],
+    [slotKey(draftSlot, "path"), notes.path],
+    [slotKey(draftSlot, "saved"), notes.saved ? "yes" : "no"],
+  ];
+}
 /** The draft written at once, as the page is put away or left: the
  * skeleton and its list in one transaction begun before anything is
  * awaited, which is all a page being left has time for. Only when the
  * database is open, every part the skeleton lists is already on disk, and
  * no draft being offered back sits in this tab's slot; otherwise nothing,
  * and the slower way (`putDraft`) does what it can. */
-function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean): boolean {
+function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean, notes: DraftNotes): boolean {
   const db = draftDbOpen;
   if (!db || draftSlot < 0 || offeredInMySlot) return false;
   try {
@@ -656,6 +684,11 @@ function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean): boolean
     const store = tx.objectStore(DRAFT_STORE);
     store.put(session.save_skeleton_pressed(pressHeld), slotKey(draftSlot, "current"));
     store.put(JSON.stringify(names), slotKey(draftSlot, "parts"));
+    // What it is called, where it was saved and whether it was, in the
+    // same step: written later, a tab closed at once left them saying the
+    // last draft's, and a closed file's draft came back as another file
+    // that Save then wrote over.
+    for (const [key, value] of noteRecords(notes)) store.put(value, key);
     store.delete(slotKey(draftSlot, "pending"));
     // Committed now rather than when the turn ends, which a page being
     // left may not live to see.
@@ -825,13 +858,17 @@ if (typeof window !== "undefined") {
 async function putDraft(
   session: WasmSession,
   stillLatest: () => boolean,
+  notes: DraftNotes,
   /** Parts another draft still needs: the one offered back and not yet
    * answered, whose pictures were deleted from under it as stale. */
   spare: string[] = [],
 ): Promise<void> {
   if (draftSlot < 0) return;
   const db = await draftDb();
-  if (!db) return;
+  if (!db) {
+    draftsAreKept(false);
+    return;
+  }
   const names = JSON.parse(session.draft_parts()) as string[];
   // What is on disk is read afresh each time, and is what this tab knows:
   // kept from before, a part cleared with the draft (keeping drafts
@@ -868,15 +905,18 @@ async function putDraft(
     [
       [slotKey(draftSlot, "current"), session.save_skeleton_pressed(pressHeld)],
       [slotKey(draftSlot, "parts"), JSON.stringify(names)],
+      ...noteRecords(notes),
     ],
     // Listed now, so no longer only pending.
     [slotKey(draftSlot, "pending")],
   );
+  draftsAreKept(true);
   const wanted = new Set([...names, ...spare, ...(await partsListed(db, draftSlot))]);
   const stale = [...kept].filter((n) => !wanted.has(n)).map((n) => PART + n);
   if (stale.length) {
     await draftWrite(db, [], stale);
     for (const n of kept) if (!wanted.has(n)) partsOnDisk.delete(n);
+    sayPartsGone(stale.map((n) => n.slice(PART.length)));
   }
 }
 /** The draft kept, and the names of the parts it needs (none for a draft
@@ -937,19 +977,6 @@ async function getDraftParts(names: string[]): Promise<Map<string, Uint8Array>> 
     if (b instanceof Uint8Array) out.set(n, b);
   });
   return out;
-}
-/** What is kept beside the draft, so a restored document comes back as
- * what it was and not only as its layers: `name`, what it was called;
- * `path`, the file it had in the desktop shell, so Save writes back to
- * it; `saved`, whether that file already held it. */
-type DraftNote = "name" | "path" | "saved";
-async function putDraftNote(key: DraftNote, value: string): Promise<void> {
-  if (draftSlot < 0) return;
-  const db = await draftDb();
-  if (!db) return;
-  db.transaction(DRAFT_STORE, "readwrite")
-    .objectStore(DRAFT_STORE)
-    .put(value, slotKey(draftSlot, key));
 }
 
 /** Where the tab that copied layers last says so, and this tab's name
@@ -1035,6 +1062,7 @@ async function clearDraft(slot: number = draftSlot, keepParts = false): Promise<
   }
   await draftWrite(db, [], [...keys, ...parts]).catch(() => {});
   for (const n of parts) partsOnDisk.delete(n.slice(PART.length));
+  sayPartsGone(parts.map((n) => n.slice(PART.length)));
 }
 
 /** Each text box's selection as it was before its latest edit, so the
@@ -1061,7 +1089,14 @@ if (typeof document !== "undefined") {
       const at = e.target instanceof Element ? e.target : null;
       // The bar's colours only, not its tools: a press on Rect and then
       // Move kept the word, and Bold made only it bold.
-      if (at?.closest(".layer-props, .palette, .fill-swatch, .menu-pop, .modal-scrim")) return;
+      // Nor the phone's Layers button, the one way to Bold there: a word
+      // picked on the canvas was let go of on the way, and Bold made the
+      // whole block bold.
+      if (at?.closest(".layer-props, .palette, .fill-swatch, .menu-pop, .modal-scrim, .panel-toggle")) return;
+      // What the canvas's editor had picked as it closed goes too, here
+      // rather than after a moment: scrolling a phone's sheet down to
+      // Bold took longer than the moment.
+      lastInlinePick = null;
       let letGo = false;
       for (const label of TEXT_BOXES) {
         const el = document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`);
@@ -1145,7 +1180,7 @@ function textRange(t: TextSpec): [number, number] | null {
     }
   }
   const kept = lastInlinePick;
-  if (kept && kept.text === t.text && Date.now() - kept.at < 1500) return kept.range;
+  if (kept && kept.text === t.text && Date.now() - kept.at < 60_000) return kept.range;
   return null;
 }
 
@@ -1351,6 +1386,49 @@ if (typeof window !== "undefined") {
     true,
   );
 }
+/** A finger that comes down on a slider and goes on to scroll what it is
+ * in: the browser moves the thumb to where the finger landed, then takes
+ * the gesture for a scroll and cancels the pointer. The develop window's
+ * sliders and a gradient's stops kept the value it landed on — a swipe
+ * up the window set the exposure to −2.1 — so every slider is put back
+ * here when its touch is cancelled, as `StretchRange` puts its own back.
+ * Put back through the input's own event, so each control's own way of
+ * taking a value hears it; a gesture committed after it changes nothing
+ * and records nothing. */
+if (typeof window !== "undefined") {
+  let held: { el: HTMLInputElement; value: string; id: number } | null = null;
+  window.addEventListener(
+    "pointerdown",
+    (e) => {
+      const el = e.target;
+      held =
+        el instanceof HTMLInputElement && el.type === "range" && e.pointerType !== "mouse"
+          ? { el, value: el.value, id: e.pointerId }
+          : null;
+    },
+    true,
+  );
+  window.addEventListener(
+    "pointerup",
+    (e) => {
+      if (held?.id === e.pointerId) held = null;
+    },
+    true,
+  );
+  window.addEventListener(
+    "pointercancel",
+    (e) => {
+      if (!held || held.id !== e.pointerId) return;
+      const { el, value } = held;
+      held = null;
+      if (el.value === value || !el.isConnected) return;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    true,
+  );
+}
+
 /** What counts as a window for the keys: a dialog's scrim, a panel laid
  * over the canvas (feather, straighten), and an open menu or the
  * canvas's menu — Escape that puts one of those away is not also a
@@ -2720,7 +2798,13 @@ export function App() {
   useEffect(() => {
     if (!held.shift && !held.alt && !held.mod) return;
     const mac = onAMac();
-    const onEvent = (e: Event) => wear(e, held, mac);
+    // Not in a window, which the keys sit under and so cannot be let go
+    // of from: an Alt latched on the canvas made a tap on a kept export
+    // setup or a develop preset an Alt-tap, which forgets it for good.
+    const onEvent = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest(".modal-scrim")) return;
+      wear(e, held, mac);
+    };
     const kinds = ["pointerdown", "pointermove", "pointerup", "mousedown", "mouseup", "click", "dblclick", "contextmenu"];
     for (const k of kinds) window.addEventListener(k, onEvent, true);
     return () => {
@@ -3412,6 +3496,7 @@ export function App() {
     }
     const wait = fresh ? 0 : Math.max(0, Math.min(1500, draftWaiting.current + 10_000 - now));
     let done = false;
+    const notes: DraftNotes = { name: docName, path: docPath ?? "", saved: !unsaved };
     // `again`: as the page is left, even if a draft of this edit has
     // begun — begun at once for a new picture, it was cut off by the
     // leaving, and the page went with nothing of the edit kept.
@@ -3434,14 +3519,11 @@ export function App() {
             setRecoverable((d) => (d === offered ? { ...offered, slot: to } : d));
           }
         })
-        .then(() => putDraft(session, () => draftRun.current === mine, recoverableRef.current?.parts ?? []))
-        .then(() => {
-          putDraftNote("name", docName);
-          putDraftNote("path", docPath ?? "");
-          putDraftNote("saved", unsaved ? "no" : "yes");
-        })
+        .then(() => putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []))
         .catch(() => {
-          // A draft that cannot be written is not worth an alert.
+          // A draft that cannot be written is not worth an alert, but the
+          // engine stopping must not promise it back (`draftsAreKept`).
+          draftsAreKept(false);
         });
     };
     const t = setTimeout(keep, wait);
@@ -3451,7 +3533,7 @@ export function App() {
     // slower way as well, for what that one could not write.
     const atOnce = () => {
       const offered = recoverableRef.current;
-      return putDraftAtOnce(session, !!offered && offered.slot === draftSlot);
+      return putDraftAtOnce(session, !!offered && offered.slot === draftSlot, notes);
     };
     const hidden = () => {
       if (document.visibilityState === "hidden") {
@@ -9756,12 +9838,17 @@ export function App() {
       }, ROW_LIFT_MS);
     }
     layerDragRef.current = drag;
+    // Only the pointer that took the row: a pen hovering over the list
+    // while a finger held a row carried it, and dropped it where the pen
+    // went.
+    const theOne = e.pointerId;
     /** The list's own scroll while the row is held at its edge, and where
      * the pointer was last. */
     let edge: number | null = null;
     let lastY: number | null = null;
     // Let go of, or taken by the browser for a scroll: either way over.
-    const onCancel = () => {
+    const onCancel = (ev?: PointerEvent) => {
+      if (ev instanceof PointerEvent && ev.pointerId !== theOne) return;
       clearTimeout(drag.timer);
       if (edge !== null) window.clearInterval(edge);
       window.removeEventListener("pointermove", onMove);
@@ -9785,6 +9872,7 @@ export function App() {
       onCancel();
     };
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== theOne) return;
       const drag = layerDragRef.current;
       if (!drag) return;
       if (!drag.lifted) {
@@ -9848,7 +9936,8 @@ export function App() {
       drag.where = where;
       setLayerDrag({ id: drag.id, over, where });
     };
-    const onUp = () => {
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== theOne) return;
       clearTimeout(drag.timer);
       if (edge !== null) window.clearInterval(edge);
       window.removeEventListener("pointermove", onMove);
@@ -19998,6 +20087,20 @@ const keyHelp = (
           ] as [string, string][])),
       [c("find-replace"), "Find and replace across the text layers"],
       [c("keys-sheet"), "This sheet"],
+    ],
+  ],
+  // What a finger and a pen do, which no key says: a sheet of keys alone
+  // left a tablet's every gesture to be found by chance.
+  [
+    "Touch",
+    [
+      ["Two-finger tap", "Undo"],
+      ["Three-finger tap", "Redo"],
+      ["Pinch, two-finger drag", "Zoom, move around the page"],
+      ["Long press", "The canvas's menu"],
+      ["Shift, Alt, Ctrl at the corner", "Tap to keep one down, or hold it while you work"],
+      ["Pen", "Draws with its pressure; a finger then moves the page, and a palm is not heard"],
+      ["Hold a layer's row", "Lift it, then carry it up or down the list"],
     ],
   ],
   ...(own.length > 0 ? ([["Your keys", own]] as [string, [string, string][]][]) : []),

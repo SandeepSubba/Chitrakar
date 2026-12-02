@@ -1092,6 +1092,23 @@ assert(after[1] > before[1], `editing exposure brightened pixel (g ${before[1]} 
   assert(grey(await shown()), "a black-to-white ramp is a monochrome map");
   await page.locator(".panel ul li", { hasText: "Gradient map" }).click();
   await page.waitForTimeout(150);
+  // A finger that lands on a stop's slider and goes on to scroll the
+  // panel: the browser moves the thumb where it landed, then cancels
+  // the touch. The stop is put back, where it kept the place it landed.
+  const stopAt = page.locator('input[aria-label="Map stop 2 position"]');
+  const stopWas = await stopAt.inputValue();
+  await stopAt.evaluate((el) => {
+    const p = { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true };
+    el.dispatchEvent(new PointerEvent("pointerdown", p));
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(el, "0.18");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new PointerEvent("pointercancel", p));
+  });
+  await page.waitForTimeout(250);
+  assert(
+    (await stopAt.inputValue()) === stopWas,
+    `a stop's slider swiped over to scroll is put back (${await stopAt.inputValue()} vs ${stopWas})`,
+  );
   // Colour the shadows end: every tone now reads off a ramp that starts
   // red, so the picture takes the ramp's colour rather than its own.
   await page.locator('input[aria-label="Map stop 1"]').evaluate((el) => {
@@ -6097,6 +6114,10 @@ assert(
   assert(
     text.includes("Eyedropper") && text.includes("Alt-drag") && text.includes("band"),
     "it says what the gestures do",
+  );
+  assert(
+    text.includes("Two-finger tap") && text.includes("Long press") && text.includes("Pinch"),
+    "and what a finger does, which no key says",
   );
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
@@ -14040,15 +14061,19 @@ assert(
         };
       }),
   );
+  // Its own part, that is: a page that already held a picture has that
+  // one's part on disk, and waiting for "a part" was over at once — the
+  // reload came before this picture's part was written.
+  const partsOf = (k) => (JSON.parse(k.parts ?? "[]") ?? []).filter((n) => String(n).startsWith("resources/"));
   let kept = await readKept();
-  for (let i = 0; i < 40 && !String(kept.parts).includes("resources/"); i++) {
+  for (let i = 0; i < 40 && !(partsOf(kept).length === rowsBefore && kept.keys.length === rowsBefore); i++) {
     await page.waitForTimeout(250);
     kept = await readKept();
   }
   assert(
-    kept.keys.length === 1 &&
-      String(kept.keys[0]).startsWith("part:resources/") &&
-      String(kept.parts).includes("resources/"),
+    kept.keys.length === partsOf(kept).length &&
+      kept.keys.every((k) => String(k).startsWith("part:resources/")) &&
+      partsOf(kept).length >= 1,
     `the picture is kept as a part beside the draft (${JSON.stringify(kept)})`,
   );
   await page.reload();

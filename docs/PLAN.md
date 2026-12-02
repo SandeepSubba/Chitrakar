@@ -213,6 +213,10 @@ without reading anything else.*
      stack and blend and single precision, a frames PDF cutting masked
      layers a bleed short, PDF text copying out as junk, a nought on
      Enter making a page one pixel square.
+     The sixty-fifth: CFF bombs through the DICTs, a closed tab's draft
+     coming back as another file, an old page driving a new build's
+     engine, a swipe setting the slider it landed on, an alt-tap
+     forgetting a kept setup.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13141,6 +13145,72 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-fifth audit (December 2026).** Its check of round 64: CFF
+  faces still got past the count through their DICTs — an offset written
+  as a real number (read as nought), a key said twice (the outliner
+  keeps the last), a CFF2 face whose locals the outliner takes from the
+  first font DICT that has any whatever its FDSelect says, and FDSelect
+  ranges that overlap (the outliner takes the first) — each let in and
+  holding the engine half a minute at its first letter (the DICTs are
+  read as the outliner reads them: real numbers, which operator wins,
+  which failures leave the face drawing nothing; every face on the
+  machine is still let in); an apostrophe in an unquoted `url(it's)`
+  hid a slow style rule from round 64's reading of strings (the sheet is
+  also put to the reader's own CSS parser, simplecss, and its selectors
+  counted). And: "30vmin" was taken for inches when placing (the unit is
+  read whole); a face named "Serif" went into an SVG bare and read as the
+  generic (quoted). Limits: a PDF reader that does not take ActualText
+  shows a conjunct with no character of its own as an invented one; a
+  colour-bitmap face is accepted, draws nothing and is embedded whole.
+  Its editing pass, a retoucher: adding to or taking from a grainy
+  wand region held the page fifteen seconds to two minutes at 12 to 24
+  megapixels, against the three seconds written (each row of the
+  region's plane looked for its edges from the first edge; they are
+  kept as the rows go, 12 s to 3.4 s natively at 12 MP, a few times that
+  in a browser). Limits: a layer held to a blended base takes the base's
+  fade but not its blend — Photoshop blends the run as one with the
+  base's mode — so a high-pass copy set to Overlay with a filter held to
+  it goes grey (Filter › Only on the copy is the way), and the PSD says
+  the other; Merge layers on a heal or clone layer alone loses the
+  retouch; a radial mask through Straighten keeps neither its tilt nor
+  its size; a mask taken out as a region and given back in a stretched
+  group drifts each time round; Pinch and Twirl added with a region
+  picked turn about the page's middle; Heal paints past a photograph's
+  edge onto bare page; at 24 MP a grainy region under two filters is
+  seconds a pan step, and stacked heal layers most of a second a move.
+  Its files pass,
+  saving and recovery under stress: a draft written as a tab closed kept
+  the last draft's name, path and saved, so a closed file's work came
+  back as another file and Save wrote over it, and a renamed document
+  came back saved under its old name (written in the same step as the
+  draft); after the engine stopped the page still asked whether to
+  leave — round 64's guard ran after the editor's question (added as the
+  guard loads, ahead of it); the stopped engine promised the draft where
+  none could be kept, with no storage or a full one (said as it is); a
+  tab that placed a picture another tab had just let go of listed its
+  part unwritten, and the draft came back without it (a tab says the
+  parts it sweeps to the others); a page of the last build open over an
+  update developed raws with the new build's threaded engine, kept under
+  the same names (it is in a folder named by its contents, which each
+  build's page asks for and the service worker keeps). Limits: a stop
+  loses the last second and a half of work, up to ten while edits keep
+  coming; without Web Locks every tab keeps its draft in one slot; the
+  Restore bar does not say which draft it offers. Its interface pass, a
+  tablet and a phone with a pen: a swipe to scroll the develop window or
+  a phone's sheet set the slider the thumb landed on (every slider is
+  put back when its touch becomes a scroll, as StretchRange's were; the
+  develop window's own undo still lights); on a phone Bold styled the
+  whole text block, not the word picked on the canvas (the sheet's
+  button keeps the pick, which lasts until a press elsewhere); a latched
+  Alt made a tap on a kept export setup or develop preset an alt-tap,
+  which forgets it, from under a window where the key could not be let
+  go (latched keys stand down in windows); a row lifted by a finger was
+  carried by a hovering pen (only the pointer that took it); the keys
+  sheet named no gesture (a Touch section); a phone's develop window
+  had two scrollers, one inside the other (one). Limits: a two-finger
+  tap during a crop undoes the step before it; text being typed sits
+  partly off screen after a rotation; the Clone tool's hint says
+  Alt-click on a touch screen.
   **A sixty-fourth audit (December 2026).** Its check of round 63:
   CFF faces still slipped their subroutines past the count, three new
   ways — the numbers an accented letter's base leaves for its accent's

@@ -8806,8 +8806,22 @@ fn path_plane(shape: &VectorShape, t: Transform, inv: Inverse, clip: ClipRect) -
     // a map that flips it reads the rows bottom up.
     let lo = |k: usize| edges[k].0[1].min(edges[k].1[1]);
     let hi = |k: usize| edges[k].0[1].max(edges[k].1[1]);
+    // The rows run one way down the path's own space, so the edges they
+    // meet are kept as they go — joined as the rows reach them, let go
+    // once the rows are past — rather than looked for from the first edge
+    // at every row: a wand's grainy region of 165,000 edges took two
+    // minutes to add to at 24 megapixels.
+    let downward = {
+        let at = |sy: f32| inv.at(0.0, sy).1;
+        at(clip.y0 as f32 + 1.0) >= at(clip.y0 as f32)
+    };
     let mut order: Vec<usize> = (0..edges.len()).collect();
-    order.sort_unstable_by(|&p, &q| lo(p).total_cmp(&lo(q)));
+    if downward {
+        order.sort_unstable_by(|&p, &q| lo(p).total_cmp(&lo(q)));
+    } else {
+        order.sort_unstable_by(|&p, &q| hi(q).total_cmp(&hi(p)));
+    }
+    let mut joined = 0usize;
     let (w, h) = (
         clip.x1.saturating_sub(clip.x0) as usize,
         clip.y1.saturating_sub(clip.y0) as usize,
@@ -8832,15 +8846,20 @@ fn path_plane(shape: &VectorShape, t: Transform, inv: Inverse, clip: ClipRect) -
         let local = |sy: f32| inv.at(0.0, sy).1;
         let (top, bottom) = (local(fy), local(fy + 1.0));
         let (y_lo, y_hi) = (top.min(bottom), top.max(bottom));
-        // The edges that can cross any of them.
-        live.clear();
-        for &k in &order {
-            if lo(k) > y_hi {
-                break;
+        // The edges that can cross any of them: those reaching into the
+        // rows' span, `lo <= y_hi` and `hi > y_lo`.
+        if downward {
+            while joined < order.len() && lo(order[joined]) <= y_hi {
+                live.push(order[joined]);
+                joined += 1;
             }
-            if hi(k) > y_lo {
-                live.push(k);
+            live.retain(|&k| hi(k) > y_lo);
+        } else {
+            while joined < order.len() && hi(order[joined]) > y_lo {
+                live.push(order[joined]);
+                joined += 1;
             }
+            live.retain(|&k| lo(k) <= y_hi);
         }
         for (row, &sy) in rows.iter_mut().zip(&ys) {
             crossings(local(sy), &live, row);

@@ -28,6 +28,22 @@ export function isEngineTrap(err: unknown): boolean {
 
 let stopped = false;
 
+// Nor is the page's question about unsaved work asked once the engine has
+// stopped: answered "stay", it left a dead editor and no way to the
+// draft, which already holds the work as it was before the stop. Added
+// as this module loads, ahead of the editor's own listener — the window's
+// listeners run in the order they were added, and one added at the stop
+// came after the question.
+if (typeof window !== "undefined") {
+  window.addEventListener(
+    "beforeunload",
+    (e) => {
+      if (stopped) e.stopImmediatePropagation();
+    },
+    true,
+  );
+}
+
 /** Whether the person keeps a crash-recovery draft, read as the
  * preferences keep it — their own reader is not to hand here. */
 function draftsKept(): boolean {
@@ -37,6 +53,15 @@ function draftsKept(): boolean {
   } catch {
     return true;
   }
+}
+
+/** Whether the crash-recovery draft is being written at all: a browser
+ * with no storage for it, or with its storage full, keeps none, and the
+ * engine stopping promised the work back all the same. Said by the
+ * drafts as they are written or fail to be. */
+let draftsWorking = true;
+export function draftsAreKept(working: boolean): void {
+  draftsWorking = working;
 }
 
 /** Say once that the engine stopped, and open the page again. */
@@ -49,19 +74,17 @@ export function engineStopped(err: unknown): void {
     // page opened again empty and the work was simply gone.
     alert(
       "The editor's engine stopped on the last thing it was asked to do, and cannot go on. " +
-        (draftsKept()
-          ? "The page will open again and offer your work as it was just before."
-          : "The page will open again. The crash-recovery draft is turned off (Preferences), so the work since it was last saved cannot be offered back."),
+        (!draftsKept()
+          ? "The page will open again. The crash-recovery draft is turned off (Preferences), so the work since it was last saved cannot be offered back."
+          : !draftsWorking
+            ? "The page will open again. This browser could not keep a crash-recovery draft (its storage is full or not available), so the work since it was last saved cannot be offered back."
+            : "The page will open again and offer your work as it was just before."),
     );
   } finally {
     // Nothing more is said while the page goes: whatever had asked the
     // engine went on to say it had failed too, and a paste that ran out
     // of memory was called a damaged file.
     window.alert = () => {};
-    // Nor asked: the page's question about unsaved work came next, and
-    // answered "stay" it left a dead editor and no way to the draft,
-    // which already holds the work as it was before the stop.
-    window.addEventListener("beforeunload", (e) => e.stopImmediatePropagation(), true);
     location.reload();
   }
 }

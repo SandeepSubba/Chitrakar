@@ -32932,6 +32932,14 @@ mod tests {
         let group = s.place_svg(icon, "icon").unwrap();
         assert_eq!(s.bounds_of(group).unwrap()[2], 100.0, "pixels kept");
         assert_eq!(s.document().children_of(root).unwrap().len(), 3);
+        // "vmin" ends in "in", and is not one.
+        let screen = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30vmin" height="40" viewBox="0 0 100 40"><rect width="100" height="40" fill="blue"/></svg>"#;
+        if let Ok(group) = s.place_svg(screen, "screen") {
+            assert!(
+                s.bounds_of(group).unwrap()[2] < 200.0,
+                "a screen's length is not scaled as print"
+            );
+        }
     }
 
     #[test]

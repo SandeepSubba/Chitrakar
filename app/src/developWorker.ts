@@ -22,9 +22,11 @@ type WasmSession = InstanceType<Engine["WasmSession"]>;
 /** The threaded build, served as it is beside the page (see
  * `tools/build-threads.mjs` for why it is not bundled): from this
  * worker's own folder (src/ while developing, assets/ when built), one
- * up. */
+ * up, in the folder this build's own engine is in (`__THREADS__`) — under
+ * a name shared by every build, a page left open over an update was
+ * handed the new one. */
 const engine = (): Promise<Engine> =>
-  import(/* @vite-ignore */ new URL("../wasm-threads/chitrakar_engine.js", self.location.href).href);
+  import(/* @vite-ignore */ new URL(`../${__THREADS__}/chitrakar_engine.js`, self.location.href).href);
 
 export type DevelopRequest =
   | { id: number; kind: "start"; threads: number }
