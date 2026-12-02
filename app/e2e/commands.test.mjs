@@ -41,6 +41,21 @@ const keyEvent = (key, code, altGraph) => ({
 check(chordFromEvent(keyEvent("ę", "KeyE", true)) === "", "AltGr+E is a letter, not a chord");
 check(chordFromEvent(keyEvent("e", "KeyE", false)) === "mod+alt+e", "Ctrl+Alt+E is still a chord");
 check(chordFromEvent(keyEvent("¡", "Digit1", false)) === "mod+alt+1", "Cmd+Opt+1 on a Mac is the digit, not ¡");
+// A digit is the digit on its key: a French keyboard's unshifted 1 is
+// "&", and Ctrl+1 did not reach Actual size; Shift+1 read as "!" could be
+// given to a command, which took it from a tool family's walk.
+const press = (key, code, mods) => ({ key, code, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, getModifierState: () => false, ...mods });
+check(chordFromEvent(press("&", "Digit1", { ctrlKey: true })) === "mod+1", "Ctrl+1 on AZERTY is Ctrl+1");
+check(chordFromEvent(press("!", "Digit1", { shiftKey: true })) === "shift+1", "Shift+1 is shift and the digit");
+check(!claimable("shift+1"), "and is a tool family's, not a command's");
+check(chordFromEvent(press("-", "Digit6", {})) === "-", "AZERTY's minus is still minus");
+// On a Mac, Control is the text box's (Ctrl+E to the line's end), not ⌘.
+const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel" }, configurable: true });
+check(chordFromEvent(press("e", "KeyE", { ctrlKey: true })) === "", "Ctrl+E on a Mac is no chord");
+check(chordFromEvent(press("e", "KeyE", { metaKey: true })) === "mod+e", "Cmd+E on a Mac is");
+if (realNavigator) Object.defineProperty(globalThis, "navigator", realNavigator);
+else delete globalThis.navigator;
 
 // What may be given: a letter alone is a tool's, with shift a tool
 // family's, a bracket alone the brush's; with ctrl or alt anything is.
@@ -101,6 +116,15 @@ check(!claimable("shift+mod+k"), "modifiers out of order are not a chord");
   k = giveChord({ row: "a" }, "mod+alt+2", k.commandKeys, k.menuKeys);
   const b = boundChords(k.commandKeys, k.menuKeys);
   check(b.menuOf.a === "mod+alt+2" && b.menuOf.b === "mod+alt+1", `rows swap (${JSON.stringify(b.menuOf)})`);
+}
+// A command that takes a row's chord does not hand the row its own: a
+// row not in the menus just then took Ctrl+G unseen, and ran for Group.
+{
+  let k = giveChord({ row: "copy-as-image" }, "mod+shift+k", {}, {});
+  k = giveChord({ command: "group" }, "mod+shift+k", k.commandKeys, k.menuKeys);
+  const b = boundChords(k.commandKeys, k.menuKeys);
+  check(b.of.group === "mod+shift+k" && !b.menuOf["copy-as-image"], `the row lets it go, and takes nothing (${JSON.stringify(b.menuOf)})`);
+  check(b.byChord["mod+g"] === undefined && b.menuByChord["mod+g"] === undefined, "and Ctrl+G is nobody's");
 }
 
 // An empty chord takes one away: from a command, which keeps that

@@ -5265,6 +5265,25 @@ assert(
     (await filled(150, 175)) && !(await filled(150, 340)) && !(await filled(450, 340)),
     "three undos: both flips and the ellipse are gone",
   );
+  // One layer flipped is not turned: its angle says 0, and typing 0
+  // there leaves it as it is. Read off its first side alone, a flip was
+  // a turn of 180, and 0 typed turned it upside down.
+  await page.locator(".layer-list li[data-id]").last().click();
+  await page.waitForTimeout(150);
+  await menuClick("Layer", "Flip horizontal");
+  await page.waitForTimeout(250);
+  const angle = page.locator('input[aria-label="Angle"]');
+  assert(Math.abs(Number(await angle.inputValue())) < 0.01, `a flipped layer is not turned (${await angle.inputValue()})`);
+  const flippedAt = await canvasPixel(150, 175);
+  await angle.fill("0");
+  await angle.press("Enter");
+  await page.waitForTimeout(250);
+  assert(
+    JSON.stringify(await canvasPixel(150, 175)) === JSON.stringify(flippedAt),
+    "and typing 0 there leaves it as it was",
+  );
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(150);
 
   // 8x9. Text on a path: a block set along the ellipse's outline leaves
   // its own spot and rings the ellipse; undo takes it off again.

@@ -386,7 +386,7 @@ export function clamp(p: Prefs): Prefs {
     grid: n(Math.round(p.grid), 0, 512, 0),
     snap: n(Math.round(p.snap), 0, 64, 6),
     brushWidth: n(p.brushWidth, 1, 64, 8),
-    paintWidth: n(p.paintWidth, 1, 200, 24),
+    paintWidth: n(p.paintWidth, 1, 1000, 24),
     paintSoftness: n(p.paintSoftness, 0, 1, 0.5),
     nudge: n(p.nudge, 0.1, 100, 1),
     nudgeBig: n(p.nudgeBig, 0.1, 1000, 10),

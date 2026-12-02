@@ -35,6 +35,10 @@ pub struct Page {
     pub width: u32,
     pub height: u32,
     pub rgba8: Vec<u8>,
+    /// Fonts the page names and the file does not carry, by name, each
+    /// drawn in a stand-in face; `true` with the name where it is a CJK
+    /// font, whose text the stand-in has no letters for.
+    pub missing_fonts: Vec<(String, bool)>,
 }
 
 /// What went wrong, in words.
@@ -107,10 +111,38 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // page 3 points tall at 18 dpi came back no rows high and was refused
     // in the engine's words.
     let (x_scale, y_scale) = (scale.max(1.00001 / w), scale.max(1.00001 / h));
+    // Fonts the file names but does not carry are drawn in a stand-in
+    // face, as the default does — and noted: a Japanese PDF whose fonts
+    // were left out came in blank, with no word.
+    let missing = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    let settings = {
+        let plain = InterpreterSettings::default();
+        let stand_in = plain.font_resolver.clone();
+        let noted = missing.clone();
+        InterpreterSettings {
+            font_resolver: std::sync::Arc::new(move |query| {
+                if let hayro::hayro_interpret::font::FontQuery::Fallback(f) = query {
+                    let name = f
+                        .post_script_name
+                        .clone()
+                        .or_else(|| f.font_name.clone())
+                        .unwrap_or_else(|| "a font".into());
+                    let cjk = f.character_collection.is_some();
+                    if let Ok(mut m) = noted.lock() {
+                        if !m.iter().any(|(n, _)| *n == name) {
+                            m.push((name, cjk));
+                        }
+                    }
+                }
+                stand_in(query)
+            }),
+            ..plain
+        }
+    };
     let pixmap = render(
         p,
         &RenderCache::new(),
-        &InterpreterSettings::default(),
+        &settings,
         &RenderSettings::default(),
         &PixmapSettings {
             x_scale,
@@ -120,10 +152,12 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     );
     let (width, height) = (pixmap.width() as u32, pixmap.height() as u32);
     let rgba8 = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::Alpha);
+    let missing_fonts = missing.lock().map(|m| m.clone()).unwrap_or_default();
     Ok(Page {
         width,
         height,
         rgba8,
+        missing_fonts,
     })
 }
 
@@ -149,7 +183,19 @@ mod wasm {
         out.extend_from_slice(&p.width.to_le_bytes());
         out.extend_from_slice(&p.height.to_le_bytes());
         out.extend_from_slice(&p.rgba8);
+        LAST_MISSING.with(|m| *m.borrow_mut() = p.missing_fonts);
         Ok(out)
+    }
+
+    thread_local! {
+        static LAST_MISSING: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The fonts the page drawn last named and its file did not carry,
+    /// JSON `[[name, cjk], …]`.
+    #[wasm_bindgen]
+    pub fn missing_fonts() -> String {
+        LAST_MISSING.with(|m| serde_json::to_string(&*m.borrow()).unwrap_or_else(|_| "[]".into()))
     }
 }
 

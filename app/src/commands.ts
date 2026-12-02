@@ -129,6 +129,10 @@ export function chordFromEvent(e: KeyboardEvent): string {
   // Ctrl+Alt: read as that chord, a command given Ctrl+Alt+E duplicated
   // the text being typed into and ate the ę.
   if (e.getModifierState?.("AltGraph")) return "";
+  // On a Mac the command key is ⌘, and Control is the text box's own —
+  // Ctrl+E to the end of the line, Ctrl+N to the next — which ran Quick
+  // export and New document from inside a text layer.
+  if (onAMac() && e.ctrlKey && !e.metaKey) return "";
   const parts: string[] = [];
   if (e.ctrlKey || e.metaKey) parts.push("mod");
   if (e.altKey) parts.push("alt");
@@ -165,7 +169,16 @@ export function chordFromEvent(e: KeyboardEvent): string {
   // own: Cmd+Opt+1 was recorded as Cmd+Opt+¡.
   const latin = /^Key([A-Z])$/.exec(e.code) ?? /^Digit([0-9])$/.exec(e.code);
   const typed = e.key.length === 1 ? e.key.toLowerCase() : "";
-  const letter = latin && typed && !/^[\x20-\x7e]$/.test(typed) ? latin[1].toLowerCase() : typed;
+  // A digit is the digit on its key, whatever shift or the layout makes
+  // of it: French keyboards give "&" for 1 unshifted, so Ctrl+1 did not
+  // reach Actual size, and Shift+1 read as "!" was free for a command to
+  // take from the tool family it walks.
+  const digit = /^Digit([0-9])$/.exec(e.code);
+  const letter = digit
+    ? digit[1]
+    : latin && typed && !/^[\x20-\x7e]$/.test(typed)
+      ? latin[1].toLowerCase()
+      : typed;
   const key = sign ?? printed[e.code] ?? letter;
   if (!key) return "";
   parts.push(key);
@@ -252,9 +265,10 @@ export function boundChords(
 }
 
 /** Give `chord` to a command or a menu row, as the Keys page does. A
- * chord someone else holds changes hands: the one who held it takes
- * the chord the taker had, so a swap leaves nothing unreachable, or is
- * left with none. An empty chord takes the target's away. Rebindings
+ * chord a command holds changes hands: that command takes the chord
+ * the taker had, so a swap leaves nothing unreachable, or is left with
+ * none; a menu row holding it swaps with a row, and is left with none
+ * when a command takes it. An empty chord takes the target's away. Rebindings
  * that only say a default again are not kept. */
 export function giveChord(
   target: { command: CommandId } | { row: string },
@@ -272,8 +286,12 @@ export function giveChord(
     if (holder && !("command" in target && target.command === holder)) {
       commandKeys[holder] = had && claimable(had) ? had : "";
     }
+    // A row swaps with a row; given to a command, it only lets the chord
+    // go. Handed the command's own chord, a row not in the menus just
+    // then (Copy as image, with nothing picked) took Ctrl+G unseen, and
+    // ran where Group was asked for.
     if (rowHolder && !("row" in target && target.row === rowHolder)) {
-      if (had && claimable(had)) rows[rowHolder] = had;
+      if ("row" in target && had && claimable(had)) rows[rowHolder] = had;
       else delete rows[rowHolder];
     }
   }

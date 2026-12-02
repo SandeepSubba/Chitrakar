@@ -2639,6 +2639,7 @@ impl Session {
             node: Box::new(picture),
         }];
         cmds.extend(showing.iter().map(|id| Command::RemoveNode { id: *id }));
+        cmds.extend(self.stand_ins_let_go(&showing));
         self.apply_labeled(
             Command::Batch(cmds),
             Some(if showing.len() == 1 {
@@ -2761,6 +2762,47 @@ impl Session {
             Some("Turn the text into shapes".into()),
         )?;
         Ok(group_id)
+    }
+
+    /// The layers copies stand in for `gone` with, let go of with them:
+    /// a layer of an original combined with others, cut in pieces or
+    /// merged has no one layer to be carried to, and the copy follows the
+    /// original again there, as "Follow again" has it. Left saying the
+    /// layer that went, a copy drew the original's union and its own old
+    /// rectangle over it, with nothing in the panel to take it away.
+    fn stand_ins_let_go(&self, gone: &[NodeId]) -> Vec<Command> {
+        let mut cmds = Vec::new();
+        for (id, n) in self.doc.nodes() {
+            let NodeKind::Instance { of, replaces } = &n.kind else {
+                continue;
+            };
+            if !replaces.iter().any(|r| gone.contains(r)) {
+                continue;
+            }
+            let mine = self
+                .doc
+                .children_of(*id)
+                .map(|c| c.to_vec())
+                .unwrap_or_default();
+            let mut kept = Vec::new();
+            for (k, r) in replaces.iter().enumerate() {
+                if gone.contains(r) {
+                    if let Some(&child) = mine.get(k) {
+                        cmds.push(Command::RemoveNode { id: child });
+                    }
+                } else {
+                    kept.push(*r);
+                }
+            }
+            cmds.push(Command::SetKind {
+                id: *id,
+                kind: Box::new(NodeKind::Instance {
+                    of: *of,
+                    replaces: kept,
+                }),
+            });
+        }
+        cmds
     }
 
     /// A layer of an original put back in its place as something else —
@@ -3291,6 +3333,12 @@ impl Session {
             let mut group = node.clone();
             group.kind = NodeKind::Group;
             group.opacity = 1.0;
+            // With the fade on the two inside it, the group is not the
+            // style's look either: following it, the style kept again put
+            // its fade on the group as well, and the art went to a quarter.
+            if node.opacity < 1.0 {
+                group.style = None;
+            }
             let mut plain = node.clone();
             plain.transform = Transform::default();
             plain.blend = Default::default();
@@ -3383,10 +3431,19 @@ impl Session {
         }
         let mut acc = rings.remove(0);
         for next in rings {
+            let crossing = |r: &[Vec<[f32; 2]>]| chitrakar_render::boolean::uncrossed(r).is_some();
             acc =
                 chitrakar_render::boolean::combine_or_nudge(&acc, &next, op).ok_or_else(|| {
+                    // Said for what it is: an outline that crosses itself
+                    // was told its edges overlapped exactly, which they
+                    // did not, and nothing said what to do.
                     EngineError::BadCommand(
-                        "these outlines cannot be combined — their edges overlap exactly".into(),
+                        if crossing(&acc) || crossing(&next) {
+                            "these outlines cannot be combined where one crosses itself as the other meets it — move one a little, or draw the crossing one as separate shapes"
+                        } else {
+                            "these outlines cannot be combined — their edges overlap exactly"
+                        }
+                        .into(),
                     )
                 })?;
         }
@@ -3563,6 +3620,7 @@ impl Session {
             node: Box::new(node),
         }];
         cmds.extend(ordered.iter().map(|id| Command::RemoveNode { id: *id }));
+        cmds.extend(self.stand_ins_let_go(&ordered));
         self.apply_labeled(
             Command::Batch(cmds),
             Some(format!("{} shapes", label_for(op))),
@@ -3769,6 +3827,7 @@ impl Session {
         };
         let mut work = self.doc.clone();
         let (mut cmds, mut made) = (Vec::new(), Vec::new());
+        let mut cut_away: Vec<NodeId> = Vec::new();
         for id in asked {
             let node = work.node(id)?.clone();
             let NodeKind::Vector {
@@ -3965,8 +4024,10 @@ impl Session {
             let remove = Command::RemoveNode { id };
             work.apply(remove.clone())?;
             cmds.push(remove);
+            cut_away.push(id);
         }
         if apply && !cmds.is_empty() {
+            cmds.extend(self.stand_ins_let_go(&cut_away));
             self.apply_labeled(Command::Batch(cmds), Some("Cut with the knife".into()))?;
         }
         Ok(made)
@@ -6369,7 +6430,28 @@ impl Session {
             self.replace_path(a, path(pts, hs, true), ws, "Close the path")?;
             return Ok(a);
         }
-        let (pb, mut hb, closed_b, _, wb) = self.open_path_parts(b)?;
+        let (pb, mut hb, closed_b, smooth_b, wb) = self.open_path_parts(b)?;
+        // Each part's curves as the handles they are, so the joined path
+        // draws both as they were: it kept the first's smoothing alone,
+        // and a brush stroke joined to a pen line came out faceted, or
+        // the line's corners came out waves.
+        let written = |pts: &[[f32; 2]], hs: &mut Vec<[f32; 4]>, smooth: bool| {
+            let authored = hs.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
+            if smooth && !authored && pts.len() >= 3 {
+                *hs = chitrakar_render::smooth_handles(pts, false);
+            }
+        };
+        written(&pa, &mut ha, smooth);
+        written(&pb, &mut hb, smooth_b);
+        let path = |points: Vec<[f32; 2]>, handles: Vec<[f32; 4]>, closed: bool| {
+            chitrakar_doc::VectorShape::Path {
+                points,
+                closed,
+                smooth: false,
+                handles,
+                subpaths: Vec::new(),
+            }
+        };
         if closed_b {
             return Err(EngineError::BadCommand(
                 "that path is closed already".into(),
@@ -15816,6 +15898,92 @@ mod tests {
         assert!(session.round_corners(&[sharp], f32::NAN, None).is_err());
     }
 
+    /// Two paths joined draw as they did apart, whichever is first: the
+    /// joined path kept the first one's smoothing for both, so a smooth
+    /// stroke joined to a straight line came out faceted, or the line's
+    /// corners came out waves.
+    #[test]
+    fn a_smooth_path_and_a_straight_one_join_as_they_were() {
+        let line = |points: Vec<[f32; 2]>, smooth: bool| {
+            let mut n = Node::vector(
+                "line",
+                VectorShape::Path {
+                    points,
+                    closed: false,
+                    smooth,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: chitrakar_color::AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    width: 3.0,
+                    widths: Vec::new(),
+                    cap: chitrakar_doc::StrokeCap::Round,
+                    join: chitrakar_doc::StrokeJoin::Round,
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    align: None,
+                    start_marker: chitrakar_doc::Marker::None,
+                    end_marker: chitrakar_doc::Marker::None,
+                });
+            }
+            Box::new(n)
+        };
+        for smooth_first in [true, false] {
+            let mut s = Session::new(160, 100, ColorMode::Rgb);
+            let root = s.document().root();
+            let wave = line(
+                vec![[10.0, 50.0], [30.0, 20.0], [50.0, 80.0], [70.0, 50.0]],
+                true,
+            );
+            let zigzag = line(
+                vec![[70.0, 50.0], [100.0, 20.0], [130.0, 80.0], [150.0, 50.0]],
+                false,
+            );
+            let (first, second) = if smooth_first {
+                (wave, zigzag)
+            } else {
+                (zigzag, wave)
+            };
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: first,
+            })
+            .unwrap();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 1,
+                node: second,
+            })
+            .unwrap();
+            let ids = s.document().children_of(root).unwrap().to_vec();
+            let apart = s.render().unwrap();
+            s.join_paths(ids[0], ids[1]).unwrap();
+            let joined = s.render().unwrap();
+            let mut off = 0;
+            for y in 0..100 {
+                for x in 0..160 {
+                    if (apart.get(x, y).a - joined.get(x, y).a).abs() > 0.25 {
+                        off += 1;
+                    }
+                }
+            }
+            assert!(
+                off < 20,
+                "{off} pixels changed by the join (smooth first: {smooth_first})"
+            );
+        }
+    }
+
     #[test]
     fn a_path_cut_and_joined_is_the_path_it_was() {
         let mut session = Session::new(120, 80, ColorMode::Rgb);
@@ -17000,6 +17168,99 @@ mod tests {
             .unwrap()
             .last()
             .unwrap()
+    }
+
+    /// A faded shape following a style, its line made a shape, is not
+    /// faded again when the style is kept again: the group it became
+    /// followed the style, took the style's fade on top of the fade its
+    /// two pieces carry, and went to a quarter.
+    #[test]
+    fn an_outlined_faded_shape_is_not_faded_again_by_its_style() {
+        let mut s = Session::new(120, 80, ColorMode::Rgb);
+        let stroked = |s: &mut Session, name: &str, x: f32| -> NodeId {
+            let id = add_rect(s, name, 40.0, 40.0);
+            let mut node = s.document().node(id).unwrap().clone();
+            if let NodeKind::Vector { stroke, .. } = &mut node.kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    width: 6.0,
+                    widths: Vec::new(),
+                    cap: Default::default(),
+                    join: Default::default(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    align: None,
+                    start_marker: chitrakar_doc::Marker::None,
+                    end_marker: chitrakar_doc::Marker::None,
+                });
+            }
+            s.apply(Command::SetKind {
+                id,
+                kind: Box::new(node.kind),
+            })
+            .unwrap();
+            s.apply(Command::SetOpacity { id, opacity: 0.5 }).unwrap();
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 20.0),
+            })
+            .unwrap();
+            id
+        };
+        let a = stroked(&mut s, "a", 10.0);
+        let b = stroked(&mut s, "b", 70.0);
+        s.keep_style("look", a).unwrap();
+        s.apply_style("look", &[a, b]).unwrap();
+        s.outline_stroke(a).unwrap();
+        let before = s.render().unwrap();
+        s.keep_style("look", b).unwrap();
+        let after = s.render().unwrap();
+        for (x, y) in [(30, 40), (12, 22)] {
+            assert!(
+                (before.get(x, y).a - after.get(x, y).a).abs() < 1e-4,
+                "at {x},{y}: {:?} became {:?}",
+                before.get(x, y),
+                after.get(x, y)
+            );
+        }
+    }
+
+    /// A copy's own layer for one of the original's that is combined with
+    /// another goes with it, and the copy follows the original's new
+    /// layer: it went on drawing its own old rectangle over the union,
+    /// standing in for a layer that was gone, with nothing to let it go.
+    #[test]
+    fn a_copys_own_layer_goes_with_the_layer_it_stood_in_for() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 40.0, 40.0);
+        let b = add_rect(&mut s, "b", 40.0, 40.0);
+        s.apply(Command::SetTransform {
+            id: b,
+            transform: Transform::translation(20.0, 10.0),
+        })
+        .unwrap();
+        let group = s.group_nodes(&[a, b], "pair").unwrap();
+        let copy = s.make_instance(group).unwrap();
+        s.override_child(copy, 0).unwrap();
+        assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
+        s.boolean_nodes(&[a, b], "union").unwrap();
+        let NodeKind::Instance { replaces, .. } = &s.document().node(copy).unwrap().kind else {
+            panic!("still a copy")
+        };
+        assert!(replaces.is_empty(), "it stands in for nothing that is gone");
+        assert!(
+            s.document().children_of(copy).unwrap().is_empty(),
+            "and its own layer is let go"
+        );
+        assert!(s.render().is_ok());
+        // One step: undo brings the copy's own layer back with the two.
+        assert!(s.undo().unwrap());
+        assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
     }
 
     /// A live copy of a layer wearing a shadow and a mask writes its own

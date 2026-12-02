@@ -65,7 +65,7 @@ import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
 import { enginePicture } from "./picture";
-import { pdfReader, unpackPage } from "./pdf";
+import { missingFontNotes, pdfReader, unpackPage } from "./pdf";
 import { readRaw } from "./raw";
 import {
   importKind,
@@ -107,7 +107,7 @@ import { PreferencesDialog, type PrefGroup } from "./PreferencesDialog";
 import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
 import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
-import { draftsAreKept, guardSession } from "./engineGuard";
+import { draftsAreKept, engineStopped, guardSession, isEngineTrap } from "./engineGuard";
 import {
   addLensFiles,
   forgetLensFile,
@@ -863,7 +863,12 @@ async function putDraft(
    * answered, whose pictures were deleted from under it as stale. */
   spare: string[] = [],
 ): Promise<void> {
-  if (draftSlot < 0) return;
+  // No slot of its own (every one held by another tab): nothing is kept,
+  // and the engine stopping must not promise it back.
+  if (draftSlot < 0) {
+    draftsAreKept(false);
+    return;
+  }
   const db = await draftDb();
   if (!db) {
     draftsAreKept(false);
@@ -2370,7 +2375,10 @@ const sub = (
  * are rebound as that command, so the Keys page does not offer them a
  * second time among the other rows. */
 const COMMAND_ROWS = new Set([
-  "new", "open", "save", "save-as", "export", "export-png", "undo", "redo",
+  // The rows' own ids, which are not always their commands': New and the
+  // two steps of Arrange were listed again under "Everything else" with
+  // no chord, and one given a chord there showed two.
+  "new", "newDoc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "undo", "redo",
   "cut", "copy", "paste", "duplicate", "copy-style", "paste-style",
   "find-replace", "select-all", "deselect", "pick-inverse", "bring-front", "send-back",
   "group", "ungroup", "clip", "zoom-in", "zoom-out", "actual-size", "fit",
@@ -2479,7 +2487,7 @@ function markNothingToDo(entries: MenuEntry[], idle: Record<string, boolean>) {
  * after whatever the row already says (a tick, "Del"). */
 function markMenuKeys(entries: MenuEntry[], menuOf: Record<string, string>) {
   for (const e of entries) {
-    if (e.kind === "item" && menuOf[e.id]) {
+    if (e.kind === "item" && menuOf[e.id] && (isTauri() || !browserKeeps(menuOf[e.id]))) {
       const chord = chordLabel(menuOf[e.id]);
       e.hint = e.hint ? `${e.hint}  ${chord}` : chord;
     } else if (e.kind === "sub") {
@@ -3171,7 +3179,11 @@ export function App() {
   const hint = useCallback(
     (id: CommandId) => {
       const chord = chords.of[id];
-      return chord ? chordLabel(chord) : undefined;
+      // Not a chord the browser keeps for itself, outside the shell: a
+      // Save given Ctrl+W was shown as Ctrl+W in the menu and the bar,
+      // and pressing it closed the tab.
+      if (!chord || (!isTauri() && browserKeeps(chord))) return undefined;
+      return chordLabel(chord);
     },
     [chords],
   );
@@ -11588,10 +11600,16 @@ export function App() {
    * transform's own first column, which is where a rotation lives: a
    * layer that has also been sheared has no single angle, and this is
    * the one its own x axis sits at. */
+  /** How far a layer is turned, in radians. A mirrored one is read as a
+   * flip across its upright and then the turn, as Illustrator reads it:
+   * read off its first side alone, a flip was a turn of 180, and typing
+   * 0 to undo it turned the shape upside down. */
+  const turnOf = (t: Transform): number =>
+    (t.a * t.d - t.b * t.c < 0 ? Math.atan2(-t.b, -t.a) : Math.atan2(t.b, t.a)) || 0;
   const selAngle = (): number => {
     if (!session || selected === null) return 0;
     const t = toTransform(session.transform_of(selected));
-    return (Math.atan2(t.b, t.a) * 180) / Math.PI;
+    return ((turnOf(t) * 180) / Math.PI) || 0;
   };
 
   /** Turn the picked layer to an angle rather than by one: the knob is
@@ -11623,7 +11641,7 @@ export function App() {
       return;
     }
     const t = toTransform(session.transform_of(selected));
-    const d = (degrees * Math.PI) / 180 - Math.atan2(t.b, t.a);
+    const d = (degrees * Math.PI) / 180 - turnOf(t);
     if (!Number.isFinite(d) || Math.abs(d) < 1e-6) return;
     // About the middle of its own box, in the space it sits in: that
     // point stays put through any turn, so turns undo one another.
@@ -14084,6 +14102,9 @@ export function App() {
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
       placed(session.place_rgba(drawn.width, drawn.height, drawn.rgba, label), was);
+      // What its fonts left out, said as any file's import says it.
+      const fontNotes = missingFontNotes(pdf);
+      setImportNotes(fontNotes.length > 0 ? { name: label, notes: fontNotes } : null);
       // Opened, the page is the PDF's page at the resolution asked for:
       // left at 72, an A4 opened at 300 dpi went back out as a PDF a page
       // four times too large, and every printed size read wrong.
@@ -14647,6 +14668,12 @@ export function App() {
       try {
         WasmSession.register_font(name, new Uint8Array(buf));
       } catch (err) {
+        // The engine stopping on it is the engine stopped, not a face
+        // turned away: the page went on with an engine left half-written.
+        if (isEngineTrap(err)) {
+          engineStopped(err);
+          return;
+        }
         alert(`Could not load font: ${said(err)}`);
         return;
       }
@@ -19948,6 +19975,7 @@ const keyHelp = (
   const c = (id: CommandId) => {
     const chord = chordOf[id];
     if (!chord) return "(no key)";
+    if (!isTauri() && browserKeeps(chord)) return `(no key: the browser keeps ${chordLabel(chord)})`;
     return chord === "shift+/" ? "?" : chordLabel(chord);
   };
   const cs = (...ids: CommandId[]) => ids.map(c).join(", ");

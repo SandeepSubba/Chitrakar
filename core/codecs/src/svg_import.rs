@@ -368,6 +368,35 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // box worked out for the grid turned, a 17×33 picture in a 17×33
     // box was drawn 8.8×17, and stretched one spilled far past its box.
     opt.image_href_resolver.resolve_data = Box::new(|mime, data, opts| {
+        // A drawing the file carries as a picture is read as one more
+        // SVG, and asked what the file itself is asked: wrapped as a
+        // picture, groups a thousand deep crashed the tab and a slow
+        // style rule held the engine forty seconds, past every check.
+        let picture = data.starts_with(&[0xff, 0xd8])
+            || data.starts_with(b"\x89PNG")
+            || data.starts_with(b"GIF8")
+            || (data.len() > 12 && &data[8..12] == b"WEBP");
+        if mime == "image/svg+xml" || (mime == "text/plain" && !picture) {
+            // And not drawings in drawings past a few deep: each is read
+            // inside the one that carries it, on the same stack.
+            let why = if CARRIED_DEPTH.with(|d| d.get()) >= 4 {
+                Some("it carries drawings inside drawings more than four deep".to_string())
+            } else {
+                nested_svg_trouble(&data)
+            };
+            if let Some(why) = why {
+                FILTER_NOTES.with(|n| {
+                    n.borrow_mut().push(format!(
+                        "a drawing it carries as a picture is left out: {why}"
+                    ))
+                });
+                return None;
+            }
+            CARRIED_DEPTH.with(|d| d.set(d.get() + 1));
+            let kind = (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opts);
+            CARRIED_DEPTH.with(|d| d.set(d.get() - 1));
+            return kind;
+        }
         if mime.starts_with("image/") {
             if let Some(upright) = upright_if_turned(&data) {
                 return Some(usvg::ImageKind::PNG(std::sync::Arc::new(upright)));
@@ -439,6 +468,8 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     opt.font_family = "DejaVu Sans".to_string();
     REFUSED_PICTURES.with(|n| n.set(0));
     OTHER_PICTURES.with(|n| n.set(0));
+    DRAWN_USED.with(|d| d.set(0.0));
+    COARSER.with(|c| c.set(false));
     FILTER_NOTES.with(|n| n.borrow_mut().clear());
     FILTERS_LEFT.with(|n| n.set(0));
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
@@ -447,13 +478,21 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     let mut notes = notes;
     match REFUSED_PICTURES.with(|n| n.replace(0)) {
         0 => {}
+        // Or past the memory left for them: sound pictures dropped for
+        // want of room were called damaged.
         1 => notes.push(
-            "a picture in it could not be read (damaged, or past 150 megapixels) and is left out"
+            "a picture in it could not be read (damaged, past 150 megapixels, or more than there is memory left for) and is left out"
                 .into(),
         ),
         n => notes.push(format!(
-            "{n} pictures in it could not be read (damaged, or past 150 megapixels) and are left out"
+            "{n} pictures in it could not be read (damaged, past 150 megapixels, or more than there is memory left for) and are left out"
         )),
+    }
+    if COARSER.with(|c| c.replace(false)) {
+        notes.push(
+            "it has more soft masks and patterns than are drawn in full in reason, so the later ones are drawn coarser"
+                .into(),
+        );
     }
     match OTHER_PICTURES.with(|n| n.replace(0)) {
         0 => {}
@@ -491,6 +530,29 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         groups: got.groups,
         notes,
     })
+}
+
+/// Why a drawing carried inside an SVG as a picture is past reading, as
+/// the file itself would be: nested too deep, or past `past_reason`.
+fn nested_svg_trouble(data: &[u8]) -> Option<String> {
+    let inflated;
+    let data = if data.starts_with(&[0x1f, 0x8b]) {
+        match inflate_capped(data) {
+            Ok(d) => {
+                inflated = d;
+                &inflated[..]
+            }
+            Err(why) => return Some(why),
+        }
+    } else {
+        data
+    };
+    if nested_deeper_than(data, MAX_NESTING) {
+        return Some(format!(
+            "it nests its elements more than {MAX_NESTING} deep, more than the editor reads"
+        ));
+    }
+    past_reason(data)
 }
 
 /// Whether the root element's width or height is a length of the
@@ -3158,6 +3220,32 @@ fn walk(
 /// The most pixels a soft mask is drawn with before it is drawn coarser.
 const SOFT_MOST: f32 = 16_000_000.0;
 
+/// The most pixels every soft mask and pattern of one file are drawn with
+/// together. Held to each alone, three hundred masked rectangles in a
+/// file of 40 KB asked for gigabytes and stopped the engine; past this,
+/// what is left is drawn coarser, and said.
+const DRAWN_MOST: f32 = if cfg!(test) {
+    4_000_000.0
+} else {
+    48_000_000.0
+};
+
+/// The pixels a mask or pattern of `area` pixels at full size may have,
+/// what is left of the file's `DRAWN_MOST` taken into account: never
+/// fewer than a small tile's, so each still has a shape.
+fn drawn_room(most: f32, area: f32) -> f32 {
+    let left = (DRAWN_MOST - DRAWN_USED.with(|d| d.get())).max(65_536.0);
+    if area.min(most) > left {
+        COARSER.with(|c| c.set(true));
+    }
+    most.min(left)
+}
+
+/// What a mask or pattern of `pixels` took from the file's budget.
+fn drawn_spent(pixels: u32) {
+    DRAWN_USED.with(|d| d.set(d.get() + pixels as f32));
+}
+
 /// What a soft mask on a group placed at `at` lets through, with
 /// `region` cut out of it as well, as a raster mask over the box both
 /// reach — in document units, a pixel a unit unless that is more than
@@ -3224,7 +3312,7 @@ fn soft_mask(
     // page can be: held to the total alone, a mask a billion wide and a
     // few tall kept the total and asked for a row no machine has.
     let side = chitrakar_doc::MAX_CANVAS_SIDE as f32;
-    let k = (SOFT_MOST / ((x1 - x0) * (y1 - y0)))
+    let k = (drawn_room(SOFT_MOST, (x1 - x0) * (y1 - y0)) / ((x1 - x0) * (y1 - y0)))
         .sqrt()
         .min(side / (x1 - x0))
         .min(side / (y1 - y0))
@@ -3233,6 +3321,7 @@ fn soft_mask(
         ((x1 - x0) * k).ceil().max(1.0) as u32,
         ((y1 - y0) * k).ceil().max(1.0) as u32,
     );
+    drawn_spent(w * h);
     // Document → the mask's pixels.
     let grid = usvg::Transform::from_scale(k, k).pre_translate(-x0, -y0);
     let mut cover = vec![1.0f32; (w * h) as usize];
@@ -3454,11 +3543,14 @@ fn pattern_picture(
     if !(bw >= 1.0 && bh >= 1.0) {
         return None;
     }
-    let k = (PATTERN_MOST / (bw * bh)).sqrt().min(1.0);
+    let k = (drawn_room(PATTERN_MOST, bw * bh) / (bw * bh))
+        .sqrt()
+        .min(1.0);
     let (w, h) = (
         (bw * k).ceil().max(1.0) as u32,
         (bh * k).ceil().max(1.0) as u32,
     );
+    drawn_spent(w * h);
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for j in 0..h {
         for i in 0..w {
@@ -3618,6 +3710,13 @@ fn without_drawio_warning(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 thread_local! {
+    /// The pixels this import's soft masks and patterns have taken.
+    static DRAWN_USED: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// Whether any of them was drawn coarser to keep within the budget.
+    static COARSER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many drawings deep the reader is, inside drawings a file
+    /// carries as pictures.
+    static CARRIED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Pictures the file carries that could not be read, this import.
     static REFUSED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Pictures of a kind the engine does not read (WebP, GIF), this import.
@@ -7318,6 +7417,85 @@ mod tests {
     /// every way its steps fall among an element's ancestors: fourteen
     /// steps over thirty-two groups, 377 bytes, held the page for most of a
     /// minute. Refused in words; eight over twenty reads at once.
+    /// Soft masks and patterns are drawn within one budget for the whole
+    /// file: held to each alone, three hundred masked rectangles in 40 KB
+    /// asked for gigabytes and stopped the engine. Past it, the rest are
+    /// drawn coarser, and that is said.
+    #[test]
+    fn many_soft_masks_are_held_to_one_budget() {
+        let mut svg = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='400'><defs><linearGradient id='g'><stop offset='0' stop-color='white'/><stop offset='1' stop-color='black'/></linearGradient>",
+        );
+        for i in 0..40 {
+            svg.push_str(&format!(
+                "<mask id='m{i}' maskUnits='userSpaceOnUse' x='0' y='0' width='400' height='400'><rect width='400' height='400' fill='url(#g)'/></mask>"
+            ));
+        }
+        svg.push_str("</defs>");
+        for i in 0..40 {
+            svg.push_str(&format!(
+                "<rect width='400' height='400' fill='red' mask='url(#m{i})'/>"
+            ));
+        }
+        svg.push_str("</svg>");
+        let got = import_svg(svg.as_bytes()).expect("it comes in");
+        let pixels: usize = got.masks.iter().map(|m| m.rgba.len() / 4).sum();
+        // 40 of 160,000 pixels each is 6.4 million, past the test's 4.
+        assert!(pixels < 5_000_000, "{pixels} mask pixels in all");
+        assert!(
+            got.notes.iter().any(|n| n.contains("drawn coarser")),
+            "{:?}",
+            got.notes
+        );
+    }
+
+    /// A drawing carried inside an SVG as a picture is asked what the
+    /// file is asked: wrapped as one, groups a thousand deep crashed the
+    /// tab and a slow style rule held the engine forty seconds. Left out
+    /// and said; the file around it still comes in.
+    #[test]
+    fn a_drawing_carried_as_a_picture_is_checked_as_a_file() {
+        let wrap = |inner: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='10' height='10' fill='red'/><image width='20' height='20' href='data:image/svg+xml;base64,{}'/></svg>",
+                crate::svg::base64_for_tests(inner.as_bytes())
+            )
+        };
+        let deep = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{}<rect width='10' height='10'/>{}</svg>",
+            "<g>".repeat(1000),
+            "</g>".repeat(1000)
+        );
+        let slow = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><style>x{}{{fill:red}}</style>{}<rect width='10' height='10'/>{}</svg>",
+            " g".repeat(14),
+            "<g>".repeat(32),
+            "</g>".repeat(32)
+        );
+        for inner in [deep, slow] {
+            let started = std::time::Instant::now();
+            let got = import_svg(wrap(&inner).as_bytes()).expect("the file around it comes in");
+            assert!(started.elapsed().as_secs_f32() < 2.0, "read at once");
+            assert!(!got.shapes.is_empty(), "with its own shapes");
+            assert!(
+                got.notes.iter().any(|n| n.contains("carries as a picture")),
+                "{:?}",
+                got.notes
+            );
+        }
+        // Drawings in drawings stop a few deep.
+        let mut nested = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='5' height='5'/></svg>".to_string();
+        for _ in 0..10 {
+            nested = wrap(&nested);
+        }
+        let got = import_svg(nested.as_bytes()).expect("comes in");
+        assert!(
+            got.notes.iter().any(|n| n.contains("more than four deep")),
+            "{:?}",
+            got.notes
+        );
+    }
+
     #[test]
     fn a_style_rule_reaching_down_too_many_ways_is_refused() {
         let nested = |depth: usize, steps: usize| {

@@ -217,6 +217,10 @@ without reading anything else.*
      coming back as another file, an old page driving a new build's
      engine, a swipe setting the slider it landed on, an alt-tap
      forgetting a kept setup.
+     The sixty-sixth: a drawing carried as a picture read past every
+     check, CFF bombs through framing, a live copy's layer orphaned by a
+     boolean, a browser's own chord promised for Save, an SVG of masks
+     stopping the engine.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13145,6 +13149,76 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-sixth audit (December 2026).** Its check of round 65: a
+  drawing carried inside an SVG as a picture (`data:image/svg+xml`) was
+  read past every check — groups a thousand deep crashed the tab, five
+  thousand stopped the engine, a slow style rule held it forty seconds
+  (a carried drawing is asked what the file is asked, and drawings in
+  drawings stop four deep; what is left out is said); CFF bombs got past
+  the check three ways more — the outlines' table listed twice (the
+  outliner reads the last), a header said to be shorter than the
+  outliner reads it, and one bad entry in a list, which dropped the list
+  here and only the entry there; a global list said to hold all ones
+  likewise (each read as the outliner reads it); a CID face's FDSelect
+  of 65,535 ranges took fifteen seconds to check (filled range by range,
+  in milliseconds); a list's count of all ones wrapped round on a 32-bit
+  engine and stopped it as a font was loaded, and the page went on with
+  the engine half-written (counted without wrapping, and a stop there is
+  the engine stopped); a tab holding no draft slot was still promised
+  its draft back (said). Limits: a wand region added to over a grainy
+  gradient at 12 MP is still tens of seconds in a browser.
+  Its editing pass, an illustrator: a live copy's own layer for one the
+  original combined, cut with the knife or merged was left standing in
+  for a layer that was gone, drawn over the result with nothing to let
+  it go (let go with it, so the copy follows the original's new layer);
+  Join paths kept the first path's smoothing for both, so a brush stroke
+  joined to a pen line came out faceted or the line's corners waves
+  (each part's curves written as handles first); a faded shape following
+  a style, its line made a shape, was faded again when the style was kept
+  again (the group lets the style go when its pieces carry the fade); a
+  layer flipped across read as turned 180, and typing 0 turned it upside
+  down (a mirror is read as a flip and then the turn, as Illustrator
+  reads it); a combine refused over an outline that crosses itself said
+  the edges overlapped exactly (says what it is and what to do). Limits:
+  about one combine in two hundred with an outline that crosses itself
+  is refused; a vector mask stays in the page's space as its layer
+  moves; Make a path on an ellipse with an inside line moves the line's
+  inner edge about a pixel; after Stroke to shape the group shows 100%
+  while its pieces carry the fade.
+  Its files pass, other programs' files coming in: an SVG of three
+  hundred masked rectangles in 40 KB, or a hundred pattern fills,
+  stopped the engine as it opened, each mask and pattern held to a size
+  alone and none to a total (one budget for the whole file, past which
+  the rest are drawn coarser, and said); a PDF whose Chinese or
+  Japanese fonts were not in it came in with that text gone and nothing
+  said (the fonts it names and does not carry are said as it comes in;
+  there is still no face for that text); sound pictures left out for
+  want of memory were said to be damaged (said as it may be). Limits: a
+  pattern fill placed on a print-resolution page is drawn soft; a TIFF
+  whose first page is its thumbnail opens as the thumbnail; ZSTD, WebP
+  and LZMA TIFFs are refused in the decoder's words, and a signed
+  16-bit one as "64-bit"; Sketch's shadow comes in as a filter left out.
+  Its interface pass, a power user who sets everything to their own
+  taste: a chord the browser keeps (Ctrl+W, Ctrl+T, Ctrl+Shift+N) given
+  to Save, Export or Group was shown on the menus, the bar's tooltips
+  and the keys sheet, and pressed it closed the tab (held back
+  everywhere, as New and Open were); on a Mac Control was read as ⌘, so
+  Ctrl+E in a text layer exported and Ctrl+N asked for a new document
+  (Control makes no chord there); a paint brush wider than 200 was put
+  back to 200 on reload (kept to a thousand, as the field and the
+  brackets allow); a command given a chord a menu row held handed the
+  row its own, and a row not in the menus just then took Ctrl+G unseen
+  and ran for Group (the row lets it go); Shift and a digit was read as
+  the sign it types, so a command could take Shift+1 from a tool family
+  and a French keyboard's Ctrl+1 did nothing (a digit is the digit on
+  its key); New and the two steps of Arrange were listed again on the
+  Keys page with no chord (their rows' own names). Limits: a row's chord
+  runs while the row is greyed out; Cmd+Q, Cmd+H and Cmd+M are not
+  counted as the browser's; Option with E, U, I, N or ` is a dead key on
+  a Mac and makes no chord; turning off the draft deletes every kept one
+  without asking; Preferences offers a 64-pixel grid the View menu does
+  not; two export setups differing only in their area share a name;
+  Put everything back leaves the brush in hand until a reload.
   **A sixty-fifth audit (December 2026).** Its check of round 64: CFF
   faces still got past the count through their DICTs — an offset written
   as a real number (read as nought), a key said twice (the outliner
