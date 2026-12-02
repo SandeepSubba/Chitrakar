@@ -1975,8 +1975,35 @@ impl RawPhoto {
 
     /// The white balance that makes the colour at (`x`, `y`) of a preview
     /// grey: what is there, three by three, taken as the light's colour.
-    pub fn white_at(&self, preview: &RawPreview, x: u32, y: u32) -> Option<[f32; 2]> {
+    ///
+    /// The point is where it is on the preview as `shown` developed it:
+    /// through the lens's straightening, if that moved it, back to where
+    /// its colour came from. Read where it was clicked, a grey card near a
+    /// corner of a wide lens's photograph read the wall beside it, and
+    /// turned blue.
+    pub fn white_at(
+        &self,
+        preview: &RawPreview,
+        shown: Option<&RawDevelop>,
+        x: u32,
+        y: u32,
+    ) -> Option<[f32; 2]> {
         let (x, y) = preview.unturn(x as usize, y as usize, self.orientation)?;
+        let (w, h) = (preview.width, preview.height);
+        let geometry = shown.and_then(|s| self.straighten(s, w, h));
+        let (x, y) = match geometry.filter(|_| w >= 2 && h >= 2) {
+            Some(g) => {
+                // As `orient_through` reads it: from the middle, in the
+                // preview's own rows; green's place, the middle of the three.
+                let (hw, hh) = (w as f32 * 0.5, h as f32 * 0.5);
+                let f = g.sources(x as f32 + 0.5 - hw, y as f32 + 0.5 - hh)[1];
+                (
+                    (f[0] + hw - 0.5).round().clamp(0.0, (w - 1) as f32) as usize,
+                    (f[1] + hh - 0.5).round().clamp(0.0, (h - 1) as f32) as usize,
+                )
+            }
+            None => (x, y),
+        };
         let mut sum = [0f32; 3];
         for yy in y.saturating_sub(1)..(y + 2).min(preview.height) {
             for xx in x.saturating_sub(1)..(x + 2).min(preview.width) {
@@ -3546,6 +3573,48 @@ mod tests {
         );
     }
 
+    /// Picking grey on a photograph its lens straightens reads the colour
+    /// from where the point shown came from: read where it was clicked, a
+    /// grey card near a corner read the orange wall beside it.
+    #[test]
+    fn picking_grey_reads_through_the_lens() {
+        let (w, h) = (200u32, 150u32);
+        let packed = sample::packed(w, h, 4095, [1.0; 3], |x, y| {
+            if (22..34).contains(&x) && (14..26).contains(&y) {
+                [0.4; 3]
+            } else {
+                [0.9, 0.45, 0.12]
+            }
+        });
+        let mut photo = crate::raw::unpack(&packed).unwrap();
+        photo.lens = Some(lens_of([-15.0, -15.0], [100.0, 100.0], 0.0, 0.0));
+        let s = RawDevelop::default();
+        let preview = photo.preview(200);
+        let shown = preview.develop(&photo, &s);
+        // The card where the preview shows it: its greyest pixels' middle.
+        let (sw, sh) = (shown.width as usize, shown.height as usize);
+        let (mut sx, mut sy, mut n) = (0usize, 0usize, 0usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let p = &shown.rgba8[(y * sw + x) * 4..(y * sw + x) * 4 + 3];
+                let spread = p.iter().max().unwrap() - p.iter().min().unwrap();
+                if spread < 12 && p[1] > 40 {
+                    sx += x;
+                    sy += y;
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 20, "the card is shown ({n} pixels)");
+        let (cx, cy) = ((sx / n) as u32, (sy / n) as u32);
+        let [k, _] = photo.white_at(&preview, Some(&s), cx, cy).unwrap();
+        let [shot, _] = photo.as_shot_white();
+        assert!(
+            (k - shot).abs() < 300.0,
+            "picked {k} K where the card, grey as shot, is {shot} K"
+        );
+    }
+
     #[test]
     fn a_lens_s_pincushion_is_zoomed_so_no_corner_is_empty() {
         // Points taken from further out than they land: without a zoom
@@ -4766,7 +4835,7 @@ mod tests {
         let photo = grey_card([0.8, 1.0, 0.6]);
         // Start from a cast, then pick the mid grey.
         let preview = photo.preview(16);
-        let white = photo.white_at(&preview, 3, 4).unwrap();
+        let white = photo.white_at(&preview, None, 3, 4).unwrap();
         let img = photo.develop(&RawDevelop {
             white: Some(white),
             ..Default::default()

@@ -166,13 +166,24 @@ struct Clipboard {
     /// another kept under its name (the panel names them alike) it is
     /// not, and the pasted layer was restyled by a look it never had.
     styles: std::collections::HashMap<String, u64>,
+    /// A region of a layer rather than the layer: pasted back where it was,
+    /// as a selection is in Photoshop. Taken for a layer pasted over its
+    /// original, it was nudged twelve pixels, and a cut and paste left an
+    /// L of the picture bare beside it.
+    region: bool,
 }
 
 #[derive(Clone)]
 struct ClippedPicture {
+    /// Its content id: a paste back into a document that has it already
+    /// copies nothing.
+    id: String,
     width: u32,
     height: u32,
-    rgba8: Vec<u8>,
+    /// Shared, so a paste reads the clipboard without copying every
+    /// picture in it first: ten photographs pasted took twice their size
+    /// in fresh memory and stopped the engine.
+    rgba8: std::sync::Arc<[u8]>,
     capture: Option<chitrakar_doc::Capture>,
 }
 
@@ -1721,47 +1732,68 @@ impl Session {
         for region in self.doc.regions() {
             region.mask.each_resource(&mut take);
         }
+        // Each step's inverse is read once, and each spare picture counted
+        // against the steps that name it: read afresh on every round, six
+        // thousand small steps held a Delete for twenty-three seconds.
+        let said = |e: &HistoryEntry| serde_json::to_string(&e.inverse).unwrap_or_default();
+        let mut undo_said: Vec<String> = self.undo.iter().map(said).collect();
+        let rest_said = |this: &Self| -> Vec<String> {
+            this.redo
+                .iter()
+                .chain(this.cleared_redo.iter().flat_map(|(_, list)| list.iter()))
+                .map(said)
+                .collect()
+        };
+        let mut rest = rest_said(self);
+        // (id, size, steps that can be undone naming it, named by redo)
+        let mut spare: Vec<(String, usize, usize, bool)> = self
+            .doc
+            .resources()
+            .filter(|(id, _)| !used.contains(id.as_str()))
+            .map(|(id, r)| {
+                let steps = undo_said.iter().filter(|s| s.contains(id.as_str())).count();
+                let later = rest.iter().any(|s| s.contains(id.as_str()));
+                (id.clone(), r.rgba8.len(), steps, later)
+            })
+            .collect();
         loop {
-            let spare: Vec<(String, usize)> = self
-                .doc
-                .resources()
-                .filter(|(id, _)| !used.contains(id.as_str()))
-                .map(|(id, r)| (id.clone(), r.rgba8.len()))
-                .collect();
-            if spare.iter().map(|(_, n)| n).sum::<usize>() <= HISTORY_PICTURES_MOST {
-                return;
-            }
             // Pictures no step still standing names go first — and the
             // redo list a step cleared is still standing: taken back, the
             // step gives it back (`take_back`), and freed from under it,
             // five photographs redone came back empty.
-            let said: Vec<String> = self
-                .undo
-                .iter()
-                .chain(self.redo.iter())
-                .chain(self.cleared_redo.iter().flat_map(|(_, list)| list.iter()))
-                .map(|e| serde_json::to_string(&e.inverse).unwrap_or_default())
-                .collect();
-            let mut freed = false;
-            for (id, _) in &spare {
-                if !said.iter().any(|s| s.contains(id.as_str())) {
+            spare.retain(|(id, _, steps, later)| {
+                let free = *steps == 0 && !*later;
+                if free {
                     self.doc.remove_resource(id);
-                    freed = true;
                 }
-            }
-            if freed {
-                continue;
+                !free
+            });
+            if spare.iter().map(|(_, n, _, _)| n).sum::<usize>() <= HISTORY_PICTURES_MOST {
+                return;
             }
             // Then the redo list a step cleared, which only a step taken
             // back would give back — before any step that can be undone.
             if self.cleared_redo.take().is_some() {
+                rest = rest_said(self);
+                for (id, _, _, later) in &mut spare {
+                    *later = rest.iter().any(|s| s.contains(id.as_str()));
+                }
                 continue;
             }
-            // Then the oldest step, and round again.
-            if self.undo.is_empty() {
+            // Then the oldest step, and round again — but never the step
+            // just made: past the budget in one step, twelve photographs
+            // deleted let go of the whole history, the Delete with it,
+            // and could not be brought back.
+            if self.undo.len() <= 1 {
                 return;
             }
             self.forgotten = self.undo.remove(0).serial;
+            let gone = undo_said.remove(0);
+            for (id, _, steps, _) in &mut spare {
+                if gone.contains(id.as_str()) {
+                    *steps -= 1;
+                }
+            }
         }
     }
 
@@ -2552,6 +2584,12 @@ impl Session {
             },
         )?;
         let resource_id = self.doc.add_resource(w, h, surface.to_srgb8());
+        // Still the photograph it was made from, as an export says: merged,
+        // a raw and an adjustment over it lost their camera, and the JPEG
+        // after it carried none.
+        if let Some(capture) = self.capture_among(&showing) {
+            self.doc.set_capture(&resource_id, capture);
+        }
         let name = if showing.len() == 1 {
             self.doc.node(top)?.name.clone()
         } else {
@@ -5113,9 +5151,18 @@ impl Session {
         ];
         for &child in self.doc.children_of(id)? {
             let kid = self.doc.node(child)?;
-            let Bounds::Rect(x0, y0, x1, y1) =
-                chitrakar_render::occupied_bounds_in_parent_space(&self.doc, child)?
-            else {
+            // Text is pinned by the box it is said to be, not by the room
+            // left round it for a letter's ink: measured with that, a
+            // title pinned both sides crept in from its margins by a
+            // sixth of every widening.
+            let said = match &kid.kind {
+                NodeKind::Text(spec) if spec.along.is_none() => {
+                    let [x0, y0, x1, y1] = chitrakar_render::text::bounds(spec);
+                    chitrakar_render::transformed_local_bounds(kid.transform, (x0, y0, x1, y1))
+                }
+                _ => chitrakar_render::occupied_bounds_in_parent_space(&self.doc, child)?,
+            };
+            let Bounds::Rect(x0, y0, x1, y1) = said else {
                 // An adjustment or a filter fills whatever it is in and
                 // has no box to pin by; it needs no moving either. Its
                 // mask does — a graduated filter's fade is somewhere on
@@ -6813,6 +6860,10 @@ impl Session {
     /// Put copied layers on the clipboard, with the pictures, originals
     /// and followed layers they need to be put down anywhere.
     fn to_clipboard(&self, roots: Vec<ClipNode>) {
+        self.to_clipboard_as(roots, false)
+    }
+
+    fn to_clipboard_as(&self, roots: Vec<ClipNode>, region: bool) {
         let (mut resources, mut originals) = (Vec::new(), Vec::new());
         for root in &roots {
             self.collect_resources(root, &mut resources, &mut originals);
@@ -6833,6 +6884,7 @@ impl Session {
                 from: self.origin,
                 followed,
                 styles,
+                region,
             })
         });
     }
@@ -6949,11 +7001,13 @@ impl Session {
     ) {
         let mut take = |rid: &str| {
             if let Some(r) = self.doc.resource(rid) {
-                if !r.rgba8.is_empty() {
+                // Once a picture, however many layers show it.
+                if !r.rgba8.is_empty() && !out.iter().any(|p| p.id == rid) {
                     out.push(ClippedPicture {
+                        id: rid.to_string(),
                         width: r.width,
                         height: r.height,
-                        rgba8: r.rgba8.clone(),
+                        rgba8: std::sync::Arc::from(r.rgba8.as_slice()),
                         capture: r.capture.clone(),
                     });
                 }
@@ -6980,12 +7034,26 @@ impl Session {
         let Some(clip) = CLIPBOARD.with(|c| c.borrow().clone()) else {
             return Ok(Vec::new());
         };
-        // Restore pixels first: content-addressed ids mean this is a no-op
-        // when pasting back into the document the copy came from.
+        // Restore pixels first: content-addressed ids mean nothing is
+        // copied when pasting back into the document the copy came from.
+        // What is not here yet is asked room for first, and refused in
+        // words rather than stopping the engine part way.
+        let wanted: usize = clip
+            .resources
+            .iter()
+            .filter(|p| self.doc.resource(&p.id).is_none())
+            .map(|p| p.rgba8.len())
+            .sum();
+        if wanted > 0 {
+            Self::room_for(wanted, "the pictures being pasted")?;
+        }
         for picture in &clip.resources {
-            let id = self
-                .doc
-                .add_resource(picture.width, picture.height, picture.rgba8.clone());
+            let id = if self.doc.resource(&picture.id).is_some() {
+                picture.id.clone()
+            } else {
+                self.doc
+                    .add_resource(picture.width, picture.height, picture.rgba8.to_vec())
+            };
             if let Some(capture) = &picture.capture {
                 self.doc.set_capture(&id, capture.clone());
             }
@@ -7020,13 +7088,14 @@ impl Session {
         // from, where it still stands. Into another document, or after
         // the original was cut or moved, it lands where it was copied
         // from, as Figma and Illustrator paste.
-        let over_original = clip.roots.iter().any(|r| {
-            self.doc.node(r.id).is_ok_and(|n| {
-                n.transform == r.node.transform
-                    && n.name == r.node.name
-                    && std::mem::discriminant(&n.kind) == std::mem::discriminant(&r.node.kind)
-            })
-        });
+        let over_original = !clip.region
+            && clip.roots.iter().any(|r| {
+                self.doc.node(r.id).is_ok_and(|n| {
+                    n.transform == r.node.transform
+                        && n.name == r.node.name
+                        && std::mem::discriminant(&n.kind) == std::mem::discriminant(&r.node.kind)
+                })
+            });
         // Each layer carried from the space it was copied in to the one it
         // is pasted into, as a layer dragged between groups is: where it
         // was on the page is where it lands.
@@ -8287,7 +8356,7 @@ impl Session {
         let mask = self.selection_mask(id, Holding::Inside)?;
         let mut root = self.clip_of(id)?;
         root.node.mask = Some(mask);
-        self.to_clipboard(vec![root]);
+        self.to_clipboard_as(vec![root], true);
         Ok(())
     }
 
@@ -11507,12 +11576,20 @@ impl Session {
         // which what is clipped above is held to it by its own pixels.
         let mut base: Option<(Vec<u8>, f32, bool)> = None;
         let mut run_unclipped = false;
-        for &id in self.doc.children_of(parent)? {
+        let siblings = self.doc.children_of(parent)?.to_vec();
+        for (at, &id) in siblings.iter().enumerate() {
             let node = self.doc.node(id)?;
             if !node.clipped {
                 base = None;
                 run_unclipped = false;
             }
+            // Whether the next layer is clipped to this one, which then
+            // needs the coverage it shows with: worked out only then.
+            let clipped_to = !node.clipped
+                && siblings
+                    .get(at + 1)
+                    .and_then(|n| self.doc.node(*n).ok())
+                    .is_some_and(|n| n.clipped);
             let plain_group = matches!(node.kind, NodeKind::Group)
                 && node.effects.is_empty()
                 && !node.clipped
@@ -11526,6 +11603,12 @@ impl Session {
                     mask: self.psd_mask(id),
                     children: self.psd_items(id, notes, depth + 1)?,
                 });
+                // A group is a base like any layer: left none, a picture
+                // over it stood unclipped and what was clipped above it
+                // covered the whole page.
+                if clipped_to {
+                    base = Some((self.psd_alone(id, true)?, node.opacity, node.visible));
+                }
                 continue;
             }
             // A mask Photoshop can keep as a mask, when nothing the layer
@@ -11643,9 +11726,17 @@ impl Session {
                     }
                 }
             }
-            if !node.clipped {
+            if clipped_to {
+                // With its mask, which the file carries beside its pixels:
+                // without it, what was clipped above showed where the mask
+                // hid the base.
+                let shows = if own_mask {
+                    self.psd_alone(id, true)?
+                } else {
+                    rgba.clone()
+                };
                 base = Some((
-                    rgba.clone(),
+                    shows,
                     if faded_in { 1.0 } else { node.opacity },
                     node.visible,
                 ));
@@ -12790,6 +12881,7 @@ impl Session {
             photo,
             preview: None,
             lens_profile,
+            shown_with: None,
         });
         Ok(info)
     }
@@ -12861,6 +12953,7 @@ impl Session {
         if raw.preview.as_ref().is_none_or(|(at, _)| *at != longest) {
             raw.preview = Some((longest, raw.photo.preview(longest)));
         }
+        raw.shown_with = Some(settings.clone());
         let (_, preview) = raw.preview.as_ref().expect("made above");
         Ok(preview.develop(&raw.photo, settings))
     }
@@ -12870,7 +12963,7 @@ impl Session {
     pub fn raw_white_at(&self, x: u32, y: u32) -> Option<[f32; 2]> {
         let raw = self.raw.as_ref()?;
         let (_, preview) = raw.preview.as_ref()?;
-        raw.photo.white_at(preview, x, y)
+        raw.photo.white_at(preview, raw.shown_with.as_ref(), x, y)
     }
 
     /// Develop the open raw file in full and place it, as a picture is
@@ -14438,6 +14531,9 @@ struct OpenRaw {
     preview: Option<(u32, RawPreview)>,
     /// The lens profile its corrections came from, if they did.
     lens_profile: Option<String>,
+    /// The settings the preview was last developed with, which say where
+    /// a point on it came from (a lens straightened moves it).
+    shown_with: Option<RawDevelop>,
 }
 
 /// What the develop window starts from.
@@ -28883,6 +28979,30 @@ mod tests {
         // Kept by the file, as the picture is.
         let opened = Session::load(&session.save().unwrap()).unwrap();
         assert_eq!(opened.capture(), Some(taken.clone()));
+        // And by a merge of it with an adjustment over it, which is still
+        // the photograph: merged, it lost its camera.
+        {
+            let mut merged = Session::load(&session.save().unwrap()).unwrap();
+            let root = merged.document().root();
+            let index = merged.document().children_of(root).unwrap().len();
+            merged
+                .apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(Node::adjustment(
+                        "Exposure",
+                        chitrakar_doc::Adjustment::Exposure { stops: 0.5 },
+                    )),
+                })
+                .unwrap();
+            let all = merged.document().children_of(root).unwrap().to_vec();
+            merged.merge_layers(&all).unwrap();
+            assert_eq!(
+                merged.capture(),
+                Some(taken.clone()),
+                "a merge keeps the camera"
+            );
+        }
         // A picture with nothing to say leaves a JPEG as it was.
         let mut plain = Session::new(100, 100, ColorMode::Rgb);
         let png = chitrakar_codecs::encode_png(2, 2, &[200; 16]).unwrap();
@@ -31821,12 +31941,14 @@ mod tests {
             .unwrap();
         let pasted = session.paste(None).unwrap();
         assert_eq!(pasted.len(), 1);
-        session
-            .apply(Command::SetTransform {
-                id: pasted[0],
-                transform: Transform::default(),
-            })
-            .unwrap();
+        // Back where it was, as a selection pastes: not nudged as a layer
+        // pasted over its original is, which left an L of the picture
+        // bare beside it after a cut.
+        assert_eq!(
+            session.document().node(pasted[0]).unwrap().transform,
+            Transform::default(),
+            "a region pastes in place"
+        );
         let page = session.render_scaled(1.0, None).unwrap();
         assert!(
             page.get(50, 50).a < 0.01,
@@ -33215,6 +33337,117 @@ mod tests {
                 );
             }
         }
+
+        // And over a group as its base, and a faded base wearing a mask
+        // over half of it: a group left no base, and what was clipped
+        // above covered the page; the mask was left out of the base's
+        // coverage, and what was clipped above showed where it hid.
+        for case in ["group", "masked"] {
+            let mut s = Session::new(40, 40, ColorMode::Rgb);
+            let root = s.document().root();
+            let white = rect_of("White", 40.0, 40.0, srgb(1.0, 1.0, 1.0));
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: white,
+            })
+            .unwrap();
+            let base = if case == "group" {
+                let mut group = Node::group("Group");
+                group.transform = Transform::translation(10.0, 10.0);
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index: 1,
+                    node: Box::new(group),
+                })
+                .unwrap();
+                let g = *s.document().children_of(root).unwrap().last().unwrap();
+                let square = rect_of("Square", 20.0, 20.0, srgb(0.2, 0.4, 0.8));
+                s.apply(Command::AddNode {
+                    parent: g,
+                    index: 0,
+                    node: square,
+                })
+                .unwrap();
+                g
+            } else {
+                let square = rect_of("Base", 40.0, 40.0, srgb(0.2, 0.4, 0.8));
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index: 1,
+                    node: square,
+                })
+                .unwrap();
+                let b = *s.document().children_of(root).unwrap().last().unwrap();
+                s.apply(Command::SetOpacity {
+                    id: b,
+                    opacity: 0.5,
+                })
+                .unwrap();
+                s.apply(Command::SetMask {
+                    id: b,
+                    mask: Some(Box::new(chitrakar_doc::Mask {
+                        kind: chitrakar_doc::MaskKind::Vector {
+                            shape: VectorShape::Rect {
+                                width: 20.0,
+                                height: 40.0,
+                                radius: 0.0,
+                            },
+                            transform: Transform::default(),
+                        },
+                        invert: false,
+                        feather: 0.0,
+                    })),
+                })
+                .unwrap();
+                b
+            };
+            let _ = base;
+            let invert = Box::new(Node::adjustment(
+                "Invert",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            ));
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: invert,
+            })
+            .unwrap();
+            let inv = *s.document().children_of(root).unwrap().last().unwrap();
+            s.apply(Command::SetClipped {
+                id: inv,
+                clipped: true,
+            })
+            .unwrap();
+            let red = rect_of("Red", 40.0, 40.0, srgb(1.0, 0.0, 0.0));
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 3,
+                node: red,
+            })
+            .unwrap();
+            let r = *s.document().children_of(root).unwrap().last().unwrap();
+            s.apply(Command::SetClipped {
+                id: r,
+                clipped: true,
+            })
+            .unwrap();
+            let page = s.render().unwrap().to_srgb8();
+            let (bytes, _) = s.export_psd().unwrap();
+            let mut back = Session::new(40, 40, ColorMode::Rgb);
+            back.place_psd(&bytes, "clip.psd").unwrap();
+            let again = back.render().unwrap().to_srgb8();
+            for (x, y) in [(5, 5), (15, 15), (35, 35), (35, 5), (5, 35)] {
+                let at = (y * 40 + x) * 4;
+                let (a, b) = (&page[at..at + 4], &again[at..at + 4]);
+                assert!(
+                    a.iter()
+                        .zip(b)
+                        .all(|(p, q)| (*p as i32 - *q as i32).abs() <= 6),
+                    "{case}, at ({x}, {y}): page {a:?}, file {b:?}"
+                );
+            }
+        }
     }
 
     /// A live copy of an adjustment goes into a PSD as what it does to
@@ -34298,6 +34531,66 @@ mod tests {
             .rgba8
             .chunks(4)
             .any(|p| p[0] < 128 || p[1] < 128 || p[2] < 128));
+    }
+
+    #[test]
+    fn text_pinned_both_ways_keeps_its_margins() {
+        use chitrakar_doc::{Pin, Pinning};
+        let mut session = Session::new(1200, 800, ColorMode::Rgb);
+        let board = session
+            .add_artboard("Artboard 1", 100.0, 100.0, 300.0, 300.0, None)
+            .unwrap();
+        session
+            .apply(Command::AddNode {
+                parent: board,
+                index: 0,
+                node: Box::new(chitrakar_doc::Node::text(
+                    "Title",
+                    chitrakar_doc::TextSpec::new(
+                        "Title",
+                        48.0,
+                        AuthoredColor::Srgb {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                    ),
+                )),
+            })
+            .unwrap();
+        let id = session.document().children_of(board).unwrap()[0];
+        session
+            .apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(20.0, 20.0),
+            })
+            .unwrap();
+        session
+            .apply(Command::SetPinning {
+                id,
+                pinned: Pinning {
+                    x: Pin::Stretch,
+                    y: Pin::Stretch,
+                },
+            })
+            .unwrap();
+        let [x, y, w, h] = session.bounds_of(id).unwrap();
+        let cmd = session
+            .artboard_resize(board, 400.0, 400.0, 0.0, 0.0)
+            .unwrap();
+        session.apply_json(&cmd).unwrap();
+        let [nx, ny, nw, nh] = session.bounds_of(id).unwrap();
+        // Measured with the room kept for its ink, it crept 17.6 in and
+        // grew by two thirds of the widening.
+        assert!(
+            (nx - x).abs() < 0.01 && (ny - y).abs() < 0.01,
+            "its near margins kept ({x},{y} -> {nx},{ny})"
+        );
+        assert!(
+            (nw - w - 100.0).abs() < 0.01 && (nh - h - 100.0).abs() < 0.01,
+            "it takes up the whole change ({w}x{h} -> {nw}x{nh})"
+        );
     }
 
     #[test]
@@ -35421,6 +35714,54 @@ mod tests {
         // read as saved.
         while s.undo().unwrap() {}
         assert_ne!(s.history_mark(), 0);
+    }
+
+    /// One step that leaves more pictures to the history than its budget
+    /// is still undone: twelve photographs deleted together let go of
+    /// every step, the Delete with them, and could not be brought back.
+    #[test]
+    fn one_step_past_the_history_budget_still_undoes() {
+        let mut s = Session::new(256, 256, ColorMode::Rgb);
+        let root = s.document().root();
+        for _ in 0..3 {
+            add_rect(&mut s, "earlier", 10.0, 10.0);
+        }
+        let mut ids = Vec::new();
+        for k in 0..20u8 {
+            let picture = s.doc.add_resource(256, 256, vec![k; 256 * 256 * 4]);
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::raster(
+                    "Photo",
+                    chitrakar_doc::RasterRef {
+                        resource_id: picture,
+                        width: 256,
+                        height: 256,
+                        corners: None,
+                        develop: None,
+                    },
+                )),
+            })
+            .unwrap();
+            ids.push(s.document().children_of(root).unwrap()[0]);
+        }
+        let before = s.history_labels().0.len();
+        s.apply(Command::Batch(
+            ids.iter().map(|&id| Command::RemoveNode { id }).collect(),
+        ))
+        .unwrap();
+        assert!(
+            !s.history_labels().0.is_empty(),
+            "the step just made is kept ({before} steps before)"
+        );
+        assert!(s.undo().unwrap(), "and it undoes");
+        assert_eq!(
+            s.document().children_of(root).unwrap().len(),
+            23,
+            "every photograph back"
+        );
+        assert!(s.render().is_ok());
     }
 
     /// Layers pasted into a document too small to hold where they were

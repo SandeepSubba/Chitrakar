@@ -489,10 +489,17 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
             .unwrap_or_default()
     };
     // One set of local subroutines, or one for each font DICT of a CID
-    // face, with which glyph reads which.
+    // face, with which glyph reads which. A face is CID-keyed as the
+    // outliner reads it — by its ROS, not by its having an FDArray: a
+    // face that listed an FDArray of empty Privates and no ROS was asked
+    // of no subroutines here and drawn from all of its own there.
+    let cid = cff2 || get(&top, 1230).is_some();
     let mut sets: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut set_of_glyph: Option<Vec<u16>> = None;
-    if let Some(fd_array) = get(&top, 1236).and_then(|n| n.last().copied()).and_then(at) {
+    if cid {
+        let fd_array = get(&top, 1236)
+            .and_then(|n| n.last().copied())
+            .and_then(at)?;
         for (a, b) in index(fd_array, cff2)?.0 {
             let fd = dict(&t[a..b]);
             sets.push(get(&fd, 18).map(|n| locals_of(&n)).unwrap_or_default());
@@ -535,6 +542,66 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
     } else {
         sets.push(get(&top, 18).map(|n| locals_of(&n)).unwrap_or_default());
     }
+    // Where an accented letter's two glyphs are (`seac`): its codes read
+    // through the standard encoding to names, and the names found in the
+    // face's charset, as the outliner finds them.
+    let charset = if cff2 {
+        None
+    } else {
+        Some(
+            get(&top, 15)
+                .and_then(|n| n.last().copied())
+                .and_then(at)
+                .unwrap_or(0),
+        )
+    };
+    let seac_glyph = |code: f64| -> Option<usize> {
+        if !(0.0..=255.0).contains(&code) || code.fract() != 0.0 {
+            return None;
+        }
+        let code = code as usize;
+        let sid = STANDARD_ENCODING[code] as usize;
+        let n = charstrings.len();
+        match charset? {
+            0 => (code <= 228).then_some(sid),
+            1 | 2 => (sid == 0).then_some(0),
+            off => {
+                if sid == 0 {
+                    return Some(0);
+                }
+                let format = *t.get(off)?;
+                let mut g = 1usize;
+                let mut p = off + 1;
+                while g < n {
+                    match format {
+                        0 => {
+                            if be16(p)? == sid {
+                                return Some(g);
+                            }
+                            p += 2;
+                            g += 1;
+                        }
+                        1 | 2 => {
+                            let first = be16(p)?;
+                            let left = if format == 1 {
+                                *t.get(p + 2)? as usize
+                            } else {
+                                be16(p + 2)?
+                            };
+                            if (first..=first + left).contains(&sid) {
+                                return Some(g + sid - first);
+                            }
+                            g += left + 1;
+                            p += if format == 1 { 3 } else { 4 };
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            }
+        }
+        .filter(|g| *g < n)
+    };
     let bias = |n: usize| -> i64 {
         if n < 1240 {
             107
@@ -545,19 +612,27 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
         }
     };
     // What running a charstring comes to: its steps, the stems after it,
-    // how many numbers it leaves, and whether it ended the glyph. Worked
-    // out once per subroutine for each state it is called in.
-    #[derive(Clone, Copy)]
+    // the numbers it leaves, and whether it ended the glyph. The numbers
+    // are the outliner's own stack, carried into and out of every call as
+    // it carries them — a subroutine can leave the number of the next one
+    // to call, and read only as the number pushed before a call, a chain
+    // of them was not followed and a face of a kilobyte held the page a
+    // minute. Worked out once per subroutine for each state it is called
+    // in; a face whose states are many enough to escape that runs out of
+    // `CFF_CHECK_STEPS_MOST` and is refused.
+    #[derive(Clone)]
     struct Ran {
         steps: u64,
         stems: u32,
-        stack: u8,
+        stack: Vec<f64>,
         ended: bool,
     }
+    type Key = (u32, u32, u8, u32, Vec<u64>);
     struct Walk<'a> {
         t: &'a [u8],
         gsubrs: &'a [(usize, usize)],
-        memo: std::collections::HashMap<(u32, u32, u8, u32, u8), Ran>,
+        charstrings: &'a [(usize, usize)],
+        memo: std::collections::HashMap<Key, Ran>,
         spent: u64,
     }
     impl Walk<'_> {
@@ -569,57 +644,77 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
             set: u32,
             depth: u8,
             mut stems: u32,
-            stack: u8,
+            mut stack: Vec<f64>,
             bias: &dyn Fn(usize) -> i64,
+            seac: &dyn Fn(f64) -> Option<usize>,
         ) -> Ran {
             let t = self.t;
-            let (mut steps, mut stack, mut last, mut i) = (0u64, stack as usize, None::<f64>, a);
+            let (mut steps, mut i) = (0u64, a);
+            let done = |steps, stems, stack, ended| Ran {
+                steps,
+                stems,
+                stack,
+                ended,
+            };
             while i < b {
                 steps += 1;
                 self.spent += 1;
                 if steps > CHARSTRING_STEPS_MOST || self.spent > CFF_CHECK_STEPS_MOST {
-                    break;
+                    return done(steps.max(CHARSTRING_STEPS_MOST + 1), stems, stack, true);
                 }
                 let op = t[i];
-                let mut push = |v: f64, n: usize, i: &mut usize| {
-                    last = Some(v);
-                    stack = (stack + 1).min(48);
-                    *i += n;
-                };
-                match op {
+                let number = match op {
                     28 => {
                         let v = t
                             .get(i + 1..i + 3)
                             .map_or(0, |x| i16::from_be_bytes([x[0], x[1]]));
-                        push(v as f64, 3, &mut i);
+                        i += 3;
+                        Some(v as f64)
                     }
-                    32..=246 => push(op as f64 - 139.0, 1, &mut i),
+                    32..=246 => {
+                        i += 1;
+                        Some(op as f64 - 139.0)
+                    }
                     247..=250 => {
                         let v = (op as f64 - 247.0) * 256.0
                             + t.get(i + 1).copied().unwrap_or(0) as f64
                             + 108.0;
-                        push(v, 2, &mut i);
+                        i += 2;
+                        Some(v)
                     }
                     251..=254 => {
                         let v = -(op as f64 - 251.0) * 256.0
                             - t.get(i + 1).copied().unwrap_or(0) as f64
                             - 108.0;
-                        push(v, 2, &mut i);
+                        i += 2;
+                        Some(v)
                     }
                     255 => {
                         let v = t
                             .get(i + 1..i + 5)
                             .map_or(0, |x| i32::from_be_bytes([x[0], x[1], x[2], x[3]]));
-                        push(v as f64 / 65536.0, 5, &mut i);
+                        i += 5;
+                        Some(v as f64 / 65536.0)
                     }
+                    _ => None,
+                };
+                if let Some(v) = number {
+                    // Past the outliner's 48 the glyph is refused there.
+                    if stack.len() >= 48 {
+                        return done(steps, stems, stack, true);
+                    }
+                    stack.push(v);
+                    continue;
+                }
+                match op {
                     1 | 3 | 18 | 23 => {
-                        stems = stems.saturating_add((stack / 2) as u32);
-                        stack = 0;
+                        stems = stems.saturating_add((stack.len() / 2) as u32);
+                        stack.clear();
                         i += 1;
                     }
                     19 | 20 => {
-                        stems = stems.saturating_add((stack / 2) as u32);
-                        stack = 0;
+                        stems = stems.saturating_add((stack.len() / 2) as u32);
+                        stack.clear();
                         i += 1 + (stems as usize).div_ceil(8);
                     }
                     10 | 29 => {
@@ -628,15 +723,22 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
                         } else {
                             (self.gsubrs, 0)
                         };
-                        let Some(n) = last.take() else { break };
+                        let Some(n) = stack.pop() else {
+                            return done(steps, stems, stack, true);
+                        };
                         let k = n as i64 + bias(subrs.len());
                         if depth >= CFF_NESTING_MOST || k < 0 || k as usize >= subrs.len() {
-                            break;
+                            return done(steps, stems, stack, true);
                         }
-                        stack = stack.saturating_sub(1);
-                        let key = (called_set, k as u32, depth + 1, stems, stack as u8);
+                        let key = (
+                            called_set,
+                            k as u32,
+                            depth + 1,
+                            stems,
+                            stack.iter().map(|v| v.to_bits()).collect(),
+                        );
                         let ran = match self.memo.get(&key) {
-                            Some(r) => *r,
+                            Some(r) => r.clone(),
                             None => {
                                 let r = self.run(
                                     subrs[k as usize],
@@ -644,56 +746,69 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
                                     set,
                                     depth + 1,
                                     stems,
-                                    stack as u8,
+                                    stack.clone(),
                                     bias,
+                                    seac,
                                 );
-                                self.memo.insert(key, r);
+                                self.memo.insert(key, r.clone());
                                 r
                             }
                         };
                         steps = steps.saturating_add(ran.steps);
                         stems = ran.stems;
-                        stack = ran.stack as usize;
-                        if ran.ended {
-                            return Ran {
-                                steps,
-                                stems,
-                                stack: stack as u8,
-                                ended: true,
-                            };
+                        stack = ran.stack;
+                        if ran.ended || steps > CHARSTRING_STEPS_MOST {
+                            return done(steps, stems, stack, true);
                         }
                         i += 1;
                     }
-                    11 => break,
+                    11 => return done(steps, stems, stack, false),
                     14 => {
-                        return Ran {
-                            steps,
-                            stems,
-                            stack: stack as u8,
-                            ended: true,
+                        // An accented letter drawn from two others, each run
+                        // one deeper, as the outliner runs them.
+                        if stack.len() == 4 || stack.len() == 5 {
+                            let accent = stack.pop().and_then(seac);
+                            let base = stack.pop().and_then(seac);
+                            if depth >= CFF_NESTING_MOST {
+                                return done(steps, stems, stack, true);
+                            }
+                            for g in [base, accent].into_iter().flatten() {
+                                let cs = self.charstrings[g];
+                                let ran = self.run(
+                                    cs,
+                                    locals,
+                                    set,
+                                    depth + 1,
+                                    stems,
+                                    Vec::new(),
+                                    bias,
+                                    seac,
+                                );
+                                steps = steps.saturating_add(ran.steps);
+                                if steps > CHARSTRING_STEPS_MOST {
+                                    break;
+                                }
+                            }
                         }
+                        return done(steps, stems, Vec::new(), true);
                     }
                     12 => {
-                        stack = 0;
+                        stack.clear();
                         i += 2;
                     }
                     _ => {
-                        stack = 0;
+                        stack.clear();
                         i += 1;
                     }
                 }
             }
-            Ran {
-                steps,
-                stems,
-                stack: stack as u8,
-                ended: false,
-            }
+            done(steps, stems, stack, false)
         }
     }
     let mut walk = Walk {
         t,
         gsubrs: &gsubrs,
+        charstrings: &charstrings,
         memo: std::collections::HashMap::new(),
         spent: 0,
     };
@@ -703,7 +818,16 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
             .as_ref()
             .map_or(0, |f| f.get(g).copied().unwrap_or(0) as usize);
         let locals = sets.get(set).unwrap_or(&none);
-        let ran = walk.run(cs, locals, set as u32 * 0x10000, 0, 0, 0, &bias);
+        let ran = walk.run(
+            cs,
+            locals,
+            set as u32 * 0x10000,
+            0,
+            0,
+            Vec::new(),
+            &bias,
+            &seac_glyph,
+        );
         if ran.steps > CHARSTRING_STEPS_MOST || walk.spent > CFF_CHECK_STEPS_MOST {
             return Some(
                 "a glyph in this face runs its subroutines past what is drawn".to_string(),
@@ -712,6 +836,29 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
     }
     None
 }
+
+/// The Standard Encoding of a CFF face: what an accented letter's codes
+/// (`seac`) name, as Adobe's Technical Note #5176 (Appendix B) gives it —
+/// the table ttf-parser's outliner reads them through.
+#[rustfmt::skip]
+const STANDARD_ENCODING: [u8; 256] = [
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,
+     17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,  32,
+     33,  34,  35,  36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,  48,
+     49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,  61,  62,  63,  64,
+     65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  78,  79,  80,
+     81,  82,  83,  84,  85,  86,  87,  88,  89,  90,  91,  92,  93,  94,  95,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,  96,  97,  98,  99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+      0, 111, 112, 113, 114,   0, 115, 116, 117, 118, 119, 120, 121, 122,   0, 123,
+      0, 124, 125, 126, 127, 128, 129, 130, 131,   0, 132, 133,   0, 134, 135, 136,
+    137,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0, 138,   0, 139,   0,   0,   0,   0, 140, 141, 142, 143,   0,   0,   0,   0,
+      0, 144,   0,   0,   0, 145,   0,   0, 146, 147, 148, 149,   0,   0,   0,   0,
+];
 
 /// Counted up each time a face is registered or replaced, for what keeps
 /// text drawn to know its drawing may now be in another face: kept by
@@ -5052,6 +5199,15 @@ mod composite_bombs {
         assert!(why.contains("subroutines"), "{why}");
         assert!(started.elapsed().as_millis() < 500, "and at once");
         assert!(super::composites_past_reason(&decode("T1RUTwAJAIAAAwAQQ0ZGIDeCoAkAAAIUAAAAdE9TLzJBOEF6AAABAAAAAGBjbWFwAAwAlQAAAcAAAAA0aGVhZC2Af5gAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AfQAAAAAAogAAAAIbWF4cAADUAAAAAD4AAAABm5hbWVBJYSgAAABYAAAAGBwb3N0AAMAAAAAAfQAAAAgAAEAAAABAAANyXV3Xw889QADA+gAAAAA5zUfXAAAAADnNR9cAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAMAAAADAfQBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAcAAAABAAAAAAACAAcABwADAAEECQABAA4ADgADAAEECQACAA4AHENmZkJvbWJSZWd1bGFyAEMAZgBmAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQv//AAAAQf///8AAAQAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEABAEAAQEBBUJvbWIAAQEBDPgbAtsPi/cIEt8RAAEBAQVCb21iAAQBAQoTHCMhHSEdIR0hHQsiHSIdIh0iHQsjHSMdIx0jHQuMiwWLjAULAQAiAQADAQEEDBr4iA74iO/vFSAdDviI7+8V91yLBYv3XAUOAfQAAAAAAAA=")).is_none(), "a modest chain is a letter");
+        // A subroutine that leaves the next one's number on the stack and
+        // returns, the chain then called by numbers no call pushed itself;
+        // and a face with an FDArray of empty Privates but no ROS, which
+        // the outliner reads as a plain face, its subroutines in its own
+        // Private. Each held the page a minute.
+        for (name, face) in [("pushed", decode("T1RUTwAJAIAAAwAQQ0ZGIDCHA98AAAIMAAACJE9TLzJBOEF5AAABAAAAAGBjbWFwAAwAlAAAAbgAAAA0aGVhZC2BeVQAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAABDAAAAAGbWF4cAACUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAAD2zyF6Xw889QADA+gAAAAA5zWcOgAAAADnNZw6AAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAIAAAADAfQBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEH//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQv4GwKyD43QErURAAEBAQVCb21iAAAAACIAAgEBBBb4iA74iO/vFffAi4v3wPvAiwUuCg6NEwAPAgABAAIABABBAEMAgACCAL8AwQD+AQABPQE/AXwBfgG7CyALIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKIQoKCyILIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKIwoKCyQLJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKJQoKCyYLJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKJwoKCygLKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKKQoKCyoLKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKKwoKCywLLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKLQoKCwH0AAAAZAAA")), ("plain with an FDArray", decode("T1RUTwAJAIAAAwAQQ0ZGIMfu5/cAAAIMAAABsk9TLzJBOEF5AAABAAAAAGBjbWFwAAwAlAAAAbgAAAA0aGVhZC2Be1EAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA8AAAAAGbWF4cAACUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAADH/1YyXw889QADA+gAAAAA5zWbvAAAAADnNZ61AAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAIAAAADAfQBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEH//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwK1D43bEtMMJLgRAAEBAQVCb21iAAAAACIAAgEBBBb4iA74iO/vFffAi4v3wPvAiwUoCg4AAQEBBIvbEo0TAAkCAAEAAgArAFQAfQCmAM8A+AEhAUoLIAogCiAKIAogCiAKIAogCiAKIAogCiAKIAogCiAKIAogCiAKIAogCgshCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKCyIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoLIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCgskCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKCyUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQoLJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCgsnCicKJwonCicKJwonCicKJwonCicKJwonCicKJwonCicKJwonCicKCwAAAfQAAABkAAA="))] {
+            let why = super::composites_past_reason(&face);
+            assert!(why.is_some_and(|w| w.contains("subroutines")), "{name}");
+        }
     }
 
     /// A face past what a saved file brings back is not added.

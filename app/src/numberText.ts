@@ -60,3 +60,79 @@ export function settleTyped(value: string, commas: number, point: boolean, comma
   if (commas > 1 || /^[-+]?[1-9]\d{0,2}\.\d{3}$/.test(value)) return value.replace(/\./g, "");
   return value;
 }
+
+/** Units a length can be written in, beside a number. */
+const LENGTH_UNITS = ["px", "mm", "cm", "in", "pt"] as const;
+type LengthUnit = (typeof LENGTH_UNITS)[number];
+
+/** How many pixels one of `unit` is, at `dpi`. */
+function pixelsPer(unit: LengthUnit, dpi: number): number {
+  return unit === "px" ? 1 : unit === "in" ? dpi : unit === "mm" ? dpi / 25.4 : unit === "cm" ? dpi / 2.54 : dpi / 72;
+}
+
+/**
+ * An amount typed into a box of lengths shown in `units`, as pixels: a
+ * number, or a sum of them (`120*2`, `100+20`, `(300-20)/2`), each number
+ * in the box's own units unless it says another (`50mm`, `2in`, `12pt`,
+ * `3cm`, `40px`). `null` for what is none of those, which is said rather
+ * than read as something else: a box of numbers kept the digits of
+ * `120*2` and took 1202, and `50mm` as 50 pixels.
+ */
+export function readAmount(text: string, units: "px" | "mm" | "in", dpi: number, commaDecimal: boolean): number | null {
+  const s = plainDigits(text).replace(/×/g, "*").replace(/÷/g, "/").replace(/\s+/g, "");
+  if (s === "") return null;
+  let at = 0;
+  const per = pixelsPer(units, dpi);
+  const peek = () => s[at];
+  const number = (): number | null => {
+    const m = /^[0-9.,]+/.exec(s.slice(at));
+    if (!m) return null;
+    at += m[0].length;
+    const n = Number(readWritten(m[0], commaDecimal));
+    if (!Number.isFinite(n)) return null;
+    const u = /^(px|mm|cm|in|pt)/i.exec(s.slice(at));
+    if (!u) return n;
+    at += u[0].length;
+    // In the box's own units, so it adds to and multiplies with the rest.
+    return (n * pixelsPer(u[0].toLowerCase() as LengthUnit, dpi)) / per;
+  };
+  const factor = (): number | null => {
+    const c = peek();
+    if (c === "-" || c === "+") {
+      at++;
+      const f = factor();
+      return f === null ? null : c === "-" ? -f : f;
+    }
+    if (c === "(") {
+      at++;
+      const e = sum();
+      if (e === null || peek() !== ")") return null;
+      at++;
+      return e;
+    }
+    return number();
+  };
+  const product = (): number | null => {
+    let v = factor();
+    while (v !== null && (peek() === "*" || peek() === "/")) {
+      const op = s[at++];
+      const f = factor();
+      if (f === null) return null;
+      v = op === "*" ? v * f : v / f;
+    }
+    return v;
+  };
+  const sum = (): number | null => {
+    let v = product();
+    while (v !== null && (peek() === "+" || peek() === "-")) {
+      const op = s[at++];
+      const p = product();
+      if (p === null) return null;
+      v = op === "+" ? v + p : v - p;
+    }
+    return v;
+  };
+  const v = sum();
+  if (v === null || at !== s.length || !Number.isFinite(v)) return null;
+  return v * per;
+}

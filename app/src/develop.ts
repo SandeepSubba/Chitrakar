@@ -95,7 +95,11 @@ export function cleanGrading(x: unknown): Grading | undefined {
     blending: num(o.blending, 50, 0, 100),
     balance: num(o.balance, 0, -100, 100),
   };
-  return GRADE_ZONES.some((z) => g[z][1] !== 0 || g[z][2] !== 0) ? g : undefined;
+  // Blending and Balance set before any zone is tinted are kept too:
+  // dropped with the rest, each slid back to where it began.
+  return GRADE_ZONES.some((z) => g[z][1] !== 0 || g[z][2] !== 0) || g.blending !== 50 || g.balance !== 0
+    ? g
+    : undefined;
 }
 
 /** The colour mixer's bands, as Lightroom names them, with a colour to

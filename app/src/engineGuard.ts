@@ -54,6 +54,10 @@ export function engineStopped(err: unknown): void {
           : "The page will open again. The crash-recovery draft is turned off (Preferences), so the work since it was last saved cannot be offered back."),
     );
   } finally {
+    // Nothing more is said while the page goes: whatever had asked the
+    // engine went on to say it had failed too, and a paste that ran out
+    // of memory was called a damaged file.
+    window.alert = () => {};
     location.reload();
   }
 }

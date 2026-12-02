@@ -4803,6 +4803,25 @@ assert(
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
   assert((await size()) === "260", "and it is one undo");
+  // A sum is worked out, and a unit read: a box of numbers kept the
+  // digits of "130*2" and took 1302, and "1in" as 1.
+  await w.fill("130*2+10");
+  await w.press("Enter");
+  await page.waitForTimeout(300);
+  assert((await size()) === "270", `a sum typed is worked out (${await size()})`);
+  await w.fill("2in");
+  await w.press("Enter");
+  await page.waitForTimeout(300);
+  // A new document is at 72 to the inch.
+  assert((await size()) === "144", `a unit typed is read (${await size()})`);
+  lastDialog = "";
+  await w.fill("wide");
+  await w.press("Enter");
+  await page.waitForTimeout(300);
+  assert(lastDialog.includes("not a length"), `what cannot be read is said (${lastDialog})`);
+  await w.fill("260");
+  await w.press("Enter");
+  await page.waitForTimeout(300);
 
   // No ground: the frame becomes a window onto the page.
   await page.uncheck('input[aria-label="Frame has a ground"]');
@@ -21299,6 +21318,20 @@ assert(
     page.locator(".panel ul li", { hasText: name }).first().evaluate((el) => parseFloat(el.style.paddingLeft));
   assert((await indent("Text")) > (await indent("Frame")), "text drawn inside a frame goes into it");
   assert((await indent("Path")) > (await indent("Frame")), "and so does a pen path");
+  // One in a group in the frame, dragged wholly off it, comes out onto
+  // the page — it stayed in the group, and so in the frame, cut away.
+  await pickTool("Move");
+  await page.locator(".panel ul li", { hasText: "Text" }).first().click();
+  await page.keyboard.press("Control+g");
+  await page.waitForTimeout(200);
+  await page.locator(".panel ul li", { hasText: "Text" }).first().click();
+  await page.waitForTimeout(150);
+  await dragOn(160, 160, 660, 520);
+  await page.waitForTimeout(250);
+  assert(
+    (await indent("Text")) === (await indent("Frame")),
+    `a layer in a group in a frame, dragged off it, is on the page (${await indent("Text")} vs ${await indent("Frame")})`,
+  );
 
   // The node tool: Delete with an anchor held takes that anchor.
   await newDocument(800, 600, "rgb");

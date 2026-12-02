@@ -1278,10 +1278,33 @@ fn past_reason(data: &[u8]) -> Option<String> {
         .flat_map(|n| n.children())
         .filter_map(|c| c.text())
     {
-        for rule in sheet.split('}') {
-            let Some(selectors) = rule.split('{').next() else {
-                continue;
-            };
+        // Comments out first, and each selector read as what stands between
+        // the last brace or semicolon and the brace that opens its rule —
+        // so one inside an at-rule's block is read too. Read as what came
+        // before the first brace of each rule, a comment holding a brace
+        // hid the rule after it, which held the engine forty seconds.
+        let mut plain = String::with_capacity(sheet.len());
+        let mut rest = sheet;
+        while let Some(at) = rest.find("/*") {
+            plain.push_str(&rest[..at]);
+            rest = rest[at + 2..]
+                .find("*/")
+                .map_or("", |end| &rest[at + 2 + end + 2..]);
+        }
+        plain.push_str(rest);
+        let mut selectors_of = Vec::new();
+        let mut from = 0;
+        for (i, c) in plain.char_indices() {
+            match c {
+                '{' => {
+                    selectors_of.push(&plain[from..i]);
+                    from = i + 1;
+                }
+                '}' | ';' => from = i + 1,
+                _ => {}
+            }
+        }
+        for selectors in selectors_of {
             for selector in selectors.split(',') {
                 let words: Vec<&str> = selector.split_whitespace().collect();
                 let joins = words
@@ -7235,6 +7258,11 @@ mod tests {
         };
         let said = past_reason(nested(32, 14).as_bytes()).expect("refused");
         assert!(said.contains("style rule"), "{said}");
+        // Behind a comment that holds a brace, or inside an at-rule.
+        for wrap in ["/*{*/ x", "@media screen { x"] {
+            let hidden = nested(32, 14).replacen("<style>x", &format!("<style>{wrap}"), 1);
+            assert!(past_reason(hidden.as_bytes()).is_some(), "{wrap}");
+        }
         assert!(past_reason(nested(20, 8).as_bytes()).is_none());
         assert!(import_svg(nested(20, 8).as_bytes()).is_ok());
     }

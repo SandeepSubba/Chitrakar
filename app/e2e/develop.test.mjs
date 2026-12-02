@@ -185,7 +185,11 @@ check(d.MIXER_BANDS.length === 8, "eight bands");
 // grading that asks for nothing is none.
 const graded = d.cleanGrading({ shadows: [-170, 140, 0], blending: 200 });
 check(graded && graded.shadows[0] === 190 && graded.shadows[1] === 100 && graded.blending === 100, `grading held (${JSON.stringify(graded)})`);
-check(d.cleanGrading({ balance: 40 }) === undefined, "balance alone is no grading");
+// Balance or Blending set before a zone is tinted is kept: dropped, the
+// slider jumped back to where it began.
+check(d.cleanGrading({ balance: 40 })?.balance === 40, "balance alone is kept");
+check(d.cleanGrading({ blending: 80 })?.blending === 80, "and so is blending");
+check(d.cleanGrading({ balance: 0, blending: 50 }) === undefined, "a grading that asks for nothing is none");
 check(d.cleanSettings({ grading: { highlights: [40, 30, 0] } }).grading.highlights[1] === 30, "grading kept in the settings");
 
 if (fails.length) {

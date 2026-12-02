@@ -1,6 +1,7 @@
 import { cloneElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Icon, IconName } from "./icons";
+import { commaIsDecimal, readAmount } from "./numberText";
 import {
   findEntry,
   isTauri,
@@ -604,9 +605,12 @@ let draftDbOpening: Promise<IDBDatabase | null> | null = null;
 let draftDbOpen: IDBDatabase | null = null;
 function draftDb(): Promise<IDBDatabase | null> {
   draftDbOpening ??= new Promise((resolve) => {
+    // The connection let go of — the database deleted or changed by
+    // another page — and with it what this tab knew to be on disk.
     const forget = () => {
       draftDbOpening = null;
       draftDbOpen = null;
+      partsOnDisk.clear();
     };
     try {
       const req = indexedDB.open(DRAFT_DB, 1);
@@ -829,7 +833,12 @@ async function putDraft(
   const db = await draftDb();
   if (!db) return;
   const names = JSON.parse(session.draft_parts()) as string[];
+  // What is on disk is read afresh each time, and is what this tab knows:
+  // kept from before, a part cleared with the draft (keeping drafts
+  // turned off and on) or swept by another tab was taken to be there
+  // still, never written again, and the draft restored a blank picture.
   const kept = await draftPartsKept(db);
+  partsOnDisk.clear();
   for (const n of kept) partsOnDisk.add(n);
   // Said before any is written, so no other tab takes them for stale.
   if (names.some((n) => !kept.has(n))) {
@@ -845,7 +854,9 @@ async function putDraft(
     await whenIdle();
     // Written whether or not a later draft has begun, which needs it as
     // much: given up for every later one, a picture was never written
-    // while edits came faster than the page went idle. Once is enough.
+    // while edits came faster than the page went idle. Once is enough:
+    // one written meanwhile by a draft begun after this one is not
+    // written again.
     if (partsOnDisk.has(name)) continue;
     await draftWrite(db, [[PART + name, session.draft_part(name)]]);
     partsOnDisk.add(name);
@@ -1023,6 +1034,7 @@ async function clearDraft(slot: number = draftSlot, keepParts = false): Promise<
     parts = [...(await draftPartsKept(db))].filter((n) => !others.has(n)).map((n) => PART + n);
   }
   await draftWrite(db, [], [...keys, ...parts]).catch(() => {});
+  for (const n of parts) partsOnDisk.delete(n.slice(PART.length));
 }
 
 /** Each text box's selection as it was before its latest edit, so the
@@ -6799,10 +6811,19 @@ export function App() {
         }
         continue;
       }
-      if (byId.get(parent)?.kind !== "artboard") continue;
+      // The frame it is in, through any groups between: a layer in a
+      // group in a frame dragged off it stayed in the group, and so in
+      // the frame, cut away to nothing.
+      let frame: NodeId | undefined = parent;
+      for (let hops = 0; frame !== undefined && hops <= all.length; hops++) {
+        if (byId.get(frame)?.kind === "artboard") break;
+        const next = byId.get(frame)?.parent as NodeId | undefined;
+        frame = next === frame ? undefined : next;
+      }
+      if (frame === undefined || byId.get(frame)?.kind !== "artboard") continue;
       // Only once none of it is over its frame: dragged part way out, it
       // is cut at the frame's edge, as a frame is for.
-      const own = s.bounds_of(parent);
+      const own = s.bounds_of(frame);
       if (
         own &&
         own.length >= 4 &&
@@ -6814,7 +6835,7 @@ export function App() {
         continue;
       }
       const under = s.frame_under(box[0] + box[2] / 2, box[1] + box[3] / 2, passing);
-      if (under === parent) continue;
+      if (under === frame) continue;
       // Not into itself, nor into a frame of its own.
       let up: NodeId | undefined = under >= 0 ? (under as NodeId) : undefined;
       let inside = false;
@@ -15310,7 +15331,15 @@ export function App() {
               const draft = recoverable;
               const parts = await getDraftParts(draft.parts);
               setRecoverable(null);
-              if (!openDocumentBytes(draft.bytes, draft.name ?? undefined, parts)) return;
+              // Said, as a big file's opening is, by the size of what
+              // comes back with its pictures: twelve photographs held
+              // the page ten seconds under a bar whose buttons did
+              // nothing.
+              let size = draft.bytes.length;
+              for (const b of parts?.values() ?? []) size += b.length;
+              const name = draft.name ?? "the draft";
+              if (!(await saidOpening(name, size, () => openDocumentBytes(draft.bytes, draft.name ?? undefined, parts))))
+                return;
               // Back with the file it had, so Save writes there again;
               // and, unless that file already held it, as work still to
               // save — it is a draft because it was not written down,
@@ -19110,8 +19139,11 @@ export function App() {
                     <label key={field} className={`geo-${field}`}>
                       {label}
                       <ShownField
-                        type="number"
-                        step={units === "px" ? "1" : "0.01"}
+                        // A box of text, read as a length or a sum of them
+                        // (`readAmount`): a box of numbers kept the digits
+                        // of "120*2" and took 1202, and "50mm" as 50.
+                        type="text"
+                        inputMode="decimal"
                         // The box moves for reasons other than this field
                         // (a drag, an undo, an align, the other side with
                         // the proportions kept), and the field shows what
@@ -19122,21 +19154,37 @@ export function App() {
                         // read in the chosen units.
                         key={`${field}${units}`}
                         shown={inUnits(value, units, docDpi)}
-                        onKeyDown={fieldKeys}
+                        onKeyDown={(e) => {
+                          // The arrows step it, as a box of numbers did.
+                          if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                            const el = e.currentTarget;
+                            const per = perPixel(units, docDpi);
+                            const now = readAmount(el.value, units, docDpi, commaIsDecimal());
+                            if (now !== null) {
+                              e.preventDefault();
+                              const step = (units === "px" ? 1 : 0.01) * (e.shiftKey ? 10 : 1);
+                              const next = now * per + (e.key === "ArrowUp" ? step : -step);
+                              el.value = String(Math.round(next * 100) / 100);
+                            }
+                          }
+                          fieldKeys(e);
+                        }}
                         onBlur={(e) => {
                           if (asGiven(e.currentTarget)) return;
                           // An emptied box is not nought: it was read as
                           // one, and moved the layer to the page's edge.
                           const el = e.currentTarget;
                           const text = el.value;
-                          const v = Number(text);
+                          const px = readAmount(text, units, docDpi, commaIsDecimal());
+                          // What cannot be read is said, and nothing is
+                          // changed by it.
+                          if (px === null && text.trim() !== "")
+                            alert(`“${text}” is not a length the editor can read: a number, a sum of them (120*2), or one with its unit (50mm, 2in, 12pt).`);
                           // Nor is a number past any page a place or a
                           // size: past what the engine holds it became
                           // infinity, and a file saved after it would not
                           // open again.
-                          const px = v / perPixel(units, docDpi);
-                          if (text.trim() !== "" && Number.isFinite(px) && Math.abs(px) <= 1e7)
-                            setGeometry(field, px);
+                          if (px !== null && Math.abs(px) <= 1e7) setGeometry(field, px);
                           // A number the layer would not take (nought, less,
                           // or what it already is) leaves the field: it
                           // stays the same element, so it is put back to

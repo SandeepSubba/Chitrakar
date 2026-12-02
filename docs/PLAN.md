@@ -204,6 +204,11 @@ without reading anything else.*
      engine, a slow phone's last seconds of work lost on reload, a group
      walking away a little with every turn, a palm on the panel acting
      as a tap, Figma's inner shadows and blurs dropped without a word.
+     The sixty-third: font bombs through the argument stack and seac,
+     a clipped layer over a group in a PSD, Pick grey misreading
+     through the lens, a layer in a grouped frame vanishing when
+     dragged out, pinned text creeping off its margins, one big step
+     wiping the whole history, a big paste stopping the engine.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13132,6 +13137,69 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-third audit (December 2026).** Its check of round 62: a
+  CFF face could still slip past the costing of its subroutines — one
+  that pushed its own subroutine numbers, read as the outliner reads
+  its argument stack, and a plain font whose Private dictionary sat
+  beside an FDArray it does not use — and an accented letter built
+  from two others (seac) was never followed into them (the walk keeps
+  the outliner's stack, takes a face as CID-keyed only by its ROS, and
+  follows seac through the standard encoding and the charset; the
+  tester's files are refused, every real face is let in); a style rule
+  hidden behind a CSS comment or inside @media escaped the SVG check of
+  slow selectors; a clipped layer over a group or over a masked layer
+  still went wrong in a PSD (the group's and the mask's own coverage is
+  the base); a draft's pieces cleared from disk were still counted as
+  there, so the next draft left them out. Its editing pass,
+  photographs: Pick grey with the lens's corrections on read a point
+  the straightening had moved, 3,600 K off (mapped through the lens);
+  Merge dropped a photograph's camera data, so its JPEG went out
+  without EXIF; colour grading's Blending and Balance, set before a
+  zone was tinted, slid back (kept). Limits: Long edge enlarges in
+  Export but not in the batch window; a watermark in a script the
+  bundled face lacks comes out as boxes; blown highlights are not
+  flagged; chromatic aberration removal can find fringes that are not
+  there; Auto sets contrast, whites and blacks to nothing and reads a
+  preview the window's size; a PSD's stamp of an adjustment clamps
+  exposure past white; an old file's styles all share identity 0.
+  Its interface pass — a Figma user laying out screens, a Photoshop
+  user retouching: a region copied and pasted came back offset to where
+  the layer it came from stood (in place); X, Y, W and H were boxes of
+  digits that kept "130*2" as 1302 and "2in" as 2 (sums and units read,
+  and what cannot be read said); a layer in a group in a frame,
+  dragged off it, stayed in the group and so in the frame, cut away to
+  nothing (it comes out onto the page); text pinned both sides crept
+  in from its margins by a sixth of every widening (pinned by its own
+  box, not the room kept for its ink); the offline copy of an asset
+  answered after four seconds in place of a slow network (only the page
+  and the faces do). Limits: the brush thins as it speeds up; with a
+  region picked the arrows move the whole layer, and Ctrl+J and a copy
+  of two layers take them whole; the eyedropper goes back to Move;
+  frames do not nest and there is no auto layout; the node tool holds
+  one anchor at a time; spacing evenly to a key layer in the middle
+  does nothing; a double press on a live copy's text picks the copy;
+  Unite takes the bottom shape's fill.
+  Its files pass, big documents over long sessions: one step that left
+  more than the history's gigabyte of pictures to it — twelve
+  photographs deleted, or merged — let go of every step, itself
+  included, and could not be undone, while the draft wrote the pictures
+  out of it for good (the step just made is always kept); letting go
+  read every step afresh each time round, so a Delete after six
+  thousand edits held the page twenty-three seconds (each step is read
+  once); ten photographs copied and pasted stopped the engine, the
+  paste copying every picture twice, and then a second alert called it
+  a damaged file (the clipboard's pictures are shared, a picture the
+  document has is not copied again, the rest is asked room for and
+  refused in words, and nothing more is said once the engine has
+  stopped); restoring a big draft held the page ten seconds under a
+  bar whose buttons did nothing (it says it is opening, by the size of
+  its pictures). Limits: the draft is written whole after each pause,
+  so a layer of thousands of strokes takes most of a second to keep;
+  the Export window's test of whether a size fits can leave the
+  engine's memory grown; exports at size between placings leave memory
+  more broken up; a stack of a hundred adjustments over a photograph
+  takes seconds an edit and its export says nothing while it works; a
+  .chitra's pictures are encoded again for its draft.
   **A sixty-second audit (December 2026).** Its check of round 61: a
   CFF face whose letter was a chain of subroutines each calling the next
   twenty times, 928 bytes, was let in and held the engine twenty seconds

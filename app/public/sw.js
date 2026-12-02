@@ -99,11 +99,15 @@ async function answer(req) {
   // minutes, where offline the kept page opened at once — and the page
   // itself alone was answered so, and came back without its faces. The
   // fetch goes on, and keeps what it brings for the next visit.
-  {
-    const kept =
-      req.mode === "navigate"
-        ? ((await cache.match(req, { ignoreSearch: true })) ?? (await cache.match(new URL("./", self.location.href).href)))
-        : await cache.match(req);
+  // The page and its faces only: files that go in pairs (the threaded
+  // engine's script and its WebAssembly, under names that do not change)
+  // came one new and one kept on a slow link that was working, and did
+  // not fit each other.
+  const page = req.mode === "navigate";
+  if (page || /\/fonts\//.test(new URL(req.url).pathname)) {
+    const kept = page
+      ? ((await cache.match(req, { ignoreSearch: true })) ?? (await cache.match(new URL("./", self.location.href).href)))
+      : await cache.match(req);
     if (kept) {
       const fresh = fromNetwork(cache, req);
       fresh.catch(() => {});

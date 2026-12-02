@@ -16,7 +16,7 @@ await build({
   outfile: tmp,
   logLevel: "silent",
 });
-const { readWritten, settleTyped, plainDigits, commaIsDecimal } = await import("file://" + tmp);
+const { readWritten, settleTyped, plainDigits, commaIsDecimal, readAmount } = await import("file://" + tmp);
 unlinkSync(tmp);
 
 let ran = 0;
@@ -25,6 +25,25 @@ const same = (got, want, msg) => {
   ran += 1;
   if (got !== want) fails.push(`${msg}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
 };
+
+// Amounts typed into a box of lengths: sums, and units of their own.
+same(readAmount("120*2", "px", 72, false), 240, "a product");
+same(readAmount("100+20", "px", 72, false), 120, "a sum");
+same(readAmount("(300 - 20) / 2", "px", 72, false), 140, "brackets");
+same(readAmount("+20", "px", 72, false), 20, "a plus sign");
+same(readAmount("-15", "px", 72, false), -15, "a minus sign");
+same(readAmount("1in", "px", 300, false), 300, "inches in a box of pixels");
+same(Math.round(readAmount("50mm", "px", 300, false) * 1000) / 1000, Math.round((50 / 25.4) * 300 * 1000) / 1000, "millimetres in a box of pixels");
+same(Math.round(readAmount("2.54cm", "mm", 300, false)), 300, "centimetres in a box of millimetres, as pixels");
+same(readAmount("72pt", "px", 144, false), 144, "points");
+same(readAmount("10", "in", 300, false), 3000, "a bare number is the box's own unit");
+same(readAmount("1in + 10px", "px", 100, false), 110, "units mixed in a sum");
+same(readAmount("12,5", "px", 72, true), 12.5, "a decimal comma where the browser writes one");
+same(readAmount("1,920", "px", 72, false), 1920, "a thousands comma");
+same(readAmount("120*", "px", 72, false), null, "half a sum is not read");
+same(readAmount("abc", "px", 72, false), null, "words are not read");
+same(readAmount("", "px", 72, false), null, "nothing is not nought");
+same(readAmount("10/0", "px", 72, false), null, "nor is a division by nothing");
 
 // Written elsewhere, in an English browser.
 same(readWritten("12,5", false), "12.5", "a decimal comma");
