@@ -1732,6 +1732,18 @@ impl Session {
         for region in self.doc.regions() {
             region.mask.each_resource(&mut take);
         }
+        // Only when what the page does not show is past the budget is any
+        // step read: a page of seventeen photographs read its whole
+        // history at every edit.
+        let spare_size: usize = self
+            .doc
+            .resources()
+            .filter(|(id, _)| !used.contains(id.as_str()))
+            .map(|(_, r)| r.rgba8.len())
+            .sum();
+        if spare_size <= HISTORY_PICTURES_MOST {
+            return;
+        }
         // Each step's inverse is read once, and each spare picture counted
         // against the steps that name it: read afresh on every round, six
         // thousand small steps held a Delete for twenty-three seconds.
@@ -11630,8 +11642,18 @@ impl Session {
                     NodeKind::Text(_) | NodeKind::Vector { .. } => {
                         note("text and shapes come as pixels", notes)
                     }
+                    // Said for why it is: a masked group is kept as a
+                    // group, and one held to the layer under it was told
+                    // it wore a mask or effects.
+                    NodeKind::Group if !node.effects.is_empty() => {
+                        note("a group wearing effects comes as one picture", notes)
+                    }
+                    NodeKind::Group if node.clipped => note(
+                        "a group held to the layer under it comes as one picture",
+                        notes,
+                    ),
                     NodeKind::Group => note(
-                        "a group wearing a mask or effects comes as one picture",
+                        "groups nested past what a file can hold come as one picture",
                         notes,
                     ),
                     NodeKind::Instance { .. } => {
@@ -13433,18 +13455,31 @@ impl Session {
         // page or a Photoshop file is: on a page chosen in the New window
         // a drawing four times its size went in at the corner and mostly
         // off it.
-        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
-        if !opening
-            && imported.width > 0.0
-            && imported.height > 0.0
-            && (imported.width > pw || imported.height > ph)
-        {
-            let fit = (pw / imported.width).min(ph / imported.height).min(1.0);
+        // A drawing that gives its size in millimetres or inches keeps it:
+        // the reader counts those at 96 to the inch, and a 50 mm logo
+        // placed on a 300-dpi page came in 16 mm wide. One sized in
+        // pixels keeps its pixels.
+        let print = if !opening && imported.sized_in_print && self.doc.meta.dpi > 0.0 {
+            self.doc.meta.dpi / 96.0
+        } else {
+            1.0
+        };
+        if print != 1.0 {
             holder.transform = Transform {
-                a: fit,
-                d: fit,
-                e: ((pw - imported.width * fit) / 2.0).round(),
-                f: ((ph - imported.height * fit) / 2.0).round(),
+                a: print,
+                d: print,
+                ..Default::default()
+            };
+        }
+        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let (iw, ih) = (imported.width * print, imported.height * print);
+        if !opening && iw > 0.0 && ih > 0.0 && (iw > pw || ih > ph) {
+            let fit = (pw / iw).min(ph / ih).min(1.0);
+            holder.transform = Transform {
+                a: fit * print,
+                d: fit * print,
+                e: ((pw - iw * fit) / 2.0).round(),
+                f: ((ph - ih * fit) / 2.0).round(),
                 ..Default::default()
             };
         }
@@ -32878,6 +32913,25 @@ mod tests {
             session.text_along(circle, text).is_err(),
             "a shape is not text"
         );
+    }
+
+    /// A drawing that says it is 50 mm wide is placed 50 mm wide on a page
+    /// of any resolution; one sized in pixels keeps its pixels.
+    #[test]
+    fn an_svg_sized_in_millimetres_is_placed_at_that_size() {
+        let mut s = Session::new(3508, 2480, ColorMode::Rgb);
+        s.set_dpi(300.0).unwrap();
+        let root = s.document().root();
+        add_rect(&mut s, "already here", 10.0, 10.0);
+        let logo = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="20mm" viewBox="0 0 50 20"><rect width="50" height="20" fill="red"/></svg>"#;
+        let group = s.place_svg(logo, "logo").unwrap();
+        let wide = s.bounds_of(group).unwrap()[2];
+        let mm = wide / 300.0 * 25.4;
+        assert!((mm - 50.0).abs() < 0.2, "placed {wide} px, {mm} mm wide");
+        let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect width="100" height="40" fill="blue"/></svg>"#;
+        let group = s.place_svg(icon, "icon").unwrap();
+        assert_eq!(s.bounds_of(group).unwrap()[2], 100.0, "pixels kept");
+        assert_eq!(s.document().children_of(root).unwrap().len(), 3);
     }
 
     #[test]

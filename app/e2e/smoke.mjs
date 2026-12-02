@@ -6607,6 +6607,19 @@ assert(
     green[0] < 90 && green[1] > 160 && green[2] < 60,
     `clicking a recent colour gives it to the picked layer (${green})`,
   );
+  // Delete after that click is the picked layer's, as the keys sheet
+  // says: it forgot the colour, for good, and left the layer.
+  const layerRows = page.locator(".layer-list li[data-id]");
+  const layersHere = await layerRows.count();
+  const chipsHere = await recent.count();
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(300);
+  assert(
+    (await layerRows.count()) === layersHere - 1 && (await recent.count()) === chipsHere,
+    `Delete after clicking a recent colour deletes the layer, not the colour (${layersHere}→${await layerRows.count()}, ${chipsHere}→${await recent.count()})`,
+  );
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
   // And it outlives the document.
   await newDocument(300, 200, "rgb");
   assert(
@@ -17493,6 +17506,25 @@ assert(
     blue[2] > 180 && blue[0] < 90,
     `a shape drawn with a palette colour in hand follows it (${blue})`,
   );
+
+  // A line given the entry takes it on its line, which is all it has:
+  // given a fill, it stayed the colour it was.
+  await page.keyboard.press("Escape");
+  await setColor("Fill colour", "#ffffff");
+  await pickTool("Line");
+  await page.mouse.move(...at(20, 180));
+  await page.mouse.down();
+  await page.mouse.move(...at(280, 180), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  await swatch.click();
+  await page.waitForTimeout(300);
+  const line = await canvasPixel(150, 180);
+  assert(line[2] > 180 && line[0] < 90, `a line given the entry is drawn in it (${line})`);
+  assert(
+    (await swatch.getAttribute("aria-pressed")) === "true",
+    "and stands for the entry",
+  );
 }
 
 // 9bd. The things a hand reaches for, on the bar rather than only in the
@@ -22896,6 +22928,22 @@ assert(
   await p.waitForTimeout(150);
   const w = await p.locator('input[aria-label="Scale to width"]').inputValue();
   assert(Number(w) < 10, `a half of one percent is said in the width as typed (${w})`);
+  // Nought is no scale: Enter on it does nothing, where it was held up to
+  // the least and the page made one pixel square.
+  const before = await p.locator('input[aria-label="Scale to width"]').inputValue();
+  await by.fill("0");
+  await by.press("Enter");
+  await p.waitForTimeout(250);
+  assert(
+    (await p.locator('[role="dialog"][aria-label="Resize page"]').count()) === 1,
+    "Enter on a nought scale leaves the window as it was",
+  );
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  assert(
+    await p.locator('.topbar-tools button[title^="Undo"]').isDisabled(),
+    `and the page is not resized: nothing to undo (${before})`,
+  );
   await ctx.close();
 }
 

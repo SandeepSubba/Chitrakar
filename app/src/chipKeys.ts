@@ -4,8 +4,44 @@
  * double-click renames a comp) had no key, so nothing kept could be let
  * go of from the keyboard: Delete or Backspace on a focused chip
  * forgets it, and F2 renames it where it can be renamed. */
+/** Chips that have the focus because they were pressed with the pointer,
+ * not reached with a key. A press gives a button the focus with nothing
+ * drawn round it, and Delete there forgot a recent colour or a kept
+ * brush for good — outside the history, not to be undone — when it was
+ * meant for the picked layer, as the keys sheet says. */
+const clicked = new WeakSet<Element>();
+let pressing = false;
+if (typeof window !== "undefined") {
+  window.addEventListener(
+    "pointerdown",
+    (e) => {
+      pressing = true;
+      setTimeout(() => {
+        pressing = false;
+        const now = document.activeElement;
+        if (now && e.target instanceof Node && now.contains(e.target)) clicked.add(now);
+      }, 0);
+    },
+    true,
+  );
+  window.addEventListener(
+    "focusin",
+    (e) => {
+      if (!pressing && e.target instanceof Element) clicked.delete(e.target);
+    },
+    true,
+  );
+}
+
+/** Whether a control has the focus by a press of the pointer. */
+export function pressedNotReached(el: Element): boolean {
+  return clicked.has(el);
+}
+
 export function chipKeys(forget: () => void, rename?: () => void) {
   return (e: React.KeyboardEvent<HTMLElement>) => {
+    // Pressed rather than reached, the chip's Delete is the editor's.
+    if ((e.key === "Delete" || e.key === "Backspace") && clicked.has(e.currentTarget)) return;
     if (e.key === "Delete" || e.key === "Backspace") {
       // Not the picked layer: the chip had the focus.
       e.preventDefault();

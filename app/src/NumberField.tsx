@@ -227,6 +227,18 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
           // dpi for 2000 typed, a stroke the old width), and the settled
           // one came after as a stray preview of its own.
           const text = e.currentTarget.value;
+          // Below the least the box takes, Enter does nothing at all: held
+          // up to it and acted on, a nought typed into Resize page's scale
+          // made the page one pixel square, and a Long edge of 5 wrote a
+          // picture 16 wide — neither of them what the window showed,
+          // which had put its button out. Leaving the box still holds it
+          // up to the least, which the box then shows.
+          const typed = read(text);
+          if (typed !== null && min !== undefined && typed < min) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
           flushSync(() => settle(text));
           latestKeyDown.current?.(e);
           // In a window that answers Enter itself (New document, Export)

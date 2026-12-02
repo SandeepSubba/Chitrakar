@@ -58,6 +58,10 @@ export function engineStopped(err: unknown): void {
     // engine went on to say it had failed too, and a paste that ran out
     // of memory was called a damaged file.
     window.alert = () => {};
+    // Nor asked: the page's question about unsaved work came next, and
+    // answered "stay" it left a dead editor and no way to the draft,
+    // which already holds the work as it was before the stop.
+    window.addEventListener("beforeunload", (e) => e.stopImmediatePropagation(), true);
     location.reload();
   }
 }

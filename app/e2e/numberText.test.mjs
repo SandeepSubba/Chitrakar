@@ -44,6 +44,11 @@ same(readAmount("120*", "px", 72, false), null, "half a sum is not read");
 same(readAmount("abc", "px", 72, false), null, "words are not read");
 same(readAmount("", "px", 72, false), null, "nothing is not nought");
 same(readAmount("10/0", "px", 72, false), null, "nor is a division by nothing");
+// What a box of inches shows where the comma is the decimal ("1,236")
+// reads back as itself, with a sum after it; shown with a point it was
+// taken for a thousands mark.
+same(readAmount("1,236", "in", 72, true), 1.236 * 72, "an inch and a quarter, shown with a comma");
+same(Math.round(readAmount("1,236+1", "in", 72, true) * 1000) / 1000, 160.992, "and a sum after it");
 
 // Written elsewhere, in an English browser.
 same(readWritten("12,5", false), "12.5", "a decimal comma");

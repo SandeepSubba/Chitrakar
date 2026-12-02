@@ -339,35 +339,53 @@ fn bled_frames(doc: &Document, bleed: f32) -> Result<Document, PdfError> {
         if left + top + right + bottom == 0.0 {
             continue;
         }
-        let mut grown = node.kind.clone();
-        if let NodeKind::Artboard { width, height, .. } = &mut grown {
-            *width += left + right;
-            *height += top + bottom;
-        }
-        out.apply(Command::SetKind {
-            id,
-            kind: Box::new(grown),
-        })?;
-        out.apply(Command::SetTransform {
-            id,
-            transform: t.compose(Transform::translation(-left, -top)),
-        })?;
-        let shift = Transform::translation(left, top);
-        for kid in out.children_of(id)?.to_vec() {
-            let transform = shift.compose(out.node(kid)?.transform);
-            out.apply(Command::SetTransform { id: kid, transform })?;
-            // A mask is written in the frame's space, not the layer's,
-            // so it is taken along by hand: left where it was, a graduated
-            // mask faded a bleed's width off where the page has it.
-            if let Some(mask) = out.node(kid)?.mask.clone() {
-                out.apply(Command::SetMask {
-                    id: kid,
-                    mask: Some(Box::new(mask.carried_through(shift))),
-                })?;
-            }
-        }
+        grow_frame(&mut out, id, [left, top, right, bottom])?;
     }
     Ok(out)
+}
+
+/// A frame grown by `[left, top, right, bottom]` of its own units about
+/// its own corner and moved back by as much, with everything it holds
+/// moved on by the same, so all of it stays where it was on the page —
+/// a frame's box is its trim, and grown it bleeds. Both bleeds go
+/// through here: the whole page's (`bled_frames`) and each frame's page
+/// (`export_pdf_frames_marked`).
+fn grow_frame(
+    doc: &mut Document,
+    id: NodeId,
+    [left, top, right, bottom]: [f32; 4],
+) -> Result<(), PdfError> {
+    let node = doc.node(id)?;
+    let t = node.transform;
+    let mut grown = node.kind.clone();
+    if let NodeKind::Artboard { width, height, .. } = &mut grown {
+        *width += left + right;
+        *height += top + bottom;
+    }
+    doc.apply(Command::SetKind {
+        id,
+        kind: Box::new(grown),
+    })?;
+    doc.apply(Command::SetTransform {
+        id,
+        transform: t.compose(Transform::translation(-left, -top)),
+    })?;
+    let shift = Transform::translation(left, top);
+    for kid in doc.children_of(id)?.to_vec() {
+        let transform = shift.compose(doc.node(kid)?.transform);
+        doc.apply(Command::SetTransform { id: kid, transform })?;
+        // A mask is written in the frame's space, not the layer's, so it
+        // is taken along by hand: left where it was, a graduated mask
+        // faded a bleed's width off where the page has it, and on a
+        // frame's own page a panel's photograph was cut a bleed short.
+        if let Some(mask) = doc.node(kid)?.mask.clone() {
+            doc.apply(Command::SetMask {
+                id: kid,
+                mask: Some(Box::new(mask.carried_through(shift))),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The document's frames as the pages of one file, in the order they sit
@@ -515,23 +533,7 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         let bleed = marks.bleed();
         if bleed > 0.0 && node.mask.is_none() && matches!(node.kind, NodeKind::Artboard { .. }) {
             let (bx, by) = (bleed / sx, bleed / sy);
-            let mut grown = node.kind.clone();
-            if let NodeKind::Artboard { width, height, .. } = &mut grown {
-                *width += 2.0 * bx;
-                *height += 2.0 * by;
-            }
-            alone.apply(Command::SetKind {
-                id: frame,
-                kind: Box::new(grown),
-            })?;
-            alone.apply(Command::SetTransform {
-                id: frame,
-                transform: node.transform.compose(Transform::translation(-bx, -by)),
-            })?;
-            for kid in alone.children_of(frame)?.to_vec() {
-                let transform = Transform::translation(bx, by).compose(alone.node(kid)?.transform);
-                alone.apply(Command::SetTransform { id: kid, transform })?;
-            }
+            grow_frame(&mut alone, frame, [bx, by, bx, by])?;
         }
         page.doc = alone;
         page.view = view;
@@ -542,6 +544,61 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         page.pages.push((body, view, size));
     }
     page.finish()
+}
+
+/// A stretch's glyphs shown one by one, each on its own matrix: the
+/// shaper's position, turned the way its baseline runs, y turned back up
+/// for the glyph, and the lean a synthesized italic would draw with.
+///
+/// A cluster whose glyphs do not copy out as its text — a Devanagari
+/// syllable, a letter with its vowel marks, an accent drawn apart — is
+/// marked with the text it stands for (`/ActualText`): the ToUnicode map
+/// gives each glyph one text, the cluster's went to its first glyph, and
+/// its marks and matras had none, so a reader made characters up for
+/// them and "नमस्ते" copied out as junk.
+fn show_glyphs(
+    content: &mut String,
+    run: &chitrakar_render::text::PlacedRun,
+    mapped: &dyn Fn(u16) -> String,
+) {
+    let mut open = false;
+    for (k, g) in run.glyphs.iter().enumerate() {
+        if !g.text.is_empty() {
+            if open {
+                content.push_str("EMC\n");
+                open = false;
+            }
+            // The cluster: this glyph and the ones after it that share
+            // its text. Marked when what its glyphs copy out as is not
+            // its text.
+            let rest = run.glyphs[k + 1..].iter().take_while(|n| n.text.is_empty());
+            let copied: String = std::iter::once(g)
+                .chain(rest)
+                .map(|n| mapped(n.id))
+                .collect();
+            if copied != g.text {
+                let utf16: String = g.text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+                let _ = writeln!(content, "/Span << /ActualText <FEFF{utf16}> >> BDC");
+                open = true;
+            }
+        }
+        let (sin, cos) = g.angle.sin_cos();
+        let lean = run.lean;
+        let _ = writeln!(
+            content,
+            "{} {} {} {} {} {} Tm <{:04X}> Tj",
+            num(cos),
+            num(sin),
+            num(lean * cos + sin),
+            num(lean * sin - cos),
+            num(g.x),
+            num(g.y),
+            g.id
+        );
+    }
+    if open {
+        content.push_str("EMC\n");
+    }
 }
 
 /// One page under construction: the objects so far (index + 1 is the
@@ -605,6 +662,9 @@ struct FontUse {
     face: chitrakar_render::text::FaceFile,
     resource: String,
     unicode: BTreeMap<u16, String>,
+    /// The character each glyph stands for on its own, from the face's
+    /// character map (`FaceFile::glyph_chars`).
+    chars: std::collections::HashMap<u16, char>,
 }
 
 /// Whether what a layer draws depends on what is already under it in a
@@ -1254,21 +1314,9 @@ impl Page {
     ) -> Result<(), PdfError> {
         use chitrakar_render::text::GlyphCurve;
         let _ = writeln!(self.content, "BT\n/{font} {} Tf\n3 Tr", num(run.em));
-        for g in &run.glyphs {
-            let (sin, cos) = g.angle.sin_cos();
-            let lean = run.lean;
-            let _ = writeln!(
-                self.content,
-                "{} {} {} {} {} {} Tm <{:04X}> Tj",
-                num(cos),
-                num(sin),
-                num(lean * cos + sin),
-                num(lean * sin - cos),
-                num(g.x),
-                num(g.y),
-                g.id
-            );
-        }
+        let mut shown = std::mem::take(&mut self.content);
+        show_glyphs(&mut shown, run, &|g| self.glyph_text(font, g));
+        self.content = shown;
         self.content.push_str("ET\n");
 
         let k = run.em / run.face.units_per_em;
@@ -1921,21 +1969,9 @@ impl Page {
                     // turned the way its baseline runs, y turned back up for
                     // the glyph, and the lean a synthesized italic would
                     // draw with.
-                    for g in &run.glyphs {
-                        let (sin, cos) = g.angle.sin_cos();
-                        let lean = run.lean;
-                        let _ = writeln!(
-                            self.content,
-                            "{} {} {} {} {} {} Tm <{:04X}> Tj",
-                            num(cos),
-                            num(sin),
-                            num(lean * cos + sin),
-                            num(lean * sin - cos),
-                            num(g.x),
-                            num(g.y),
-                            g.id
-                        );
-                    }
+                    let mut shown = std::mem::take(&mut self.content);
+                    show_glyphs(&mut shown, run, &|g| self.glyph_text(&font, g));
+                    self.content = shown;
                     self.content.push_str("ET\n");
                 }
                 // Underline and strike-through: bands in the colour of
@@ -2450,10 +2486,12 @@ impl Page {
         let at = match self.fonts.iter().position(|f| f.face.name == face.name) {
             Some(at) => at,
             None => {
+                let chars = face.glyph_chars();
                 self.fonts.push(FontUse {
                     resource: format!("F{}", self.fonts.len() + 1),
                     face,
                     unicode: BTreeMap::new(),
+                    chars,
                 });
                 self.fonts.len() - 1
             }
@@ -2472,6 +2510,32 @@ impl Page {
                 .or_insert_with(|| g.text.clone());
         }
         self.fonts[at].resource.clone()
+    }
+
+    /// What the ToUnicode map gives each glyph of a face: the character
+    /// the face's own map reaches it by, and for a glyph it does not
+    /// reach (a ligature, a conjunct) the text it was first drawn for.
+    /// Taken from its first cluster, an "e" drawn under an accent stood
+    /// for "é" everywhere, and "naive" copied out as "naivé".
+    fn glyph_text(&self, font: &str, glyph: u16) -> String {
+        let Some(f) = self.fonts.iter().find(|f| f.resource == font) else {
+            return String::new();
+        };
+        // The face's box for what it lacks stands for no one letter: it
+        // took the first it stood in for, and "写真" copied out as "写写".
+        // Each cluster drawn with it is marked with its own text instead.
+        if glyph == 0 {
+            return String::new();
+        }
+        let drawn = f.unicode.get(&glyph).filter(|t| !t.is_empty());
+        match f.chars.get(&glyph) {
+            // "office" copied out as "oﬃce" by the ligature's own form.
+            Some(&c) if chitrakar_render::text::is_presentation_form(c) => {
+                drawn.cloned().unwrap_or_else(|| c.to_string())
+            }
+            Some(c) => c.to_string(),
+            None => drawn.cloned().unwrap_or_default(),
+        }
     }
 
     /// Write a face out: the file itself, its descriptor, the CID font
@@ -2502,7 +2566,9 @@ impl Page {
         // Only the glyphs used travel, when the file is one that can be
         // cut down; ids stay put, so the identity map still holds.
         let used: std::collections::BTreeSet<u16> = unicode.keys().copied().collect();
-        let subset = crate::subset::subset_ttf(bytes, &used);
+        // Of a collection, the face drawn from it (its first) and no more.
+        let subset =
+            crate::subset::subset_ttf(bytes, &used).or_else(|| crate::subset::first_face(bytes));
         let bytes = subset.as_deref().unwrap_or(bytes);
         // An OpenType face whose outlines are CFF (an .otf) goes in as
         // what it is: put where a TrueType face goes, readers said the
@@ -2557,7 +2623,12 @@ impl Page {
              /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
              1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
         );
-        let mapped: Vec<(&u16, &String)> = unicode.iter().filter(|(_, t)| !t.is_empty()).collect();
+        let resource = self.fonts[at].resource.clone();
+        let mapped: Vec<(u16, String)> = unicode
+            .keys()
+            .map(|g| (*g, self.glyph_text(&resource, *g)))
+            .filter(|(_, t)| !t.is_empty())
+            .collect();
         for chunk in mapped.chunks(100) {
             let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
             for (gid, text) in chunk {
@@ -3890,6 +3961,56 @@ mod tests {
         ));
     }
 
+    /// What a reader copies out of a page of text is the text. A cluster
+    /// whose glyphs do not copy out as it — a letter with its points, an
+    /// accent drawn apart from its letter — is marked with what it stands
+    /// for; each glyph's ToUnicode entry is the character the face maps
+    /// to it, not the first cluster it was drawn in, which made every
+    /// later "e" an "é"; and the face's box for a missing letter stands
+    /// for none.
+    #[test]
+    fn text_copies_out_as_it_was_typed() {
+        let mut doc = Document::new(400, 80, chitrakar_color::ColorMode::Rgb);
+        add(
+            &mut doc,
+            chitrakar_doc::Node::text(
+                "t",
+                chitrakar_doc::TextSpec::new(
+                    "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd} e\u{301}e \u{5199}",
+                    20.0,
+                    BLUE,
+                ),
+            ),
+            [10.0, 10.0],
+        );
+        let pdf = export_pdf_document(&doc).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        let content = content_of(&pdf);
+        let marked = |s: &str| -> String {
+            let utf16: String = s.encode_utf16().map(|u| format!("{u:04X}")).collect();
+            format!("/ActualText <FEFF{utf16}>")
+        };
+        assert!(
+            content.contains(&marked("\u{5e9}\u{5b8}\u{5c1}")),
+            "the pointed shin: {content}"
+        );
+        assert!(
+            content.contains(&marked("\u{5199}")),
+            "the missing letter: {content}"
+        );
+        assert_eq!(
+            content.matches("BDC").count(),
+            content.matches("EMC").count()
+        );
+        let map = &text[text.find("beginbfchar").unwrap()..text.find("endcmap").unwrap()];
+        assert!(map.contains("> <0065>\n"), "a plain e: {map}");
+        assert!(!map.contains("<00650301>"), "an e is never an é: {map}");
+        assert!(
+            !map.contains("<0000> "),
+            "the box stands for nothing: {map}"
+        );
+    }
+
     /// A line's corners turn in Ghostscript as they turn on the page: a
     /// chevron eight wide, mitred, keeps its point — the tip reaches
     /// nine pixels past the corner, where a round join would stop at
@@ -4584,6 +4705,69 @@ mod tests {
             .unwrap();
         let bled = bled_frames(&copied, 9.0).unwrap();
         assert_eq!(bled.node(full).unwrap(), copied.node(full).unwrap());
+    }
+
+    /// A frame grown for its bleed leaves its page as it was inside the
+    /// trim, a layer's mask and all. On a frame's own page the layers
+    /// were moved on and their masks were not, and a panel's photograph
+    /// was cut a bleed's width short on the right and at the foot.
+    #[test]
+    fn a_frame_grown_for_its_bleed_keeps_its_masks_where_they_were() {
+        let mut doc = Document::new(200, 160, chitrakar_color::ColorMode::Rgb);
+        let frame = add(
+            &mut doc,
+            chitrakar_doc::Node::artboard("panel", 100.0, 80.0, None),
+            [40.0, 30.0],
+        );
+        doc.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: Box::new(shape(
+                "photo",
+                VectorShape::Rect {
+                    width: 140.0,
+                    height: 120.0,
+                    radius: 0.0,
+                },
+                Some(RED),
+            )),
+        })
+        .unwrap();
+        let photo = doc.children_of(frame).unwrap()[0];
+        doc.apply(Command::SetTransform {
+            id: photo,
+            transform: Transform::translation(-20.0, -20.0),
+        })
+        .unwrap();
+        // Shown only over its left part, by a mask in the frame's space.
+        doc.apply(Command::SetMask {
+            id: photo,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    radial: false,
+                    from: [50.0, 0.0],
+                    to: [51.0, 0.0],
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let before = chitrakar_render::render(&doc).unwrap();
+        let mut grown = doc.clone();
+        grow_frame(&mut grown, frame, [9.0, 9.0, 9.0, 9.0]).unwrap();
+        let after = chitrakar_render::render(&grown).unwrap();
+        for y in 30..110 {
+            for x in 40..140 {
+                let (a, b) = (before.get(x, y), after.get(x, y));
+                assert!(
+                    (a.r - b.r).abs() < 1e-3 && (a.a - b.a).abs() < 1e-3,
+                    "inside the trim at {x},{y}: {a:?} became {b:?}"
+                );
+            }
+        }
+        // And it does show, where the mask has it.
+        assert!(after.get(60, 60).a > 0.99 && after.get(120, 60).a < 0.01);
     }
 
     #[test]

@@ -23,12 +23,25 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     ]))
 }
 
-/// The tables of an sfnt file, by tag.
+/// Where the face drawn from a file has its table directory: the start
+/// of a plain font, and the first face's of a collection (a `.ttc`),
+/// which is the face the editor draws.
+fn directory(font: &[u8]) -> Option<usize> {
+    if font.starts_with(b"ttcf") {
+        u32_at(font, 12).map(|at| at as usize)
+    } else {
+        Some(0)
+    }
+}
+
+/// The tables of an sfnt file, by tag — of its first face, for a
+/// collection, whose tables are addressed from the start of the file.
 fn tables(font: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
-    let count = u16_at(font, 4)? as usize;
+    let dir = directory(font)?;
+    let count = u16_at(font, dir + 4)? as usize;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let at = 12 + i * 16;
+        let at = dir + 12 + i * 16;
         let tag: [u8; 4] = font.get(at..at + 4)?.try_into().ok()?;
         let offset = u32_at(font, at + 8)? as usize;
         let length = u32_at(font, at + 12)? as usize;
@@ -165,12 +178,32 @@ fn subset(font: &[u8], glyphs: &BTreeSet<u16>, web: bool) -> Option<Vec<u8>> {
         short[..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
         out_tables.push((*b"post", short));
     }
-    out_tables.sort_by_key(|(tag, _)| *tag);
+    Some(write_sfnt(0x0001_0000, out_tables))
+}
 
-    // The directory, then the tables, each padded to four bytes.
+/// A collection's first face as a font of its own: a PDF's embedded font
+/// file holds one face, and a whole `.ttc` put there was nine megabytes
+/// for two lines and not a file the format allows. `None` for a file
+/// that is not a collection.
+pub fn first_face(font: &[u8]) -> Option<Vec<u8>> {
+    if !font.starts_with(b"ttcf") {
+        return None;
+    }
+    let version = u32_at(font, directory(font)?)?;
+    let tables = tables(font)?
+        .into_iter()
+        .map(|(tag, data)| (tag, data.to_vec()))
+        .collect();
+    Some(write_sfnt(version, tables))
+}
+
+/// An sfnt file of these tables: the directory, then the tables, each
+/// padded to four bytes, and the whole file's checksum put in `head`.
+fn write_sfnt(version: u32, mut out_tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+    out_tables.sort_by_key(|(tag, _)| *tag);
     let n = out_tables.len();
     let mut out = Vec::new();
-    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
     let range = (1usize << (usize::BITS - 1 - n.leading_zeros())) * 16;
     out.extend_from_slice(&(n as u16).to_be_bytes());
     out.extend_from_slice(&(range as u16).to_be_bytes());
@@ -194,9 +227,11 @@ fn subset(font: &[u8], glyphs: &BTreeSet<u16>, web: bool) -> Option<Vec<u8>> {
             out.push(0);
         }
     }
-    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
-    out[head_at + 8..head_at + 12].copy_from_slice(&adjustment.to_be_bytes());
-    Some(out)
+    if head_at > 0 {
+        let adjustment = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+        out[head_at + 8..head_at + 12].copy_from_slice(&adjustment.to_be_bytes());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -237,6 +272,42 @@ mod tests {
                 String::from_utf8_lossy(tag)
             );
         }
+    }
+
+    /// A face from a collection (a `.ttc`) is cut down like any other —
+    /// the first face, the one drawn — and where it cannot be, it goes as
+    /// that face alone: the whole collection went into a PDF's font file,
+    /// which holds one face, nine megabytes for two lines.
+    #[test]
+    fn a_collections_face_is_cut_down_on_its_own() {
+        // DejaVu as the one face of a collection: its tables moved on by
+        // the collection's header, and addressed from the file's start.
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes());
+        ttc.extend_from_slice(&16u32.to_be_bytes());
+        ttc.extend_from_slice(SANS);
+        let count = u16_at(SANS, 4).unwrap() as usize;
+        for i in 0..count {
+            let at = 16 + 12 + i * 16 + 8;
+            let offset = u32_at(&ttc, at).unwrap() + 16;
+            ttc[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+        let full = ab_glyph::FontRef::try_from_slice(SANS).unwrap();
+        let used: BTreeSet<u16> = "Hi".chars().map(|c| full.glyph_id(c).0).collect();
+        let cut = subset_ttf(&ttc, &used).expect("a collection's face subsets");
+        assert!(cut.len() * 10 < SANS.len() && cut.starts_with(&[0, 1, 0, 0]));
+        let small = ab_glyph::FontRef::try_from_slice(&cut).expect("the subset parses");
+        let id = full.glyph_id('H');
+        assert_eq!(
+            small.outline(id).unwrap().curves.len(),
+            full.outline(id).unwrap().curves.len()
+        );
+        let alone = first_face(&ttc).expect("a collection's first face");
+        let face = ab_glyph::FontRef::try_from_slice(&alone).expect("it parses on its own");
+        assert_eq!(face.glyph_id('H'), id);
+        assert!(alone.len() < ttc.len() && !alone.starts_with(b"ttcf"));
+        assert!(first_face(SANS).is_none(), "a plain font is no collection");
     }
 
     #[test]

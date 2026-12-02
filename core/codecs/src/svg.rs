@@ -132,7 +132,10 @@ fn carried_faces(doc: &Document) -> String {
     }
     let mut css = String::new();
     for ((family, bold, italic, _), (bytes, glyphs)) in faces {
-        let cut = crate::subset::subset_ttf_for_web(bytes, &glyphs);
+        // Of a collection, its first face — the one drawn — and no more:
+        // a whole .ttc made a file of 22 MB a browser would not load.
+        let cut = crate::subset::subset_ttf_for_web(bytes, &glyphs)
+            .or_else(|| crate::subset::first_face(bytes));
         let bytes = cut.as_deref().unwrap_or(bytes);
         let kind = if bytes.starts_with(b"OTTO") {
             "otf"
@@ -2624,6 +2627,9 @@ fn layer_id(layer: NodeId, name: &str) -> String {
     let ours = name.starts_with("chitrakar-")
         || [
             "soft", "guide", "fx", "mask", "pattern", "marker", "clip", "band", "effects", "frame",
+            // A line kept inside its shape: a layer named "inside2" took
+            // that clip's id, and the border went from the file.
+            "inside",
         ]
         .iter()
         .any(|p| name.strip_prefix(p).is_some_and(numbered));
@@ -2662,14 +2668,24 @@ fn layer_id(layer: NodeId, name: &str) -> String {
 /// words, and quoted when it holds anything a bare name may not — "Tom
 /// & Jerry" unquoted is no name, and the text fell back to sans-serif.
 fn css_family(name: &str) -> String {
-    if name
-        .chars()
-        // Bare only in plain ASCII: an accented name left bare ("Café-Bold")
-        // was not read back by the SVG reader, and the text came back in
-        // the bundled face. Quoted, every name is a name.
-        .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_')
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-    {
+    // Bare only as words CSS takes as names, each of them: in plain ASCII
+    // (an accented name left bare, "Café-Bold", was not read back by the
+    // SVG reader), and each word beginning as a name does — "Univers 55
+    // Roman" and "My --font" left bare came back in the bundled face.
+    // Quoted, every name is a name.
+    let word = |w: &str| {
+        let mut c = w.chars();
+        let first = c.next();
+        let second = c.next();
+        w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && match first {
+                Some(f) if f.is_ascii_alphabetic() || f == '_' => true,
+                Some('-') => second.is_some_and(|s| s.is_ascii_alphabetic() || s == '_'),
+                _ => false,
+            }
+    };
+    if !name.is_empty() && name.split(' ').all(word) {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
@@ -2741,6 +2757,69 @@ mod tests {
         b: 0.0,
         a: 1.0,
     };
+
+    /// A face's name goes bare only when every word of it is a name to
+    /// CSS: "Univers 55 Roman" bare came back in the bundled face.
+    #[test]
+    fn a_family_is_quoted_unless_each_word_is_a_name() {
+        assert_eq!(css_family("Liberation Serif"), "Liberation Serif");
+        assert_eq!(css_family("Open-Sans_2"), "Open-Sans_2");
+        assert_eq!(css_family("Univers 55 Roman"), "\"Univers 55 Roman\"");
+        assert_eq!(
+            css_family("LiberationSerif-Regular 2"),
+            "\"LiberationSerif-Regular 2\""
+        );
+        assert_eq!(css_family("My --font"), "\"My --font\"");
+        assert_eq!(css_family("A  B"), "\"A  B\"");
+        assert_eq!(css_family("Café"), "\"Café\"");
+    }
+
+    /// A layer named like an id the writer gives its own definitions is
+    /// given another: one named "inside2" took the clip of a line kept
+    /// inside its shape, and the border went from the file.
+    #[test]
+    fn a_layer_named_like_an_inside_clip_does_not_take_its_id() {
+        let mut doc = Document::new(100, 100, ColorMode::Rgb);
+        let root = doc.root();
+        let mut ring = Node::vector(
+            "ring",
+            VectorShape::Rect {
+                width: 60.0,
+                height: 60.0,
+                radius: 4.0,
+            },
+        );
+        if let NodeKind::Vector { stroke, .. } = &mut ring.kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: RED,
+                width: 10.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: Default::default(),
+                join: Default::default(),
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+                align: Some(chitrakar_doc::StrokeAlign::Inside),
+            });
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(ring),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::group(&format!("inside{}", id.0))),
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        let wanted = format!("id=\"inside{}\"", id.0);
+        assert!(svg.matches(&wanted).count() <= 1, "{svg}");
+    }
 
     /// Text holding what XML has no room for — a vertical tab is how
     /// Word copies a line broken with Shift+Enter — still makes a file

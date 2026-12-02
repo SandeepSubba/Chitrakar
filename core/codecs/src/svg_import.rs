@@ -15,6 +15,11 @@ const FACE: &[u8] = include_bytes!("../../render/assets/DejaVuSans.ttf");
 pub struct ImportedSvg {
     pub width: f32,
     pub height: f32,
+    /// Whether the file gave its size in a length of the world — mm,
+    /// cm, in, pt or pc — rather than in pixels. The reader counts those
+    /// at 96 to the inch, CSS's own pixels; placed on a page of another
+    /// resolution, such a drawing is scaled to keep the size it says.
+    pub sized_in_print: bool,
     pub shapes: Vec<Node>,
     /// Rasters the file carries, each saying how many shapes go below it
     /// so painter's order survives being split in two. They are kept
@@ -478,12 +483,39 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     Ok(ImportedSvg {
         width: tree.size().width(),
         height: tree.size().height(),
+        sized_in_print: sized_in_print(data),
         shapes: got.shapes,
         shape_groups: got.within,
         images: got.pics,
         masks: got.masks,
         groups: got.groups,
         notes,
+    })
+}
+
+/// Whether the root element's width or height is a length of the
+/// world (`50mm`, `2in`, `144pt`), read as the reader reads the root.
+fn sized_in_print(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let Ok(tree) = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    ) else {
+        return false;
+    };
+    let root = tree.root_element();
+    ["width", "height"].iter().any(|name| {
+        root.attribute(*name).is_some_and(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            ["mm", "cm", "in", "pt", "pc"]
+                .iter()
+                .any(|unit| v.ends_with(unit))
+        })
     })
 }
 
@@ -1278,31 +1310,54 @@ fn past_reason(data: &[u8]) -> Option<String> {
         .flat_map(|n| n.children())
         .filter_map(|c| c.text())
     {
-        // Comments out first, and each selector read as what stands between
-        // the last brace or semicolon and the brace that opens its rule —
-        // so one inside an at-rule's block is read too. Read as what came
-        // before the first brace of each rule, a comment holding a brace
-        // hid the rule after it, which held the engine forty seconds.
+        // Each selector read as what stands between the last brace or
+        // semicolon and the brace that opens its rule — so one inside an
+        // at-rule's block is read too — with comments left out and quoted
+        // strings read as strings, as the reader reads them: a brace in a
+        // comment hid the rule after it, and a semicolon or a "/*" inside
+        // a quoted attribute value hid the steps before it, each holding
+        // the engine most of a minute.
         let mut plain = String::with_capacity(sheet.len());
-        let mut rest = sheet;
-        while let Some(at) = rest.find("/*") {
-            plain.push_str(&rest[..at]);
-            rest = rest[at + 2..]
-                .find("*/")
-                .map_or("", |end| &rest[at + 2 + end + 2..]);
+        let mut cuts = Vec::new();
+        let mut chars = sheet.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    let mut last = ' ';
+                    for c in chars.by_ref() {
+                        if last == '*' && c == '/' {
+                            break;
+                        }
+                        last = c;
+                    }
+                    plain.push(' ');
+                }
+                '"' | '\'' => {
+                    // The string stands as one word of its selector.
+                    plain.push('s');
+                    while let Some(d) = chars.next() {
+                        if d == '\\' {
+                            chars.next();
+                        } else if d == c || d == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '{' | '}' | ';' => {
+                    cuts.push((plain.len(), c));
+                    plain.push(c);
+                }
+                _ => plain.push(c),
+            }
         }
-        plain.push_str(rest);
         let mut selectors_of = Vec::new();
         let mut from = 0;
-        for (i, c) in plain.char_indices() {
-            match c {
-                '{' => {
-                    selectors_of.push(&plain[from..i]);
-                    from = i + 1;
-                }
-                '}' | ';' => from = i + 1,
-                _ => {}
+        for (i, c) in cuts {
+            if c == '{' {
+                selectors_of.push(&plain[from..i]);
             }
+            from = i + 1;
         }
         for selectors in selectors_of {
             for selector in selectors.split(',') {
@@ -7263,6 +7318,20 @@ mod tests {
             let hidden = nested(32, 14).replacen("<style>x", &format!("<style>{wrap}"), 1);
             assert!(past_reason(hidden.as_bytes()).is_some(), "{wrap}");
         }
+        // Nor behind a semicolon or a comment's opening inside a quoted
+        // attribute value, which are only a string's letters.
+        let steps = " g".repeat(14);
+        for sheet in [
+            format!("x{steps}[a=\";\"]{{fill:red}}"),
+            format!("g[b=\"/*\"]{{}} x{steps}{{fill:red}} g[c=\"*/\"]{{}}"),
+        ] {
+            let hidden = nested(32, 14).replacen(&format!("x{steps}{{fill:red}}"), &sheet, 1);
+            assert!(hidden.contains(&sheet));
+            assert!(past_reason(hidden.as_bytes()).is_some(), "{sheet}");
+        }
+        // A comment holding a quote leaves what follows as it was.
+        let quoted = nested(20, 8).replacen("<style>", "<style>/* it's */ ", 1);
+        assert!(past_reason(quoted.as_bytes()).is_none());
         assert!(past_reason(nested(20, 8).as_bytes()).is_none());
         assert!(import_svg(nested(20, 8).as_bytes()).is_ok());
     }

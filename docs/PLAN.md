@@ -209,6 +209,10 @@ without reading anything else.*
      through the lens, a layer in a grouped frame vanishing when
      dragged out, pinned text creeping off its margins, one big step
      wiping the whole history, a big paste stopping the engine.
+     The sixty-fourth: CFF bombs through seac's carried state, CFF2's
+     stack and blend and single precision, a frames PDF cutting masked
+     layers a bleed short, PDF text copying out as junk, a nought on
+     Enter making a page one pixel square.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13137,6 +13141,76 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-fourth audit (December 2026).** Its check of round 63:
+  CFF faces still slipped their subroutines past the count, three new
+  ways — the numbers an accented letter's base leaves for its accent's
+  call and the stems it declares, an `endchar` that once a `seac` has
+  begun ends only its subroutine, a seac code with a fraction, a 16.16
+  subroutine number that single precision rounds up, CFF2's stack of 513
+  where the count stopped at 48, and the values its `blend` leaves —
+  each let in and stopping the engine at the first letter (the count
+  now carries all the outliner carries: its stack in single precision,
+  the stems, whether a seac has begun, whether the width is read, the
+  regions a blend reads, and which locals a global subroutine sees; a
+  call by a number a blend made is refused; every face on the machine
+  is still let in, the slowest in under a tenth of a second); a style
+  rule's steps hid again behind a semicolon or a "/*" inside a quoted
+  attribute value (strings read as strings); with the comma as the
+  decimal, a box of inches showed "1.236", read it back as a thousands
+  mark, and an arrow press made it 1236 inches (shown with the
+  language's own mark, and stepped to the places shown); after the
+  engine stopped the page still asked whether to leave, and staying
+  left a dead editor (not asked); the history's budget read every step
+  at every edit once the page's pictures passed it, spare or not (only
+  when what is spare passes it). Its editing pass, a designer making
+  print work: every frame as a PDF with a bleed moved the layers on and
+  left their masks, so a panel's photograph was cut a bleed short of
+  the bleed (the two bleeds share one way of growing a frame, masks
+  carried); a drawing 50 mm wide placed on a 300-dpi page came in 16 mm
+  wide, and a PDF placed at 150 dpi whatever the page (an SVG that gives
+  its size in mm, cm, in, pt or pc keeps it; a placed PDF is drawn at
+  the page's own resolution); a palette entry pressed with a line picked
+  gave the line a fill it cannot show (a line, or an outline with no
+  fill, takes it on its stroke, and the palette shows which entry it
+  follows). Limits: a live copy of a frame bleeds white; an ink typed on
+  a shape cannot become a palette entry as itself; the frames PDF's
+  pages are in the stacking order; a guide cannot be typed; the
+  document's resolution cannot be changed after New without resampling;
+  New document takes pixels only; a synthesized bold is wider in a
+  browser's SVG than on the page.
+  Its files pass, what the editor writes read back elsewhere: a PDF's
+  Devanagari, pointed Hebrew and Arabic with its vowels copied out as
+  invented characters, and a plain "e" anywhere after an "é" drawn as
+  e and an accent copied out as "é" (each glyph stands for the
+  character the face maps to it, and a cluster that does not copy out
+  as its text is marked with it, `/ActualText`; the face's box for a
+  missing letter stands for none); a family named "Univers 55 Roman"
+  went into an SVG bare and came back in the bundled face (quoted
+  unless every word is a CSS name); a layer named "inside2" took the
+  id of a line kept inside its shape, and the line went from the file
+  (reserved); a group held to the layer under it was said to wear a
+  mask or effects as it went into a PSD as one picture (said for what
+  it is); a face from a collection went whole into the PDF and the SVG,
+  nine and twenty-two megabytes for two lines (its first face, cut
+  down). Limits: a page past 14,400 points is written without a
+  UserUnit; a PDF's bevel and inner shadow are darker than the page's;
+  a JPEG carries a photograph's camera data when the photograph is off
+  the page; readers that do not take `/ActualText` set a Devanagari
+  vowel sign where it is drawn, and some read a synthesized bold-italic
+  stretch after its line; the SVG says `href`, not `xlink:href`.
+  Its interface pass, a newcomer and a teacher: Enter on a number
+  below what a window's box takes held it up to the least and acted —
+  a nought in Resize page's scale made the page one pixel square, a
+  Long edge of 5 wrote a picture 16 wide, a width of nought made a
+  document one pixel wide (Enter does nothing there); Delete after
+  clicking a recent colour or a kept brush forgot it for good and left
+  the picked layer (pressed rather than reached with a key, a chip's
+  Delete is the layer's). Limits: New document, Canvas size and Resize
+  page read no sums or units; Canvas size does not say why its button
+  is out; the floating toolbar squeezes near the window's foot; Before
+  adjustments does not say it is on; a locked layer refuses without a
+  word; Ctrl+F while typing on the canvas does not open Find; the
+  unsaved-work question says "Opening another" for New too.
   **A sixty-third audit (December 2026).** Its check of round 62: a
   CFF face could still slip past the costing of its subroutines — one
   that pushed its own subroutine numbers, read as the outliner reads

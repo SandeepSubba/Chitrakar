@@ -555,11 +555,13 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
                 .unwrap_or(0),
         )
     };
+    // A number off the outliner's stack as it makes it an integer: a
+    // float of single precision cut toward zero, when it is in range.
+    fn whole(v: f64) -> Option<i32> {
+        (v >= i32::MIN as f32 as f64 && v < i32::MAX as f32 as f64).then_some(v as i32)
+    }
     let seac_glyph = |code: f64| -> Option<usize> {
-        if !(0.0..=255.0).contains(&code) || code.fract() != 0.0 {
-            return None;
-        }
-        let code = code as usize;
+        let code = u8::try_from(whole(code)?).ok()? as usize;
         let sid = STANDARD_ENCODING[code] as usize;
         let n = charstrings.len();
         match charset? {
@@ -611,31 +613,97 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
             32768
         }
     };
-    // What running a charstring comes to: its steps, the stems after it,
-    // the numbers it leaves, and whether it ended the glyph. The numbers
-    // are the outliner's own stack, carried into and out of every call as
-    // it carries them — a subroutine can leave the number of the next one
-    // to call, and read only as the number pushed before a call, a chain
-    // of them was not followed and a face of a kilobyte held the page a
-    // minute. Worked out once per subroutine for each state it is called
+    // The variation regions each of a CFF2 face's variation data sets
+    // has (its `vsindex` picks one), which `blend` reads its deltas by.
+    let regions: Vec<Option<u16>> = if cff2 {
+        get(&top, 24)
+            .and_then(|n| n.last().copied())
+            .and_then(at)
+            .map(|off| {
+                let ivs = off + 2;
+                let count = if be16(ivs) == Some(1) {
+                    be16(ivs + 6).unwrap_or(0)
+                } else {
+                    0
+                };
+                (0..count)
+                    .map(|i| {
+                        let data = ivs + be32(ivs + 8 + i * 4)?;
+                        be16(data + 4).map(|k| k as u16)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // The outliner's state as a charstring is run: the stems so far, its
+    // stack of numbers (single-precision, as it keeps them; NaN for one
+    // a `blend` has made, which is not known here), whether an accented
+    // letter has been begun (`seac`, after which an `endchar` ends only
+    // the charstring it is in), whether the advance width has been read,
+    // and how many regions a CFF2 `blend` reads. Every part of it is
+    // carried into and out of every call, as the outliner carries it,
+    // so each subroutine is worked out once for each state it is called
     // in; a face whose states are many enough to escape that runs out of
     // `CFF_CHECK_STEPS_MOST` and is refused.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct State {
+        stems: u32,
+        stack: Vec<u64>,
+        seac: bool,
+        width: bool,
+        regions: u16,
+    }
     #[derive(Clone)]
     struct Ran {
         steps: u64,
-        stems: u32,
-        stack: Vec<f64>,
+        state: State,
         ended: bool,
     }
-    type Key = (u32, u32, u8, u32, Vec<u64>);
+    // Which locals a run sees, what is run (0 a local subroutine, 1 a
+    // global one, 2 a glyph's own charstring), which one, how deep, and
+    // the state it is run in.
+    type Key = (u32, u8, u32, u8, State);
     struct Walk<'a> {
         t: &'a [u8],
+        cff2: bool,
         gsubrs: &'a [(usize, usize)],
         charstrings: &'a [(usize, usize)],
+        regions: &'a [Option<u16>],
         memo: std::collections::HashMap<Key, Ran>,
         spent: u64,
+        // A subroutine named by a number a `blend` made, which only the
+        // face's variations say: refused, as no face names one so.
+        unknowable: bool,
     }
     impl Walk<'_> {
+        #[allow(clippy::too_many_arguments)]
+        fn call(
+            &mut self,
+            kind: u8,
+            idx: usize,
+            locals: &[(usize, usize)],
+            set: u32,
+            depth: u8,
+            state: State,
+            bias: &dyn Fn(usize) -> i64,
+            seac: &dyn Fn(f64) -> Option<usize>,
+        ) -> Ran {
+            let key = (set, kind, idx as u32, depth, state.clone());
+            if let Some(r) = self.memo.get(&key) {
+                return r.clone();
+            }
+            let span = match kind {
+                0 => locals[idx],
+                1 => self.gsubrs[idx],
+                _ => self.charstrings[idx],
+            };
+            let r = self.run(span, locals, set, depth, state, bias, seac);
+            self.memo.insert(key, r.clone());
+            r
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn run(
             &mut self,
@@ -643,191 +711,270 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
             locals: &[(usize, usize)],
             set: u32,
             depth: u8,
-            mut stems: u32,
-            mut stack: Vec<f64>,
+            mut st: State,
             bias: &dyn Fn(usize) -> i64,
             seac: &dyn Fn(f64) -> Option<usize>,
         ) -> Ran {
             let t = self.t;
+            let cff2 = self.cff2;
+            let most = if cff2 { 513 } else { 48 };
             let (mut steps, mut i) = (0u64, a);
-            let done = |steps, stems, stack, ended| Ran {
+            let done = |steps, state, ended| Ran {
                 steps,
-                stems,
-                stack,
+                state,
                 ended,
             };
+            let num = |v: u64| f64::from_bits(v);
             while i < b {
                 steps += 1;
                 self.spent += 1;
                 if steps > CHARSTRING_STEPS_MOST || self.spent > CFF_CHECK_STEPS_MOST {
-                    return done(steps.max(CHARSTRING_STEPS_MOST + 1), stems, stack, true);
+                    return done(steps.max(CHARSTRING_STEPS_MOST + 1), st, true);
                 }
                 let op = t[i];
-                let number = match op {
+                // Numbers made as the outliner makes them, in single
+                // precision: 293.99998 is 294 to it, and the subroutine
+                // it named was not the one counted here.
+                let number: Option<f32> = match op {
                     28 => {
-                        let v = t
-                            .get(i + 1..i + 3)
-                            .map_or(0, |x| i16::from_be_bytes([x[0], x[1]]));
+                        let Some(x) = t.get(i + 1..i + 3) else {
+                            return done(steps, st, true);
+                        };
                         i += 3;
-                        Some(v as f64)
+                        Some(i16::from_be_bytes([x[0], x[1]]) as f32)
                     }
                     32..=246 => {
                         i += 1;
-                        Some(op as f64 - 139.0)
+                        Some((op as i16 - 139) as f32)
                     }
                     247..=250 => {
-                        let v = (op as f64 - 247.0) * 256.0
-                            + t.get(i + 1).copied().unwrap_or(0) as f64
-                            + 108.0;
+                        let Some(&x) = t.get(i + 1) else {
+                            return done(steps, st, true);
+                        };
                         i += 2;
-                        Some(v)
+                        Some(((op as i16 - 247) * 256 + x as i16 + 108) as f32)
                     }
                     251..=254 => {
-                        let v = -(op as f64 - 251.0) * 256.0
-                            - t.get(i + 1).copied().unwrap_or(0) as f64
-                            - 108.0;
+                        let Some(&x) = t.get(i + 1) else {
+                            return done(steps, st, true);
+                        };
                         i += 2;
-                        Some(v)
+                        Some((-(op as i16 - 251) * 256 - x as i16 - 108) as f32)
                     }
                     255 => {
-                        let v = t
-                            .get(i + 1..i + 5)
-                            .map_or(0, |x| i32::from_be_bytes([x[0], x[1], x[2], x[3]]));
+                        let Some(x) = t.get(i + 1..i + 5) else {
+                            return done(steps, st, true);
+                        };
                         i += 5;
-                        Some(v as f64 / 65536.0)
+                        Some(i32::from_be_bytes([x[0], x[1], x[2], x[3]]) as f32 / 65536.0)
                     }
                     _ => None,
                 };
                 if let Some(v) = number {
-                    // Past the outliner's 48 the glyph is refused there.
-                    if stack.len() >= 48 {
-                        return done(steps, stems, stack, true);
+                    // Past its stack the outliner refuses the glyph: 48
+                    // numbers for CFF, 513 for CFF2.
+                    if st.stack.len() >= most {
+                        return done(steps, st, true);
                     }
-                    stack.push(v);
+                    st.stack.push((v as f64).to_bits());
                     continue;
                 }
+                // What an operator draws is as long as what it is given.
+                steps += st.stack.len() as u64;
+                let n = st.stack.len();
                 match op {
-                    1 | 3 | 18 | 23 => {
-                        stems = stems.saturating_add((stack.len() / 2) as u32);
-                        stack.clear();
+                    1 | 3 | 18 | 23 | 19 | 20 => {
+                        if !cff2 && n % 2 == 1 {
+                            st.width = true;
+                        }
+                        st.stems = st.stems.saturating_add((n / 2) as u32);
+                        st.stack.clear();
                         i += 1;
-                    }
-                    19 | 20 => {
-                        stems = stems.saturating_add((stack.len() / 2) as u32);
-                        stack.clear();
-                        i += 1 + (stems as usize).div_ceil(8);
+                        if op == 19 || op == 20 {
+                            i += (st.stems as usize).div_ceil(8);
+                        }
                     }
                     10 | 29 => {
-                        let (subrs, called_set) = if op == 10 {
-                            (locals, set + 1)
-                        } else {
-                            (self.gsubrs, 0)
+                        let Some(v) = st.stack.pop().map(num) else {
+                            return done(steps, st, true);
                         };
-                        let Some(n) = stack.pop() else {
-                            return done(steps, stems, stack, true);
-                        };
-                        let k = n as i64 + bias(subrs.len());
-                        if depth >= CFF_NESTING_MOST || k < 0 || k as usize >= subrs.len() {
-                            return done(steps, stems, stack, true);
+                        if v.is_nan() {
+                            self.unknowable = true;
+                            return done(steps, st, true);
                         }
-                        let key = (
-                            called_set,
-                            k as u32,
-                            depth + 1,
-                            stems,
-                            stack.iter().map(|v| v.to_bits()).collect(),
-                        );
-                        let ran = match self.memo.get(&key) {
-                            Some(r) => r.clone(),
-                            None => {
-                                let r = self.run(
-                                    subrs[k as usize],
-                                    locals,
-                                    set,
-                                    depth + 1,
-                                    stems,
-                                    stack.clone(),
-                                    bias,
-                                    seac,
-                                );
-                                self.memo.insert(key, r.clone());
-                                r
-                            }
+                        let (kind, len) = if op == 10 {
+                            (0, locals.len())
+                        } else {
+                            (1, self.gsubrs.len())
                         };
+                        let Some(k) = whole(v).and_then(|k| k.checked_add(bias(len) as i32)) else {
+                            return done(steps, st, true);
+                        };
+                        if depth >= CFF_NESTING_MOST || k < 0 || k as usize >= len {
+                            return done(steps, st, true);
+                        }
+                        let ran =
+                            self.call(kind, k as usize, locals, set, depth + 1, st, bias, seac);
                         steps = steps.saturating_add(ran.steps);
-                        stems = ran.stems;
-                        stack = ran.stack;
-                        if ran.ended || steps > CHARSTRING_STEPS_MOST {
-                            return done(steps, stems, stack, true);
+                        st = ran.state;
+                        if ran.ended || steps > CHARSTRING_STEPS_MOST || self.unknowable {
+                            return done(steps.max(ran.steps), st, true);
                         }
                         i += 1;
                     }
-                    11 => return done(steps, stems, stack, false),
+                    11 => return done(steps, st, cff2),
+                    14 if cff2 => return done(steps, st, true),
                     14 => {
-                        // An accented letter drawn from two others, each run
-                        // one deeper, as the outliner runs them.
-                        if stack.len() == 4 || stack.len() == 5 {
-                            let accent = stack.pop().and_then(seac);
-                            let base = stack.pop().and_then(seac);
-                            if depth >= CFF_NESTING_MOST {
-                                return done(steps, stems, stack, true);
+                        if n == 4 || (!st.width && n == 5) {
+                            // An accented letter drawn from two others,
+                            // each run one deeper with all the outliner
+                            // carries — what the base leaves on the stack,
+                            // the stems it declares — and from here on an
+                            // `endchar` ends only the charstring it is in.
+                            let accent = st.stack.pop().map(num);
+                            let base = st.stack.pop().map(num);
+                            st.stack.pop();
+                            st.stack.pop();
+                            if !st.width && !st.stack.is_empty() {
+                                st.stack.pop();
+                                st.width = true;
                             }
-                            for g in [base, accent].into_iter().flatten() {
-                                let cs = self.charstrings[g];
-                                let ran = self.run(
-                                    cs,
-                                    locals,
-                                    set,
-                                    depth + 1,
-                                    stems,
-                                    Vec::new(),
-                                    bias,
-                                    seac,
-                                );
+                            let (Some(base), Some(accent)) = (base, accent) else {
+                                return done(steps, st, true);
+                            };
+                            if base.is_nan() || accent.is_nan() {
+                                self.unknowable = true;
+                                return done(steps, st, true);
+                            }
+                            let (Some(base), Some(accent)) = (seac(base), seac(accent)) else {
+                                return done(steps, st, true);
+                            };
+                            st.seac = true;
+                            if depth >= CFF_NESTING_MOST {
+                                return done(steps, st, true);
+                            }
+                            for g in [base, accent] {
+                                let ran = self.call(2, g, locals, set, depth + 1, st, bias, seac);
                                 steps = steps.saturating_add(ran.steps);
-                                if steps > CHARSTRING_STEPS_MOST {
-                                    break;
+                                st = ran.state;
+                                if ran.ended || steps > CHARSTRING_STEPS_MOST || self.unknowable {
+                                    return done(steps.max(ran.steps), st, true);
                                 }
                             }
+                        } else if n == 1 && !st.width {
+                            st.stack.pop();
+                            st.width = true;
                         }
-                        return done(steps, stems, Vec::new(), true);
+                        // More after it is refused; at its end, with an
+                        // accented letter begun, it ends only this.
+                        let ended = i + 1 != b || !st.seac;
+                        return done(steps, st, ended);
+                    }
+                    15 if cff2 => {
+                        if n != 1 {
+                            return done(steps, st, true);
+                        }
+                        let v = num(st.stack[0]);
+                        if v.is_nan() {
+                            self.unknowable = true;
+                            return done(steps, st, true);
+                        }
+                        let Some(k) = whole(v)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .and_then(|v| self.regions.get(v).copied().flatten())
+                        else {
+                            return done(steps, st, true);
+                        };
+                        st.regions = k;
+                        st.stack.clear();
+                        i += 1;
+                    }
+                    16 if cff2 => {
+                        // n values from n × (regions + 1): the deltas are
+                        // added in, to values only the face's variations
+                        // say, and the n are left for what follows.
+                        let Some(v) = st.stack.pop().map(num) else {
+                            return done(steps, st, true);
+                        };
+                        if v.is_nan() {
+                            self.unknowable = true;
+                            return done(steps, st, true);
+                        }
+                        let Some(count) = whole(v).and_then(|v| u16::try_from(v).ok()) else {
+                            return done(steps, st, true);
+                        };
+                        let len = count as usize * (st.regions as usize + 1);
+                        if st.stack.len() < len {
+                            return done(steps, st, true);
+                        }
+                        let keep = st.stack.len() - len + count as usize;
+                        st.stack.truncate(keep);
+                        if st.regions > 0 {
+                            for v in &mut st.stack[keep - count as usize..] {
+                                *v = f64::NAN.to_bits();
+                            }
+                        }
+                        i += 1;
+                    }
+                    0 | 2 | 9 | 13 | 17 if cff2 => return done(steps, st, true),
+                    21 | 22 | 4 => {
+                        let extra = if op == 21 { 3 } else { 2 };
+                        if !cff2 && n == extra {
+                            st.width = true;
+                        }
+                        st.stack.clear();
+                        i += 1;
                     }
                     12 => {
-                        stack.clear();
+                        st.stack.clear();
                         i += 2;
                     }
                     _ => {
-                        stack.clear();
+                        st.stack.clear();
                         i += 1;
                     }
                 }
             }
-            done(steps, stems, stack, false)
+            done(steps, st, false)
         }
     }
     let mut walk = Walk {
         t,
+        cff2,
         gsubrs: &gsubrs,
         charstrings: &charstrings,
+        regions: &regions,
         memo: std::collections::HashMap::new(),
         spent: 0,
+        unknowable: false,
+    };
+    // A CFF2 glyph is begun with the first variation data's regions; a
+    // face without them draws none of its glyphs at all.
+    let first_regions = if cff2 {
+        regions.first().copied().flatten()?
+    } else {
+        0
     };
     let none: Vec<(usize, usize)> = Vec::new();
-    for (g, &cs) in charstrings.iter().enumerate() {
+    for g in 0..charstrings.len() {
         let set = set_of_glyph
             .as_ref()
             .map_or(0, |f| f.get(g).copied().unwrap_or(0) as usize);
         let locals = sets.get(set).unwrap_or(&none);
-        let ran = walk.run(
-            cs,
-            locals,
-            set as u32 * 0x10000,
-            0,
-            0,
-            Vec::new(),
-            &bias,
-            &seac_glyph,
-        );
+        let start = State {
+            stems: 0,
+            stack: Vec::new(),
+            seac: false,
+            width: false,
+            regions: first_regions,
+        };
+        let ran = walk.call(2, g, locals, set as u32, 0, start, &bias, &seac_glyph);
+        if walk.unknowable {
+            return Some(
+                "a glyph in this face calls a subroutine by a number its variations make"
+                    .to_string(),
+            );
+        }
         if ran.steps > CHARSTRING_STEPS_MOST || walk.spent > CFF_CHECK_STEPS_MOST {
             return Some(
                 "a glyph in this face runs its subroutines past what is drawn".to_string(),
@@ -2157,7 +2304,35 @@ pub struct FaceFile {
     pub glyph_count: usize,
 }
 
+/// Whether a character is one of Unicode's presentation forms — a
+/// ligature (ﬃ) or one of Arabic's joined letters (ﻣ) — kept for old
+/// encodings, and not what anybody typed.
+pub fn is_presentation_form(c: char) -> bool {
+    matches!(c as u32, 0xFB00..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
 impl FaceFile {
+    /// Each glyph the face's character map reaches, with the character
+    /// that reaches it (the lowest, where several share a glyph): the
+    /// text a glyph stands for on its own, whatever cluster it was drawn
+    /// in.
+    pub fn glyph_chars(&self) -> std::collections::HashMap<u16, char> {
+        let mut out = std::collections::HashMap::new();
+        // A plain character before a presentation form, which a face maps
+        // its ligatures and Arabic's joined letters to (`is_presentation_form`).
+        let rank = |c: char| (is_presentation_form(c), c);
+        for (g, c) in fonts_named(&self.name).font.codepoint_ids() {
+            out.entry(g.0)
+                .and_modify(|was: &mut char| {
+                    if rank(c) < rank(*was) {
+                        *was = c;
+                    }
+                })
+                .or_insert(c);
+        }
+        out
+    }
+
     /// A glyph's advance, in thousandths of an em — a PDF width.
     pub fn advance(&self, glyph: u16) -> f32 {
         fonts_named(&self.name)
@@ -5177,6 +5352,62 @@ mod composite_bombs {
     /// next twenty times, eight deep — 928 bytes, made for this — held the
     /// engine twenty seconds drawing it; it is refused at once. The same
     /// chain four deep, four times each, is a letter like any other.
+    /// Faces made to slip their subroutines past the count by what the
+    /// outliner carries that the count once did not: the numbers an
+    /// accented letter's base leaves for its accent, the stems it
+    /// declares, an `endchar` that ends only a subroutine once a `seac`
+    /// has begun, a seac's codes with a fraction, a subroutine named by a
+    /// 16.16 number that single precision rounds up, CFF2's stack of 513
+    /// and the values its `blend` leaves. Each was let in and stopped the
+    /// engine drawing its letter; each is refused, and the same faces
+    /// without the trick are letters like any other.
+    #[test]
+    fn faces_that_hide_their_calls_in_what_the_outliner_carries_are_refused() {
+        let decode = |s: &str| -> Vec<u8> {
+            let table: Vec<u8> =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_vec();
+            let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+            for c in s.bytes().filter(|c| *c != b'=') {
+                acc = acc << 6 | table.iter().position(|t| *t == c).unwrap() as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((acc >> bits) as u8);
+                }
+            }
+            out
+        };
+        let bombs: &[(&str, &str)] = &[
+            ("chain-direct", "T1RUTwAJAIAAAwAQQ0ZGIFVZNwUAAAIMAAABQk9TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA1AAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAACtJfdAXw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwL3lA+L99YS95gRAAEBAQVCb21iAAkBARozTGV+l7DJzCEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHQsiHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdCyQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHQslHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdCycdJx0nHScdJx0nHScdJx0nHScdJx0nHQsoHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0LlQYLAQAiAgAEAQEOGyg37+8V98AG98AH+8AGDu/vFffABvfAB/vABg7v7xX3wAb3wAf7wAYO7+8V98AG98AH+8AGIB0OAAACWAAAAAAAAAAAAAA="),
+            ("seac-leftover", "T1RUTwAJAIAAAwAQQ0ZGICFmWZ0AAAIMAAABO09TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA0gAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAAAVC7IfXw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwL3lA+L988S95gRAAEBAQVCb21iAAkBARozTGV+l7DJzCEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHQsiHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdCyQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHQslHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdCycdJx0nHScdJx0nHScdJx0nHScdJx0nHQsoHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0LlQYLAQAiAgAEAQEOHSsw7+8V98AG98AH+8AGDu/vFffABvfAB/vABiAgDh3v7xX3wAb3wAf7wAYOi4vMzQ4AAlgAAAAAAAAAAAAA"),
+            ("seac-subr-endchar", "T1RUTwAJAIAAAwAQQ0ZGIISXvbEAAAIMAAABPk9TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA0wAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAABOqOnwXw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwL3og+L99IS96YRAAEBAQVCb21iAAoBAQ4nQFlyi6S91tnv7xX3wAb3wAf7wAYOIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdCyMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHQskHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0LJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdCyYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHQsnHScdJx0nHScdJx0nHScdJx0nHScdJx0LKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdCykdKR0pHSkdKR0pHSkdKR0pHSkdKR0pHQuVBgsBACICAAQBAQ4TICXv7xX3wAb3wAf7wAYOIB0hHQvv7xX3wAb3wAf7wAYOi4vMzQ4AAAJYAAAAAAAAAAAAAA=="),
+            ("seac-fraction", "T1RUTwAJAIAAAwAQQ0ZGIFQXVpQAAAIMAAABPk9TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA0wAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAACvqbgqXw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwL3lA+L99IS95gRAAEBAQVCb21iAAkBARozTGV+l7DJzCEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHQsiHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdCyQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHQslHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdCycdJx0nHScdJx0nHScdJx0nHScdJx0nHQsoHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0LlQYLAQAiAgAEAQEOGyoz7+8V98AG98AH+8AGDu/vFffABvfAB/vABg7v7xX3wAb3wAf7wAYgHQ6Li8z/AEKAAA4AAAJYAAAAAAAAAAAAAA=="),
+            ("seac-negfrac", "T1RUTwAJAIAAAwAQQ0ZGIIZw5DwAAAIMAAABPk9TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA0wAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAABK9pzaXw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwL3lA+L99IS95gRAAEBAQVCb21iAAkBARozTGV+l7DJzCEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHQsiHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdCyQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHQslHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdCycdJx0nHScdJx0nHScdJx0nHScdJx0nHQsoHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0LlQYLAQAiAgAEAQEQHSoz7+8V98AG98AH+8AGIB0O7+8V98AG98AH+8AGDu/vFffABvfAB/vABg6Li8z///+AAA4AAAJYAAAAAAAAAAAAAA=="),
+            ("seac-stems", "T1RUTwAJAIAAAwAQQ0ZGIPE1ZgoAAAIMAAABY09TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAA3AAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAAB1bZj1Xw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBAQ74GwL3lA+L9/cS95gRAAEBAQVCb21iAAkBARozTGV+l7DJzCEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHQsiHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdCyQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHQslHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdCycdJx0nHScdJx0nHScdJx0nHScdJx0nHQsoHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0LlQYLAQAiAgAEAQEOQVNY7+8V98AG98AH+8AGDouQlZCfkKmQs5C9kMeQ0ZDbkOWQ75D3ApD3DJD3FpD3IJD3KpAB7+8V98AG98AH+8AGDhMLCyAd7+8V98AG98AH+8AGDouLzM0OAAJYAAAAAAAAAAAAAA=="),
+            ("f32-index", "T1RUTwAJAIAAAwAQQ0ZGIEvKwfIAAAIMAAAJuk9TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B3BQAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAC8gAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAADAQs/SXw889QADA+gAAAAA5zXNmgAAAADnNc2aAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBAQVCb21iAAEBARH4GwIcCXQPixwJuhIcCXgRAAEBAQVCb21iAaQCAAEABAAHAAoADQAQABMAFgAZABwAHwAiACUAKAArAC4AMQA0ADcAOgA9AEAAQwBGAEkATABPAFIAVQBYAFsAXgBhAGQAZwBqAG0AcABzAHYAeQB8AH8AggCFAIgAiwCOAJEAlACXAJoAnQCgAKMApgCpAKwArwCyALUAuAC7AL4AwQDEAMcAygDNANAA0wDWANkA3ADfAOIA5QDoAOsA7gDxAPQA9wD6AP0BAAEDAQYBCQEMAQ8BEgEVARgBGwEeASEBJAEnASoBLQEwATMBNgE5ATwBPwFCAUUBSAFLAU4BUQFUAVcBWgFdAWABYwFmAWkBbAFvAXIBdQF4AXsBfgGBAYQBhwGKAY0BkAGTAZYBmQGcAZ8BogGlAagBqwGuAbEBtAG3AboBvQHAAcMBxgHJAcwBzwHSAdUB2AHbAd4B4QHkAecB6gHtAfAB8wH2AfkB/AH/AgICBQIIAgsCDgIRAhQCFwIaAh0CIAIjAiYCKQIsAi8CMgI1AjgCOwI+AkECRAJHAkoCTQJQAlMCVgJZAlwCXwJiAmUCaAJrAm4CcQJ0AncCegJ9AoACgwKGAokCjAKPApIClQKYApsCngKhAqQCpwKqAq0CsAKzArYCuQK8Ar8CwgLFAsgCywLOAtEC1ALXAtoC3QLgAuMC5gLpAuwC7wLyAvUC+AL7Av4DAQMEAwcDCgMNAxADEwMWAxkDHAMfAyIDJQMoAysDLgMxAzQDNwM6Az0DQANDA0YDSQNMA08DUgNVA1gDWwNeA2EDZANnA2oDbQNwA3MDdgN5A3wDfwOCA4UDiAOLA44DkQOUA5cDmgOdA6ADowOmA6kDrAOvA7IDtQO4A7sDvgPBA8QDxwPKA80D0APTA9YD2QPcA98D4gPlA+gD6wPuA/ED9AP3A/oD/QQABAMEBgQJBAwEDwQSBBUEGAQbBB4EIQQkBCcEKgQtBDAEMwQ2BDkEPAQ/BEIERQRIBEsETgRRBFQEVwRaBF0EYARjBGYEaQRsBG8EcgR1BHgEewR+BIEEhASHBIoEjQSQBJMElgSZBJwEnwSiBKUEqASrBK4EsQS0BNkE/gUjBUgFbQWSBbcF3AXfBeIF5QXoBesF7gXxBfQF9wX6Bf2VBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBguVBgv3ux33ux33ux33ux33ux33ux33ux33ux33ux33ux33ux33ux0L97wd97wd97wd97wd97wd97wd97wd97wd97wd97wd97wd97wdC/e9Hfe9Hfe9Hfe9Hfe9Hfe9Hfe9Hfe9Hfe9Hfe9Hfe9Hfe9HQv3vh33vh33vh33vh33vh33vh33vh33vh33vh33vh33vh33vh0L978d978d978d978d978d978d978d978d978d978d978d978dC/fAHffAHffAHffAHffAHffAHffAHffAHffAHffAHffAHffAHQv3wR33wR33wR33wR33wR33wR33wR33wR33wR33wR33wR33wR0L98Id98Id98Id98Id98Id98Id98Id98Id98Id98Id98Id98IdC5UGC5UGC5UGC5UGC5UGC5UGC5UGC5UGC5UGC5UGC5UGCwEAIgIABAEBDhsoO+/vFffABvfAB/vABg7v7xX3wAb3wAf7wAYO7+8V98AG98AH+8AGDu/vFffABvfAB/vABv8BJf//HQ4AAAJYAAAAAAAAAAAAAA=="),
+            ("cff2-direct", "T1RUTwAKAIAAAwAgQ0ZGMsFzJBoAAAI4AAABR09TLzJBOEHfAAABEAAAAGBjbWFwAAwAlgAAAXwAAAA0ZnZhcnzxaZIAAAOAAAAAJGhlYWQtgdxUAAAArAAAADZoaGVhAyH/OgAAAOQAAAAkaG10eAJYAAAAAAFwAAAACm1heHAABFAAAAABCAAAAAZuYW1lNwkYrwAAAbAAAABacG9zdABQACUAAAIMAAAAKgABAAAAAQAArGBSBF8PPPUAAwPoAAAAAOc1zboAAAAA5zXNugAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAABQAAAEAAAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAACWAAAAAAAAAAAAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAAABAA2AAEAAAAAAAEABQAAAAEAAAAAAAIABwAFAAMAAQQJAAEACgAMAAMAAQQJAAIADgAWQm9tYlZSZWd1bGFyAEIAbwBtAGIAVgBSAGUAZwB1AGwAYQByAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAJAAlACYAAAIABQAK99AMJPeUEfd0GAAAAAkBARkxSWF5kanBwyEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHScdJx0nHScdJx0nHScdJx0nHScdJx0nHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHZUGAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAAEAQENGSUz7+8V98AG98AH+8AG7+8V98AG98AH+8AG7+8V98AG98AH+8AG7+8V98AG98AH+8AGIB0AAAABAQEFi/fbEgAAAQAAABAAAgABABQAAAAId2dodABkAAABkAAAA4QAAAAAAQA="),
+            ("cff2-stack49", "T1RUTwAKAIAAAwAgQ0ZGMpcKOhAAAAI4AAABeU9TLzJBOEHfAAABEAAAAGBjbWFwAAwAlgAAAXwAAAA0ZnZhcnzxaZIAAAO0AAAAJGhlYWQtgdxUAAAArAAAADZoaGVhAyH/OgAAAOQAAAAkaG10eAJYAAAAAAFwAAAACm1heHAABFAAAAABCAAAAAZuYW1lNwkYrwAAAbAAAABacG9zdABQACUAAAIMAAAAKgABAAAAAQAAATIlsl8PPPUAAwPoAAAAAOc1zboAAAAA5zXNugAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAABQAAAEAAAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAACWAAAAAAAAAAAAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAAABAA2AAEAAAAAAAEABQAAAAEAAAAAAAIABwAFAAMAAQQJAAEACgAMAAMAAQQJAAIADgAWQm9tYlZSZWd1bGFyAEIAbwBtAGIAVgBSAGUAZwB1AGwAYQByAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAJAAlACYAAAIABQAK+AIMJPeUEfd0GAAAAAkBARkxSWF5kanBwyEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHScdJx0nHScdJx0nHScdJx0nHScdJx0nHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHZUGAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAAEAQENGSVl7+8V98AG98AH+8AG7+8V98AG98AH+8AG7+8V98AG98AH+8AG7+8V98AG98AH+8AGjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjAEgHQAAAAEBAQWL+A0SAAAAAAEAAAAQAAIAAQAUAAAACHdnaHQAZAAAAZAAAAOEAAAAAAEA"),
+            ("cff2-blend", "T1RUTwAKAIAAAwAgQ0ZGMjPBufQAAAI4AAABSk9TLzJBOEHfAAABEAAAAGBjbWFwAAwAlgAAAXwAAAA0ZnZhcnzxaZIAAAOEAAAAJGhlYWQtgdxcAAAArAAAADZoaGVhAyH/OgAAAOQAAAAkaG10eAJYAAAAAAFwAAAACm1heHAABFAAAAABCAAAAAZuYW1lNwkYrwAAAbAAAABacG9zdABQACUAAAIMAAAAKgABAAAAAQAAx8MmOV8PPPUAAwPoAAAAAOc1zb4AAAAA5zXNvgAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAABQAAAEAAAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAACWAAAAAAAAAAAAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAAABAA2AAEAAAAAAAEABQAAAAEAAAAAAAIABwAFAAMAAQQJAAEACgAMAAMAAQQJAAIADgAWQm9tYlZSZWd1bGFyAEIAbwBtAGIAVgBSAGUAZwB1AGwAYQByAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAJAAlACYAAAIABQAK99MMJPeUEfd0GAAAAAkBARkxSWF5kanBwyEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHScdJx0nHScdJx0nHScdJx0nHScdJx0nHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHZUGAB4AAQAAAAwAAQAAABYAAQABAABAAEAAAAAAAAABAAAAAAAEAQENGSU27+8V98AG98AH+8AG7+8V98AG98AH+8AG7+8V98AG98AH+8AG7+8V98AG98AH+8AGIIuMEB0AAAABAQEFi/feEgAAAAEAAAAQAAIAAQAUAAAACHdnaHQAZAAAAZAAAAOEAAAAAAEA"),
+        ];
+        for (name, face) in bombs {
+            assert!(
+                super::composites_past_reason(&decode(face)).is_some(),
+                "{name} is refused"
+            );
+        }
+        let fine: &[(&str, &str)] = &[
+            ("plain", "T1RUTwAJAIAAAwAQQ0ZGICjnH+EAAAIMAAAAZ09TLzJBOEHfAAABAAAAAGBjbWFwAAwAlgAAAbgAAAA0aGVhZC2B28IAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AlgAAAAAAnQAAAAKbWF4cAAEUAAAAAD4AAAABm5hbWVTOk90AAABYAAAAFdwb3N0AAMAAAAAAewAAAAgAAEAAAABAAAGCic/Xw889QADA+gAAAAA5zXNcQAAAADnNc1xAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAQAAAADAlgBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAQAAAABAAAAAAACAAcABAADAAEECQABAAgACwADAAEECQACAA4AE0JvbWJSZWd1bGFyAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQBAAEBAQVCb21iAAEBAQv4GwKyD4vyErYRAAEBAQVCb21iAAABACICAAQBAQ4bKDXv7xX3wAb3wAf7wAYO7+8V98AG98AH+8AGDu/vFffABvfAB/vABg7v7xX3wAb3wAf7wAYOAAJYAAAAAAAAAAAAAA=="),
+            ("cff2-plain", "T1RUTwAKAIAAAwAgQ0ZGMnn30TEAAAI4AAAAdU9TLzJBOEHfAAABEAAAAGBjbWFwAAwAlgAAAXwAAAA0ZnZhcnzxaZIAAAKwAAAAJGhlYWQtgdxSAAAArAAAADZoaGVhAyH/OgAAAOQAAAAkaG10eAJYAAAAAAFwAAAACm1heHAABFAAAAABCAAAAAZuYW1lNwkYrwAAAbAAAABacG9zdABQACUAAAIMAAAAKgABAAAAAQAAO1b5fF8PPPUAAwPoAAAAAOc1zbkAAAAA5zXNuQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAABQAAAEAAAAAwJYAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAACWAAAAAAAAAAAAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEP//wAAAEH////AAAEAAAAAAAAABAA2AAEAAAAAAAEABQAAAAEAAAAAAAIABwAFAAMAAQQJAAEACgAMAAMAAQQJAAIADgAWQm9tYlZSZWd1bGFyAEIAbwBtAGIAVgBSAGUAZwB1AGwAYQByAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAJAAlACYAAAIABQAH9QwkuxGbGAAAAAAAHgABAAAADAABAAAAFgABAAEAAEAAQAAAAAAAAAEAAAAAAAQBAQ0ZJTHv7xX3wAb3wAf7wAbv7xX3wAb3wAf7wAbv7xX3wAb3wAf7wAbv7xX3wAb3wAf7wAYAAAABAQEFi/cJEgAAAAABAAAAEAACAAEAFAAAAAh3Z2h0AGQAAAGQAAADhAAAAAABAA=="),
+        ];
+        for (name, face) in fine {
+            assert_eq!(
+                super::composites_past_reason(&decode(face)),
+                None,
+                "{name} is a letter"
+            );
+        }
+    }
+
     #[test]
     fn a_cff_face_whose_subroutines_fan_out_is_refused() {
         let decode = |s: &str| -> Vec<u8> {

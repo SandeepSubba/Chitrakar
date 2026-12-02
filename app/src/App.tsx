@@ -106,7 +106,7 @@ import { GpuFrames } from "./gpuFrames";
 import { PreferencesDialog, type PrefGroup } from "./PreferencesDialog";
 import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
-import { chipHold, chipKeys } from "./chipKeys";
+import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
 import { guardSession } from "./engineGuard";
 import {
   addLensFiles,
@@ -1645,8 +1645,20 @@ function SliderHead({
 /** A length in the unit, trimmed to what the unit can tell apart. */
 function inUnits(px: number, units: Units, dpi: number): number {
   const v = px * perPixel(units, dpi);
-  const places = units === "px" ? 2 : units === "mm" ? 2 : 3;
+  const places = unitPlaces(units);
   return Math.round(v * 10 ** places) / 10 ** places;
+}
+/** How many places a length in `units` is shown to. */
+function unitPlaces(units: Units): number {
+  return units === "px" ? 2 : units === "mm" ? 2 : 3;
+}
+/** A number as a box of text shows it, with the decimal mark the
+ * page's language writes: shown "1.236" where the comma is the decimal,
+ * it read back as a thousands mark, and an arrow press made an inch
+ * and a quarter 1236 inches. */
+function shownNumber(v: number): string {
+  const text = String(v);
+  return commaIsDecimal() ? text.replace(".", ",") : text;
 }
 /** A hundredth: a page sixteen thousand pixels long fits a phone's
  * screen, which at a twentieth it did not. */
@@ -10487,10 +10499,13 @@ export function App() {
       // On a palette's chip or its "+", Delete is the chip's to answer
       // (or nobody's): it went on to delete the picked layer, which the
       // keys sheet's "Delete on a chip: forget it" does not say.
+      // Reached with a key, that is; pressed with the pointer, nothing on
+      // screen says the chip has the focus, and the key is the layer's.
       if (
         (e.key === "Delete" || e.key === "Backspace") &&
         e.target instanceof Element &&
-        e.target.closest(".palette")
+        e.target.closest(".palette") &&
+        !pressedNotReached(e.target)
       ) {
         return;
       }
@@ -12197,9 +12212,12 @@ export function App() {
    * them follows the palette. */
   const linkedSwatch = ((): string | null => {
     if (!selectedKind || typeof selectedKind !== "object") return null;
+    // A line, or an outline with no fill, stands for its stroke's colour,
+    // which is what a palette entry gives it (`applyColour`).
     const paint =
       "Vector" in selectedKind
-        ? selectedKind.Vector.fill
+        ? (selectedKind.Vector.fill ??
+          (selectedKind.Vector.gradient ? null : (selectedKind.Vector.stroke?.color ?? null)))
         : "Text" in selectedKind
           ? selectedKind.Text.fill
           : null;
@@ -12248,7 +12266,14 @@ export function App() {
           : (JSON.parse(session.kind_json(id)) as NodeKind);
       if (!kind || typeof kind !== "object") return [];
       if ("Vector" in kind) {
-        return [{ SetKind: { id, kind: { Vector: { ...kind.Vector, fill: colour, gradient: null } } } }];
+        // A line, or a shape drawn as its outline only, is its stroke:
+        // given a fill, it kept its colour and filled solid where it was
+        // closed, and a line could never follow a palette entry.
+        const v = kind.Vector;
+        if (!v.fill && !v.gradient && v.stroke) {
+          return [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: colour } } } } }];
+        }
+        return [{ SetKind: { id, kind: { Vector: { ...v, fill: colour, gradient: null } } } }];
       }
       if ("Text" in kind) {
         // Part of one block picked: that part takes it, as the panel's
@@ -16226,6 +16251,7 @@ export function App() {
           name={pdfAsk.name}
           sizes={pdfAsk.sizes}
           opening={!!pdfAsk.opening}
+          pageDpi={docDpi}
           onCancel={() => {
             setPdfAsk(null);
             pdfUndoOpen.current?.();
@@ -19153,7 +19179,7 @@ export function App() {
                         // focus, and the page took the keys. Shown and
                         // read in the chosen units.
                         key={`${field}${units}`}
-                        shown={inUnits(value, units, docDpi)}
+                        shown={shownNumber(inUnits(value, units, docDpi))}
                         onKeyDown={(e) => {
                           // The arrows step it, as a box of numbers did.
                           if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.altKey && !e.ctrlKey && !e.metaKey) {
@@ -19164,7 +19190,10 @@ export function App() {
                               e.preventDefault();
                               const step = (units === "px" ? 1 : 0.01) * (e.shiftKey ? 10 : 1);
                               const next = now * per + (e.key === "ArrowUp" ? step : -step);
-                              el.value = String(Math.round(next * 100) / 100);
+                              // To the places the box shows: an inch to
+                              // three, where 1.236 went up to 1.25.
+                              const places = 10 ** unitPlaces(units);
+                              el.value = shownNumber(Math.round(next * places) / places);
                             }
                           }
                           fieldKeys(e);
@@ -21348,6 +21377,7 @@ function PdfDialog({
   name,
   sizes,
   opening,
+  pageDpi,
   onCancel,
   onPlace,
 }: {
@@ -21355,11 +21385,18 @@ function PdfDialog({
   sizes: [number, number][];
   /** Opened as a document, not placed into one: said with its own verb. */
   opening: boolean;
+  /** The resolution of the page it is placed on. */
+  pageDpi: number;
   onCancel: () => void;
   onPlace: (page: number, dpi: number) => void;
 }) {
   const [page, setPage] = useState(1);
-  const [dpi, setDpi] = useState(150);
+  // Placed, it is drawn at the page's own resolution, so it lands the
+  // size it says it is: at 150 on a 300-dpi page, a 50 mm logo came in
+  // 25 mm wide. Opened, it makes a page of its own at 150.
+  const [dpi, setDpi] = useState(() =>
+    opening || !(pageDpi > 0) ? 150 : Math.min(1200, Math.max(18, Math.round(pageDpi))),
+  );
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();
