@@ -417,6 +417,19 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     if past_f32(&value) {
         return Err(ContainerError::PastSinglePrecision);
     }
+    // Its version asked before the rest is read: a newer version's file
+    // with a kind of layer or a blend this one does not know was called
+    // damaged, in the words of whatever it could not read.
+    if let Some(found) = value
+        .get("format_version")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > FORMAT_VERSION as u64)
+    {
+        return Err(ContainerError::UnsupportedVersion {
+            found: found.min(u32::MAX as u64) as u32,
+            supported: FORMAT_VERSION,
+        });
+    }
     let manifest: Manifest = serde_json::from_value(value)?;
     if manifest.format_version > FORMAT_VERSION {
         return Err(ContainerError::UnsupportedVersion {
@@ -3732,15 +3745,24 @@ mod tests {
             &format!("\"format_version\": {FORMAT_VERSION}"),
             "\"format_version\": 99",
         );
-
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        zip.start_file(MANIFEST_PATH, SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(tampered.as_bytes()).unwrap();
-        let bytes = zip.finish().unwrap().into_inner();
-
+        let zipped = |manifest: &str| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(MANIFEST_PATH, SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
         assert!(matches!(
-            load_chitra(&bytes),
+            load_chitra(&zipped(&tampered)),
+            Err(ContainerError::UnsupportedVersion { found: 99, .. })
+        ));
+        // And one carrying something this version cannot read at all —
+        // a field of a type it does not expect — is still a newer
+        // version's, not a damaged file.
+        let stranger = tampered.replacen("\"width\": 8", "\"width\": {\"a new\": \"shape\"}", 1);
+        assert_ne!(stranger, tampered, "the manifest says its width");
+        assert!(matches!(
+            load_chitra(&zipped(&stranger)),
             Err(ContainerError::UnsupportedVersion { found: 99, .. })
         ));
     }

@@ -31,6 +31,7 @@ const bytes = (...parts) =>
 // By what the bytes are.
 check(importKind("x", bytes("8BPS", [0, 1])) === "psd", "a Photoshop file by its bytes");
 check(importKind("x.bin", bytes("%PDF-1.7\n")) === "pdf", "a PDF by its bytes");
+check(importKind("drawing.svgz", bytes([0x1f, 0x8b, 0x08, 0x00])) === "svg", "a gzipped SVG by its name");
 check(importKind("old.ai", bytes("junk\n%PDF-1.5")) === "pdf", "an Illustrator file with its PDF a way in");
 // A picture that mentions a PDF in its first kilobyte is still the
 // picture: a PNG's comment, a JPEG's description, an SVG's comment.

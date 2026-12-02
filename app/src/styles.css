@@ -2114,10 +2114,12 @@ body {
 .mask-move,
 .grad-handle,
 .grad-stop {
-  transform: translate(-50%, -50%);
   /* As large as the interface's size makes everything else, about its
-     own middle, which is where it is placed. */
-  scale: var(--ui-scale, 1);
+     own middle, which is where it is placed: in the one transform, scaled
+     before it is moved. A scale of its own was laid on after the move,
+     about where the middle had been, and at 1.25 every grab sat a pixel
+     or two off its point. */
+  transform: translate(-50%, -50%) scale(var(--ui-scale, 1));
 }
 
 /* An icon's size is said in pixels where it is drawn, and grown with the

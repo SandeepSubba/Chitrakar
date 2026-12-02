@@ -191,12 +191,16 @@ export function PreferencesDialog({
   // shown again when it opens, and joined rather than started twice.
   const [subjectFetched, setSubjectFetched] = useState<number | null>(subjectFetching);
   const fetchSubject = async () => {
+    // One joined, shown again, says nothing of how it ends: the press
+    // that began it does. Each showing of this page said it again, four
+    // windows for one stalled download.
+    const joined = subjectFetching() !== null;
     setSubjectFetched(subjectFetching() ?? 0);
     try {
       await fetchSubjectModel(setSubjectFetched);
       setSubjectKept(true);
     } catch (err) {
-      if (!wasStopped(err)) alert(`The subject model could not be downloaded: ${said(err)}.`);
+      if (!wasStopped(err) && !joined) alert(`The subject model could not be downloaded: ${said(err)}.`);
     } finally {
       setSubjectFetched(null);
     }

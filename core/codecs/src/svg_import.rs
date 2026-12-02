@@ -382,10 +382,8 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // happened to be. Left out the same everywhere, and said: it was
     // left out without a word, and a file of nothing else was "nothing
     // to draw".
-    opt.image_href_resolver.resolve_string = Box::new(|_, _| {
-        LINKED_PICTURES.with(|n| n.set(n.get() + 1));
-        None
-    });
+    // (Said where they are counted, with what else is left out.)
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
     {
         let fonts = opt.fontdb_mut();
         fonts.load_font_data(FACE.to_vec());
@@ -436,7 +434,8 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     opt.font_family = "DejaVu Sans".to_string();
     REFUSED_PICTURES.with(|n| n.set(0));
     OTHER_PICTURES.with(|n| n.set(0));
-    LINKED_PICTURES.with(|n| n.set(0));
+    FILTER_NOTES.with(|n| n.borrow_mut().clear());
+    FILTERS_LEFT.with(|n| n.set(0));
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
     let mut got = Gathered::default();
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
@@ -454,21 +453,26 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     match OTHER_PICTURES.with(|n| n.replace(0)) {
         0 => {}
         1 => notes.push(
-            "a picture in it could not be read (a WebP, GIF or drawing, which the editor does not read inside an SVG — a PNG or JPEG it does) and is left out"
+            "a picture in it is of a kind the editor does not read inside an SVG (it reads PNG and JPEG there) and is left out"
                 .into(),
         ),
         n => notes.push(format!(
-            "{n} pictures in it could not be read (WebP, GIF or drawings, which the editor does not read inside an SVG — PNG and JPEG it does) and are left out"
+            "{n} pictures in it are of a kind the editor does not read inside an SVG (it reads PNG and JPEG there) and are left out"
         )),
     }
-    match LINKED_PICTURES.with(|n| n.replace(0)) {
+    {
+        let mut said = FILTER_NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+        said.dedup();
+        notes.extend(said);
+    }
+    match FILTERS_LEFT.with(|n| n.replace(0)) {
         0 => {}
         1 => notes.push(
-            "a picture it links to beside it, rather than carrying, could not be read and is left out"
+            "a filter effect in it is left out: only shadows, inner shadows, outlines, blurs and bevels come in"
                 .into(),
         ),
         n => notes.push(format!(
-            "{n} pictures it links to beside it, rather than carrying, could not be read and are left out"
+            "{n} filter effects in it are left out: only shadows, inner shadows, outlines, blurs and bevels come in"
         )),
     }
     Ok(ImportedSvg {
@@ -1192,6 +1196,10 @@ fn points_under(node: usvg::roxmltree::Node) -> usize {
 /// in under a second.
 const SVG_STYLE_WORK_MOST: u64 = 4_000_000_000;
 
+/// The most ways a style rule's steps down the page may be tried, times
+/// the elements it is tried at (`past_reason`): about a second's reading.
+const SVG_SELECTOR_WAYS_MOST: f64 = 2e7;
+
 fn past_reason(data: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(data).ok()?;
     let options = usvg::roxmltree::ParsingOptions {
@@ -1234,6 +1242,62 @@ fn past_reason(data: &[u8]) -> Option<String> {
             "this file's style sheets are {} KB in {declarations} declarations, past what the editor reads in reason",
             length / 1024
         ));
+    }
+    // A rule of many steps down through the page (`x g g g …`) is matched
+    // by trying every way its steps can fall among an element's
+    // ancestors: one of fourteen steps over groups nested thirty-two deep,
+    // 377 bytes, held the page for most of a minute. The ways are counted
+    // as the reader would try them, for the deepest element, and past
+    // what is read in reason the file is said to be.
+    // How many elements stand at each depth.
+    let mut at_depth: Vec<f64> = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        let d = n.ancestors().filter(|a| a.is_element()).count();
+        if at_depth.len() <= d {
+            at_depth.resize(d + 1, 0.0);
+        }
+        at_depth[d] += 1.0;
+    }
+    let choose = |n: usize, k: usize| -> f64 {
+        if k > n {
+            return 0.0;
+        }
+        (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (k - i) as f64)
+    };
+    // The ways a rule of `down` steps is tried, over every element.
+    let ways = |down: usize| -> f64 {
+        at_depth
+            .iter()
+            .enumerate()
+            .map(|(d, count)| count * choose(d, down).max(1.0))
+            .sum()
+    };
+    for sheet in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .flat_map(|n| n.children())
+        .filter_map(|c| c.text())
+    {
+        for rule in sheet.split('}') {
+            let Some(selectors) = rule.split('{').next() else {
+                continue;
+            };
+            for selector in selectors.split(',') {
+                let words: Vec<&str> = selector.split_whitespace().collect();
+                let joins = words
+                    .iter()
+                    .filter(|w| matches!(**w, ">" | "+" | "~"))
+                    .count();
+                let steps = words.len().saturating_sub(joins);
+                let down = steps.saturating_sub(1).saturating_sub(joins);
+                if down > 3 && ways(down) > SVG_SELECTOR_WAYS_MOST {
+                    return Some(
+                        "a style rule in this file reaches down through its nesting more ways than the editor reads in reason"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
     // Text comes in as the outlines of its letters, a few thousand
     // numbers each: eight thousand letters took a quarter of a minute and
@@ -1704,17 +1768,55 @@ fn effects_of(
     for filter in group.filters() {
         let prims = filter.primitives();
         let last = prims.last()?;
+        // A name means the latest primitive of that name *before* the one
+        // that reads it: names can be used again (Figma names a shadow's
+        // grown silhouette and the shadow blended in alike), and read as
+        // the last of that name in the filter, a shadow with spread read
+        // itself and came in as nothing. The reader is found by where the
+        // input lives, inside it; an input held elsewhere (a merge's
+        // list) is read against the whole filter, as before.
         let named = |input: &Input| -> Option<&usvg::filter::Primitive> {
             match input {
-                Input::Reference(name) => prims.iter().rev().find(|p| p.result() == name),
+                Input::Reference(name) => {
+                    let at = input as *const Input as usize;
+                    let size = std::mem::size_of::<usvg::filter::Primitive>();
+                    let before = prims
+                        .iter()
+                        .position(|p| {
+                            let start = p as *const usvg::filter::Primitive as usize;
+                            (start..start + size).contains(&at)
+                        })
+                        .unwrap_or(prims.len());
+                    prims[..before].iter().rev().find(|p| p.result() == name)
+                }
                 _ => None,
             }
         };
         // A layer out of focus and nothing else, which is how a design
-        // tool says it: one blur of the layer.
-        if let [only] = prims {
+        // tool says it: one blur of the layer — or, as Figma writes it, of
+        // the layer laid over nothing first.
+        let over_nothing =
+            |input: &Input| {
+                *input == Input::SourceGraphic
+                    || named(input).is_some_and(|p| match p.kind() {
+                        Kind::Blend(b) => b.mode() == usvg::BlendMode::Normal
+                            && *b.input1() == Input::SourceGraphic
+                            && named(b.input2()).is_some_and(
+                                |f| matches!(f.kind(), Kind::Flood(f) if f.opacity().get() <= 0.0),
+                            ),
+                        _ => false,
+                    })
+            };
+        let blur_alone = match prims {
+            [only] => Some(only),
+            [.., last] if matches!(last.kind(), Kind::GaussianBlur(g) if *g.input() != Input::SourceGraphic) => {
+                Some(last)
+            }
+            _ => None,
+        };
+        if let Some(only) = blur_alone {
             if let Kind::GaussianBlur(g) = only.kind() {
-                if *g.input() == Input::SourceGraphic {
+                if over_nothing(g.input()) {
                     let sigma = page.blur((g.std_dev_x().get() + g.std_dev_y().get()) / 2.0);
                     if sigma > 0.0 {
                         out.push(Effect::Blur { sigma });
@@ -1786,31 +1888,8 @@ fn effects_of(
                 out.extend(overlays);
             }
             // A design tool's: the source blended in over the shadows,
-            // each blended in over the ones before it, down to nothing.
-            Kind::Blend(b) if page.graphic(b.input1()) && b.mode() == usvg::BlendMode::Normal => {
-                let mut shadows = Vec::new();
-                let mut at_blend = named(b.input2())?;
-                loop {
-                    match at_blend.kind() {
-                        Kind::Blend(b) if b.mode() == usvg::BlendMode::Normal => {
-                            shadows.push(page.tinted(named(b.input1())?, &named, false)?);
-                            match named(b.input2()) {
-                                Some(below) => at_blend = below,
-                                None => break,
-                            }
-                        }
-                        // Where the chain starts: nothing at all.
-                        Kind::Flood(f) if f.opacity().get() <= 0.0 => break,
-                        // Or a shadow on its own, with nothing under it.
-                        _ => {
-                            shadows.push(page.tinted(at_blend, &named, false)?);
-                            break;
-                        }
-                    }
-                }
-                shadows.reverse();
-                out.extend(shadows);
-            }
+            // and inner shadows blended in over that (`designed`).
+            Kind::Blend(_) => out.extend(designed(page, last, &named)?),
             _ => return None,
         }
     }
@@ -1821,6 +1900,58 @@ fn effects_of(
         .map(|edge| (2.0 * edge).clamp(0.0, 1.0))
         .filter(|fade| *fade > 1e-3 && *fade < 0.999);
     Some((out, fade))
+}
+
+/// A design tool's chain of blends (Sketch's, Figma's): the source blended
+/// in over its shadows, each shadow blended in over the ones before it
+/// down to nothing, and inner shadows blended in over the source in turn,
+/// as Figma writes them. In the order they are drawn, bottom first.
+fn designed<'a>(
+    page: &Page,
+    p: &'a usvg::filter::Primitive,
+    named: &dyn Fn(&usvg::filter::Input) -> Option<&'a usvg::filter::Primitive>,
+) -> Option<Vec<chitrakar_doc::Effect>> {
+    use usvg::filter::Kind;
+    let Kind::Blend(b) = p.kind() else {
+        return None;
+    };
+    if b.mode() != usvg::BlendMode::Normal {
+        return None;
+    }
+    if page.graphic(b.input1()) {
+        let mut shadows = Vec::new();
+        let mut at_blend = named(b.input2())?;
+        loop {
+            match at_blend.kind() {
+                Kind::Blend(b) if b.mode() == usvg::BlendMode::Normal => {
+                    shadows.push(page.tinted(named(b.input1())?, named, false)?);
+                    match named(b.input2()) {
+                        Some(below) => at_blend = below,
+                        None => break,
+                    }
+                }
+                // Where the chain starts: nothing at all.
+                Kind::Flood(f) if f.opacity().get() <= 0.0 => break,
+                // Or a shadow on its own, with nothing under it.
+                _ => {
+                    shadows.push(page.tinted(at_blend, named, false)?);
+                    break;
+                }
+            }
+        }
+        shadows.reverse();
+        return Some(shadows);
+    }
+    // An inner shadow laid over what is under it — the source with its
+    // shadows, or the source alone. Read as nothing, Figma's card with a
+    // shadow and an inner shadow lost both without a word.
+    let mut below = if page.graphic(b.input2()) {
+        Vec::new()
+    } else {
+        designed(page, named(b.input2())?, named)?
+    };
+    below.push(page.tinted(named(b.input1())?, named, true)?);
+    Some(below)
 }
 
 /// The colour overlays between a merge's under and over, read back off
@@ -2019,8 +2150,9 @@ impl Page {
                     },
                 })
             }
-            // A colour matrix laying one colour over a shadow's alpha.
-            Kind::ColorMatrix(m) if !over => {
+            // A colour matrix laying one colour over a shadow's alpha —
+            // or, over the source, an inner shadow's (Figma's).
+            Kind::ColorMatrix(m) => {
                 let ColorMatrixKind::Matrix(v) = m.kind() else {
                     return None;
                 };
@@ -2051,7 +2183,31 @@ impl Page {
                     grown,
                     spread,
                 } = self.shaped(named(m.input())?, named)?;
-                (!inverted && grown.is_none()).then_some(Effect::DropShadow {
+                if over {
+                    return (inverted && grown.is_none()).then_some(Effect::InnerShadow {
+                        dx,
+                        dy,
+                        blur,
+                        color,
+                        opacity,
+                        spread,
+                    });
+                }
+                if inverted {
+                    return None;
+                }
+                // A shadow grown by pixels first (Figma's spread) is not
+                // the engine's spread, which gains coverage: the shadow
+                // comes in without it, and that is said. Refused as an
+                // outline, the shadow went with it, without a word.
+                if grown.is_some() {
+                    FILTER_NOTES.with(|n| {
+                        n.borrow_mut().push(
+                            "a shadow's spread is left out (the shadow comes in without it)".into(),
+                        )
+                    });
+                }
+                Some(Effect::DropShadow {
                     dx,
                     dy,
                     blur,
@@ -2249,6 +2405,16 @@ impl Page {
                 // A design tool knocks the shape out of its own shadow,
                 // which under an opaque shape is nothing at all.
                 Kind::Composite(c) if c.operator() == CompositeOperator::Out => c.input1(),
+                // Figma's inner shadow: the shape less the shadow's
+                // silhouette (`k2 = -1, k3 = 1`), which is the silhouette
+                // turned inside out and kept to the shape.
+                Kind::Composite(c)
+                    if matches!(c.operator(), CompositeOperator::Arithmetic { k1, k2, k3, k4 }
+                        if k1.abs() < 1e-6 && (k2 + 1.0).abs() < 1e-6 && (k3 - 1.0).abs() < 1e-6 && k4.abs() < 1e-6) =>
+                {
+                    inverted = !inverted;
+                    c.input1()
+                }
                 Kind::ComponentTransfer(c) => {
                     let identity = |f: &TransferFunction| matches!(f, TransferFunction::Identity);
                     if !(identity(c.func_r()) && identity(c.func_g()) && identity(c.func_b())) {
@@ -2518,9 +2684,14 @@ fn walk(
     // passed over, as every filter was.
     let (fx, fade) = match (!group.filters().is_empty())
         .then(|| effects_of(group, truth.unwrap_or_else(|| group.abs_transform())))
-        .flatten()
     {
-        Some((fx, fade)) if !fx.is_empty() => (Some(fx), fade),
+        Some(Some((fx, fade))) if !fx.is_empty() => (Some(fx), fade),
+        // A filter read as nothing to do (a shadow of no opacity) is
+        // nothing to say; one not read at all is said.
+        Some(None) => {
+            FILTERS_LEFT.with(|n| n.set(n.get() + 1));
+            (None, None)
+        }
         _ => (None, None),
     };
     let effected = fx.is_some()
@@ -3356,8 +3527,10 @@ thread_local! {
     static REFUSED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Pictures of a kind the engine does not read (WebP, GIF), this import.
     static OTHER_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Pictures the file links to rather than carries, this import.
-    static LINKED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What reading filters had to leave out, this import.
+    static FILTER_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Filters passed over whole, this import.
+    static FILTERS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn picture_of(
@@ -5211,7 +5384,7 @@ mod tests {
         let imported = import_svg(svg.as_bytes()).unwrap();
         assert_eq!(imported.images.len(), 0);
         assert!(
-            imported.notes.iter().any(|n| n.contains("GIF")),
+            imported.notes.iter().any(|n| n.contains("of a kind")),
             "{:?}",
             imported.notes
         );
@@ -7044,6 +7217,152 @@ mod tests {
                 "file {n}: {off} pixels shadowed otherwise, the first {first:?}\n{svg}"
             );
         }
+    }
+
+    /// A rule of many steps down over groups nested deep is read by trying
+    /// every way its steps fall among an element's ancestors: fourteen
+    /// steps over thirty-two groups, 377 bytes, held the page for most of a
+    /// minute. Refused in words; eight over twenty reads at once.
+    #[test]
+    fn a_style_rule_reaching_down_too_many_ways_is_refused() {
+        let nested = |depth: usize, steps: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><style>x{}{{fill:red}}</style>{}<rect width='10' height='10'/>{}</svg>",
+                " g".repeat(steps),
+                "<g>".repeat(depth),
+                "</g>".repeat(depth)
+            )
+        };
+        let said = past_reason(nested(32, 14).as_bytes()).expect("refused");
+        assert!(said.contains("style rule"), "{said}");
+        assert!(past_reason(nested(20, 8).as_bytes()).is_none());
+        assert!(import_svg(nested(20, 8).as_bytes()).is_ok());
+    }
+
+    /// A dashed circle written as a rounded rect, its corners half its
+    /// side, comes in with sides of no length; where its dashes come round
+    /// to its start a mitre of no direction stood a spike three pixels
+    /// into the ring.
+    #[test]
+    fn a_dashed_pill_has_no_spike_where_its_dashes_meet() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect x="10" y="10" width="40" height="40" rx="20" stroke="#222" stroke-width="4" stroke-dasharray="8 4" fill="none"/></svg>"##;
+        let drawn = chitrakar_render::render(&brought_in(svg, 60, 60)).unwrap();
+        for y in 13..=15 {
+            for x in 26..=35 {
+                let a = drawn.get(x, y).to_srgb8()[3];
+                assert!(a < 8, "inside the ring at ({x}, {y}): {a}");
+            }
+        }
+    }
+
+    /// Figma's own filters: a layer blur (the layer laid over nothing,
+    /// then blurred), an inner shadow (the shape less its moved, blurred
+    /// silhouette), the two shadows on one card, and a shadow with spread.
+    /// They came in as nothing, without a word, and with an inner shadow
+    /// beside it the drop shadow went too.
+    #[test]
+    fn figmas_blur_inner_shadow_and_spread_come_in() {
+        use chitrakar_doc::Effect;
+        let kinds = |svg: &str| {
+            let imported = import_svg(svg.as_bytes()).unwrap();
+            let fx: Vec<&'static str> = imported
+                .shapes
+                .iter()
+                .flat_map(|s| s.effects.iter())
+                .chain(imported.groups.iter().flat_map(|g| g.effects.iter()))
+                .map(|e| match e {
+                    Effect::Blur { .. } => "blur",
+                    Effect::DropShadow { .. } => "drop",
+                    Effect::InnerShadow { .. } => "inner",
+                    _ => "other",
+                })
+                .collect();
+            (fx, imported.notes)
+        };
+        let blur = r##"<svg width="120" height="80" viewBox="0 0 120 80" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g filter="url(#f)"><rect x="25" y="20" width="70" height="40" fill="#C2185B"/></g>
+<defs><filter id="f" x="15" y="10" width="90" height="60" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feGaussianBlur stdDeviation="2.5" result="effect1_foregroundBlur_1_2"/>
+</filter></defs>
+</svg>"##;
+        let inner = r##"<svg width="120" height="80" viewBox="0 0 120 80" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g filter="url(#f)"><rect x="20" y="15" width="70" height="45" fill="#E8C547"/></g>
+<defs><filter id="f" x="20" y="15" width="70" height="49" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset dy="6"/>
+<feGaussianBlur stdDeviation="3"/>
+<feComposite in2="hardAlpha" operator="arithmetic" k2="-1" k3="1"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.5 0"/>
+<feBlend mode="normal" in2="shape" result="effect1_innerShadow_1_2"/>
+</filter></defs>
+</svg>"##;
+        let both = r##"<svg width="140" height="100" viewBox="0 0 140 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g filter="url(#filter0_di_1_2)"><rect x="30" y="20" width="70" height="45" rx="6" fill="#E8C547"/></g>
+<defs><filter id="filter0_di_1_2" x="22" y="16" width="86" height="61" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset dy="4"/>
+<feGaussianBlur stdDeviation="4"/>
+<feComposite in2="hardAlpha" operator="out"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0"/>
+<feBlend mode="normal" in2="BackgroundImageFix" result="effect1_dropShadow_1_2"/>
+<feBlend mode="normal" in="SourceGraphic" in2="effect1_dropShadow_1_2" result="shape"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset dy="-3"/>
+<feGaussianBlur stdDeviation="2"/>
+<feComposite in2="hardAlpha" operator="arithmetic" k2="-1" k3="1"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.4 0"/>
+<feBlend mode="normal" in2="shape" result="effect2_innerShadow_1_2"/>
+</filter></defs>
+</svg>"##;
+        let spread = r##"<svg width="140" height="100" viewBox="0 0 140 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g filter="url(#filter0_d_1_2)"><rect x="30" y="20" width="70" height="45" rx="6" fill="#4A90E2"/></g>
+<defs><filter id="filter0_d_1_2" x="18" y="12" width="94" height="69" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feMorphology radius="4" operator="dilate" in="SourceAlpha" result="effect1_dropShadow_1_2"/>
+<feOffset dy="4"/>
+<feGaussianBlur stdDeviation="2"/>
+<feComposite in2="hardAlpha" operator="out"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.35 0"/>
+<feBlend mode="normal" in2="BackgroundImageFix" result="effect1_dropShadow_1_2"/>
+<feBlend mode="normal" in="SourceGraphic" in2="effect1_dropShadow_1_2" result="shape"/>
+</filter></defs>
+</svg>"##;
+        assert_eq!(kinds(blur).0, vec!["blur"], "a layer blur");
+        assert_eq!(kinds(inner).0, vec!["inner"], "an inner shadow");
+        assert_eq!(
+            kinds(both).0,
+            vec!["drop", "inner"],
+            "a shadow and an inner shadow"
+        );
+        let (fx, notes) = kinds(spread);
+        assert_eq!(fx, vec!["drop"], "a shadow with spread");
+        assert!(notes.iter().any(|n| n.contains("spread")), "{notes:?}");
+        // The inner shadow falls where Figma puts it: moved down, so it
+        // lies along the top edge inside the shape. (How dark is the
+        // engine's to say — it lays translucent colour in linear light,
+        // a reader in the screen's values — so the side is asked, not
+        // the shade.)
+        let drawn = chitrakar_render::render(&brought_in(inner, 120, 80)).unwrap();
+        let red = |x: u32, y: u32| drawn.get(x, y).to_srgb8()[0];
+        assert!(
+            red(55, 16) + 30 < red(55, 50),
+            "darker at the top ({} against {})",
+            red(55, 16),
+            red(55, 50)
+        );
+        // And a filter it cannot read at all is said.
+        let unread = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><filter id="t"><feTurbulence baseFrequency="0.05"/></filter><rect x="5" y="5" width="30" height="30" fill="#36a" filter="url(#t)"/></svg>"##;
+        let (_, notes) = kinds(unread);
+        assert!(
+            notes.iter().any(|n| n.contains("filter effect")),
+            "{notes:?}"
+        );
     }
 
     /// What the reader cannot be handed is refused before it is.

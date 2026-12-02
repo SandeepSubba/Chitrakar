@@ -36,7 +36,7 @@ const PICTURE_EXTENSIONS = [
 ];
 
 /** Every extension the editor can bring in as layers. */
-export const PLACE_EXTENSIONS = ["svg", "psd", "psb", "pdf", "ai", ...PICTURE_EXTENSIONS, ...RAW_EXTENSIONS];
+export const PLACE_EXTENSIONS = ["svg", "svgz", "psd", "psb", "pdf", "ai", ...PICTURE_EXTENSIONS, ...RAW_EXTENSIONS];
 
 /** What a browser's file dialog offers for Place. */
 export const PLACE_ACCEPT = ["image/*", ...PLACE_EXTENSIONS.map((e) => `.${e}`)].join(",");
@@ -146,7 +146,10 @@ export function importKind(name: string, bytes?: Uint8Array, type = ""): ImportK
   if (ext === "chitra") return "document";
   if (ext === "psd" || ext === "psb") return "psd";
   if (ext === "pdf" || ext === "ai") return "pdf";
-  if (ext === "svg" || type === "image/svg+xml") return "svg";
+  // A gzipped SVG (.svgz) is an SVG to the reader, which unpacks it; it
+  // was missing from Open's and Place's lists, though it opened when
+  // forced.
+  if (ext === "svg" || ext === "svgz" || type === "image/svg+xml") return "svg";
   if (RAW_EXTENSIONS.includes(ext)) return "raw";
   if (PICTURE_EXTENSIONS.includes(ext) || type.startsWith("image/")) return "picture";
   return null;

@@ -200,6 +200,10 @@ without reading anything else.*
      base shown twice in a PSD, a newer build's settings erased by an
      older tab, a stalled model download with no way out, a frame past
      the trim bleeding white.
+     The sixty-second: a CFF face whose subroutines fan out held the
+     engine, a slow phone's last seconds of work lost on reload, a group
+     walking away a little with every turn, a palm on the panel acting
+     as a tap, Figma's inner shadows and blurs dropped without a word.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13128,6 +13132,79 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-second audit (December 2026).** Its check of round 61: a
+  CFF face whose letter was a chain of subroutines each calling the next
+  twenty times, 928 bytes, was let in and held the engine twenty seconds
+  drawing it (each glyph's subroutines are now costed, once per
+  subroutine for the state it is called in, the way the outliner runs
+  them, and a glyph past 200,000 steps refused); checking every face of
+  a collection let four thousand faces over one shared table hold the
+  engine for thirteen seconds (only the face that is drawn, the first,
+  is asked); a clipped adjustment over a faded base still went wrong in
+  a PSD — over a clear page its picture stood unclipped and a layer
+  clipped above was held to the picture, covering a layer beside, and
+  over a solid layer the base showed twice (a clipped picture is
+  decided by its base, and a layer clipped above one that stands
+  unclipped is held to the base by the base's coverage laid into its
+  pixels); Select all was still slow, by two more lookups (every lookup
+  of a layer by id goes through one map); a style rule of many steps
+  over groups nested deep backtracked for most of a minute (refused in
+  words past what reads in a second); a stalled download said so once
+  for each time Preferences had shown it (once); on a stalled
+  connection the page came back without its faces (every kept file
+  answers after four seconds); a newer version's file with anything this
+  one cannot read was called damaged (its version is asked first); an
+  old file's style kept again in place was taken for another; a live
+  copy whose original was renamed or hidden was refused; a linked
+  picture in an SVG was said twice; Interface size set every grab a
+  pixel or two off its point. Limits: Select all over thirty thousand
+  layers still takes seconds placing their rows; a preference this build
+  knows with a value it does not (a newer theme) is put back to its
+  default; Export's size and file size can be in two digit systems; a
+  BMP inside an SVG is called of a kind the editor does not read there.
+  Its editing pass, illustration — a logo, an icon set and a poster:
+  typing an angle or turning with the knob turned about the middle of
+  the box round the turned artwork, which moves as a lopsided shape
+  turns, so a group turned to 30 and back stood three pixels off and
+  twelve times sixty off (about the middle of its own box, which stays
+  put); an anchor pressed off its middle jumped under the pointer (moved
+  by the drag). Limits: closing a path with the pen takes no drag for
+  the last segment's handles; text longer than a closed path overprints
+  its start, and the path offset slider stops at 2000; splitting an
+  auto-smooth path at an anchor reshapes the curve beside it.
+  Its files pass, other programs' files: Figma's layer blur, inner
+  shadow and shadow with spread came in as nothing, and with an inner
+  shadow beside it the drop shadow went too (read, the spread left out
+  and said, and a filter not read at all is said); a filter's name used
+  twice was read as the last of that name rather than the last before
+  it; a dashed circle written as a rounded rect drew a spike into its
+  ring where its dashes met (points on top of each other kept out of
+  the dashes); a PSB wider than a page was placed at five per cent
+  (opened on the largest page that fits, taken down, and said); a
+  JPEG's resolution was read from JFIF alone (from its EXIF when JFIF
+  says no unit); .svgz was missing from Open and Place. Limits: a TIFF
+  whose first page is a thumbnail opens as the thumbnail, and a
+  multi-page TIFF opens its first page without saying there are more;
+  a PNG missing only its end, or with one bad checksum, is refused;
+  rawler refuses some DNG layouts in its own words; SVG text sized in
+  per cent reads against 12, and a subscript is not lowered.
+  Its interface pass — a keyboard and screen-reader user, an artist with
+  a pen, someone on a slow phone: an edit followed within a second by a
+  reload on a slow phone was lost, ten seconds of work at a time, the
+  draft's database opened afresh as the page went and never open in time
+  (opened once and kept; the draft written at once as the page is left,
+  in one transaction committed there and then, and a new picture
+  written as soon as the page is idle); a palm on the panel, the rail or
+  the chips while the pen drew acted as a tap — set the opacity and lost
+  the stroke, took up the eraser, held Shift, hid the layer (a touch
+  off the canvas while a pen is down is not heard); an effect added from
+  the keyboard left the focus below the panel's foot (on the new
+  effect's first control); Escape closing the narrow layers sheet left
+  the focus on the page (on its button). Limits: the canvas is not in
+  the accessibility tree and groups are not read as a tree; each arrow
+  press on the opacity slider is a step; a 12-megapixel JPEG export on
+  a slow phone holds the page nine seconds with nothing said; turning a
+  tablet keeps the zoom.
   **A sixty-first audit (November 2026).** Its check of round 60: the
   check on a face's glyphs could be got round three ways — a face inside
   a collection (.ttc), a face listing its glyph table twice with a

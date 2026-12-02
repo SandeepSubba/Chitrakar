@@ -596,17 +596,70 @@ function pointToSegment(
 const DRAFT_DB = "chitrakar";
 const DRAFT_STORE = "drafts";
 const PART = "part:";
+/** The drafts' database, opened once and kept open: opened afresh for
+ * each draft, the one begun as a slow phone's page was left never got as
+ * far as opening, and the last seconds of work went with the page. */
+let draftDbOpening: Promise<IDBDatabase | null> | null = null;
+/** The same, once it is open, for what has to start writing at once. */
+let draftDbOpen: IDBDatabase | null = null;
 function draftDb(): Promise<IDBDatabase | null> {
-  return new Promise((resolve) => {
+  draftDbOpening ??= new Promise((resolve) => {
+    const forget = () => {
+      draftDbOpening = null;
+      draftDbOpen = null;
+    };
     try {
       const req = indexedDB.open(DRAFT_DB, 1);
       req.onupgradeneeded = () => req.result.createObjectStore(DRAFT_STORE);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        // Let go of when another page asks to change it, or it closes.
+        db.onversionchange = () => {
+          db.close();
+          forget();
+        };
+        db.onclose = forget;
+        draftDbOpen = db;
+        resolve(db);
+      };
+      req.onerror = () => {
+        forget();
+        resolve(null);
+      };
     } catch {
+      forget();
       resolve(null);
     }
   });
+  return draftDbOpening;
+}
+/** The parts this tab has seen on disk: what a draft written in a hurry
+ * may list without writing them. */
+const partsOnDisk = new Set<string>();
+/** The draft written at once, as the page is put away or left: the
+ * skeleton and its list in one transaction begun before anything is
+ * awaited, which is all a page being left has time for. Only when the
+ * database is open, every part the skeleton lists is already on disk, and
+ * no draft being offered back sits in this tab's slot; otherwise nothing,
+ * and the slower way (`putDraft`) does what it can. */
+function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean): boolean {
+  const db = draftDbOpen;
+  if (!db || draftSlot < 0 || offeredInMySlot) return false;
+  try {
+    const names = JSON.parse(session.draft_parts()) as string[];
+    if (names.some((n) => !partsOnDisk.has(n))) return false;
+    const tx = db.transaction(DRAFT_STORE, "readwrite");
+    const store = tx.objectStore(DRAFT_STORE);
+    store.put(session.save_skeleton_pressed(pressHeld), slotKey(draftSlot, "current"));
+    store.put(JSON.stringify(names), slotKey(draftSlot, "parts"));
+    store.delete(slotKey(draftSlot, "pending"));
+    // Committed now rather than when the turn ends, which a page being
+    // left may not live to see.
+    (tx as IDBTransaction & { commit?: () => void }).commit?.();
+    return true;
+  } catch {
+    return false;
+  }
 }
 /** Records put and deleted in one transaction, done when it is. */
 function draftWrite(
@@ -777,6 +830,7 @@ async function putDraft(
   if (!db) return;
   const names = JSON.parse(session.draft_parts()) as string[];
   const kept = await draftPartsKept(db);
+  for (const n of kept) partsOnDisk.add(n);
   // Said before any is written, so no other tab takes them for stale.
   if (names.some((n) => !kept.has(n))) {
     await draftWrite(db, [[slotKey(draftSlot, "pending"), JSON.stringify(names)]]);
@@ -789,8 +843,12 @@ async function putDraft(
     // three seconds once, just after a hundred-megapixel picture was
     // placed). Within two seconds whatever happens, so the net is there.
     await whenIdle();
-    if (!stillLatest()) return;
+    // Written whether or not a later draft has begun, which needs it as
+    // much: given up for every later one, a picture was never written
+    // while edits came faster than the page went idle. Once is enough.
+    if (partsOnDisk.has(name)) continue;
     await draftWrite(db, [[PART + name, session.draft_part(name)]]);
+    partsOnDisk.add(name);
     if (!stillLatest()) return;
   }
   if (!stillLatest()) return;
@@ -805,7 +863,10 @@ async function putDraft(
   );
   const wanted = new Set([...names, ...spare, ...(await partsListed(db, draftSlot))]);
   const stale = [...kept].filter((n) => !wanted.has(n)).map((n) => PART + n);
-  if (stale.length) await draftWrite(db, [], stale);
+  if (stale.length) {
+    await draftWrite(db, [], stale);
+    for (const n of kept) if (!wanted.has(n)) partsOnDisk.delete(n);
+  }
 }
 /** The draft kept, and the names of the parts it needs (none for a draft
  * kept whole), with what was kept beside it, and the slot it is in. */
@@ -3256,6 +3317,12 @@ export function App() {
         });
       return n;
     });
+    // The drafts' database opened now, and what is on disk learnt, so a
+    // page left before its first draft can still write one at once
+    // (`putDraftAtOnce`).
+    void draftDb().then(async (db) => {
+      if (db) for (const n of await draftPartsKept(db)) partsOnDisk.add(n);
+    });
     // Not offered where it would not have been kept.
     if (!prefs.keepDraft) return;
     void slotReady.current.then(() => offeredDraft()).then((draft) => draft && setRecoverable(draft));
@@ -3309,10 +3376,23 @@ export function App() {
     // work brought none of it back.
     const now = Date.now();
     draftWaiting.current ??= now;
-    const wait = Math.max(0, Math.min(1500, draftWaiting.current + 10_000 - now));
+    // A picture not yet on disk is written as soon as the page is idle,
+    // not put off by every edit after it: a photograph opened and worked
+    // on, edit after edit, was not kept for ten seconds, and a page left
+    // in that time had nothing to write at once (`putDraftAtOnce`).
+    let fresh = false;
+    try {
+      fresh = (JSON.parse(session.draft_parts()) as string[]).some((n) => !partsOnDisk.has(n));
+    } catch {
+      // Nothing known: the usual wait.
+    }
+    const wait = fresh ? 0 : Math.max(0, Math.min(1500, draftWaiting.current + 10_000 - now));
     let done = false;
-    const keep = () => {
-      if (done) return;
+    // `again`: as the page is left, even if a draft of this edit has
+    // begun — begun at once for a new picture, it was cut off by the
+    // leaving, and the page went with nothing of the edit kept.
+    const keep = (again = false) => {
+      if (done && !again) return;
       done = true;
       draftWaiting.current = null;
       const mine = ++draftRun.current;
@@ -3343,15 +3423,21 @@ export function App() {
     const t = setTimeout(keep, wait);
     // And at once when the page is put away or left: waiting out its
     // breath, a reload lost up to the last ten seconds of work.
+    // Written at once first, where it can be (`putDraftAtOnce`), then the
+    // slower way as well, for what that one could not write.
+    const atOnce = () => {
+      const offered = recoverableRef.current;
+      return putDraftAtOnce(session, !!offered && offered.slot === draftSlot);
+    };
     const hidden = () => {
       if (document.visibilityState === "hidden") {
         clearTimeout(t);
-        keep();
+        keep(!atOnce());
       }
     };
     const leaving = () => {
       clearTimeout(t);
-      keep();
+      keep(!atOnce());
     };
     document.addEventListener("visibilitychange", hidden);
     window.addEventListener("pagehide", leaving);
@@ -5140,6 +5226,11 @@ export function App() {
         // under it instead.
         if (narrow && panelOpen) {
           setPanelOpen(false);
+          // The focus goes back to what opens it, as a window's does:
+          // left where it was, inside the sheet, it fell to the page.
+          if (document.activeElement?.closest(".panel")) {
+            requestAnimationFrame(() => document.querySelector<HTMLElement>("button.panel-toggle")?.focus());
+          }
           return;
         }
         // Escape lets go of the region first when there is one and a
@@ -5513,7 +5604,7 @@ export function App() {
   const relatedTo = (id: NodeId, target: NodeId): boolean => {
     if (id === target) return true;
     const parentOf = (n: NodeId) =>
-      layers.find((l) => l.id === n)?.parent as NodeId | undefined;
+      layerAt(n)?.parent as NodeId | undefined;
     const climbs = (from: NodeId, to: NodeId) => {
       let up = parentOf(from);
       // The root is its own parent, so bound the walk by the tree's depth.
@@ -5737,6 +5828,64 @@ export function App() {
    * resting on the glass is a palm and not a finger: it neither draws
    * nor pinches. */
   const pensRef = useRef<Set<number>>(new Set());
+  // A palm off the canvas while the pen draws is not heard either: on
+  // the panel it set the opacity and lost the stroke in hand, on the
+  // rail it took up the eraser, on a chip it held Shift, on an eye it hid
+  // the layer being painted. The canvas has its own (`rejectPalm`);
+  // everywhere else, a touch landing while a pen is down goes nowhere —
+  // its pointer events stopped on the way in, and its touchstart's own
+  // doing (the click it would make, a slider's move) prevented.
+  useEffect(() => {
+    const pens = new Set<number>();
+    const palms = new Set<number>();
+    const offCanvas = (t: EventTarget | null) => !(t instanceof Element && t.closest(".canvas-host"));
+    const down = (e: PointerEvent) => {
+      if (e.pointerType === "pen") pens.add(e.pointerId);
+      else if (e.pointerType === "touch" && (pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
+        palms.add(e.pointerId);
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
+    };
+    const along = (e: PointerEvent) => {
+      if (!palms.has(e.pointerId)) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    };
+    const lifted = (e: PointerEvent) => {
+      pens.delete(e.pointerId);
+      along(e);
+      palms.delete(e.pointerId);
+    };
+    const touched = (e: TouchEvent) => {
+      if ((pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
+        e.stopImmediatePropagation();
+        if (e.cancelable) e.preventDefault();
+      }
+    };
+    // And the click a touch makes, which says it was a touch.
+    const clicked = (e: MouseEvent) => {
+      const kind = (e as PointerEvent).pointerType;
+      if (kind === "touch" && (pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("click", clicked, true);
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointermove", along, true);
+    window.addEventListener("pointerup", lifted, true);
+    window.addEventListener("pointercancel", lifted, true);
+    window.addEventListener("touchstart", touched, { capture: true, passive: false });
+    return () => {
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointermove", along, true);
+      window.removeEventListener("pointerup", lifted, true);
+      window.removeEventListener("pointercancel", lifted, true);
+      window.removeEventListener("touchstart", touched, { capture: true });
+      window.removeEventListener("click", clicked, true);
+    };
+  }, []);
   /** Pointers whose every later event is ignored: palms, and the finger
    * whose long press became a menu. Their gesture has already been let go
    * of; what they do until they lift is nobody's. */
@@ -6514,7 +6663,7 @@ export function App() {
    * session makes its own layer and every stroke after it joins that one. */
   const paintTarget = (s: WasmSession, clone: boolean, at: [number, number]): NodeId | null => {
     const want = clone ? "clone" : "paint";
-    const picked = layers.find((l) => l.id === selected);
+    const picked = layerAt(selected);
     // Asked of the engine as well as the list: a palm's stroke let go of
     // when the pen landed took its new paint layer with it, before the
     // list had heard, and the pen's stroke went to a layer that was gone
@@ -6872,7 +7021,7 @@ export function App() {
       const isPath =
         typeof k === "object" && "Vector" in k && "Path" in k.Vector.shape;
       if (typeof k === "object" && "Vector" in k && !isPath) {
-        if (layers.find((l) => l.id === hit)?.locked) return;
+        if (layerAt(hit)?.locked) return;
         try {
           session.as_path(hit);
         } catch (err) {
@@ -6927,7 +7076,7 @@ export function App() {
     if (tool === "Fill") {
       const hit = session.hit_test(x, y);
       const ink = currentInk();
-      if (hit !== undefined && !layers.find((l) => l.id === hit)?.locked) {
+      if (hit !== undefined && !layerAt(hit)?.locked) {
         const k = JSON.parse(session.kind_json(hit)) as NodeKind;
         let next: NodeKind | null = null;
         if (typeof k === "object") {
@@ -7029,7 +7178,7 @@ export function App() {
       // a mask, so the layer itself is untouched and the brush puts the
       // piece back. Once a layer has such a mask the brush keeps working
       // on it, which is how what was rubbed out is painted back in.
-      const picked = layers.find((l) => l.id === selected);
+      const picked = layerAt(selected);
       const onMask =
         !!picked &&
         picked.kind !== "paint" &&
@@ -8032,7 +8181,7 @@ export function App() {
       // A raw layer's look is its development as much as its opacity:
       // Lightroom's copy and paste of settings is where a photographer's
       // hands go, and pasted on raw layers the look alone did nothing.
-      styleDevelop.current = layers.find((l) => l.id === selected)?.developed
+      styleDevelop.current = layerAt(selected)?.developed
         ? session.developed_settings(selected)
         : null;
     } catch (err) {
@@ -9282,8 +9431,8 @@ export function App() {
    * with one picked was put past the page's end. */
   const adjustmentPlace = (): [number, number] => {
     if (!session) return [0, 0];
-    const picked = selected === null ? undefined : layers.find((l) => l.id === selected);
-    const holder = picked ? layers.find((l) => l.id === picked.parent) : undefined;
+    const picked = selected === null ? undefined : layerAt(selected);
+    const holder = picked ? layerAt(picked.parent) : undefined;
     if (
       picked !== undefined &&
       (picked.parent === session.root_id || holder?.kind === "group" || holder?.kind === "artboard")
@@ -9654,13 +9803,13 @@ export function App() {
       }
       // A group cannot go inside itself: over one of its own layers no
       // line is drawn, where one used to promise a drop that did nothing.
-      let up = over === null ? undefined : layers.find((l) => l.id === over)?.parent;
+      let up = over === null ? undefined : layerAt(over)?.parent;
       for (let hops = 0; up !== undefined && hops < 256; hops++) {
         if (up === drag.id) {
           over = null;
           break;
         }
-        up = layers.find((l) => l.id === up)?.parent;
+        up = layerAt(up)?.parent;
       }
       drag.over = over;
       drag.where = where;
@@ -9712,8 +9861,8 @@ export function App() {
     where: "above" | "below" | "into",
   ) => {
     if (!session || id === over) return;
-    const me = layers.find((l) => l.id === id);
-    const target = layers.find((l) => l.id === over);
+    const me = layerAt(id);
+    const target = layerAt(over);
     if (!me || !target) return;
     let parent: NodeId;
     let index: number;
@@ -9742,7 +9891,7 @@ export function App() {
       cur !== undefined && cur !== session.root_id;
     ) {
       if (cur === id) return;
-      cur = layers.find((l) => l.id === cur)?.parent;
+      cur = layerAt(cur)?.parent;
     }
     if (parent === me.parent && index === me.index) return;
     try {
@@ -9981,7 +10130,7 @@ export function App() {
     setRenaming({ id: l.id, value: l.name });
   };
   const commitRename = () => {
-    const was = renaming ? layers.find((l) => l.id === renaming.id)?.name : undefined;
+    const was = renaming ? layerAt(renaming.id)?.name : undefined;
     if (renaming && renaming.value.trim() && renaming.value.trim() !== was) {
       run({ SetName: { id: renaming.id, name: renaming.value.trim() } });
     }
@@ -10087,7 +10236,7 @@ export function App() {
     // is more use than nothing, and pasted back here they are not a
     // picture, so the layers win.
     const names = selectionSet.map(
-      (id) => layers.find((l) => l.id === id)?.name ?? "layer",
+      (id) => layerAt(id)?.name ?? "layer",
     );
     navigator.clipboard?.writeText(names.join(", ")).catch(() => {
       /* a browser that will not have it goes on preferring the picture */
@@ -10776,7 +10925,7 @@ export function App() {
    * picked after it. */
   const tracePicture = () => {
     if (!session || selected === null) return;
-    const layer = layers.find((l) => l.id === selected);
+    const layer = layerAt(selected);
     if (!layer || layer.kind !== "raster") {
       alert("Trace the picture: pick a picture first");
       return;
@@ -11031,6 +11180,9 @@ export function App() {
     idx: number;
     vector: Extract<NodeKind, { Vector: unknown }>["Vector"];
     t0: Transform;
+    /** From where it was pressed to the anchor itself, in the layer's
+     * parent space: what the drag carries it by. */
+    grab: [number, number];
   } | null>(null);
 
   /** The anchor nearest a finger's press, of those whose enlarged
@@ -11075,10 +11227,22 @@ export function App() {
       refresh(session);
       return;
     }
+    // Taken hold of where it was pressed, and moved by the drag: pressed
+    // a little off its middle, an anchor jumped under the pointer — a
+    // finger's press on the edge of its dot moved it four pixels before
+    // anything was dragged.
+    const t0 = toTransform(session.transform_of(selected));
+    const shape = selectedKind.Vector.shape;
+    const at = "Path" in shape ? shape.Path.points[idx] : undefined;
+    const [lx, ly] = layerPoint(e);
+    const grab: [number, number] = at
+      ? [t0.a * at[0] + t0.c * at[1] + t0.e - lx, t0.b * at[0] + t0.d * at[1] + t0.f - ly]
+      : [0, 0];
     anchorDragRef.current = {
       idx,
       vector: JSON.parse(JSON.stringify(selectedKind.Vector)),
-      t0: toTransform(session.transform_of(selected)),
+      t0,
+      grab,
     };
     (e.target as Element).setPointerCapture(e.pointerId);
   };
@@ -11088,7 +11252,8 @@ export function App() {
     if (!drag || !session || selected === null) return;
     if (e.buttons === 0) return;
     if (!("Path" in drag.vector.shape)) return;
-    const [dx, dy] = layerPoint(e);
+    const [px, py] = layerPoint(e);
+    const [dx, dy] = [px + drag.grab[0], py + drag.grab[1]];
     const { t0 } = drag;
     const path = drag.vector.shape.Path;
     const pts = path.points.map((p) => [...p] as [number, number]);
@@ -11240,13 +11405,11 @@ export function App() {
     const back = invertT(space);
     if (!back) return;
     e.stopPropagation();
-    const centre: [number, number] = [
-      selBounds[0] + selBounds[2] / 2,
-      selBounds[1] + selBounds[3] / 2,
-    ];
+    const t0 = toTransform(session.transform_of(selected));
+    const centre = turnCentre(t0, space);
     const [px, py] = docPoint(e);
     rotateDragRef.current = {
-      t0: toTransform(session.transform_of(selected)),
+      t0,
       space,
       back,
       centre,
@@ -11313,6 +11476,23 @@ export function App() {
   /** Whether the layer the panel shows is locked: nothing moves it, as
    * nothing nudges, flips or aligns it. */
   const selectedLocked = () => heldByLock(selected);
+  /** Where a turn turns the picked layer about, on the page: the middle
+   * of its own box, carried through its transform and the space it sits
+   * in. The middle of the page's box round the turned artwork moves as a
+   * lopsided shape turns, so a turn there and back did not come back: a
+   * group typed to 30 and to 0 again stood three pixels off, twelve
+   * times sixty off, and the knob walked it the same way. */
+  const turnCentre = (t: Transform, space: Transform): [number, number] => {
+    const lb = selected === null ? [] : session?.local_bounds_of(selected) ?? [];
+    if (lb.length !== 4) {
+      return selBounds && selBounds.length === 4
+        ? [selBounds[0] + selBounds[2] / 2, selBounds[1] + selBounds[3] / 2]
+        : [0, 0];
+    }
+    const [mx, my] = [(lb[0] + lb[2]) / 2, (lb[1] + lb[3]) / 2];
+    const [ux, uy] = [t.a * mx + t.c * my + t.e, t.b * mx + t.d * my + t.f];
+    return [space.a * ux + space.c * uy + space.e, space.b * ux + space.d * uy + space.f];
+  };
   const setAngle = (degrees: number) => {
     if (!session || selected === null || !selBounds || selBounds.length !== 4 || selectedLocked()) {
       return;
@@ -11320,12 +11500,18 @@ export function App() {
     const t = toTransform(session.transform_of(selected));
     const d = (degrees * Math.PI) / 180 - Math.atan2(t.b, t.a);
     if (!Number.isFinite(d) || Math.abs(d) < 1e-6) return;
-    const inv = inverseOf(toTransform(session.parent_space_of(selected)));
-    const docCentre: [number, number] = [
-      selBounds[0] + selBounds[2] / 2,
-      selBounds[1] + selBounds[3] / 2,
-    ];
-    const [cx, cy] = inv ? inv(...docCentre) : docCentre;
+    // About the middle of its own box, in the space it sits in: that
+    // point stays put through any turn, so turns undo one another.
+    const lb = session.local_bounds_of(selected);
+    const [mx, my] = lb.length === 4 ? [(lb[0] + lb[2]) / 2, (lb[1] + lb[3]) / 2] : [0, 0];
+    const [cx, cy] =
+      lb.length === 4
+        ? [t.a * mx + t.c * my + t.e, t.b * mx + t.d * my + t.f]
+        : (() => {
+            const inv = inverseOf(toTransform(session.parent_space_of(selected)));
+            const docCentre: [number, number] = [selBounds[0] + selBounds[2] / 2, selBounds[1] + selBounds[3] / 2];
+            return inv ? inv(...docCentre) : docCentre;
+          })();
     const [cos, sin] = [Math.cos(d), Math.sin(d)];
     run({
       SetTransform: {
@@ -11740,7 +11926,7 @@ export function App() {
     return out;
   })();
 
-  const selectedLayer = layers.find((l) => l.id === selected) ?? null;
+  const selectedLayer = layerAt(selected) ?? null;
   /** For a picked copy: the original's layers, and whether this copy
    * already has one of its own in place of each. */
   const overridable: { name: string; own: boolean }[] =
@@ -12347,7 +12533,7 @@ export function App() {
   const maskWithSelectedShape = () => {
     if (!session || selected === null || !selectedKind) return;
     if (typeof selectedKind !== "object" || !("Vector" in selectedKind)) return;
-    const parent = layers.find((l) => l.id === selected)?.parent;
+    const parent = layerAt(selected)?.parent;
     const siblings = layers.filter((l) => l.parent === parent);
     // The panel lists topmost first, so the layer below is the next row.
     const at = siblings.findIndex((l) => l.id === selected);
@@ -12603,7 +12789,7 @@ export function App() {
   const parentGroup = (): NodeId | null => {
     if (!selectedLayer) return null;
     const up = selectedLayer.parent as NodeId;
-    const row = layers.find((l) => l.id === up);
+    const row = layerAt(up);
     return row && HOLDS_CHILDREN.has(row.kind) ? up : null;
   };
 
@@ -12684,7 +12870,7 @@ export function App() {
   /** Whether a layer can be blended: an adjustment or a filter rewrites
    * what is under it and has nothing of its own to blend. */
   const blends = (id: NodeId) => {
-    const kind = layers.find((l) => l.id === id)?.kind;
+    const kind = layerAt(id)?.kind;
     return kind !== "adjustment" && kind !== "filter";
   };
   const setBlendOfSelection = (blend: BlendMode) => {
@@ -12841,7 +13027,7 @@ export function App() {
    * and the two multiplied together is not a thing anybody means. */
   const exportArtboard = () => {
     if (!session || selected === null) return;
-    const board = layers.find((l) => l.id === selected);
+    const board = layerAt(selected);
     if (!board || !exportsAsFrame(board)) return;
     const at = frameScale(board.id as NodeId);
     saveAs("PNG export", frameFile(board.name, at), "image/png", () =>
@@ -13610,7 +13796,7 @@ export function App() {
   /** Open the picked layer's raw file in the develop window again, with
    * the settings it was developed with. */
   const developAgain = async () => {
-    const layer = layers.find((l) => l.id === selected);
+    const layer = layerAt(selected);
     if (!session || !layer?.developed) return;
     // Busy as a first development is, until it lands or is put away: a
     // document dropped meanwhile opened the moment the window went, and
@@ -13671,7 +13857,7 @@ export function App() {
    * the raw module in turn and developed; all of them go into the history
    * as one step. */
   const developOthersLikeThis = async () => {
-    const source = layers.find((l) => l.id === selected);
+    const source = layerAt(selected);
     if (!session || !source?.developed || developedOthers.length === 0) return;
     await developLike(session.developed_settings(source.id), developedOthers);
   };
@@ -18801,7 +18987,7 @@ export function App() {
                 <div className="row copy-of">
                   <span>
                     Follows{" "}
-                    {layers.find((l) => l.id === selectedLayer.copies)?.name ??
+                    {layerAt(selectedLayer.copies)?.name ??
                       "a layer that is gone"}
                   </span>
                   <button
@@ -19335,6 +19521,17 @@ export function App() {
                         ...selectedEffects,
                         newEffect(kind, ink("#000000"), ink("#ffe08a"), ink("#ffffff")),
                       ]);
+                      // The new effect's rows come in above this box, which
+                      // went below the panel's foot with the focus in it,
+                      // and the next Tab passed them by: the focus goes to
+                      // the new effect's first control, in sight.
+                      requestAnimationFrame(() => {
+                        const added = [...document.querySelectorAll<HTMLElement>(".effects .effect")].pop();
+                        const first = added?.querySelector<HTMLElement>("input, select, button");
+                        if (!first) return;
+                        first.focus({ preventScroll: true });
+                        added?.scrollIntoView({ block: "nearest" });
+                      });
                     }}
                     // An adjustment or a filter has nothing of its own to
                     // cast a shadow or wear an outline: one given it was a

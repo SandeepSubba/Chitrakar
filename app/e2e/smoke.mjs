@@ -3115,6 +3115,19 @@ assert(
   assert((await canvasPixel(503, 200))[3] === 0, "ground beside the rect is clear");
   await page.selectOption('select[aria-label="Add effect"]', "DropShadow");
   await page.waitForTimeout(300);
+  // The focus goes to the new effect's first control, in sight: left in
+  // the box, it was pushed below the panel's foot by the effect's rows,
+  // and the next Tab passed them by.
+  assert(
+    await page.evaluate(() => {
+      const el = document.activeElement;
+      const added = [...document.querySelectorAll(".effects .effect")].pop();
+      if (!el || !added?.contains(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= window.innerHeight;
+    }),
+    "an effect added puts the focus on its first control, in sight",
+  );
   await page.screenshot({ path: join(OUT, "drop-shadow.png") });
   const shade = await canvasPixel(503, 200);
   assert(shade[3] > 40 && shade[0] < 120, `a shadow fell to the right (${shade})`);
@@ -10911,6 +10924,36 @@ assert(
       (await canvasPixel(280, 150))[3] > 200,
     "and one undo lays it back down",
   );
+
+  // A lopsided group — the bar and a small square off its end — turned
+  // to an angle and back stands where it stood. It was turned about the
+  // middle of the box round it as it was turned, which moves as a
+  // lopsided thing turns, and every turn there and back walked it away.
+  await pickTool("Rect");
+  await page.mouse.move(...at(310, 100));
+  await page.mouse.down();
+  await page.mouse.move(...at(340, 130), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  await pickTool("Move");
+  await page.locator(".panel ul li").nth(0).click();
+  await page.locator(".panel ul li").nth(1).click({ modifiers: [MOD] });
+  await page.waitForTimeout(200);
+  await page.click('button[title="Group selected layers (ctrl-click to select several)"]');
+  await page.waitForTimeout(400);
+  const where = async () =>
+    Promise.all(["x", "y"].map(async (f) => Number(await page.locator(`.geometry .geo-${f} input`).inputValue())));
+  const before = await where();
+  for (const turn of ["30", "0", "50", "0"]) {
+    await angle.fill(turn);
+    await angle.press("Enter");
+    await page.waitForTimeout(250);
+  }
+  const after = await where();
+  assert(
+    Math.abs(after[0] - before[0]) < 0.6 && Math.abs(after[1] - before[1]) < 0.6,
+    `a lopsided group turned and back stands where it stood (${before} -> ${after})`,
+  );
 }
 
 // 9v. The screen's own profile: what is shown goes through it, and
@@ -14276,6 +14319,28 @@ assert(
   await point("pointerup", 2, "pen", px + 160, py + 60);
   await tp.waitForTimeout(300);
   assert((await rows()) === start + 1, `the pen drew one rect and the palm none (${(await rows()) - start})`);
+  // A palm off the canvas while the pen is down is not heard either: on
+  // the rail it took up the eraser.
+  {
+    const toolNow = () => tp.evaluate(() => document.querySelector('.toolbar .tool[aria-pressed="true"]')?.getAttribute("aria-label"));
+    const was = await toolNow();
+    await point("pointerdown", 4, "pen", px + 100, py + 200);
+    await tp.evaluate(() => {
+      const eraser = document.querySelector('.toolbar button[aria-label="Eraser"]');
+      const r = eraser.getBoundingClientRect();
+      const at = { bubbles: true, cancelable: true, composed: true, pointerId: 41, pointerType: "touch", isPrimary: false, clientX: r.x + 4, clientY: r.y + 4 };
+      eraser.dispatchEvent(new PointerEvent("pointerdown", { ...at, buttons: 1 }));
+      eraser.dispatchEvent(new PointerEvent("pointerup", { ...at, buttons: 0 }));
+      eraser.dispatchEvent(new PointerEvent("click", at));
+    });
+    await point("pointerup", 4, "pen", px + 100, py + 200);
+    await tp.waitForTimeout(200);
+    assert((await toolNow()) === was, `a palm on the rail while the pen is down takes up nothing (${was} -> ${await toolNow()})`);
+    if ((await rows()) > start + 1) {
+      await tp.keyboard.press("Control+z");
+      await tp.waitForTimeout(150);
+    }
+  }
   // Where on the screen paint is: the pen's rect is drawn, and where
   // the palm dragged is the bare page still.
   const screenPixel = (x, y) =>

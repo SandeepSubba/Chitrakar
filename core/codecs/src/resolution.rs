@@ -57,29 +57,39 @@ fn png(b: &[u8]) -> Option<f32> {
 }
 
 fn jpeg(b: &[u8]) -> Option<f32> {
+    // JFIF's when it says a unit; otherwise the camera's or the program's
+    // own, in its EXIF. A JFIF header with no unit — libjpeg's and
+    // Pillow's default — says nothing of the size, and a file marked 300
+    // in its EXIF beside one opened at 72, where Photoshop and Pillow
+    // read 300.
+    let mut exif = None;
     let mut at = 2;
     while at + 4 <= b.len() {
         if b[at] != 0xff {
-            return None;
+            break;
         }
         let marker = b[at + 1];
         // Where the picture begins, nothing more is said of its size.
         if marker == 0xda || marker == 0xd9 {
-            return None;
+            break;
         }
         let len = be16(b, at + 2)? as usize;
         if marker == 0xe0 && b.get(at + 4..at + 9) == Some(b"JFIF\0") {
             let units = *b.get(at + 11)?;
             let x = be16(b, at + 12)? as f32;
-            return match units {
-                1 => Some(x),
-                2 => Some(x * 2.54),
-                _ => None,
-            };
+            match units {
+                1 => return Some(x),
+                2 => return Some(x * 2.54),
+                _ => {}
+            }
+        }
+        if marker == 0xe1 && exif.is_none() && b.get(at + 4..at + 10) == Some(b"Exif\0\0") {
+            let end = at.checked_add(2)?.checked_add(len)?.min(b.len());
+            exif = b.get(at + 10..end).and_then(tiff);
         }
         at = at.checked_add(2)?.checked_add(len)?;
     }
-    None
+    exif
 }
 
 fn tiff(b: &[u8]) -> Option<f32> {
@@ -179,6 +189,30 @@ mod tests {
         // Units of nothing: only the shape of a pixel.
         j[13] = 0;
         assert_eq!(picture_dpi(&j), None);
+        // And then its EXIF says, as Photoshop and Pillow read it.
+        let mut tiff = b"MM\0\x2a".to_vec();
+        tiff.extend_from_slice(&8u32.to_be_bytes());
+        tiff.extend_from_slice(&2u16.to_be_bytes());
+        tiff.extend_from_slice(&282u16.to_be_bytes());
+        tiff.extend_from_slice(&5u16.to_be_bytes());
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&38u32.to_be_bytes());
+        tiff.extend_from_slice(&296u16.to_be_bytes());
+        tiff.extend_from_slice(&3u16.to_be_bytes());
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&[0, 2, 0, 0]);
+        tiff.extend_from_slice(&0u32.to_be_bytes());
+        tiff.extend_from_slice(&300u32.to_be_bytes());
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend(tiff);
+        let mut with_exif = j.clone();
+        let sos = with_exif.len();
+        with_exif.splice(sos.., app1);
+        with_exif.extend_from_slice(&[0xff, 0xda, 0, 2]);
+        assert_eq!(picture_dpi(&with_exif), Some(300.0));
     }
 
     #[test]

@@ -37,6 +37,32 @@ const MIN_EXPORT_SCALE: f32 = 0.001;
 /// developments of a twenty-megapixel photograph to undo through.
 #[cfg(not(test))]
 const HISTORY_PICTURES_MOST: usize = 1 << 30;
+/// The largest page a page can be in the proportions of something
+/// `width` by `height` that is larger than one: what a picture, or a
+/// Photoshop file, past a page's size opens on, taken down to fill it.
+/// Each side to the nearest whole pixel where the page that makes still
+/// fits: floored, a picture 30001 by 10 opened on a page 9 high and was
+/// squashed a tenth down and not across.
+fn largest_page_like(width: u32, height: u32) -> Option<(u32, u32)> {
+    let (w, h) = (width as f64, height as f64);
+    let k = (chitrakar_doc::MAX_CANVAS_SIDE as f64 / w)
+        .min(chitrakar_doc::MAX_CANVAS_SIDE as f64 / h)
+        .min((chitrakar_doc::MAX_CANVAS_PIXELS as f64 / (w * h)).sqrt());
+    let near = (
+        ((w * k).round() as u32).max(1),
+        ((h * k).round() as u32).max(1),
+    );
+    let page = if chitrakar_doc::canvas_fits(near.0, near.1) {
+        near
+    } else {
+        (
+            ((w * k).floor() as u32).max(1),
+            ((h * k).floor() as u32).max(1),
+        )
+    };
+    chitrakar_doc::canvas_fits(page.0, page.1).then_some(page)
+}
+
 /// `rgba` (straight alpha, `w` by `h`) taken down to `nw` by `nh`: each
 /// new pixel the mean of the old ones under it, weighed by their alpha so
 /// a clear pixel's colour does not darken an edge.
@@ -6893,14 +6919,16 @@ impl Session {
             // The whole layer — where it stands, whether it shows, how —
             // not its kind alone: a group of the same kinds of layer laid
             // out otherwise was taken for the one copied.
-            // But not what leaves its drawing alone: locked, or given a
-            // style by name, the layer a copy followed is the same layer,
-            // and a copy pasted back into the document it came from after
-            // that was refused as having lost what it follows.
+            // But not what leaves what a copy draws alone: locked, given a
+            // style by name, renamed or hidden, the layer a copy followed
+            // is the same layer, and a copy pasted back into the document
+            // it came from after that was refused as having lost what it
+            // follows.
             let mut seen = serde_json::to_value(node).unwrap_or_default();
             if let Some(fields) = seen.as_object_mut() {
-                fields.remove("locked");
-                fields.remove("style");
+                for field in ["locked", "style", "name", "visible"] {
+                    fields.remove(field);
+                }
             }
             out.push_str(&seen.to_string());
             out.push('\n');
@@ -10116,8 +10144,11 @@ impl Session {
             .collect();
         let mut cmds = self.look_commands(&look, &others)?;
         // Kept again in place it is the same style; kept anew, another.
+        // One from a file older than identities (0) is the same style too:
+        // given one here, a layer copied before it was kept again pasted
+        // following nothing.
         let style_id = match styles.iter().find(|s| s.name == name) {
-            Some(had) if had.id != 0 => had.id,
+            Some(had) => had.id,
             _ => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -11470,8 +11501,18 @@ impl Session {
             }
         };
         let mut out = Vec::new();
+        // The layer the next clipped ones are clipped to, as written: its
+        // pixels, its opacity and whether it shows. And whether a picture
+        // of an adjustment in its run had to stand unclipped over it, after
+        // which what is clipped above is held to it by its own pixels.
+        let mut base: Option<(Vec<u8>, f32, bool)> = None;
+        let mut run_unclipped = false;
         for &id in self.doc.children_of(parent)? {
             let node = self.doc.node(id)?;
+            if !node.clipped {
+                base = None;
+                run_unclipped = false;
+            }
             let plain_group = matches!(node.kind, NodeKind::Group)
                 && node.effects.is_empty()
                 && !node.clipped
@@ -11554,9 +11595,21 @@ impl Session {
             // (a cut-out's soft edge, a faded base) a clipped picture would
             // show the base twice, so there it is as any other's: over
             // what it was made from, hidden.
-            let see_through = rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
-            let clip_stamp = applies && node.clipped && !see_through;
-            if applies && node.visible && see_through {
+            let see_through = |px: &[u8]| px.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
+            // Clipped, it is the base that says: a picture of everything
+            // under it, clipped to a base with see-through pixels or a
+            // fade, counts the base twice there, whatever the picture is.
+            // Read off the picture, a faded base over a solid layer showed
+            // twice, and over a clear page every clipped picture went
+            // unclipped and what was clipped above it held to the picture.
+            let doubles = if node.clipped {
+                base.as_ref()
+                    .is_none_or(|(px, opacity, _)| *opacity < 1.0 || see_through(px))
+            } else {
+                see_through(&rgba)
+            };
+            let clip_stamp = applies && node.clipped && !doubles;
+            if applies && node.visible && doubles {
                 note(
                     "under an adjustment over see-through pixels, the layers it was made from are kept hidden",
                     notes,
@@ -11568,12 +11621,41 @@ impl Session {
                     }
                 }
             }
+            if applies && node.clipped && doubles {
+                run_unclipped = true;
+            }
+            // Clipped above a picture that stands unclipped, a layer is held
+            // to its base by the base's own coverage laid into its pixels —
+            // and its fade, as the base fades what is clipped to it: clipped
+            // in the file, it was held to the picture, and showed over the
+            // whole of what was under it.
+            let mut rgba = rgba;
+            let held = !applies && node.clipped && run_unclipped;
+            if held {
+                if let Some((px, opacity, shows)) = &base {
+                    for (p, b) in rgba.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+                        let k = if *shows {
+                            b[3] as f32 / 255.0 * opacity
+                        } else {
+                            0.0
+                        };
+                        p[3] = (p[3] as f32 * k).round() as u8;
+                    }
+                }
+            }
+            if !node.clipped {
+                base = Some((
+                    rgba.clone(),
+                    if faded_in { 1.0 } else { node.opacity },
+                    node.visible,
+                ));
+            }
             let mut layer =
                 PsdOutLayer::trimmed(&name, self.doc.meta.width, self.doc.meta.height, &rgba);
             if !applies {
                 layer.opacity = if faded_in { 1.0 } else { node.opacity };
                 layer.blend = node.blend;
-                layer.clipped = node.clipped;
+                layer.clipped = node.clipped && !held;
                 if own_mask {
                     layer.mask = self.psd_mask(id);
                 }
@@ -13068,26 +13150,7 @@ impl Session {
         // proportions, taken down to fill it, and says so. It opened on
         // whatever page was there, a 1280×720 one, at 7%, and nothing said.
         if opening && !chitrakar_doc::canvas_fits(width, height) {
-            let (w, h) = (width as f64, height as f64);
-            let k = (chitrakar_doc::MAX_CANVAS_SIDE as f64 / w)
-                .min(chitrakar_doc::MAX_CANVAS_SIDE as f64 / h)
-                .min((chitrakar_doc::MAX_CANVAS_PIXELS as f64 / (w * h)).sqrt());
-            // Each side to the nearest whole pixel where the page that
-            // makes still fits: floored, a picture 30001 by 10 opened on
-            // a page 9 high and was squashed a tenth down and not across.
-            let near = (
-                ((w * k).round() as u32).max(1),
-                ((h * k).round() as u32).max(1),
-            );
-            let (fw, fh) = if chitrakar_doc::canvas_fits(near.0, near.1) {
-                near
-            } else {
-                (
-                    ((w * k).floor() as u32).max(1),
-                    ((h * k).floor() as u32).max(1),
-                )
-            };
-            if chitrakar_doc::canvas_fits(fw, fh) {
+            if let Some((fw, fh)) = largest_page_like(width, height) {
                 node.transform = Transform {
                     a: fw as f32 / width as f32,
                     d: fh as f32 / height as f32,
@@ -13176,7 +13239,7 @@ impl Session {
                 let why: Vec<&str> = imported
                     .notes
                     .iter()
-                    .filter(|n| n.contains("could not be read"))
+                    .filter(|n| n.contains("could not be read") || n.contains("picture"))
                     .map(String::as_str)
                     .collect();
                 if why.is_empty() {
@@ -13325,13 +13388,41 @@ impl Session {
         let root = self.doc.root();
         let index = self.doc.children_of(root)?.len();
         let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
-        let opening = index == 0
-            && self.undo.is_empty()
-            && !self.page_kept
-            && chitrakar_doc::canvas_fits(width, height);
+        let into_empty = index == 0 && self.undo.is_empty() && !self.page_kept;
+        let opening = into_empty && chitrakar_doc::canvas_fits(width, height);
+        // A file larger than a page can be — a panorama as a PSB — opens
+        // on the largest page that can, in its own proportions, its
+        // layers taken down to fill it, and says so, as a picture that
+        // size does. It was placed on whatever page was there, at five
+        // per cent, and nothing said.
+        let taken_down = (into_empty && !opening)
+            .then(|| largest_page_like(width, height))
+            .flatten();
         let first = self.doc.peek_next_id();
         let mut cmds = Vec::new();
-        if opening {
+        if let Some((fw, fh)) = taken_down {
+            cmds.push(Command::ResizeCanvas {
+                width: fw,
+                height: fh,
+                dx: 0.0,
+                dy: 0.0,
+            });
+            let mut group = Node::group(name);
+            group.transform = Transform {
+                a: fw as f32 / width as f32,
+                d: fh as f32 / height as f32,
+                ..Default::default()
+            };
+            cmds.push(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(group),
+            });
+            cmds.extend(file.into_commands(&mut self.doc, first, 0, NodeId(first.0 + 1)));
+            self.import_notes.push(format!(
+                "it is {width}×{height}, larger than a page can be, so it opened on a page of {fw}×{fh} with its layers taken down to fill it; its pictures are kept at their full size"
+            ));
+        } else if opening {
             if (width, height) != (pw, ph) {
                 cmds.push(Command::ResizeCanvas {
                     width,
@@ -13360,7 +13451,7 @@ impl Session {
             });
             cmds.extend(file.into_commands(&mut self.doc, first, 0, NodeId(first.0 + 1)));
         }
-        let label = if opening {
+        let label = if opening || taken_down.is_some() {
             format!("Open {name}")
         } else {
             format!("Place {name}")
@@ -14535,6 +14626,48 @@ mod tests {
             ],
             &solid(8, 6, [0, 0, 0, 255]),
         )
+    }
+
+    /// A Photoshop file wider than a page can be — a panorama as a PSB —
+    /// opens on the largest page that can, its layers taken down to fill
+    /// it, and says so; it was placed on the page there was, at five per
+    /// cent, without a word.
+    #[test]
+    fn a_psd_wider_than_a_page_opens_taken_down() {
+        use chitrakar_codecs::psd::sample::{layer, write};
+        let (w, h) = (30_010usize, 4usize);
+        let px = [10u8, 200, 30, 255].repeat(w * h);
+        let bytes = write(
+            w as u32,
+            h as u32,
+            &[layer("Pano", [0, 0, h as i32, w as i32], px.clone())],
+            &px,
+        );
+        let mut s = Session::new(1280, 720, ColorMode::Rgb);
+        s.place_psd(&bytes, "pano.psb").unwrap();
+        let meta = &s.document().meta;
+        assert!(
+            meta.width <= chitrakar_doc::MAX_CANVAS_SIDE && meta.width > 29_000,
+            "{}",
+            meta.width
+        );
+        assert!(meta.height >= 3, "{}", meta.height);
+        assert!(
+            s.import_notes()
+                .iter()
+                .any(|n| n.contains("larger than a page")),
+            "{:?}",
+            s.import_notes()
+        );
+        assert_eq!(
+            s.history_labels().0.last().map(String::as_str),
+            Some("Open pano.psb")
+        );
+        let mid = s.color_at(meta.width as f32 / 2.0, 1.5).unwrap();
+        assert!(
+            mid[1] > 150 && mid[3] == 255,
+            "the panorama fills the page: {mid:?}"
+        );
     }
 
     /// A region that traces to nothing — a gradient lying off the page —
@@ -24906,9 +25039,19 @@ mod tests {
         })
         .unwrap();
         b.keep_style("Style 1", rect).unwrap();
+        b.apply(Command::SetName {
+            id: rect,
+            name: "Renamed".into(),
+        })
+        .unwrap();
+        b.apply(Command::SetVisible {
+            id: rect,
+            visible: false,
+        })
+        .unwrap();
         assert!(
             b.paste(None).is_ok(),
-            "locked and styled, it is the same layer"
+            "locked, styled, renamed and hidden, it is the same layer"
         );
     }
 
@@ -24985,6 +25128,28 @@ mod tests {
             c.document().node(stranger).unwrap().style,
             None,
             "a keeping undone and another kept"
+        );
+
+        // A style from a file older than identities has none (0), and is
+        // the same style kept again in place.
+        let mut d = Session::new(20, 20, ColorMode::Rgb);
+        let old = add_rect(&mut d, "old", 10.0, 10.0);
+        d.keep_style("S", old).unwrap();
+        let mut styles = d.document().styles().to_vec();
+        styles[0].id = 0;
+        d.apply(Command::SetStyles { styles }).unwrap();
+        d.copy_node(old).unwrap();
+        d.apply(Command::SetOpacity {
+            id: old,
+            opacity: 0.5,
+        })
+        .unwrap();
+        d.keep_style("S", old).unwrap();
+        let pasted = d.paste(None).unwrap()[0];
+        assert_eq!(
+            d.document().node(pasted).unwrap().style.as_deref(),
+            Some("S"),
+            "an old file's style kept again in place"
         );
     }
 
@@ -32959,6 +33124,97 @@ mod tests {
             "{:?}",
             f.items[0]
         );
+    }
+
+    /// A clipped adjustment over a faded base, read back from its PSD, is
+    /// the page: over a clear page beside another layer — where its picture
+    /// stood unclipped and a layer clipped above it was held to the picture,
+    /// covering the other layer — and over a solid layer, where the faded
+    /// base showed twice.
+    #[test]
+    fn a_clipped_adjustment_over_a_faded_base_comes_back_from_a_psd_as_the_page() {
+        let srgb = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let build = |ground: bool| {
+            let mut s = Session::new(40, 40, ColorMode::Rgb);
+            let root = s.document().root();
+            let put = |s: &mut Session, node: Box<Node>, x: f32, clipped: bool, opacity: f32| {
+                let index = s.document().children_of(root).unwrap().len();
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node,
+                })
+                .unwrap();
+                let id = *s.document().children_of(root).unwrap().last().unwrap();
+                s.apply(Command::SetTransform {
+                    id,
+                    transform: Transform::translation(x, 0.0),
+                })
+                .unwrap();
+                s.apply(Command::SetClipped { id, clipped }).unwrap();
+                s.apply(Command::SetOpacity { id, opacity }).unwrap();
+            };
+            if ground {
+                put(
+                    &mut s,
+                    rect_of("Ground", 40.0, 40.0, srgb(0.9, 0.5, 0.5)),
+                    0.0,
+                    false,
+                    1.0,
+                );
+            } else {
+                put(
+                    &mut s,
+                    rect_of("Green", 10.0, 40.0, srgb(0.0, 1.0, 0.0)),
+                    0.0,
+                    false,
+                    1.0,
+                );
+            }
+            put(
+                &mut s,
+                rect_of("Base", 20.0, 40.0, srgb(0.2, 0.4, 0.8)),
+                15.0,
+                false,
+                0.5,
+            );
+            put(
+                &mut s,
+                Box::new(Node::adjustment(
+                    "Invert",
+                    chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+                )),
+                0.0,
+                true,
+                1.0,
+            );
+            put(
+                &mut s,
+                rect_of("Blue", 40.0, 10.0, srgb(0.0, 0.0, 1.0)),
+                0.0,
+                true,
+                1.0,
+            );
+            s
+        };
+        for ground in [false, true] {
+            let s = build(ground);
+            let page = s.render().unwrap().to_srgb8();
+            let (bytes, _) = s.export_psd().unwrap();
+            let mut back = Session::new(40, 40, ColorMode::Rgb);
+            back.place_psd(&bytes, "clip.psd").unwrap();
+            let again = back.render().unwrap().to_srgb8();
+            for (x, y) in [(5, 25), (5, 5), (20, 5), (20, 25), (37, 25), (37, 5)] {
+                let at = (y * 40 + x) * 4;
+                let (a, b) = (&page[at..at + 4], &again[at..at + 4]);
+                assert!(
+                    a.iter()
+                        .zip(b)
+                        .all(|(p, q)| (*p as i32 - *q as i32).abs() <= 6),
+                    "ground {ground}, at ({x}, {y}): page {a:?}, file {b:?}"
+                );
+            }
+        }
     }
 
     /// A live copy of an adjustment goes into a PSD as what it does to

@@ -94,13 +94,16 @@ async function answer(req) {
     if (got.ok) await keepIt(cache, req, got.clone());
     return got;
   }
-  // The page itself, kept, answers if the network has not within a few
-  // seconds: a connection that stalled rather than failed showed nothing
-  // for minutes, where offline the kept page opened at once. The fetch
-  // goes on, and keeps what it brings for the next visit.
-  if (req.mode === "navigate") {
+  // What is kept answers if the network has not within a few seconds: a
+  // connection that stalled rather than failed showed nothing for
+  // minutes, where offline the kept page opened at once — and the page
+  // itself alone was answered so, and came back without its faces. The
+  // fetch goes on, and keeps what it brings for the next visit.
+  {
     const kept =
-      (await cache.match(req, { ignoreSearch: true })) ?? (await cache.match(new URL("./", self.location.href).href));
+      req.mode === "navigate"
+        ? ((await cache.match(req, { ignoreSearch: true })) ?? (await cache.match(new URL("./", self.location.href).href)))
+        : await cache.match(req);
     if (kept) {
       const fresh = fromNetwork(cache, req);
       fresh.catch(() => {});
@@ -112,7 +115,7 @@ async function answer(req) {
   return fromNetwork(cache, req);
 }
 
-/** How long the page waits on the network before the kept page answers. */
+/** How long a request waits on the network before its kept copy answers. */
 const PAGE_WAIT_MS = 4000;
 
 async function fromNetwork(cache, req) {

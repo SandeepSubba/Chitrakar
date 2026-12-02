@@ -153,10 +153,15 @@ const GLYPH_PIECES_MOST: u64 = 4096;
 /// in fifty bytes a glyph stopped the engine at its first letter, or
 /// held the page for minutes turning one letter to outlines. A glyph
 /// that is made of itself is refused too, and one made of more pieces
-/// than any letter is. Every face of a collection (.ttc) is asked, and a
-/// face that lists a table it needs twice is refused: the renderer and
-/// this could each have read a different one. A face with no `glyf`
-/// table (CFF outlines) has no composites to open out.
+/// than any letter is. A face that lists a table it needs twice is
+/// refused: the renderer and this could each have read a different one.
+/// A face of CFF outlines is asked the same of its subroutines
+/// (`cff_past_reason`).
+///
+/// Of a collection (.ttc), the face that is drawn: the first, which is
+/// the only one the renderer and the shaper read. Every face was asked,
+/// and four thousand faces over one shared table of 65,535 glyphs held
+/// the engine for thirteen seconds asking the same table again each time.
 pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
     let be32 = |at: usize| -> Option<usize> {
         bytes
@@ -164,8 +169,7 @@ pub fn composites_past_reason(bytes: &[u8]) -> Option<String> {
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
     };
     if bytes.starts_with(b"ttcf") {
-        let faces = be32(8)?.min(4096);
-        return (0..faces).find_map(|k| face_composites_past(bytes, be32(12 + k * 4)?));
+        return face_composites_past(bytes, be32(12)?);
     }
     face_composites_past(bytes, 0)
 }
@@ -201,6 +205,16 @@ fn face_composites_past(bytes: &[u8], dir: usize) -> Option<String> {
                 .flatten()
         })
     };
+    for (tag, cff2) in [(b"CFF ", false), (b"CFF2", true)] {
+        if let Some((at, len)) = find(tag) {
+            if let Some(why) = bytes
+                .get(at..at.checked_add(len)?)
+                .and_then(|table| cff_past_reason(table, cff2))
+            {
+                return Some(why);
+            }
+        }
+    }
     let (glyf, glyf_len) = find(b"glyf")?;
     let (loca, _) = find(b"loca")?;
     let (head, _) = find(b"head")?;
@@ -305,6 +319,395 @@ fn face_composites_past(bytes: &[u8], dir: usize) -> Option<String> {
                     }
                 },
             }
+        }
+    }
+    None
+}
+
+/// The most steps one glyph's charstring may take, its subroutines run
+/// out: a real face's most elaborate letter is a few thousand.
+const CHARSTRING_STEPS_MOST: u64 = 200_000;
+
+/// The most steps asking a whole face may take, every glyph together.
+const CFF_CHECK_STEPS_MOST: u64 = 50_000_000;
+
+/// How deep subroutines call one another before the outliner stops,
+/// as ttf-parser's does (its `STACK_LIMIT`).
+const CFF_NESTING_MOST: u8 = 10;
+
+/// Why a CFF or CFF2 table's glyphs are past drawing, if they are: a
+/// glyph whose subroutines each call the next twenty times, eight deep,
+/// is twenty to the eighth steps — a face of a thousand bytes held the
+/// engine for twenty seconds drawing its first letter, and another took
+/// a gigabyte. The outliner limits how deep calls go, not how many there
+/// are, so they are counted here: each subroutine's steps worked out
+/// once for the state it is called in, and a glyph past
+/// `CHARSTRING_STEPS_MOST` refused. A subroutine is named by the number
+/// pushed just before the call; the outliner reads no arithmetic, so it
+/// can be named no other way. What cannot be read is passed over: the
+/// outliner refuses it too, and draws nothing.
+fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
+    let be16 = |at: usize| -> Option<usize> {
+        t.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    let be32 = |at: usize| -> Option<usize> {
+        t.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    // An INDEX: its entries' spans, and where it ends.
+    let index = |at: usize, wide: bool| -> Option<(Vec<(usize, usize)>, usize)> {
+        let (count, mut p) = if wide {
+            (be32(at)?, at + 4)
+        } else {
+            (be16(at)?, at + 2)
+        };
+        if count == 0 {
+            return Some((Vec::new(), p));
+        }
+        let size = *t.get(p)? as usize;
+        p += 1;
+        if !(1..=4).contains(&size) || (count + 1).checked_mul(size)? > t.len().saturating_sub(p) {
+            return None;
+        }
+        let offset = |i: usize| -> Option<usize> {
+            let s = p + i * size;
+            Some(
+                t.get(s..s + size)?
+                    .iter()
+                    .fold(0usize, |a, &x| a << 8 | x as usize),
+            )
+        };
+        let data = p + (count + 1) * size - 1;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let (a, b) = (data + offset(i)?, data + offset(i + 1)?);
+            if a > b || b > t.len() {
+                return None;
+            }
+            out.push((a, b));
+        }
+        Some((out, data + offset(count)?))
+    };
+    // A DICT: each operator with the numbers before it.
+    let dict = |d: &[u8]| -> Vec<(u16, Vec<f64>)> {
+        let (mut out, mut nums, mut i) = (Vec::new(), Vec::new(), 0usize);
+        while i < d.len() {
+            let b = d[i];
+            match b {
+                0..=27 => {
+                    let op = if b == 12 {
+                        i += 1;
+                        1200 + d.get(i).copied().unwrap_or(0) as u16
+                    } else {
+                        b as u16
+                    };
+                    i += 1;
+                    out.push((op, std::mem::take(&mut nums)));
+                }
+                28 => {
+                    let v = d
+                        .get(i + 1..i + 3)
+                        .map_or(0, |x| i16::from_be_bytes([x[0], x[1]]));
+                    nums.push(v as f64);
+                    i += 3;
+                }
+                29 => {
+                    let v = d
+                        .get(i + 1..i + 5)
+                        .map_or(0, |x| i32::from_be_bytes([x[0], x[1], x[2], x[3]]));
+                    nums.push(v as f64);
+                    i += 5;
+                }
+                30 => {
+                    i += 1;
+                    while i < d.len() && d[i] & 0x0f != 0x0f && d[i] >> 4 != 0x0f {
+                        i += 1;
+                    }
+                    i += 1;
+                    nums.push(0.0);
+                }
+                32..=246 => {
+                    nums.push(b as f64 - 139.0);
+                    i += 1;
+                }
+                247..=250 => {
+                    nums.push(
+                        ((b as f64 - 247.0) * 256.0)
+                            + d.get(i + 1).copied().unwrap_or(0) as f64
+                            + 108.0,
+                    );
+                    i += 2;
+                }
+                251..=254 => {
+                    nums.push(
+                        -((b as f64 - 251.0) * 256.0)
+                            - d.get(i + 1).copied().unwrap_or(0) as f64
+                            - 108.0,
+                    );
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    };
+    let get = |d: &[(u16, Vec<f64>)], op: u16| -> Option<Vec<f64>> {
+        d.iter().find(|(o, _)| *o == op).map(|(_, n)| n.clone())
+    };
+    let at = |v: f64| -> Option<usize> { (v >= 0.0 && v.is_finite()).then_some(v as usize) };
+    // The top DICT, and the global subroutines after it.
+    let hdr = *t.get(2)? as usize;
+    let (top, gsubrs) = if cff2 {
+        let len = be16(3)?;
+        let top = dict(t.get(hdr..hdr.checked_add(len)?)?);
+        (top, index(hdr + len, true)?.0)
+    } else {
+        let (_, names_end) = index(hdr, false)?;
+        let (tops, tops_end) = index(names_end, false)?;
+        let (_, strings_end) = index(tops_end, false)?;
+        let &(a, b) = tops.first()?;
+        (dict(&t[a..b]), index(strings_end, false)?.0)
+    };
+    let charstrings = index(at(*get(&top, 17)?.last()?)?, cff2)?.0;
+    // A private DICT's own subroutines.
+    let locals_of = |sizes: &[f64]| -> Vec<(usize, usize)> {
+        let (Some(&size), Some(&off)) = (sizes.first(), sizes.get(1)) else {
+            return Vec::new();
+        };
+        let (Some(size), Some(off)) = (at(size), at(off)) else {
+            return Vec::new();
+        };
+        let Some(private) = off.checked_add(size).and_then(|end| t.get(off..end)) else {
+            return Vec::new();
+        };
+        get(&dict(private), 19)
+            .and_then(|n| n.last().copied())
+            .and_then(at)
+            .and_then(|rel| index(off + rel, cff2))
+            .map(|(subrs, _)| subrs)
+            .unwrap_or_default()
+    };
+    // One set of local subroutines, or one for each font DICT of a CID
+    // face, with which glyph reads which.
+    let mut sets: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut set_of_glyph: Option<Vec<u16>> = None;
+    if let Some(fd_array) = get(&top, 1236).and_then(|n| n.last().copied()).and_then(at) {
+        for (a, b) in index(fd_array, cff2)?.0 {
+            let fd = dict(&t[a..b]);
+            sets.push(get(&fd, 18).map(|n| locals_of(&n)).unwrap_or_default());
+        }
+        if let Some(sel) = get(&top, 1237).and_then(|n| n.last().copied()).and_then(at) {
+            let n = charstrings.len();
+            let mut fds = vec![0u16; n];
+            match *t.get(sel)? {
+                0 => {
+                    for (g, fd) in fds.iter_mut().enumerate() {
+                        *fd = *t.get(sel + 1 + g)? as u16;
+                    }
+                }
+                3 => {
+                    let ranges = be16(sel + 1)?;
+                    for r in 0..ranges {
+                        let first = be16(sel + 3 + r * 3)?;
+                        let fd = *t.get(sel + 5 + r * 3)? as u16;
+                        let end = be16(sel + 6 + r * 3)?.min(n);
+                        for f in fds.iter_mut().take(end).skip(first) {
+                            *f = fd;
+                        }
+                    }
+                }
+                4 => {
+                    let ranges = be32(sel + 1)?;
+                    for r in 0..ranges.min(t.len() / 6) {
+                        let first = be32(sel + 5 + r * 6)?;
+                        let fd = be16(sel + 9 + r * 6)? as u16;
+                        let end = be32(sel + 11 + r * 6)?.min(n);
+                        for f in fds.iter_mut().take(end).skip(first) {
+                            *f = fd;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            set_of_glyph = Some(fds);
+        }
+    } else {
+        sets.push(get(&top, 18).map(|n| locals_of(&n)).unwrap_or_default());
+    }
+    let bias = |n: usize| -> i64 {
+        if n < 1240 {
+            107
+        } else if n < 33900 {
+            1131
+        } else {
+            32768
+        }
+    };
+    // What running a charstring comes to: its steps, the stems after it,
+    // how many numbers it leaves, and whether it ended the glyph. Worked
+    // out once per subroutine for each state it is called in.
+    #[derive(Clone, Copy)]
+    struct Ran {
+        steps: u64,
+        stems: u32,
+        stack: u8,
+        ended: bool,
+    }
+    struct Walk<'a> {
+        t: &'a [u8],
+        gsubrs: &'a [(usize, usize)],
+        memo: std::collections::HashMap<(u32, u32, u8, u32, u8), Ran>,
+        spent: u64,
+    }
+    impl Walk<'_> {
+        #[allow(clippy::too_many_arguments)]
+        fn run(
+            &mut self,
+            (a, b): (usize, usize),
+            locals: &[(usize, usize)],
+            set: u32,
+            depth: u8,
+            mut stems: u32,
+            stack: u8,
+            bias: &dyn Fn(usize) -> i64,
+        ) -> Ran {
+            let t = self.t;
+            let (mut steps, mut stack, mut last, mut i) = (0u64, stack as usize, None::<f64>, a);
+            while i < b {
+                steps += 1;
+                self.spent += 1;
+                if steps > CHARSTRING_STEPS_MOST || self.spent > CFF_CHECK_STEPS_MOST {
+                    break;
+                }
+                let op = t[i];
+                let mut push = |v: f64, n: usize, i: &mut usize| {
+                    last = Some(v);
+                    stack = (stack + 1).min(48);
+                    *i += n;
+                };
+                match op {
+                    28 => {
+                        let v = t
+                            .get(i + 1..i + 3)
+                            .map_or(0, |x| i16::from_be_bytes([x[0], x[1]]));
+                        push(v as f64, 3, &mut i);
+                    }
+                    32..=246 => push(op as f64 - 139.0, 1, &mut i),
+                    247..=250 => {
+                        let v = (op as f64 - 247.0) * 256.0
+                            + t.get(i + 1).copied().unwrap_or(0) as f64
+                            + 108.0;
+                        push(v, 2, &mut i);
+                    }
+                    251..=254 => {
+                        let v = -(op as f64 - 251.0) * 256.0
+                            - t.get(i + 1).copied().unwrap_or(0) as f64
+                            - 108.0;
+                        push(v, 2, &mut i);
+                    }
+                    255 => {
+                        let v = t
+                            .get(i + 1..i + 5)
+                            .map_or(0, |x| i32::from_be_bytes([x[0], x[1], x[2], x[3]]));
+                        push(v as f64 / 65536.0, 5, &mut i);
+                    }
+                    1 | 3 | 18 | 23 => {
+                        stems = stems.saturating_add((stack / 2) as u32);
+                        stack = 0;
+                        i += 1;
+                    }
+                    19 | 20 => {
+                        stems = stems.saturating_add((stack / 2) as u32);
+                        stack = 0;
+                        i += 1 + (stems as usize).div_ceil(8);
+                    }
+                    10 | 29 => {
+                        let (subrs, called_set) = if op == 10 {
+                            (locals, set + 1)
+                        } else {
+                            (self.gsubrs, 0)
+                        };
+                        let Some(n) = last.take() else { break };
+                        let k = n as i64 + bias(subrs.len());
+                        if depth >= CFF_NESTING_MOST || k < 0 || k as usize >= subrs.len() {
+                            break;
+                        }
+                        stack = stack.saturating_sub(1);
+                        let key = (called_set, k as u32, depth + 1, stems, stack as u8);
+                        let ran = match self.memo.get(&key) {
+                            Some(r) => *r,
+                            None => {
+                                let r = self.run(
+                                    subrs[k as usize],
+                                    locals,
+                                    set,
+                                    depth + 1,
+                                    stems,
+                                    stack as u8,
+                                    bias,
+                                );
+                                self.memo.insert(key, r);
+                                r
+                            }
+                        };
+                        steps = steps.saturating_add(ran.steps);
+                        stems = ran.stems;
+                        stack = ran.stack as usize;
+                        if ran.ended {
+                            return Ran {
+                                steps,
+                                stems,
+                                stack: stack as u8,
+                                ended: true,
+                            };
+                        }
+                        i += 1;
+                    }
+                    11 => break,
+                    14 => {
+                        return Ran {
+                            steps,
+                            stems,
+                            stack: stack as u8,
+                            ended: true,
+                        }
+                    }
+                    12 => {
+                        stack = 0;
+                        i += 2;
+                    }
+                    _ => {
+                        stack = 0;
+                        i += 1;
+                    }
+                }
+            }
+            Ran {
+                steps,
+                stems,
+                stack: stack as u8,
+                ended: false,
+            }
+        }
+    }
+    let mut walk = Walk {
+        t,
+        gsubrs: &gsubrs,
+        memo: std::collections::HashMap::new(),
+        spent: 0,
+    };
+    let none: Vec<(usize, usize)> = Vec::new();
+    for (g, &cs) in charstrings.iter().enumerate() {
+        let set = set_of_glyph
+            .as_ref()
+            .map_or(0, |f| f.get(g).copied().unwrap_or(0) as usize);
+        let locals = sets.get(set).unwrap_or(&none);
+        let ran = walk.run(cs, locals, set as u32 * 0x10000, 0, 0, 0, &bias);
+        if ran.steps > CHARSTRING_STEPS_MOST || walk.spent > CFF_CHECK_STEPS_MOST {
+            return Some(
+                "a glyph in this face runs its subroutines past what is drawn".to_string(),
+            );
         }
     }
     None
@@ -4622,6 +5025,34 @@ mod tests {
 #[cfg(test)]
 mod composite_bombs {
     use super::*;
+
+    /// A CFF face whose letter is a chain of subroutines each calling the
+    /// next twenty times, eight deep — 928 bytes, made for this — held the
+    /// engine twenty seconds drawing it; it is refused at once. The same
+    /// chain four deep, four times each, is a letter like any other.
+    #[test]
+    fn a_cff_face_whose_subroutines_fan_out_is_refused() {
+        let decode = |s: &str| -> Vec<u8> {
+            let table: Vec<u8> =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_vec();
+            let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+            for c in s.bytes().filter(|c| *c != b'=') {
+                acc = acc << 6 | table.iter().position(|t| *t == c).unwrap() as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((acc >> bits) as u8);
+                }
+            }
+            out
+        };
+        let bomb = decode("T1RUTwAJAIAAAwAQQ0ZGIOG1WpIAAAIUAAABgU9TLzJBOEF6AAABAAAAAGBjbWFwAAwAlQAAAcAAAAA0aGVhZC2AhmoAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AfQAAAAAA5gAAAAIbWF4cAADUAAAAAD4AAAABm5hbWVBJYSgAAABYAAAAGBwb3N0AAMAAAAAAfQAAAAgAAEAAAABAAC5Y/CkXw889QADA+gAAAAA5zUixQAAAADnNSLFAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAMAAAADAfQBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAcAAAABAAAAAAACAAcABwADAAEECQABAA4ADgADAAEECQACAA4AHENmZkJvbWJSZWd1bGFyAEMAZgBmAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQv//AAAAQf///8AAAQAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEABAIAAQEBBUJvbWIAAQEBDvgbAvfxD4v4FRL39REAAQEBBUJvbWIACAIAAQAqAFMAfAClAM4A9wEgASEhHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdCyIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHQskHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdCyUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHQsnHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdCwsBACIBAAMBAQQMGviIDviI7+8VIB0O+Ijv7xX3XIsFi/dcBQ4AAAAB9AAAAAAAAA==");
+        let started = std::time::Instant::now();
+        let why = super::composites_past_reason(&bomb).expect("refused");
+        assert!(why.contains("subroutines"), "{why}");
+        assert!(started.elapsed().as_millis() < 500, "and at once");
+        assert!(super::composites_past_reason(&decode("T1RUTwAJAIAAAwAQQ0ZGIDeCoAkAAAIUAAAAdE9TLzJBOEF6AAABAAAAAGBjbWFwAAwAlQAAAcAAAAA0aGVhZC2Af5gAAACcAAAANmhoZWEDIf86AAAA1AAAACRobXR4AfQAAAAAAogAAAAIbWF4cAADUAAAAAD4AAAABm5hbWVBJYSgAAABYAAAAGBwb3N0AAMAAAAAAfQAAAAgAAEAAAABAAANyXV3Xw889QADA+gAAAAA5zUfXAAAAADnNR9cAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAFAAAAMAAAADAfQBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAQANgABAAAAAAABAAcAAAABAAAAAAACAAcABwADAAEECQABAA4ADgADAAEECQACAA4AHENmZkJvbWJSZWd1bGFyAEMAZgBmAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQv//AAAAQf///8AAAQAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEABAEAAQEBBUJvbWIAAQEBDPgbAtsPi/cIEt8RAAEBAQVCb21iAAQBAQoTHCMhHSEdIR0hHQsiHSIdIh0iHQsjHSMdIx0jHQuMiwWLjAULAQAiAQADAQEEDBr4iA74iO/vFSAdDviI7+8V91yLBYv3XAUOAfQAAAAAAAA=")).is_none(), "a modest chain is a letter");
+    }
 
     /// A face past what a saved file brings back is not added.
     #[test]

@@ -6413,6 +6413,27 @@ pub fn dashed_rings(
         return Vec::new();
     }
     let mut out = Vec::new();
+    // A point on top of the one before it gives the stroke a turn of no
+    // direction to join, and a mitre at it stood out as a spike: a pill or
+    // a circle drawn as a rounded rect (rx half its side) comes in from an
+    // SVG with sides of no length, and a dashed one had a spike into its
+    // ring where its dashes came round to its start.
+    // A dash of no length is a dot, and keeps its two points.
+    let settled = |run: Vec<[f32; 2]>| -> Vec<[f32; 2]> {
+        let mut out: Vec<[f32; 2]> = Vec::with_capacity(run.len());
+        for p in run {
+            if out
+                .last()
+                .is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-3)
+            {
+                out.push(p);
+            }
+        }
+        if out.len() == 1 {
+            out.push(out[0]);
+        }
+        out
+    };
     for (points, closed) in rings {
         if points.len() < 2 {
             continue;
@@ -6440,7 +6461,7 @@ pub fn dashed_rings(
                 if on {
                     run.push(p);
                     if run.len() >= 2 {
-                        out.push(std::mem::take(&mut run));
+                        out.push(settled(std::mem::take(&mut run)));
                     } else {
                         run.clear();
                     }
@@ -6457,7 +6478,7 @@ pub fn dashed_rings(
             }
         }
         if on && run.len() >= 2 {
-            out.push(run);
+            out.push(settled(run));
         }
     }
     out

@@ -177,7 +177,11 @@ The crash-recovery draft lives in IndexedDB in pieces: `current` is the
 document without its pictures and originals (`save_skeleton`), written a
 breath after each edit; each picture's PNG and each original is a
 `part:<name>` record written once; `parts` lists what `current` needs, and
-`restore_part` puts them back on Restore (smoke 10). A picture's PNG is
+`restore_part` puts them back on Restore (smoke 10). The database is
+opened once and kept open, and as the page is hidden or left the
+skeleton is written in one transaction committed there and then
+(`putDraftAtOnce`) when every part it lists is already on disk — a slow
+phone's page was gone before a fresh open finished. A picture's PNG is
 made once per session (`WrittenPictures`) for drafts and Save alike.
 Each tab keeps its own draft in a slot it holds a Web Lock on
 (`claimDraftSlot`: slot 0 is those plain keys, slot n the same with
