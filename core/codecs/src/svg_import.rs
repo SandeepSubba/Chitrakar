@@ -820,6 +820,38 @@ fn data_urls(text: &str) -> Vec<(std::ops::Range<usize>, &str, &str)> {
 /// past anything a drawing holds — and this editor's own SVGs carry
 /// their fonts that way, so one in three with bold words in it was
 /// refused when opened again.
+/// `text` with what each `url(…)` names left out — `url()` in its
+/// place — since an address or an id is a name, whatever digits are in
+/// it.
+fn names_out(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.to_ascii_lowercase().find("url(") {
+        out.push_str(&rest[..at + 4]);
+        let inside = &rest[at + 4..];
+        let trimmed = inside.trim_start();
+        let quote = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'');
+        let from = inside.len() - trimmed.len();
+        let close = match quote {
+            Some(q) => trimmed[1..]
+                .find(q)
+                .and_then(|e| trimmed[1 + e..].find(')').map(|c| from + 1 + e + c)),
+            None => inside.find(')'),
+        };
+        // Only an address: a "url(" in a comment and a ")" in another
+        // hold rules between them, which are read as ever.
+        let address = close.is_some_and(|c| {
+            quote.is_some() || !inside[..c].contains(|ch: char| "{};*".contains(ch))
+        });
+        match close {
+            Some(c) if address => rest = &inside[c..],
+            _ => rest = inside,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn without_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut kept = 0;
@@ -1536,7 +1568,12 @@ fn past_reason(data: &[u8]) -> Option<String> {
             let found = if pathlike {
                 path_numbers(a.value()).find(|x| !x.is_finite() || x.abs() > SVG_NUMBER_MOST)
             } else {
-                numbers_in(a.value()).find(|x| !x.is_finite() || x.abs() > SVG_NUMBER_MOST)
+                // What is inside `url(…)` is a name, not numbers: an id
+                // written as a UUID, "#g-ab12-345678901234", was refused
+                // as minus three hundred billion.
+                let named = names_out(a.value());
+                let past = numbers_in(&named).find(|x| !x.is_finite() || x.abs() > SVG_NUMBER_MOST);
+                past
             };
             if let Some(x) = found {
                 return Some(format!(
@@ -1548,7 +1585,7 @@ fn past_reason(data: &[u8]) -> Option<String> {
             let sheet: String = node
                 .descendants()
                 .filter_map(|n| n.text())
-                .map(without_urls)
+                .map(|t| names_out(&without_urls(t)))
                 .collect();
             let past = numbers_in(&sheet).find(|x| !x.is_finite() || x.abs() > SVG_NUMBER_MOST);
             if let Some(x) = past {
@@ -1640,10 +1677,12 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
                 || ((b[i] == b'-' || b[i] == b'+')
                     && b.get(i + 1)
                         .is_some_and(|c| c.is_ascii_digit() || *c == b'.'));
-            // A sign straight after a digit begins another number.
+            // A sign straight after a digit begins another number, and
+            // so does a second point: "1.5.5e20" is 1.5 and .5e20, as SVG
+            // reads it, where read whole it was no number and passed.
             let stands = i == 0
                 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'#' || b[i - 1] == b'_')
-                || ((b[i] == b'-' || b[i] == b'+') && b[i - 1].is_ascii_digit());
+                || ((b[i] == b'-' || b[i] == b'+' || b[i] == b'.') && b[i - 1].is_ascii_digit());
             if !(starts && stands) {
                 // A number run on from a letter (a path's "M10.12", a
                 // name's "a1") is passed over whole: stepped through a
@@ -1664,8 +1703,14 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
             if b[i] == b'-' || b[i] == b'+' {
                 i += 1;
             }
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
+            }
+            if i < b.len() && b[i] == b'.' {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
             }
             if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
                 let mut j = i + 1;
@@ -1679,17 +1724,38 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
                     i = j;
                 }
             }
-            // A run of hex digits after this is a colour or a name, not
-            // a number with something after it.
+            // A run of hex digits after this, to the end of the word, is
+            // a colour or a name, not a number with something after it.
+            // ("99999999999cm" is a number in centimetres: its "c" was
+            // taken for the end of a colour.)
             if i < b.len() && b[i].is_ascii_alphanumeric() && !matches!(b[i], b'e' | b'E') {
                 let hexish = b[i..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
-                if hexish > 0 && text[s..i].chars().all(|c| c.is_ascii_hexdigit()) {
+                let whole = !b
+                    .get(i + hexish)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+                if hexish > 0 && whole && text[s..i].chars().all(|c| c.is_ascii_hexdigit()) {
                     i += hexish;
                     continue;
                 }
             }
             if let Ok(x) = text[s..i].parse::<f64>() {
-                return Some(x);
+                // In the unit it is written in, as pixels: a spacing of
+                // ten billion centimetres is nearer four hundred billion.
+                let unit = |u: &[u8]| b[i..].len() >= 2 && b[i..i + 2].eq_ignore_ascii_case(u);
+                let per = if unit(b"cm") {
+                    96.0 / 2.54
+                } else if unit(b"mm") {
+                    96.0 / 25.4
+                } else if unit(b"in") {
+                    96.0
+                } else if unit(b"pc") {
+                    16.0
+                } else if unit(b"pt") {
+                    96.0 / 72.0
+                } else {
+                    1.0
+                };
+                return Some(x * per);
             }
         }
         None
@@ -7777,6 +7843,10 @@ mod tests {
             ("d", "M0,0C1e20,0 1,1 2,2"),
             ("d", "M0,0L1.5.5e20,3"),
             ("transform", "translate(5-1e30)"),
+            // And outside path data: in a style, a list, in a unit.
+            ("style", "transform:scale(1.5.5e20)"),
+            ("stroke-width", "1.5.5e20"),
+            ("stroke-width", "99999999999cm"),
         ] {
             let path = if attr == "d" {
                 format!("<path d='{value}' stroke='black'/>")
@@ -7797,6 +7867,14 @@ mod tests {
         assert_eq!(
             path_numbers("M10.5-3.25.5e2L1e1,2").collect::<Vec<_>>(),
             vec![10.5, -3.25, 0.5e2, 10.0, 2.0]
+        );
+        // What a `url(…)` names is a name: an id written as a UUID is
+        // no number, and the file comes in.
+        let named = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs><linearGradient id='g-ab12-345678901234'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient></defs><rect width='50' height='50' fill='url(#g-ab12-345678901234)' style='fill:url(\"#g-ab12-345678901234\")'/></svg>";
+        assert!(import_svg(named.as_bytes()).is_ok());
+        assert_eq!(
+            numbers_in("1.5.5e2 2cm #1e3cm0").collect::<Vec<_>>(),
+            vec![1.5, 0.5e2, 2.0 * 96.0 / 2.54]
         );
     }
 

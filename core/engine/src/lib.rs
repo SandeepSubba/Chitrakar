@@ -8039,8 +8039,13 @@ impl Session {
             .then(|| chitrakar_render::boolean::combine_or_nudge(&want, &have, op))
             .flatten()
             .filter(|rings| chitrakar_render::boolean::agrees(&want, &have, rings, op));
+        // What is thinner than a tenth of a pixel all along is no part of
+        // the answer: two edges that met, or a curve flattened twice a
+        // little differently, taken one from the other. Kept, it was a
+        // hairline the ants ran round, a stroke drew specks along and
+        // Crop counted in its box.
         let combined = match traced {
-            Some(rings) => rings,
+            Some(rings) => chitrakar_render::boolean::without_slivers(rings, 0.1),
             // The page's pixels always can be combined, and traced back.
             None => self.combined_by_pixels(&current, &fresh, op),
         };
@@ -8544,9 +8549,17 @@ impl Session {
             x1: w,
             y1: h,
         };
+        // Read sharp: the softness goes back on after, once. Read soft,
+        // a feather of 25 on a box of 50 was traced where it was half
+        // covered — corners cut away, or nothing at all, which was said
+        // as shrinking too far.
+        let sharp = chitrakar_doc::Mask {
+            feather: 0.0,
+            ..region.clone()
+        };
         let cover = chitrakar_render::mask_plane_over(
             &self.doc,
-            &region,
+            &sharp,
             Transform::default(),
             clip,
             (w, h),
@@ -8580,10 +8593,36 @@ impl Session {
         let Some(mut selection) = self.doc.selection().cloned() else {
             return Ok(false);
         };
+        // The whole page turned inside out is nothing picked, and is
+        // said so: kept as a region of nothing, the ants still ran round
+        // the page, and Fill, Stroke and Crop each went on to make an
+        // empty layer of it.
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let whole = !selection.invert
+            && matches!(self.region_rings(&selection).as_deref(), Ok([ring]) if {
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for p in ring {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+                const NEAR: f32 = 1e-3;
+                x0 <= NEAR
+                    && y0 <= NEAR
+                    && x1 >= w - NEAR
+                    && y1 >= h - NEAR
+                    && ring.iter().all(|p| {
+                        (p[0] - x0).abs() <= NEAR
+                            || (p[0] - x1).abs() <= NEAR
+                            || (p[1] - y0).abs() <= NEAR
+                            || (p[1] - y1).abs() <= NEAR
+                    })
+            });
         selection.invert = !selection.invert;
         self.apply_labeled(
             Command::SetSelection {
-                selection: Some(Box::new(selection)),
+                selection: (!whole).then(|| Box::new(selection)),
             },
             Some("Inverse selection".into()),
         )?;
@@ -10847,8 +10886,17 @@ impl Session {
                 // them, its width and its path stay its own.
                 chitrakar_doc::NodeKind::Text(spec) if paints || style.text.is_some() => {
                     let mut set = spec.clone();
-                    if let (true, Some(fill)) = (paints, &style.fill) {
-                        set.fill = fill.clone();
+                    // Text has no gradient to wear: what it takes off a
+                    // shape painted with one is the gradient's first
+                    // colour — one the shape shows — and not the flat
+                    // fill the gradient hides, which the panel does not
+                    // even offer while a gradient is on.
+                    let shown = match &style.gradient {
+                        Some(g) => g.stops().first().map(|s| s.color.clone()),
+                        None => style.fill.clone(),
+                    };
+                    if let (true, Some(fill)) = (paints, shown) {
+                        set.fill = fill;
                     }
                     if let Some(look) = &style.text {
                         look.give(&mut set);
@@ -11112,7 +11160,18 @@ impl Session {
         // effects to that layer, which draws the same: what an "Only on"
         // wrapper is once its adjustment has gone, and it could not be
         // dissolved for carrying its layer's shadow.
-        let hand_effects = !self.doc.node(id)?.effects.is_empty()
+        let effects = &self.doc.node(id)?.effects;
+        // An outline and a bevel are drawn round where the layer is solid,
+        // so they are not the same round a faded layer as round the group
+        // that holds it whole: given to a layer at 40%, an outline drew
+        // round the faint layer, and a bevel lit it, otherwise.
+        let edged = effects.iter().any(|e| {
+            matches!(
+                e,
+                chitrakar_doc::Effect::Outline { .. } | chitrakar_doc::Effect::Bevel { .. }
+            )
+        });
+        let hand_effects = !effects.is_empty()
             && children.len() == 1
             && self.doc.node(children[0]).is_ok_and(|c| {
                 // Blended, the layer's own shadow would come down by its
@@ -11120,6 +11179,7 @@ impl Session {
                 // black over its shadow.
                 c.effects.is_empty()
                     && c.blend == chitrakar_doc::BlendMode::Normal
+                    && (c.opacity >= 1.0 || !edged)
                     && !matches!(c.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
             });
         {
@@ -21532,6 +21592,47 @@ mod tests {
             alone.iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 1),
             "and the page is as it was"
         );
+
+        // A group's outline round a faded layer is not that layer's own
+        // outline: the group keeps it, where ungrouped the page changed.
+        let mut s = Session::new(80, 80, ColorMode::Rgb);
+        let faded = add_rect(&mut s, "faded", 30.0, 30.0);
+        s.apply(Command::SetOpacity {
+            id: faded,
+            opacity: 0.4,
+        })
+        .unwrap();
+        let group = s.group_nodes(&[faded], "g").unwrap();
+        s.apply(Command::SetEffects {
+            id: group,
+            effects: vec![chitrakar_doc::Effect::Outline {
+                width: 4.0,
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        assert!(
+            s.ungroup_node(group).is_err(),
+            "an outline round a faded layer"
+        );
+        s.apply(Command::SetOpacity {
+            id: faded,
+            opacity: 1.0,
+        })
+        .unwrap();
+        let whole = s.render().unwrap().to_srgb8();
+        s.ungroup_node(group).unwrap();
+        assert_eq!(
+            s.render().unwrap().to_srgb8(),
+            whole,
+            "round a whole one, handed down"
+        );
     }
 
     #[test]
@@ -28442,6 +28543,40 @@ mod tests {
             painted.size == 12.0 && !painted.bold,
             "the type is left as it was"
         );
+        // A look off a shape painted with a gradient gives text the
+        // gradient's first colour, which the shape shows — not the flat
+        // fill under it, which nothing shows.
+        let first = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.8,
+            b: 0.3,
+            a: 1.0,
+        };
+        let mut look: chitrakar_doc::Look = serde_json::from_str(&shape_look).unwrap();
+        look.gradient = Some(chitrakar_doc::Gradient::Linear {
+            from: [0.0, 0.5],
+            to: [1.0, 0.5],
+            stops: vec![
+                chitrakar_doc::GradientStop {
+                    offset: 0.0,
+                    color: first.clone(),
+                },
+                chitrakar_doc::GradientStop {
+                    offset: 1.0,
+                    color: ink.clone(),
+                },
+            ],
+            spread: Default::default(),
+        });
+        assert_ne!(
+            look.fill,
+            Some(first.clone()),
+            "the flat fill is another colour"
+        );
+        s.paste_style(&serde_json::to_string(&look).unwrap(), &[b])
+            .unwrap();
+        assert_eq!(text_of(&s, b).fill, first, "the colour the shape shows");
+
         // And a look written before looks carried type reads as one that
         // says nothing about it.
         let old: chitrakar_doc::Look = serde_json::from_str(
@@ -31510,6 +31645,81 @@ mod tests {
     }
 
     #[test]
+    fn taking_a_region_away_leaves_no_hairlines() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            (
+                VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+                Transform::translation(x, y),
+            )
+        };
+        // A box from the middle to the corner, then its right half taken
+        // away: the two share their top edge, and the answer used to keep
+        // a spike along it a five-hundredth of a pixel thick, out to the
+        // old right edge — which Crop counted.
+        let mut session = Session::new(400, 300, ColorMode::Rgb);
+        let (shape, at) = rect(200.0, 150.0, 200.0, 150.0);
+        session.pick_region(shape, at, "replace").unwrap();
+        let (shape, at) = rect(300.0, 150.0, 100.0, 150.0);
+        session.pick_region(shape, at, "subtract").unwrap();
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        let left = session.selection_bounds().unwrap();
+        assert!(
+            near(left, [200.0, 150.0, 300.0, 300.0]),
+            "the left half alone: {left:?}"
+        );
+        // An ellipse, the same ellipse added, and it taken away: nothing
+        // is left, where a crescent of what the two flattenings did not
+        // share used to be.
+        let ellipse = (
+            VectorShape::Ellipse { rx: 90.0, ry: 60.0 },
+            Transform::translation(200.0, 150.0),
+        );
+        session
+            .pick_region(ellipse.0.clone(), ellipse.1, "replace")
+            .unwrap();
+        session
+            .pick_region(ellipse.0.clone(), ellipse.1, "union")
+            .unwrap();
+        session
+            .pick_region(ellipse.0.clone(), ellipse.1, "subtract")
+            .unwrap();
+        assert!(
+            session.selection_bounds().is_none(),
+            "nothing is picked: {:?}",
+            session.selection_bounds()
+        );
+        // Pieces a pixel long and a five-hundredth of one thick, apart
+        // from the ring they came off, are dropped; so is a spike fused
+        // to a ring; a ring a pixel thick is kept.
+        let sliver = vec![
+            [333.0, 200.0],
+            [334.0, 200.0],
+            [334.0, 200.002],
+            [333.0, 200.002],
+        ];
+        let spiked = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 0.002],
+            [10.0, 0.002],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        let thin = vec![[300.0, 0.0], [400.0, 0.0], [400.0, 1.0], [300.0, 1.0]];
+        let kept =
+            chitrakar_render::boolean::without_slivers(vec![sliver, spiked, thin.clone()], 0.1);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let right = kept[0].iter().map(|p| p[0]).fold(f32::MIN, f32::max);
+        assert!(right <= 10.0 + 1e-3, "the spike is cut off: {:?}", kept[0]);
+        assert_eq!(kept[1], thin);
+    }
+
+    #[test]
     fn a_wash_says_what_the_ants_cannot() {
         // The ants draw an inverted region the same way round as an
         // upright one, and a softened edge not at all. The wash is the
@@ -31576,7 +31786,6 @@ mod tests {
         // size is not a cost anyone asked for to see what is picked.
         let mut big = Session::new(4000, 3000, ColorMode::Rgb);
         big.pick_all().unwrap();
-        big.pick_inverse().unwrap();
         let (bw, bh, _) = read(&big);
         assert!(
             bw <= 1024 && bh <= 1024 && bw > 512,
@@ -32275,6 +32484,42 @@ mod tests {
         assert!(
             !session.selection_covers(60.0, 40.0),
             "without closing it over"
+        );
+
+        // A soft region is grown from its edge, not from where its
+        // softness is half spent: a box of 50 feathered by 25 grown by 2
+        // is a box of 54, corners and all, where it used to be refused
+        // as shrunk to nothing.
+        let mut session = Session::new(200, 200, ColorMode::Rgb);
+        session
+            .pick_region(
+                VectorShape::Rect {
+                    width: 50.0,
+                    height: 50.0,
+                    radius: 0.0,
+                },
+                Transform::translation(75.0, 75.0),
+                "replace",
+            )
+            .unwrap();
+        assert!(session.feather_selection(25.0).unwrap());
+        assert!(session.grow_selection(2.0).unwrap());
+        let grown = session.selection_bounds().unwrap();
+        assert!(
+            near(grown, [73.0, 73.0, 127.0, 127.0]),
+            "grown from its own edge: {grown:?}"
+        );
+
+        // The whole page turned inside out is nothing picked, and is let
+        // go of rather than kept as a region of nothing; turned back, it
+        // is the whole page again by undo.
+        session.pick_all().unwrap();
+        assert!(session.pick_inverse().unwrap());
+        assert!(session.selection().is_none(), "nothing is picked");
+        session.undo().unwrap();
+        assert!(
+            session.selection_covers(5.0, 5.0),
+            "undo gives the page back"
         );
     }
 

@@ -720,12 +720,18 @@ impl Document {
     /// immutable store, only node references to it are document state.
     pub fn add_resource(&mut self, width: u32, height: u32, rgba8: Vec<u8>) -> String {
         let id = content_id(width, height, &rgba8);
-        self.resources.entry(id.clone()).or_insert(Resource {
+        let held = self.resources.entry(id.clone()).or_insert(Resource {
             width,
             height,
-            rgba8: std::sync::Arc::new(rgba8),
+            rgba8: std::sync::Arc::new(Vec::new()),
             capture: None,
         });
+        // One a file named and did not hold — or held other pixels under,
+        // which are not taken — is filled in by the picture it names when
+        // that is placed: kept empty, the picture placed came in blank.
+        if held.rgba8.is_empty() && (held.width, held.height) == (width, height) {
+            held.rgba8 = std::sync::Arc::new(rgba8);
+        }
         id
     }
 
@@ -841,7 +847,16 @@ impl Document {
             // here as arithmetic rather than as a mismatch, which in a
             // release build is worse: the product wraps, and a handful
             // of bytes can be accepted for an enormous picture.
-            Some(r) if rgba8.len() as u64 == r.width as u64 * r.height as u64 * 4 => {
+            // And they are the pixels the id names. A picture is found by
+            // what it is (`add_resource`), so a file holding other pixels
+            // under an id was a picture placed later that came out as the
+            // file's: the same photograph placed again showed whatever the
+            // file had put there. The id has been worked out the same way
+            // since the first file was written.
+            Some(r)
+                if rgba8.len() as u64 == r.width as u64 * r.height as u64 * 4
+                    && content_id(r.width, r.height, &rgba8) == id =>
+            {
                 r.rgba8 = std::sync::Arc::new(rgba8);
                 true
             }
@@ -2448,6 +2463,36 @@ impl Document {
         Some(reach)
     }
 
+    /// Forget the child lists of layers the page does not reach. A file
+    /// says what each group holds as lists keyed by the group's id, and
+    /// nothing stopped it keying one by a layer no group holds, or by an
+    /// id no layer has: nothing drew those lists, but every walk up to a
+    /// layer's parents read them, so one listing a layer of the page, or
+    /// itself, gave that layer a second parent or a loop to walk round,
+    /// and the first click stopped the engine. Repaired rather than
+    /// refused: a list off the tree draws nothing and holds nothing the
+    /// page shows. Owed, like `settle_next_id`, by anything that reads a
+    /// document in, before anything asks a layer for its parent.
+    pub fn drop_lists_off_the_tree(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(kids) = self.children.get(&id) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        let before = self.children.len();
+        self.children.retain(|id, _| seen.contains(id));
+        if self.children.len() != before {
+            self.parents_read.take();
+            self.parents_built = false;
+            self.parents.clear();
+        }
+    }
+
     /// Move the id counter past every id in the document, if it is behind.
     ///
     /// The counter is bookkeeping rather than artwork: nothing looks at it
@@ -3859,6 +3904,32 @@ mod tests {
         assert!(doc.check_structure().is_ok());
     }
 
+    /// A child list keyed by a layer the page does not reach — one that
+    /// lists itself and the page's root, or one that lists a layer of the
+    /// page a second time — is forgotten on the way in, so no layer is
+    /// given a second parent or a loop of them.
+    #[test]
+    fn lists_off_the_tree_are_forgotten() {
+        let mut doc = Document::new(100, 100, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: rect("kept"),
+        })
+        .unwrap();
+        let kept = doc.children_of(root).unwrap()[0];
+        let json = serde_json::to_string(&doc).unwrap();
+        let mut read: Document = serde_json::from_str(&json).unwrap();
+        read.children.insert(NodeId(900), vec![NodeId(900), root]);
+        read.children.insert(NodeId(901), vec![kept]);
+        read.drop_lists_off_the_tree();
+        assert_eq!(read.parent_of(root), None, "the page has no parent");
+        assert_eq!(read.parent_of(kept), Some(root), "nor a layer a second one");
+        assert_eq!(read.parent_of(NodeId(900)), None);
+        assert!(read.check_structure().is_ok());
+    }
+
     #[test]
     fn removing_group_restores_whole_subtree_on_undo() {
         let mut doc = Document::new(100, 100, ColorMode::Cmyk);
@@ -4435,6 +4506,16 @@ mod tests {
 
         // … and the container layer restores them, validating the length.
         assert!(!restored.restore_resource_bytes(&id1, vec![1u8; 3]));
+        // And that they are the pixels the id names: other pixels of the
+        // same size are not taken for them (so neither is any picture
+        // under an id that is no content id — a path, say — and nothing
+        // is ever written under one).
+        let other = vec![9u8; bytes.len()];
+        assert!(!restored.restore_resource_bytes(&id1, other));
+        // The picture the id names, placed, fills it in.
+        let mut placed = restored.clone();
+        assert_eq!(placed.add_resource(2, 2, bytes.clone()), id1);
+        assert_eq!(*placed.resource(&id1).unwrap().rgba8, bytes);
         assert!(restored.restore_resource_bytes(&id1, bytes.clone()));
         assert_eq!(*restored.resource(&id1).unwrap().rgba8, bytes);
     }

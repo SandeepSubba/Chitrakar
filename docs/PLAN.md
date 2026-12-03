@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-fourth: a file of child lists off the tree stopping
+     the engine, small files taking it to gigabytes, pixels under an id
+     not theirs, selections keeping hairlines, Grow eaten by its own
+     feather, gradient knobs moving locked layers, a style giving text a
+     hidden fill, coloured marks lost again.
      The seventy-third: a minified SVG hanging the editor, Arabic broken
      by coloured marks, retyped bold words bold in one letter, the
      canvas editor's undo losing styling, centred text typed off its
@@ -13185,6 +13190,83 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-fourth audit (December 2026).** Its check of round 73:
+  "1.5.5e20" and numbers in centimetres still passed the SVG guard
+  outside path data — a style's transform hung the page, a `dx` list
+  stopped the engine — because that reader took a second point as part
+  of the number and a "c" for a colour's end (one point a number, a
+  colour only to the end of its word, units counted as pixels), and an
+  id written as a UUID inside `url(…)` was refused as a number (what an
+  address names is left out); a coloured fatha or niqqud took its
+  letter's colour, the shaper folding marks into their letter (where
+  the look changes inside a piece, each character is its own cluster);
+  the canvas editor's box lost its padding from its width under the
+  page's border-box and wrapped a word early (content-box); a second
+  drop made close after the first took the first's messages (each
+  drop gathers where its placing starts in the line of placings);
+  Ungroup handed an outline or bevel to a faded layer and changed the
+  page (kept on the group). Limits: an accent the face has a composed
+  letter for (e + U+0301) is drawn as one glyph in one colour; a
+  coloured alef of a lam-alef is not red; Hangul in a PDF face ordered
+  Identity whose name is not CJK's is said drawn in a stand-in; the
+  panel's and the canvas's typing share one carry.
+  Its editing pass, gradients and effects: a radial gradient re-aimed
+  with the tool kept its old focus and started its rings at the new
+  circle's rim (the focus goes with the circle, centre for centre and
+  size for size); a look taken off a gradient-filled shape gave text
+  the flat fill the gradient hides (its first stop); the gradient's and
+  a gradient mask's knobs, and a shape mask's, moved a locked layer's
+  (shown and taken only on an unlocked one). Limits: an Outline round
+  something soft-edged grows knobs where the soft edge runs along a row
+  or column (the ridge test reads a curved fade as a crest); a pasted
+  radial gradient keeps its axes in another box; a text's look pasted on
+  a stroked shape takes the stroke off; unticking Fill on a gradient
+  shape shows nothing; the conic start reads box degrees; poppler draws
+  the PDF's effect pictures a device pixel past the shape; the glow
+  sliders share the shadows' names; no stop opacity, reverse, gradient
+  stroke or presets.
+  Its files pass, documents made by hand: a child list keyed by a layer
+  no group holds, or by no layer, gave the page or a layer a second
+  parent or a loop, and the first click stopped the engine (lists off
+  the tree are forgotten on the way in); a 255 KB file whose manifest
+  held a quarter-gigabyte unknown field became a ten-times tree and
+  trapped the engine (the manifest is checked as it is read, and read
+  straight into the document); one face listed thousands of times was
+  read and registered each time (once), and a font or raw file of
+  deflated noughts was read to a gigabyte (an entry past 16 MB unpacking
+  thirty times its size is not read); a picture's PNG saying twelve
+  thousand pixels square was decoded before its size was checked (its
+  header is asked first); pixels under an id were never held against
+  it, so a file could make a picture placed later show its own (they
+  must be what the id names — the same hash since the first file — which
+  also means no picture is written under an id that is a path, and the
+  picture the id names, placed, fills in the one left empty); Resize
+  page or Ungroup carried an outline past what open accepts, and the
+  saved file came back thinner and said it asked too much (held there as
+  it is carried). Limits: a resource PNG's EXIF or ICC is applied to the
+  editor's own pictures; a damaged picture entry is said missing; an
+  encrypted or LZMA-zipped file is called damaged; hand-edited
+  opacities, instances and style links open as written; duplicate keys
+  in a layer's own fields are now refused as damaged; a manifest of a
+  quarter of a gigabyte is still read whole, half a gigabyte held while
+  it opens; two million guides open in seconds.
+  Its interface pass, selections: taking a region away left hairlines a
+  five-hundredth of a pixel thick — round a wand's staircase, as a spike
+  along a shared edge, a crescent between two flattenings of an ellipse
+  — that the ants ran round, Stroke drew and Crop counted (spikes are
+  cut off and rings thinner than a tenth of a pixel dropped, worked out
+  in double precision from each ring's own origin); Grow on a feathered
+  region traced its softened coverage and cut corners or said it shrank
+  to nothing (read sharp, the feather put back); the whole page turned
+  inside out was kept as a region of nothing with Fill, Stroke and Crop
+  live (let go of); at 100% the pointer read a sixth of a pixel off the
+  painted page and a marquee round a square took a line beside it (read
+  from the whole device pixel the canvas is painted from); Reveal and
+  Hide selection with nothing picked, and From layer › Layer's mask on
+  a layer without one, were live (greyed). Limits: arrows nudge the
+  layer, not the region; Grow is slow on a 48-megapixel page; a small
+  feathered region can read as not covering its own middle; Crop takes
+  a column the region touches by a fraction.
   **A seventy-third audit (December 2026).** Its check of round 72: an
   SVG whose path said "100-1e20", as minifiers write it, hung the
   editor, the guard reading the sign and its digits as one word (path

@@ -185,6 +185,24 @@ fn png_mended(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Decode PNG or JPEG bytes (format sniffed from content). An embedded ICC
 /// profile is honored: pixels are normalized to sRGB at this edge, so the
 /// engine holds exactly one internal encoding.
+/// Whether `bytes` say in their header that they are a picture of
+/// `width` by `height` (either way round, for one an EXIF turns), read
+/// without decoding a pixel: a document's picture is decoded only once
+/// it is the size the manifest gives it. A PNG of half a megabyte saying
+/// twelve thousand pixels square was decoded to half a gigabyte and then
+/// found to be the wrong size.
+pub fn says_size(bytes: &[u8], width: u32, height: u32) -> bool {
+    // Mended first, as `decode` mends it: reading the header reads the
+    // chunks before the pixels, a colour profile among them.
+    let mended = png_mended(bytes);
+    let bytes = mended.as_deref().unwrap_or(bytes);
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .is_some_and(|(w, h)| (w, h) == (width, height) || (h, w) == (width, height))
+}
+
 pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     if tiff_import::is_tiff(bytes) {
         return tiff_import::decode_tiff(bytes);

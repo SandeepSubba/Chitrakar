@@ -5807,9 +5807,17 @@ export function App() {
     clientY: number;
   }): [number, number] => {
     const rect = canvasRef.current!.getBoundingClientRect();
+    // The canvas's box can start part way into a pixel (a bar of
+    // fractional height above it), but its picture is painted from a
+    // whole device pixel: read from the box, the pointer was a sixth
+    // of a pixel off what is shown, and a marquee round a square at
+    // 100% took a line beside it.
+    const dpr = window.devicePixelRatio || 1;
+    const left = Math.round(rect.left * dpr) / dpr;
+    const top = Math.round(rect.top * dpr) / dpr;
     return [
-      (e.clientX - rect.left - view.x) / view.zoom,
-      (e.clientY - rect.top - view.y) / view.zoom,
+      (e.clientX - left - view.x) / view.zoom,
+      (e.clientY - top - view.y) / view.zoom,
     ];
   };
 
@@ -8236,16 +8244,33 @@ export function App() {
       // same kind; it went back to padding and plain circles.
       const same = (k: "Linear" | "Radial") =>
         had && k in had ? ((had as Record<string, Record<string, unknown>>)[k] ?? {}) : {};
+      const radius = Math.max(0.02, Math.hypot(...throughAxes(gradTool.axes, u - su, v - sv)));
+      // A focus pulled out of the old circle goes with the circle: where
+      // it stood in it, centre for centre and size for size. Kept where
+      // it was, the rings of a circle aimed elsewhere started at its rim.
+      const was = same("Radial") as {
+        center?: [number, number];
+        radius?: number;
+        focus?: [number, number] | null;
+      };
+      const focus: [number, number] | null =
+        was.focus && was.center && was.radius
+          ? [
+              su + ((was.focus[0] - was.center[0]) * radius) / was.radius,
+              sv + ((was.focus[1] - was.center[1]) * radius) / was.radius,
+            ]
+          : null;
       const gradient: Gradient = gradTool.radial
         ? ({
             Radial: {
               ...same("Radial"),
               center: [su, sv],
+              ...(focus ? { focus } : {}),
               // A circle the length dragged on the page, not an ellipse
               // squashed to the box: rings measured in the box's own
               // units stood 40 out across a wide box and 13 down it.
               axes: gradTool.axes,
-              radius: Math.max(0.02, Math.hypot(...throughAxes(gradTool.axes, u - su, v - sv))),
+              radius,
               stops,
             },
           } as Gradient)
@@ -12058,7 +12083,7 @@ export function App() {
     part: "from" | "to" | "centre" | "focus" | "radius" | "angle" | number,
   ) => {
     if (handleRefuses(e)) return;
-    if (!session || selected === null || !selectedKind) return;
+    if (!session || selected === null || !selectedKind || heldByLock(selected)) return;
     if (typeof selectedKind !== "object" || !("Vector" in selectedKind)) return;
     e.stopPropagation();
     // Nor is it the start of a text selection: Shift held down on a knob
@@ -12176,7 +12201,7 @@ export function App() {
 
   const onMaskHandleDown = (e: React.PointerEvent, corner: Handle | "move") => {
     if (handleRefuses(e)) return;
-    if (!session || selected === null || !selectedMask) return;
+    if (!session || selected === null || !selectedMask || heldByLock(selected)) return;
     const held = maskBox(selectedMask);
     if (!held || !invertT(held.transform)) return;
     e.stopPropagation();
@@ -12250,7 +12275,7 @@ export function App() {
   } | null>(null);
   const onGradMaskDown = (e: React.PointerEvent, end: "from" | "to" | "both") => {
     if (!session || selected === null || !selectedMask || !("Gradient" in selectedMask.kind)) return;
-    if (handleRefuses(e)) return;
+    if (heldByLock(selected) || handleRefuses(e)) return;
     e.stopPropagation();
     gradMaskRef.current = { end, mask: JSON.parse(JSON.stringify(selectedMask)), start: layerPoint(e) };
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -14718,7 +14743,14 @@ export function App() {
       const gathered: string[] = [];
       // The alert itself, not a gatherer standing in for it.
       const own: (m?: unknown) => void = (alertsGathered.length > 0 && alertsGathered.base) || window.alert;
-      if (gathering) gatherAlerts(gathered);
+      // Gathering starts where this drop's placing starts, in the line of
+      // placings, and ends where it ends: started at once, a second drop
+      // made close after the first took the first's messages ("4 of the 2
+      // files"), and the first said nothing.
+      if (gathering) {
+        const start = () => gatherAlerts(gathered);
+        placing.current = placing.current.then(start, start);
+      }
       files.forEach((file, i) => {
         if (kinds[i] === "document") unopened.push(named(file));
         else if (kinds[i]) placeImageFile(file);
@@ -15842,6 +15874,11 @@ export function App() {
       "clear-guides": docGuides.length === 0,
       "paste-style": styleClip.current === null,
       feather: noRegion,
+      // A region handed to a layer as its mask needs a region; a layer's
+      // mask picked out needs the layer to wear one.
+      "mask-from-picked": noRegion,
+      "hide-picked": noRegion,
+      "pick-layer-mask": !selectedLayer || selectedMask === null,
       "pick-subject": selected === null && !layers.some((l) => l.kind === "raster" && l.visible),
       // Greyed where the panel greys its own button for the same thing:
       // left live, these did nothing and said nothing.
@@ -18755,6 +18792,9 @@ export function App() {
               {(() => {
                 const kind = selectedKind;
                 if (!selToScreen || !selLocal || kind === null) return null;
+                // A locked layer's gradient is not re-aimed from the
+                // canvas any more than the layer is moved from it.
+                if (heldByLock(selected)) return null;
                 if (typeof kind !== "object" || !("Vector" in kind))
                   return null;
                 const g = kind.Vector.gradient;
@@ -18949,7 +18989,7 @@ export function App() {
               and confusing the two makes both useless. */}
           {(() => {
             const held = maskBox(selectedMask);
-            if (!held || !maskParent) return null;
+            if (!held || !maskParent || heldByLock(selected)) return null;
             // The mask's own space all the way to the page.
             const p = composeT(maskParent, held.transform);
             const at = (x: number, y: number): [number, number] => [
@@ -19007,6 +19047,7 @@ export function App() {
               radial one; each end a knob, the line itself moves both. */}
           {(() => {
             if (!selectedMask || !("Gradient" in selectedMask.kind) || !maskParent) return null;
+            if (heldByLock(selected)) return null;
             const g = selectedMask.kind.Gradient;
             const p = maskParent;
             const at = (q: [number, number]): [number, number] => [

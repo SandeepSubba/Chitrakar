@@ -1908,6 +1908,13 @@ fn shaped(
             ));
         }
     }
+    // And where the look changes inside it, each character is told apart
+    // from the one it is set on: by default a mark joins its letter's
+    // cluster, and a fatha or an accent coloured apart from its letter
+    // was drawn in the letter's colour.
+    if !breaks.is_empty() {
+        buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneCharacters);
+    }
     let out = rustybuzz::shape(face, &features, buffer);
     let placed: Arc<Vec<Placed>> = Arc::new(
         out.glyph_infos()
@@ -5355,6 +5362,12 @@ mod tests {
             .collect();
         let (was, now) = (width(&word), width(&red_at(&word, &marks)));
         assert!((was - now).abs() < 0.5, "joined as plain: {was} and {now}");
+        // And the marks are drawn red: by default a mark joins its
+        // letter's cluster, and took the letter's colour.
+        let red = red_at(&word, &marks);
+        let (glyphs, _) = shape_line(&red.text, 0, &red, 1.0);
+        let reds = glyphs.iter().filter(|g| g.run.is_some()).count();
+        assert_eq!(reds, 3, "each fatha red, and no letter");
         // Alternate letters red, and the i of the "fi" too.
         let plain = spec("AVAVAVAV fi", 60.0);
         let mut every: Vec<(usize, usize)> = (0..8).step_by(2).map(|i| (i, i + 1)).collect();

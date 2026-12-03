@@ -294,19 +294,92 @@ pub fn combine_or_nudge(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>>
         let nothing = leaves_nothing(a, b, op) || leaves_nothing(a, &moved_by(NUDGE, NUDGE), op);
         return nothing.then(Vec::new);
     };
-    // Thinner on average than two nudges: area against perimeter is half
-    // the thickness of a long thin ring.
-    let thick = |ring: &Ring| {
-        let n = ring.len();
-        let (mut twice, mut around) = (0.0f32, 0.0f32);
-        for i in 0..n {
-            let (p, q) = (ring[i], ring[(i + 1) % n]);
-            twice += p[0] * q[1] - q[0] * p[1];
-            around += ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2)).sqrt();
+    // Thinner on average than two nudges.
+    Some(without_slivers(rings, 2.0 * NUDGE))
+}
+
+/// `rings` without what is thinner than `thinnest` all the way along:
+/// first each spike — a ring running out along a line and straight back,
+/// which encloses nothing — is cut off its ring, then each ring whose
+/// area against its perimeter says it is on average thinner than
+/// `thinnest` is dropped. Two outlines that meet along an edge, or were
+/// flattened from the same curve a little differently, leave both behind
+/// when one is taken from the other; neither is anything anybody picked.
+/// Worked out in f64 from each ring's first point: in f32 at page
+/// coordinates, a sliver a five-hundredth of a pixel thick a few hundred
+/// pixels from the origin read as twice as thick as it was.
+pub fn without_slivers(rings: Vec<Ring>, thinnest: f32) -> Vec<Ring> {
+    let thinnest = f64::from(thinnest);
+    // Whether `q` is the tip of a spike between `p` and `r`: the way on
+    // turns back on the way there, and the triangle the three make is no
+    // more than `near` across its longest side (out and back to the same
+    // point is a spike however long). Points merely along a line are
+    // left where they are.
+    let near = thinnest / 4.0;
+    let spike = |p: Point, q: Point, r: Point| -> bool {
+        let at = |a: Point, b: Point| {
+            (
+                f64::from(b[0]) - f64::from(a[0]),
+                f64::from(b[1]) - f64::from(a[1]),
+            )
+        };
+        let (u, v, w) = (at(p, q), at(q, r), at(p, r));
+        if u.0 * v.0 + u.1 * v.1 > 0.0 {
+            return false;
         }
-        twice.abs() / 2.0 >= NUDGE * around
+        let longest = u.0.hypot(u.1).max(v.0.hypot(v.1)).max(w.0.hypot(w.1));
+        longest <= 1e-9 || (u.0 * w.1 - u.1 * w.0).abs() / longest <= near
     };
-    Some(rings.into_iter().filter(thick).collect())
+    rings
+        .into_iter()
+        .filter_map(|ring| {
+            let mut kept: Ring = Vec::with_capacity(ring.len());
+            for &q in &ring {
+                while kept.len() >= 2 && spike(kept[kept.len() - 2], kept[kept.len() - 1], q) {
+                    kept.pop();
+                }
+                if kept.last() != Some(&q) {
+                    kept.push(q);
+                }
+            }
+            while kept.len() > 1 && kept.first() == kept.last() {
+                kept.pop();
+            }
+            // Round the join: the last points against the first.
+            let mut start = 0;
+            loop {
+                let n = kept.len() - start;
+                if n < 3 {
+                    return None;
+                }
+                let last = kept.len() - 1;
+                if spike(kept[last - 1], kept[last], kept[start]) {
+                    kept.pop();
+                } else if spike(kept[last], kept[start], kept[start + 1]) {
+                    start += 1;
+                } else {
+                    break;
+                }
+            }
+            let ring: Ring = kept.split_off(start);
+            let o = ring[0];
+            let at = |p: Point| {
+                (
+                    f64::from(p[0]) - f64::from(o[0]),
+                    f64::from(p[1]) - f64::from(o[1]),
+                )
+            };
+            let (mut twice, mut around) = (0.0f64, 0.0f64);
+            for i in 0..ring.len() {
+                let (p, q) = (at(ring[i]), at(ring[(i + 1) % ring.len()]));
+                twice += p.0 * q.1 - q.0 * p.1;
+                around += (q.0 - p.0).hypot(q.1 - p.1);
+            }
+            // Area against perimeter is half the thickness of a long thin
+            // ring.
+            (twice.abs() / 2.0 >= thinnest / 2.0 * around).then_some(ring)
+        })
+        .collect()
 }
 
 /// Whether `result` is `a` and `b` combined by `op`, at points on a grid

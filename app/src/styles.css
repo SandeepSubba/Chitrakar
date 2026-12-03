@@ -3099,6 +3099,10 @@ body {
   left: 0;
   top: 0;
   transform-origin: 0 0;
+  /* Its width is the block's, and the room for the caret is padding
+     beside it: under the page's border-box it came out of the width,
+     and a wrapped block wrapped a word early. */
+  box-sizing: content-box;
   margin: 0;
   padding: 0;
   border: 0;

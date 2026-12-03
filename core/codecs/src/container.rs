@@ -45,21 +45,81 @@ pub enum ContainerError {
 /// Whether any number in a manifest is past what single precision holds.
 /// Every number a document keeps as a fraction is single precision, and
 /// no count or size it keeps comes near.
-fn past_f32(value: &serde_json::Value) -> bool {
-    let mut stack = vec![value];
-    while let Some(v) = stack.pop() {
-        match v {
-            serde_json::Value::Number(n) => {
-                if n.as_f64().is_some_and(|f| f.abs() > f32::MAX as f64) {
-                    return true;
-                }
+fn past_f32(json: &str) -> Result<bool, serde_json::Error> {
+    serde_json::from_str::<PastF32>(json).map(|PastF32(past)| past)
+}
+
+/// Whether any number in a piece of JSON is past single precision, read
+/// as it goes by and kept nowhere. Read into a tree first, a manifest of
+/// a quarter of a gigabyte — an unknown field of noughts, 255 KB zipped —
+/// became one ten times its size, and the engine stopped.
+struct PastF32(bool);
+
+impl<'de> Deserialize<'de> for PastF32 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Look;
+        impl<'de> serde::de::Visitor<'de> for Look {
+            type Value = PastF32;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
             }
-            serde_json::Value::Array(items) => stack.extend(items),
-            serde_json::Value::Object(map) => stack.extend(map.values()),
-            _ => {}
+            fn visit_f64<E>(self, v: f64) -> Result<PastF32, E> {
+                Ok(PastF32(v.abs() > f32::MAX as f64))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<PastF32, E> {
+                Ok(PastF32(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<PastF32, E> {
+                Ok(PastF32(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<PastF32, E> {
+                Ok(PastF32(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<PastF32, E> {
+                Ok(PastF32(false))
+            }
+            fn visit_unit<E>(self) -> Result<PastF32, E> {
+                Ok(PastF32(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<PastF32, A::Error> {
+                let mut past = false;
+                while let Some(PastF32(p)) = seq.next_element()? {
+                    past |= p;
+                }
+                Ok(PastF32(past))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<PastF32, A::Error> {
+                let mut past = false;
+                while let Some((serde::de::IgnoredAny, PastF32(p))) = map.next_entry()? {
+                    past |= p;
+                }
+                Ok(PastF32(past))
+            }
         }
+        d.deserialize_any(Look)
     }
-    false
+}
+
+/// The version a manifest says, read past everything else in it.
+#[derive(Deserialize)]
+struct VersionSaid {
+    #[serde(default)]
+    format_version: Option<serde_json::Value>,
+}
+
+/// Whether a zip entry unpacks to more than any file of its kind could
+/// be packed from: past 16 MB, and over thirty times what it was packed
+/// to. A camera's raw file and a face are packed already, or nearly; a
+/// megabyte of deflate that is a gigabyte of noughts is neither, and was
+/// read to its end before its bytes were found to be no file at all.
+fn bombed(entry: &zip::read::ZipFile<'_>) -> bool {
+    entry.size() > 16 << 20 && entry.size() / entry.compressed_size().max(1) > 30
 }
 
 /// What is wrong with a page a file says it has: none at all, or more
@@ -259,6 +319,12 @@ pub fn restore_part(
     else {
         return false;
     };
+    if !doc
+        .resource(id)
+        .is_some_and(|r| crate::says_size(&bytes, r.width, r.height))
+    {
+        return false;
+    }
     let Ok(img) = crate::decode(&bytes) else {
         return false;
     };
@@ -409,19 +475,19 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     }
     // A manifest saved by a text editor that begins it with a byte-order
     // mark was refused as damaged.
-    let value: serde_json::Value =
-        serde_json::from_str(manifest_json.trim_start_matches('\u{feff}'))?;
-    drop(manifest_json);
+    let text = manifest_json.trim_start_matches('\u{feff}');
     // A number past single precision came in as infinity, which a file
     // cannot say: the document opened, and saved as one that would not.
-    if past_f32(&value) {
+    // Each question is asked of the text as it goes by: nothing about the
+    // manifest is built but the document itself.
+    if past_f32(text)? {
         return Err(ContainerError::PastSinglePrecision);
     }
     // Its version asked before the rest is read: a newer version's file
     // with a kind of layer or a blend this one does not know was called
     // damaged, in the words of whatever it could not read.
-    if let Some(found) = value
-        .get("format_version")
+    if let Some(found) = serde_json::from_str::<VersionSaid>(text)?
+        .format_version
         .and_then(|v| v.as_u64())
         .filter(|v| *v > FORMAT_VERSION as u64)
     {
@@ -430,7 +496,8 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
             supported: FORMAT_VERSION,
         });
     }
-    let manifest: Manifest = serde_json::from_value(value)?;
+    let manifest: Manifest = serde_json::from_str(text)?;
+    drop(manifest_json);
     if manifest.format_version > FORMAT_VERSION {
         return Err(ContainerError::UnsupportedVersion {
             found: manifest.format_version,
@@ -444,6 +511,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     // under it. Bookkeeping rather than artwork, so it is put right rather
     // than being grounds to refuse the file.
     doc.settle_next_id();
+    doc.drop_lists_off_the_tree();
     // Layers are named to the page by number, and the page's numbers are
     // exact only to two to the fifty-third: past it a layer opened and
     // could not be picked, and at the very top the count wrapped round
@@ -507,6 +575,9 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         let Ok(entry) = zip.by_name(written) else {
             continue;
         };
+        if bombed(&entry) {
+            continue;
+        }
         if entry
             .take(ORIGINAL_MOST + 1)
             .read_to_end(&mut bytes)
@@ -548,6 +619,12 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         if entry.take(most + 1).read_to_end(&mut png).is_err() || png.len() as u64 > most {
             continue;
         }
+        if !doc
+            .resource(&id)
+            .is_some_and(|r| crate::says_size(&png, r.width, r.height))
+        {
+            continue;
+        }
         let Ok(img) = crate::decode(&png) else {
             continue;
         };
@@ -575,7 +652,14 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         }
     }
     let mut fonts = Vec::new();
+    // Each face's file read once, however many times it is listed: one
+    // entry listed four thousand times was read and registered four
+    // thousand times, two gigabytes for a file of 220 KB.
+    let mut faces_read = std::collections::HashSet::new();
     for font in manifest.fonts {
+        if !faces_read.insert(font.file.clone()) {
+            continue;
+        }
         // A listed face whose file is missing is left out rather than
         // failing the open; its text falls back to the bundled face.
         // And one that cannot be read, the same — said, as a damaged raw
@@ -584,6 +668,9 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // not one, and is not read to its end.
         const FACE_MOST: u64 = chitrakar_render::text::FACE_MOST as u64;
         let read = zip.by_name(&named(&font.file)).ok().and_then(|entry| {
+            if bombed(&entry) {
+                return None;
+            }
             let mut bytes = Vec::new();
             entry
                 .take(FACE_MOST + 1)
@@ -885,12 +972,11 @@ mod tests {
         assert_eq!(kept.len(), 1, "only the pictures still held");
         assert!(!kept.by_id.contains_key(&blue));
 
-        // The same id with other pixels (a file's word for an id is not
-        // checked on the way in) is written as what it now is.
-        assert!(other.restore_resource_bytes(&red, [0, 255, 0, 255].repeat(4)));
-        let bytes = save_chitra_keeping(&other, &[], &mut kept).unwrap();
-        let back = load_chitra(&bytes).unwrap();
-        assert_eq!(&back.resource(&red).unwrap().rgba8[..4], &[0, 255, 0, 255]);
+        // Other pixels under an id are not taken for it: a picture is
+        // found by what it is, so they would have stood in for the real
+        // one wherever it was placed again.
+        assert!(!other.restore_resource_bytes(&red, [0, 255, 0, 255].repeat(4)));
+        assert_eq!(&other.resource(&red).unwrap().rgba8[..4], &[255, 0, 0, 255]);
     }
 
     /// A document written out in full, in a fixed order: every field of
@@ -3562,6 +3648,49 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&plain).contains("\"fonts\""),
             "a document without fonts writes no fonts field"
+        );
+    }
+
+    /// A face listed again and again is read once, and an entry that
+    /// unpacks to far more than it was packed from — noughts, not a face
+    /// — is not read at all, and is said.
+    #[test]
+    fn a_face_listed_many_times_is_read_once_and_a_bomb_not_at_all() {
+        let doc = Document::new(8, 8, ColorMode::Rgb);
+        let face = b"not really a font".to_vec();
+        let bytes = save_chitra_with_fonts(&doc, &[("Face", &face)]).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut manifest = String::new();
+        zip.by_name(MANIFEST_PATH)
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let listed = value["fonts"][0].clone();
+        let mut fonts = vec![listed; 500];
+        fonts.push(serde_json::json!({"name": "Noughts", "file": "fonts/bomb.ttf"}));
+        value["fonts"] = fonts.into();
+        let mut out = Vec::new();
+        {
+            let mut w = ZipWriter::new(Cursor::new(&mut out));
+            w.start_file(MANIFEST_PATH, SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(value.to_string().as_bytes()).unwrap();
+            w.start_file("fonts/0.ttf", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(&face).unwrap();
+            w.start_file("fonts/bomb.ttf", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(&vec![0u8; 32 << 20]).unwrap();
+            w.finish().unwrap();
+        }
+        let opened = load_chitra_with_fonts(&out).unwrap();
+        assert_eq!(opened.fonts.len(), 1, "one face, read once");
+        assert_eq!(opened.fonts[0].1, face);
+        assert!(
+            opened.lost.iter().any(|l| l.contains("Noughts")),
+            "the noughts are said: {:?}",
+            opened.lost
         );
     }
 

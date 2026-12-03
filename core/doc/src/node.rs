@@ -3094,6 +3094,11 @@ impl Effect {
             Effect::ColorOverlay { .. } => {}
             Effect::Blur { sigma } => *sigma *= k,
         }
+        // Held where a file is held on the way in: carried past it — a
+        // page scaled forty times, a group's scale handed down — the
+        // session drew an outline of 8000 that the saved file reopened
+        // at 4000, and said the file asked for more than could be drawn.
+        out.hold_in_range();
         out
     }
 
@@ -3509,6 +3514,39 @@ mod tests {
             unreachable!()
         };
         assert_eq!((from, to), ([105.0, 77.0], [45.0, 117.0]));
+    }
+
+    /// An effect carried through a large scale is held where a file is
+    /// held on the way in, so what the session draws is what its saved
+    /// file opens as.
+    #[test]
+    fn an_effect_carried_past_what_opens_is_held_there() {
+        let outline = Effect::Outline {
+            width: 200.0,
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+        };
+        let Effect::Outline { width, .. } = outline.carried_through(Transform {
+            a: 40.0,
+            d: 40.0,
+            ..Default::default()
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(width, Effect::LONGEST);
+        let Effect::Outline { width, .. } = outline.carried_through(Transform {
+            a: 3.0,
+            d: 3.0,
+            ..Default::default()
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(width, 600.0, "and is carried as it was below it");
     }
     /// Settings written before the lens's fringes, Defringe and a slider
     /// of its own for the colour's noise load as they developed then: no

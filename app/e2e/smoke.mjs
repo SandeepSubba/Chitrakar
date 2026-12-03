@@ -14746,6 +14746,43 @@ assert(
   await ctx.close();
 }
 
+// 11a5. Selections, as the seventy-fourth audit left them: the whole
+// page turned inside out picks nothing, so Fill, Stroke and Crop are
+// greyed rather than making an empty layer; Reveal and Hide selection
+// need a region, and From layer › Layer's mask a mask.
+{
+  await newDocument(400, 300, "rgb");
+  await pickTool("Rect");
+  const pb = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [pb.x + (x / 400) * pb.width, pb.y + (y / 300) * pb.height];
+  await page.mouse.move(...at(100, 100));
+  await page.mouse.down();
+  await page.mouse.move(...at(200, 200), { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  const greyed = async (menu, item) => {
+    const row = await menuItem(menu, item);
+    const off = await row.first().isDisabled();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(120);
+    return off;
+  };
+  assert(await greyed("Layer", "Reveal selection"), "with nothing picked out, Reveal selection is greyed");
+  assert(await greyed("Layer", "Hide selection"), "and Hide selection");
+  assert(await greyed("Select", "Layer's mask"), "and a layer with no mask has none to pick out");
+  await menuClick("Select", "Whole page");
+  await page.waitForTimeout(200);
+  assert(!(await greyed("Layer", "Reveal selection")), "with the page picked, Reveal selection is live");
+  await menuClick("Select", "Inverse");
+  await page.waitForTimeout(200);
+  assert(await greyed("Edit", "Fill selection"), "the page inside out picks nothing: Fill is greyed");
+  assert(await greyed("Page", "Crop to selection"), "and Crop");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(200);
+  assert(!(await greyed("Page", "Crop to selection")), "undo gives the page back, and Crop with it");
+}
+
 // 11b. A hand on glass: two fingers tapped undo and three redo, a
 // finger held still asks for the canvas's menu, a pen landing takes the
 // page from the palm that got there first, and the screen holds shift
@@ -18355,10 +18392,12 @@ assert(
   assert((await ants()) === 1, "the whole page is picked from the bar");
   await page.click('button[aria-label="Inverse"]');
   await page.waitForTimeout(400);
-  assert(
-    (await page.locator(".ants polygon:not(.under)").count()) === 2,
-    "inverting it leaves the page's own edge and the hole in it",
-  );
+  // The whole page inside out is nothing, and is let go of: kept as a
+  // region of nothing, its ants ran round the page and Fill, Stroke and
+  // Crop each made an empty layer of it.
+  assert((await ants()) === 0, "the whole page inverted picks nothing");
+  await page.click('button[aria-label="Select the whole page"]');
+  await page.waitForTimeout(400);
   // The softening window is the same one the menu opens.
   await page.click('button[aria-label="Feather"]');
   await page.waitForTimeout(350);
@@ -18398,7 +18437,13 @@ assert(
   await newDocument(640, 480, "rgb");
   await pickTool("Rect");
   const b = await page.locator("#engine-page").boundingBox();
-  const at = (x, y) => [b.x + (x / 640) * b.width, b.y + (y / 480) * b.height];
+  // Aimed at the page as it is painted: the canvas's box can start part
+  // way into a pixel, its picture from the whole pixel (as the editor
+  // reads a pointer), and an edge aimed from the box landed a fraction
+  // off the column read below.
+  const c = await page.locator("#engine-canvas").boundingBox();
+  const [ox, oy] = [Math.round(c.x) - c.x, Math.round(c.y) - c.y];
+  const at = (x, y) => [b.x + ox + (x / 640) * b.width, b.y + oy + (y / 480) * b.height];
   // Something with detail in it, so that quality has something to throw
   // away — a flat page compresses to the same size at every setting,
   // which is correct and tells you nothing.
