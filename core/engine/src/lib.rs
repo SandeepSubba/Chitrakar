@@ -1857,37 +1857,42 @@ impl Session {
                 .node(id)
                 .is_ok_and(|n| matches!(n.kind, NodeKind::Instance { .. }))
         };
-        let mut touched = std::collections::HashSet::new();
-        let mut told = std::collections::HashSet::new();
+        // How many the step adds to each copy's own layers less how many
+        // it takes away, and for each copy it tells, how many layers it
+        // says its own stand in for.
+        let mut touched: std::collections::HashMap<NodeId, i64> = Default::default();
+        let mut told: std::collections::HashMap<NodeId, usize> = Default::default();
         fn walk(
             cmd: &Command,
             doc: &Document,
             is_copy: &dyn Fn(NodeId) -> bool,
-            touched: &mut std::collections::HashSet<NodeId>,
-            told: &mut std::collections::HashSet<NodeId>,
+            touched: &mut std::collections::HashMap<NodeId, i64>,
+            told: &mut std::collections::HashMap<NodeId, usize>,
         ) {
             match cmd {
                 Command::Batch(cmds) => cmds
                     .iter()
                     .for_each(|c| walk(c, doc, is_copy, touched, told)),
                 Command::AddNode { parent, .. } if is_copy(*parent) => {
-                    touched.insert(*parent);
+                    *touched.entry(*parent).or_default() += 1;
                 }
                 Command::RemoveNode { id } => {
                     if let Some(p) = doc.parent_of(*id).filter(|p| is_copy(*p)) {
-                        touched.insert(p);
+                        *touched.entry(p).or_default() -= 1;
                     }
                 }
                 Command::MoveNode { id, parent, .. } => {
                     if let Some(p) = doc.parent_of(*id).filter(|p| is_copy(*p)) {
-                        touched.insert(p);
+                        *touched.entry(p).or_default() -= 1;
                     }
                     if is_copy(*parent) {
-                        touched.insert(*parent);
+                        *touched.entry(*parent).or_default() += 1;
                     }
                 }
-                Command::SetKind { id, kind } if matches!(**kind, NodeKind::Instance { .. }) => {
-                    told.insert(*id);
+                Command::SetKind { id, kind } => {
+                    if let NodeKind::Instance { replaces, .. } = &**kind {
+                        told.insert(*id, replaces.len());
+                    }
                 }
                 _ => {}
             }
@@ -1896,29 +1901,44 @@ impl Session {
         if touched.is_empty() {
             return Ok(());
         }
+        let refused = || {
+            Err(EngineError::BadCommand(
+                "a copy's own layers keep their places, since each stands in for one \
+                 of the original's: this would add to them, take from them or move \
+                 them. To let one go, choose \u{201c}Follow the original again\u{201d} \
+                 for it; to change the order, change the original's."
+                    .into(),
+            ))
+        };
+        // A copy the step tells which layers its own stand in for has to
+        // be left with one of its own for each: told, a copy whose own
+        // layer the knife had cut in two kept both pieces, standing in for
+        // one layer. Counted, not tried on a copy of the document, which
+        // with a few large pictures in it ran out of memory.
+        for (copy, delta) in &touched {
+            if let Some(says) = told.get(copy) {
+                let now = self.doc.children_of(*copy).map_or(0, |c| c.len()) as i64;
+                if now + delta != *says as i64 {
+                    return refused();
+                }
+            }
+        }
         // A layer of the copy's own put back in its own place by what it
         // becomes — Stroke to shape, Text to shapes: a removal and an
         // addition at the same place — leaves every one where it stood,
         // and so standing in for the one it did. Tried on a scratch copy
         // of the document, which only a step touching a copy's own layers
-        // pays for. A copy the step tells which layers its own stand in
-        // for has to be left with one of its own for each: told, a copy
-        // whose own layer the knife had cut in two kept both pieces,
-        // standing in for one layer.
-        let untold: Vec<NodeId> = touched.difference(&told).copied().collect();
+        // and not saying what they stand in for pays for.
+        let untold: Vec<NodeId> = touched
+            .keys()
+            .filter(|c| !told.contains_key(c))
+            .copied()
+            .collect();
+        if untold.is_empty() {
+            return Ok(());
+        }
         let mut scratch = self.doc.clone();
         if scratch.apply(cmd.clone()).is_ok()
-            && touched.iter().filter(|c| told.contains(c)).all(|copy| {
-                match (
-                    scratch.node(*copy).map(|n| &n.kind),
-                    scratch.children_of(*copy),
-                ) {
-                    (Ok(NodeKind::Instance { replaces, .. }), Ok(mine)) => {
-                        mine.len() == replaces.len()
-                    }
-                    _ => true,
-                }
-            })
             && untold.iter().all(|copy| {
                 let (Ok(before), Ok(after)) =
                     (self.doc.children_of(*copy), scratch.children_of(*copy))
@@ -1934,13 +1954,7 @@ impl Session {
         {
             return Ok(());
         }
-        Err(EngineError::BadCommand(
-            "a copy's own layers keep their places, since each stands in for one \
-             of the original's: this would add to them, take from them or move \
-             them. To let one go, choose \u{201c}Follow the original again\u{201d} \
-             for it; to change the order, change the original's."
-                .into(),
-        ))
+        refused()
     }
 
     fn apply_labeled(&mut self, cmd: Command, label: Option<String>) -> Result<(), EngineError> {
@@ -2657,7 +2671,17 @@ impl Session {
         // something else, as Stroke to shape puts one: a copy's own layer
         // for it stands in for the picture. Several merged have no one
         // layer to be carried to.
-        if let [only] = showing[..] {
+        // Not a group's: a copy's own layer for a group is a live copy of
+        // that group, which goes, and carried it stood in blank.
+        let one_layer = match showing[..] {
+            [only] => (!matches!(
+                self.doc.node(only).map(|n| &n.kind),
+                Ok(NodeKind::Group | NodeKind::Artboard { .. })
+            ))
+            .then_some(only),
+            _ => None,
+        };
+        if let Some(only) = one_layer {
             cmds.extend(self.stand_ins_carried(only, new_id));
         } else {
             cmds.extend(self.stand_ins_let_go(&showing));
@@ -10651,22 +10675,18 @@ impl Session {
         } else {
             format!("Paste style on {} layers", ids.len())
         };
-        self.apply_look(&look, ids, label)
-    }
-
-    /// Give a look to every layer named, in one entry under `label`.
-    fn apply_look(
-        &mut self,
-        style: &chitrakar_doc::Look,
-        ids: &[NodeId],
-        label: String,
-    ) -> Result<(), EngineError> {
-        let cmds = self.look_commands(style, ids)?;
+        let mut cmds = self.look_commands(&look, ids)?;
+        // A pasted look is the layer's own now: left following a kept
+        // style, it lost the pasted look the next time that style was
+        // kept again, and still said it followed it.
+        for &id in ids {
+            if self.doc.node(id)?.style.is_some() {
+                cmds.push(Command::SetStyleLink { id, style: None });
+            }
+        }
         if cmds.is_empty() {
             return Ok(());
         }
-        // A look given to layers that already wear it changes nothing,
-        // and is no step.
         self.apply_labeled_if_changed(Command::Batch(cmds), label)
             .map(|_| ())
     }
@@ -13824,18 +13844,22 @@ impl Session {
         };
         let side = 2 * pad + 1;
         let mut surface = Surface::new(side, side);
-        chitrakar_render::render_region_at(
-            &self.doc,
-            &mut surface,
-            ClipRect {
-                x0: 0,
-                y0: 0,
-                x1: side,
-                y1: side,
-            },
-            Transform::translation(pad as f32 - x.floor(), pad as f32 - y.floor()),
-        )
-        .ok()?;
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: side,
+            y1: side,
+        };
+        let at = Transform::translation(pad as f32 - x.floor(), pad as f32 - y.floor());
+        // What the view shows: one layer on its own, or the picture before
+        // its adjustments. Read off the whole page, the eyedropper picked
+        // an inverted colour that was nowhere on the screen.
+        if self.showing != chitrakar_render::Showing::Everything {
+            chitrakar_render::render_showing_at(&self.doc, &mut surface, clip, at, self.showing)
+                .ok()?;
+        } else {
+            chitrakar_render::render_region_at(&self.doc, &mut surface, clip, at).ok()?;
+        }
         Some(surface.get(pad, pad).to_srgb8())
     }
 
@@ -17313,6 +17337,35 @@ mod tests {
         assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
     }
 
+    /// The eyedropper reads what the view shows: the picture before its
+    /// adjustments, or one layer on its own, not the whole page.
+    #[test]
+    fn the_eyedropper_reads_what_the_view_shows() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let rect = add_rect(&mut s, "Rect", 100.0, 80.0);
+        let root = s.document().root();
+        let index = s.document().children_of(root).unwrap().len();
+        s.apply(Command::AddNode {
+            parent: root,
+            index,
+            node: Box::new(chitrakar_doc::Node::adjustment(
+                "negative",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            )),
+        })
+        .unwrap();
+        let whole = s.color_at(10.0, 10.0).unwrap();
+        assert!(s.set_untouched(true));
+        let before = s.color_at(10.0, 10.0).unwrap();
+        assert_ne!(whole, before, "the inverted colour is not on the screen");
+        assert!(s.set_untouched(false));
+        assert_eq!(s.color_at(10.0, 10.0).unwrap(), whole);
+        // The rectangle alone: nothing at all where it is not.
+        assert!(s.set_solo(Some(rect)));
+        assert_eq!(s.color_at(10.0, 10.0).unwrap(), before);
+        assert_eq!(s.color_at(150.0, 150.0).unwrap()[3], 0);
+    }
+
     /// A face added by hand under a name another face already has goes
     /// beside it, and the text set in the first stays in the first; the
     /// same face added again keeps its name.
@@ -17382,6 +17435,21 @@ mod tests {
         let picture = s.merge_layers(&[a]).unwrap();
         assert_eq!(replaces(&s, copy), vec![picture]);
         assert_eq!(s.document().children_of(copy).unwrap(), &[own_a]);
+        // A group of the original turned into a picture: the copy's own
+        // layer for it is a live copy of the group, which goes, so it is
+        // let go of rather than left standing in blank.
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 40.0, 40.0);
+        let b = add_rect(&mut s, "b", 40.0, 40.0);
+        let c = add_rect(&mut s, "c", 40.0, 40.0);
+        let inner = s.group_nodes(&[a, b], "inner").unwrap();
+        let outer = s.group_nodes(&[inner, c], "outer").unwrap();
+        let copy = s.make_instance(outer).unwrap();
+        s.override_child(copy, 0).unwrap();
+        s.merge_layers(&[inner]).unwrap();
+        assert!(replaces(&s, copy).is_empty(), "{:?}", replaces(&s, copy));
+        assert!(s.document().children_of(copy).unwrap().is_empty());
+        assert!(s.render().is_ok());
     }
 
     /// A live copy of a layer wearing a shadow and a mask writes its own
@@ -27582,6 +27650,37 @@ mod tests {
     /// undo takes back. A layer detached is left alone, forgetting the
     /// style lets the rest go with their look kept, and which style a
     /// layer follows is in the file.
+    /// A look pasted onto a layer that follows a kept style is the
+    /// layer's own: it lets the style go, so keeping the style again
+    /// later does not take the pasted look away.
+    #[test]
+    fn a_pasted_look_lets_go_of_the_style_the_layer_followed() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 20.0, 20.0);
+        let b = add_rect(&mut s, "b", 20.0, 20.0);
+        s.keep_style("button", a).unwrap();
+        s.apply_style("button", &[b]).unwrap();
+        assert_eq!(
+            s.document().node(b).unwrap().style.as_deref(),
+            Some("button")
+        );
+        s.apply(Command::SetOpacity {
+            id: a,
+            opacity: 0.4,
+        })
+        .unwrap();
+        let look = s.copy_style(a).unwrap();
+        s.paste_style(&look, &[b]).unwrap();
+        assert_eq!(s.document().node(b).unwrap().style, None);
+        assert!((s.document().node(b).unwrap().opacity - 0.4).abs() < 1e-6);
+        // One step takes both back.
+        assert!(s.undo().unwrap());
+        assert_eq!(
+            s.document().node(b).unwrap().style.as_deref(),
+            Some("button")
+        );
+    }
+
     #[test]
     fn layers_given_a_style_follow_it_when_it_is_kept_again() {
         let mut s = Session::new(200, 100, ColorMode::Rgb);

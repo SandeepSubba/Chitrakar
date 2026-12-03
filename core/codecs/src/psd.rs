@@ -1618,6 +1618,9 @@ struct Colour {
     /// The palette entry that is no colour at all (resource 1047).
     see_through: Option<usize>,
     icc_rgb: Option<Vec<u8>>,
+    /// Whether the samples are light (a 32-bit file's): then only the
+    /// profile's primaries are taken, not its curve.
+    light: bool,
     cmyk: Option<chitrakar_color::cms::CmykCms>,
 }
 
@@ -1628,14 +1631,18 @@ impl Colour {
             palette: palette.to_vec(),
             see_through: None,
             // A grey file's own grey profile too: its tones, read as sRGB's,
-            // came in wrong (`normalize_rgba8_to_srgb` takes either).
-            // Not a 32-bit file's: its samples are light, taken onto the
-            // screen's curve as they are read, whatever its profile's own
-            // curve says, as Photoshop reads them. A linear profile put
-            // over them as well brightened them twice.
+            // came in wrong (`normalize_rgba8_to_srgb` takes either); and
+            // an indexed file's, whose palette is in the profile's colours.
+            // A 32-bit file's samples are light, taken onto the screen's
+            // curve as they are read, whatever its profile's own curve
+            // says, as Photoshop reads them: a linear profile's curve put
+            // over them as well brightened them twice, so only its
+            // primaries are taken — dropped too, a ProPhoto file came in
+            // as though it were sRGB.
             icc_rgb: icc
-                .filter(|_| matches!(h.mode, Mode::Rgb | Mode::Grey) && h.depth != 32)
+                .filter(|_| matches!(h.mode, Mode::Rgb | Mode::Grey | Mode::Indexed))
                 .map(<[u8]>::to_vec),
+            light: h.depth == 32,
             cmyk: icc
                 .filter(|_| h.mode == Mode::Cmyk)
                 .and_then(|p| chitrakar_color::cms::CmykCms::new(p).ok()),
@@ -1697,7 +1704,11 @@ impl Colour {
             out[i * 4..i * 4 + 4].copy_from_slice(&[px[0], px[1], px[2], b8(a)]);
         }
         if let Some(icc) = &self.icc_rgb {
-            chitrakar_color::cms::normalize_rgba8_to_srgb(icc, &mut out);
+            if self.light {
+                chitrakar_color::cms::normalize_light_rgba8_to_srgb(icc, &mut out);
+            } else {
+                chitrakar_color::cms::normalize_rgba8_to_srgb(icc, &mut out);
+            }
         }
         out
     }

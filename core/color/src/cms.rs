@@ -31,12 +31,43 @@ pub fn normalize_rgba8_to_srgb(icc: &[u8], pixels: &mut [u8]) -> bool {
     if profile.color_space != DataColorSpace::Rgb {
         return false;
     }
+    rgb_through(&profile, pixels)
+}
+
+/// Pixels of light already put on sRGB's curve — a 32-bit picture's,
+/// which Photoshop takes to be light whatever its profile's curve says —
+/// taken from the profile's primaries to sRGB's. Left alone, a linear
+/// ProPhoto picture came in as though it were sRGB, its red 203 for 255.
+/// Its curve is not used (the light is on sRGB's already); a profile of
+/// tables rather than primaries is passed over.
+pub fn normalize_light_rgba8_to_srgb(icc: &[u8], pixels: &mut [u8]) -> bool {
+    let Ok(mut profile) = ColorProfile::new_from_slice(icc) else {
+        return false;
+    };
+    if profile.color_space != DataColorSpace::Rgb
+        || profile.lut_a_to_b_perceptual.is_some()
+        || profile.lut_a_to_b_colorimetric.is_some()
+        || profile.lut_a_to_b_saturation.is_some()
+        || profile.red_trc.is_none()
+    {
+        return false;
+    }
+    let srgb = ColorProfile::new_srgb();
+    profile.red_trc = srgb.red_trc.clone();
+    profile.green_trc = srgb.green_trc.clone();
+    profile.blue_trc = srgb.blue_trc.clone();
+    profile.cicp = None;
+    rgb_through(&profile, pixels)
+}
+
+/// RGBA pixels taken through an RGB profile to sRGB, a piece at a time.
+fn rgb_through(profile: &ColorProfile, pixels: &mut [u8]) -> bool {
     let srgb = ColorProfile::new_srgb();
     // A photograph saved in sRGB with the profile written into the file —
     // which is what a browser's own encoder does, and many cameras — is
     // sRGB already. Taken through the transform it came out the same and
     // cost the time of a pass over every pixel and a copy of all of them.
-    if is_srgb_already(&profile, &srgb) {
+    if is_srgb_already(profile, &srgb) {
         return false;
     }
     let Ok(transform) = profile.create_transform_8bit(

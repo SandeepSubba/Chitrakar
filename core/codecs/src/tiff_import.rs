@@ -325,18 +325,30 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             }
         }
     }
-    // Not a float file's: its samples are light, already taken onto the
-    // screen's curve above, as Photoshop takes every 32-bit picture to
-    // be light whatever its profile's curve. Put through a linear
-    // profile as well, the light was brightened twice (40 of 255 came in
-    // at 175 for 110).
+    // Every kind of picture in colour or grey, whatever it was stored as:
+    // a YCbCr one (a JPEG inside) and a palette are RGB once read, and a
+    // Display P3 one of either came in as though it were sRGB.
     if let (
         Some(icc),
-        ColorType::RGB(_) | ColorType::RGBA(_) | ColorType::Gray(_) | ColorType::GrayA(_),
-        false,
-    ) = (icc.as_deref(), color, is_float)
+        ColorType::RGB(_)
+        | ColorType::RGBA(_)
+        | ColorType::Gray(_)
+        | ColorType::GrayA(_)
+        | ColorType::YCbCr(_)
+        | ColorType::Palette(_),
+    ) = (icc.as_deref(), color)
     {
-        chitrakar_color::cms::normalize_rgba8_to_srgb(icc, &mut rgba8);
+        if is_float {
+            // A float file's samples are light, already taken onto the
+            // screen's curve above, as Photoshop takes every 32-bit
+            // picture to be light whatever its profile's curve: put
+            // through a linear profile's curve as well, the light was
+            // brightened twice (40 of 255 came in at 175 for 110). Its
+            // primaries are still its own.
+            chitrakar_color::cms::normalize_light_rgba8_to_srgb(icc, &mut rgba8);
+        } else {
+            chitrakar_color::cms::normalize_rgba8_to_srgb(icc, &mut rgba8);
+        }
     }
     Ok(crate::upright(
         SourceImage {
@@ -734,6 +746,37 @@ mod tests {
         assert_eq!(&got.rgba8[..3], &[srgb(want.r), srgb(want.g), srgb(want.b)]);
         // And not the plain subtraction: a press's cyan is not (0, 255, 255).
         assert_ne!(&got.rgba8[..3], &[0, 255, 255]);
+    }
+
+    /// A float picture's profile still says its primaries: a linear
+    /// ProPhoto 32-bit picture came in as though it were sRGB. Display P3
+    /// has sRGB's curve, so its light on the screen's curve and then
+    /// through P3 is what P3's own transform makes of the same values.
+    #[test]
+    fn a_floating_point_picture_keeps_its_profiles_primaries() {
+        let p3 = chitrakar_color::cms::display_p3_profile_bytes();
+        let light = [0.05f32, 0.5, 0.2];
+        let mut bytes = Vec::new();
+        {
+            let mut out = Cursor::new(&mut bytes);
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            let mut img = enc.new_image::<colortype::RGB32Float>(1, 1).unwrap();
+            img.encoder()
+                .write_tag(Tag::Unknown(34675), &p3[..])
+                .unwrap();
+            img.write_data(&light).unwrap();
+        }
+        let got = crate::decode(&bytes).unwrap();
+        let srgb = |v: f32| (chitrakar_color::linear_to_srgb(v) * 255.0).round() as u8;
+        let mut want = [srgb(light[0]), srgb(light[1]), srgb(light[2]), 255];
+        assert!(chitrakar_color::cms::normalize_rgba8_to_srgb(
+            &p3, &mut want
+        ));
+        assert_eq!(&got.rgba8[..3], &want[..3]);
+        assert_ne!(
+            &got.rgba8[..3],
+            &[srgb(light[0]), srgb(light[1]), srgb(light[2])]
+        );
     }
 
     #[test]

@@ -71,7 +71,6 @@ export function rawByBytes(bytes: Uint8Array): boolean {
   if (starts(bytes, [0x49, 0x49, 0x55, 0x00])) return true;
   const little = starts(bytes, ascii("II*\0"));
   if (!little && !starts(bytes, ascii("MM\0*"))) return false;
-  if (starts(bytes, ascii("CR"), 8)) return true;
   const u16 = (at: number) =>
     at + 2 > bytes.length ? -1 : little ? bytes[at] | (bytes[at + 1] << 8) : (bytes[at] << 8) | bytes[at + 1];
   const u32 = (at: number) =>
@@ -81,6 +80,10 @@ export function rawByBytes(bytes: Uint8Array): boolean {
         ? (bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16)) + bytes[at + 3] * 2 ** 24
         : bytes[at] * 2 ** 24 + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);
   const ifd = u32(4);
+  // A CR2 says "CR", its version 2, and has its first directory straight
+  // after that, at 16: an ordinary TIFF whose first pixel read "CR" was
+  // sent to the raw reader and refused.
+  if (starts(bytes, [0x43, 0x52, 0x02], 8) && ifd === 16) return true;
   const n = ifd < 0 ? -1 : u16(ifd);
   for (let i = 0; i < n; i++) {
     const tag = u16(ifd + 2 + i * 12);
@@ -182,6 +185,12 @@ export function said(err: unknown): string {
     // The raw reader's words for a camera it does not know, or a file
     // that ends where its parts say they go on.
     [/no decoder found/i, "the raw reader does not know this camera, or the file is damaged"],
+    // Whole JPEGs of a kind the reader does not take: said as damage,
+    // which they are not.
+    [
+      /header `DAC`|arithmetic|bits of precision/i,
+      "it is a JPEG of a rarer kind (arithmetic-coded, or 12-bit) that the editor cannot read — save it again as an ordinary JPEG",
+    ],
     [/behind EOF|is behind eof/i, "the file is damaged or cut short"],
     [
       // The last, the browser's words for a reader that ran off its own

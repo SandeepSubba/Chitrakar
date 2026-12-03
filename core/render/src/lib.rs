@@ -13395,9 +13395,13 @@ pub fn artboard_pixels(
     if (w as u64 + 2 * past as u64) * (h as u64 + 2 * past as u64) > MARGIN_MOST {
         past = 0;
     }
+    // At the frame's own scale, not stretched to whole pixels: a frame
+    // 415.35 wide drawn into 415 was shrunk by a part in a thousand, and
+    // every crisp hairline in it came out grey. What a fraction of a
+    // pixel at the far edges leaves over or short is the price.
     let fit = Transform {
-        a: pw / width,
-        d: ph / height,
+        a: sx * scale,
+        d: sy * scale,
         e: past as f32,
         f: past as f32,
         ..Default::default()
@@ -18263,6 +18267,30 @@ mod tests {
         let big = artboard_pixels(&doc, board, 2.0).unwrap().unwrap();
         assert_eq!((big.width, big.height), (80, 60));
         assert_eq!(big.get(10, 10).to_srgb8(), [0, 0, 255, 255]);
+    }
+
+    /// A frame of a size that is not whole pixels exports at its own
+    /// scale: stretched into whole pixels, a hairline came out grey.
+    #[test]
+    fn a_frame_of_a_fractional_size_keeps_its_hairlines_crisp() {
+        let mut doc = Document::new(600, 1000, ColorMode::Rgb);
+        let board = artboard(&mut doc, 415.35, 899.38, (0.0, 0.0));
+        for (i, y) in [100.0f32, 400.0, 800.0].into_iter().enumerate() {
+            let mut line = filled_rect("line", 415.0, 1.0, BLUE);
+            line.transform = Transform::translation(0.0, y);
+            doc.apply(Command::AddNode {
+                parent: board,
+                index: i,
+                node: line,
+            })
+            .unwrap();
+        }
+        let out = artboard_pixels(&doc, board, 1.0).unwrap().unwrap();
+        assert_eq!((out.width, out.height), (415, 899));
+        for y in [100u32, 400, 800] {
+            assert_eq!(out.get(150, y).to_srgb8(), [0, 0, 255, 255], "row {y}");
+            assert_eq!(out.get(150, y + 1).to_srgb8(), [255, 255, 255, 255]);
+        }
     }
 
     /// A feathered mask that runs past a frame's edge is drawn in the

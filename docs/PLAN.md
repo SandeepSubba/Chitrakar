@@ -226,6 +226,11 @@ without reading anything else.*
      of its name, columns not breaking at dashes or en spaces, a lens
      profile dropped by Develop like this, focus hidden under a
      window's footer at 200%.
+     The sixty-eighth: a 5 KB PDF holding the tab through its forms, a
+     CFF2 blend of nothing stopping the engine, a copy left blank by a
+     group made a picture, fractional frames exporting grey hairlines,
+     float and YCbCr TIFFs losing their profiles, the monitor profile
+     dropped by File › New.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -12048,7 +12053,8 @@ without reading anything else.*
   directories point back at themselves was refused in the browser's
   words. Limits written down: CSS variables in an SVG come in black,
   and a `foreignObject` is left out, without a note; a hidden frame
-  exports as a clear picture, and a frame with no name as "untitled -";
+  exports as a clear picture from This frame (Each frame as a picture
+  leaves it out since round 68), and a frame with no name as "untitled -";
   Auto white balance is kept as the numbers it found, so a preset or a
   sync carries one photograph's light to the others; a JPEG-compressed
   TIFF with transparency is refused as damaged.
@@ -13154,6 +13160,72 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-eighth audit (December 2026).** Its check of round 67: the
+  new walk for a PDF's fonts went into every form each time it was
+  named, so five forms each naming the next sixty-four times held the
+  tab two minutes over a 5 KB file (each form once, a few hundred in
+  all); a group of an original turned into a picture left a copy's own
+  layer for it standing in blank, a live copy of a group that had gone
+  (let go of, as a merge lets go); a CFF2 glyph's `blend` with nothing
+  on the stack stopped the engine in the shaper (refused); lines began
+  with an en dash, which joins what it stands between (a line ends
+  after one and never begins with one); and the check of a copy's own
+  layers copied the whole document, pictures and all, for every Make
+  own and Follow again, out of memory at twenty 24-megapixel pictures
+  (counted, not copied). Limits: a family added by hand under a taken
+  name becomes "Fam 2" and "Fam Bold 2", so its bold is drawn thickened;
+  a column broken at en spaces, tabs or thin spaces is not stretched
+  when justified, and two en spaces at a cut leave one hanging; a font
+  a page lists and never draws is still said to be drawn in a stand-in.
+  Its editing pass, a UI designer: a frame of a size that is not whole
+  pixels, as a corner drag with the proportions kept leaves it, was
+  stretched into whole pixels as it was exported, and its hairlines came
+  out grey (drawn at its own scale); "Each frame as a picture" wrote a
+  hidden frame as a picture of nothing (left out, as the PDF leaves it);
+  Paste style left a layer following the kept style it had, which took
+  the pasted look away when the style was kept again (it lets the style
+  go). Limits: a PDF of many layers with shadows draws each shadow
+  alone, about 22 ms apiece; This frame on a hidden frame still writes
+  it clear; a corner radius reads in the layer's own units after a
+  scale; snapping and equal spacing reach across frames; a master cut
+  and pasted leaves its copies empty; typing W on a frame does not keep
+  its proportions though the lock shows pressed.
+  Its files pass, pictures at their extremes: a 32-bit float TIFF or PSD
+  dropped its profile's primaries with its curve, so a linear ProPhoto
+  picture came in as though sRGB (the primaries are taken, the curve not);
+  a YCbCr (JPEG-inside) or palette TIFF, and an indexed PSD, ignored
+  their profiles (read through them); an ordinary TIFF whose first pixel
+  read "CR" was sent to the raw reader as a Canon file and refused (a
+  CR2 is told by its version and its directory's place too); a 1 MB PNG
+  whose colour profile unpacked to half a gigabyte took the engine's
+  memory to a gigabyte for good (a profile past any real one's size is
+  left out); a palette PNG whose transparency listed more entries than
+  its palette came in opaque (cut to the palette, as browsers cut it);
+  an arithmetic-coded or 12-bit JPEG was said to be damaged (said as
+  the kind it is). Limits: an APNG's fallback picture comes in where
+  browsers show its first frame; a 1-pixel-wide subsampled JPEG differs
+  from libjpeg by up to 26 levels; half-float, 4-bit RGB and 12-bit grey
+  TIFFs are refused in the decoder's words; a 72-megapixel export takes
+  the engine near four gigabytes; a 144-megapixel float TIFF is refused.
+  Its interface pass, a colour-critical designer: the monitor profile
+  was dropped by File › New and Open while Preferences went on saying it
+  was in use (given again to each document's engine); the eyedropper
+  read the whole page under Before adjustments and under a layer shown
+  alone, picking colours that were nowhere on the screen (it reads what
+  the view shows); the Text colour well showed the block's colour with
+  part of the block picked, so a red word could not be set black again
+  from it (it shows the picked text's); with several shapes picked the
+  Fill and Stroke wells changed only the first (they reach every picked
+  shape, as Opacity does); the Gradient tool gave a locked picked shape
+  a gradient from a drag on empty page (passed over, as the Fill tool
+  passes it). Limits: the monitor profile is not kept across a reload;
+  the engine's conversion to a monitor profile comes on top of the
+  browser's own, and swatches and wells are not converted; the
+  eyedropper recolours a locked picked layer; colours chosen in the
+  panel's wells do not join the recent colours; undo with a well still
+  focused cancels its preview and cannot be redone; the page shows white
+  where it is clear; PNG and JPEG exports carry no colour tag; the
+  eyedropper reads the picture before the soft proof.
   **A sixty-seventh audit (December 2026).** Its check of round 66: a
   CFF face whose list ended on an offset of nought was read a byte short
   here and as empty by the outliner, so the next list was read as

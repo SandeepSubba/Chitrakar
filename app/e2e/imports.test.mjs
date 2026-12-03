@@ -78,6 +78,10 @@ check(importKind("odd.cr2", bytes([0x89], "PNG")) === "picture", "and a .cr2 tha
   const tiff = bytes("II*", [0], [8, 0, 0, 0], [1, 0], [0, 1, 3, 0, 1, 0, 0, 0, 16, 0, 0, 0], [0, 0, 0, 0]);
   check(importKind("1235", tiff) === "picture", "and a plain TIFF named nothing a picture still");
   check(importKind("1236", bytes("II*", [0], [16, 0, 0, 0], "CR", [2, 0])) === "raw", "a CR2 by its CR");
+  check(
+    importKind("1236b", bytes("II*", [0], [0, 1, 0, 0], "CR", [10, 0])) === "picture",
+    "an ordinary TIFF whose first pixel reads CR is a picture",
+  );
   check(importKind("1237", bytes("FUJIFILMCCD-RAW")) === "raw", "a RAF by its bytes");
   check(importKind("1238", bytes([0, 0, 0, 24], "ftypcrx ")) === "raw", "a CR3 by its brand");
   check(importKind("1239", bytes("IIU", [0])) === "raw", "an RW2 by its bytes");
@@ -112,6 +116,7 @@ check(unreadable("a.png", bytes([0x89]), "broken").includes("broken"), "anything
 check(said(new Error("invalid command: the picture is 9 × 9")) === "the picture is 9 × 9", "the wrapping comes off a sentence");
 check(said("Error: invalid command: io error: out of memory").includes("larger than"), "out of memory is said as size");
 check(said("RuntimeError: capacity overflow").includes("damaged"), "a size past any a list may have is said as damage, not memory");
+check(said("failed to decode image: Format error decoding Jpeg: \"Parsing of the following header `DAC` is not supported,cannot continue\"").includes("arithmetic"), "an arithmetic-coded JPEG is not said to be damaged");
 check(said(new Error("unreachable")).includes("reader stopped"), "a reader's trap is said in words");
 check(said("RuntimeError: unreachable").includes("reader stopped"), "and with the browser's prefix");
 check(

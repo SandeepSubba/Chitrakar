@@ -7083,7 +7083,9 @@ export function App() {
       let id: NodeId | null = null;
       let vector: Extract<NodeKind, { Vector: unknown }>["Vector"] | null = null;
       for (const c of [hit, selected]) {
-        if (c === undefined || c === null) continue;
+        // Not a locked one, as the Fill tool passes it over: picked and
+        // locked, a drag on empty page gave it a gradient.
+        if (c === undefined || c === null || layerAt(c)?.locked) continue;
         const k = JSON.parse(session.kind_json(c)) as NodeKind;
         if (typeof k === "object" && "Vector" in k) {
           id = c;
@@ -12813,7 +12815,45 @@ export function App() {
 
   const setKind = (kind: NodeKind, gesture: boolean) => {
     if (!selectedLayer) return;
-    const cmd: Command = { SetKind: { id: selectedLayer.id, kind } };
+    let cmd: Command = { SetKind: { id: selectedLayer.id, kind } };
+    // A shape's fill or line colour given in the panel with other shapes
+    // picked too reaches them all, as Opacity and Blend do and as a
+    // palette click does: it changed the first alone.
+    const was = selectedKind;
+    const others = selectionSet.filter((id) => id !== selectedLayer.id);
+    if (
+      session &&
+      others.length > 0 &&
+      was &&
+      typeof was === "object" &&
+      "Vector" in was &&
+      typeof kind === "object" &&
+      "Vector" in kind
+    ) {
+      const [a, b] = [was.Vector, kind.Vector];
+      const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
+      const fill = !!b.fill && !same(a.fill, b.fill) && same({ ...a, fill: null }, { ...b, fill: null });
+      const line =
+        !!a.stroke &&
+        !!b.stroke &&
+        !same(a.stroke.color, b.stroke.color) &&
+        same({ ...a, stroke: { ...a.stroke, color: null } }, { ...b, stroke: { ...b.stroke, color: null } });
+      if (fill || line) {
+        const more = others.flatMap((id): Command[] => {
+          let k: NodeKind;
+          try {
+            k = JSON.parse(session.kind_json(id)) as NodeKind;
+          } catch {
+            return [];
+          }
+          if (!k || typeof k !== "object" || !("Vector" in k)) return [];
+          const v = k.Vector;
+          if (fill) return v.fill && !v.gradient ? [{ SetKind: { id, kind: { Vector: { ...v, fill: b.fill } } } }] : [];
+          return v.stroke ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: b.stroke!.color } } } } }] : [];
+        });
+        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+      }
+    }
     if (gesture) preview(cmd);
     else run(cmd);
   };
@@ -13219,7 +13259,9 @@ export function App() {
 
   const exportArtboards = () => {
     if (!session) return;
-    const boards = layers.filter(exportsAsFrame);
+    // Not a hidden one, as the frames' PDF leaves it out: written, it
+    // came out a picture of nothing at all.
+    const boards = layers.filter(exportsAsFrame).filter((l) => l.visible);
     if (boards.length === 0) return;
     // One frame that will not come out stops the set: a page of
     // half-written files is worse than a page that says why.
@@ -14692,6 +14734,21 @@ export function App() {
    * belongs to the machine rather than the document, so it survives a
    * new document and is saved with nothing. */
   const [hasScreenIcc, setHasScreenIcc] = useState(false);
+  /** The screen's profile itself, given again to each new document's
+   * engine: held by the one engine, File › New and Open dropped it while
+   * Preferences went on saying it was in use. */
+  const screenIcc = useRef<Uint8Array | null>(null);
+  useEffect(() => {
+    if (!session || !screenIcc.current) return;
+    try {
+      session.set_display_profile(screenIcc.current);
+      refresh(session);
+    } catch {
+      screenIcc.current = null;
+      setHasScreenIcc(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session]);
   const [proofing, setProofing] = useState(false);
   const [gamutWarn, setGamutWarn] = useState(false);
 
@@ -14830,6 +14887,7 @@ export function App() {
     file.arrayBuffer().then((buf) => {
       try {
         session.set_display_profile(new Uint8Array(buf));
+        screenIcc.current = new Uint8Array(buf);
         setHasScreenIcc(true);
         refresh(session);
       } catch (err) {
@@ -14841,6 +14899,7 @@ export function App() {
   const clearScreenProfile = () => {
     if (!session) return;
     session.clear_display_profile();
+    screenIcc.current = null;
     setHasScreenIcc(false);
     refresh(session);
   };
@@ -16500,7 +16559,9 @@ export function App() {
           onDisplayP3={() => {
             if (!session) return;
             try {
-              session.set_display_profile(display_p3_profile());
+              const p3 = display_p3_profile();
+              session.set_display_profile(p3);
+              screenIcc.current = p3;
               setHasScreenIcc(true);
               refresh(session);
             } catch (err) {
@@ -24552,6 +24613,11 @@ function KindProps({
     };
     // Whether a toggle reads as on: what the selection says where there
     // is one, and what the block says where there is not.
+    // The picked text's colour, or the block's where none or a mix is.
+    const pickedFill = () => {
+      const range = selection();
+      return (range ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "fill", t.fill) : undefined) ?? t.fill;
+    };
     const isOn = (key: "bold" | "italic" | "underline" | "strike"): boolean => {
       const range = selection();
       const block = !!t[key];
@@ -24866,9 +24932,17 @@ function KindProps({
           Colour
           <input
             type="color"
-            value={colorToHex(t.fill)}
+            // The picked text's own colour where part is picked, as Size
+            // and Bold show theirs: showing the block's, a red word read
+            // black, and could not be set black again from here.
+            value={colorToHex(pickedFill())}
             onChange={(e) =>
-              onEdit(styled({ fill: alphaKept(inkOf(e.target.value), t.fill) }), true)
+              onEdit(
+                styled({
+                  fill: alphaKept(inkOf(e.target.value), pickedFill()),
+                }),
+                true,
+              )
             }
             onBlur={onGestureEnd}
             aria-label="Text color"

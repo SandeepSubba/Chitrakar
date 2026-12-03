@@ -2864,6 +2864,12 @@ assert(
     // run stayed where it was, it would have run off the shortened end
     // and coloured two of them.
     const third = addedRed(await paintRed(5, 9), none);
+    // The well shows the picked word's own red, not the block's black:
+    // showing black, it could not be set black again from here.
+    await select(5, 9);
+    await page.waitForTimeout(200);
+    const well = await page.locator('input[aria-label="Text color"]').inputValue();
+    assert(well === "#ff0000", `the colour well shows the picked word's colour (${well})`);
     await setText("aa aaaa");
     await page.waitForTimeout(400);
     const moved = addedRed(await redColumns(), none);
@@ -4086,6 +4092,36 @@ assert(
   second = await canvasPixel(290, 100);
   assert(first[2] > 150 && first[1] < 80, `the style moved on (${first})`);
   assert(second[1] > 140 && second[2] < 120, `and the detached layer stayed (${second})`);
+  // Both picked, the panel's fill reaches both, as Opacity does: it
+  // changed the first alone.
+  await pick("first");
+  await rows.first().click({ modifiers: ["Control"] });
+  await page.waitForTimeout(200);
+  await setColor("Fill color", "#ffaa00");
+  await page.waitForTimeout(300);
+  const [l, r] = [await canvasPixel(90, 100), await canvasPixel(290, 100)];
+  assert(
+    l[0] > 230 && l[1] > 140 && l[2] < 60 && r[0] > 230 && r[1] > 140 && r[2] < 60,
+    `a fill given with two shapes picked reaches both (${l}; ${r})`,
+  );
+  // Locked and picked, a gradient dragged on empty page leaves it be,
+  // as the Fill tool does.
+  await pick("second");
+  await rows.first().locator('button[aria-label^="Lock layer"]').click();
+  await page.waitForTimeout(150);
+  const lockedBefore = await canvasPixel(290, 100);
+  await pickTool("Gradient");
+  await page.mouse.move(...at(160, 20));
+  await page.mouse.down();
+  await page.mouse.move(...at(220, 190), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const lockedAfter = await canvasPixel(290, 100);
+  assert(
+    lockedAfter.every((v, i) => Math.abs(v - lockedBefore[i]) <= 2),
+    `a locked shape is not given a gradient (${lockedBefore} -> ${lockedAfter})`,
+  );
+  await pickTool("Move");
 }
 
 // 8x3a. Typed geometry: the position and size fields place a layer
@@ -11099,6 +11135,20 @@ assert(
     exported[0] === 255 && exported[1] === 0 && exported[2] === 0,
     `the export is the picture, not the screen (${exported})`,
   );
+
+  // A new document is drawn through it too: the profile is the
+  // screen's, and File › New dropped it while the bar still said it.
+  await newDocument(400, 300, "rgb");
+  await page.keyboard.press("Escape");
+  await setColor("Fill colour", "#ff0000");
+  await pickTool("Rect");
+  await page.mouse.move(...at(40, 40));
+  await page.mouse.down();
+  await page.mouse.move(...at(360, 260), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const anew = await canvasPixel(200, 150);
+  assert(anew[0] < 250 && anew[1] > 10, `a new document is shown through the screen's profile too (${anew})`);
 
   await screenProfile("Show sRGB as it is");
   await page.waitForTimeout(400);

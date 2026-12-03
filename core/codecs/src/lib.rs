@@ -107,6 +107,81 @@ pub fn fits(width: u32, height: u32) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// The most a PNG's colour profile may unpack to: real ones are a few
+/// kilobytes, the largest tables a few megabytes.
+const PNG_PROFILE_MOST: u64 = 8 << 20;
+
+/// A PNG mended where its reader would go wrong; `None` for any file
+/// that needs nothing. A colour profile that unpacks past any real one's
+/// size is left out: the reader unpacked one of a 1 MB file to half a
+/// gigabyte, and the engine's memory, which never gives back what it has
+/// taken, stayed a gigabyte for the life of the tab. A palette's
+/// transparency listing more entries than the palette has is cut to the
+/// palette, as libpng and browsers cut it: the reader passed over the
+/// whole of it, and every pixel came in opaque.
+fn png_mended(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut out = bytes[..8].to_vec();
+    let mut changed = false;
+    let mut palette_type = false;
+    let mut palette_len: Option<usize> = None;
+    let mut at = 8usize;
+    while at + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let end = at.checked_add(12)?.checked_add(len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let data = &bytes[at + 8..at + 8 + len];
+        match kind {
+            b"IHDR" if len >= 10 => palette_type = data[9] == 3,
+            b"PLTE" => palette_len = Some(len / 3),
+            b"iCCP" => {
+                // A name, a nought, the method, then the deflated profile.
+                let packed = data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .and_then(|name| data.get(name + 2..))
+                    .unwrap_or(&[]);
+                let unpacked = std::io::copy(
+                    &mut flate2::read::ZlibDecoder::new(packed).take(PNG_PROFILE_MOST + 1),
+                    &mut std::io::sink(),
+                )
+                .unwrap_or(0);
+                if unpacked > PNG_PROFILE_MOST {
+                    changed = true;
+                    at = end;
+                    continue;
+                }
+            }
+            b"tRNS" if palette_type => {
+                if let Some(n) = palette_len.filter(|n| len > *n) {
+                    let mut crc = flate2::Crc::new();
+                    crc.update(b"tRNS");
+                    crc.update(&data[..n]);
+                    out.extend_from_slice(&(n as u32).to_be_bytes());
+                    out.extend_from_slice(b"tRNS");
+                    out.extend_from_slice(&data[..n]);
+                    out.extend_from_slice(&crc.sum().to_be_bytes());
+                    changed = true;
+                    at = end;
+                    continue;
+                }
+            }
+            b"IDAT" if !changed => return None,
+            _ => {}
+        }
+        out.extend_from_slice(&bytes[at..end]);
+        at = end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    changed.then_some(out)
+}
+
 /// Decode PNG or JPEG bytes (format sniffed from content). An embedded ICC
 /// profile is honored: pixels are normalized to sRGB at this edge, so the
 /// engine holds exactly one internal encoding.
@@ -114,6 +189,14 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     if tiff_import::is_tiff(bytes) {
         return tiff_import::decode_tiff(bytes);
     }
+    let unbombed;
+    let bytes = match png_mended(bytes) {
+        Some(b) => {
+            unbombed = b;
+            &unbombed[..]
+        }
+        None => bytes,
+    };
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut decoder = reader.into_decoder()?;
     let (w, h) = image::ImageDecoder::dimensions(&decoder);
@@ -527,12 +610,72 @@ pub(crate) fn blended_page(
 
 #[cfg(test)]
 mod tests {
+    /// A PNG of chunks written here: the signature, each chunk with its
+    /// length and check.
+    fn png_of(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, data) in chunks {
+            let mut crc = flate2::Crc::new();
+            crc.update(&kind[..]);
+            crc.update(data);
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&kind[..]);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        out
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    /// A palette's transparency listing more entries than the palette
+    /// is cut to it, as browsers cut it: the whole was passed over and
+    /// every pixel came in opaque. And a colour profile that unpacks past
+    /// any real one's size is left out rather than unpacked.
+    #[test]
+    fn a_png_s_overlong_transparency_and_profile_bomb_are_mended() {
+        use super::*;
+        let ihdr = |colour: u8| {
+            let mut d = Vec::new();
+            d.extend_from_slice(&2u32.to_be_bytes());
+            d.extend_from_slice(&1u32.to_be_bytes());
+            d.extend_from_slice(&[8, colour, 0, 0, 0]);
+            d
+        };
+        let paletted = png_of(&[
+            (b"IHDR", ihdr(3)),
+            (b"PLTE", vec![255, 0, 0, 0, 0, 255]),
+            (b"tRNS", vec![0, 255, 255, 255]),
+            (b"IDAT", zlib(&[0, 0, 1])),
+            (b"IEND", Vec::new()),
+        ]);
+        let img = decode(&paletted).unwrap();
+        assert_eq!(img.rgba8[3], 0, "index 0 is clear: {:?}", img.rgba8);
+        assert_eq!(&img.rgba8[4..8], &[0, 0, 255, 255]);
+        let mut iccp = b"bomb\0\0".to_vec();
+        iccp.extend_from_slice(&zlib(&vec![0u8; 9 << 20]));
+        let bombed = png_of(&[
+            (b"IHDR", ihdr(2)),
+            (b"iCCP", iccp),
+            (b"IDAT", zlib(&[0, 10, 20, 30, 40, 50, 60])),
+            (b"IEND", Vec::new()),
+        ]);
+        assert!(png_mended(&bombed).is_some_and(|m| m.len() < 200));
+        let img = decode(&bombed).unwrap();
+        assert_eq!(&img.rgba8, &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
 
     /// Laid on white the way the page shows it: half a red is the pink a
     /// screen shows, not the paler one linear light makes.
     #[test]
     fn a_jpeg_lays_what_is_clear_on_white_as_the_page_shows_it() {
         use super::*;
+
         let half_red = LinearRgba {
             r: 0.5,
             g: 0.0,

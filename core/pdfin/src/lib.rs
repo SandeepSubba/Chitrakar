@@ -74,11 +74,24 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
 /// that the file does not carry and that are not one of the fourteen
 /// every reader has, each with whether it is for Chinese, Japanese or
 /// Korean text.
+/// What the walk for fonts has been through: the names said, and the
+/// forms looked in. A form listed many times over, in forms listed many
+/// times over, was walked each time: five forms each naming the next
+/// sixty-four times held the page two minutes.
+#[derive(Default)]
+struct Seen {
+    names: std::collections::HashSet<Vec<u8>>,
+    forms: std::collections::HashSet<(i32, i32)>,
+    /// Forms looked in, all told, so a file of many different forms is
+    /// read only so far.
+    looked: usize,
+}
+
 fn fonts_not_carried(
     fonts: &hayro::hayro_syntax::object::Dict<'_>,
     forms: &hayro::hayro_syntax::object::Dict<'_>,
     depth: usize,
-    seen: &mut std::collections::HashSet<Vec<u8>>,
+    seen: &mut Seen,
 ) -> Vec<(String, bool)> {
     use hayro::hayro_syntax::object::{Array, Dict, Name, Stream};
     let mut out = Vec::new();
@@ -153,7 +166,9 @@ fn fonts_not_carried(
             "courier",
             "couriernew",
             "couriernewpsmt",
+            "couriernewps",
             "symbol",
+            "symbolmt",
             "zapfdingbats",
         ]
         .contains(&family.as_str());
@@ -165,12 +180,22 @@ fn fonts_not_carried(
         } else {
             base
         };
-        if seen.insert(name.as_bytes().to_vec()) {
+        if seen.names.insert(name.as_bytes().to_vec()) {
             out.push((name, cjk));
         }
     }
     if depth < 4 {
         for key in forms.keys().take(256) {
+            // Each form once, and a few hundred in all.
+            if let Some(r) = forms.get_ref(key.as_ref()) {
+                if !seen.forms.insert((r.obj_number, r.gen_number)) {
+                    continue;
+                }
+            }
+            seen.looked += 1;
+            if seen.looked > 512 {
+                break;
+            }
             let Some(form) = forms.get::<Stream<'_>>(key.as_ref()) else {
                 continue;
             };
@@ -272,7 +297,7 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // given whose name says sans, serif or mono, and is never asked of the
     // name: a Japanese Noto Sans came in blank, and a Calibri in another
     // face, with nothing said. So the page's fonts are read here too.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = Seen::default();
     for (name, cjk) in
         fonts_not_carried(&p.resources().fonts, &p.resources().x_objects, 0, &mut seen)
     {
@@ -399,6 +424,42 @@ mod tests {
                 ("NotoSansCJKjp-Regular".to_string(), true)
             ]
         );
+    }
+
+    /// Forms naming the next form many times over are each looked in
+    /// once: five forms each naming the next sixty-four times held the
+    /// page two minutes as the fonts were looked for.
+    #[test]
+    fn forms_named_many_times_are_looked_in_once() {
+        let names = |to: usize| {
+            (0..64)
+                .map(|i| format!("/X{i} {to} 0 R"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /XObject << {} >> >> >>", names(5)),
+            "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+        ];
+        for i in 0..5 {
+            let next = if i + 1 < 5 {
+                names(6 + i)
+            } else {
+                String::new()
+            };
+            objects.push(format!("<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << {next} >> /Font << /G1 10 0 R >> >> /Length 0 >>\nstream\n\nendstream"));
+        }
+        objects.push("<< /Type /Font /Subtype /TrueType /BaseFont /Gill >>".to_string());
+        let started = std::time::Instant::now();
+        let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+        assert!(
+            started.elapsed().as_secs_f32() < 2.0,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(page.missing_fonts, vec![("Gill".to_string(), false)]);
     }
 
     #[test]
