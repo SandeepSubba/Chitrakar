@@ -3164,6 +3164,7 @@ impl Session {
         id: NodeId,
         tolerance: f32,
     ) -> Result<(usize, usize), EngineError> {
+        self.none_locked(&[id], "simplified")?;
         let node = self.doc.node(id)?;
         let NodeKind::Vector {
             shape:
@@ -5626,10 +5627,18 @@ impl Session {
                 "an export of {pw}x{ph} is larger than can be made"
             )));
         }
-        let past = self.export_past(scale).min(1024);
-        if !Self::export_room(pw, ph, past, false, self.surfaces_deep()) {
+        // And what drawing it needs, worked out rather than asked for:
+        // the surface, one more for each level of the document stacked on
+        // it, and the eight-bit copy encoded. Asked of the allocator first
+        // (`export_room`), the asking grew the engine's memory to hold it
+        // — memory WebAssembly never gives back — and a frame of 8000
+        // square, which had exported, was refused.
+        let needs = (pw as u64)
+            .saturating_mul(ph as u64)
+            .saturating_mul(16 * (1 + self.surfaces_deep().saturating_sub(1) as u64) + 4);
+        if needs > 3_500_000_000 {
             return Err(EngineError::BadCommand(format!(
-                "there is not enough memory left to make a picture of {pw} × {ph}; remove some layers, or make it smaller"
+                "there is not enough memory to make a picture of {pw} × {ph}; make it smaller"
             )));
         }
         let Some(surface) = chitrakar_render::artboard_pixels(&self.doc, id, scale)? else {
@@ -6051,6 +6060,7 @@ impl Session {
     /// and nothing done.
     pub fn as_path(&mut self, id: NodeId) -> Result<bool, EngineError> {
         const KAPPA: f32 = 0.552_284_8;
+        self.none_locked(&[id], "made a path")?;
         let node = self.doc.node(id)?;
         let chitrakar_doc::NodeKind::Vector { shape, .. } = &node.kind else {
             return Err(EngineError::BadCommand("not a shape layer".into()));
@@ -8788,6 +8798,44 @@ impl Session {
             // region of nothing, and a diamond through the sides' middles
             // was let go with the page's corners still to pick.
             && self.region_rings(&selection).is_ok_and(|rings| {
+                // Asked cheaply first, as most regions answer: a box short
+                // of the page, or a corner or the middle outside, is not
+                // the page — measured with the booleans every time, a
+                // wand's sky of fifty thousand rings held the page a
+                // minute.
+                let inside = |x: f32, y: f32| {
+                    let mut odd = false;
+                    for ring in &rings {
+                        for i in 0..ring.len() {
+                            let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+                            if (p[1] > y) != (q[1] > y)
+                                && x < p[0] + (y - p[1]) / (q[1] - p[1]) * (q[0] - p[0])
+                            {
+                                odd = !odd;
+                            }
+                        }
+                    }
+                    odd
+                };
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for p in rings.iter().flatten() {
+                    (x0, y0, x1, y1) = (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1]));
+                }
+                let e = 0.25;
+                let boxed = x0 <= 1e-3 && y0 <= 1e-3 && x1 >= w - 1e-3 && y1 >= h - 1e-3;
+                let held = [(e, e), (w - e, e), (w - e, h - e), (e, h - e), (w / 2.0, h / 2.0)]
+                    .iter()
+                    .all(|&(x, y)| inside(x, y));
+                if !(boxed && held) {
+                    return false;
+                }
+                let points: usize = rings.iter().map(|r| r.len()).sum();
+                if points > 20_000 {
+                    // Too many to measure in good time: kept, inside out —
+                    // at worst a region of nothing, where measuring held
+                    // the page for a minute.
+                    return false;
+                }
                 let page = vec![vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]];
                 chitrakar_render::boolean::combine_or_nudge(
                     &page,
@@ -11225,6 +11273,7 @@ impl Session {
     /// geometry is copied into the block's own space, so the block stands
     /// alone afterwards and the shape layer can go or stay. One undo step.
     pub fn text_along(&mut self, text: NodeId, shape: NodeId) -> Result<(), EngineError> {
+        self.none_locked(&[text], "set along a path")?;
         let NodeKind::Text(spec) = &self.doc.node(text)?.kind else {
             return Err(EngineError::BadCommand(
                 "only text goes along a path".into(),
@@ -20882,6 +20931,16 @@ mod tests {
         assert!(said(session.outline_stroke(ids[0])).contains("locked"));
         assert!(said(session.join_paths(ids[1], ids[0])).contains("locked"));
         assert!(said(session.text_to_outlines(ids[0])).contains("locked"));
+        assert!(session
+            .as_path(ids[0])
+            .unwrap_err()
+            .to_string()
+            .contains("locked"));
+        assert!(session
+            .simplify_path(ids[0], 1.0)
+            .unwrap_err()
+            .to_string()
+            .contains("locked"));
         assert_eq!(session.document().children_of(root).unwrap().len(), 3);
     }
 

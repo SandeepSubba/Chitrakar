@@ -1537,9 +1537,10 @@ function dropUnsettled(el: Element | null): boolean {
   return true;
 }
 
-/** Whether the Colorize box, ticked, started the tint itself (from a
- * saturation of nought), so unticking it can put that back. */
-let tintStarted = false;
+/** The layers whose Colorize box, ticked, started the tint itself (from
+ * a saturation of nought), so unticking it can put that back — each its
+ * own: one flag for all, unticking one layer read another's ticking. */
+const tintStarted = new Set<NodeId | null | undefined>();
 
 /** The drops whose messages are being gathered, newest last, and the
  * alert they stand in for. Each drop gathering by itself put back what
@@ -5051,6 +5052,8 @@ export function App() {
   /** The block the Text tool put down a moment ago, for a pinch begun
    * with the same finger to take back: the finger had moved far enough
    * to be the tool's before the second one landed. */
+  /** The step a held finger's press made once it settled (`releaseHeldPress`). */
+  const heldActed = useRef<{ mark: number; pointer: number; at: number } | null>(null);
   const justDropped = useRef<{ mark: number; at: number; pointer: number | null } | null>(null);
 
   /** A shape put in the middle of the view at a size it can be seen at,
@@ -6497,6 +6500,8 @@ export function App() {
    * these rather than step by step, so the zoom cannot drift over a long
    * gesture. */
   const pinchRef = useRef<{
+    /** The two fingers the pinch began with: it is theirs alone. */
+    ids: [number, number];
     dist: number;
     mid: [number, number];
     zoom: number;
@@ -6523,7 +6528,9 @@ export function App() {
       setPenHandles((hs) => hs.slice(0, pen.index));
     }
     abandonGesture();
+    const ids = [...touchesRef.current.keys()] as [number, number];
     pinchRef.current = {
+      ids,
       dist: Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]) || 1,
       mid: [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2],
       zoom: view.zoom,
@@ -6573,6 +6580,22 @@ export function App() {
     setGuides({ x: [], y: [] });
     // One that had reached it and dropped a text block, with nothing
     // done since, takes the block back: a pinch is not a wish for text.
+    // A press that acted once it had settled — a fill, a wand's pick —
+    // with the second finger of a pinch or a tap landing after it: the
+    // fingers were asking for the view, or for undo, not for the fill,
+    // which is taken back while nothing has been done since.
+    const acted = heldActed.current;
+    heldActed.current = null;
+    if (
+      session &&
+      acted &&
+      pointersDown.current.has(acted.pointer) &&
+      performance.now() - acted.at < 400 &&
+      session.history_mark() === acted.mark
+    ) {
+      session.take_back();
+      refresh(session);
+    }
     const dropped = justDropped.current;
     justDropped.current = null;
     // Only while the finger that dropped it is still down: a tap that
@@ -6694,11 +6717,21 @@ export function App() {
     if (long?.id === e.pointerId && Math.hypot(e.clientX - long.x, e.clientY - long.y) > (long.defer ? PEN_HOLD_SLOP : LONG_PRESS_SLOP)) {
       clearLong();
     }
+    // A pen near the glass is the hand at work, and the finger resting is
+    // its heel: its long press goes as its pan does. Left standing, the
+    // canvas's menu opened under the palm and took the pen's next stroke.
+    if (long && long.id !== e.pointerId && e.pointerType === "pen") clearLong();
     if (e.pointerType === "touch" && touchesRef.current.has(e.pointerId)) {
       tapsRef.current.move(e.pointerId, e.clientX, e.clientY);
       touchesRef.current.set(e.pointerId, canvasPoint(e));
       const pinch = pinchRef.current;
-      const pts = [...touchesRef.current.values()];
+      // The two that began it, and only while both are down: measured
+      // from whichever two were left, a third finger's lift — every
+      // three-finger redo — threw the page a thousand pixels and more.
+      const a = pinch ? touchesRef.current.get(pinch.ids[0]) : undefined;
+      const b = pinch ? touchesRef.current.get(pinch.ids[1]) : undefined;
+      if (pinch && !(a && b)) return;
+      const pts = a && b ? [a, b] : [];
       if (pinch && pts.length >= 2) {
         const dist =
           Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]) || 1;
@@ -6760,8 +6793,16 @@ export function App() {
       // has already let go of whatever the first finger had begun, so
       // what is undone is the step before the tap, not half of it.
       const tapped = tapsRef.current.up(e.pointerId, performance.now());
-      if (tapped === 2) undo();
-      else if (tapped === 3) redo();
+      // With text being typed on the canvas, the taps walk its own steps,
+      // as Ctrl+Z there does: the document's undo took the whole new
+      // block away.
+      if (tapped === 2) {
+        if (inlineText) stepInline(true);
+        else undo();
+      } else if (tapped === 3) {
+        if (inlineText) stepInline(false);
+        else redo();
+      }
     }
   };
 
@@ -7119,8 +7160,16 @@ export function App() {
     dropHeldPress();
     if (pinchRef.current || ignoredRef.current.has(held.e.pointerId)) return;
     replaying.current = true;
+    const before = session?.history_mark();
     try {
       onCanvasPointerDown(held.e);
+      // What the press did, so a second finger landing late — still a
+      // tap's or a pinch's — can take it back (`abandonGesture`).
+      const after = session?.history_mark();
+      heldActed.current =
+        session && after !== undefined && after !== before
+          ? { mark: after, pointer: held.e.pointerId, at: performance.now() }
+          : null;
     } catch (err) {
       // A capture asked for after the finger lifted.
       console.warn("held press:", err);
@@ -7247,7 +7296,21 @@ export function App() {
     // used to let go of the block, which took the editor away without
     // its blur, so the edit stayed an open preview and no other block
     // could be opened for editing.
-    if (inlineText) closeInlineText(true);
+    if (inlineText) {
+      // A finger's press waits a moment first: it may be the first of a
+      // pinch or of a two-finger tap, which are the view's and undo's,
+      // and closing at once put the keyboard away mid-word and sent the
+      // next letters to the tools. Whatever else, a tap beside the text
+      // only finishes it.
+      if (e.pointerType === "touch" && touchesRef.current.size <= 1) {
+        const close = closeInlineText;
+        window.setTimeout(() => {
+          if (!pinchRef.current && touchesRef.current.size <= 1) close(true);
+        }, TOUCH_SETTLE_MS);
+        return;
+      }
+      closeInlineText(true);
+    }
     // A handle's drag still open from before — its button came up where
     // the page never heard it — ends here, as the one step it was: a
     // press elsewhere left it a preview, and undo threw it away.
@@ -7409,7 +7472,7 @@ export function App() {
       const isPath =
         typeof k === "object" && "Vector" in k && "Path" in k.Vector.shape;
       if (typeof k === "object" && "Vector" in k && !isPath) {
-        if (layerAt(hit)?.locked) return;
+        if (heldByLock(hit)) return;
         try {
           session.as_path(hit);
         } catch (err) {
@@ -20237,6 +20300,7 @@ export function App() {
               )}
               {selectedKind && (
                 <KindProps
+                  layer={selected}
                   kind={selectedKind}
                   boxAxesSeen={
                     selLocal && selToScreen
@@ -24346,6 +24410,8 @@ interface CurvesPanelProps {
 }
 
 interface KindPropsProps {
+  /** The layer whose kind this is: what Colorize remembers it by. */
+  layer?: NodeId | null;
   kind: NodeKind;
   /** How the picked shape's box lies on the screen (`boxAxes`): the
    * gradient's angle is read and turned as it is seen there. */
@@ -24395,6 +24461,7 @@ interface KindPropsProps {
 /** Parameter editors for the selected node's kind — the panel that makes
  * every layer's settings revisitable (the non-destructive contract). */
 function KindProps({
+  layer,
   kind,
   bins,
   dpi,
@@ -24505,11 +24572,12 @@ function KindProps({
                       // set on purpose before ticking stays.
                       saturation: (() => {
                         if (e.target.checked) {
-                          tintStarted = p.saturation === 0;
-                          return tintStarted ? -0.5 : p.saturation;
+                          if (p.saturation === 0) tintStarted.add(layer);
+                          else tintStarted.delete(layer);
+                          return p.saturation === 0 ? -0.5 : p.saturation;
                         }
-                        const back = tintStarted && p.saturation === -0.5;
-                        tintStarted = false;
+                        const back = tintStarted.has(layer) && p.saturation === -0.5;
+                        tintStarted.delete(layer);
                         return back ? 0 : p.saturation;
                       })(),
                     },
@@ -25195,12 +25263,37 @@ function KindProps({
     // block itself when nothing is selected.
     const styled = (change: Styling): NodeKind => {
       const range = selection();
-      if (!range) {
+      // The whole of it picked is the block: written as a run over every
+      // letter, it outranked the block for good, and the block's own Bold
+      // and Size read and changed what nothing showed. What runs said of
+      // it goes, so the block's word is the one that shows — sizes of
+      // their own scaled with it, so a superscript stays a superscript.
+      const whole = range !== null && range[0] <= 0 && range[1] >= new TextEncoder().encode(t.text).length;
+      if (!range || whole) {
         const block: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(change)) {
           block[k] = v ?? (k === "font" ? "" : false);
         }
-        return { Text: { ...t, ...block } } as NodeKind;
+        if (!range) return { Text: { ...t, ...block } } as NodeKind;
+        const keys = Object.keys(change) as (keyof StyleRun)[];
+        const runs = (t.runs ?? [])
+          .map((r) => {
+            const out: StyleRun = { ...r };
+            for (const k of keys) {
+              if (k === "size" && typeof r.size === "number" && typeof change.size === "number" && t.size > 0) {
+                out.size = r.baseline ? (r.size * change.size) / t.size : null;
+              } else {
+                (out as unknown as Record<string, unknown>)[k] = null;
+              }
+            }
+            return out;
+          })
+          .filter((r) =>
+            (["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline"] as const).some(
+              (k) => r[k] !== null && r[k] !== undefined,
+            ),
+          );
+        return { Text: { ...t, ...block, runs } } as NodeKind;
       }
       return {
         Text: {
@@ -25279,8 +25372,23 @@ function KindProps({
             : t.size;
           // To a thousand: on a page at 300 dpi, 200 was 48 points, short
           // of a poster's heading.
+          // The block's size takes its superscripts and subscripts with
+          // it: kept at their old size, a superscript at 96 was a third of
+          // the text, and turned off it came back at the old 48.
           return slider("Size", shown, 8, 1000, 1, (v) =>
-            selection() ? styled({ size: v }) : { Text: { ...t, size: v } },
+            selection()
+              ? styled({ size: v })
+              : {
+                  Text: {
+                    ...t,
+                    size: v,
+                    runs: (t.runs ?? []).map((r) =>
+                      r.baseline && typeof r.size === "number" && t.size > 0
+                        ? { ...r, size: Math.round(((r.size * v) / t.size) * 100) / 100 }
+                        : r,
+                    ),
+                  },
+                },
           );
         })()}
         <div className="align-bar" role="group" aria-label="Text alignment">

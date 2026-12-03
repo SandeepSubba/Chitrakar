@@ -118,6 +118,9 @@ check(said("Error: invalid command: io error: out of memory").includes("larger t
 check(said("RuntimeError: capacity overflow").includes("damaged"), "a size past any a list may have is said as damage, not memory");
 check(said("failed to decode image: Format error decoding Jpeg: \"Parsing of the following header `DAC` is not supported,cannot continue\"").includes("arithmetic"), "an arithmetic-coded JPEG is not said to be damaged");
 check(said(new Error("unreachable")).includes("reader stopped"), "a reader's trap is said in words");
+check(said("failed to decode image: Format error decoding Jpeg: Horizontal sample is not a power of two(3)").includes("3×1"), "a 3×1 JPEG is not said to be damaged");
+check(said("UnsupportedProfileConnection").includes("one way only"), "a one-way profile is said in words");
+check(said("TIFF: a tiled picture of fewer than eight bits a sample is not read; save it again in strips, or at 8 bits").includes("in strips"), "a tiled narrow TIFF says what it is");
 check(said("RuntimeError: unreachable").includes("reader stopped"), "and with the browser's prefix");
 check(
   said("invalid command: SVG data parsing failed cause nodes limit reached").includes("more parts"),

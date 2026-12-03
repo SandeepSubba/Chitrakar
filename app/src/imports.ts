@@ -191,6 +191,11 @@ export function said(err: unknown): string {
       /header `DAC`|arithmetic|bits of precision/i,
       "it is a JPEG of a rarer kind (arithmetic-coded, or 12-bit) that the editor cannot read — save it again as an ordinary JPEG",
     ],
+    // A colour sampling the reader does not take (3×1): whole, but rare.
+    [
+      /sample is not a power of two/i,
+      "it is a JPEG with an unusual colour sampling (3×1) that the editor cannot read — save it again as an ordinary JPEG",
+    ],
     [/behind EOF|is behind eof/i, "the file is damaged or cut short"],
     [
       // The last, the browser's words for a reader that ran off its own
@@ -228,6 +233,12 @@ export function said(err: unknown): string {
     [/^InvalidFont$/i, "it is not a font file this editor can read"],
     // A colour profile's reader's own words.
     [/^InvalidProfile$/i, "the file is damaged, or is not a colour profile"],
+    // The library's word alone: a profile that describes its colours one
+    // way only, which cannot be worked back to a screen's numbers.
+    [
+      /^UnsupportedProfileConnection$/i,
+      "its colours cannot be worked back from the page's (it describes them one way only) — choose a profile made for this screen",
+    ],
     [/profile device space is Gray, expected RGB/i, "it is a grey profile, and a screen's is a colour (RGB) one"],
     [/profile device space is \w+, expected RGB/i, "it is not a screen's colour (RGB) profile"],
     [/profile device space is \w+, expected CMYK/i, "it is not a press (CMYK) profile"],

@@ -74,6 +74,30 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             "its colours are kept in separate planes, which is not read; save it again with the pixels interleaved",
         ));
     }
+    // Kinds the reader cannot take, said as what they are: handed on,
+    // they failed as "damaged" or as channels the file does not have.
+    fn tag(dec: &mut Decoder<Cursor<&[u8]>>, t: Tag) -> Option<u32> {
+        dec.find_tag_unsigned::<u32>(t).ok().flatten()
+    }
+    let samples = tag(&mut dec, Tag::SamplesPerPixel).unwrap_or(1);
+    let bits = dec
+        .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
+        .ok()
+        .flatten()
+        .and_then(|b| b.first().copied())
+        .unwrap_or(1);
+    let tiled = tag(&mut dec, Tag::TileWidth).is_some();
+    let grey = matches!(tag(&mut dec, Tag::PhotometricInterpretation), Some(0 | 1));
+    if samples == 1 && bits < 8 && tiled {
+        return Err(bad(
+            "a tiled picture of fewer than eight bits a sample is not read; save it again in strips, or at 8 bits",
+        ));
+    }
+    if grey && samples == 2 && (tiled || !matches!(bits, 8 | 16)) {
+        return Err(bad(
+            "grey with transparency is read at 8 or 16 bits, in strips; save it again so, or as RGB",
+        ));
+    }
     let color = match as_plain_grey(bytes) {
         Some(plain) => {
             as_grey = plain.bytes;

@@ -225,7 +225,11 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     // A camera or a phone held on its side keeps its pixels as the sensor
     // read them and says in the EXIF which way is up; every viewer turns
     // the picture to match, so it comes in turned.
-    let orientation = image::ImageDecoder::orientation(&mut decoder)
+    // A JPEG's by its first EXIF segment, as every viewer reads it.
+    let orientation = crate::exif::jpeg_orientation(bytes)
+        .and_then(image::metadata::Orientation::from_exif)
+        .map(Ok)
+        .unwrap_or_else(|| image::ImageDecoder::orientation(&mut decoder))
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let (width, height, mut rgba8) = match eight_bit(decoder)? {
         Ok(done) => done,
@@ -793,6 +797,22 @@ mod tests {
                 "orientation {orientation}: the bottom"
             );
         }
+        // Two EXIF segments, 8 and then 1: the first is the one every
+        // viewer reads, so the picture comes in turned.
+        let segment = |o: u8| {
+            let mut exif = b"Exif  II*         ".to_vec();
+            exif.extend_from_slice(&[o, 0, 0, 0, 0, 0, 0, 0]);
+            let mut seg = vec![0xff, 0xe1];
+            seg.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+            seg.extend_from_slice(&exif);
+            seg
+        };
+        let mut file = jpeg[..2].to_vec();
+        file.extend_from_slice(&segment(8));
+        file.extend_from_slice(&segment(1));
+        file.extend_from_slice(&jpeg[2..]);
+        let img = decode(&file).unwrap();
+        assert_eq!((img.width, img.height), (h, w), "by the first segment");
     }
 
     #[test]

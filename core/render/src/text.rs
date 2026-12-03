@@ -3442,6 +3442,14 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
             if first {
                 used = w;
                 first = false;
+            } else if word.is_empty() {
+                // A second space after the first — two after a full stop —
+                // hangs on the line it follows, as a browser's does, and is
+                // never where a line ends: broken there, the next line
+                // began with a space, indented, and a line cut just after
+                // one kept it on its end, which justify and right-set
+                // lines counted as width.
+                used += joined;
             } else if used + joined <= limit {
                 used += joined;
             } else {
@@ -3459,7 +3467,9 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                         start = c;
                     }
                     _ => {
-                        out.push((paragraph[start..pos - 1].to_string(), para_at + start));
+                        // Without the spaces it ended on: they hang.
+                        let line = paragraph[start..pos - 1].trim_end_matches(' ');
+                        out.push((line.to_string(), para_at + start));
                         start = pos;
                     }
                 }
@@ -4695,6 +4705,18 @@ mod tests {
         let mut cut = spec("aa bb", 20.0);
         cut.width = line_width("aa", 0, &cut, 1.0) + 1.0;
         assert_eq!(lines_only(&cut, 1.0), vec!["aa", "bb"]);
+        // Two spaces at a cut — after a full stop — hang on the line they
+        // follow: no line begins with one, and none ends with one.
+        for extra in [0.5, 4.0, 8.0] {
+            let mut two = spec("aa.  bb.  cc", 20.0);
+            two.width = line_width("aa.", 0, &two, 1.0) + extra;
+            let lines = lines_only(&two, 1.0);
+            assert_eq!(
+                lines,
+                vec!["aa.", "bb.", "cc"],
+                "at {extra} past the first word"
+            );
+        }
     }
 
     /// Chinese and Japanese, written without spaces, wrap between their

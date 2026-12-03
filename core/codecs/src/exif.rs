@@ -44,6 +44,42 @@ fn exif_of_jpeg(file: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// Which way up a JPEG is meant to be seen, by its first EXIF segment's
+/// Orientation (0x0112), as browsers and other readers take it: the
+/// decoder kept the last one, and a file with two came in turned unlike
+/// it does everywhere else. `None` when there is none to say.
+pub fn jpeg_orientation(file: &[u8]) -> Option<u8> {
+    let t = exif_of_jpeg(file)?;
+    let little = match t.get(..4)? {
+        [b'I', b'I', 42, 0] => true,
+        [b'M', b'M', 0, 42] => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b = t.get(at..at + 2)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let b = t.get(4..8)?;
+    let ifd = if little {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    } as usize;
+    let n = u16_at(ifd)? as usize;
+    (0..n.min(512)).find_map(|i| {
+        let e = ifd + 2 + i * 12;
+        (u16_at(e)? == 0x0112 && u16_at(e + 2)? == 3)
+            .then(|| u16_at(e + 8))
+            .flatten()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| (1..=8).contains(v))
+    })
+}
+
 /// A TIFF's first directory and its EXIF directory, read for the fields
 /// a [`Capture`] keeps. Either byte order; anything out of bounds or of
 /// an unexpected type is left unread rather than refused.

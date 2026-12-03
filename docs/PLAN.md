@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-seventh: Inverse holding the page a minute on a wand's
+     sky, frames of 64 megapixels refused, styling the whole text leaving
+     the block's controls dead, double spaces breaking justification, a
+     third finger's lift throwing the view, valid TIFFs called damaged.
      The seventy-sixth: a frame exported at its own scale stopping the
      engine, an old window marking the new build's page whole, a Hebrew
      vowel losing its colour, locked layers merged and outlined away, an
@@ -13200,6 +13204,61 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-seventh audit (December 2026).** Its check of round 76:
+  Inverse measured every region with the shape booleans to ask whether
+  it was the whole page, and a wand's sky of fifty thousand rings held
+  the page a minute (a box short of the page, or a corner or the middle
+  outside, answers at once, and a region of more than twenty thousand
+  points is kept inside out unmeasured); a frame of 64 megapixels was
+  refused for want of memory it did not need, asked of the allocator as
+  the page's export asks — which itself grows the engine's memory for
+  good (worked out instead: the surface, a level a nesting, the copy
+  encoded); Colorize's memory of starting its tint was one for every
+  layer (one a layer); Simplify path, the Node tool's first press and
+  text along a path rewrote locked layers or a locked group's children
+  (refused, or passed over). Limits: where a face joins shadda and a
+  vowel into one glyph, colouring the first colours both; an adjustment
+  clipped to a hidden layer reads nothing for its Auto; a page export of
+  8000 square on an empty document is refused as too much.
+  Its editing pass, typography: styling the whole text through a pick —
+  as a double-click opens it — wrote a run over every letter, and the
+  block's own Bold, Size and colour then read and changed what nothing
+  showed (all of it picked is the block, and the runs' word on it goes);
+  two spaces after a full stop broke lines at the second, so a line began
+  with a space, and a line cut after one kept it, which justify and
+  right-setting counted (an extra space hangs at the line's end, as a
+  browser's does); a superscript stayed its old size when the block's
+  Size changed and turned off came back at it (raised and lowered runs
+  go with the block's size). Limits: letters a person's face lacks are
+  boxes on the page and the browser's in SVG; a trailing space at a
+  paragraph's end sets it off its alignment; PDF readers copy text along
+  a path out of order; list markers take a superscript's size; text on
+  an ellipse starts at three o'clock; .ttc is read but not offered.
+  Its files pass, pictures at their extremes and colour: tiled TIFFs of
+  1, 2 or 4 bits, and grey with transparency tiled or as floats, were
+  called damaged or said to hold CMYK channels (refused in words, saying
+  how to save them); a JPEG sampled 3×1 was called damaged (said as the
+  rare sampling it is); a JPEG with two EXIF segments was turned by the
+  last where every viewer reads the first (the first); a screen profile
+  that cannot be worked back was refused in the library's code word (in
+  words). Limits: soft proof and the CMYK TIFF flatten see-through
+  pixels in light, where the screen and JPEG flatten them as shown; a
+  damaged AVIF branded mif1 is said to be a HEIC; a palette TIFF with
+  eight-bit colours comes in black; a tiny TIFF claiming an enormous
+  page takes the engine's memory up before it is refused.
+  Its interface pass, touch and pen: a pinch went on with whichever two
+  fingers were left, and lifting one of three — every three-finger redo
+  — threw the view a thousand pixels (the pinch is its two fingers'); a
+  resting palm's long press survived the pen's hover and its menu took
+  the pen's next stroke (the hover ends it); the first finger of a pinch
+  or a two-finger tap closed the canvas text editor, and the tap's undo
+  took the whole new block (a finger's press waits a breath, and the
+  taps walk the editor's own steps); a second finger landing late let a
+  fill or a wand act first (taken back as the pinch begins — though the
+  redo it cleared is gone). Limits: turned with the keyboard up, a phone
+  can lift the text being typed under the bar; handles have no larger
+  hit area under a finger; a latched Alt acts on a first finger's press;
+  standalone mode keeps no history entries for Back.
   **A seventy-sixth audit (December 2026).** Its check of round 75: an
   older build's window still open sent what it had loaded, the worker
   fetched "./" — the newer build's page — and marked it whole against the
