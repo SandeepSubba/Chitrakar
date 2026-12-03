@@ -13209,6 +13209,19 @@ without reading anything else.*
   adjustment layer, which is left out, is clipped to the layer under it;
   missing blend modes are named by their codes; transparency locks are
   dropped.
+  Its interface pass, undo and history: a number typed in the panel and
+  not yet settled was settled as a step when the bar's Undo or Redo or a
+  History row was pressed, which threw away the steps waiting to be
+  redone (dropped, as Ctrl+Z drops it, whether it was typed, pasted or
+  filled in); Ctrl+Z in the Wand's or Subject's tolerance or the sides
+  of a polygon undid the document, not the typing (their own undo).
+  Limits: opening the Edit menu settles such typing; a slider drag taken
+  back with Escape starts again if the pointer moves on; the bar's Undo
+  during Straighten also undoes the step before; Ctrl+Z with a crop
+  waiting undoes the step before; guide steps are named by their count;
+  reordering one layer is "Move", moving it "Transform"; typed X, Y,
+  Angle and Add effect reach only the main one of several picked layers;
+  Cut is named "Delete"; Ctrl+Y is not Redo.
   **A sixty-eighth audit (December 2026).** Its check of round 67: the
   new walk for a PDF's fonts went into every form each time it was
   named, so five forms each naming the next sixty-four times held the

@@ -14400,6 +14400,26 @@ assert(
     current: document.querySelector(".layer-list li[aria-current=true]")?.getAttribute("aria-label"),
   }));
   assert(after.on === "LI" && after.current === "Ellipse 2", `Escape in Blend mode goes to the row (${JSON.stringify(after)})`);
+  // Typed in the X box and not settled, the bar's Redo drops the typing
+  // and redoes: settled as the box was left, it became a step and the
+  // steps waiting to be redone were lost.
+  await drop();
+  for (let i = 0; i < 3; i++) {
+    await zp.keyboard.press("Shift+ArrowRight");
+    await zp.waitForTimeout(80);
+  }
+  await zp.waitForTimeout(300);
+  await zp.keyboard.press("Control+z");
+  await zp.keyboard.press("Control+z");
+  await zp.waitForTimeout(300);
+  const xBox = zp.locator('aside input[aria-label="X position"]');
+  const x0 = Number(await xBox.inputValue());
+  await xBox.click();
+  await xBox.fill("10");
+  await zp.locator('button[title^="Redo"]').first().click();
+  await zp.waitForTimeout(400);
+  const x1 = Number(await xBox.inputValue());
+  assert(Math.abs(x1 - x0 - 10) < 0.01, `the bar's Redo drops unsettled typing and redoes (${x0} -> ${x1})`);
   // Grouped, a row says it is in the group, and how deep.
   await zp.keyboard.press("Escape");
   await zp.waitForTimeout(150);

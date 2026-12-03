@@ -1521,6 +1521,24 @@ function passesChord(e: React.KeyboardEvent): boolean {
  * person's bindings change. */
 let textChords = new Set<string>();
 
+// A box of the kind that waits for the caret to leave is one written
+// with a starting value and no value held for it (`defaultValue`, not
+// `value`): known by what is typed into it however it gets there — a
+// paste, or a value filled in, is no key, and the bar's Undo settled it.
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "input",
+    (e) => {
+      const el = e.target;
+      if (!(el instanceof HTMLInputElement)) return;
+      const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+      const props = key ? (el as unknown as Record<string, { value?: unknown; defaultValue?: unknown }>)[key] : undefined;
+      if (props && props.value === undefined && props.defaultValue !== undefined) settlesOnLeave.add(el);
+    },
+    true,
+  );
+}
+
 function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   settlesOnLeave.add(e.currentTarget);
   if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
@@ -16055,6 +16073,11 @@ export function App() {
               other, and Enter held on Undo went on to redo. */}
           <button
             className="chrome-button icon-only"
+            // What was typed in a box and not yet settled is dropped as
+            // the press takes the caret from it, as Ctrl+Z drops it there:
+            // settled as the box was left, it became a step of its own
+            // and the steps waiting to be redone were lost.
+            onPointerDown={() => dropUnsettled(document.activeElement)}
             onClick={() => {
               if (history.past.length > 0 || penMidPath) undo();
             }}
@@ -16065,6 +16088,7 @@ export function App() {
           </button>
           <button
             className="chrome-button icon-only"
+            onPointerDown={() => dropUnsettled(document.activeElement)}
             onClick={() => {
               if (history.future.length > 0) redo();
             }}
@@ -17061,6 +17085,8 @@ export function App() {
               value={Math.round(wandTolerance * 100)}
               title="How far the colour may stray, in percent"
               aria-label="Wand tolerance"
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
               onValue={(v) => setWandTolerance(v / 100)}
             />
           )}
@@ -17103,6 +17129,8 @@ export function App() {
               value={Math.round(subjectTolerance * 100)}
               title="How readily a colour counts as background, in percent — half leaves the decision to the picture, higher leaves less of it a subject"
               aria-label="Subject tolerance"
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
               onValue={(v) => setSubjectTolerance(v / 100)}
             />
           )}
@@ -17144,6 +17172,8 @@ export function App() {
               onValue={setSides}
               title={tool === "Star" ? "Points" : "Sides"}
               aria-label={tool === "Star" ? "Points" : "Sides"}
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
             />
           )}
           {/* What the crop is held to. Only while the crop tool is in
@@ -20060,7 +20090,13 @@ export function App() {
             </div>
           )}
           {(history.past.length > 0 || history.future.length > 0) && (
-            <div className="history" aria-label="History">
+            <div
+              className="history"
+              aria-label="History"
+              // As at the bar's Undo: typing not yet settled is dropped, not
+              // made a step that takes the place of the row pressed.
+              onPointerDown={() => dropUnsettled(document.activeElement)}
+            >
               <h2>History</h2>
               <ol
                 ref={historyListRef}
