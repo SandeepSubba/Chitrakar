@@ -11059,7 +11059,7 @@ assert(
   await page.waitForTimeout(200);
   await setSlider("Straighten angle", -20);
   await page.waitForTimeout(300);
-  await page.click('button[aria-label="Leave the page as it is"]');
+  await page.click('button[aria-label="Cancel, leaving the page as it is"]');
   await page.waitForTimeout(400);
   assert(
     await page.isVisible("text=RGB, 400×300"),
@@ -11097,7 +11097,7 @@ assert(
     (await page.locator(".level-line").count()) === 0,
     "and the line goes once it has been read",
   );
-  await page.click('button[aria-label="Leave the page as it is"]');
+  await page.click('button[aria-label="Cancel, leaving the page as it is"]');
   await page.waitForTimeout(300);
   assert(
     await page.isVisible("text=RGB, 400×300"),
@@ -11914,7 +11914,7 @@ assert(
     `a fresh layer changes nothing (${before[0]} -> ${await bright()})`,
   );
 
-  await page.click('button[aria-label="Highlights range"]');
+  await page.click('button[aria-label="High: the highlights range"]');
   await page.waitForTimeout(150);
   await setSlider("Cyan · Red", 0.7);
   await setSlider("Yellow · Blue", -0.7);
@@ -11942,7 +11942,7 @@ assert(
   assert(dots === 1, `one range asked for, and the picker says which (${dots})`);
 
   // The other end of a grade, on the range that was left alone.
-  await page.click('button[aria-label="Shadows range"]');
+  await page.click('button[aria-label="Shad: the shadows range"]');
   await page.waitForTimeout(150);
   await setSlider("Yellow · Blue", 0.7);
   await page.waitForTimeout(350);
@@ -11954,7 +11954,7 @@ assert(
 
   // Holding the brightness against letting it go: the same ask on the
   // middle, and the picture only lifts when the switch is off.
-  await page.click('button[aria-label="Midtones range"]');
+  await page.click('button[aria-label="Midt: the midtones range"]');
   await page.waitForTimeout(150);
   await setSlider("Magenta · Green", 0.8);
   await page.waitForTimeout(350);
@@ -14550,6 +14550,12 @@ assert(
   assert(new Set(arrows).size === 8, `the arrows walk on past the submenus (${arrows.join(" > ")})`);
   const tabs = await walk("Tab", 8);
   assert(new Set(tabs).size === 8, `and so does Tab (${tabs.join(" > ")})`);
+  // Escape puts the drawer away and gives the focus back to its button:
+  // it fell to the page, and the next Tab began again at the tools.
+  await zp.keyboard.press("Escape");
+  await zp.waitForTimeout(300);
+  const back = await zp.evaluate(() => document.activeElement?.classList.contains("menu-sheet-toggle") ?? false);
+  assert(back, "Escape in the drawer gives the focus back to the Menus button");
   await ctx.close();
 }
 
@@ -14656,6 +14662,87 @@ assert(
   await ap.waitForTimeout(150);
   const two = await ap.locator('button[aria-label="Bold"]').getAttribute("aria-pressed");
   assert(two === "false", `and "two" regular (Bold ${two})`);
+  await ctx.close();
+}
+
+// 11a4. Words on the canvas, as the seventy-third audit left them: a
+// bold word typed over stays bold to its last letter; the canvas
+// editor's own undo puts back the styling with the letters; and Ctrl+V
+// with a window up places nothing behind it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const tp = await ctx.newPage();
+  tp.on("dialog", (d) => d.dismiss());
+  await tp.goto("http://localhost:8123/");
+  await tp.waitForSelector("#engine-canvas");
+  await tp.waitForTimeout(800);
+  const pageBox = await tp.locator("#engine-page").boundingBox();
+  const [x, y] = [pageBox.x + 200, pageBox.y + 150];
+  await tp.locator('button[aria-label="Text"]').first().click();
+  await tp.mouse.click(x, y);
+  await tp.waitForTimeout(400);
+  await tp.keyboard.type("Hello world");
+  await tp.keyboard.press("Control+Enter");
+  await tp.waitForTimeout(300);
+  const open = async () => {
+    await tp.mouse.dblclick(x + 20, y + 20);
+    await tp.waitForTimeout(300);
+  };
+  const boldOf = async (from, to) => {
+    const content = tp.locator('textarea[aria-label="Text content"]');
+    await content.focus();
+    await content.evaluate((el, [a, b]) => el.setSelectionRange(a, b), [from, to]);
+    await tp.waitForTimeout(120);
+    return tp.locator('button[aria-label="Bold"]').getAttribute("aria-pressed");
+  };
+  // "world" made bold on the canvas.
+  await open();
+  await tp.keyboard.press("End");
+  await tp.keyboard.press("Control+Shift+ArrowLeft");
+  await tp.click('button[aria-label="Bold"]');
+  await tp.waitForTimeout(300);
+  assert((await boldOf(6, 11)) === "true", "the word picked on the canvas is bold");
+  // Deleted and taken back with the editor's own undo.
+  await open();
+  await tp.keyboard.press("Home");
+  for (let i = 0; i < 3; i++) await tp.keyboard.press("ArrowRight");
+  for (let i = 0; i < 5; i++) await tp.keyboard.press("Shift+ArrowRight");
+  await tp.keyboard.press("Delete");
+  await tp.keyboard.press("Control+z");
+  await tp.waitForTimeout(200);
+  await tp.keyboard.press("Control+Enter");
+  await tp.waitForTimeout(300);
+  assert(
+    (await boldOf(6, 11)) === "true" && (await boldOf(3, 6)) !== "true",
+    "the editor's undo puts the bold back with the letters",
+  );
+  // Typed over: bold to the last letter.
+  await open();
+  await tp.keyboard.press("End");
+  await tp.keyboard.press("Control+Shift+ArrowLeft");
+  await tp.keyboard.type("earth");
+  await tp.keyboard.press("Control+Enter");
+  await tp.waitForTimeout(300);
+  const said = await tp.locator('textarea[aria-label="Text content"]').inputValue();
+  assert(said === "Hello earth", `the word was typed over (${said})`);
+  assert((await boldOf(10, 11)) === "true", "and its last letter is bold as its first");
+  // A picture pasted with Preferences up goes nowhere.
+  const layers = () => tp.locator(".panel ul.layer-list li[data-id]").count();
+  const before = await layers();
+  await tp.keyboard.press("Control+,");
+  await tp.waitForTimeout(300);
+  await tp.evaluate(async () => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 8;
+    const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+    const data = new DataTransfer();
+    data.items.add(new File([blob], "shot.png", { type: "image/png" }));
+    document.querySelector("[role=dialog] button")?.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true }),
+    );
+  });
+  await tp.waitForTimeout(500);
+  assert((await layers()) === before, "Ctrl+V under Preferences places nothing behind it");
   await ctx.close();
 }
 
@@ -16450,7 +16537,7 @@ assert(
   // The window fills the screen and comes back; the preview grows with it.
   const small = await win.boundingBox();
   const smallPic = await win.locator('canvas[aria-label="Developed picture"]').evaluate((c) => c.width);
-  await win.locator('button[aria-label="Fill the screen"]').click();
+  await win.locator('button[aria-label="Fill screen"]').click();
   await settle();
   await page.waitForTimeout(300);
   const large = await win.boundingBox();
@@ -20210,7 +20297,7 @@ assert(
     node.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await page.waitForTimeout(100);
-  await page.click('button[aria-label="Keep this setup"]');
+  await page.click('button[aria-label="Keep these settings"]');
   await page.waitForTimeout(100);
   assert(
     (await chips.count()) === 1 && (await chips.first().textContent()) === "JPEG 2\u00d7 q80",
@@ -20227,7 +20314,7 @@ assert(
     (await chips.first().getAttribute("aria-pressed")) === "false",
     "changed away from, it is not",
   );
-  await page.click('button[aria-label="Keep this setup"]');
+  await page.click('button[aria-label="Keep these settings"]');
   await page.waitForTimeout(100);
   assert(
     (await chips.nth(1).textContent()) === "PNG",
@@ -20255,7 +20342,7 @@ assert(
   await page.click('.export-formats .preset:text-is("PDF")');
   await page.locator('input[aria-label="Bleed"]').fill("3");
   await page.locator('input[aria-label="Crop marks"]').check();
-  await page.click('button[aria-label="Keep this setup"]');
+  await page.click('button[aria-label="Keep these settings"]');
   await page.waitForTimeout(100);
   const press = page.locator('[aria-label="Setups"] button[aria-label="Setup PDF 3 mm marks"]');
   assert((await press.count()) === 1, "the press is in the setup's name");

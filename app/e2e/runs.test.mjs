@@ -25,7 +25,7 @@ const src = readFileSync(join(here, "..", "src", "runs.ts"), "utf8");
 const js = (await transform(src, { loader: "ts", format: "esm" })).code;
 const tmp = join(here, "out", "runs.generated.mjs");
 writeFileSync(tmp, js);
-const { byteAt, shiftRuns, styleRange, rangeSays, editOf, rangePieces } = await import(
+const { byteAt, shiftRuns, styleRange, rangeSays, editOf, rangePieces, typedRuns } = await import(
   "file://" + tmp
 );
 unlinkSync(tmp);
@@ -286,6 +286,33 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
     `pieces cut where the runs change: ${JSON.stringify(pieces)}`,
   );
   check(rangePieces("abc", runs, 2, 2).length === 0, "an empty range has none");
+}
+
+// Typing over a picked bold word keeps the whole new word bold, letter
+// by letter, as it is typed; once the caret moves off, typing at a
+// run's end is outside it again.
+{
+  const carry = { at: null };
+  let text = "Hello world";
+  let runs = [{ start: 6, end: 11, bold: true }];
+  let sel = [6, 11];
+  for (const letter of "earth") {
+    const caret = sel[0] + 1;
+    const next = text.slice(0, sel[0]) + letter + text.slice(sel[1]);
+    runs = typedRuns(text, next, runs, editOf(text, next, sel, caret), carry);
+    text = next;
+    sel = [caret, caret];
+  }
+  check(
+    text === "Hello earth" && runs.length === 1 && text.slice(runs[0].start, runs[0].end) === "earth",
+    `"earth" typed over "world" is bold throughout (${JSON.stringify(runs)})`,
+  );
+  // With nothing carried, typing at a run's end is outside it.
+  const after = typedRuns("Hello earth", "Hello earth.", runs, [11, 11], { at: null });
+  check(
+    after[0].end === 11,
+    `typing at a run's end with nothing carried stays outside (${JSON.stringify(after)})`,
+  );
 }
 
 for (const f of fails) console.error("FAIL: " + f);

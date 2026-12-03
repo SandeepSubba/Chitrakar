@@ -1525,9 +1525,20 @@ fn past_reason(data: &[u8]) -> Option<String> {
             {
                 continue;
             }
-            if let Some(x) =
+            // Path data and transforms are read as SVG reads them: a
+            // letter is a command between numbers, and a sign or a second
+            // point starts the next — "100-1e20" is two numbers, which a
+            // minifier writes, and "C1e20" one after a command.
+            let pathlike = matches!(
+                name,
+                "d" | "points" | "transform" | "viewBox" | "gradientTransform" | "patternTransform"
+            );
+            let found = if pathlike {
+                path_numbers(a.value()).find(|x| !x.is_finite() || x.abs() > SVG_NUMBER_MOST)
+            } else {
                 numbers_in(a.value()).find(|x| !x.is_finite() || x.abs() > SVG_NUMBER_MOST)
-            {
+            };
+            if let Some(x) = found {
                 return Some(format!(
                     "this file says {x:e} in `{name}`, which is past anything a drawing holds"
                 ));
@@ -1564,6 +1575,61 @@ fn past_reason(data: &[u8]) -> Option<String> {
 /// The numbers written in an attribute or a style sheet: a sign, digits,
 /// a point and an exponent, standing on their own — not the tail of a
 /// name, and not a colour in hex.
+/// The numbers in path data, a list of points or a transform, as SVG's
+/// grammar reads them: an optional sign, digits with at most one point,
+/// an optional exponent; anything else — a command letter, a comma,
+/// a bracket — stands between them.
+fn path_numbers(text: &str) -> impl Iterator<Item = f64> + '_ {
+    let b = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            let c = b[i];
+            if !(c.is_ascii_digit() || c == b'.' || c == b'-' || c == b'+') {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            if c == b'-' || c == b'+' {
+                i += 1;
+            }
+            let mut digits = 0;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+                digits += 1;
+            }
+            if i < b.len() && b[i] == b'.' {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                    digits += 1;
+                }
+            }
+            if digits == 0 {
+                // A sign or a point on its own.
+                i = s + 1;
+                continue;
+            }
+            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                let mut j = i + 1;
+                if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+                    j += 1;
+                }
+                if j < b.len() && b[j].is_ascii_digit() {
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    i = j;
+                }
+            }
+            if let Ok(x) = text[s..i].parse::<f64>() {
+                return Some(x);
+            }
+        }
+        None
+    })
+}
+
 fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
     let b = text.as_bytes();
     let mut i = 0;
@@ -1574,8 +1640,10 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
                 || ((b[i] == b'-' || b[i] == b'+')
                     && b.get(i + 1)
                         .is_some_and(|c| c.is_ascii_digit() || *c == b'.'));
+            // A sign straight after a digit begins another number.
             let stands = i == 0
-                || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'#' || b[i - 1] == b'_');
+                || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'#' || b[i - 1] == b'_')
+                || ((b[i] == b'-' || b[i] == b'+') && b[i - 1].is_ascii_digit());
             if !(starts && stands) {
                 // A number run on from a letter (a path's "M10.12", a
                 // name's "a1") is passed over whole: stepped through a
@@ -7701,6 +7769,34 @@ mod tests {
         assert!(
             import_svg(past.as_bytes()).is_err(),
             "a number past reason is still refused"
+        );
+        // And however compactly it is written: after a digit, after a
+        // command, after a second point, in a transform.
+        for (attr, value) in [
+            ("d", "M0,50C50,0 100-1e20 100,50"),
+            ("d", "M0,0C1e20,0 1,1 2,2"),
+            ("d", "M0,0L1.5.5e20,3"),
+            ("transform", "translate(5-1e30)"),
+        ] {
+            let path = if attr == "d" {
+                format!("<path d='{value}' stroke='black'/>")
+            } else {
+                format!("<path {attr}='{value}' d='M0,0L5,5' stroke='black'/>")
+            };
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{path}</svg>"
+            );
+            let started = std::time::Instant::now();
+            let said = import_svg(svg.as_bytes())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(said.contains("past anything"), "{attr}='{value}': {said}");
+            assert!(started.elapsed().as_secs_f32() < 2.0);
+        }
+        assert_eq!(
+            path_numbers("M10.5-3.25.5e2L1e1,2").collect::<Vec<_>>(),
+            vec![10.5, -3.25, 0.5e2, 10.0, 2.0]
         );
     }
 

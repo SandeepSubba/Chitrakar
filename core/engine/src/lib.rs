@@ -11115,7 +11115,11 @@ impl Session {
         let hand_effects = !self.doc.node(id)?.effects.is_empty()
             && children.len() == 1
             && self.doc.node(children[0]).is_ok_and(|c| {
+                // Blended, the layer's own shadow would come down by its
+                // blend: a screening layer's went, a multiplying one went
+                // black over its shadow.
                 c.effects.is_empty()
+                    && c.blend == chitrakar_doc::BlendMode::Normal
                     && !matches!(c.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
             });
         {
@@ -21510,6 +21514,17 @@ mod tests {
         let inside = s.document().children_of(wrapper).unwrap().to_vec();
         s.apply(Command::RemoveNode { id: inside[1] }).unwrap();
         let alone = s.render().unwrap().to_srgb8();
+        // Blended, the layer would not draw the same: refused, as before.
+        s.apply(Command::SetBlendMode {
+            id: base,
+            blend: chitrakar_doc::BlendMode::Multiply,
+        })
+        .unwrap();
+        assert!(
+            s.ungroup_node(wrapper).is_err(),
+            "a multiplying layer keeps its group"
+        );
+        s.undo().unwrap();
         s.ungroup_node(wrapper).unwrap();
         assert_eq!(s.document().node(base).unwrap().effects.len(), 1);
         let after = s.render().unwrap().to_srgb8();

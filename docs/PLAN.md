@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-third: a minified SVG hanging the editor, Arabic broken
+     by coloured marks, retyped bold words bold in one letter, the
+     canvas editor's undo losing styling, centred text typed off its
+     letters, folder drops lost, alerts swallowed for good, pastes under
+     windows, Tab reaching hidden tools on a phone, focus rings lost in
+     high contrast.
      The seventy-second: a coloured letter of a ligature lost, dashes
      dropped from a PDF, a half-drawn path left out of the file, redo
      mid-path losing an anchor, zero-length gradients missing from PDFs,
@@ -13179,6 +13185,76 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-third audit (December 2026).** Its check of round 72: an
+  SVG whose path said "100-1e20", as minifiers write it, hung the
+  editor, the guard reading the sign and its digits as one word (path
+  data, points and transforms are read by SVG's own number grammar);
+  shaping a piece alone where a ligature met a change of look broke
+  Arabic words with coloured marks into isolated letters, dropped
+  lam-alef, lost an accent's place and every kerning pair before it,
+  and set a long striped line in seconds (pieces are shaped together,
+  with only the discretionary ligatures turned off across a change of
+  look); redo after an undo had passed the path's anchors replayed the
+  anchors and lost the step (the anchors are let go once undo reaches
+  the document); a Latin face ordered by glyph number, or a Gothic, was
+  said left out for want of a CJK face while it was drawn (only the
+  four collections and names that are CJK's own count); Ungroup was
+  greyed with several picked and one a group (any group); Ungroup
+  handed a group's shadow to a blended layer and changed the page (only
+  to a Normal one). Limits: the canvas menu's Delete with a region and
+  several picked deletes them; a radial gradient of a ten-thousandth of
+  its box is still a point to some PDF readers.
+  Its editing pass, text on the canvas: a bold word typed over was bold
+  in its first letter only (what is typed straight after carries the
+  look on); Ctrl+Z in the canvas editor put letters back without their
+  styling (it has steps of its own, styling and all); a centred or
+  right-aligned block was typed into a box half or a whole size off its
+  letters, and a wrapped one wrapped a size late (the box is the block's
+  own width, its caret room padding moved back in the block's space); a
+  palette or ink colour gave the caret no colour (any colour reads);
+  words being typed showed no unsaved dot and Ctrl+S saved them
+  uncommitted (counted as unsaved, and set down before Save, Open, New
+  and Export). Limits: typed over a mixed pick, the new letters take the
+  later run's look; typed at the end of a bold word, outside it, as
+  before; a double-click opens a block with all of it picked; a block
+  emptied stays as an empty layer; a wrapped block's side handle scales
+  its letters; white text typed into a box over the light panel cannot
+  be seen; the box draws a made-up bold; its wrap is given a few pixels
+  more than the page's, so a word right at the width can fall otherwise.
+  Its files pass, the clipboard and drops: a folder dropped, alone or
+  with pictures, lost the whole drop without a word (set aside and
+  said); two drops close together left the page's alerts swallowed for
+  the rest of the session (one gathering, put back once); Ctrl+V with a
+  window up pasted the clipboard's picture into the document under it
+  (not with a window up); Cut with an anchor picked copied the path and
+  took the anchor (the path goes); files pasted from the system that
+  were not typed pictures were passed over and the last layers copied
+  pasted instead (taken as a drop). Limits: a layer whose name reads as
+  SVG pastes as a drawing; a paste after reloading says the layers came
+  from another tab; text from another program pastes the layers copied
+  last; Edit › Paste's wait can be outlasted by a first permission
+  prompt; the shell's Open with still says to drop again; a share with
+  an empty file says it is no picture; a BMP past the browser's canvas
+  width is called damaged; an entity bomb is said to be a bad tag.
+  Its interface pass, accessibility: on a phone, Tab from the layers
+  sheet still reached tools under it on a rail scrolled sideways, and
+  Enter acted on them unseen (judged by how much of what can be seen of
+  them the sheet hides); in high contrast, a picked, pressed or ticked
+  control lost its focus ring to the outline saying so (the ring wins);
+  at the Larger size the bar cut the zoom field and the page scrolled
+  sideways between 951 and 988 pixels, and later with a press profile
+  (breakpoints measured again); Straighten and Feather ran off the top
+  of a short window with the focus up there (held to the window, and
+  scrolled); a custom accent could leave its button's label under four
+  and a half to one (moved on until one label reads); Escape in the
+  phone's drawer dropped the focus to the page and shut the drawer from
+  a submenu (a submenu first, then the drawer, the focus to its
+  button); the page itself said nothing to a screen reader (named, with
+  its size and layers); four controls' names did not hold the words
+  they show, and two named elements had no role. Limits: each layer row
+  is three Tab stops, and Home, End and Space do nothing in the list;
+  the phone drawer is a dialog on a nav; status messages made with their
+  words may go unheard; sliders say bare numbers.
   **A seventy-second audit (December 2026).** Its check of round 71: a
   letter of a ligature coloured on its own lost its colour, the joined
   glyph wearing its first letter's look (where the face joins letters

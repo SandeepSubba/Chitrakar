@@ -345,8 +345,22 @@ body {
 @media (max-width: 860px) {
   :root[data-scale="large"] .topbar-tools .chrome-group[aria-label="Selection"] { display: none; }
 }
-@media (max-width: 950px) {
+/* Measured again at Larger: the row needed 989 pixels, and from 951 to
+   988 the zoom box was cut and the page scrolled sideways. */
+@media (max-width: 1000px) {
   :root[data-scale="larger"] .topbar-tools .chrome-group[aria-label="Selection"] { display: none; }
+}
+/* And with a press profile, Larger wants the selection's buttons gone by
+   1200 and the proof's own words by 950 (View has both). */
+@media (max-width: 1210px) {
+  :root[data-scale="larger"] .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Selection"] {
+    display: none;
+  }
+}
+@media (max-width: 950px) {
+  :root[data-scale="larger"] .topbar .chrome-group[aria-label="Soft proofing"] {
+    display: none;
+  }
 }
 @media (max-width: 1330px) {
   :root[data-scale="large"] .brand { display: none; }
@@ -1656,6 +1670,10 @@ body {
   /* Never wider than the window leaves: on a small phone at a larger
      interface size it ran off the left edge. */
   max-width: calc(100vw - 2.4rem);
+  /* Nor taller: on a short window it ran off the top, the slider and
+     its box with it, and the focus opened up there out of sight. */
+  max-height: calc(100vh - 2.4rem);
+  overflow-y: auto;
   box-sizing: border-box;
   padding: 0.7rem 0.8rem;
   background: color-mix(in srgb, var(--panel) 94%, #000);
@@ -5025,6 +5043,13 @@ button.fold:hover {
   .tool.active {
     outline: 2px solid Highlight;
     outline-offset: -2px;
+  }
+  /* And the keyboard's place over all of them: the outline above took
+     the focus ring's place, and a picked row, a ticked menu row or the
+     tool in hand looked the same with the focus on it as without. */
+  :focus-visible {
+    outline: 3px solid CanvasText !important;
+    outline-offset: 1px !important;
   }
 }
 

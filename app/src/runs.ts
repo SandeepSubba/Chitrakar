@@ -229,6 +229,47 @@ export function shiftRuns(
     .filter((r) => r.end > r.start);
 }
 
+/** The runs after one edit of a text box, as `shiftRuns` moves them —
+ * and with a look typed on carried on. Text typed over a picked stretch
+ * takes that stretch's look (the run is cut down to what replaced it),
+ * and what is typed straight after it is more of the same word: by
+ * `shiftRuns` alone, text typed at a run's end is outside the run, so
+ * retyping a bold word bolded its first letter only. `carry` is where,
+ * in bytes, such a run ends now, kept by the box between edits; any
+ * other edit lets it go. */
+export function typedRuns(
+  before: string,
+  after: string,
+  runs: StyleRun[],
+  edit: [number, number] | undefined,
+  carry: { at: number | null },
+): StyleRun[] {
+  let out = shiftRuns(before, after, runs, edit);
+  if (!edit) {
+    carry.at = null;
+    return out;
+  }
+  const [from, to] = edit;
+  const inserted = after.length - (before.length - (to - from));
+  if (inserted <= 0) {
+    carry.at = null;
+    return out;
+  }
+  const enc = new TextEncoder();
+  const at = enc.encode(before.slice(0, from)).length;
+  const end = at + enc.encode(after.slice(from, from + inserted)).length;
+  if (from < to) {
+    // What replaced a picked stretch: carried on if a run ends with it.
+    carry.at = out.some((r) => r.end === end && r.start < end) ? end : null;
+  } else if (carry.at === at) {
+    out = out.map((r) => (r.end === at && r.start < at ? { ...r, end } : r));
+    carry.at = end;
+  } else {
+    carry.at = null;
+  }
+  return out;
+}
+
 /** Where in `before` one edit of a text box was, from the selection it
  * had before the edit (`[start, end)`) and the caret after it: what was
  * picked replaced, a character taken back before the caret or after it,

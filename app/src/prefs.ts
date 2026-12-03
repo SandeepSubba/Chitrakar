@@ -289,7 +289,31 @@ export function onColour(hex: string): string {
   return contrast(lum, luminance("#10101a")) >= contrast(lum, 1) ? "#10101a" : "#ffffff";
 }
 
-/** A colour's relative luminance, as WCAG measures it. */
+/** An accent fill moved on, away from the panel it is held against,
+ * until a label on it reads at four and a half to one: between a
+ * luminance of about 0.18 and 0.2 neither the dark label nor the white
+ * one does, and dark accents held to three to one on the dark theme
+ * landed there (navy's "Export" read at 4.4). Lighter on the dark
+ * theme, darker on the light one, by steps of a twentieth. */
+export function labelledAccent(fill: string, light: boolean): string {
+  const reads = (hex: string) => {
+    const lum = luminance(hex);
+    return Math.max(contrast(lum, luminance("#10101a")), contrast(lum, 1)) >= 4.5;
+  };
+  const rgb = [1, 3, 5].map((i) => parseInt(fill.slice(i, i + 2), 16));
+  if (rgb.some((v) => Number.isNaN(v))) return fill;
+  const toward = light ? 0 : 255;
+  let hex = fill;
+  for (let step = 1; step <= 20 && !reads(hex); step++) {
+    const t = step / 20;
+    hex = `#${rgb
+      .map((v) => Math.round(v + (toward - v) * t).toString(16).padStart(2, "0"))
+      .join("")}`;
+  }
+  return hex;
+}
+
+/** A colour's relative luminance, as WCAG measures it. *//** A colour's relative luminance, as WCAG measures it. */
 function luminance(hex: string): number {
   const c = [1, 3, 5].map((i) => {
     const v = parseInt(hex.slice(i, i + 2), 16) / 255;

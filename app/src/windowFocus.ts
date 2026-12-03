@@ -136,13 +136,24 @@ export function watchWindowFocus(doc: Document = document): void {
     },
     true,
   );
+  // By how much of what can be seen of it the sheet hides, not by its
+  // middle: a tool on a rail scrolled sideways had its middle past the
+  // window's edge, outside the sheet, and Tab stopped on it unseen. One
+  // wholly out of the window counts as covered where the sheet lies
+  // over the edge it is past.
   const covered = (el: HTMLElement, sheet: Element) => {
     if (sheet.contains(el)) return false;
     const b = el.getBoundingClientRect();
     const s = sheet.getBoundingClientRect();
-    const x = (b.left + b.right) / 2;
-    const y = (b.top + b.bottom) / 2;
-    return x >= s.left && x <= s.right && y >= s.top && y <= s.bottom;
+    const [w, h] = [window.innerWidth, window.innerHeight];
+    const seenW = Math.max(0, Math.min(b.right, w) - Math.max(b.left, 0));
+    const seenH = Math.max(0, Math.min(b.bottom, h) - Math.max(b.top, 0));
+    if (seenW * seenH <= 0) {
+      return b.left < s.right && b.right > s.left && b.top < s.bottom && b.bottom > s.top;
+    }
+    const hidW = Math.max(0, Math.min(b.right, s.right, w) - Math.max(b.left, s.left, 0));
+    const hidH = Math.max(0, Math.min(b.bottom, s.bottom, h) - Math.max(b.top, s.top, 0));
+    return hidW * hidH >= (seenW * seenH) / 2;
   };
   const pastTheSheet = (el: HTMLElement) => {
     const sheet = doc.querySelector(".panel.overlay:not([hidden])");

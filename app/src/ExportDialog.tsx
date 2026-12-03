@@ -856,7 +856,7 @@ export function ExportDialog({
           })}
           <button
             className="preset setup add"
-            aria-label="Keep this setup"
+            aria-label="Keep these settings"
             title="Keep what the window says now — format, area, size, quality — by name"
             onClick={() => {
               // Named for what it is: the format, the size when it is not

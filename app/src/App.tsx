@@ -11,8 +11,8 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, rangePieces, rangeSays, shiftRuns, styleRange, type Styling } from "./runs";
-import { accentAsText, onColour, readPrefs, usePrefs, withRecent, withRecentColor, type AlignTo } from "./prefs";
+import { byteAt, editOf, rangePieces, rangeSays, styleRange, typedRuns, type Styling } from "./runs";
+import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
   baseName,
@@ -159,6 +159,7 @@ import {
   sendCommand,
   sendPreview,
   type TextSpec,
+  type StyleRun,
 } from "./engine";
 
 /** The colour a ramp shows partway between two stops.
@@ -1512,11 +1513,32 @@ function dropUnsettled(el: Element | null): boolean {
   return true;
 }
 
+/** The drops whose messages are being gathered, newest last, and the
+ * alert they stand in for. Each drop gathering by itself put back what
+ * it found in its place: two drops close together put back the first
+ * one's gatherer, and every message after was swallowed until reload. */
+const alertsGathered: string[][] & { base?: (m?: unknown) => void } = [];
+function gatherAlerts(into: string[]): void {
+  if (alertsGathered.length === 0) alertsGathered.base = window.alert;
+  alertsGathered.push(into);
+  window.alert = (m?: unknown) => void alertsGathered[alertsGathered.length - 1].push(String(m ?? ""));
+}
+function stopGathering(into: string[]): void {
+  const at = alertsGathered.indexOf(into);
+  if (at >= 0) alertsGathered.splice(at, 1);
+  if (alertsGathered.length === 0 && alertsGathered.base) window.alert = alertsGathered.base;
+}
+
 /** Whether a command or a menu row writes the document out or puts it
  * away — save, export, open, new — so a path half drawn goes in first. */
 function writesTheFile(id: string): boolean {
   return /^(save|export|open|new$|new-|close|print|share)/.test(id);
 }
+
+/** Where a look typed on carries on to (`typedRuns`), for whichever text
+ * box is being typed in: one at a time, and let go of by any edit that is
+ * not more typing straight after it. */
+const typedOn: { at: number | null } = { at: null };
 
 /** Takes what was typed into such a field and not yet settled, keeping
  * the caret in it. */
@@ -3296,7 +3318,7 @@ export function App() {
     const root = document.documentElement.style;
     if (prefs.accent) {
       const light = prefs.theme === "light" || (prefs.theme === "system" && systemLight);
-      const fill = accentAsText(prefs.accent, light ? "#ffffff" : "#2a2a30", 3);
+      const fill = labelledAccent(accentAsText(prefs.accent, light ? "#ffffff" : "#2a2a30", 3), light);
       root.setProperty("--accent", fill);
       root.setProperty("--on-accent", onColour(fill));
       root.setProperty("--accent-on-dark", accentAsText(prefs.accent, "#2a2a30"));
@@ -4212,12 +4234,20 @@ export function App() {
       setPenHandles((hs) => hs.slice(0, -1));
       return;
     }
+    // Past the path, into the document: the anchors taken back before
+    // are older than this step, and redo is the document's again — kept,
+    // redo put the anchors back and the step undone could not be redone.
+    penTaken.current = [];
     if (session?.undo()) {
       // The stroke it ended with may be the one taken back.
       strokeEnd.current = null;
       followHistory(session);
     }
   }, [session, followHistory, penMidPath, penPoints, penHandles]);
+  // Nor do they outlive the Pen.
+  useEffect(() => {
+    penTaken.current = [];
+  }, [tool]);
   const redo = useCallback(() => {
     // Mid-path, redo puts back the anchor undo took, as undo there takes
     // anchors and not steps: it redid an older step of the document, and
@@ -5252,12 +5282,16 @@ export function App() {
     },
     [session, layers, fill, cmyk, run, penPoints, penHandles],
   );
-  /** A path half drawn with the Pen is put down before a menu row or a
-   * command from the keyboard acts: Save and Export left it out of the
-   * file while its anchors stayed up on the page. */
+  /** A path half drawn with the Pen, or words being typed on the canvas,
+   * are put down before a row or a command that writes the file acts:
+   * Save and Export left the path out while its anchors stayed up. */
   const penFirst = useRef(() => {});
   penFirst.current = () => {
     if (tool === "Pen" && penPoints.length >= 2) finishPath(false);
+    // And words being typed on the canvas are set down: Ctrl+S wrote the
+    // words being typed to the file, and Escape after took them back out
+    // of the document while the file kept them.
+    if (document.activeElement === inlineRef.current) inlineRef.current?.blur();
   };
 
   // F10 goes to the menu bar, as it does in every desktop program: its
@@ -10394,6 +10428,12 @@ export function App() {
   /** The on-canvas editor's selection as it was before the latest
    * keystroke, so the keystroke's edit is known exactly (`editOf`). */
   const inlineSel = useRef<[number, number]>([0, 0]);
+  /** The canvas editor's own steps, each the words, their styling and
+   * what was picked: the box's own undo put the letters back and not
+   * their styling ("Hello wo**rld**" for "Hello **world**"). */
+  type InlineStep = { text: string; runs: StyleRun[]; sel: [number, number] };
+  const inlineBack = useRef<InlineStep[]>([]);
+  const inlineOn = useRef<InlineStep[]>([]);
   const typeInlineText = (value: string, caret?: number) => {
     if (
       !inlineText ||
@@ -10406,6 +10446,8 @@ export function App() {
     // the placeholder was ("Text" typed over "Text" went on Escape).
     setInlineText({ ...inlineText, value, start: undefined });
     const was = selectedKind.Text;
+    inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
+    inlineOn.current = [];
     preview({
       SetKind: {
         id: inlineText.id,
@@ -10413,20 +10455,42 @@ export function App() {
           Text: {
             ...was,
             text: value,
-            runs: shiftRuns(
+            runs: typedRuns(
               was.text,
               value,
               was.runs ?? [],
               caret === undefined ? undefined : editOf(was.text, value, inlineSel.current, caret),
+              typedOn,
             ),
           },
         },
       },
     });
   };
+  /** One of the editor's own steps back (or on), as it stood. */
+  const stepInline = (back: boolean) => {
+    if (!inlineText || !selectedKind || typeof selectedKind !== "object" || !("Text" in selectedKind)) return;
+    const [from, to] = back ? [inlineBack, inlineOn] : [inlineOn, inlineBack];
+    const step = from.current.pop();
+    if (!step) return;
+    const was = selectedKind.Text;
+    to.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
+    typedOn.at = null;
+    setInlineText({ ...inlineText, value: step.text, start: undefined });
+    preview({ SetKind: { id: inlineText.id, kind: { Text: { ...was, text: step.text, runs: step.runs } } } });
+    requestAnimationFrame(() => {
+      const el = inlineRef.current;
+      if (!el) return;
+      el.setSelectionRange(step.sel[0], step.sel[1]);
+      inlineSel.current = step.sel;
+    });
+  };
   const closeInlineText = (keep: boolean) => {
     if (!inlineText) return;
     setInlineText(null);
+    typedOn.at = null;
+    inlineBack.current = [];
+    inlineOn.current = [];
     // A block added from the menus by the keyboard hands the focus to its
     // row when the typing is done, as a shape added the same way does:
     // the box it was typed in goes, and the focus went with it to the
@@ -11406,7 +11470,13 @@ export function App() {
     }
     if (!copySelected()) return;
     if (region) maskFromSelection(true);
-    else deleteSelected();
+    else {
+      // What was copied is the layer, so the layer is what goes: with an
+      // anchor picked, Delete took the anchor, and the path stayed after
+      // its whole self had been copied.
+      pickedAnchorRef.current = null;
+      deleteSelected();
+    }
   };
 
   /** Frame the picked layers, or the whole page when nothing is picked. */
@@ -13001,7 +13071,11 @@ export function App() {
   // Measured by which step the history stands at, not how long it is:
   // saved, undone and edited otherwise, it is as long as it was and is
   // not what was saved.
-  const unsaved = session ? session.history_mark() !== savedAt : false;
+  // And words typed on the canvas and not yet set down are unsaved too:
+  // they are a preview until the editor closes, and showed no dot.
+  const unsaved = session
+    ? session.history_mark() !== savedAt || (inlineText !== null && inlineBack.current.length > 0)
+    : false;
   // The step the document is at stays in sight in the history list.
   useEffect(() => {
     // The list's own box is scrolled and nothing else: scrollIntoView
@@ -14525,6 +14599,28 @@ export function App() {
         takeFilesRef.current(files);
         return;
       }
+      // A folder, or a file that cannot be read, is set aside and said:
+      // reading it threw, and the whole drop — the pictures beside it
+      // too — went without a word.
+      {
+        const kept: File[] = [];
+        const unreadable: string[] = [];
+        for (const f of files) {
+          try {
+            await f.slice(0, 1).arrayBuffer();
+            kept.push(f);
+          } catch {
+            unreadable.push(f.name || "a file");
+          }
+        }
+        if (unreadable.length > 0) {
+          alert(
+            `${unreadable.join(", ")} ${unreadable.length > 1 ? "are folders, or files" : "is a folder, or a file"} that cannot be read: drop the pictures in ${unreadable.length > 1 ? "them" : "it"} instead.`,
+          );
+        }
+        files = kept;
+        if (files.length === 0) return;
+      }
       // A lens profile (lensfun's XML) is kept as Preferences › Camera
       // raw keeps one: dropped over that page, it was turned away as
       // "not a picture" once the window had closed.
@@ -14620,8 +14716,9 @@ export function App() {
       // whatever it has to say.)
       const gathering = placed.length > 1 && !placed.some((f) => ["raw", "pdf"].includes(kinds[files.indexOf(f)] ?? ""));
       const gathered: string[] = [];
-      const own = window.alert;
-      if (gathering) window.alert = (m?: unknown) => void gathered.push(String(m ?? ""));
+      // The alert itself, not a gatherer standing in for it.
+      const own: (m?: unknown) => void = (alertsGathered.length > 0 && alertsGathered.base) || window.alert;
+      if (gathering) gatherAlerts(gathered);
       files.forEach((file, i) => {
         if (kinds[i] === "document") unopened.push(named(file));
         else if (kinds[i]) placeImageFile(file);
@@ -14630,12 +14727,12 @@ export function App() {
       if (gathering) {
         placing.current = placing.current.then(
           () => {
-            window.alert = own;
+            stopGathering(gathered);
             if (gathered.length === 1) alert(gathered[0]);
             else if (gathered.length > 1) alert(`${gathered.length} of the ${placed.length} files were not placed:\n\n${gathered.join("\n")}`);
           },
           () => {
-            window.alert = own;
+            stopGathering(gathered);
           },
         );
       }
@@ -14936,6 +15033,25 @@ export function App() {
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       if (isTextEntry(e.target)) return;
+      // Not into the document behind a window: Ctrl+V over Preferences or
+      // Export placed the clipboard's picture under it, and the Export
+      // window's picture changed beneath the person. Marked seen, so the
+      // chord's own paste does not follow either.
+      if (aWindowIsUp()) {
+        pasteSeen.current = true;
+        e.preventDefault();
+        return;
+      }
+      // Files copied in the system's file manager go the way a drop goes:
+      // a PDF or a document, or a picture whose type was not said, was
+      // passed over and the last layers copied were pasted instead.
+      const files = Array.from(e.clipboardData?.files ?? []);
+      if (files.length > 0 && !(files.length === 1 && files[0].type.startsWith("image/"))) {
+        pasteSeen.current = true;
+        e.preventDefault();
+        takeFilesRef.current(files);
+        return;
+      }
       // An SVG comes as words, not a file: as image/svg+xml, or as the
       // plain text a drawing program's "Copy as SVG" puts there. Edit ›
       // Paste placed it and Ctrl+V did nothing.
@@ -15729,7 +15845,8 @@ export function App() {
       "pick-subject": selected === null && !layers.some((l) => l.kind === "raster" && l.visible),
       // Greyed where the panel greys its own button for the same thing:
       // left live, these did nothing and said nothing.
-      ungroup: selectedLayer?.kind !== "group",
+      // Any group picked: Ungroup dissolves every one of them.
+      ungroup: !selectionSet.some((id) => layerAt(id)?.kind === "group"),
       clip: !clippable,
       "send-backward": reorderCommands(-1).length === 0,
       "send-back": reorderCommands(-1).length === 0,
@@ -16184,6 +16301,7 @@ export function App() {
         <span
           className="cursor-readout"
           ref={readoutRef}
+          role="status"
           aria-label="Pointer position"
           title="Where the pointer is on the page, measured from its top-left corner"
         />
@@ -17959,6 +18077,11 @@ export function App() {
           <canvas
             id="engine-canvas"
             ref={canvasRef}
+            // Said as what it is, for whoever cannot see it: the page was
+            // nothing at all to a screen reader, and the layers list the
+            // only word of what is on it.
+            role="img"
+            aria-label={`The page${docName ? `, ${docName}` : ""}: ${docSize[0]} by ${docSize[1]} pixels, ${layers.length === 1 ? "one layer" : `${layers.length} layers`} (listed in the Layers panel)`}
             width={Math.round(viewport[0] * dpr)}
             height={Math.round(viewport[1] * dpr)}
             /* Where the document's origin sits in the backing store, and
@@ -18290,10 +18413,10 @@ export function App() {
               const z = view.zoom;
               const spec = selectedKind.Text;
               const fill = spec.fill;
-              const caret =
-                "Srgb" in fill
-                  ? `rgb(${fill.Srgb.r * 255}, ${fill.Srgb.g * 255}, ${fill.Srgb.b * 255})`
-                  : "currentColor";
+              // In the text's own colour, whatever it is said in: a palette
+              // colour or an ink fell to the box's own colour, which is
+              // clear, and there was no caret at all.
+              const caret = colorToHex(fill);
               // A textarea sets every line in one size and stacks them
               // evenly, so over a block with a run at a size of its own,
               // or with space after its paragraphs, the caret would be a
@@ -18304,6 +18427,8 @@ export function App() {
               // put it: its caret and picked letters showed in a band
               // nowhere near the letters on the curve, so it is typed in
               // a box of its own that shows its words.
+              const padBefore =
+                spec.align === "Center" ? spec.size / 2 : spec.align === "Right" ? spec.size : 0;
               const mirrored =
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
@@ -18317,10 +18442,24 @@ export function App() {
                   value={inlineText.value}
                   spellCheck={false}
                   style={{
-                    transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + t.e * z}, ${view.y + t.f * z})`,
+                    // The letters are laid out over exactly the block's own
+                    // width — its wrap, or its widest line — with room for
+                    // the caret kept as padding on the side the text grows
+                    // away from: given the room inside the width, a centred
+                    // line stood half a size right of its letters, a right
+                    // one a whole size, and a wrapped block wrapped a size
+                    // late, a line short of the page. The box is moved back
+                    // by the padding before it, in the block's own space.
+                    transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * padBefore) * z}, ${view.y + (t.f - t.b * padBefore) * z})`,
+                    // (A wrap given a little more: the browser sets a line
+                    // a few pixels wider than the page does, and a line
+                    // that just fits there broke a word early here.)
                     width:
-                      Math.max(spec.width, selLocal[2] - selLocal[0]) +
-                      spec.size,
+                      spec.width > 0
+                        ? spec.width + Math.max(1, spec.width * 0.03)
+                        : Math.max(0, selLocal[2] - selLocal[0]),
+                    paddingLeft: padBefore,
+                    paddingRight: spec.size - padBefore,
                     height: selLocal[3] - selLocal[1] + spec.size,
                     fontFamily: `"${spec.font || "DejaVu Sans"}", sans-serif`,
                     // The document's size is the ascent-to-descent height;
@@ -18385,6 +18524,17 @@ export function App() {
                     closeInlineText(true);
                   }}
                   onKeyDown={(e) => {
+                    // Undo and redo walk the editor's own steps, styling
+                    // and all, rather than the box's.
+                    const fired = e.nativeEvent.isComposing
+                      ? undefined
+                      : chordsRef.current.byChord[chordFromEvent(e.nativeEvent)];
+                    if (fired === "undo" || fired === "redo") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      stepInline(fired === "undo");
+                      return;
+                    }
                     if (e.key === "Escape") {
                       e.preventDefault();
                       closeInlineText(false);
@@ -18590,6 +18740,7 @@ export function App() {
                         className="rot-handle"
                         data-handle="rotate"
                         title="Rotate (hold Shift to snap)"
+                        role="img"
                         aria-label="Rotate layer"
                         style={{ left: knob[0], top: knob[1] }}
                         onPointerDown={onRotatePointerDown}
@@ -19085,7 +19236,7 @@ export function App() {
               </button>
               <button
                 onClick={ungroupSelection}
-                disabled={selectedLayer?.kind !== "group"}
+                disabled={!selectionSet.some((id) => layerAt(id)?.kind === "group")}
                 title="Ungroup selected group"
                 aria-label="Ungroup selected group"
               >
@@ -21411,7 +21562,8 @@ function RawDevelopDialog({
             type="button"
             className="develop-size"
             aria-pressed={big}
-            aria-label={big ? "Restore the window" : "Fill the screen"}
+            // Named with the word it shows, so it can be asked for by it.
+            aria-label={big ? "Restore the window" : "Fill screen"}
             title={big ? "Restore the window" : "Fill the screen (the corner resizes it)"}
             onClick={() => setBig((b) => !b)}
           >
@@ -22533,7 +22685,7 @@ function StraightenDialog({
           <button
             className="mask-button"
             onClick={onCancel}
-            aria-label="Leave the page as it is"
+            aria-label="Cancel, leaving the page as it is"
           >
             Cancel
           </button>
@@ -23104,7 +23256,22 @@ function HeldKeys({ held, setHeld }: { held: Held; setHeld: (h: Held) => void })
 function MenuSheet({ menus, onClose }: { menus: MenuSpec[]; onClose: () => void }) {
   const [open, setOpen] = useState<string | null>(null);
   useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // A submenu open round the focus shuts first, as the bar's does;
+      // then the drawer, giving the focus back to its button — it fell
+      // to the page, and the next Tab began again at the tools.
+      const sub = (document.activeElement as HTMLElement | null)?.closest<HTMLDetailsElement>(
+        ".menu-sheet details.sheet-sub[open]",
+      );
+      if (sub) {
+        sub.open = false;
+        sub.querySelector<HTMLElement>("summary")?.focus();
+        return;
+      }
+      onClose();
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(".menu-sheet-toggle")?.focus());
+    };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [onClose]);
@@ -24323,7 +24490,7 @@ function KindProps({
                 type="button"
                 className={i === range ? "active" : ""}
                 aria-pressed={i === range}
-                aria-label={`${name} range`}
+                aria-label={`${name.slice(0, 4)}: the ${name.toLowerCase()} range`}
                 onClick={() => setRange(i)}
               >
                 {name.slice(0, 4)}
@@ -24949,11 +25116,12 @@ function KindProps({
                   Text: {
                     ...t,
                     text: el.value,
-                    runs: shiftRuns(
+                    runs: typedRuns(
                       t.text,
                       el.value,
                       t.runs ?? [],
                       was ? editOf(t.text, el.value, was, el.selectionEnd) : undefined,
+                      typedOn,
                     ),
                   },
                 },

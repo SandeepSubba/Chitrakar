@@ -1521,7 +1521,12 @@ fn shape_line_in(
             end += 1;
         }
         let first = glyphs.len();
-        let pen_was = pen;
+        // Where one piece meets the next, inside what is shaped as one.
+        let breaks: Vec<usize> = pieces[k..end]
+            .iter()
+            .map(|&(f, _, _, _)| f - lo)
+            .filter(|&b| b > 0)
+            .collect();
         shape_piece(
             &line[lo..hi],
             lo,
@@ -1529,35 +1534,10 @@ fn shape_line_in(
             scale,
             run,
             rtl,
+            &breaks,
             &mut pen,
             &mut glyphs,
         );
-        // Where the face joined letters across where two pieces meet —
-        // an "fi" with only its i coloured — the joined glyph could wear
-        // one piece's look only, and the i's red was lost: the first piece
-        // is shaped on its own after all, as it was before.
-        if end > k + 1 {
-            let starts: std::collections::HashSet<usize> =
-                glyphs[first..].iter().map(|g| g.cluster).collect();
-            if pieces[k..end]
-                .iter()
-                .any(|&(f, _, _, _)| f != lo && !starts.contains(&f))
-            {
-                glyphs.truncate(first);
-                pen = pen_was;
-                end = k + 1;
-                shape_piece(
-                    &line[from..to],
-                    from,
-                    &styling,
-                    scale,
-                    run,
-                    rtl,
-                    &mut pen,
-                    &mut glyphs,
-                );
-            }
-        }
         if end > k + 1 {
             // Each glyph belongs to the piece its text is in.
             for g in &mut glyphs[first..] {
@@ -1803,6 +1783,7 @@ fn shape_piece(
     scale: f32,
     run: Option<usize>,
     rtl: bool,
+    breaks: &[usize],
     pen: &mut f32,
     glyphs: &mut Vec<Shaped>,
 ) {
@@ -1822,7 +1803,7 @@ fn shape_piece(
     // Spaced out, a line sets its letters one by one, as a browser and
     // every type tool do: a ligature tracked as one glyph left the page
     // narrower than the same text anywhere else, an SVG of it included.
-    let out = shaped(fonts, face, piece, spec.letter_spacing == 0.0, rtl);
+    let out = shaped(fonts, face, piece, spec.letter_spacing == 0.0, rtl, breaks);
     glyphs.reserve(out.len());
     for g in out.iter() {
         glyphs.push(Shaped {
@@ -1860,9 +1841,10 @@ fn shaped(
     piece: &str,
     ligatures: bool,
     rtl: bool,
+    breaks: &[usize],
 ) -> std::sync::Arc<Vec<Placed>> {
     use std::sync::{Arc, Mutex};
-    type Kept = HashMap<(usize, String, bool, bool), Arc<Vec<Placed>>>;
+    type Kept = HashMap<(usize, String, bool, bool, Vec<usize>), Arc<Vec<Placed>>>;
     static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
     const MOST: usize = 4096;
     let key = (
@@ -1870,6 +1852,7 @@ fn shaped(
         piece.to_string(),
         ligatures,
         rtl,
+        breaks.to_vec(),
     );
     if let Some(found) = KEPT
         .lock()
@@ -1898,11 +1881,33 @@ fn shaped(
     });
     let off =
         |tag: &[u8; 4]| rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(tag), 0, ..);
-    let features = if ligatures {
+    let mut features = if ligatures {
         Vec::new()
     } else {
         vec![off(b"liga"), off(b"clig")]
     };
+    // Where the look changes inside the piece (a coloured i after an f),
+    // the letters either side are joined by no ligature a face may leave
+    // out — the joined glyph could wear one look only, and the red i was
+    // lost — while what a script must join (an Arabic word, lam-alef, a
+    // mark on its letter) and kerning go on across it.
+    for &b in breaks {
+        let before = piece[..b.min(piece.len())]
+            .char_indices()
+            .next_back()
+            .map_or(b, |(at, _)| at);
+        let after = piece[b.min(piece.len())..]
+            .chars()
+            .next()
+            .map_or(b, |c| b + c.len_utf8());
+        for tag in [b"liga", b"clig", b"dlig", b"hlig"] {
+            features.push(rustybuzz::Feature::new(
+                rustybuzz::ttf_parser::Tag::from_bytes(tag),
+                0,
+                before..after,
+            ));
+        }
+    }
     let out = rustybuzz::shape(face, &features, buffer);
     let placed: Arc<Vec<Placed>> = Arc::new(
         out.glyph_infos()
@@ -2166,7 +2171,17 @@ fn list_marks(spec: &TextSpec, scale: f32) -> (Vec<Option<Mark>>, f32) {
             let run = pieces_in(spec, at, 1).first().and_then(|p| p.2);
             let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
             let (mut pen, mut glyphs) = (0f32, Vec::new());
-            shape_piece(&text, 0, &styling, scale, run, false, &mut pen, &mut glyphs);
+            shape_piece(
+                &text,
+                0,
+                &styling,
+                scale,
+                run,
+                false,
+                &[],
+                &mut pen,
+                &mut glyphs,
+            );
             for g in &mut glyphs {
                 g.marker = true;
             }
@@ -4876,7 +4891,7 @@ mod tests {
     fn arabic_indic_digits_are_set_left_to_right() {
         let fonts = bundled();
         for digits in ["١٢٣", "۱۲۳", "2026 - ٢٠٢٦"] {
-            let out = shaped(fonts, &fonts.face, digits, true, false);
+            let out = shaped(fonts, &fonts.face, digits, true, false, &[]);
             let clusters: Vec<u32> = out.iter().map(|g| g.cluster).collect();
             assert!(
                 clusters.windows(2).all(|w| w[0] <= w[1]),
@@ -4909,8 +4924,8 @@ mod tests {
     #[test]
     fn a_tab_is_set_as_a_space() {
         let fonts = bundled();
-        let tab = shaped(fonts, &fonts.face, "a\tb", true, false);
-        let space = shaped(fonts, &fonts.face, "a b", true, false);
+        let tab = shaped(fonts, &fonts.face, "a\tb", true, false, &[]);
+        let space = shaped(fonts, &fonts.face, "a b", true, false, &[]);
         assert!(tab.iter().all(|g| g.glyph != 0), "no missing glyph");
         assert_eq!(
             tab.iter().map(|g| (g.glyph, g.cluster)).collect::<Vec<_>>(),
@@ -5307,6 +5322,56 @@ mod tests {
         let (glyphs, _) = shape_line(&red_f.text, 0, &red_f, 1.0);
         let reds = glyphs.iter().filter(|g| g.run == Some(0)).count();
         assert_eq!(reds, 1, "and only the f when the f is");
+    }
+
+    /// A change of colour inside a word leaves the word as the script
+    /// sets it: Arabic still joins with its vowel marks coloured, and a
+    /// line of coloured letters keeps its kerning however its ligatures
+    /// fall — shaped apart where a ligature met a change of look, the
+    /// word came apart into isolated letters, and every pair before it
+    /// lost its kerning, a long line taking seconds to set.
+    #[test]
+    fn a_change_of_colour_inside_a_word_keeps_the_word_whole() {
+        let width = |s: &TextSpec| shape_line(&s.text, 0, s, 1.0).1;
+        let red_at = |plain: &TextSpec, at: &[(usize, usize)]| {
+            let mut out = plain.clone();
+            out.runs = at
+                .iter()
+                .map(|&(a, b)| {
+                    let mut run = chitrakar_doc::StyleRun::over(a, b);
+                    run.fill = Some(RED);
+                    run
+                })
+                .collect();
+            out
+        };
+        // كَتَبَ with every fatha red.
+        let word = spec("\u{643}\u{64e}\u{62a}\u{64e}\u{628}\u{64e}", 40.0);
+        let marks: Vec<(usize, usize)> = word
+            .text
+            .char_indices()
+            .filter(|(_, c)| *c == '\u{64e}')
+            .map(|(i, c)| (i, i + c.len_utf8()))
+            .collect();
+        let (was, now) = (width(&word), width(&red_at(&word, &marks)));
+        assert!((was - now).abs() < 0.5, "joined as plain: {was} and {now}");
+        // Alternate letters red, and the i of the "fi" too.
+        let plain = spec("AVAVAVAV fi", 60.0);
+        let mut every: Vec<(usize, usize)> = (0..8).step_by(2).map(|i| (i, i + 1)).collect();
+        every.push((10, 11));
+        let (was, now) = (width(&plain), width(&red_at(&plain, &every)));
+        assert!((was - now).abs() < 2.0, "kerned as plain: {was} and {now}");
+        // Long, it is set at once.
+        let long = spec(&"AV".repeat(1000), 20.0);
+        let stripes: Vec<(usize, usize)> = (0..2000).step_by(2).map(|i| (i, i + 1)).collect();
+        let striped = red_at(&long, &stripes);
+        let started = std::time::Instant::now();
+        let _ = width(&striped);
+        assert!(
+            started.elapsed().as_secs_f32() < 1.0,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// A run set at its own size: its letters drawn at that size, the

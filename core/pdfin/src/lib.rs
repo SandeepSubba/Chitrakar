@@ -122,7 +122,10 @@ fn named_cjk(name: &str) -> bool {
     [
         "cjk",
         "sourcehan",
-        "gothic",
+        "msgothic",
+        "mspgothic",
+        "msuigothic",
+        "gothicbbb",
         "mincho",
         "simsun",
         "simhei",
@@ -223,13 +226,13 @@ fn fonts_not_carried(
                 .get::<Name<'_>>(b"Encoding")
                 .map(|n| n.as_str().to_string())
                 .unwrap_or_default();
-            // Ordered by glyph number and not carried, there is nothing to
-            // find its letters by in any other face: left out too.
+            // Or a face named for one of those scripts, which a file
+            // ordering its glyphs by number says nowhere else. (Ordered so
+            // but Latin, a stand-in face draws it by what it maps to.)
             let cjk = [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1"].contains(&&ordering[..])
                 || ["JIS", "GB", "CNS", "KSC", "KSCms", "UHC", "B5"]
                     .iter()
                     .any(|k| encoding.starts_with("Uni") && encoding.contains(k))
-                || encoding.starts_with("Identity")
                 || named_cjk(&base);
             (child.as_ref().is_some_and(carried), cjk)
         } else {
@@ -366,7 +369,15 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                         .clone()
                         .or_else(|| f.font_name.clone())
                         .unwrap_or_else(|| "a font".into());
-                    let cjk = f.character_collection.is_some();
+                    // One of the four collections; ordered by glyph
+                    // number ("Identity"), it is any script at all, and a
+                    // Latin face so ordered was said left out while drawn.
+                    let cjk = f.character_collection.as_ref().is_some_and(|c| {
+                        let family = format!("{:?}", c.family);
+                        ["Japan1", "GB1", "CNS1", "Korea1"]
+                            .iter()
+                            .any(|k| family.ends_with(k))
+                    }) || named_cjk(&name);
                     if let Ok(mut m) = noted.lock() {
                         if !m.iter().any(|(n, _)| *n == name) {
                             m.push((name, cjk));
@@ -617,6 +628,32 @@ mod tests {
                 "{name} is said to be left out: {said:?}"
             );
         }
+    }
+
+    /// A Latin face ordered by glyph number and not carried is drawn in a
+    /// stand-in face, by what its letters map to, and is not said to be
+    /// left out for want of a Chinese, Japanese or Korean face — nor is a
+    /// Gothic that is a Latin face's name.
+    #[test]
+    fn latin_faces_ordered_by_number_are_not_said_left_out() {
+        let content = b"BT /F1 12 Tf 10 10 Td <0001> Tj /F2 12 Tf <0001> Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 7 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), String::from_utf8_lossy(content)),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /ArialMT /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_string(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ArialMT /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 9 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /FranklinGothic-Book /Encoding /Identity-H /DescendantFonts [8 0 R] >>".to_string(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /FranklinGothic-Book /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 9 0 R >>".to_string(),
+            "<< /Type /FontDescriptor /FontName /X /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>".to_string(),
+        ];
+        let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+        assert!(
+            page.missing_fonts.iter().all(|(_, left_out)| !left_out),
+            "{:?}",
+            page.missing_fonts
+        );
     }
 
     /// Forms naming the next form many times over are each looked in
