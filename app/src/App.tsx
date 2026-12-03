@@ -1512,6 +1512,12 @@ function dropUnsettled(el: Element | null): boolean {
   return true;
 }
 
+/** Whether a command or a menu row writes the document out or puts it
+ * away — save, export, open, new — so a path half drawn goes in first. */
+function writesTheFile(id: string): boolean {
+  return /^(save|export|open|new$|new-|close|print|share)/.test(id);
+}
+
 /** Takes what was typed into such a field and not yet settled, keeping
  * the caret in it. */
 function settleTyped(): void {
@@ -4194,8 +4200,14 @@ export function App() {
    * them before anything in the history, however undo is asked for —
    * the chord, the bar's button, Edit › Undo or two fingers tapped. */
   const penMidPath = tool === "Pen" && penPoints.length > 0;
+  /** The anchors undo took back from the path being drawn, each with how
+   * many were left, so redo puts them back while nothing has been added
+   * since. */
+  const penTaken = useRef<{ at: number; point: (typeof penPoints)[number]; handle: (typeof penHandles)[number] }[]>([]);
   const undo = useCallback(() => {
     if (penMidPath) {
+      const at = penPoints.length - 1;
+      penTaken.current.push({ at, point: penPoints[at], handle: penHandles[at] });
       setPenPoints((pts) => pts.slice(0, -1));
       setPenHandles((hs) => hs.slice(0, -1));
       return;
@@ -4205,10 +4217,24 @@ export function App() {
       strokeEnd.current = null;
       followHistory(session);
     }
-  }, [session, followHistory, penMidPath]);
+  }, [session, followHistory, penMidPath, penPoints, penHandles]);
   const redo = useCallback(() => {
+    // Mid-path, redo puts back the anchor undo took, as undo there takes
+    // anchors and not steps: it redid an older step of the document, and
+    // the anchor was gone.
+    if (tool === "Pen" && (penPoints.length > 0 || penTaken.current.length > 0)) {
+      const last = penTaken.current[penTaken.current.length - 1];
+      if (last && last.at === penPoints.length) {
+        penTaken.current.pop();
+        setPenPoints((pts) => [...pts, last.point]);
+        setPenHandles((hs) => [...hs, last.handle]);
+        return;
+      }
+      penTaken.current = [];
+      if (penPoints.length > 0) return;
+    }
     if (session?.redo()) followHistory(session);
-  }, [session, followHistory]);
+  }, [session, followHistory, tool, penPoints, penHandles]);
 
   /** Pick every top-level layer. */
   /** Replace the palette, one history entry. */
@@ -4533,6 +4559,15 @@ export function App() {
       return;
     }
     featherWas.current = selectionFeather;
+    // It opens on the region's own softness: on the last number typed
+    // into it, a feather undone reopened saying 30, and pressing Feather
+    // there did nothing.
+    try {
+      const own = (JSON.parse(session.selection_json()) as { feather?: number } | null)?.feather;
+      if (typeof own === "number" && Number.isFinite(own)) setSelectionFeather(own);
+    } catch {
+      // As it was.
+    }
     setFeatherOpen(true);
   };
   /** Feather let go of: its preview taken back, and the softness the
@@ -5217,6 +5252,13 @@ export function App() {
     },
     [session, layers, fill, cmyk, run, penPoints, penHandles],
   );
+  /** A path half drawn with the Pen is put down before a menu row or a
+   * command from the keyboard acts: Save and Export left it out of the
+   * file while its anchors stayed up on the page. */
+  const penFirst = useRef(() => {});
+  penFirst.current = () => {
+    if (tool === "Pen" && penPoints.length >= 2) finishPath(false);
+  };
 
   // F10 goes to the menu bar, as it does in every desktop program: its
   // first menu, or the button the menus are behind on a phone. Heard on
@@ -5365,8 +5407,7 @@ export function App() {
         // down, as every pen does — not the step before the path began,
         // which used to vanish from the page with the anchors still up.
         e.preventDefault();
-        setPenPoints((pts) => pts.slice(0, -1));
-        setPenHandles((hs) => hs.slice(0, -1));
+        undo();
       } else if (
         (fired === "undo" || fired === "redo") &&
         document.activeElement instanceof HTMLElement &&
@@ -7680,6 +7721,8 @@ export function App() {
         if (last && again && Math.hypot(ax - last[0], ay - last[1]) < 4 / view.zoom) {
           return;
         }
+        // An anchor put down: what undo took back is not coming back.
+        penTaken.current = [];
         setPenPoints((pts) => [...pts, [ax, ay]]);
         setPenHandles((hs) => [...hs, [0, 0, 0, 0]]);
         penDragRef.current = { index: penPoints.length, x: ax, y: ay };
@@ -10704,6 +10747,7 @@ export function App() {
         // the layer where it was while the box said 300. Undo and redo
         // drop the typing instead (`dropUnsettled`).
         if (typing && fired !== "undo" && fired !== "redo") settleTyped();
+        if (writesTheFile(fired)) penFirst.current();
         switch (fired) {
           case "duplicate":
             duplicateSelected();
@@ -10812,8 +10856,7 @@ export function App() {
         // With a path half drawn, the key takes back its last anchor —
         // what it does in every pen tool — and never the picked layer.
         if (tool === "Pen" && penPoints.length > 0) {
-          setPenPoints((pts) => pts.slice(0, -1));
-          setPenHandles((hs) => hs.slice(0, -1));
+          undo();
           return;
         }
         // Pressed on one of the panel's controls for the picked layer —
@@ -11102,6 +11145,8 @@ export function App() {
     if (a !== b && !copiesAllow([b], "joining the paths", true)) return;
     try {
       const id = session.join_paths(a, b);
+      // And a join can turn a path round: the anchor picked is let go.
+      pickedAnchorRef.current = null;
       setSelected(id);
       setMultiSel([]);
       refresh(session);
@@ -11300,6 +11345,9 @@ export function App() {
     }
     try {
       session.simplify_path(selected, tolerance);
+      // Its anchors are others now: the one picked before was a number
+      // into the old list, and Delete took out an anchor nobody pressed.
+      pickedAnchorRef.current = null;
       refresh(session);
     } catch (err) {
       alert(`Simplify path: ${said(err)}`);
@@ -15679,7 +15727,31 @@ export function App() {
       "paste-style": styleClip.current === null,
       feather: noRegion,
       "pick-subject": selected === null && !layers.some((l) => l.kind === "raster" && l.visible),
+      // Greyed where the panel greys its own button for the same thing:
+      // left live, these did nothing and said nothing.
+      ungroup: selectedLayer?.kind !== "group",
+      clip: !clippable,
+      "send-backward": reorderCommands(-1).length === 0,
+      "send-back": reorderCommands(-1).length === 0,
+      "align-distribute-h": selectionSet.length < 2,
+      "align-distribute-v": selectionSet.length < 2,
+      "square-corners": !selCorners?.moved,
+      ...Object.fromEntries(BOOLEAN_BUTTONS.map(([op]) => [`combine-${op}`, selectionSet.length < 2])),
     });
+  }
+  {
+    const first = (entries: MenuEntry[]) => {
+      for (const e of entries) {
+        if (e.kind === "item" && writesTheFile(e.id)) {
+          const was = e.run;
+          e.run = () => {
+            penFirst.current();
+            was();
+          };
+        } else if (e.kind === "sub") first(e.entries);
+      }
+    };
+    for (const m of menus) first(m.entries);
   }
   const menusRef = useRef(menus);
   menusRef.current = menus;
@@ -16436,7 +16508,14 @@ export function App() {
                   Rename…
                 </MenuItem>
               )}
-              <MenuItem icon="trash" onClick={() => deleteSelected()} hint={onAMac() ? "⌫" : "Del"}>
+              {/* As the key beside it and Edit › Delete: with a region
+                  picked out, what is in it is hidden, not the layer
+                  deleted whole. */}
+              <MenuItem
+                icon="trash"
+                onClick={() => (aboutRegion() ? maskFromSelection(true) : deleteSelected())}
+                hint={onAMac() ? "⌫" : "Del"}
+              >
                 Delete
               </MenuItem>
             </>
@@ -18638,7 +18717,21 @@ export function App() {
                 HANDLES.map((c, i) => (
                   <div
                     key={c}
-                    className={`handle ${c}`}
+                    // Over a path's anchors with the Move tool: an anchor at
+                    // a corner lay over the corner's handle, and a corner
+                    // pressed to resize bent the shape. A side's handle
+                    // stays under them, so an anchor along an edge is still
+                    // the one taken off with Alt; and only a path has
+                    // anchors (a picture's corner pins stay on top).
+                    className={`handle ${c}${
+                      tool === "Move" &&
+                      typeof selectedKind === "object" &&
+                      selectedKind !== null &&
+                      "Vector" in selectedKind &&
+                      "Path" in selectedKind.Vector.shape
+                        ? " over-anchors"
+                        : ""
+                    }`}
                     data-handle={c}
                     style={{
                       left: selQuad![HANDLE_CORNER[i]][0],
@@ -22617,7 +22710,13 @@ function CanvasSizeDialog({
     px(w) * px(h) <= 100e6;
   const apply = () => {
     if (!fits) return;
-    const [nw, nh] = [px(w), px(h)];
+    // A side left as it was shown is the side it was: shown in inches to
+    // three places at 2400 dpi, a 1280-pixel page came back 1279, and an
+    // untouched window resized it.
+    const [nw, nh] = [
+      w === inUnits(width, units, dpi) ? width : px(w),
+      h === inUnits(height, units, dpi) ? height : px(h),
+    ];
     // The anchor point of the old page has to land on the same point of
     // the new one, and every top-level layer carries that shift.
     // On whole pixels, as every editor puts it: a page grown by one
@@ -25802,9 +25901,12 @@ function KindProps({
                     </p>
                     <button
                       className="mask-button"
+                      // Straight, and not smoothed again: a path that had
+                      // Smooth on came back its smooth curve, a brush
+                      // stroke's included.
                       onClick={() =>
                         onEdit(
-                          patch({ shape: { Path: { ...path, handles: [] } } }),
+                          patch({ shape: { Path: { ...path, handles: [], smooth: false } } }),
                           false,
                         )
                       }

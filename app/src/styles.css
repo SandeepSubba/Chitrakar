@@ -2163,6 +2163,12 @@ body {
   touch-action: none;
 }
 
+/* With the Move tool a corner's handle lies over an anchor at the same
+   corner (anchors are 2): a corner pressed resizes. */
+.handle.over-anchors {
+  z-index: 3;
+}
+
 .handle.nw {
   cursor: nwse-resize;
 }

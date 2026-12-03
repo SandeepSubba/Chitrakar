@@ -481,14 +481,18 @@ export function ExportDialog({
     }
   }, [session]);
   /** How many layers a PDF draws a page-sized picture for: a soft mask
-   * for each mask and each shadow, glow or outline. Six masked and
+   * for each mask and each shadow, glow or outline, and the page under
+   * each adjustment or filter. Six masked and
    * shadowed photographs held the window fourteen seconds after PDF was
    * pressed, encoded without being asked. */
   const softCount = useMemo(() => {
     try {
-      return (JSON.parse(session.layers_json()) as { has_mask?: boolean; has_effects?: boolean }[]).filter(
-        (l) => l.has_mask || l.has_effects,
-      ).length;
+      // And an adjustment or a filter, which goes in as the page it makes
+      // of what is under it: one Exposure layer held the window three
+      // seconds after PDF was pressed.
+      return (
+        JSON.parse(session.layers_json()) as { has_mask?: boolean; has_effects?: boolean; kind?: string }[]
+      ).filter((l) => l.has_mask || l.has_effects || l.kind === "adjustment" || l.kind === "filter").length;
     } catch {
       return 0;
     }

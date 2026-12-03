@@ -7493,6 +7493,13 @@ pub fn text_outlines(
 /// over them to within an eighth of a pixel: for when the exact answer
 /// could not be traced.
 pub fn nonzero_on_grid(rings: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<[f32; 2]>>> {
+    nonzero_on_grid_at(rings, 1.0)
+}
+
+/// The same, for rings in a space where a unit is `pixels` pixels on the
+/// page: traced to an eighth of a page pixel, not of a unit — a path an
+/// SVG keeps in units of a few hundredths came in faceted.
+pub fn nonzero_on_grid_at(rings: &[Vec<[f32; 2]>], pixels: f32) -> Option<Vec<Vec<[f32; 2]>>> {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in rings.iter().flatten() {
         x0 = x0.min(p[0]);
@@ -7500,7 +7507,7 @@ pub fn nonzero_on_grid(rings: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<[f32; 2]>>> {
         x1 = x1.max(p[0]);
         y1 = y1.max(p[1]);
     }
-    let mut grid = SampleGrid::over([x0, y0, x1, y1])?;
+    let mut grid = SampleGrid::over_at([x0, y0, x1, y1], pixels)?;
     grid.inside = grid.filled_nonzero(rings);
     grid.rings()
 }
@@ -7522,12 +7529,22 @@ impl SampleGrid {
     /// Eight samples a pixel where that fits in four million of them,
     /// and fewer over a box so big it would not; a cell of margin all
     /// round, so every ring traced off it closes.
-    fn over([x0, y0, x1, y1]: [f32; 4]) -> Option<SampleGrid> {
+    fn over(b: [f32; 4]) -> Option<SampleGrid> {
+        SampleGrid::over_at(b, 1.0)
+    }
+
+    /// The same where a unit of the box is `pixels` pixels.
+    fn over_at([x0, y0, x1, y1]: [f32; 4], pixels: f32) -> Option<SampleGrid> {
         let (w, h) = (x1 - x0, y1 - y0);
         if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
             return None;
         }
-        let k = (4.0e6 / (w * h)).sqrt().min(8.0);
+        let per = if pixels.is_finite() && pixels > 0.0 {
+            pixels
+        } else {
+            1.0
+        };
+        let k = (4.0e6 / (w * h)).sqrt().min(8.0 * per);
         let (gw, gh) = ((w * k).ceil() as u32 + 2, (h * k).ceil() as u32 + 2);
         Some(SampleGrid {
             x0,

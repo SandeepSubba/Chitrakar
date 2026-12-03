@@ -214,6 +214,23 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
           dropping.current = false;
           setDraft(null);
         } else {
+          // A number past the box's range, left by pressing the window's
+          // button: the box is held to the range and shows it, and the
+          // press that left it is not acted on — acted on, a width of 0
+          // made a page one pixel wide while the window still showed the
+          // last width in range. Pressed again, it acts on what is shown.
+          const typed = read(e.currentTarget.value);
+          if (typed !== null && !fits(typed) && e.currentTarget.closest(".modal, .straighten-panel")) {
+            // Only the window's own button, the one that acts on it: a
+            // press elsewhere (Preferences' Put everything back) is its own.
+            const stop = (ev: MouseEvent) => {
+              if (!(ev.target instanceof Element && ev.target.closest(".primary"))) return;
+              ev.stopPropagation();
+              ev.preventDefault();
+            };
+            window.addEventListener("click", stop, { capture: true, once: true });
+            window.setTimeout(() => window.removeEventListener("click", stop, { capture: true }), 700);
+          }
           settle(e.currentTarget.value);
         }
         onBlur?.(e);
@@ -233,6 +250,8 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
           // picture 16 wide — neither of them what the window showed,
           // which had put its button out. Leaving the box still holds it
           // up to the least, which the box then shows.
+          // Above the most it is held to the most and acted on, which the
+          // window then shows (Straighten's 60 is its 45).
           const typed = read(text);
           if (typed !== null && min !== undefined && typed < min) {
             e.preventDefault();

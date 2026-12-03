@@ -7123,6 +7123,99 @@ assert(
   );
 }
 
+// 9j6b. The seventy-second audit's paths and windows: redo with a path
+// half drawn puts back the anchor undo took (it redid an older step);
+// a path half drawn goes into the document before the Export window
+// opens (it was left out of the file); the canvas menu's Delete with a
+// region picked hides the region, as the key does; Ungroup is greyed for
+// a layer that is no group; and a number past a window's most, entered,
+// is not acted on (a page 99999 wide was made 30000).
+{
+  await newDocument(400, 300, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  const count = () => page.locator(".panel ul.layer-list li[data-id]").count();
+  await pickTool("Pen");
+  for (const [x, y] of [[100, 100], [200, 100], [200, 200]]) {
+    await page.mouse.click(...at(x, y));
+    await page.waitForTimeout(120);
+  }
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(120);
+  await page.keyboard.press("Control+Shift+z");
+  await page.waitForTimeout(120);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  await pickTool("Move");
+  await page.locator(".panel ul li").first().click();
+  await page.waitForTimeout(250);
+  const tall = Number(await page.locator('input[aria-label="H size"]').inputValue());
+  assert(tall > 90, `redo put back the anchor undo took: the path is ${tall} tall`);
+  // With the Move tool, a corner handle is what a press at it meets, not
+  // an anchor sitting at the same corner.
+  const covered = await page.evaluate(() =>
+    [...document.querySelectorAll(".handle:not(.side)")]
+      .map((h) => {
+        const r = h.getBoundingClientRect();
+        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return top === h ? "" : `${h.className} under ${top?.className}`;
+      })
+      .filter(Boolean),
+  );
+  assert(covered.length === 0, `the corner handles are on top (${covered})`);
+  // Two anchors down, and the Export window asked for.
+  const before = await count();
+  await pickTool("Pen");
+  for (const [x, y] of [[60, 250], [300, 260]]) {
+    await page.mouse.click(...at(x, y));
+    await page.waitForTimeout(120);
+  }
+  await page.keyboard.press("Control+Shift+E");
+  await page.waitForTimeout(500);
+  assert((await count()) === before + 1, `the path half drawn went in before the export (${before} -> ${await count()})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+  await pickTool("Move");
+  // Ungroup greyed for a path.
+  await page.locator(".panel ul li").first().click();
+  await page.waitForTimeout(150);
+  await page.click('.menu-label:text-is("Layer")');
+  await page.waitForTimeout(150);
+  const ungroup = page.locator('.menu-pop:not(.sub) > .menu-item:has(.menu-item-label:text-is("Ungroup"))');
+  assert(await ungroup.isDisabled(), "Ungroup is greyed with a path picked");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  // A region over the picked layer, and Delete from the canvas's menu.
+  const n = await count();
+  await pickTool("Select");
+  await page.mouse.move(...at(90, 90));
+  await page.mouse.down();
+  await page.mouse.move(...at(150, 150), { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  await page.mouse.click(...at(120, 120), { button: "right" });
+  await page.waitForTimeout(200);
+  await page.locator('.context-menu .menu-item:has(.menu-item-label:text-is("Delete"))').click();
+  await page.waitForTimeout(300);
+  assert((await count()) === n, `Delete from the canvas's menu kept the layer and hid the region (${n} -> ${await count()})`);
+  await page.keyboard.press("Control+d");
+  await pickTool("Move");
+  // A width below the least, left by pressing Create: the box is held to
+  // the least and shows it, and that press makes nothing.
+  await menuClick("File", "New document…");
+  await page.locator('input[aria-label="Width"]').fill("0");
+  await page.click('.modal button.primary:has-text("Create")');
+  await page.waitForTimeout(300);
+  assert(
+    await page.locator('.modal input[aria-label="Width"]').isVisible(),
+    "a width of nought, then Create, leaves the window up"
+  );
+  const held = await page.locator('.modal input[aria-label="Width"]').inputValue();
+  assert(Number(held) >= 1, `and the box shows the width it was held to (${held})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+}
+
 // 9j7. Two filters that have to be functions of the page rather than of
 // the window: a grid of squares anchored in the document, and grain
 // settled by where a speck sits on it.

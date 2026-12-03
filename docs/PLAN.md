@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-second: a coloured letter of a ligature lost, dashes
+     dropped from a PDF, a half-drawn path left out of the file, redo
+     mid-path losing an anchor, zero-length gradients missing from PDFs,
+     window numbers out of range acted on, anchors over corner handles,
+     menu rows live that could do nothing.
      The seventy-first: open SVG strokes crossing twice and losing their
      gradient, arrowheads darker over their line, an inverted brushed
      mask forgetting itself when feathered, "Only on" adjusting a
@@ -13174,6 +13179,81 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-second audit (December 2026).** Its check of round 71: a
+  letter of a ligature coloured on its own lost its colour, the joined
+  glyph wearing its first letter's look (where the face joins letters
+  across a change of look, that stretch is shaped on its own); a PDF
+  with an adjustment layer was still encoded as the Export window opened
+  (adjustments and filters count against the size it waits to be asked
+  for); merging two half-faded darkening layers lost their darkening
+  (only a shared Multiply is kept; other blends are refused); an "Only
+  on" wrapper, its adjustment taken away, could not be ungrouped for
+  carrying its layer's shadow (a group of one layer with no effects of
+  its own hands them over); an SVG fill traced off the grid in the
+  file's own small units came in faceted (traced to an eighth of a page
+  pixel); a chart script's path written to fifteen places was refused as
+  saying 10^14 (a number run on from a letter is passed over whole).
+  Limits: a PSD spreads what is clipped to a shadowed base over the
+  shadow, an "Only on" wrapper's included; a grid trace over a drawing
+  of many megapixels is stepped a pixel or two; a face with a line a
+  unit high, or below nothing, is taken and draws nothing; an SVG path's
+  shadow is cast by its fill alone when its open stroke pieces are
+  grouped; "Only on" a half-faded layer with an outline moves a corner
+  pixel; the Font box keeps the block's bold face after a word is
+  un-bolded.
+  Its editing pass, the Pen and paths: a see-through dashed line with a
+  head came out of the PDF solid in poppler, the dash left outside the
+  group the two are drawn in (said inside it); Straighten curves left a
+  path smoothed (Smooth goes off with the handles); Save and Export with
+  a path half drawn left it out (put down first); redo with a path half
+  drawn redid an older step and lost the anchor undo took (it puts the
+  anchor back); after Simplify or Join, Delete took out an anchor nobody
+  pressed (the picked anchor is let go); combining a curved figure-eight
+  was refused as edges overlapping exactly (said to cross itself).
+  Limits: removing an anchor does not refit its neighbours' handles; an
+  Alt-press on a compound path's outline says nothing; arrows move the
+  layer with an anchor picked; Text to shapes gives straight pieces;
+  miter tips and dash phase along tight curves differ by a pixel in SVG
+  and PDF; a boolean can leave slivers of a hundredth of a pixel.
+  Its files pass, PDF both ways: a shape filled with a gradient of no
+  length was left out of the PDF by most readers, this one's own reader
+  included (one colour, laid along a line of some length); Japanese text
+  in a font not carried said nothing when the font was in a filled-in
+  field, a tiling pattern or a Type 3 glyph, and a font ordered by glyph
+  number and named for Japanese was said to be stood in for when it was
+  left out (all of those are looked in, and such a font is said left
+  out). Limits: a CMYK document's blend modes come out of the PDF
+  blended in ink, Difference and Exclusion near black; see-through
+  colour in CMYK drifts in hue; a page box of no size opens as a blank
+  A4; knockout groups are drawn plainly; a PDF placed larger than the
+  page is scaled to fit with only its size said; a gradient of hundreds
+  of alternating stops aliases. With Ubuntu's ghostscript 10.02
+  installed, the three tests that read our PDFs back through it fail as
+  they did before this round (paper read as 247,255,247, a turned
+  block's text, a frame's page) — CI has no ghostscript, and they skip
+  without one; worth a look with that version.
+  Its interface pass, menus and windows: a number past a window's range
+  was acted on as the nearest end of it when the window's button was
+  pressed — a page 1 pixel wide, exports at 16 pixels — while the window
+  showed the last number in range (the press on the window's button that
+  leaves such a box is not acted on, and the box shows the held number); with the Move tool a
+  path's anchors lay over its corner handles, and a corner pressed bent
+  the shape (the handles are on top); the canvas menu's Delete with a
+  region picked deleted the layer (it hides the region, as the key
+  does); Ungroup, Clip, Send backward and to back, Space evenly, Combine
+  and Reset corners were live where they could not act (greyed as the
+  panel greys them); Feather reopened on the last number typed, not the
+  region's own (it opens on the region's); Canvas size in inches at 2400
+  dpi changed an untouched page by a pixel (a side left as shown is the
+  side it was). Limits: a number above the most, entered, is held to
+  the most and acted on at once, as Straighten's has been (a page 99999
+  wide is made 30,000); Ctrl+A with a marquee in hand picks the page
+  where the rows beside it pick layers; a layer chord in Straighten's or
+  Feather's box closes the window; Simplify asks before refusing a
+  rectangle; Duplicate linked copies the first-picked layer only; the
+  phone drawer's headings stay live over greyed rows; Find and replace
+  rewrites locked text; New document's print size reads a half-typed
+  number; a layer pasted with one in a group picked lands at the top.
   **A seventy-first audit (December 2026).** Its check of round 70: a
   stroked SVG path of several open pieces, split into lines last round,
   laid a see-through stroke twice where its pieces crossed and gave a

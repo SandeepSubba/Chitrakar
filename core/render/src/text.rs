@@ -1521,6 +1521,7 @@ fn shape_line_in(
             end += 1;
         }
         let first = glyphs.len();
+        let pen_was = pen;
         shape_piece(
             &line[lo..hi],
             lo,
@@ -1531,6 +1532,32 @@ fn shape_line_in(
             &mut pen,
             &mut glyphs,
         );
+        // Where the face joined letters across where two pieces meet —
+        // an "fi" with only its i coloured — the joined glyph could wear
+        // one piece's look only, and the i's red was lost: the first piece
+        // is shaped on its own after all, as it was before.
+        if end > k + 1 {
+            let starts: std::collections::HashSet<usize> =
+                glyphs[first..].iter().map(|g| g.cluster).collect();
+            if pieces[k..end]
+                .iter()
+                .any(|&(f, _, _, _)| f != lo && !starts.contains(&f))
+            {
+                glyphs.truncate(first);
+                pen = pen_was;
+                end = k + 1;
+                shape_piece(
+                    &line[from..to],
+                    from,
+                    &styling,
+                    scale,
+                    run,
+                    rtl,
+                    &mut pen,
+                    &mut glyphs,
+                );
+            }
+        }
         if end > k + 1 {
             // Each glyph belongs to the piece its text is in.
             for g in &mut glyphs[first..] {
@@ -5256,6 +5283,30 @@ mod tests {
         run.size = Some(30.0);
         raised.runs = vec![run];
         assert!(width(&raised) < was - 5.0, "a smaller V is narrower");
+    }
+
+    /// A letter of a ligature coloured on its own still shows its colour:
+    /// shaped with its neighbour, the face joined "fi" into one glyph,
+    /// which wore the f's look, and the red i was nowhere.
+    #[test]
+    fn a_coloured_letter_of_a_ligature_keeps_its_colour() {
+        let plain = spec("fi fl", 40.0);
+        let (joined, _) = shape_line(&plain.text, 0, &plain, 1.0);
+        assert!(
+            joined.len() < 5,
+            "the face joins them: {} glyphs",
+            joined.len()
+        );
+        let red_i = coloured(&plain, 1, 2);
+        let (glyphs, _) = shape_line(&red_i.text, 0, &red_i, 1.0);
+        assert!(
+            glyphs.iter().any(|g| g.run == Some(0)),
+            "the i is drawn red"
+        );
+        let red_f = coloured(&plain, 0, 1);
+        let (glyphs, _) = shape_line(&red_f.text, 0, &red_f, 1.0);
+        let reds = glyphs.iter().filter(|g| g.run == Some(0)).count();
+        assert_eq!(reds, 1, "and only the f when the f is");
     }
 
     /// A run set at its own size: its letters drawn at that size, the

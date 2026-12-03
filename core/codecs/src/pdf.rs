@@ -1781,8 +1781,7 @@ impl Page {
                         } else {
                             stroke.dash_offset
                         };
-                        let _ = writeln!(
-                            self.content,
+                        let dashing = format!(
                             "[{}] {} d",
                             if dash.is_empty() {
                                 String::new()
@@ -1791,6 +1790,7 @@ impl Page {
                             },
                             num(phase)
                         );
+                        let _ = writeln!(self.content, "{dashing}");
                         match shape {
                             // A band to one side of the edge is a
                             // straddling band on a shape moved half a
@@ -1894,8 +1894,14 @@ impl Page {
                                     chitrakar_doc::StrokeAlign::Centre
                                         if !pieces.is_empty() && a < 1.0 =>
                                     {
+                                        // Said again inside: a reader may
+                                        // start a group's content with the
+                                        // state's defaults rather than what
+                                        // the page had set, and poppler drew
+                                        // a dashed line there solid.
                                         let mut inner = format!(
-                                            "{cap} J {join} j {} M {} w\n{path}S\n",
+                                            "{}\n{dashing}\n{cap} J {join} j {} M {} w\n{path}S\n",
+                                            self.color_op(&stroke.color, true)?,
                                             num(chitrakar_doc::MITER_LIMIT),
                                             num(stroke.width)
                                         );
@@ -2275,6 +2281,15 @@ impl Page {
             Some(0) => vec![chitrakar_render::ramp_color(&stops, 0.0).to_srgb8(); samples],
             Some(_) => vec![chitrakar_render::ramp_color(&stops, 1.0).to_srgb8(); samples],
             None => ramp,
+        };
+        // And laid along a line of some length: a shading whose two ends
+        // are one point is painted by nothing in most readers — ghostscript
+        // and pdfium left the shape out, and so did reading the PDF back —
+        // and with one colour throughout, which line it is says nothing.
+        let (kind, coords) = if flat.is_some() {
+            (2, "0 0 1 0".to_string())
+        } else {
+            (kind, coords)
         };
         let sampled =
             |this: &mut Self, channels: usize, data: Vec<u8>| -> Result<usize, PdfError> {
@@ -3577,6 +3592,77 @@ mod tests {
         } else {
             String::from_utf8_lossy(data).into_owned()
         }
+    }
+
+    /// Every stream in the file, inflated where it is deflated.
+    fn all_streams(pdf: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        let find = |from: usize, what: &[u8]| {
+            pdf[from..]
+                .windows(what.len())
+                .position(|w| w == what)
+                .map(|at| at + from)
+        };
+        while let Some(at) = find(from, b"stream\n") {
+            let start = at + 7;
+            let Some(end) = find(start, b"\nendstream") else {
+                break;
+            };
+            let data = &pdf[start..end];
+            let mut text = String::new();
+            if ZlibDecoder::new(data).read_to_string(&mut text).is_err() {
+                text = String::from_utf8_lossy(data).into_owned();
+            }
+            out.push(text);
+            from = end;
+        }
+        out
+    }
+
+    /// A see-through dashed line with an arrowhead, drawn with its head
+    /// in a group of its own, says its dash inside the group: a reader
+    /// that starts a group from the defaults drew it solid.
+    #[test]
+    fn a_see_through_dashed_lines_group_says_its_dash() {
+        let mut doc = Document::new(200, 100, chitrakar_color::ColorMode::Rgb);
+        let mut n = chitrakar_doc::Node::vector(
+            "line",
+            VectorShape::Path {
+                points: vec![[20.0, 50.0], [180.0, 50.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 1.0,
+                    a: 0.5,
+                },
+                width: 6.0,
+                widths: Vec::new(),
+                cap: chitrakar_doc::StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                dash: vec![20.0, 20.0],
+                dash_offset: 0.0,
+                align: None,
+                start_marker: chitrakar_doc::Marker::None,
+                end_marker: chitrakar_doc::Marker::Arrow,
+            });
+        }
+        add(&mut doc, n, [0.0, 0.0]);
+        let pdf = export_pdf_document(&doc).unwrap();
+        let group = all_streams(&pdf)
+            .into_iter()
+            .find(|s| s.contains("S\n") && s.contains("\nf"))
+            .expect("the line and its head in a stream of their own");
+        assert!(group.contains("[20 20] 0 d"), "{group}");
     }
 
     const RED: AuthoredColor = AuthoredColor::Srgb {

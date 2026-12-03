@@ -1577,7 +1577,19 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
             let stands = i == 0
                 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'#' || b[i - 1] == b'_');
             if !(starts && stands) {
-                i += 1;
+                // A number run on from a letter (a path's "M10.12", a
+                // name's "a1") is passed over whole: stepped through a
+                // byte at a time, its decimals were read as a number of
+                // their own, and a chart written to fifteen places was
+                // refused for saying 10^14.
+                if starts {
+                    i += 1;
+                    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             let s = i;
@@ -3556,7 +3568,7 @@ fn pattern_picture(
     let abs = path.abs_transform();
     let mut outline: Vec<Vec<[f32; 2]>> = match through {
         Some(rings) => rings.into_iter().filter(|r| r.len() >= 3).collect(),
-        None => as_even_odd(path, rings_of(path))
+        None => as_even_odd(path, rings_of(path), 1.0)
             .iter()
             .map(Ring::flattened)
             .filter(|r| r.len() >= 3)
@@ -4184,7 +4196,9 @@ fn solid_of(paint: &usvg::Paint, alpha: f32) -> Option<AuthoredColor> {
 /// where it crosses itself and kept where it is the edge of what the
 /// nonzero rule fills (`boolean::nonzero_as_even_odd`), which is every
 /// case; a path whose rules already agree is left with its curves.
-fn as_even_odd(path: &usvg::Path, rings: Vec<Ring>) -> Vec<Ring> {
+/// `pixels` is how many page pixels a unit of the rings is, for the grid
+/// a fill that cannot be traced exactly is traced off.
+fn as_even_odd(path: &usvg::Path, rings: Vec<Ring>, pixels: f32) -> Vec<Ring> {
     let nonzero = path
         .fill()
         .is_some_and(|f| f.rule() == usvg::FillRule::NonZero);
@@ -4206,7 +4220,7 @@ fn as_even_odd(path: &usvg::Path, rings: Vec<Ring>) -> Vec<Ring> {
     // to shapes does: left as it stood, the even-odd rule cut a hole
     // where the two overlapped.
     let edge = chitrakar_render::boolean::nonzero_as_even_odd_or(&flat, &|c| {
-        union_if_wound_alike(c).or_else(|| chitrakar_render::nonzero_on_grid(c))
+        union_if_wound_alike(c).or_else(|| chitrakar_render::nonzero_on_grid_at(c, pixels))
     });
     match edge {
         Some(edge) => edge
@@ -4461,7 +4475,14 @@ fn shapes_painted(
     if rings.is_empty() {
         return (Vec::new(), None);
     }
-    let edge = as_even_odd(path, rings.clone());
+    // A unit of the rings on the page: one where they are in the page's
+    // space, more or fewer where the layer keeps the file's own units.
+    let size = |m: usvg::Transform| {
+        let (sx, sy) = m.get_scale();
+        (sx.abs() + sy.abs()) / 2.0
+    };
+    let pixels = size(path.abs_transform()) / size(t).max(1e-9);
+    let edge = as_even_odd(path, rings.clone(), pixels);
     // A stroked path of several pieces, some of them open (an icon's two
     // chevrons, a plus of two strokes): a path here closes every piece
     // after its first, so each one is a line of its own, with its own
@@ -7669,6 +7690,20 @@ mod tests {
         assert_eq!(open, vec![true, true], "two open lines");
     }
 
+    /// A path written to fifteen places, as chart scripts write one, comes
+    /// in: the decimals after a command letter were read as a number of
+    /// their own, and the file was refused for saying 10^14.
+    #[test]
+    fn a_path_written_to_many_places_comes_in() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><path d='M10.123456789012345,20.98765432109876L80.55555555555555,20.1M-0.5,-0.25L+1.5,2' stroke='black'/></svg>";
+        assert!(import_svg(svg.as_bytes()).is_ok());
+        let past = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><rect width='1e40' height='5'/></svg>";
+        assert!(
+            import_svg(past.as_bytes()).is_err(),
+            "a number past reason is still refused"
+        );
+    }
+
     /// A nonzero fill of rings lying along one another, one wound
     /// against the rest, fills what the file fills: two boxes sharing a
     /// top edge, the first with a slot cut in it, came in with their
@@ -7691,6 +7726,35 @@ mod tests {
                 if filled { "filled" } else { "clear" }
             );
         }
+    }
+
+    /// Traced off the grid where it must be, a fill kept in the file's own
+    /// small units is traced to a fraction of a page pixel, not of a unit:
+    /// a round hole came in a polygon, with slivers between fill and
+    /// stroke.
+    #[test]
+    fn a_fill_in_small_units_is_traced_finely() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='420' viewBox='0 0 10 7' preserveAspectRatio='none'><path d='M1 1 H6 V6 H1 Z M1.5 3 V3.5 H5.5 V3 Z M4 1 H9 V6 H4 Z M6.5 4.5 A1.5 1.5 0 1 0 9.5 4.5 A1.5 1.5 0 1 0 6.5 4.5 Z' fill='black' stroke='red' stroke-width='0.03'/></svg>";
+        let (w, h) = (1000u32, 420u32);
+        let page = chitrakar_render::render(&brought_in(svg, w, h)).unwrap();
+        let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+        let mut theirs = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::identity(),
+            &mut theirs.as_mut(),
+        );
+        let mut off = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let ours = (page.get(x, y).a * 255.0) as i32;
+                let want = theirs.pixel(x, y).unwrap().alpha() as i32;
+                if (ours - want).abs() > 100 {
+                    off += 1;
+                }
+            }
+        }
+        assert!(off < 600, "{off} pixels differ from the file's own");
     }
 
     /// A see-through stroke of several pieces is seen through once: each

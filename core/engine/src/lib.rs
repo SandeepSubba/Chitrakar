@@ -2567,9 +2567,11 @@ impl Session {
         // Several layers blended other than plainly: each blend spends
         // itself on the scratch group's empty surface, and the picture
         // came back plain, the page changed under it without a word. Two
-        // multiplying layers (or two screening, darkening, lightening)
-        // make together what the one mode makes of them, so the picture
-        // keeps it; anything else cannot be one picture.
+        // multiplying layers make together what the one mode makes of
+        // them, so the picture keeps it; anything else cannot be one
+        // picture. (Darkening, lightening and screening layers make the
+        // same together only where they are wholly opaque: half faded,
+        // two darkening layers merged lost their darkening.)
         let shared_blend = {
             use chitrakar_doc::BlendMode as B;
             let blends = showing
@@ -2579,13 +2581,11 @@ impl Session {
             let plain = |b: &B| *b == B::Normal;
             if showing.len() > 1 && !blends.iter().all(plain) {
                 let first = blends[0];
-                if blends.iter().all(|b| *b == first)
-                    && matches!(first, B::Multiply | B::Screen | B::Darken | B::Lighten)
-                {
+                if blends.iter().all(|b| *b == first) && first == B::Multiply {
                     Some(first)
                 } else {
                     return Err(EngineError::BadCommand(
-                        "those layers come down on what is under them in different ways, and one picture can come down in only one: merge the ones blended alike, or set them to Normal first".into(),
+                        "those layers come down on what is under them in ways one picture cannot: merge layers that are Normal, or all Multiply, or set them to one of those first".into(),
                     ));
                 }
             } else {
@@ -3551,7 +3551,10 @@ impl Session {
         }
         let mut acc = rings.remove(0);
         for next in rings {
-            let crossing = |r: &[Vec<[f32; 2]>]| chitrakar_render::boolean::uncrossed(r).is_some();
+            let crossing = |r: &[Vec<[f32; 2]>]| {
+                crosses_itself(r)
+                    .unwrap_or_else(|| chitrakar_render::boolean::uncrossed(r).is_some())
+            };
             acc =
                 chitrakar_render::boolean::combine_or_nudge(&acc, &next, op).ok_or_else(|| {
                     // Said for what it is: an outline that crosses itself
@@ -11105,6 +11108,16 @@ impl Session {
             .position(|s| *s == id)
             .unwrap();
         let children = self.doc.children_of(id)?.to_vec();
+        // A group holding one layer with no effects of its own hands its
+        // effects to that layer, which draws the same: what an "Only on"
+        // wrapper is once its adjustment has gone, and it could not be
+        // dissolved for carrying its layer's shadow.
+        let hand_effects = !self.doc.node(id)?.effects.is_empty()
+            && children.len() == 1
+            && self.doc.node(children[0]).is_ok_and(|c| {
+                c.effects.is_empty()
+                    && !matches!(c.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
+            });
         {
             // What this group says about itself as a whole, and so has
             // nobody inside to say it instead.
@@ -11119,7 +11132,7 @@ impl Session {
             if g.mask.is_some() {
                 whole.push("a mask");
             }
-            if !g.effects.is_empty() {
+            if !g.effects.is_empty() && !hand_effects {
                 whole.push("effects");
             }
             // The bottom layer of a parent has nothing under it to be
@@ -11174,6 +11187,14 @@ impl Session {
         // child answered a frame's resize Start/Start.
         let pinned = self.doc.node(id)?.pinned;
         let mut cmds: Vec<Command> = Vec::new();
+        // In the space the group is placed in, which is the space the
+        // layer is placed in once it is out.
+        if hand_effects {
+            cmds.push(Command::SetEffects {
+                id: children[0],
+                effects: self.doc.node(id)?.effects.clone(),
+            });
+        }
         for (i, child) in children.iter().enumerate() {
             let marked = self.doc.node(*child)?.clipped;
             if pinned != chitrakar_doc::Pinning::default()
@@ -14986,6 +15007,44 @@ enum Holding {
     Hide,
     /// Shows what of the region it showed already (Copy, Cut).
     Inside,
+}
+
+/// Whether one of the rings crosses itself: two of its sides, not side
+/// by side, cut through each other. `None` past a size worth testing
+/// pair by pair. The traced answer (`boolean::uncrossed`) gives up on a
+/// ring flattened from curves, and a curved bow-tie was told its edges
+/// overlapped exactly.
+fn crosses_itself(rings: &[Vec<[f32; 2]>]) -> Option<bool> {
+    if rings.iter().map(Vec::len).sum::<usize>() > 4000 {
+        return None;
+    }
+    let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]| {
+        let side = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
+            (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        };
+        let (d1, d2) = (side(c, d, a), side(c, d, b));
+        let (d3, d4) = (side(a, b, c), side(a, b, d));
+        d1 * d2 < 0.0 && d3 * d4 < 0.0
+    };
+    for ring in rings {
+        let n = ring.len();
+        if n < 4 {
+            continue;
+        }
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            for j in i + 2..n {
+                // The last side meets the first at the ring's start.
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                if cross(a, b, ring[j], ring[(j + 1) % n]) {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -21297,7 +21356,8 @@ mod tests {
     }
 
     /// Merged, two multiplying layers keep their mode and the page is
-    /// as it was; layers blended in different ways are refused in words.
+    /// as it was; layers blended in ways one picture cannot keep are
+    /// refused in words.
     /// Each blend was spent on the scratch group's empty surface, and the
     /// picture came back plain: the sky stopped showing through.
     #[test]
@@ -21347,7 +21407,17 @@ mod tests {
         })
         .unwrap();
         let err = s.merge_layers(&[kids[1], kids[2]]).unwrap_err().to_string();
-        assert!(err.contains("different ways"), "{err}");
+        assert!(err.contains("one picture cannot"), "{err}");
+        // Two darkening layers, half faded: merged, the darkening went.
+        for id in [kids[1], kids[2]] {
+            s.apply(Command::SetBlendMode {
+                id,
+                blend: chitrakar_doc::BlendMode::Darken,
+            })
+            .unwrap();
+            s.apply(Command::SetOpacity { id, opacity: 0.5 }).unwrap();
+        }
+        assert!(s.merge_layers(&[kids[1], kids[2]]).is_err(), "refused");
     }
 
     /// An adjustment given to one layer adjusts the layer, not its
@@ -21426,6 +21496,26 @@ mod tests {
         assert!(
             sh[0] < 10 && sh[3] > 250,
             "the shadow is still black: {sh:?}"
+        );
+        // The adjustment taken away, the group dissolves, and the layer
+        // takes its shadow back.
+        let root = s.document().root();
+        let wrapper = *s
+            .document()
+            .children_of(root)
+            .unwrap()
+            .iter()
+            .find(|id| matches!(s.document().node(**id).unwrap().kind, NodeKind::Group))
+            .unwrap();
+        let inside = s.document().children_of(wrapper).unwrap().to_vec();
+        s.apply(Command::RemoveNode { id: inside[1] }).unwrap();
+        let alone = s.render().unwrap().to_srgb8();
+        s.ungroup_node(wrapper).unwrap();
+        assert_eq!(s.document().node(base).unwrap().effects.len(), 1);
+        let after = s.render().unwrap().to_srgb8();
+        assert!(
+            alone.iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 1),
+            "and the page is as it was"
         );
     }
 
@@ -28982,6 +29072,48 @@ mod tests {
     /// what it means, and none to "their edges overlap exactly". A hole
     /// or a bite taken out and the box added over it again is filled, not
     /// kept for the box's corners lying on the region's own edges.
+    /// A figure-eight with a curved side, combined with a circle over its
+    /// crossing, is refused for what it is: it was told its edges
+    /// overlapped exactly, which they did not.
+    #[test]
+    fn a_curved_figure_eight_is_said_to_cross_itself() {
+        let mut s = Session::new(300, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        let eight = Node::vector(
+            "f8",
+            VectorShape::Path {
+                points: vec![[50.0, 50.0], [250.0, 250.0], [250.0, 50.0], [50.0, 250.0]],
+                closed: true,
+                smooth: false,
+                handles: vec![
+                    [0.0, -30.0, 0.0, 30.0],
+                    [30.0, 0.0, -30.0, 0.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                ],
+                subpaths: Vec::new(),
+            },
+        );
+        let mut disc = Node::vector("c", VectorShape::Ellipse { rx: 60.0, ry: 60.0 });
+        disc.transform = Transform::translation(90.0, 90.0);
+        for (i, n) in [eight, disc].into_iter().enumerate() {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: Box::new(n),
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        match s.boolean_nodes(&kids, "union") {
+            Ok(_) => {}
+            Err(e) => {
+                let said = e.to_string();
+                assert!(said.contains("crosses itself"), "{said}");
+            }
+        }
+    }
+
     #[test]
     fn boxes_over_a_region_made_of_them_combine() {
         let mut session = Session::new(300, 300, ColorMode::Rgb);

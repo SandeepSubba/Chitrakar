@@ -99,9 +99,73 @@ struct Seen {
     fonts: usize,
 }
 
+/// The fonts a resource dictionary's text is set in that the file does
+/// not carry, looked for in its own fonts and in the forms, patterns and
+/// Type 3 glyphs it draws with.
+fn fonts_not_carried_in(
+    res: &hayro::hayro_syntax::object::Dict<'_>,
+    depth: usize,
+    seen: &mut Seen,
+) -> Vec<(String, bool)> {
+    use hayro::hayro_syntax::object::Dict;
+    let fonts = res.get::<Dict<'_>>(b"Font").unwrap_or_default();
+    let forms = res.get::<Dict<'_>>(b"XObject").unwrap_or_default();
+    let patterns = res.get::<Dict<'_>>(b"Pattern").unwrap_or_default();
+    fonts_not_carried(&fonts, &forms, &patterns, depth, seen)
+}
+
+/// Whether a font's name says it sets Chinese, Japanese or Korean: a
+/// face named for it but ordered by glyph number (`Identity`) says so
+/// nowhere else.
+fn named_cjk(name: &str) -> bool {
+    let n = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    [
+        "cjk",
+        "sourcehan",
+        "gothic",
+        "mincho",
+        "simsun",
+        "simhei",
+        "songti",
+        "kaiti",
+        "fangsong",
+        "batang",
+        "gulim",
+        "dotum",
+        "malgun",
+        "meiryo",
+        "hiragino",
+        "pingfang",
+        "heiti",
+        "msung",
+        "mhei",
+        "stsong",
+        "stheiti",
+        "nanum",
+        "microsoftyahei",
+        "microsoftjhenghei",
+        "mingliu",
+        "pmingliu",
+        "yugothic",
+        "yumincho",
+        "sansjp",
+        "serifjp",
+        "sanskr",
+        "serifkr",
+        "sanssc",
+        "serifsc",
+        "sanstc",
+        "seriftc",
+        "sanshk",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
+
 fn fonts_not_carried(
     fonts: &hayro::hayro_syntax::object::Dict<'_>,
     forms: &hayro::hayro_syntax::object::Dict<'_>,
+    patterns: &hayro::hayro_syntax::object::Dict<'_>,
     depth: usize,
     seen: &mut Seen,
 ) -> Vec<(String, bool)> {
@@ -125,7 +189,13 @@ fn fonts_not_carried(
         };
         let subtype = font.get::<Name<'_>>(b"Subtype");
         let subtype = subtype.as_ref().map(|n| n.as_str()).unwrap_or("");
+        // A Type 3 font draws its glyphs with fonts of its own.
         if subtype == "Type3" {
+            if depth < 4 {
+                if let Some(res) = font.get::<Dict<'_>>(b"Resources") {
+                    out.extend(fonts_not_carried_in(&res, depth + 1, seen));
+                }
+            }
             continue;
         }
         let base = font
@@ -153,10 +223,14 @@ fn fonts_not_carried(
                 .get::<Name<'_>>(b"Encoding")
                 .map(|n| n.as_str().to_string())
                 .unwrap_or_default();
+            // Ordered by glyph number and not carried, there is nothing to
+            // find its letters by in any other face: left out too.
             let cjk = [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1"].contains(&&ordering[..])
                 || ["JIS", "GB", "CNS", "KSC", "KSCms", "UHC", "B5"]
                     .iter()
-                    .any(|k| encoding.starts_with("Uni") && encoding.contains(k));
+                    .any(|k| encoding.starts_with("Uni") && encoding.contains(k))
+                || encoding.starts_with("Identity")
+                || named_cjk(&base);
             (child.as_ref().is_some_and(carried), cjk)
         } else {
             (carried(&font), false)
@@ -204,7 +278,13 @@ fn fonts_not_carried(
         }
     }
     if depth < 4 {
-        for key in forms.keys().take(256) {
+        // Forms, and tiling patterns, which are forms laid over and over.
+        for (forms, key) in forms
+            .keys()
+            .take(256)
+            .map(|k| (forms, k))
+            .chain(patterns.keys().take(256).map(|k| (patterns, k)))
+        {
             // Each form once, and a few hundred in all.
             if let Some(r) = forms.get_ref(key.as_ref()) {
                 let at = (r.obj_number, r.gen_number);
@@ -223,9 +303,7 @@ fn fonts_not_carried(
             let Some(res) = form.dict().get::<Dict<'_>>(b"Resources") else {
                 continue;
             };
-            let fonts = res.get::<Dict<'_>>(b"Font").unwrap_or_default();
-            let forms = res.get::<Dict<'_>>(b"XObject").unwrap_or_default();
-            out.extend(fonts_not_carried(&fonts, &forms, depth + 1, seen));
+            out.extend(fonts_not_carried_in(&res, depth + 1, seen));
         }
     }
     out
@@ -319,11 +397,47 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // name: a Japanese Noto Sans came in blank, and a Calibri in another
     // face, with nothing said. So the page's fonts are read here too.
     let mut seen = Seen::default();
-    for (name, cjk) in
-        fonts_not_carried(&p.resources().fonts, &p.resources().x_objects, 0, &mut seen)
+    let mut found = fonts_not_carried(
+        &p.resources().fonts,
+        &p.resources().x_objects,
+        &p.resources().patterns,
+        0,
+        &mut seen,
+    );
+    // And in what its annotations show — a form's filled-in fields —
+    // which are drawn with resources of their own.
     {
-        if !missing_fonts.iter().any(|(n, _)| *n == name) {
-            missing_fonts.push((name, cjk));
+        use hayro::hayro_syntax::object::{Array, Dict, Stream};
+        let annots = p.raw().get::<Array<'_>>(b"Annots");
+        for annot in annots.iter().flat_map(|a| a.iter::<Dict<'_>>()).take(256) {
+            let Some(ap) = annot.get::<Dict<'_>>(b"AP") else {
+                continue;
+            };
+            let normal: Vec<Stream<'_>> = match ap.get::<Stream<'_>>(b"N") {
+                Some(one) => vec![one],
+                None => ap
+                    .get::<Dict<'_>>(b"N")
+                    .map(|states| {
+                        states
+                            .keys()
+                            .take(16)
+                            .filter_map(|k| states.get::<Stream<'_>>(k.as_ref()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            for shown in normal {
+                if let Some(res) = shown.dict().get::<Dict<'_>>(b"Resources") {
+                    found.extend(fonts_not_carried_in(&res, 1, &mut seen));
+                }
+            }
+        }
+    }
+    for (name, cjk) in found {
+        match missing_fonts.iter_mut().find(|(n, _)| *n == name) {
+            // Left out, not stood in for, where either reading says so.
+            Some((_, was)) => *was |= cjk,
+            None => missing_fonts.push((name, cjk)),
         }
     }
     Ok(Page {
@@ -445,6 +559,64 @@ mod tests {
                 ("NotoSansCJKjp-Regular".to_string(), true)
             ]
         );
+    }
+
+    /// A Japanese font not carried is said wherever the page uses it —
+    /// in a filled-in field's appearance, a tiling pattern, a Type 3
+    /// glyph — and one ordered by glyph number and named for Japanese is
+    /// said to be left out, not drawn in a stand-in face.
+    #[test]
+    fn fonts_not_carried_are_said_from_annotations_patterns_and_type3() {
+        let japanese = |n: usize, ordering: &str| {
+            [
+                format!("<< /Type /Font /Subtype /Type0 /BaseFont /JpFont{n} /Encoding /UniJIS-UCS2-H /DescendantFonts [{} 0 R] >>", n + 1),
+                format!("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /JpFont{n} /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 0 >> /FontDescriptor 20 0 R >>"),
+            ]
+        };
+        let draw = b"BT /F 12 Tf 10 10 Td <3042> Tj ET";
+        let stream = |res: &str| {
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << {res} >> /Length {} >>\nstream\n{}\nendstream",
+                draw.len(),
+                String::from_utf8_lossy(draw)
+            )
+        };
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Annots [5 0 R] /Resources << /Pattern << /P 6 0 R >> /Font << /T3 7 0 R /N 8 0 R >> >> >>".to_string(),
+            "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+            "<< /Type /Annot /Subtype /Widget /Rect [0 0 100 20] /AP << /N 10 0 R >> >>".to_string(),
+            format!(
+                "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Font << /F 12 0 R >> >> /Length {} >>\nstream\n{}\nendstream",
+                draw.len(),
+                String::from_utf8_lossy(draw)
+            ),
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << >> /Encoding << /Differences [] >> /FirstChar 0 /LastChar 0 /Widths [0] /Resources << /Font << /F 14 0 R >> >> >>".to_string(),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /NotoSansCJKjp-Regular /Encoding /Identity-H /DescendantFonts [9 0 R] >>".to_string(),
+            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /NotoSansCJKjp-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 20 0 R >>".to_string(),
+            stream("/Font << /F 16 0 R >>"),
+        ];
+        for (n, ordering) in [(12, "Japan1"), (14, "Japan1"), (16, "Japan1")] {
+            // Object n is the font, n + 1 its descendant.
+            while objects.len() < n - 1 {
+                objects.push("<< >>".to_string());
+            }
+            objects.extend(japanese(n, ordering));
+        }
+        while objects.len() < 19 {
+            objects.push("<< >>".to_string());
+        }
+        objects.push("<< /Type /FontDescriptor /FontName /X /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>".to_string());
+        let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+        let mut said = page.missing_fonts.clone();
+        said.sort();
+        for name in ["JpFont12", "JpFont14", "JpFont16", "NotoSansCJKjp-Regular"] {
+            assert!(
+                said.iter().any(|(n, left_out)| n == name && *left_out),
+                "{name} is said to be left out: {said:?}"
+            );
+        }
     }
 
     /// Forms naming the next form many times over are each looked in
@@ -601,6 +773,67 @@ mod tests {
             at(80, 40),
             &[255, 255, 255, 255],
             "and the page's white where it put nothing"
+        );
+    }
+
+    /// A shape filled with a gradient of no length is its first colour in
+    /// the PDF, as on the page: written as a shading whose two ends were
+    /// one point, most readers painted nothing, this one included.
+    #[test]
+    fn a_gradient_of_no_length_fills_its_shape() {
+        use chitrakar_doc::{
+            Command, Document, Gradient, GradientStop, Node, NodeKind, VectorShape,
+        };
+        let c = |r: f32, b: f32| chitrakar_color::AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b,
+            a: 1.0,
+        };
+        let mut doc = Document::new(100, 60, chitrakar_color::ColorMode::Rgb);
+        let root = doc.root();
+        let mut n = Node::vector(
+            "flat",
+            VectorShape::Rect {
+                width: 80.0,
+                height: 40.0,
+                radius: 0.0,
+            },
+        );
+        n.transform = chitrakar_doc::Transform::translation(10.0, 10.0);
+        if let NodeKind::Vector { gradient, .. } = &mut n.kind {
+            *gradient = Some(Gradient::Linear {
+                from: [0.5, 0.0],
+                to: [0.5, 0.0],
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        color: c(1.0, 0.0),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: c(0.0, 1.0),
+                    },
+                ],
+                spread: Default::default(),
+            });
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(n),
+        })
+        .unwrap();
+        // The page reads a line of no length as its first colour.
+        let ours = [255u8, 0, 0];
+        let bytes = chitrakar_codecs::export_pdf_document(&doc).unwrap();
+        let page = render_pdf_page(&bytes, 0, 72.0).unwrap();
+        let i = ((30 * page.width + 50) * 4) as usize;
+        let got = &page.rgba8[i..i + 4];
+        assert!(got[3] > 250, "the shape is in the PDF: {got:?}");
+        assert!(
+            (0..3).all(|k| (got[k] as i32 - ours[k] as i32).abs() <= 4),
+            "and as the page has it: {got:?} against {ours:?}"
         );
     }
 
