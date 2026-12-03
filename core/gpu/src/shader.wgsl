@@ -1681,17 +1681,37 @@ fn filtered(kind: i32, p: vec4f, g: vec4f, e: vec3f, at: vec2f, was: vec4f, weig
     // carried from the pixel before — which is what lets it be a live
     // layer rather than something baked once.
     let w = p.y * weight;
-    let cell = vec2i(floor(here / max(p.z, 1e-3)));
+    let step = max(p.z, 1e-3);
     let seed = u32(e.z) + u32(p.w) * 65536u;
-    let one = grain_shift(cell, seed, w);
+    // The CPU's `grain_samples`: a pixel covering many specks shows them
+    // averaged, as the full-size picture shrunk would — k by k of them,
+    // up to four by four, and a damping for what is left past that.
+    let foot = max(length(vec2f(g.x, g.y)), length(vec2f(g.z, g.w)));
+    let ratio = max(foot / step, 1.0);
+    let k = i32(min(ceil(ratio), 4.0));
+    var damp = 1.0;
+    if ratio > f32(k) {
+        damp = f32(k) / ratio;
+    }
     // Every channel moved together is film grain; each moved on its own
     // is a sensor's noise. Which of the two is the kind rather than a
     // flag on it: the four numbers a flag would have ridden are spoken
     // for by the inverse above.
-    var shift = vec3f(one, one, one);
-    if kind == 16 {
-        shift = vec3f(one, grain_shift(cell, seed + 1u, w), grain_shift(cell, seed + 2u, w));
+    var shift = vec3f(0.0, 0.0, 0.0);
+    for (var j = 0; j < k; j++) {
+        for (var i = 0; i < k; i++) {
+            let sub = at - vec2f(0.5, 0.5) + vec2f((f32(i) + 0.5) / f32(k), (f32(j) + 0.5) / f32(k)) - vec2f(e.x, e.y);
+            let q = vec2f(g.x * sub.x + g.z * sub.y, g.y * sub.x + g.w * sub.y);
+            let cell = vec2i(floor(q / step));
+            let one = grain_shift(cell, seed, w);
+            if kind == 16 {
+                shift += vec3f(one, grain_shift(cell, seed + 1u, w), grain_shift(cell, seed + 2u, w));
+            } else {
+                shift += vec3f(one, one, one);
+            }
+        }
     }
+    shift *= damp / f32(k * k);
     // Straight, then back: a shift is a share of the pixel's own alpha
     // and a clear pixel stays clear.
     if was.a <= 0.0 {

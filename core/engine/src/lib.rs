@@ -3510,6 +3510,14 @@ impl Session {
                 "combining needs at least two shapes".into(),
             ));
         }
+        // A locked layer is not rewritten into a combination, any more
+        // than it is moved: one was replaced by the union, the other
+        // layer gone.
+        if ids.iter().any(|id| self.unlocked(*id).is_err()) {
+            return Err(EngineError::BadCommand(
+                "a locked layer is not combined: unlock it first".into(),
+            ));
+        }
         let parent = self
             .doc
             .parent_of(ids[0])
@@ -4550,7 +4558,41 @@ impl Session {
             let mut order = Vec::new();
             Self::painter_order(&doc, doc.root(), &mut order);
             if let Some(at) = order.iter().position(|&n| n == id) {
-                for &later in &order[at..] {
+                // In a group — which an adjustment makes a surface of its
+                // own (every "Only on" is one) — it is given the group's
+                // layers under it and nothing from outside: read off the
+                // whole page under the group, its graph and Auto answered
+                // for a picture it never touches.
+                let inside: Option<std::collections::HashSet<NodeId>> = doc
+                    .parent_of(id)
+                    .filter(|p| *p != doc.root())
+                    .filter(|p| {
+                        doc.node(*p)
+                            .is_ok_and(|n| matches!(n.kind, NodeKind::Group))
+                    })
+                    .map(|group| {
+                        let mut kept = std::collections::HashSet::new();
+                        let mut up = Some(group);
+                        while let Some(a) = up {
+                            kept.insert(a);
+                            up = doc.parent_of(a);
+                        }
+                        let mut stack = vec![group];
+                        while let Some(n) = stack.pop() {
+                            kept.insert(n);
+                            if let Ok(kids) = doc.children_of(n) {
+                                stack.extend(kids.iter().copied());
+                            }
+                        }
+                        kept
+                    });
+                let hide: Vec<NodeId> = order
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, n)| *i >= at || inside.as_ref().is_some_and(|k| !k.contains(n)))
+                    .map(|(_, n)| *n)
+                    .collect();
+                for later in hide {
                     // Already invisible layers are left alone: setting
                     // them again would only cost a command.
                     if doc.node(later).map(|n| n.visible).unwrap_or(false) {
@@ -4671,29 +4713,43 @@ impl Session {
         // disagree about where a picture's tones stop, because there is
         // only one answer to disagree about.
         let bins = self.histogram(below)?;
-        // The luminance run: the fourth of the four.
-        let luma = &bins[768..1024];
-        let total: u64 = luma.iter().map(|&c| c as u64).sum();
-        let tail = total / 1000;
-        if total == 0 {
-            return Ok([0.0, 1.0]);
-        }
-        let mut run = 0u64;
-        let mut lo = 0usize;
-        for (i, &c) in luma.iter().enumerate() {
-            run += c as u64;
-            if run > tail {
-                lo = i;
-                break;
+        // Where each of red, green and blue starts and stops, and the
+        // darkest start and brightest stop of the three: one stretch for
+        // all three, so nothing is pushed past white. Read off the
+        // brightness alone, a sky whose blue reached 230 had its white
+        // point at 152, and half the photograph clipped.
+        let ends = |run: &[u32]| -> Option<(usize, usize)> {
+            let total: u64 = run.iter().map(|&c| c as u64).sum();
+            if total == 0 {
+                return None;
             }
-        }
-        run = 0;
-        let mut hi = 255usize;
-        for (i, &c) in luma.iter().enumerate().rev() {
-            run += c as u64;
-            if run > tail {
-                hi = i;
-                break;
+            let tail = total / 1000;
+            let mut seen = 0u64;
+            let mut lo = 0usize;
+            for (i, &c) in run.iter().enumerate() {
+                seen += c as u64;
+                if seen > tail {
+                    lo = i;
+                    break;
+                }
+            }
+            seen = 0;
+            let mut hi = 255usize;
+            for (i, &c) in run.iter().enumerate().rev() {
+                seen += c as u64;
+                if seen > tail {
+                    hi = i;
+                    break;
+                }
+            }
+            Some((lo, hi))
+        };
+        let mut lo = 255usize;
+        let mut hi = 0usize;
+        for channel in 0..3 {
+            if let Some((l, h)) = ends(&bins[channel * 256..(channel + 1) * 256]) {
+                lo = lo.min(l);
+                hi = hi.max(h);
             }
         }
         if hi <= lo {
@@ -7646,6 +7702,34 @@ impl Session {
         page
     }
 
+    /// The turned frame a layer sits in — its id, size, and how it is
+    /// placed on the page — or `None` in no frame or an upright one.
+    fn turned_frame_of(&self, id: NodeId) -> Option<(NodeId, f32, f32, Transform)> {
+        let mut at = self.doc.parent_of(id);
+        let (fid, fw, fh) = loop {
+            let up = at?;
+            if let Ok(NodeKind::Artboard { width, height, .. }) = self.doc.node(up).map(|n| &n.kind)
+            {
+                break (up, *width, *height);
+            }
+            at = self.doc.parent_of(up);
+        };
+        let placed = chitrakar_render::ancestor_space(&self.doc, fid)
+            .compose(self.doc.node(fid).ok()?.transform);
+        (placed.b.abs() >= 1e-6 || placed.c.abs() >= 1e-6).then_some((fid, fw, fh, placed))
+    }
+
+    /// A layer's box in its turned frame's own axes, given how the frame
+    /// is placed on the page.
+    fn box_in_frame(&self, id: NodeId, placed: Transform) -> Option<[f32; 4]> {
+        let into = chitrakar_render::invert(placed)?
+            .compose(chitrakar_render::ancestor_space(&self.doc, id));
+        match chitrakar_render::node_visual_bounds_in(&self.doc, id, into).ok()? {
+            Bounds::Rect(x0, y0, x1, y1) => Some([x0, y0, x1, y1]),
+            _ => None,
+        }
+    }
+
     /// The page-space move that lines a layer up with a side or the middle
     /// of the turned frame it sits in, worked out in the frame's own axes;
     /// `None` when it is in no frame, or one standing upright.
@@ -7722,14 +7806,44 @@ impl Session {
         if boxes.is_empty() || (spreading && boxes.len() < 2) {
             return Err(EngineError::BadCommand("nothing to align".into()));
         }
+        // Spaced out inside one turned frame, they are spaced along its own
+        // sides: spread along the page's, the outer two went past the
+        // frame's edges and the row came out as a staircase.
+        let in_frame = spreading
+            .then(|| {
+                let (fid, fw, fh, placed) = self.turned_frame_of(boxes[0].0)?;
+                let same = boxes
+                    .iter()
+                    .all(|(id, _)| self.turned_frame_of(*id).is_some_and(|f| f.0 == fid));
+                let key_in = match to {
+                    AlignTo::Key(k) => self.turned_frame_of(k).is_some_and(|f| f.0 == fid),
+                    _ => true,
+                };
+                (same && key_in).then_some((fw, fh, placed))
+            })
+            .flatten();
+        if let Some((_, _, placed)) = in_frame {
+            let mut framed = Vec::with_capacity(boxes.len());
+            for (id, _) in &boxes {
+                match self.box_in_frame(*id, placed) {
+                    Some(b) => framed.push((*id, b)),
+                    None => return Err(EngineError::BadCommand("nothing to align".into())),
+                }
+            }
+            boxes = framed;
+        }
         // A key layer's box, which everything lines up with and which is
         // not moved: it is the one the others are being lined up *to*.
         let key = match to {
-            AlignTo::Key(k) => Some(
-                self.bounds_of(k)
+            AlignTo::Key(k) => Some(match in_frame {
+                Some((_, _, placed)) => self
+                    .box_in_frame(k, placed)
+                    .ok_or_else(|| EngineError::BadCommand("the key layer has no box".into()))?,
+                None => self
+                    .bounds_of(k)
                     .map(|b| [b[0], b[1], b[0] + b[2], b[1] + b[3]])
                     .ok_or_else(|| EngineError::BadCommand("the key layer has no box".into()))?,
-            ),
+            }),
             _ => None,
         };
         // What the alignment is measured against: the box round
@@ -7809,7 +7923,11 @@ impl Session {
                 let (near, far) = if horizontal { (0, 2) } else { (1, 3) };
                 let n = boxes.len();
                 let (mut from, mut to_edge) = (boxes[0].1[near], boxes[n - 1].1[far]);
-                if to == AlignTo::Page {
+                if let (AlignTo::Page, Some((fw, fh, _))) = (to, in_frame) {
+                    let ground = [0.0, 0.0, fw, fh];
+                    from = ground[near];
+                    to_edge = ground[far];
+                } else if to == AlignTo::Page {
                     let ground = self.ground_of(boxes[0].0);
                     // Spread over a frame, they have to share it: spaced
                     // across the first one's, a layer of another frame was
@@ -7867,6 +7985,12 @@ impl Session {
             }
         }
 
+        // Moves worked out in a turned frame's axes, carried onto the page.
+        if let Some((_, _, p)) = in_frame {
+            for d in &mut deltas {
+                (d.1, d.2) = (p.a * d.1 + p.c * d.2, p.b * d.1 + p.d * d.2);
+            }
+        }
         let mut cmds = Vec::new();
         for (id, dx, dy) in deltas {
             // A locked layer among those picked counts toward the box they
@@ -8598,7 +8722,12 @@ impl Session {
         // the page, and Fill, Stroke and Crop each went on to make an
         // empty layer of it.
         let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        // Only a sharp region drawn as outlines can be the whole page: a
+        // softened one turned inside out is a soft rim (a vignette), and
+        // a picked picture's coverage is read at a half.
         let whole = !selection.invert
+            && selection.feather <= 0.0
+            && matches!(selection.kind, chitrakar_doc::MaskKind::Vector { .. })
             && matches!(self.region_rings(&selection).as_deref(), Ok([ring]) if {
                 let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for p in ring {
@@ -8612,11 +8741,17 @@ impl Session {
                     && y0 <= NEAR
                     && x1 >= w - NEAR
                     && y1 >= h - NEAR
-                    && ring.iter().all(|p| {
-                        (p[0] - x0).abs() <= NEAR
-                            || (p[0] - x1).abs() <= NEAR
-                            || (p[1] - y0).abs() <= NEAR
-                            || (p[1] - y1).abs() <= NEAR
+                    // Each edge along a side of the box, not only each
+                    // corner on one: a diamond through the sides' middles
+                    // had every corner on the box and left the page's
+                    // corners out.
+                    && (0..ring.len()).all(|i| {
+                        let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+                        let along = |a: f32, b: f32, at: f32| (a - at).abs() <= NEAR && (b - at).abs() <= NEAR;
+                        along(p[0], q[0], x0)
+                            || along(p[0], q[0], x1)
+                            || along(p[1], q[1], y0)
+                            || along(p[1], q[1], y1)
                     })
             });
         selection.invert = !selection.invert;
@@ -20587,6 +20722,68 @@ mod tests {
         assert_eq!(s.get(10, 10).a, 0.0, "outside is still outside");
     }
 
+    /// A group's own box — what its handles stand on and its width is
+    /// typed against — is its layers' boxes as the panel measures them,
+    /// not what is repainted for them: text with room for its ink, a
+    /// turned ellipse as its turned square.
+    #[test]
+    fn a_groups_own_box_is_the_box_the_panel_shows() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text(
+                "t",
+                chitrakar_doc::TextSpec::new(
+                    "Hi there",
+                    40.0,
+                    AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                ),
+            )),
+        })
+        .unwrap();
+        let text = s.document().children_of(root).unwrap()[0];
+        s.apply(Command::SetTransform {
+            id: text,
+            transform: Transform::translation(100.0, 100.0),
+        })
+        .unwrap();
+        let mut ellipse = Node::vector("e", VectorShape::Ellipse { rx: 40.0, ry: 15.0 });
+        let (c, sn) = (0.5f32.cos(), 0.5f32.sin());
+        ellipse.transform = Transform {
+            a: c,
+            b: sn,
+            c: -sn,
+            d: c,
+            e: 200.0,
+            f: 150.0,
+        };
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(ellipse),
+        })
+        .unwrap();
+        let e = s.document().children_of(root).unwrap()[1];
+        let group = s.group_nodes(&[text, e], "g").unwrap();
+        let own = s.local_bounds_of(group).unwrap();
+        let shown = s.bounds_of(group).unwrap();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(
+            near(own[0], shown[0])
+                && near(own[1], shown[1])
+                && near(own[2] - own[0], shown[2])
+                && near(own[3] - own[1], shown[3]),
+            "the group's box {own:?} is the one shown {shown:?}"
+        );
+    }
+
     #[test]
     fn combining_refuses_what_it_cannot_answer_for() {
         let (mut session, ids) = two_overlapping_squares();
@@ -20624,6 +20821,18 @@ mod tests {
             .unwrap();
         assert!(session.boolean_nodes(&[ids[0], text], "union").is_err());
         // And nothing was half-applied.
+        assert_eq!(session.document().children_of(root).unwrap().len(), 3);
+        // A locked layer is not rewritten into a combination.
+        session
+            .apply(Command::SetLocked {
+                id: ids[0],
+                locked: true,
+            })
+            .unwrap();
+        assert!(
+            session.boolean_nodes(&ids, "union").is_err(),
+            "one is locked"
+        );
         assert_eq!(session.document().children_of(root).unwrap().len(), 3);
     }
 
@@ -21244,6 +21453,56 @@ mod tests {
         assert_cache_matches_fresh(&mut session);
     }
 
+    /// Grain drawn at a quarter the size is as strong as the full-size
+    /// picture averaged down to that size: one speck read per pixel, it
+    /// came out four times too strong zoomed out or exported small.
+    #[test]
+    fn grain_drawn_small_is_the_full_size_averaged() {
+        let mut session = Session::new(256, 256, ColorMode::Rgb);
+        add_rect(&mut session, "flat", 256.0, 256.0);
+        session
+            .apply(Command::AddNode {
+                parent: session.document().root(),
+                index: 1,
+                node: Box::new(Node::filter(
+                    "grain",
+                    chitrakar_doc::Filter::Noise {
+                        amount: 0.5,
+                        grain: 1.0,
+                        mono: true,
+                        seed: 7,
+                    },
+                )),
+            })
+            .unwrap();
+        let shown = |px: &chitrakar_color::LinearRgba| px.r;
+        let spread = |v: &[f32]| {
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        let full = session.render().unwrap();
+        // The full size averaged four by four, as shown.
+        let mut averaged = Vec::new();
+        for by in 0..64u32 {
+            for bx in 0..64u32 {
+                let mut sum = 0.0;
+                for y in 0..4 {
+                    for x in 0..4 {
+                        sum += shown(&full.get(bx * 4 + x, by * 4 + y));
+                    }
+                }
+                averaged.push(sum / 16.0);
+            }
+        }
+        let small = session.render_scaled(0.25, None).unwrap();
+        let drawn: Vec<f32> = small.pixels.iter().map(shown).collect();
+        let (want, got) = (spread(&averaged), spread(&drawn));
+        assert!(
+            (got / want - 1.0).abs() < 0.35,
+            "grain a quarter the size: {got} against the full size averaged {want}"
+        );
+    }
+
     /// Grain is a function of where a speck sits in the document and of
     /// nothing else, so the same page grains the same way however it is
     /// drawn — and a region redrawn on its own leaves no seam.
@@ -21633,6 +21892,45 @@ mod tests {
             whole,
             "round a whole one, handed down"
         );
+    }
+
+    /// An adjustment "only on" one layer reads that layer for its graph
+    /// and its Auto, not the page under the group it is in.
+    #[test]
+    fn an_adjustment_only_on_a_layer_reads_that_layer() {
+        let mut session = Session::new(64, 32, ColorMode::Rgb);
+        let _left = add_rect(&mut session, "left", 20.0, 20.0);
+        let right = add_rect(&mut session, "right", 20.0, 20.0);
+        session
+            .apply(Command::SetTransform {
+                id: right,
+                transform: Transform::translation(40.0, 0.0),
+            })
+            .unwrap();
+        let group = session
+            .adjust_node(
+                right,
+                Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: -1.0 },
+                ),
+            )
+            .unwrap();
+        let adj = *session
+            .document()
+            .children_of(group)
+            .unwrap()
+            .iter()
+            .find(|id| {
+                matches!(
+                    session.document().node(**id).unwrap().kind,
+                    NodeKind::Adjustment(_)
+                )
+            })
+            .unwrap();
+        let bins = session.histogram(Some(adj)).unwrap();
+        let counted: u32 = bins[..256].iter().sum();
+        assert_eq!(counted, 400, "the one layer's pixels, not the page's");
     }
 
     #[test]
@@ -25641,10 +25939,7 @@ mod tests {
                 id: big,
                 effects: vec![shadow.clone()],
             },
-            Command::SetLocked {
-                id: big,
-                locked: true,
-            },
+            // (Not locked: a locked layer is not combined at all.)
             Command::SetPinning {
                 id: big,
                 pinned: chitrakar_doc::Pinning {
@@ -25709,7 +26004,6 @@ mod tests {
             format!("{:?}", vec![shadow]),
             "and its shadow"
         );
-        assert!(now.locked, "a locked shape does not come out unlocked");
         assert_eq!(
             now.pinned.x,
             chitrakar_doc::Pin::End,
@@ -32521,6 +32815,29 @@ mod tests {
             session.selection_covers(5.0, 5.0),
             "undo gives the page back"
         );
+        // Softened, it turns into a rim — a vignette — and is kept.
+        assert!(session.feather_selection(30.0).unwrap());
+        assert!(session.pick_inverse().unwrap());
+        assert!(session.selection().is_some(), "a soft rim is kept");
+        // And a diamond through the sides' middles leaves the corners.
+        session
+            .pick_region(
+                VectorShape::Path {
+                    points: vec![[100.0, 0.0], [200.0, 100.0], [100.0, 200.0], [0.0, 100.0]],
+                    closed: true,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+                Transform::default(),
+                "replace",
+            )
+            .unwrap();
+        assert!(session.pick_inverse().unwrap());
+        assert!(
+            session.selection_covers(5.0, 5.0),
+            "the corner is what is picked"
+        );
     }
 
     #[test]
@@ -34430,6 +34747,56 @@ mod tests {
             t.e.abs() < 1e-3 && t.f.abs() < 1e-3,
             "at the frame's corner: {t:?}"
         );
+
+        // Spaced across the frame, three in a row go along its own sides:
+        // the outer two to its edges, all three still in a row. Spread
+        // along the page's, they went past the frame and down a stair.
+        let mut row = vec![bx];
+        for x in [60.0, 120.0] {
+            let id = s.document().peek_next_id();
+            let mut b = *filled_rect("box", 40.0, 30.0);
+            b.transform = Transform::translation(x, 45.0);
+            s.apply(Command::AddNode {
+                parent: frame,
+                index: 0,
+                node: Box::new(b),
+            })
+            .unwrap();
+            row.push(id);
+        }
+        s.apply(Command::SetTransform {
+            id: bx,
+            transform: Transform::translation(10.0, 45.0),
+        })
+        .unwrap();
+        s.align_nodes_to(&row, "distribute-h", AlignTo::Page)
+            .unwrap();
+        let mut at: Vec<(f32, f32)> = row
+            .iter()
+            .map(|id| {
+                let t = s.document().node(*id).unwrap().transform;
+                (t.e, t.f)
+            })
+            .collect();
+        at.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert!(
+            (at[0].0).abs() < 1e-2
+                && (at[2].0 - 160.0).abs() < 1e-2
+                && (at[1].0 - 80.0).abs() < 1e-2,
+            "spread to the frame's own edges: {at:?}"
+        );
+        assert!(
+            at.iter().all(|p| (p.1 - 45.0).abs() < 1e-2),
+            "and still in a row: {at:?}"
+        );
+        // To each other, the same: the outer two stay, in a row.
+        s.align_nodes_to(&row, "distribute-h", AlignTo::Selection)
+            .unwrap();
+        assert!(
+            row.iter()
+                .all(|id| (s.document().node(*id).unwrap().transform.f - 45.0).abs() < 1e-2),
+            "still in a row"
+        );
     }
 
     /// Text set in a face neither the machine nor the file has is said
@@ -36244,6 +36611,39 @@ mod tests {
         assert!(
             (still - hi).abs() < 1e-6,
             "a speck did not become the white point: {still} against {hi}"
+        );
+
+        // A blue sky reaches further in its blue than in its brightness:
+        // the white point is where the brightest channel stops, so the
+        // sky is not pushed past white.
+        let mut sky = Session::new(60, 60, ColorMode::Rgb);
+        let root = sky.document().root();
+        let mut node = Node::vector(
+            "sky",
+            VectorShape::Rect {
+                width: 60.0,
+                height: 60.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, .. } = &mut node.kind {
+            *fill = Some(AuthoredColor::Srgb {
+                r: 0.2,
+                g: 0.45,
+                b: 0.9,
+                a: 1.0,
+            });
+        }
+        sky.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let [lo, hi] = sky.auto_levels(None).unwrap();
+        assert!(
+            (hi - want(0.9)).abs() < 0.01 && (lo - want(0.2)).abs() < 0.01,
+            "from the darkest channel to the brightest: {lo} {hi}"
         );
     }
 

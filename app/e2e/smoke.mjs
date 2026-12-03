@@ -10287,6 +10287,14 @@ assert(
   await page.waitForTimeout(300);
   let px = await canvasPixel(60, 40);
   assert(Math.abs(px[0] - 51) <= 2 && Math.abs(px[2] - 204) <= 2, `unchanged while nothing is asked (${px})`);
+  // Ticked and unticked straight away, the picture is as it was: the
+  // tint's starting saturation used to stay behind, half the colour out.
+  await page.locator('input[aria-label="Colorize"]').check();
+  await page.waitForTimeout(300);
+  await page.locator('input[aria-label="Colorize"]').uncheck();
+  await page.waitForTimeout(300);
+  px = await canvasPixel(60, 40);
+  assert(Math.abs(px[0] - 51) <= 2 && Math.abs(px[2] - 204) <= 2, `ticked on and off, as it was (${px})`);
   await page.locator('input[aria-label="Colorize"]').check();
   await page.waitForTimeout(300);
   px = await canvasPixel(60, 40);

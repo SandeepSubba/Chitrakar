@@ -1367,7 +1367,14 @@ pub fn local_bounds_of(doc: &Document, id: NodeId) -> Result<Option<[f32; 4]>, D
                     if rewrites_what_is_under_it(doc, child) {
                         continue;
                     }
-                    acc = acc.union(drawn_bounds_inner(doc, child, false)?);
+                    // Each child's own box in the group's space, as the
+                    // panel measures it (`visual_box`): taken as what is
+                    // repainted for it — text with room for its ink, a
+                    // turned ellipse as its turned square — the group's
+                    // handles stood twenty pixels out, and typing its
+                    // width scaled it about a corner that was not its own
+                    // and moved it.
+                    acc = acc.union(visual_box(doc, child, Transform::default())?);
                 }
                 match acc {
                     Bounds::Rect(x0, y0, x1, y1) => Some([x0, y0, x1, y1]),
@@ -11013,6 +11020,23 @@ pub fn grain_shift(cell: (i32, i32), seed: u32, amount: f32) -> f32 {
     (a + b - 1.0) * amount * GRAIN_SPREAD
 }
 
+/// How grain is read for a pixel `foot` page pixels across, its specks
+/// `step` across: `k` by `k` specks averaged — up to four by four — and
+/// what is left over past that taken as a damping, so that grain seen
+/// from far off is as strong as the full-size picture averaged down is
+/// (the spread of an average of n specks is a share 1/√n of one's). The
+/// GPU's `filtered` reads it the same way.
+pub fn grain_samples(foot: f32, step: f32) -> (u32, f32) {
+    let ratio = (foot / step.max(1e-3)).max(1.0);
+    let k = ratio.ceil().min(4.0) as u32;
+    let damp = if ratio > k as f32 {
+        k as f32 / ratio
+    } else {
+        1.0
+    };
+    (k.max(1), damp)
+}
+
 /// What grain's slider at one moves a speck by, at most, as a device
 /// shows it, before the middle's weight below.
 pub const GRAIN_SPREAD: f32 = 0.6;
@@ -11641,20 +11665,39 @@ fn apply_filter(
             // pixel — which is what film grain does and what keeps a
             // zoomed page looking like the page.
             let step = grain.max(1e-3);
+            // A pixel covering many specks — the page zoomed out, or
+            // exported smaller — shows them averaged, as the full-size
+            // picture shrunk would: one speck read per pixel, grain at a
+            // quarter the size came out four times too strong
+            // (`grain_samples`).
+            let (k, damp) = grain_samples((inv.a.hypot(inv.b)).max(inv.c.hypot(inv.d)), step);
             mix_snapshot(dst, clip, &original, |o, _, x, y| {
                 let w = amount * opacity * coverage_at(doc, mask, x, y);
                 if w <= 0.0 || o.a <= 0.0 {
                     return o;
                 }
-                let (dx, dy) = inv.at(x as f32 + 0.5, y as f32 + 0.5);
-                let cell = ((dx / step).floor() as i32, (dy / step).floor() as i32);
-                let shift = |c: u32| grain_shift(cell, seed.wrapping_add(c), w);
-                let (sr, sg, sb) = if *mono {
-                    let one = shift(0);
-                    (one, one, one)
-                } else {
-                    (shift(0), shift(1), shift(2))
-                };
+                let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+                for j in 0..k {
+                    for i in 0..k {
+                        let (dx, dy) = inv.at(
+                            x as f32 + (i as f32 + 0.5) / k as f32,
+                            y as f32 + (j as f32 + 0.5) / k as f32,
+                        );
+                        let cell = ((dx / step).floor() as i32, (dy / step).floor() as i32);
+                        let shift = |c: u32| grain_shift(cell, seed.wrapping_add(c), w);
+                        let one = shift(0);
+                        sr += one;
+                        if *mono {
+                            sg += one;
+                            sb += one;
+                        } else {
+                            sg += shift(1);
+                            sb += shift(2);
+                        }
+                    }
+                }
+                let n = damp / (k * k) as f32;
+                let (sr, sg, sb) = (sr * n, sg * n, sb * n);
                 // Straight, then back: a shift is a share of the pixel's
                 // own alpha and a clear pixel stays clear.
                 let [r, g, b] = grained([o.r / o.a, o.g / o.a, o.b / o.a], [sr, sg, sb]);

@@ -1539,12 +1539,45 @@ fn shape_line_in(
             &mut glyphs,
         );
         if end > k + 1 {
-            // Each glyph belongs to the piece its text is in.
-            for g in &mut glyphs[first..] {
-                if let Some(&(_, _, r, _)) = pieces[k..end]
+            // Each glyph belongs to the piece its text is in. Where the
+            // shaper made one cluster of characters either side of a
+            // change of look — Thai's SARA AM split round a tone mark,
+            // its halves reordered — the cluster is its letter's, as a
+            // mark on it is when nothing is coloured apart: taken as its
+            // first character's, a red tone mark turned the SARA AM red,
+            // and a red SARA AM was drawn uncoloured.
+            let piece_at = |c: usize| {
+                pieces[k..end]
                     .iter()
-                    .find(|(f, t, _, _)| (*f..*t).contains(&g.cluster))
-                {
+                    .find(|(f, t, _, _)| (*f..*t).contains(&c))
+                    .map(|&(_, _, r, _)| r)
+            };
+            let starts: Vec<usize> = glyphs[first..].iter().map(|g| g.cluster).collect();
+            for g in &mut glyphs[first..] {
+                let c = g.cluster;
+                let next = starts
+                    .iter()
+                    .copied()
+                    .filter(|&o| o > c)
+                    .min()
+                    .unwrap_or(hi);
+                let crosses = pieces[k..end].iter().any(|&(f, _, _, _)| f > c && f < next);
+                let at = if crosses {
+                    // Back over the marks to the letter they sit on.
+                    let mark =
+                        |x: char| unicode_bidi::bidi_class(x) == unicode_bidi::BidiClass::NSM;
+                    let mut b = c;
+                    while line[b..].chars().next().is_some_and(mark) {
+                        match line[..b].char_indices().next_back() {
+                            Some((i, _)) if i >= lo => b = i,
+                            _ => break,
+                        }
+                    }
+                    b
+                } else {
+                    c
+                };
+                if let Some(r) = piece_at(at) {
                     g.run = r;
                 }
             }
@@ -5368,6 +5401,24 @@ mod tests {
         let (glyphs, _) = shape_line(&red.text, 0, &red, 1.0);
         let reds = glyphs.iter().filter(|g| g.run.is_some()).count();
         assert_eq!(reds, 3, "each fatha red, and no letter");
+        // Thai's SARA AM is split round a tone mark and its halves moved,
+        // one cluster across both: neither colour leaks into the other —
+        // the cluster is its letter's.
+        let water = spec("\u{e19}\u{e49}\u{e33}", 40.0);
+        for (a, b) in [(3, 6), (6, 9)] {
+            let one = red_at(&water, &[(a, b)]);
+            let (glyphs, _) = shape_line(&one.text, 0, &one, 1.0);
+            let reds = glyphs.iter().filter(|g| g.run.is_some()).count();
+            assert_eq!(
+                reds,
+                0,
+                "colouring {a}..{b} of น้ำ coloured {:?}",
+                glyphs
+                    .iter()
+                    .map(|g| (g.cluster, g.run))
+                    .collect::<Vec<_>>()
+            );
+        }
         // Alternate letters red, and the i of the "fi" too.
         let plain = spec("AVAVAVAV fi", 60.0);
         let mut every: Vec<(usize, usize)> = (0..8).step_by(2).map(|i| (i, i + 1)).collect();

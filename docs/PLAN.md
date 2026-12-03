@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-fifth: Inverse dropping regions that were not the whole
+     page, the installed editor blank offline after a share or a full
+     disk, a closed tab's draft offered to two tabs, grain four times too
+     strong zoomed out, Auto levels clipping half a photograph, group
+     handles twenty pixels out, a locked layer combined away.
      The seventy-fourth: a file of child lists off the tree stopping
      the engine, small files taking it to gigabytes, pixels under an id
      not theirs, selections keeping hairlines, Grow eaten by its own
@@ -13190,6 +13195,61 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-fifth audit (December 2026).** Its check of round 74:
+  Inverse took a feathered whole page (a vignette), a diamond through
+  the page's middles and a triangle corner to corner for the whole page
+  and let them go (only a sharp drawn region whose every edge runs along
+  the page's sides is the whole page); a spacing of nine hundred million
+  em passed the SVG guard as pixels and held the editor minutes (em, ex,
+  rem and ch count as sixteen pixels, a window's hundredths as twenty),
+  and the guard's addresses were lowered afresh for each (once); a red
+  Thai tone mark turned its SARA AM red and a red SARA AM showed none,
+  the shaper making one cluster of the two (a cluster across a change
+  of look is its letter's). Limits: at a device ratio of 1.5 with a
+  larger interface the pointer can read up to a device pixel off the
+  painted page; a duplicate top-level key and a manifest that is a bare
+  list are called damaged in serde's words; a single drop's message can
+  come before an earlier drop's.
+  Its editing pass, arranging and transforming: a group's own box was
+  its layers' repaint boxes — text with room for its ink, a turned
+  ellipse as its turned square — so its handles stood twenty pixels out
+  and typing its width, height or angle moved it (the box the panel
+  shows); Space evenly inside a turned frame spread along the page's
+  axes, past the frame and down a stair (along the frame's own sides,
+  to it or to each other); Combine replaced a locked layer and took the
+  other away (refused). Limits: a level or upright straight line has no
+  box, so W, H and Sk only say so — its ends are dragged; R and Sk take
+  no sums; W or H of nought or less is dropped; Combine on text or a
+  group says only shapes combine; a line's start snaps to another's
+  round cap.
+  Its files pass, drafts, tabs and offline: after a share and an
+  update, offline opened the last build's page kept under "?shared",
+  blank (pages are kept under their address without a query, and old
+  ones go); with storage full an update pruned the last build's engine
+  before the new one could be kept, and offline the editor could not
+  start (the last page whose build is kept whole is what opens offline,
+  and the last build goes only once the new one is whole); a share with
+  storage full gave the browser's error page (the files not kept are
+  named); a closed tab's draft was offered to every tab opening at once,
+  restored twice or restored without its pictures (the slot is held while
+  one tab offers it); a tab that died writing its first draft left its
+  pictures on disk for good (a slot's pending list counts only while a
+  tab holds the slot). Limits: Ctrl+Y does not redo; a share's files are
+  taken by whichever page opens first; the dead tab's empty pending list
+  stays.
+  Its interface pass, adjustments, filters and the develop window: Auto
+  levels read the brightness alone and clipped half a sky (the darkest
+  and brightest of the three channels); grain was read one speck a
+  pixel, four times too strong at a quarter's zoom or export (the specks
+  a pixel covers are averaged, up to four by four, damped past that — on
+  the GPU alike); an adjustment in a group read the page under the group
+  for its graph and Auto (the group's layers under it alone); Colorize
+  ticked on and off left half the colour out (put back); a click above
+  or below a curve's point added a second at the same input (it takes
+  the point); "+" on a straight develop curve added nothing (a curve
+  being drawn is kept). Limits: develop's boxes take finer values than
+  their sliders; Levels lets input black pass white; edge filters read
+  stronger zoomed out; angles turn clockwise.
   **A seventy-fourth audit (December 2026).** Its check of round 73:
   "1.5.5e20" and numbers in centimetres still passed the SVG guard
   outside path data — a style's transform hung the page, a `dx` list

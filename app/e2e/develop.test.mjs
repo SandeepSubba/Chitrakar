@@ -192,6 +192,13 @@ check(d.cleanGrading({ blending: 80 })?.blending === 80, "and so is blending");
 check(d.cleanGrading({ balance: 0, blending: 50 }) === undefined, "a grading that asks for nothing is none");
 check(d.cleanSettings({ grading: { highlights: [40, 30, 0] } }).grading.highlights[1] === 30, "grading kept in the settings");
 
+// A straight curve is no curve, but one being drawn with a point added on
+// the line is kept while it is drawn.
+const straight = [[0, 0], [0.5, 0.5], [1, 1]];
+check(d.cleanCurve(straight) === undefined, "a straight curve is no curve");
+check(d.cleanCurve(straight, true)?.length === 3, "but kept while it is being drawn");
+check(d.cleanCurve([[0, 0], [1, 1]], true) === undefined, "its two ends alone are still none");
+
 if (fails.length) {
   console.error(`${fails.length} of ${ran} failed:\n  ` + fails.join("\n  "));
   process.exit(1);

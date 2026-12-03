@@ -240,7 +240,7 @@ export function cleanSettings(x: unknown): RawSettings {
 /** A drawn curve read from somewhere that might say anything: two to
  * thirty-two points, each two numbers held to nought to one, in order of
  * their input; anything else, or the straight line, is no curve. */
-export function cleanCurve(x: unknown): [number, number][] | undefined {
+export function cleanCurve(x: unknown, editing = false): [number, number][] | undefined {
   if (!Array.isArray(x) || x.length < 2 || x.length > 32) return undefined;
   const points: [number, number][] = [];
   for (const p of x) {
@@ -250,6 +250,10 @@ export function cleanCurve(x: unknown): [number, number][] | undefined {
     points.push([Math.min(1, Math.max(0, p[0])), Math.min(1, Math.max(0, p[1]))]);
   }
   points.sort((a, b) => a[0] - b[0]);
+  // A straight line of more than its two ends is one being drawn — a
+  // point just added on it, to be moved next — and is kept while it is:
+  // dropped, "+" added nothing and the arrows moved the end instead.
+  if (editing && points.length > 2) return points;
   return points.every(([a, b]) => Math.abs(a - b) < 1e-6) ? undefined : points;
 }
 

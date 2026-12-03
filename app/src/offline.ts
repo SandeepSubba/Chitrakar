@@ -78,12 +78,15 @@ const SHARED = "chitrakar-shared";
  * which no page can receive — keeps the files, and opens the page with
  * `?shared`; the page takes them from there, once, and the address goes
  * back to plain so a reload does not take them twice. */
-export async function takeShared(): Promise<File[]> {
+export async function takeShared(): Promise<{ files: File[]; lost: string[] }> {
   const url = new URL(location.href);
-  if (!url.searchParams.has("shared")) return [];
+  if (!url.searchParams.has("shared")) return { files: [], lost: [] };
+  // What the worker could not keep, by name (the site's storage full).
+  const lost = (url.searchParams.get("lost") ?? "").split("/").filter((n) => n.length > 0);
   url.searchParams.delete("shared");
+  url.searchParams.delete("lost");
   history.replaceState(null, "", url.href);
-  if (!("caches" in window) || !(await caches.has(SHARED))) return [];
+  if (!("caches" in window) || !(await caches.has(SHARED))) return { files: [], lost };
   const cache = await caches.open(SHARED);
   const files: File[] = [];
   for (const req of await cache.keys()) {
@@ -95,7 +98,7 @@ export async function takeShared(): Promise<File[]> {
     }
     await cache.delete(req);
   }
-  return files;
+  return { files, lost };
 }
 
 /** Files the system opened with the app — a document or a picture

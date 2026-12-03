@@ -835,9 +835,14 @@ async function slotsHeld(): Promise<Set<number>> {
  * stale; the crash draft came back with pictures missing. */
 async function partsListed(db: IDBDatabase, but: number): Promise<Set<string>> {
   const slots = [...Array(DRAFT_SLOTS).keys()].filter((n) => n !== but);
+  // A slot's pending list counts while a tab holds the slot, which is the
+  // tab writing it. One left by a tab that died before its first draft
+  // was written — never offered, since there is no draft — kept its
+  // pictures on disk for good, tens of megabytes on every later visit.
+  const held = await slotsHeld();
   const lists = await draftRead<unknown>(
     db,
-    slots.flatMap((n) => [slotKey(n, "parts"), slotKey(n, "pending")]),
+    slots.flatMap((n) => [slotKey(n, "parts"), held.has(n) ? slotKey(n, "pending") : ""]).filter((k) => k !== ""),
   );
   const out = new Set<string>();
   for (const l of lists) {
@@ -987,9 +992,28 @@ async function offeredDraft(skip: Set<number> = new Set()): Promise<Draft | null
   const held = await slotsHeld();
   const order = [draftSlot, ...[...Array(DRAFT_SLOTS).keys()].filter((n) => n !== draftSlot)];
   for (const n of order) {
-    if (skip.has(n) || (n !== draftSlot && held.has(n))) continue;
+    if (skip.has(n)) continue;
+    // This tab's own slot, or one it already holds for a draft it is
+    // offering.
+    if (n === draftSlot || movedSlotLocks.has(n)) {
+      const d = await getDraft(n);
+      if (d) return d;
+      continue;
+    }
+    if (held.has(n)) continue;
+    // A closed tab's draft is offered by one tab at a time: the slot is
+    // held while the offer stands (let go on Restore or Discard). Two
+    // tabs opened together were both offered it; one restored it as the
+    // other discarded it, and the restore came back without its pictures
+    // — or both restored it, and the same work was kept twice.
+    const release = await holdSlot(n);
+    if (!release) continue;
     const d = await getDraft(n);
-    if (d) return d;
+    if (d) {
+      movedSlotLocks.set(n, release);
+      return d;
+    }
+    release();
   }
   return null;
 }
@@ -12030,7 +12054,10 @@ export function App() {
   const setSkew = (degrees: number) => {
     if (!session || selected === null || selectedLocked()) return;
     const lb = session.local_bounds_of(selected);
-    if (lb.length !== 4) return;
+    if (lb.length !== 4) {
+      if (degrees !== 0) alert("A straight line has no box to lean: drag its ends instead.");
+      return;
+    }
     const d = Math.max(-85, Math.min(85, degrees));
     const t = toTransform(session.transform_of(selected));
     const th = Math.atan2(t.b, t.a);
@@ -12858,6 +12885,12 @@ export function App() {
       return;
     }
     const from = field === "w" ? w : h;
+    // A straight line along its own axis has no box to scale by: said,
+    // where the number typed was dropped without a word.
+    if (!selLocal && value > 0) {
+      alert("A straight line has no box to size by: drag its ends instead.");
+      return;
+    }
     if (from <= 0 || value <= 0 || !selLocal) return;
     // A tenth of a pixel at the least: shrunk to a millionth, a layer's
     // transform had no precision left to grow back with, and typing its
@@ -14972,7 +15005,14 @@ export function App() {
     if (isTauri() || !session || tookGiven.current) return;
     tookGiven.current = true;
     takeShared()
-      .then((files) => files.length > 0 && takeFilesRef.current(files))
+      .then(({ files, lost }) => {
+        if (files.length > 0) takeFilesRef.current(files);
+        if (lost.length > 0) {
+          alert(
+            `${lost.join(", ")} ${lost.length > 1 ? "were" : "was"} shared but could not be kept: this site's storage is full. Make room (Preferences, or close other tabs' work) and share again.`,
+          );
+        }
+      })
       .catch((err) => console.warn("shared files:", err));
     onLaunch((files) => takeFilesRef.current(files));
   }, [session]);
@@ -21963,10 +22003,10 @@ function RawDevelopDialog({
               onEdit={(c) =>
                 setS((o) => ({
                   ...o,
-                  tone_curve: cleanCurve(c.points),
-                  red_curve: cleanCurve(c.red),
-                  green_curve: cleanCurve(c.green),
-                  blue_curve: cleanCurve(c.blue),
+                  tone_curve: cleanCurve(c.points, true),
+                  red_curve: cleanCurve(c.red, true),
+                  green_curve: cleanCurve(c.green, true),
+                  blue_curve: cleanCurve(c.blue, true),
                 }))
               }
               onGestureEnd={() => {}}
@@ -23897,7 +23937,17 @@ function CurveEditor({
     const p = local(e);
     let index = nearest(p);
     let next = sorted(points);
-    if (index < 0) {
+    // A press straight above or below a point is that point, taken to
+    // where the press is: a second point at the same input left the
+    // first drawn off the line it no longer shaped, and dragging it
+    // made it jump.
+    const same = index < 0 ? next.findIndex(([x]) => Math.abs(x - p[0]) < 0.01) : -1;
+    let moved = false;
+    if (same >= 0) {
+      index = same;
+      next[same] = [next[same][0], p[1]];
+      moved = true;
+    } else if (index < 0) {
       next = sorted([...next, p]);
       index = next.findIndex((q) => q === p);
     } else {
@@ -23906,7 +23956,7 @@ function CurveEditor({
     dragging.current = {
       index,
       points: next,
-      previewing: index < 0 || next.length > points.length,
+      previewing: moved || index < 0 || next.length > points.length,
     };
     svgRef.current!.setPointerCapture(e.pointerId);
     // A new point is previewed at once; pressing an existing one previews
@@ -24420,8 +24470,15 @@ function KindProps({
                       // Turned on from where it opens, the tint starts
                       // at a quarter, where Photoshop's does: the slider
                       // reads -1..1 as 0..1 of the tint.
+                      // And turned off again from there, it goes back:
+                      // left at -0.5 it meant half the colour taken out,
+                      // and ticking the box on and off greyed the picture.
                       saturation:
-                        e.target.checked && p.saturation === 0 ? -0.5 : p.saturation,
+                        e.target.checked && p.saturation === 0
+                          ? -0.5
+                          : !e.target.checked && p.saturation === -0.5
+                            ? 0
+                            : p.saturation,
                     },
                   }),
                   false,

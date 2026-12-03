@@ -824,11 +824,15 @@ fn data_urls(text: &str) -> Vec<(std::ops::Range<usize>, &str, &str)> {
 /// place — since an address or an id is a name, whatever digits are in
 /// it.
 fn names_out(text: &str) -> String {
+    // Lowered once, and searched from where the last address ended: lowered
+    // afresh for each, a filter of sixty thousand addresses took seconds.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.to_ascii_lowercase().find("url(") {
-        out.push_str(&rest[..at + 4]);
-        let inside = &rest[at + 4..];
+    let mut at = 0;
+    while let Some(found) = lower[at..].find("url(") {
+        let open = at + found + 4;
+        out.push_str(&text[at..open]);
+        let inside = &text[open..];
         let trimmed = inside.trim_start();
         let quote = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'');
         let from = inside.len() - trimmed.len();
@@ -843,12 +847,12 @@ fn names_out(text: &str) -> String {
         let address = close.is_some_and(|c| {
             quote.is_some() || !inside[..c].contains(|ch: char| "{};*".contains(ch))
         });
-        match close {
-            Some(c) if address => rest = &inside[c..],
-            _ => rest = inside,
-        }
+        at = match close {
+            Some(c) if address => open + c,
+            _ => open,
+        };
     }
-    out.push_str(rest);
+    out.push_str(&text[at..]);
     out
 }
 
@@ -1752,6 +1756,14 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
                     16.0
                 } else if unit(b"pt") {
                     96.0 / 72.0
+                } else if unit(b"em") || unit(b"ex") || unit(b"re") || unit(b"ch") {
+                    // Sizes of a face, taken at the usual 16 pixels: a
+                    // spacing of nine hundred million em passed as nine
+                    // hundred million pixels and held the editor minutes.
+                    16.0
+                } else if unit(b"vw") || unit(b"vh") || unit(b"vm") {
+                    // Hundredths of a window, taken as a large one's.
+                    20.0
                 } else {
                     1.0
                 };
@@ -7847,6 +7859,7 @@ mod tests {
             ("style", "transform:scale(1.5.5e20)"),
             ("stroke-width", "1.5.5e20"),
             ("stroke-width", "99999999999cm"),
+            ("letter-spacing", "900000000em"),
         ] {
             let path = if attr == "d" {
                 format!("<path d='{value}' stroke='black'/>")

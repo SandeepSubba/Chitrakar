@@ -50,17 +50,53 @@ const sharing = (req) => req.method === "POST" && new URL(req.url).pathname.ends
 
 async function share(req) {
   const form = await req.formData();
-  const cache = await caches.open(SHARED);
+  // A file that cannot be kept — the site's storage full of drafts — is
+  // named to the page rather than failing the share: the put threw, and
+  // the browser showed its own error page with the picture gone.
+  const lost = [];
+  let cache = null;
+  try {
+    cache = await caches.open(SHARED);
+  } catch {
+    cache = null;
+  }
   let i = 0;
   for (const f of form.getAll("files")) {
     if (typeof f === "string") continue;
-    await cache.put(
-      new URL(`./shared/${Date.now()}-${i++}`, self.registration.scope).href,
-      new Response(f, { headers: { "Content-Type": f.type, "X-Name": encodeURIComponent(f.name) } }),
-    );
+    try {
+      if (!cache) throw new Error("no cache");
+      await cache.put(
+        new URL(`./shared/${Date.now()}-${i++}`, self.registration.scope).href,
+        new Response(f, { headers: { "Content-Type": f.type, "X-Name": encodeURIComponent(f.name) } }),
+      );
+    } catch {
+      lost.push(f.name);
+    }
   }
-  return Response.redirect(new URL("./?shared=1", self.registration.scope).href, 303);
+  const to = new URL("./?shared=1", self.registration.scope);
+  if (lost.length > 0) to.searchParams.set("lost", lost.join("/"));
+  return Response.redirect(to.href, 303);
 }
+
+/** The last page whose build is kept whole: what opens offline, and on a
+ * stalled connection, ahead of a newer page whose files could not all
+ * be kept. */
+const WHOLE = new URL("./__whole-page", self.registration.scope).href;
+const keptPage = async (cache, req) =>
+  (await cache.match(WHOLE)) ??
+  (await cache.match(pageKey(req))) ??
+  (await cache.match(new URL("./", self.location.href).href));
+
+/** Where a page is kept: under its address without a query. Kept under
+ * its full address, the share's "?shared=1" was a page of its own that
+ * nothing refreshed, and offline, after an update, it was the page that
+ * answered — the last build's, whose scripts had gone: blank. */
+const pageKey = (req) => {
+  const u = new URL(req.url);
+  u.search = "";
+  u.hash = "";
+  return u.href;
+};
 
 self.addEventListener("fetch", (e) => {
   const req = e.request;
@@ -107,9 +143,7 @@ async function answer(req) {
   // not fit each other.
   const page = req.mode === "navigate";
   if (page || /\/fonts\//.test(new URL(req.url).pathname)) {
-    const kept = page
-      ? ((await cache.match(req, { ignoreSearch: true })) ?? (await cache.match(new URL("./", self.location.href).href)))
-      : await cache.match(req);
+    const kept = page ? await keptPage(cache, req) : await cache.match(req);
     if (kept) {
       const fresh = fromNetwork(cache, req);
       fresh.catch(() => {});
@@ -127,7 +161,7 @@ const PAGE_WAIT_MS = 4000;
 async function fromNetwork(cache, req) {
   try {
     const got = await fetch(req);
-    if (got.ok) await keepIt(cache, req, got.clone());
+    if (got.ok) await keepIt(cache, req.mode === "navigate" ? pageKey(req) : req, got.clone());
     // A host that has no page at an address with a query in it — the
     // share's "?shared=1" — still has the page.
     if (!got.ok && req.mode === "navigate") {
@@ -138,8 +172,7 @@ async function fromNetwork(cache, req) {
   } catch (err) {
     // A navigation to the page under any query is the page.
     const kept =
-      (await cache.match(req, { ignoreSearch: true })) ??
-      (req.mode === "navigate" ? await cache.match(new URL("./", self.location.href).href) : undefined);
+      req.mode === "navigate" ? await keptPage(cache, req) : await cache.match(req, { ignoreSearch: true });
     if (kept) return kept;
     throw err;
   }
@@ -170,11 +203,6 @@ self.addEventListener("message", (e) => {
       // Pruned on a later visit, with the window alone.
       const windows = await self.clients.matchAll({ type: "window" });
       const alone = windows.length <= 1;
-      for (const req of alone ? await cache.keys() : []) {
-        if (!named(req.url) || stays(req.url)) continue;
-        const kept = Number((await cache.match(req))?.headers.get("X-Kept-At") ?? 0);
-        if (kept < since) await cache.delete(req);
-      }
       for (const url of wanted) {
         // A file named by its contents is right while it is kept. One
         // that is not (the threaded engine under wasm-threads/, which a
@@ -190,6 +218,37 @@ self.addEventListener("message", (e) => {
             // Offline already: what is kept is what there is.
           }
         }
+      }
+      // Pruned only once this build is kept whole — its page script,
+      // style and engine count whether or not this visit has loaded them
+      // yet — and only then is its page the one offline opens with
+      // (`WHOLE`). With the site's storage full, the new build's engine
+      // could not be kept, the last build's was pruned all the same (and
+      // deleting frees nothing until the browser gets round to it), and
+      // offline the editor could not start at all; now the last build
+      // opens, whole, until there is room for the new one.
+      const essential = (url) => /\/assets\/(index-[^/]*\.(js|css)|chitrakar_engine_bg-[^/]*\.wasm)$/.test(new URL(url).pathname);
+      let whole = true;
+      for (const url of new Set([...wanted, ...(build ?? [])])) {
+        if (!named(url) || (!wanted.has(url) && !essential(url))) continue;
+        if (!(await cache.match(url))) {
+          whole = false;
+          break;
+        }
+      }
+      const page = await cache.match(new URL("./", self.registration.scope).href);
+      if (whole && page) await keepIt(cache, WHOLE, page);
+      for (const req of alone ? await cache.keys() : []) {
+        if (req.url === WHOLE) continue;
+        // A page kept under an address with a query, by a build that
+        // kept pages so, is no page anybody asks for now.
+        if (!named(req.url) && new URL(req.url).search && !stays(req.url)) {
+          await cache.delete(req);
+          continue;
+        }
+        if (!whole || !named(req.url) || stays(req.url)) continue;
+        const kept = Number((await cache.match(req))?.headers.get("X-Kept-At") ?? 0);
+        if (kept < since) await cache.delete(req);
       }
       e.source?.postMessage({ kept: wanted.size });
     })(),
