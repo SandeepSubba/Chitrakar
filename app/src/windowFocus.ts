@@ -33,14 +33,33 @@ const FOCUSABLE = [
   "textarea:not([disabled])",
   "[tabindex]:not([tabindex='-1'])",
   "[contenteditable=true]",
+  // A submenu's row in the phone's drawer: left out, Tab from one was
+  // taken for a Tab from outside and sent back to the top.
+  "details > summary",
 ].join(", ");
 
 /** What can take the focus inside `root`, in Tab order as far as the
  * page's own order goes (nothing here sets a positive tabindex). */
 export function focusables(root: Element): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (el) => el.tabIndex >= 0 && !el.closest("[aria-hidden=true], [inert]") && el.getClientRects().length > 0,
+    (el) =>
+      el.tabIndex >= 0 &&
+      !el.closest("[aria-hidden=true], [inert]") &&
+      el.getClientRects().length > 0 &&
+      !shutAway(el),
   );
+}
+
+/** Whether `el` is inside a submenu (`<details>`) that is shut — its own
+ * row, the `<summary>`, aside. Such rows still have boxes to the
+ * browser, and cannot take the focus. */
+export function shutAway(el: Element): boolean {
+  let d = (el.tagName === "SUMMARY" ? el.parentElement?.parentElement : el)?.closest("details");
+  while (d) {
+    if (!(d as HTMLDetailsElement).open) return true;
+    d = d.parentElement?.closest("details") ?? null;
+  }
+  return false;
 }
 
 /** The field a window should open on: its first that takes typing or a
@@ -79,10 +98,77 @@ export function watchWindowFocus(doc: Document = document): void {
   // What had the focus last outside every window: where a window gives
   // it back.
   let returnTo: HTMLElement | null = null;
+  // A window's answering buttons stay at its foot as it scrolls; what
+  // the focus lands on is kept clear of them. The browser brings a field
+  // to the scroller's foot, under the buttons: at twice the size the
+  // Export window opened with its first field hidden behind Export, and
+  // Tab went on under them.
+  const clearOfButtons = (el: HTMLElement) => {
+    const win = el.closest(MODAL);
+    const buttons = win?.querySelector(".modal-actions");
+    if (!win || !(buttons instanceof HTMLElement) || buttons.contains(el)) return;
+    if (getComputedStyle(buttons).position !== "sticky") return;
+    let scroller = buttons.parentElement;
+    while (scroller && scroller !== win.parentElement && scroller.scrollHeight <= scroller.clientHeight) {
+      scroller = scroller.parentElement;
+    }
+    if (!scroller || scroller.scrollHeight <= scroller.clientHeight) return;
+    const over = el.getBoundingClientRect().bottom - buttons.getBoundingClientRect().top;
+    if (over > 0) scroller.scrollTop += over + 8;
+  };
+  // And kept clear as the window changes size under it (a page zoomed
+  // in with the window open).
+  doc.defaultView?.addEventListener("resize", () => {
+    const el = doc.activeElement;
+    if (el instanceof HTMLElement && el.closest(MODAL)) clearOfButtons(el);
+  });
+  // Tab does not stop where the layers sheet covers: on a narrow window
+  // it lies over the tool rail, and Tab from its button walked twenty
+  // four tools nobody could see — Enter on one changed the tool unseen.
+  let backwards = false;
+  let tabbedAt = -Infinity;
+  doc.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key !== "Tab") return;
+      backwards = e.shiftKey;
+      tabbedAt = e.timeStamp;
+    },
+    true,
+  );
+  const covered = (el: HTMLElement, sheet: Element) => {
+    if (sheet.contains(el)) return false;
+    const b = el.getBoundingClientRect();
+    const s = sheet.getBoundingClientRect();
+    const x = (b.left + b.right) / 2;
+    const y = (b.top + b.bottom) / 2;
+    return x >= s.left && x <= s.right && y >= s.top && y <= s.bottom;
+  };
+  const pastTheSheet = (el: HTMLElement) => {
+    const sheet = doc.querySelector(".panel.overlay:not([hidden])");
+    if (!sheet || el.closest(`${MODAL}, ${MENUS}`) || !covered(el, sheet)) return;
+    const stops = focusables(doc.body).filter((s) => !s.closest(MODAL));
+    const at = stops.indexOf(el);
+    if (at < 0) return;
+    for (let i = 1; i < stops.length; i++) {
+      const next = stops[(at + (backwards ? -i : i) + stops.length) % stops.length];
+      if (!covered(next, sheet)) {
+        next.focus();
+        return;
+      }
+    }
+  };
   doc.addEventListener(
     "focusin",
     (e) => {
       const el = e.target;
+      if (el instanceof HTMLElement && e.timeStamp - tabbedAt < 300) pastTheSheet(el);
+      if (el instanceof HTMLElement && el.closest(MODAL)) {
+        clearOfButtons(el);
+        doc.defaultView?.requestAnimationFrame(() => {
+          if (doc.activeElement === el) clearOfButtons(el);
+        });
+      }
       if (!(el instanceof HTMLElement) || el.closest(`${MODAL}, ${PANEL}`)) return;
       // Focus that got out of a modal window some way Tab's own round
       // does not cover (a group of radios, a click on the scrim's edge)

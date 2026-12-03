@@ -642,13 +642,18 @@ pub fn nonzero_as_even_odd_or(
             .or_default()
             .push(ring.clone());
     }
+    let said = |cluster: &[Ring]| match cluster_as_even_odd(cluster) {
+        Said::Agree => None,
+        Said::As(rings) => Some(rings),
+        Said::Untraced => fallback(cluster),
+    };
     if clusters.len() == 1 {
-        return cluster_as_even_odd(rings).or_else(|| fallback(rings));
+        return said(rings);
     }
     let mut changed = false;
     let mut out = Vec::with_capacity(rings.len());
     for cluster in clusters.into_values() {
-        match cluster_as_even_odd(&cluster).or_else(|| fallback(&cluster)) {
+        match said(&cluster) {
             Some(said) => {
                 changed = true;
                 out.extend(said);
@@ -824,17 +829,34 @@ impl Bands {
     }
 }
 
-fn cluster_as_even_odd(rings: &[Ring]) -> Option<Vec<Ring>> {
+/// What one cluster of rings comes to under the nonzero rule.
+enum Said {
+    /// The rules agree: the rings are their own answer.
+    Agree,
+    /// The rings the even-odd rule fills as the nonzero rule did.
+    As(Vec<Ring>),
+    /// They may not agree, and the answer could not be traced: past the
+    /// work worth doing, or edges lying along one another that would not
+    /// chain back into rings.
+    Untraced,
+}
+
+fn cluster_as_even_odd(rings: &[Ring]) -> Said {
     if rings.iter().map(Vec::len).sum::<usize>() > NONZERO_MOST {
-        return None;
+        return Said::Untraced;
     }
     const SIDE: f32 = 1e-3;
-    let bands = Bands::of(rings)?;
+    let Some(bands) = Bands::of(rings) else {
+        return Said::Untraced;
+    };
+    let Some(pieces) = bands.split() else {
+        return Said::Untraced;
+    };
     let mut keep = Vec::new();
     let mut inside_twice = false;
-    for (a, b) in bands.split()? {
+    for (a, b) in pieces {
         if bands.work.get() > NONZERO_WORK_MOST {
-            return None;
+            return Said::Untraced;
         }
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let len = (dx * dx + dy * dy).sqrt();
@@ -869,9 +891,12 @@ fn cluster_as_even_odd(rings: &[Ring]) -> Option<Vec<Ring>> {
     });
     let doubled = keep.len() < before;
     if !(inside_twice || doubled) || keep.is_empty() {
-        return None;
+        return Said::Agree;
     }
-    chain(keep)
+    match chain(keep) {
+        Some(rings) => Said::As(rings),
+        None => Said::Untraced,
+    }
 }
 
 /// Rings that cross themselves or one another said again as the even-odd
@@ -971,6 +996,39 @@ mod tests {
             y += STEP;
         }
         n as f32 * STEP * STEP
+    }
+
+    /// A letter drawn as two bars that overlap and share an edge (an L,
+    /// a T) is filled where they overlap. Where the exact answer cannot
+    /// be traced the fallback is asked; where the rules plainly agree it
+    /// is not.
+    #[test]
+    fn bars_sharing_an_edge_are_asked_of_the_fallback_not_left_with_a_hole() {
+        let rect =
+            |x0: f32, y0: f32, x1: f32, y1: f32| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        for rings in [
+            vec![rect(0.0, 0.0, 4.0, 20.0), rect(0.0, 16.0, 16.0, 20.0)],
+            vec![rect(0.0, 0.0, 20.0, 4.0), rect(8.0, 0.0, 12.0, 20.0)],
+        ] {
+            let asked = std::cell::Cell::new(false);
+            let out = nonzero_as_even_odd_or(&rings, &|_| {
+                asked.set(true);
+                None
+            });
+            match out {
+                Some(out) => {
+                    let want = covered_area(&rings) + 16.0;
+                    assert!((covered_area(&out) - want).abs() < 1.0, "{out:?}");
+                }
+                None => assert!(asked.get(), "left with a hole and nobody asked"),
+            }
+        }
+        let asked = std::cell::Cell::new(false);
+        let plain = nonzero_as_even_odd_or(&[square(0.0, 0.0, 5.0)], &|_| {
+            asked.set(true);
+            None
+        });
+        assert!(plain.is_none() && !asked.get());
     }
 
     /// Which way an outline was drawn round says nothing about what it

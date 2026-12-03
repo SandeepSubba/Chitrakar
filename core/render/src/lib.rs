@@ -7393,23 +7393,16 @@ pub fn text_outlines(
                         })
                     })
                     .collect();
-                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for p in copies.iter().flatten() {
-                    x0 = x0.min(p[0]);
-                    y0 = y0.min(p[1]);
-                    x1 = x1.max(p[0]);
-                    y1 = y1.max(p[1]);
-                }
-                let Some(mut grid) = SampleGrid::over([x0, y0, x1, y1]) else {
-                    continue;
-                };
-                grid.inside = grid.filled_nonzero(&copies);
-                match grid.rings() {
+                match nonzero_on_grid(&copies) {
                     Some(r) => r,
                     None => continue,
                 }
             } else {
-                boolean::nonzero_as_even_odd(&rings).unwrap_or(rings)
+                // A letter drawn as pieces that overlap along a shared
+                // edge cannot always be traced exactly; laid on a grid
+                // and traced off it, it keeps its overlaps filled, where
+                // the pieces as they were read even-odd cut holes.
+                boolean::nonzero_as_even_odd_or(&rings, &nonzero_on_grid).unwrap_or(rings)
             };
             letters.push(OutlinedLetter {
                 text: g.text.clone(),
@@ -7419,6 +7412,22 @@ pub fn text_outlines(
         }
     }
     (letters, placed.decorations)
+}
+
+/// What rings cover by the nonzero rule, traced off a grid of samples
+/// over them to within an eighth of a pixel: for when the exact answer
+/// could not be traced.
+fn nonzero_on_grid(rings: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<[f32; 2]>>> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in rings.iter().flatten() {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    let mut grid = SampleGrid::over([x0, y0, x1, y1])?;
+    grid.inside = grid.filled_nonzero(rings);
+    grid.rings()
 }
 
 /// A grid of samples over a box, up to eight to the pixel, that a region

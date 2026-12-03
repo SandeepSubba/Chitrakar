@@ -70,6 +70,121 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
     })
 }
 
+/// The fonts named in `fonts` (and in the forms of `forms`, a few deep)
+/// that the file does not carry and that are not one of the fourteen
+/// every reader has, each with whether it is for Chinese, Japanese or
+/// Korean text.
+fn fonts_not_carried(
+    fonts: &hayro::hayro_syntax::object::Dict<'_>,
+    forms: &hayro::hayro_syntax::object::Dict<'_>,
+    depth: usize,
+    seen: &mut std::collections::HashSet<Vec<u8>>,
+) -> Vec<(String, bool)> {
+    use hayro::hayro_syntax::object::{Array, Dict, Name, Stream};
+    let mut out = Vec::new();
+    let carried = |d: &Dict<'_>| {
+        d.get::<Dict<'_>>(b"FontDescriptor").is_some_and(|f| {
+            f.contains_key(b"FontFile")
+                || f.contains_key(b"FontFile2")
+                || f.contains_key(b"FontFile3")
+        })
+    };
+    for key in fonts.keys().take(256) {
+        let Some(font) = fonts.get::<Dict<'_>>(key.as_ref()) else {
+            continue;
+        };
+        let subtype = font.get::<Name<'_>>(b"Subtype");
+        let subtype = subtype.as_ref().map(|n| n.as_str()).unwrap_or("");
+        if subtype == "Type3" {
+            continue;
+        }
+        let base = font
+            .get::<Name<'_>>(b"BaseFont")
+            .map(|n| n.as_str().to_string())
+            .unwrap_or_default();
+        // A subset's tag ("ABCDEF+") is not part of the name.
+        let base = match base.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => {
+                rest.to_string()
+            }
+            _ => base,
+        };
+        let (is_carried, cjk) = if subtype == "Type0" {
+            let child = font
+                .get::<Array<'_>>(b"DescendantFonts")
+                .and_then(|a| a.iter::<Dict<'_>>().next());
+            let ordering = child
+                .as_ref()
+                .and_then(|c| c.get::<Dict<'_>>(b"CIDSystemInfo"))
+                .and_then(|i| i.get::<hayro::hayro_syntax::object::String<'_>>(b"Ordering"))
+                .map(|o| o.as_bytes().to_vec())
+                .unwrap_or_default();
+            let encoding = font
+                .get::<Name<'_>>(b"Encoding")
+                .map(|n| n.as_str().to_string())
+                .unwrap_or_default();
+            let cjk = [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1"].contains(&&ordering[..])
+                || ["JIS", "GB", "CNS", "KSC", "KSCms", "UHC", "B5"]
+                    .iter()
+                    .any(|k| encoding.starts_with("Uni") && encoding.contains(k));
+            (child.as_ref().is_some_and(carried), cjk)
+        } else {
+            (carried(&font), false)
+        };
+        if is_carried {
+            continue;
+        }
+        // The fourteen, and the names every reader takes for them.
+        let family = base
+            .split(['-', ','])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace(' ', "");
+        let standard = [
+            "helvetica",
+            "arial",
+            "arialmt",
+            "times",
+            "timesnewroman",
+            "timesnewromanps",
+            "timesnewromanpsmt",
+            "timesroman",
+            "courier",
+            "couriernew",
+            "couriernewpsmt",
+            "symbol",
+            "zapfdingbats",
+        ]
+        .contains(&family.as_str());
+        if !cjk && (standard || base.is_empty()) {
+            continue;
+        }
+        let name = if base.is_empty() {
+            "a font".to_string()
+        } else {
+            base
+        };
+        if seen.insert(name.as_bytes().to_vec()) {
+            out.push((name, cjk));
+        }
+    }
+    if depth < 4 {
+        for key in forms.keys().take(256) {
+            let Some(form) = forms.get::<Stream<'_>>(key.as_ref()) else {
+                continue;
+            };
+            let Some(res) = form.dict().get::<Dict<'_>>(b"Resources") else {
+                continue;
+            };
+            let fonts = res.get::<Dict<'_>>(b"Font").unwrap_or_default();
+            let forms = res.get::<Dict<'_>>(b"XObject").unwrap_or_default();
+            out.extend(fonts_not_carried(&fonts, &forms, depth + 1, seen));
+        }
+    }
+    out
+}
+
 /// Each page's size, in points (72 to the inch), as it would be shown.
 pub fn pdf_page_sizes(bytes: &[u8]) -> Result<Vec<(f32, f32)>, PdfError> {
     let pdf = open(bytes)?;
@@ -152,7 +267,19 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     );
     let (width, height) = (pixmap.width() as u32, pixmap.height() as u32);
     let rgba8 = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::Alpha);
-    let missing_fonts = missing.lock().map(|m| m.clone()).unwrap_or_default();
+    let mut missing_fonts = missing.lock().map(|m| m.clone()).unwrap_or_default();
+    // The renderer asks for a standard face by name for a font it is not
+    // given whose name says sans, serif or mono, and is never asked of the
+    // name: a Japanese Noto Sans came in blank, and a Calibri in another
+    // face, with nothing said. So the page's fonts are read here too.
+    let mut seen = std::collections::HashSet::new();
+    for (name, cjk) in
+        fonts_not_carried(&p.resources().fonts, &p.resources().x_objects, 0, &mut seen)
+    {
+        if !missing_fonts.iter().any(|(n, _)| *n == name) {
+            missing_fonts.push((name, cjk));
+        }
+    }
     Ok(Page {
         width,
         height,
@@ -215,6 +342,12 @@ mod tests {
             format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), String::from_utf8_lossy(content)),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
         ];
+        pdf_of(&objects)
+    }
+
+    /// Objects numbered from 1 in order, the first the catalog, written
+    /// out as a PDF with its cross-reference table.
+    fn pdf_of(objects: &[String]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, o) in objects.iter().enumerate() {
@@ -236,6 +369,36 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    /// Fonts the file names and does not carry are said, the fourteen
+    /// every reader has are not, and Chinese, Japanese and Korean ones
+    /// are told apart — whatever their names say about sans or serif,
+    /// which sends the renderer to a standard face without asking.
+    #[test]
+    fn fonts_the_file_does_not_carry_are_said() {
+        let content = b"BT /F1 12 Tf 10 10 Td (a) Tj /F2 12 Tf <0001> Tj /F3 12 Tf (b) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 9 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), String::from_utf8_lossy(content)),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Calibri /FirstChar 32 /LastChar 126 /FontDescriptor 8 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /NotoSansCJKjp-Regular /Encoding /Identity-H /DescendantFonts [7 0 R] >>".to_string(),
+            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /NotoSansCJKjp-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /FontDescriptor 8 0 R >>".to_string(),
+            "<< /Type /FontDescriptor /FontName /Calibri /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_string(),
+        ];
+        let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+        let mut said = page.missing_fonts.clone();
+        said.sort();
+        assert_eq!(
+            said,
+            vec![
+                ("Calibri".to_string(), false),
+                ("NotoSansCJKjp-Regular".to_string(), true)
+            ]
+        );
     }
 
     #[test]

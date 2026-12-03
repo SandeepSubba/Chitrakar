@@ -174,7 +174,11 @@ export function said(err: unknown): string {
     // image that says it is two billion pixels wide, a content stream
     // that unpacks to gigabytes) said nothing but "unreachable".
     [/^unreachable$|^unreachable executed|wasm trap|function signature mismatch/i, "the reader stopped on this file: it may be damaged, or too large to draw"],
-    [/out of memory|memory limit exceeded|capacity overflow|allocation/i, "it is larger than the editor can hold in memory"],
+    // A size worked out past any a list may have is a count the file got
+    // wrong, not a big picture: a one-byte change to a 120 KB raw was
+    // said to be too large to hold.
+    [/capacity overflow/i, "the file is damaged (it gives a size no picture has)"],
+    [/out of memory|memory limit exceeded|allocation/i, "it is larger than the editor can hold in memory"],
     // The raw reader's words for a camera it does not know, or a file
     // that ends where its parts say they go on.
     [/no decoder found/i, "the raw reader does not know this camera, or the file is damaged"],

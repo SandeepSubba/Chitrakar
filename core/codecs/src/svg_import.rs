@@ -372,11 +372,31 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // SVG, and asked what the file itself is asked: wrapped as a
         // picture, groups a thousand deep crashed the tab and a slow
         // style rule held the engine forty seconds, past every check.
-        let picture = data.starts_with(&[0xff, 0xd8])
-            || data.starts_with(b"\x89PNG")
-            || data.starts_with(b"GIF8")
-            || (data.len() > 12 && &data[8..12] == b"WEBP");
-        if mime == "image/svg+xml" || (mime == "text/plain" && !picture) {
+        let picture = if data.starts_with(&[0xff, 0xd8]) {
+            Some(usvg::ImageKind::JPEG as fn(_) -> _)
+        } else if data.starts_with(b"\x89PNG") {
+            Some(usvg::ImageKind::PNG as fn(_) -> _)
+        } else if data.starts_with(b"GIF8") {
+            Some(usvg::ImageKind::GIF as fn(_) -> _)
+        } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+            Some(usvg::ImageKind::WEBP as fn(_) -> _)
+        } else {
+            None
+        };
+        // A picture of no stated kind is taken by these first bytes and
+        // nothing else: left to the reader, which sniffs by its own rules,
+        // a drawing whose bytes looked like a picture here and not there
+        // was read as a drawing past the check below, and a thousand
+        // groups deep it crashed the tab.
+        if mime == "text/plain" {
+            if let Some(kind) = picture {
+                if let Some(upright) = upright_if_turned(&data) {
+                    return Some(usvg::ImageKind::PNG(std::sync::Arc::new(upright)));
+                }
+                return Some(kind(data));
+            }
+        }
+        if mime == "image/svg+xml" || mime == "text/plain" {
             // And not drawings in drawings past a few deep: each is read
             // inside the one that carries it, on the same stack.
             let why = if CARRIED_DEPTH.with(|d| d.get()) >= 4 {
@@ -393,7 +413,10 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 return None;
             }
             CARRIED_DEPTH.with(|d| d.set(d.get() + 1));
-            let kind = (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opts);
+            // Read as the drawing it was checked as, whatever the
+            // reader's own sniff would make of it.
+            let kind =
+                (usvg::ImageHrefResolver::default_data_resolver())("image/svg+xml", data, opts);
             CARRIED_DEPTH.with(|d| d.set(d.get() - 1));
             return kind;
         }
@@ -3234,7 +3257,17 @@ const DRAWN_MOST: f32 = if cfg!(test) {
 /// what is left of the file's `DRAWN_MOST` taken into account: never
 /// fewer than a small tile's, so each still has a shape.
 fn drawn_room(most: f32, area: f32) -> f32 {
-    let left = (DRAWN_MOST - DRAWN_USED.with(|d| d.get())).max(65_536.0);
+    // A small tile's worth each, past the budget, until a quarter as much
+    // again has gone that way; then the smallest that keeps a shape. A
+    // floor as big for every one let twelve thousand masked rectangles
+    // ask for three gigabytes and a minute and a half.
+    let used = DRAWN_USED.with(|d| d.get());
+    let floor = if used < DRAWN_MOST * 1.25 {
+        65_536.0
+    } else {
+        256.0
+    };
+    let left = (DRAWN_MOST - used).max(floor);
     if area.min(most) > left {
         COARSER.with(|c| c.set(true));
     }
@@ -7437,11 +7470,17 @@ mod tests {
                 "<rect width='400' height='400' fill='red' mask='url(#m{i})'/>"
             ));
         }
+        // And many more, all wearing the last: past the budget each is
+        // drawn smaller still, so the whole does not grow with how many.
+        for _ in 0..1500 {
+            svg.push_str("<rect width='400' height='400' fill='red' mask='url(#m39)'/>");
+        }
         svg.push_str("</svg>");
         let got = import_svg(svg.as_bytes()).expect("it comes in");
         let pixels: usize = got.masks.iter().map(|m| m.rgba.len() / 4).sum();
-        // 40 of 160,000 pixels each is 6.4 million, past the test's 4.
-        assert!(pixels < 5_000_000, "{pixels} mask pixels in all");
+        // 40 of 160,000 pixels each is 6.4 million, past the test's 4; the
+        // rest at a small tile's each came to a hundred million.
+        assert!(pixels < 6_500_000, "{pixels} mask pixels in all");
         assert!(
             got.notes.iter().any(|n| n.contains("drawn coarser")),
             "{:?}",
@@ -7480,6 +7519,28 @@ mod tests {
             assert!(
                 got.notes.iter().any(|n| n.contains("carries as a picture")),
                 "{:?}",
+                got.notes
+            );
+        }
+        // A drawing of no stated kind whose bytes look a little like a
+        // picture's is checked all the same.
+        let deep_groups = format!(
+            "{}<rect width='10' height='10'/>{}",
+            "<g>".repeat(1000),
+            "</g>".repeat(1000)
+        );
+        let inner = format!(
+            "<svg a='WEBP' xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{deep_groups}</svg>"
+        );
+        let inner = crate::svg::base64_for_tests(inner.as_bytes());
+        for kind in ["text/plain;base64", ";base64"] {
+            let file = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='10' height='10' fill='red'/><image width='20' height='20' href='data:{kind},{inner}'/></svg>"
+            );
+            let got = import_svg(file.as_bytes()).expect("the file around it comes in");
+            assert!(
+                got.notes.iter().any(|n| n.contains("carries as a picture")),
+                "{kind}: {:?}",
                 got.notes
             );
         }

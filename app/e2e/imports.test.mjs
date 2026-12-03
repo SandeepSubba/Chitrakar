@@ -111,6 +111,7 @@ check(unreadable("a.png", bytes([0x89]), "broken").includes("broken"), "anything
 // An engine's refusal, said in words.
 check(said(new Error("invalid command: the picture is 9 × 9")) === "the picture is 9 × 9", "the wrapping comes off a sentence");
 check(said("Error: invalid command: io error: out of memory").includes("larger than"), "out of memory is said as size");
+check(said("RuntimeError: capacity overflow").includes("damaged"), "a size past any a list may have is said as damage, not memory");
 check(said(new Error("unreachable")).includes("reader stopped"), "a reader's trap is said in words");
 check(said("RuntimeError: unreachable").includes("reader stopped"), "and with the browser's prefix");
 check(

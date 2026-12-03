@@ -1893,7 +1893,7 @@ impl Session {
             }
         }
         walk(cmd, &self.doc, &is_copy, &mut touched, &mut told);
-        if touched.iter().all(|c| told.contains(c)) {
+        if touched.is_empty() {
             return Ok(());
         }
         // A layer of the copy's own put back in its own place by what it
@@ -1901,10 +1901,24 @@ impl Session {
         // addition at the same place — leaves every one where it stood,
         // and so standing in for the one it did. Tried on a scratch copy
         // of the document, which only a step touching a copy's own layers
-        // pays for.
+        // pays for. A copy the step tells which layers its own stand in
+        // for has to be left with one of its own for each: told, a copy
+        // whose own layer the knife had cut in two kept both pieces,
+        // standing in for one layer.
         let untold: Vec<NodeId> = touched.difference(&told).copied().collect();
         let mut scratch = self.doc.clone();
         if scratch.apply(cmd.clone()).is_ok()
+            && touched.iter().filter(|c| told.contains(c)).all(|copy| {
+                match (
+                    scratch.node(*copy).map(|n| &n.kind),
+                    scratch.children_of(*copy),
+                ) {
+                    (Ok(NodeKind::Instance { replaces, .. }), Ok(mine)) => {
+                        mine.len() == replaces.len()
+                    }
+                    _ => true,
+                }
+            })
             && untold.iter().all(|copy| {
                 let (Ok(before), Ok(after)) =
                     (self.doc.children_of(*copy), scratch.children_of(*copy))
@@ -2639,7 +2653,15 @@ impl Session {
             node: Box::new(picture),
         }];
         cmds.extend(showing.iter().map(|id| Command::RemoveNode { id: *id }));
-        cmds.extend(self.stand_ins_let_go(&showing));
+        // One layer turned into a picture is put back in its place as
+        // something else, as Stroke to shape puts one: a copy's own layer
+        // for it stands in for the picture. Several merged have no one
+        // layer to be carried to.
+        if let [only] = showing[..] {
+            cmds.extend(self.stand_ins_carried(only, new_id));
+        } else {
+            cmds.extend(self.stand_ins_let_go(&showing));
+        }
         self.apply_labeled(
             Command::Batch(cmds),
             Some(if showing.len() == 1 {
@@ -2787,7 +2809,8 @@ impl Session {
             let mut kept = Vec::new();
             for (k, r) in replaces.iter().enumerate() {
                 if gone.contains(r) {
-                    if let Some(&child) = mine.get(k) {
+                    // Not one the same step already takes away.
+                    if let Some(&child) = mine.get(k).filter(|c| !gone.contains(c)) {
                         cmds.push(Command::RemoveNode { id: child });
                     }
                 } else {
@@ -3737,12 +3760,16 @@ impl Session {
             true
         };
         let asked: Vec<NodeId> = if ids.is_empty() {
+            // Not a copy's own layers: each stands in for one layer, and
+            // cut in pieces it would stand in for nothing. Asked of by
+            // name, the cut is refused as any step moving them is.
             self.doc
                 .nodes()
                 .filter(|(id, n)| {
                     matches!(n.kind, NodeKind::Vector { .. })
                         && self.unlocked(**id).is_ok()
                         && shown(**id)
+                        && !self.is_a_copys_own(**id)
                 })
                 .map(|(id, _)| *id)
                 .collect()
@@ -13741,6 +13768,29 @@ impl Session {
         chitrakar_render::text::register_font(name, bytes).map_err(EngineError::BadCommand)
     }
 
+    /// A face added by hand under `name`, or beside it ("Brand 2") when
+    /// a face is already held under that name with other bytes, and the
+    /// name it is under. Registered over the held one, every text block
+    /// set in that name was drawn in the new face at once — outside the
+    /// history, so nothing took it back — and the document saved the new
+    /// face in place of its own.
+    pub fn register_font_beside(name: &str, bytes: Vec<u8>) -> Result<String, EngineError> {
+        use chitrakar_render::text::{font_bytes, has_font};
+        let free = |n: &str| !has_font(n) || font_bytes(n).is_some_and(|held| held == &bytes[..]);
+        let name = if free(name) {
+            name.to_string()
+        } else {
+            (2..1000)
+                .map(|n| format!("{name} {n}"))
+                .find(|n| free(n))
+                .ok_or_else(|| {
+                    EngineError::BadCommand(format!("too many faces are called \"{name}\""))
+                })?
+        };
+        Self::register_font(&name, bytes)?;
+        Ok(name)
+    }
+
     pub fn font_names() -> Vec<String> {
         chitrakar_render::text::font_names()
     }
@@ -17261,6 +17311,77 @@ mod tests {
         // One step: undo brings the copy's own layer back with the two.
         assert!(s.undo().unwrap());
         assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
+    }
+
+    /// A face added by hand under a name another face already has goes
+    /// beside it, and the text set in the first stays in the first; the
+    /// same face added again keeps its name.
+    #[test]
+    fn a_face_added_under_a_name_taken_goes_beside_it() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        let name = "Added Twice Audit";
+        assert_eq!(
+            Session::register_font_beside(name, SERIF.to_vec()).unwrap(),
+            name
+        );
+        assert_eq!(
+            Session::register_font_beside(name, SERIF.to_vec()).unwrap(),
+            name
+        );
+        let beside = Session::register_font_beside(name, MONO.to_vec()).unwrap();
+        assert_eq!(beside, format!("{name} 2"));
+        assert_eq!(chitrakar_render::text::font_bytes(name), Some(SERIF));
+        assert_eq!(chitrakar_render::text::font_bytes(&beside), Some(MONO));
+    }
+
+    /// The knife across a copy's own layers: across the page with nothing
+    /// picked it passes them over (each stands in for one layer, and in
+    /// pieces would stand in for nothing) and cuts the original, whose
+    /// copy lets its own layer for the cut one go; asked of one by name,
+    /// it is refused. And one layer of an original turned into a picture
+    /// keeps the copy's own layer for it, standing in for the picture.
+    #[test]
+    fn the_knife_and_a_picture_leave_a_copys_own_layers_right() {
+        let setup = || {
+            let mut s = Session::new(200, 200, ColorMode::Rgb);
+            let a = add_rect(&mut s, "a", 40.0, 40.0);
+            let b = add_rect(&mut s, "b", 40.0, 40.0);
+            s.apply(Command::SetTransform {
+                id: b,
+                transform: Transform::translation(100.0, 0.0),
+            })
+            .unwrap();
+            let group = s.group_nodes(&[a, b], "pair").unwrap();
+            let copy = s.make_instance(group).unwrap();
+            (s, a, b, copy)
+        };
+        let replaces = |s: &Session, copy: NodeId| match &s.document().node(copy).unwrap().kind {
+            NodeKind::Instance { replaces, .. } => replaces.clone(),
+            _ => panic!("still a copy"),
+        };
+        // Nothing picked: the original's a is cut, the copy's own let go.
+        let (mut s, _, _, copy) = setup();
+        s.override_child(copy, 0).unwrap();
+        s.knife(&[], [-10.0, 20.0], [210.0, 20.0]).unwrap();
+        assert!(replaces(&s, copy).is_empty(), "{:?}", replaces(&s, copy));
+        assert!(s.document().children_of(copy).unwrap().is_empty());
+        assert!(s.undo().unwrap());
+        assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
+        // The copy's own layer for b asked of by name, with a: refused,
+        // and nothing changed.
+        let (mut s, a, _, copy) = setup();
+        s.override_child(copy, 0).unwrap();
+        let own_b = s.override_child(copy, 1).unwrap();
+        assert!(s.knife(&[a, own_b], [-10.0, 20.0], [210.0, 20.0]).is_err());
+        assert_eq!(replaces(&s, copy).len(), 2);
+        assert_eq!(s.document().children_of(copy).unwrap().len(), 2);
+        // a turned into a picture: the copy's own layer now stands in for it.
+        let (mut s, a, _, copy) = setup();
+        let own_a = s.override_child(copy, 0).unwrap();
+        let picture = s.merge_layers(&[a]).unwrap();
+        assert_eq!(replaces(&s, copy), vec![picture]);
+        assert_eq!(s.document().children_of(copy).unwrap(), &[own_a]);
     }
 
     /// A live copy of a layer wearing a shadow and a mask writes its own

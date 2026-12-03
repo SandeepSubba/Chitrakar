@@ -388,19 +388,29 @@ fn cff_past_reason(t: &[u8], cff2: bool) -> Option<String> {
             )
         };
         let data = p + (count + 1) * size - 1;
+        // Offsets count from one. A last offset of nought is a list with
+        // nothing in it that ends where its offsets do, as the outliner
+        // reads it: taken as one byte back, the next list was read a
+        // byte early, as nothing, and a bomb behind it was let in.
+        let last = offset(count)?;
+        if last == 0 {
+            return Some((Vec::new(), data + 1));
+        }
         let mut out = Vec::with_capacity(count.min(t.len()));
         for i in 0..count {
-            let (a, b) = (data + offset(i)?, data + offset(i + 1)?);
+            let (oa, ob) = (offset(i)?, offset(i + 1)?);
+            let (a, b) = (data + oa, data + ob);
             // One entry that cannot be read is that entry gone, as the
             // outliner has it, not the whole list: dropping the list let
-            // in a face whose other entries were a bomb.
-            if a > b || b > t.len() {
+            // in a face whose other entries were a bomb. An offset of
+            // nought is one the outliner cannot read.
+            if oa == 0 || ob == 0 || a > b || b > t.len() {
                 out.push((a.min(t.len()), a.min(t.len())));
                 continue;
             }
             out.push((a, b));
         }
-        Some((out, data + offset(count)?))
+        Some((out, data + last))
     };
     // A DICT read as the outliner reads one: each operator with its
     // operands, or `None` for operands one of which cannot be read. Real
@@ -3108,7 +3118,8 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
             let cut_at = |i: usize| {
                 let (before, after) = (&paragraph[..i], &paragraph[i..]);
                 (before.chars().next_back().is_some_and(ideographic)
-                    || after.chars().next().is_some_and(ideographic))
+                    || after.chars().next().is_some_and(ideographic)
+                    || breaks_between(before, after))
                     && may_break_before(before, after)
                     && !after.chars().next().is_some_and(no_line_start)
                     && !before.chars().next_back().is_some_and(no_line_end)
@@ -3182,7 +3193,10 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                 let room = limit - used - space - 2.0 * track;
                 match (room > 0.0).then(|| fill(pos, room)) {
                     Some(Fill::At(c)) => {
-                        out.push((paragraph[start..c].to_string(), para_at + start));
+                        out.push((
+                            paragraph[start..hung(paragraph, c)].to_string(),
+                            para_at + start,
+                        ));
                         start = c;
                     }
                     _ => {
@@ -3203,7 +3217,10 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                         Fill::All | Fill::Nowhere => break,
                         // At least one piece a line, however narrow.
                         Fill::At(c) | Fill::Over(c) => {
-                            out.push((paragraph[start..c].to_string(), para_at + start));
+                            out.push((
+                                paragraph[start..hung(paragraph, c)].to_string(),
+                                para_at + start,
+                            ));
                             start = c;
                         }
                     }
@@ -3219,6 +3236,53 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
 }
 
 /// How much of a word goes on a line (`lines_of`).
+/// A space a line may end after that is not the plain one the paragraph
+/// is split at: the typographer's spaces (en, em, thin, hair and the
+/// rest, but not the figure space, which keeps numbers together), the
+/// ideographic space, a tab and the zero-width space.
+fn breaking_space(c: char) -> bool {
+    matches!(c,
+        '\t' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200B}'
+        | '\u{205F}' | '\u{3000}')
+}
+
+/// Whether a line may end between `before` and `after` other than at a
+/// plain space or beside Chinese, Japanese or Korean: after another kind
+/// of space, after a soft hyphen, after a hyphen or dash between letters
+/// ("mother-in-law", "words—joined"), and before a dash after a letter.
+/// Set only at spaces, a column of en-spaced, dashed or hyphenated words
+/// ran far past its width.
+fn breaks_between(before: &str, after: &str) -> bool {
+    let (Some(last), Some(next)) = (before.chars().next_back(), after.chars().next()) else {
+        return false;
+    };
+    let letter = |c: char| c.is_alphanumeric();
+    if breaking_space(last) && !breaking_space(next) && next != ' ' {
+        return true;
+    }
+    if last == '\u{00AD}' {
+        return letter(next);
+    }
+    // After a hyphen, not before a figure ("-5", "1990-2000" stay whole).
+    if matches!(last, '-' | '\u{2010}') {
+        let prev = before.chars().rev().nth(1);
+        return prev.is_some_and(letter) && letter(next) && !next.is_ascii_digit();
+    }
+    // After an en or em dash, and before one, but never between two.
+    let dash = |c: char| matches!(c, '\u{2013}' | '\u{2014}');
+    (dash(last) && !dash(next) && next != ' ') || (dash(next) && letter(last))
+}
+
+/// Where a line cut at `c` ends: before the one space it was cut after,
+/// as at a plain space, so a right-set or centred line is not pushed in
+/// by an en space hanging at its end.
+fn hung(paragraph: &str, c: usize) -> usize {
+    match paragraph[..c].chars().next_back() {
+        Some(ch) if breaking_space(ch) => c - ch.len_utf8(),
+        _ => c,
+    }
+}
+
 enum Fill {
     /// All of what is left of it.
     All,
@@ -4435,6 +4499,36 @@ mod tests {
         }
     }
 
+    /// A line may end after spaces other than the plain one, after a soft
+    /// hyphen, and at hyphens and dashes between words, as a browser
+    /// breaks them; a figure range and a word with nowhere to end still
+    /// hold together.
+    #[test]
+    fn lines_end_at_other_spaces_hyphens_and_dashes() {
+        let words = [
+            "column", "narrow", "booklet", "setting", "typeface", "margins",
+        ];
+        for join in [
+            "\u{2002}", "\u{2009}", "\t", "\u{200B}", "\u{00AD}", "-", "\u{2014}", "\u{2013}",
+        ] {
+            let text = words.join(join).repeat(2);
+            let mut s = spec(&text, 24.0);
+            s.width = 200.0;
+            let lines = lines_of(&s, 1.0);
+            assert!(lines.len() > 2, "{join:?}: {lines:?}");
+            for (line, at) in &lines {
+                assert_eq!(&text[*at..*at + line.len()], line.as_str());
+                let w = line_width(line, *at, &s, 1.0);
+                assert!(w <= 200.5, "{join:?}: {line:?} is {w} wide");
+            }
+        }
+        for whole in ["1990-2000", "https://example.org/a/long/path"] {
+            let mut s = spec(whole, 24.0);
+            s.width = 40.0;
+            assert_eq!(lines_only(&s, 1.0), vec![whole.to_string()]);
+        }
+    }
+
     /// Chinese after a Latin word fills the rest of that word's line, as
     /// a browser's does, rather than starting a line of its own.
     #[test]
@@ -5513,6 +5607,8 @@ mod composite_bombs {
             ("hdr2", "T1RUTwAJAAAAAAAAQ0ZGIAAAAAAAAACcAAABZk9TLzIAAAAAAAACBAAAAGBjbWFwAAAAAAAAAmQAAAA0aGVhZAAAAAAAAAKYAAAANmhoZWEAAAAAAAAC0AAAACRobXR4AAAAAAAAAvQAAAAIbWF4cAAAAAAAAAL8AAAABm5hbWUAAAAAAAADBAAAAGBwb3N0AAAAAAAAA2QAAAAgAQACBAABBAAAAAEAAAAFQm9tYgABAQEHHQAAAToRAAAABwQAAAABAAAAKgAAAFMAAAB8AAAApQAAAM4AAAD3AAAA+CEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0LIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHQsjHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdCyQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0LJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHQsmHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdCwsAAwQAAAABAAAAAgAAAA4AAAAaDu/vFe+LBYvvBSAdDu/vFe+LBYvvBSAdDgAAAAMB9AGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAABBAEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABC//8AAABB////wAABAAAAAAABAAAAAQAAuWPwpF8PPPUAAwPoAAAAAOc1IsUAAAAA5zUixQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAfQAAAAAAAAAAFAAAAMAAAAAAAQANgABAAAAAAABAAcAAAABAAAAAAACAAcABwADAAEECQABAA4ADgADAAEECQACAA4AHENmZkJvbWJSZWd1bGFyAEMAZgBmAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
             ("cff2_local", "T1RUTwAJAAAAAAAAQ0ZGMgAAAAAAAACcAAABkk9TLzIAAAAAAAACMAAAAGBjbWFwAAAAAAAAApAAAAA0aGVhZAAAAAAAAALEAAAANmhoZWEAAAAAAAAC/AAAACRobXR4AAAAAAAAAyAAAAAIbWF4cAAAAAAAAAMoAAAABm5hbWUAAAAAAAADMAAAAGBwb3N0AAAAAAAAA5AAAAAgAgAFABMdAAAANBEdAAAAHBgdAAAAXwwkAAAAAAAWAAEAAAAMAAEAAAAQAAAAAAAAAAAAAAAAAAMEAAAAAQAAAAEAAAAMAAAAF+/vFe+LBYvvBSAK7+8V74sFi+8FIAoAAAABBAAAAAEAAAAMHQAAAAYdAAAAdxIdAAAABhMAAAAHBAAAAAEAAAApAAAAUQAAAHkAAAChAAAAyQAAAPEAAADxIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKAAAAAwH0AZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEL//wAAAEH////AAAEAAAAAAAEAAAABAAC5Y/CkXw889QADA+gAAAAA5zUixQAAAADnNSLFAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEB9AAAAAAAAAAAUAAAAwAAAAAABAA2AAEAAAAAAAEABwAAAAEAAAAAAAIABwAHAAMAAQQJAAEADgAOAAMAAQQJAAIADgAcQ2ZmQm9tYlJlZ3VsYXIAQwBmAGYAQgBvAG0AYgBSAGUAZwB1AGwAYQByAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             ("cff2_local_ffff", "T1RUTwAJAAAAAAAAQ0ZGMgAAAAAAAACcAAABk09TLzIAAAAAAAACMAAAAGBjbWFwAAAAAAAAApAAAAA0aGVhZAAAAAAAAALEAAAANmhoZWEAAAAAAAAC/AAAACRobXR4AAAAAAAAAyAAAAAIbWF4cAAAAAAAAAMoAAAABm5hbWUAAAAAAAADMAAAAGBwb3N0AAAAAAAAA5AAAAAgAgAFABMdAAAANREdAAAAHRgdAAAAYAwk/////wEAFgABAAAADAABAAAAEAAAAAAAAAAAAAAAAAADBAAAAAEAAAABAAAADAAAABfv7xXviwWL7wUgCu/vFe+LBYvvBSAKAAAAAQQAAAABAAAADB0AAAAGHQAAAHgSHQAAAAYTAAAABwQAAAABAAAAKQAAAFEAAAB5AAAAoQAAAMkAAADxAAAA8SEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQohCiEKIQoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIgoiCiIKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiMKIwojCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAokCiQKJAolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJQolCiUKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCiYKJgomCgAAAwH0AZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEL//wAAAEH////AAAEAAAAAAAEAAAABAAC5Y/CkXw889QADA+gAAAAA5zUixQAAAADnNSLFAAAAAAAAAAAAAAADAAIAAAAAAAAAAQAAAyD/OAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEB9AAAAAAAAAAAUAAAAwAAAAAABAA2AAEAAAAAAAEABwAAAAEAAAAAAAIABwAHAAMAAQQJAAEADgAOAAMAAQQJAAIADgAcQ2ZmQm9tYlJlZ3VsYXIAQwBmAGYAQgBvAG0AYgBSAGUAZwB1AGwAYQByAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("name_last0", "T1RUTwAJAAAAAAAAQ0ZGIAAAAAAAAACcAAABvE9TLzIAAAAAAAACWAAAAGBjbWFwAAAAAAAAArgAAAA0aGVhZAAAAAAAAALsAAAANmhoZWEAAAAAAAADJAAAACRobXR4AAAAAAAAA0gAAAAIbWF4cAAAAAAAAANQAAAABm5hbWUAAAAAAAADWAAAAGBwb3N0AAAAAAAAA7gAAAAgAQAEBAABAQEAAAEEAAAAAQAAAAcdAAABkBEAAAAJBAAAAAEAAAAqAAAAUwAAAHwAAAClAAAAzgAAAPcAAAEgAAABSQAAAUohHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdCyIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0LIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHQskHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdCyUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0LJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHQsnHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdCygdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0LCwADBAAAAAEAAAACAAAADgAAABoO7+8V74sFi+8FIB0O7+8V74sFi+8FIB0OAAMB9AGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAABBAEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABC//8AAABB////wAABAAAAAAABAAAAAQAAuWPwpF8PPPUAAwPoAAAAAOc1IsUAAAAA5zUixQAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAfQAAAAAAAAAAFAAAAMAAAAAAAQANgABAAAAAAABAAcAAAABAAAAAAACAAcABwADAAEECQABAA4ADgADAAEECQACAA4AHENmZkJvbWJSZWd1bGFyAEMAZgBmAEIAbwBtAGIAUgBlAGcAdQBsAGEAcgADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ("string_last0", "T1RUTwAJAAAAAAAAQ0ZGIAAAAAAAAACcAAAByU9TLzIAAAAAAAACaAAAAGBjbWFwAAAAAAAAAsgAAAA0aGVhZAAAAAAAAAL8AAAANmhoZWEAAAAAAAADNAAAACRobXR4AAAAAAAAA1gAAAAIbWF4cAAAAAAAAANgAAAABm5hbWUAAAAAAAADaAAAAGBwb3N0AAAAAAAAA8gAAAAgAQAEBAABBAAAAAEAAAAFQm9tYgABBAAAAAEAAAAHHQAAAZ0RAAEBAQAACQQAAAABAAAAKgAAAFMAAAB8AAAApQAAAM4AAAD3AAABIAAAAUkAAAFKIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHSEdIR0hHQsiHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdIh0iHSIdCyMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0jHSMdIx0LJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHSQdJB0kHQslHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdJR0lHSUdCyYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0mHSYdJh0LJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHScdJx0nHQsoHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdKB0oHSgdCwsAAwQAAAABAAAAAgAAAA4AAAAaDu/vFe+LBYvvBSAdDu/vFe+LBYvvBSAdDgAAAAADAfQBkAAFAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAA/Pz8/AAAAQQBCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQv//AAAAQf///8AAAQAAAAAAAQAAAAEAALlj8KRfDzz1AAMD6AAAAADnNSLFAAAAAOc1IsUAAAAAAAAAAAAAAAMAAgAAAAAAAAABAAADIP84AAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQH0AAAAAAAAAABQAAADAAAAAAAEADYAAQAAAAAAAQAHAAAAAQAAAAAAAgAHAAcAAwABBAkAAQAOAA4AAwABBAkAAgAOABxDZmZCb21iUmVndWxhcgBDAGYAZgBCAG8AbQBiAFIAZQBnAHUAbABhAHIAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
         ];
         for (name, face) in bombs {
             assert!(

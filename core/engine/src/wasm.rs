@@ -1852,6 +1852,12 @@ impl WasmSession {
         Session::register_font(name, bytes.to_vec()).map_err(to_js)
     }
 
+    /// A face added by hand: under `name`, or beside it ("Brand 2") when
+    /// another face already has that name. Answers the name it is under.
+    pub fn register_font_beside(name: &str, bytes: &[u8]) -> Result<String, JsError> {
+        Session::register_font_beside(name, bytes.to_vec()).map_err(to_js)
+    }
+
     /// The resolution a picture file says it was made at, or 0 when it
     /// says none (PNG, JPEG, TIFF, PSD).
     pub fn picture_dpi(bytes: &[u8]) -> f64 {

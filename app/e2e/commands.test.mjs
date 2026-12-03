@@ -180,6 +180,14 @@ check(!claimable("shift+mod+k"), "modifiers out of order are not a chord");
   check(b.menuOf.a === undefined && b.menuOf.b === "mod+alt+k", "a stored chord a tool owns is passed over");
 }
 
+// A chord kept as the sign shift made of a digit is read as the digit,
+// which is what pressing it gives now.
+{
+  const b = boundChords({ "zoom-fit": "mod+shift+!" }, { r: "mod+alt+shift+@" });
+  check(b.of["zoom-fit"] === "mod+shift+1", `a command's old chord is pressable (${b.of["zoom-fit"]})`);
+  check(b.menuOf.r === "mod+alt+shift+2", `and a row's (${b.menuOf.r})`);
+}
+
 if (fails.length) {
   for (const f of fails) console.error("FAIL:", f);
   process.exit(1);

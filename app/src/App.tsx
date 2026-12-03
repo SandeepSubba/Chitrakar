@@ -108,6 +108,7 @@ import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
 import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
 import { draftsAreKept, engineStopped, guardSession, isEngineTrap } from "./engineGuard";
+import { shutAway } from "./windowFocus";
 import {
   addLensFiles,
   forgetLensFile,
@@ -5358,6 +5359,22 @@ export function App() {
         if (SELECT_TOOLS.includes(tool as never) && session?.pick_none()) {
           refresh(session);
           return;
+        }
+        // From a drop-down, slider or tick box of the panel's, Escape
+        // leaves the control for the picked layer's row, as it leaves a
+        // number box: it let go of the layer, and with it the panel the
+        // control was in, and the focus fell to the page.
+        const at = document.activeElement;
+        if (
+          at instanceof HTMLElement &&
+          at.closest("aside.panel") &&
+          (at instanceof HTMLInputElement || at instanceof HTMLSelectElement || at instanceof HTMLTextAreaElement)
+        ) {
+          const row = document.querySelector<HTMLElement>("aside.panel .layer-list li[aria-current=true]");
+          if (row) {
+            row.focus();
+            return;
+          }
         }
         deselect();
       }
@@ -12068,6 +12085,18 @@ export function App() {
     }
     return out;
   })();
+  /** The group each row sits in, for what a screen reader says of it:
+   * the nesting was only an indent, and every row was heard at the top. */
+  const rowParentName = new Map<number, string>();
+  {
+    const open: LayerInfo[] = [];
+    for (const l of layers) {
+      while (open.length > 0 && open[open.length - 1].depth >= l.depth) open.pop();
+      const parent = open[open.length - 1];
+      if (parent && l.depth > 0) rowParentName.set(l.id as number, parent.name);
+      open.push(l);
+    }
+  }
 
   const selectedLayer = layerAt(selected) ?? null;
   /** For a picked copy: the original's layers, and whether this copy
@@ -13795,7 +13824,8 @@ export function App() {
           ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: the raw reader is not on this device yet, and there is no network to fetch it. Open a raw file once online and it is kept.\n\n(${err})`
           : /outside the bounds/i.test(String(err))
             ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: the file is damaged (its parts point outside it).`
-            : // No room for it is said as no room, not as a damaged file.
+            : // No room for it is said as no room, not as a damaged file
+              // (and a size past any a list may have as damage, by `said`).
               /not enough memory left|capacity overflow|out of memory/i.test(String(err))
               ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: ${said(err)}.`
               : `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: it may be damaged, or from a camera this editor does not know yet.\n\n(${err})`,
@@ -14026,6 +14056,9 @@ export function App() {
     // document's layers over it — one deleted there was some other layer.
     againBusy.current = true;
     const gone = () => liveSession.current !== session;
+    // Pictures left as they were, for the lens profile they were developed
+    // with that this device does not have.
+    const unprofiledHere: string[] = [];
     try {
       for (const [i, t] of others.entries()) {
         if (gone()) break;
@@ -14041,6 +14074,18 @@ export function App() {
         // opening found it: the source's went on to a Fuji that never
         // used it, which then said the profile was missing.
         const { lens_profile: _, ...unprofiled } = JSON.parse(settings) as RawSettings;
+        // One developed elsewhere with a profile this device has not been
+        // given is left as it is, and said: developed here, it lost its
+        // lens corrections without a word, as Develop again says it would.
+        try {
+          const was = (JSON.parse(session.raw_open_layer(t.id)) as { settings: Partial<RawSettings> }).settings;
+          if (was.lens_profile && !info.lensProfile && !unprofiled.uncorrected) {
+            unprofiledHere.push(`${t.name} (${was.lens_profile})`);
+            continue;
+          }
+        } catch {
+          // Its settings unread: developed as before.
+        }
         const own = JSON.stringify(
           info.lensProfile && !unprofiled.uncorrected ? { ...unprofiled, lens_profile: info.lensProfile } : unprofiled,
         );
@@ -14070,6 +14115,14 @@ export function App() {
         // Drawn only if it is still the document in hand; said if not.
         if (!gone()) refresh(session);
         else alert("The develop settings were not given to the other pictures: their document was closed while they were developed.");
+        if (!gone() && unprofiledHere.length > 0) {
+          setImportNotes({
+            name: "Develop like this",
+            notes: [
+              `left as ${unprofiledHere.length === 1 ? "it was" : "they were"}, developed with lensfun's profile for a lens this device has not been given: ${unprofiledHere.join(", ")} — add it in Preferences › Camera raw to develop ${unprofiledHere.length === 1 ? "it" : "them"} here`,
+            ],
+          });
+        }
       }
     }
   };
@@ -14663,10 +14716,14 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !session) return;
-    const name = file.name.replace(/\.(ttf|otf)$/i, "");
+    const asked = file.name.replace(/\.(ttf|otf)$/i, "");
     file.arrayBuffer().then((buf) => {
+      let name = asked;
       try {
-        WasmSession.register_font(name, new Uint8Array(buf));
+        // Beside a face already called that, not over it: over it, the
+        // text set in the old face was drawn in the new one, with no
+        // step to undo, and the old face was lost from the file.
+        name = WasmSession.register_font_beside(asked, new Uint8Array(buf));
       } catch (err) {
         // The engine stopping on it is the engine stopped, not a face
         // turned away: the page went on with an engine left half-written.
@@ -14678,6 +14735,14 @@ export function App() {
         return;
       }
       setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
+      if (name !== asked) {
+        setImportNotes({
+          name: file.name,
+          notes: [
+            `a different face is already called \u201c${asked}\u201d, so this one is added as \u201c${name}\u201d`,
+          ],
+        });
+      }
       // Text already set in that name, picked or not, is drawn in it now:
       // the canvas kept the boxes of the missing face until a zoom.
       session.invalidate();
@@ -18825,6 +18890,18 @@ export function App() {
                 // A row with no role has no "selected" to say, so a
                 // picked row is said to be the current one.
                 aria-current={l.id === selected || multiSet.has(l.id) ? "true" : undefined}
+                // Its name, how deep, and what its eye and lock show:
+                // heard by its three buttons run together, a row did not
+                // say it was hidden, locked or inside a group.
+                aria-level={l.depth + 1}
+                aria-label={[
+                  l.name,
+                  l.visible ? "" : "hidden",
+                  l.locked ? "locked" : "",
+                  rowParentName.has(l.id as number) ? `in ${rowParentName.get(l.id as number)}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
                 // Tab reaches a row; Enter picks it (with Ctrl or Shift,
                 // adds it) and F2 renames it. Not Space nor the arrows: a
                 // row keeps the caret after a click, and Space held pans
@@ -22666,12 +22743,24 @@ function MenuSheet({ menus, onClose }: { menus: MenuSpec[]; onClose: () => void 
       e.kind === "sep" ? (
         <hr key={`sep${depth}-${i}`} />
       ) : e.kind === "sub" ? (
-        <details key={e.id} className="sheet-sub">
-          <summary className="menu-item">
+        <details
+          key={e.id}
+          className="sheet-sub"
+          // Said as a row that opens more rows, open or shut, among the
+          // menu's rows: as a summary it was heard as a disclosure
+          // triangle in the middle of a menu.
+          onToggle={(ev) => {
+            const d = ev.currentTarget;
+            d.querySelector(":scope > summary")?.setAttribute("aria-expanded", String(d.open));
+          }}
+        >
+          <summary className="menu-item" role="menuitem" aria-haspopup="menu" aria-expanded={false}>
             <Icon name={e.icon as IconName} size={16} />
             <span className="menu-item-label">{e.label}</span>
           </summary>
-          <div className="sheet-rows">{rows(e.entries, depth + 1)}</div>
+          <div className="sheet-rows" role="menu" aria-label={e.label}>
+            {rows(e.entries, depth + 1)}
+          </div>
         </details>
       ) : (
         <MenuItem
@@ -22706,7 +22795,10 @@ function MenuSheet({ menus, onClose }: { menus: MenuSpec[]; onClose: () => void 
             ...e.currentTarget.querySelectorAll<HTMLElement>(
               ".sheet-menu-label, button.menu-item:not([disabled]), summary.menu-item",
             ),
-          ].filter((r) => r.getClientRects().length > 0);
+          // Not a row inside a submenu that is shut, which still has
+          // boxes and cannot take the focus: counted, the arrows stuck
+          // at the first submenu.
+          ].filter((r) => r.getClientRects().length > 0 && !shutAway(r));
           if (stops.length === 0) return;
           e.preventDefault();
           e.stopPropagation();

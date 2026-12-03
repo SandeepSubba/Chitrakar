@@ -417,6 +417,10 @@ struct DngWarp {
     planes: Vec<[f32; 6]>,
     centre: [f32; 2],
     reach: f32,
+    /// Fringes measured from the photograph, laid on over a warp that
+    /// moves every colour alike, with one over the drawn picture's
+    /// half-diagonal: such a warp straightens and leaves the fringes.
+    fringes: Option<(Fringes, f32)>,
 }
 
 impl DngWarp {
@@ -437,6 +441,7 @@ impl DngWarp {
                         (centre[1] * ah - middle[1]) * scale,
                     ],
                     reach: crate::opcodes::reach(*centre, aw, ah) * scale,
+                    fringes: None,
                 })
             }
             _ => None,
@@ -452,7 +457,7 @@ impl Geometry for DngWarp {
             (y - self.centre[1]) / self.reach,
         );
         let rr = dx * dx + dy * dy;
-        [0, 1, 2].map(|c| {
+        let mut out = [0, 1, 2].map(|c| {
             let [k0, k1, k2, k3, t0, t1] = self.planes[c.min(self.planes.len() - 1)];
             let ratio = k0 + rr * (k1 + rr * (k2 + rr * k3));
             let sx = dx * ratio + t0 * 2.0 * dx * dy + t1 * (rr + 2.0 * dx * dx);
@@ -461,7 +466,17 @@ impl Geometry for DngWarp {
                 self.centre[0] + sx * self.reach,
                 self.centre[1] + sy * self.reach,
             ]
-        })
+        });
+        // Red and blue each from as much further out on the sensor as the
+        // lens spread them, as a lens's own fringes are laid on.
+        if let Some((f, per_half_diagonal)) = &self.fringes {
+            let rho = (x * x + y * y).sqrt() * per_half_diagonal;
+            for (c, k) in [(0, f.red), (2, f.blue)] {
+                let m = 1.0 + Fringes::at(k, rho);
+                out[c] = [out[c][0] * m, out[c][1] * m];
+            }
+        }
+        out
     }
 }
 
@@ -1050,7 +1065,19 @@ impl RawPhoto {
         }
         let (frame, ops) = self.dng_for(s)?;
         let scale = w as f32 / self.width as f32;
-        DngWarp::of(ops, frame, self.width, self.height, scale).map(Straighten::Dng)
+        let mut warp = DngWarp::of(ops, frame, self.width, self.height, scale)?;
+        // A warp that moves every colour alike (a phone's, one plane)
+        // straightens and leaves the fringes: asked to, they are measured
+        // and laid on with it. Passed over, the box did nothing on such a
+        // file but where the file's corrections were turned off too.
+        let alike = warp.planes.windows(2).all(|p| p[0] == p[1]);
+        if s.fringe && alike {
+            if let Some(f) = self.fringes() {
+                let half_diagonal = ((w * w + h * h) as f32).sqrt() * 0.5;
+                warp.fringes = Some((f, 1.0 / half_diagonal.max(1.0)));
+            }
+        }
+        Some(Straighten::Dng(warp))
     }
 
     /// The exposure worked out again, once the sensor's values have
@@ -4644,6 +4671,36 @@ mod tests {
             after < before * 0.5,
             "the square's fringes taken out: {after} from {before}"
         );
+    }
+
+    /// A DNG whose warp moves every colour alike (a phone's, one plane)
+    /// still has its fringes taken out when asked, and its warp kept:
+    /// the box did nothing on such a file.
+    #[test]
+    fn fringes_come_out_over_a_warp_that_moves_every_colour_alike() {
+        let photo = fringed_photo(512, 340, 0.003, -0.002);
+        let warp = |k0: f32| {
+            vec![Op::Warp {
+                planes: vec![[k0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                centre: [0.5, 0.5],
+            }]
+        };
+        let warped = with_list3(&photo, warp(1.0));
+        let on = RawDevelop {
+            fringe: true,
+            ..Default::default()
+        };
+        let (before, after) = (
+            colour_off_grey(&warped.develop(&RawDevelop::default())),
+            colour_off_grey(&warped.develop(&on)),
+        );
+        assert!(
+            after < before * 0.6,
+            "fringes taken out: {after} from {before}"
+        );
+        // And the file's own warp still laid on with them.
+        let bent = with_list3(&photo, warp(0.97));
+        assert_ne!(bent.develop(&on).rgba8, warped.develop(&on).rgba8);
     }
 
     #[test]

@@ -3045,6 +3045,25 @@ assert(
     );
     await fresh.close();
   }
+  // Another face in a file of the same name goes beside the first, and
+  // says so: put over it, the text set in the first was redrawn in the
+  // second with no step to undo, and saved without its own face.
+  await page.locator('input[accept=".ttf,.otf"]').setInputFiles({
+    name: "DejaVuSerif.ttf",
+    mimeType: "font/ttf",
+    buffer: await readFile("public/fonts/DejaVuSansMono.ttf"),
+  });
+  await page.waitForTimeout(600);
+  {
+    const notes = (await page.locator('[aria-label="Import notes"]').textContent().catch(() => "")) ?? "";
+    assert(
+      (await page.locator('select[aria-label="Font"] option', { hasText: "DejaVuSerif 2" }).count()) === 1 &&
+        (await page.locator('select[aria-label="Font"] option').filter({ hasText: /^DejaVuSerif$/ }).count()) === 1 &&
+        /added as \u201cDejaVuSerif 2\u201d/.test(notes),
+      `a second face of the same name goes beside the first, and is said (${notes})`,
+    );
+    await page.locator('[aria-label="Import notes"] button').click();
+  }
   await page.selectOption('select[aria-label="Font"]', "DejaVu Sans");
   await page.waitForTimeout(300);
   assert(
@@ -14234,6 +14253,129 @@ assert(
     }
     await phone.close();
   }
+}
+
+// 11a2. A zoomed page worked from the keyboard. A window keeps what has
+// the focus clear of its buttons at its foot; Tab passes over the tools
+// the layers sheet lies on; the drawer's arrows and Tab go past a
+// submenu; Escape in one of the panel's controls goes to the layer's row
+// rather than letting go of the layer; and a row says how deep it is and
+// what its eye and lock show.
+{
+  const ctx = await browser.newContext({ viewport: { width: 640, height: 400 } });
+  const zp = await ctx.newPage();
+  await zp.goto("http://localhost:8123/");
+  await zp.waitForSelector("#engine-canvas");
+  await zp.waitForTimeout(800);
+  // Under what does the focus sit: itself, or something else?
+  const hidden = () =>
+    zp.evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return "nothing has the focus";
+      const r = el.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return top && (el === top || el.contains(top) || top.contains(el))
+        ? ""
+        : `${el.getAttribute("aria-label") ?? el.tagName} under ${top?.className ?? "nothing"}`;
+    });
+  const drop = () => zp.evaluate(() => document.activeElement?.blur());
+  // Two layers, from the drawer's rows.
+  for (const shape of ["Rectangle", "Ellipse"]) {
+    await zp.click('button[aria-label="Menus"]');
+    await zp.click('.menu-sheet .sheet-menu-label:text-is("Layer")');
+    await zp.evaluate(() => {
+      for (const d of document.querySelectorAll(".menu-sheet .sheet-sub")) d.open = true;
+    });
+    const row = zp.locator(`.menu-sheet .sheet-menu.open button.menu-item:not([disabled]):has(.menu-item-label:text-is("${shape}"))`).first();
+    await row.scrollIntoViewIfNeeded();
+    await row.click();
+    await zp.waitForTimeout(250);
+  }
+  // The export window, opened at this size and then at a smaller one.
+  await drop();
+  await zp.keyboard.press("Control+Shift+E");
+  await zp.waitForSelector('[role=dialog][aria-label="Export"]');
+  await zp.waitForTimeout(500);
+  assert((await hidden()) === "", `the export window opens with its focus in sight (${await hidden()})`);
+  const covered = [];
+  for (let i = 0; i < 12; i++) {
+    await zp.keyboard.press("Tab");
+    await zp.waitForTimeout(60);
+    const h = await hidden();
+    if (h) covered.push(h);
+  }
+  assert(covered.length === 0, `and Tab never goes under its buttons (${covered})`);
+  await zp.setViewportSize({ width: 427, height: 267 });
+  await zp.waitForTimeout(400);
+  assert((await hidden()) === "", `nor does the focus as the window shrinks (${await hidden()})`);
+  await zp.keyboard.press("Escape");
+  await zp.setViewportSize({ width: 640, height: 400 });
+  await zp.waitForTimeout(400);
+  // The layers sheet up: Tab from its button does not walk the tools
+  // under it.
+  await zp.locator("button.panel-toggle").focus();
+  await zp.keyboard.press("Enter");
+  await zp.waitForTimeout(300);
+  for (let i = 0; i < 4; i++) {
+    await zp.keyboard.press("Tab");
+    await zp.waitForTimeout(60);
+    const inRail = await zp.evaluate(() => !!document.activeElement?.closest('[aria-label="Tools"]'));
+    const h = await hidden();
+    assert(!inRail || h === "", `Tab ${i + 1} from the sheet's button is not on a tool under it (${h})`);
+  }
+  // Escape in the panel's drop-down, where the panel sits beside the
+  // page (over it, Escape puts the sheet away): the layer stays picked,
+  // and the focus goes to its row.
+  await zp.keyboard.press("Escape");
+  await zp.setViewportSize({ width: 1280, height: 800 });
+  await zp.waitForTimeout(400);
+  const blend = zp.locator('select[aria-label="Blend mode"]');
+  await blend.focus();
+  await zp.keyboard.press("Escape");
+  await zp.waitForTimeout(200);
+  const after = await zp.evaluate(() => ({
+    on: document.activeElement?.tagName,
+    current: document.querySelector(".layer-list li[aria-current=true]")?.getAttribute("aria-label"),
+  }));
+  assert(after.on === "LI" && after.current === "Ellipse 2", `Escape in Blend mode goes to the row (${JSON.stringify(after)})`);
+  // Grouped, a row says it is in the group, and how deep.
+  await zp.keyboard.press("Escape");
+  await zp.waitForTimeout(150);
+  await zp.keyboard.press("Control+a");
+  await zp.keyboard.press("Control+g");
+  await zp.waitForTimeout(300);
+  const rows = await zp.evaluate(() =>
+    [...document.querySelectorAll(".layer-list li")].map((li) => [li.getAttribute("aria-label"), li.getAttribute("aria-level")]),
+  );
+  assert(
+    rows.some(([name, level]) => name === "Rect 1, in Group 1" && level === "2"),
+    `a row in a group says so (${JSON.stringify(rows)})`,
+  );
+  await zp.keyboard.press("Escape");
+  await zp.waitForTimeout(200);
+  await zp.setViewportSize({ width: 640, height: 400 });
+  await zp.waitForTimeout(400);
+  // The drawer: the arrows go past a shut submenu, and so does Tab.
+  await zp.locator('button[aria-label="Menus"]').focus();
+  await zp.keyboard.press("Enter");
+  await zp.waitForTimeout(200);
+  await zp.locator('.menu-sheet .sheet-menu-label:text-is("Layer")').focus();
+  await zp.keyboard.press("Enter");
+  await zp.waitForTimeout(200);
+  const walk = async (key, n) => {
+    const seen = [];
+    for (let i = 0; i < n; i++) {
+      await zp.keyboard.press(key);
+      await zp.waitForTimeout(40);
+      seen.push(await zp.evaluate(() => document.activeElement?.textContent?.trim().slice(0, 20) ?? ""));
+    }
+    return seen;
+  };
+  const arrows = await walk("ArrowDown", 8);
+  assert(new Set(arrows).size === 8, `the arrows walk on past the submenus (${arrows.join(" > ")})`);
+  const tabs = await walk("Tab", 8);
+  assert(new Set(tabs).size === 8, `and so does Tab (${tabs.join(" > ")})`);
+  await ctx.close();
 }
 
 // 11b. A hand on glass: two fingers tapped undo and three redo, a

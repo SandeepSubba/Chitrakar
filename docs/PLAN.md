@@ -221,6 +221,11 @@ without reading anything else.*
      check, CFF bombs through framing, a live copy's layer orphaned by a
      boolean, a browser's own chord promised for Save, an SVG of masks
      stopping the engine.
+     The sixty-seventh: CFF bombs through a list ending on nought, Text
+     to shapes cutting holes in common faces, a font added over another
+     of its name, columns not breaking at dashes or en spaces, a lens
+     profile dropped by Develop like this, focus hidden under a
+     window's footer at 200%.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13149,6 +13154,82 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-seventh audit (December 2026).** Its check of round 66: a
+  CFF face whose list ended on an offset of nought was read a byte short
+  here and as empty by the outliner, so the next list was read as
+  nothing and a bomb behind it froze the tab at its first letter (a
+  nought ends the list where the outliner ends it); a drawing carried as
+  a picture of no stated kind got past the check when its ninth to
+  twelfth bytes read "WEBP", and a thousand groups deep crashed the tab
+  (a picture of no stated kind is taken by its first bytes alone, and
+  anything else is read as the drawing it was checked as); past the
+  file's budget every soft mask still had a tile of its own, so twelve
+  thousand masked rectangles took a minute and a half and three
+  gigabytes (the tile shrinks once a quarter as much again has gone:
+  eight seconds and a quarter of a gigabyte); a PDF's Japanese or Korean
+  font whose name says sans or serif, and a Calibri, were drawn in a
+  stand-in with nothing said, since the renderer asks for those by a
+  standard face's name (the page's fonts are read for the ones the file
+  does not carry); the knife across the page cut a live copy's own
+  layer and failed, and asked of one by name left the copy two pieces
+  standing in for one layer (passed over, or refused); one layer of an
+  original turned into a picture let go of the copy's own layer for it
+  (carried to the picture, as Stroke to shape carries it); a shifted
+  digit's chord kept before digits were read by their key could not be
+  pressed (read as the digit). Limits: Join paths across a gap with a
+  smooth end bows the bridge slightly; a layer of an original deleted
+  leaves the copies' own layers for it standing.
+  Its editing pass, a typographer: Text to shapes cut holes where a
+  letter's pieces overlap along a shared edge, in faces as common as
+  Instrument Sans, Outfit and Crimson Pro (traced off a fine grid where
+  the outline cannot be traced exactly: every face on the machine now
+  outlines to the pixel); a font added under a name another face held
+  replaced it under every text block, outside the history, and Save lost
+  the file's own face (added beside it, "Name 2", and said); lines broke
+  only at a plain space, so a column of en-spaced, hyphenated, dashed or
+  tab-separated words ran far past its width (they break after other
+  spaces, a zero-width space, a soft hyphen, and at hyphens and dashes
+  between words). Limits: no hyphen is drawn where a soft hyphen breaks a
+  line; a URL still runs past the edge; type over an opaque ground is
+  lighter than a PDF reader draws it, as linear-light compositing makes
+  it; an .otf face goes whole into PDF and SVG; a CFF2 variable face
+  goes whole into SVG and is drawn at its default weight there;
+  alignment along a path is not yet checked; wide tracking copies out of
+  a PDF as spaced letters.
+  Its files pass, a shoot of raw photographs: "Develop the other N like
+  this" on a device without the lens profile the others were developed
+  with dropped their lens corrections without a word (they are left as
+  they were, and said); Remove chromatic aberration did nothing on a
+  DNG whose warp moves every colour alike, as a phone's does (the
+  measured fringes are laid on with the file's warp); a linear DNG with
+  a black of its own for each sample developed with a teal veil, and a
+  mosaic's two greens took one black (each sample's, and each colour's
+  mean); a one-byte-damaged raw was said to be too large to hold
+  (rawler's "capacity overflow" is said as damage). Limits: Auto white
+  over green foliage tints grey cards magenta; Grading's Blending and
+  Balance with no zone tinted are not kept on the picture; a
+  floating-point linear DNG with highlights past white is refused; the
+  batch refuses a JPEG named .dng; a small X-Trans file previews
+  blurred; BaselineExposure is not read; a four-colour CMYG DNG is
+  refused in the reader's words.
+  Its interface pass, the keyboard alone, a screen reader and a zoomed
+  page: a window opened at twice the size put the focus under its own
+  footer, and Tab went on under it (kept clear of the buttons on focus
+  and as the window changes size); on a narrow window Tab from the
+  layers sheet walked twenty-four tools under it, and Enter changed the
+  tool unseen (Tab passes over what the sheet covers); the phone's menu
+  drawer stuck its arrows at the first submenu and its Tab looped back
+  to File (rows inside a shut submenu are not stops, a submenu's row
+  is, and is said as a row that opens more); Escape on one of the
+  panel's drop-downs, sliders or tick boxes let go of the layer and
+  dropped the focus to the page (it goes to the layer's row); a row in a
+  group was heard at the top level, as its three buttons run together
+  (it says its level, its group, and whether it is hidden or locked).
+  Limits: a graduated or radial mask is aimed only by dragging; a
+  floated toolbar is docked only by a double-click; a custom accent's
+  label can fall to 4.35:1; each arrow press on Opacity is a step of
+  its own; Angle and Skew say no range; "More shapes" and "More ways to
+  select" are small targets.
   **A sixty-sixth audit (December 2026).** Its check of round 65: a
   drawing carried inside an SVG as a picture (`data:image/svg+xml`) was
   read past every check — groups a thousand deep crashed the tab, five

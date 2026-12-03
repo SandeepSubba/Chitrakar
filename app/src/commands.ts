@@ -216,6 +216,29 @@ export function onAMac(): boolean {
  * which command each chord fires, and what each command's chord is. A
  * command whose default chord a rebinding took is left with none, and
  * says so with an empty string. */
+/** A chord kept before the digit keys were read by the key rather than
+ * by what shift made of it: `mod+shift+!` is pressed as `mod+shift+1`
+ * now, and kept as it was it could not be pressed at all. Read as the
+ * key it was on a US keyboard, where those were made. */
+const SHIFTED_DIGITS: Record<string, string> = {
+  "!": "1",
+  "@": "2",
+  "#": "3",
+  $: "4",
+  "%": "5",
+  "^": "6",
+  "&": "7",
+  "*": "8",
+  "(": "9",
+  ")": "0",
+};
+export function asPressed(chord: string): string {
+  const parts = chord.split("+");
+  const key = parts[parts.length - 1];
+  if (!parts.includes("shift") || !(key in SHIFTED_DIGITS)) return chord;
+  return [...parts.slice(0, -1), SHIFTED_DIGITS[key]].join("+");
+}
+
 export function boundChords(
   rebound: CommandKeys,
   menuKeys: MenuKeys = {},
@@ -230,7 +253,7 @@ export function boundChords(
   const held = new Map<CommandId, string>();
   for (const c of COMMANDS) held.set(c.id, c.chord);
   for (const [id, chord] of Object.entries(rebound)) {
-    if (isCommandId(id) && (isChord(chord) || chord === "")) held.set(id, chord);
+    if (isCommandId(id) && (isChord(chord) || chord === "")) held.set(id, asPressed(chord));
   }
   // Defaults first and rebindings after, so a rebinding takes its chord
   // from whoever held it.
@@ -249,7 +272,8 @@ export function boundChords(
   // over whatever command held it.
   const menuByChord: Record<string, string> = {};
   const menuOf: Record<string, string> = {};
-  for (const [row, chord] of Object.entries(menuKeys)) {
+  for (const [row, kept] of Object.entries(menuKeys)) {
+    const chord = asPressed(kept);
     if (!claimable(chord)) continue;
     const loser = byChord[chord];
     if (loser) {

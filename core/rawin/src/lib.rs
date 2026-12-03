@@ -210,11 +210,32 @@ pub fn read(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(first) = levels.levels.first() {
         black = [level_of(first); 4];
         let (pw, ph, cpp) = (levels.width.max(1), levels.height.max(1), levels.cpp.max(1));
+        // Each colour's black the mean of its sites': the last of them,
+        // two greens set apart came out as one. And a photograph already
+        // in colour (a linear DNG, no mosaic) takes each of its samples'
+        // own: only the first was read, and a red black under all three
+        // laid a teal veil over every shadow.
+        let (mut sum, mut n) = ([0f32; 4], [0u32; 4]);
         for row in 0..ph {
             for col in 0..pw {
-                if let Some(level) = levels.levels.get((row * pw + col) * cpp) {
-                    black[color_at(row, col).min(3)] = level_of(level);
+                let at = (row * pw + col) * cpp;
+                if filter.is_none() && cpp > 1 {
+                    for sample in 0..cpp.min(4) {
+                        if let Some(level) = levels.levels.get(at + sample) {
+                            sum[sample] += level_of(level);
+                            n[sample] += 1;
+                        }
+                    }
+                } else if let Some(level) = levels.levels.get(at) {
+                    let c = color_at(row, col).min(3);
+                    sum[c] += level_of(level);
+                    n[c] += 1;
                 }
+            }
+        }
+        for ((b, sum), n) in black.iter_mut().zip(sum).zip(n) {
+            if n > 0 {
+                *b = sum / n as f32;
             }
         }
     }
@@ -1083,6 +1104,87 @@ mod tests {
             p[0].abs_diff(p[1]) <= 2 && p[1].abs_diff(p[2]) <= 2,
             "grey as the camera balanced it: {p:?}"
         );
+    }
+
+    /// A linear DNG (no mosaic) whose black is set apart for each sample
+    /// develops neutral: only the first sample's was read, and a red
+    /// black under all three laid a teal veil over every shadow. Made by
+    /// this project's own audit script: black on the left, grey 0.18.
+    #[test]
+    fn a_linear_dng_takes_each_sample_s_own_black() {
+        let b64: String = [
+            "SUkqABAKAABkANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S",
+            "1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1l",
+            "F3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3",
+            "w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w0",
+            "6S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA",
+            "9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1l",
+            "F3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kAN",
+            "AHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w0",
+            "6S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA",
+            "9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1l",
+            "F3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kAN",
+            "AHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w0",
+            "6S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA",
+            "9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1l",
+            "F3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3",
+            "w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w0",
+            "6S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S",
+            "1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1l",
+            "F3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3",
+            "w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAH",
+            "oA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S",
+            "1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9k",
+            "ANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3",
+            "w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAH",
+            "oA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S",
+            "1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9k",
+            "ANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3",
+            "w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1kANAHoA9kANAH",
+            "oA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S",
+            "1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1k",
+            "ANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S1lF3w06S1lF3",
+            "w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w0",
+            "6S1lF3w06S1kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9kANAHoA9lF3w06S1lF3w06S",
+            "1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1lF3w06S1l",
+            "F3w06S1lF3w06S1lF3w06S0BAAAA+gAAADgAAAAKAAAAMjAyNjoxMTozMCAxMDoxMToxMgAyAAAAAQAAAAUAmoIFAA",
+            "EAAAAICQAAnYIFAAEAAAAQCQAAJ4gDAAEAAACQAQAAA5ACABQAAAAYCQAACpIFAAEAAAAsCQAAAAAAABAAEAAQAENo",
+            "aXRyYWthcgBBdWRpdCBDYW0AQ2hpdHJha2FyIEF1ZGl0IENhbQBkAAAA0AcAAKAPAACVfgAAECcAAPXD//8QJwAAh+",
+            "z//xAnAAAj2v//ECcAAEhJAAAQJwAAoAEAABAnAAAsAgAAECcAAAj4//8QJwAATCkAABAnAAAgoQcAQEIPAEBCDwBA",
+            "Qg8AYK4KAEBCDwAYAP4ABAABAAAAAAAAAAABBAABAAAAGAAAAAEBBAABAAAAEAAAAAIBAwADAAAAdgkAAAMBAwABAA",
+            "AAAQAAAAYBAwABAAAATIgAAA8BAgAKAAAAfAkAABABAgAKAAAAhgkAABEBBAABAAAACAAAABIBAwABAAAAAQAAABUB",
+            "AwABAAAAAwAAABYBBAABAAAAEAAAABcBBAABAAAAAAkAABwBAwABAAAAAQAAAGmHBAABAAAANAkAABLGAQAEAAAAAQ",
+            "QAABPGAQAEAAAAAQEAABTGAgAUAAAAkAkAABnGAwACAAAAAQABABrGBAADAAAApAkAAB3GBAABAAAA//8AACHGCgAJ",
+            "AAAAsAkAACjGBQADAAAA+AkAAFrGAwABAAAAFQAAAAAAAAA=",
+        ]
+        .concat();
+        let dng = decode64(&b64);
+        let packed = read(&dng).unwrap();
+        let photo = chitrakar_codecs::raw::unpack(&packed).unwrap();
+        let img = photo.develop(&chitrakar_doc::RawDevelop::default());
+        let w = photo.size().0 as usize;
+        for x in [3usize, 16] {
+            let i = (8 * w + x) * 4;
+            let p = &img.rgba8[i..i + 3];
+            assert!(
+                p[0].abs_diff(p[1]) <= 4 && p[1].abs_diff(p[2]) <= 4,
+                "neutral at {x}: {p:?}"
+            );
+        }
+    }
+
+    fn decode64(s: &str) -> Vec<u8> {
+        let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+        for c in s.bytes().filter(|c| *c != b'=') {
+            acc = acc << 6 | table.iter().position(|t| *t == c).unwrap() as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        out
     }
 
     #[test]
