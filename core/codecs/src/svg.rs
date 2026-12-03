@@ -768,10 +768,25 @@ fn write_node(
                 let dashed = stroke
                     .as_ref()
                     .is_some_and(|s| s.dash.iter().any(|d| *d > 0.0));
+                // A see-through line with something at its ends goes down
+                // as its own element, faded once with its heads (below):
+                // the shape's own paint says nothing of the stroke, or it
+                // would leave the heads it would have drawn in the file.
+                let together = inner.is_none()
+                    && tapered.is_none()
+                    && matches!(
+                        shape,
+                        VectorShape::Path { closed: false, points, .. } if points.len() >= 2
+                    )
+                    && stroke.as_ref().is_some_and(|s| {
+                        (s.start_marker != chitrakar_doc::Marker::None
+                            || s.end_marker != chitrakar_doc::Marker::None)
+                            && fade * s.color.alpha() < 1.0
+                    });
                 let paint = paint_attrs(
                     doc,
                     fill.as_ref(),
-                    if inner.is_some() || tapered.is_some() {
+                    if inner.is_some() || tapered.is_some() || together {
                         None
                     } else {
                         stroke.as_ref()
@@ -1110,6 +1125,42 @@ fn write_node(
                                     r#"{pad}  <path d="{d}"{paint}{rule}{smooth_note}/>"#
                                 );
                                 let _ = writeln!(out, r#"{pad}  <path d="{d}"{line}{cut}/>"#);
+                                let _ = writeln!(out, "{pad}</g>");
+                            }
+                            // A see-through line with something at its
+                            // ends: the line and its heads are one paint on
+                            // the page, laid on once. Each faded on its own,
+                            // the head was darker where the line ran under
+                            // it — so the two go down solid in a group of
+                            // their own, which takes the fade, and what the
+                            // path fills goes down under them as before.
+                            (None, Some(s)) if together => {
+                                let a = (fade * s.color.alpha()).clamp(0.0, 1.0);
+                                let solid = chitrakar_doc::Stroke {
+                                    color: s.color.with_alpha(1.0),
+                                    ..s.clone()
+                                };
+                                let line = paint_attrs(
+                                    doc,
+                                    None,
+                                    Some(&solid),
+                                    None,
+                                    child,
+                                    defs,
+                                    true,
+                                    1.0,
+                                );
+                                let _ = writeln!(out, "{pad}<g{common}>");
+                                if fill.is_some() || gradient.is_some() {
+                                    let _ = writeln!(
+                                        out,
+                                        r#"{pad}  <path d="{d}"{paint}{rule}{smooth_note}/>"#
+                                    );
+                                }
+                                let _ = writeln!(
+                                    out,
+                                    r#"{pad}  <path d="{d}" opacity="{a}"{line}{smooth_note}/>"#
+                                );
                                 let _ = writeln!(out, "{pad}</g>");
                             }
                             _ => {
@@ -2572,9 +2623,14 @@ fn run_look(doc: &Document, spec: &chitrakar_doc::TextSpec, run: Option<usize>) 
     }
     // A size of its own, said as the em its face is scaled to, which is
     // what `font-size` means — and what the block's own is written as.
-    if run.size.is_some() {
-        let styling = spec.styling_under(Some(run));
-        let em = chitrakar_render::text::em_of(&styling);
+    // A run in another face is scaled to another em at the same size
+    // (each face's em is its own share of the line), so it says its own
+    // too: inheriting the block's, a run in a taller face, or a bold
+    // twin with other metrics, came out the wrong size.
+    let styling = spec.styling_under(Some(run));
+    let em = chitrakar_render::text::em_of(&styling);
+    let block = chitrakar_render::text::em_of(&spec.styling_under(None));
+    if run.size.is_some() || (em - block).abs() > 0.005 {
         let _ = write!(out, r#" font-size="{em:.2}""#);
         // Tracking is quoted in ems of the size, and the block's is
         // written as a length at the block's size: a run at its own size
@@ -2916,6 +2972,65 @@ mod tests {
         );
         let plain = export_svg(&Document::new(100, 60, ColorMode::Rgb)).unwrap();
         assert!(!plain.contains("@font-face"), "and none without text");
+    }
+
+    /// A run in a face of other proportions says its own em: the same
+    /// size is another em in another face, and inheriting the block's,
+    /// a run in a taller face came out the wrong size in a reader.
+    #[test]
+    fn a_run_in_another_face_says_its_own_em() {
+        // The bundled face with lines twice as tall: at the same size, its
+        // letters are set at half the em.
+        let mut b = include_bytes!("../../render/assets/DejaVuSans.ttf").to_vec();
+        let be16 = |b: &[u8], at: usize| u16::from_be_bytes([b[at], b[at + 1]]) as usize;
+        let be32 = |b: &[u8], at: usize| {
+            u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+        };
+        let table = |b: &[u8], tag: &[u8]| {
+            (0..be16(b, 4))
+                .map(|i| 12 + i * 16)
+                .find(|at| &b[*at..*at + 4] == tag)
+                .map(|at| be32(b, at + 8))
+                .unwrap()
+        };
+        let (hhea, os2) = (table(&b, b"hhea"), table(&b, b"OS/2"));
+        for at in [hhea + 4, os2 + 68, os2 + 74] {
+            let v = i16::from_be_bytes([b[at], b[at + 1]]) as i32 * 3;
+            b[at..at + 2].copy_from_slice(&(v.min(i16::MAX as i32) as i16).to_be_bytes());
+        }
+        chitrakar_render::text::register_font("Svg Run Tall", b).unwrap();
+        let mut spec = chitrakar_doc::TextSpec::new("short TALL", 20.0, RED);
+        spec.runs = vec![chitrakar_doc::StyleRun {
+            start: 6,
+            end: 10,
+            fill: None,
+            bold: None,
+            italic: None,
+            underline: None,
+            strike: None,
+            font: Some("Svg Run Tall".into()),
+            size: None,
+            baseline: None,
+        }];
+        let block = chitrakar_render::text::em_of(&spec.styling_under(None));
+        let run = chitrakar_render::text::em_of(&spec.styling_under(Some(&spec.runs[0])));
+        assert!(
+            (block - run).abs() > 1.0,
+            "the faces differ: {block} and {run}"
+        );
+        let mut doc = Document::new(200, 60, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text("t", spec)),
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        assert!(
+            svg.contains(&format!(r#"font-size="{run:.2}""#)),
+            "the run says its em, {run:.2}: {svg}"
+        );
     }
 
     /// A picture with its corners moved goes out as the pixels it covers
@@ -4994,6 +5109,73 @@ mod tests {
                 (0..3).all(|c| (got[c] as i32 - want[c] as i32).abs() <= 4),
                 "at {x},{y} the file has {got:?} where the page has {want:?}"
             );
+        }
+    }
+
+    /// A see-through line's arrowhead is as light where the line runs
+    /// under it as off it, as on the page, which lays the two down as one
+    /// paint: each faded on its own in the file, a reader drew a dark
+    /// stripe through every head.
+    #[test]
+    fn a_see_through_lines_head_is_one_paint_with_it() {
+        for (alpha, opacity) in [(0.5, 1.0), (1.0, 0.5), (0.7, 0.7)] {
+            let mut doc = Document::new(200, 100, ColorMode::Rgb);
+            let root = doc.root();
+            let mut n = Node::vector(
+                "line",
+                VectorShape::Path {
+                    points: vec![[20.0, 50.0], [180.0, 50.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            n.opacity = opacity;
+            if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 1.0,
+                        a: alpha,
+                    },
+                    width: 6.0,
+                    widths: Vec::new(),
+                    cap: chitrakar_doc::StrokeCap::Butt,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    align: None,
+                    start_marker: chitrakar_doc::Marker::Dot,
+                    end_marker: chitrakar_doc::Marker::Arrow,
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(n),
+            })
+            .unwrap();
+            let svg = export_svg(&doc).unwrap();
+            let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+            let mut drawn = resvg::tiny_skia::Pixmap::new(200, 100).unwrap();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::identity(),
+                &mut drawn.as_mut(),
+            );
+            let page = chitrakar_render::render(&doc).unwrap();
+            for (x, y) in [(100u32, 50u32), (170, 50), (170, 46), (20, 50), (20, 45)] {
+                let want = (page.get(x, y).a * 255.0).round() as i32;
+                let got = drawn.pixel(x, y).unwrap().alpha() as i32;
+                assert!(
+                    (got - want).abs() <= 4,
+                    "at {x},{y} the file lets {got} through where the page lets {want} \
+                     (alpha {alpha}, opacity {opacity})\n{svg}"
+                );
+            }
         }
     }
 

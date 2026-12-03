@@ -1512,6 +1512,16 @@ function dropUnsettled(el: Element | null): boolean {
   return true;
 }
 
+/** Takes what was typed into such a field and not yet settled, keeping
+ * the caret in it. */
+function settleTyped(): void {
+  const typed = document.activeElement;
+  if (typed instanceof HTMLInputElement && settlesOnLeave.has(typed) && typed.value !== typed.defaultValue) {
+    typed.blur();
+    if (typed.isConnected) typed.focus();
+  }
+}
+
 /** Whether a key pressed in a text box goes on to the editor: a chord
  * with Ctrl or ⌘, but not the box's own (select all, cut, copy, paste,
  * undo, redo). Kept in the box, Ctrl+S was the browser's "save page" and
@@ -3049,6 +3059,12 @@ export function App() {
    * refreshes the layer list many times a second and none of those frames
    * is worth a re-render of the whole stack. */
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
+  /** Each layer's picture as last made, by the pixels it was made from. */
+  const thumbsKept = useRef<{
+    session: unknown;
+    drawn: boolean;
+    byKey: Map<string, { px: Uint8Array; url: string }>;
+  }>({ session: null, drawn: false, byKey: new Map() });
   /** And a picture of each layer's mask, fitted the same way, so the row
    * shows what is being let through as well as what is under it. */
   const [maskThumbs, setMaskThumbs] = useState<Record<number, string>>({});
@@ -3726,6 +3742,16 @@ export function App() {
   toolNow.current = tool;
   /** Extra layers picked with ctrl/cmd-click, beyond the primary selection. */
   const [multiSel, setMultiSel] = useState<NodeId[]>([]);
+  // Picked layers with no first one are given one: an undo that took the
+  // first away left the rest highlighted on the page and in the list,
+  // the arrows and Delete acting on them, and the panel empty and its
+  // buttons greyed as if nothing were picked.
+  useEffect(() => {
+    if (selected === null && multiSel.length > 0) {
+      setSelected(multiSel[0]);
+      setMultiSel((m) => m.slice(1));
+    }
+  }, [selected, multiSel]);
   /** The region being dragged out, while it is being dragged. Only the
    * overlay wants it: the engine is not told until the pointer comes up,
    * so a drag costs no history and no repaint. */
@@ -6664,20 +6690,54 @@ export function App() {
         );
         return canvas.toDataURL();
       };
+      // A picture that has not changed keeps the one made of it, and a
+      // list none of whose pictures changed is not drawn again: every
+      // picture was encoded afresh after every edit, and the whole list
+      // drawn again with them — over a second's stall after one eye was
+      // clicked in a document of a few thousand layers.
+      const kept = thumbsKept.current;
+      if (kept.session !== session) {
+        kept.session = session;
+        kept.byKey.clear();
+      }
+      const same = (a: Uint8Array, b: Uint8Array) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      };
+      let changed = false;
+      const seen = new Set<string>();
+      const made = (key: string, px: Uint8Array): string => {
+        seen.add(key);
+        const was = kept.byKey.get(key);
+        if (was && same(was.px, px)) return was.url;
+        changed = true;
+        const url = draw(px);
+        kept.byKey.set(key, { px, url });
+        return url;
+      };
       const next: Record<number, string> = {};
       const masks: Record<number, string> = {};
       for (const l of layers) {
         try {
           const px = session.thumbnail(l.id, THUMB);
-          if (px.length === THUMB * THUMB * 4) next[l.id] = draw(px);
+          if (px.length === THUMB * THUMB * 4) next[l.id] = made(`l${l.id}`, px);
           if (l.has_mask) {
             const mp = session.mask_thumbnail(l.id, THUMB);
-            if (mp.length === THUMB * THUMB * 4) masks[l.id] = draw(mp);
+            if (mp.length === THUMB * THUMB * 4) masks[l.id] = made(`m${l.id}`, mp);
           }
         } catch {
           continue;
         }
       }
+      for (const key of [...kept.byKey.keys()]) {
+        if (!seen.has(key)) {
+          kept.byKey.delete(key);
+          changed = true;
+        }
+      }
+      if (!changed && kept.drawn) return;
+      kept.drawn = true;
       setThumbs(next);
       setMaskThumbs(masks);
     }, 350);
@@ -9960,11 +10020,18 @@ export function App() {
      * the pointer was last. */
     let edge: number | null = null;
     let lastY: number | null = null;
+    // A list scrolled under a still pointer — by its edge, or a wheel
+    // turned mid-drag — moves the rows under it, and the line follows.
+    const list = layerListRef.current;
+    const onScroll = () => {
+      if (drag.active && lastY !== null) onMove({ clientY: lastY, pointerId: theOne } as PointerEvent);
+    };
     // Let go of, or taken by the browser for a scroll: either way over.
     const onCancel = (ev?: PointerEvent) => {
       if (ev instanceof PointerEvent && ev.pointerId !== theOne) return;
       clearTimeout(drag.timer);
       if (edge !== null) window.clearInterval(edge);
+      list?.removeEventListener("scroll", onScroll);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
@@ -10013,7 +10080,10 @@ export function App() {
             lastY < r.top + zone ? -Math.ceil((r.top + zone - lastY) / 3) : lastY > r.bottom - zone ? Math.ceil((lastY - r.bottom + zone) / 3) : 0;
           if (by !== 0) {
             list.scrollTop += by;
-            onMove({ clientY: lastY } as PointerEvent);
+            // As the pointer it stands for: a made-up move with no
+            // pointer was turned away, and the line stayed on a row
+            // scrolled out of sight, where the release dropped the row.
+            onMove({ clientY: lastY, pointerId: theOne } as PointerEvent);
           }
         }, 40);
       }
@@ -10054,6 +10124,7 @@ export function App() {
       if (ev.pointerId !== theOne) return;
       clearTimeout(drag.timer);
       if (edge !== null) window.clearInterval(edge);
+      list?.removeEventListener("scroll", onScroll);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
@@ -10069,6 +10140,7 @@ export function App() {
         dropLayer(drag.id, drag.over, drag.where);
       }
     };
+    list?.addEventListener("scroll", onScroll);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
@@ -10091,6 +10163,15 @@ export function App() {
    * list runs top-first, so "above" a row is the slot past its index in
    * painter's order, and a move within one group accounts for the slot
    * the layer leaves behind. */
+  /** Whether the list shows `id`'s layers under its row: a folded group
+   * a search shows open is open there, and a drop just under its row
+   * went after the whole group, where the line said its top. */
+  const shownOpen = (id: NodeId): boolean => {
+    const rows = [...(layerListRef.current?.querySelectorAll<HTMLLIElement>("li[data-id]") ?? [])];
+    const at = rows.findIndex((r) => Number(r.dataset.id) === id);
+    const next = at >= 0 ? rows[at + 1] : undefined;
+    return next !== undefined && layerAt(Number(next.dataset.id))?.parent === id;
+  };
   const dropLayer = (
     id: NodeId,
     over: NodeId,
@@ -10106,11 +10187,7 @@ export function App() {
       parent = target.id;
       index = layers.filter((l) => l.parent === target.id).length;
       if (me.parent === parent) index -= 1;
-    } else if (
-      where === "below" &&
-      layers.some((l) => l.parent === target.id) &&
-      !collapsed.includes(target.id)
-    ) {
+    } else if (where === "below" && shownOpen(target.id)) {
       // Just under an open group's row is where its top layer is, and
       // the line is drawn there: the top of the group, not under it.
       parent = target.id;
@@ -10621,6 +10698,12 @@ export function App() {
         // Everything but paste, which asks for the event's own
         // clipboard first and has to let it through.
         if (fired !== "paste") e.preventDefault();
+        // What was typed into a box is taken before the command acts, as
+        // a press on the page takes it: Ctrl+J with 300 typed in X and
+        // not yet entered moved the copy, not the layer, and Ctrl+S saved
+        // the layer where it was while the box said 300. Undo and redo
+        // drop the typing instead (`dropUnsettled`).
+        if (typing && fired !== "undo" && fired !== "redo") settleTyped();
         switch (fired) {
           case "duplicate":
             duplicateSelected();
@@ -12511,8 +12594,11 @@ export function App() {
         // own colour gives it — a swatch recoloured the whole block.
         const t = kind.Text;
         const range = ids.length === 1 ? textRange(t) : null;
+        // And keeps its own see-through, as a shape does: a half
+        // see-through caption given a palette colour came out solid.
         if (range) {
-          const runs = styleRange(t.text, t.runs ?? [], range[0], range[1], { fill: colour }, {
+          const was = rangeSays(t.text, t.runs ?? [], range[0], range[1], "fill", t.fill) ?? t.fill;
+          const runs = styleRange(t.text, t.runs ?? [], range[0], range[1], { fill: withAlphaOf(colour, was) }, {
             fill: t.fill,
             bold: !!t.bold,
             italic: !!t.italic,
@@ -12524,7 +12610,7 @@ export function App() {
           });
           return [{ SetKind: { id, kind: { Text: { ...t, runs } } } }];
         }
-        return [{ SetKind: { id, kind: { Text: { ...t, fill: colour } } } }];
+        return [{ SetKind: { id, kind: { Text: { ...t, fill: withAlphaOf(colour, t.fill) } } } }];
       }
       return [];
     });
@@ -19616,11 +19702,14 @@ export function App() {
                       degrees exactly, and a knob cannot promise that. */}
                   <label key="angle" className="geo-r">
                     R
-                    <input
+                    <ShownField
                       type="number"
                       step="0.1"
-                      key={`r${Math.round(selAngle() * 10)}`}
-                      defaultValue={Math.round(selAngle() * 10) / 10}
+                      // Shown, not keyed by its value: keyed so, an undo
+                      // swapped the box out from under the focus, and the
+                      // next Backspace deleted the layer.
+                      key="r"
+                      shown={Math.round(selAngle() * 10) / 10}
                       onKeyDown={fieldKeys}
                       onBlur={(e) => {
                         if (asGiven(e.currentTarget)) return;
@@ -19643,11 +19732,14 @@ export function App() {
                       with Ctrl drags by eye. */}
                   <label key="skew" className="geo-sk">
                     Sk
-                    <input
+                    <ShownField
                       type="number"
                       step="0.1"
-                      key={`k${Math.round(selSkew() * 10)}`}
-                      defaultValue={Math.round(selSkew() * 10) / 10}
+                      // Shown, not keyed by its value: keyed so, an undo
+                      // swapped the box out from under the focus, and the
+                      // next Backspace deleted the layer.
+                      key="k"
+                      shown={Math.round(selSkew() * 10) / 10}
                       onKeyDown={fieldKeys}
                       onBlur={(e) => {
                         if (asGiven(e.currentTarget)) return;
@@ -19714,9 +19806,11 @@ export function App() {
                     setOpacityDraft(v);
                     if (!session || selectionSet.length === 0) return;
                     try {
-                      session.preview(
-                        JSON.stringify({ Batch: selectionSet.map((id) => ({ SetOpacity: { id, opacity: v } })) }),
-                      );
+                      // One layer's is its own command, not a batch of
+                      // one: a batch is taken to touch the whole page, and
+                      // every move of the slider drew all of it again.
+                      const each = selectionSet.map((id) => ({ SetOpacity: { id, opacity: v } }));
+                      session.preview(JSON.stringify(each.length === 1 ? each[0] : { Batch: each }));
                       refresh(session);
                     } catch (err) {
                       console.warn("opacity preview:", err);
@@ -24865,11 +24959,22 @@ function KindProps({
             // none is. A block set bold before the flag existed said so
             // by naming the bold face, so that still reads as bold here
             // and un-bolds back to the face it was a twin of.
-            const named = (t.font ?? "").endsWith(" Bold");
+            // The face of what is picked: a word picked in a block set in
+            // a bold face un-bolds that word to the regular twin, not the
+            // whole block — un-bolding rewrote the block's own face, and
+            // every word went regular.
+            const pickedFont = () => {
+              const range = selection();
+              const said = range
+                ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "font", t.font ?? "")
+                : undefined;
+              return (said ?? t.font ?? "") as string;
+            };
+            const named = () => pickedFont().endsWith(" Bold");
             // Read afresh on the press rather than reusing what the last
             // render worked out: a selection can move between the two,
             // and then the answer is about the wrong stretch of text.
-            const bolded = () => isOn("bold") || named;
+            const bolded = () => isOn("bold") || named();
             return (
               <button
                 className={bolded() ? "active" : undefined}
@@ -24878,14 +24983,16 @@ function KindProps({
                 aria-pressed={bolded()}
                 onClick={() =>
                   onEdit(
-                    bolded() && named
-                      ? {
-                          Text: {
-                            ...t,
-                            bold: false,
-                            font: t.font.slice(0, -" Bold".length),
-                          },
-                        }
+                    bolded() && named()
+                      ? selection()
+                        ? styled({ bold: false, font: pickedFont().slice(0, -" Bold".length) })
+                        : {
+                            Text: {
+                              ...t,
+                              bold: false,
+                              font: t.font.slice(0, -" Bold".length),
+                            },
+                          }
                       : styled({ bold: !bolded() }),
                     false,
                   )

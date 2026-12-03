@@ -14460,6 +14460,112 @@ assert(
   await ctx.close();
 }
 
+// 11a3. The panels, as the seventy-first audit left them: an undo in the
+// Angle box leaves the caret there (the next Backspace deleted the
+// layer); a number typed into X and not entered is taken before Ctrl+J
+// acts (it moved the copy); an undo that takes the first-picked layer
+// away gives the rest a first one (the panel went empty while they
+// stayed picked); and Bold with a word of a bold-faced block picked
+// un-bolds that word, not the block.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const ap = await ctx.newPage();
+  ap.on("dialog", (d) => d.dismiss());
+  await ap.goto("http://localhost:8123/");
+  await ap.waitForSelector("#engine-canvas");
+  await ap.waitForTimeout(800);
+  const add = async (shape) => {
+    await ap.click('.menu-label:text-is("Layer")');
+    await ap.locator('.menu-pop:not(.sub) .menu-item.has-sub:has(.menu-item-label:text-is("Add"))').hover();
+    await ap.locator(`.menu-pop.sub .menu-item:has(.menu-item-label:text-is("${shape}"))`).click();
+    await ap.waitForTimeout(250);
+  };
+  const row = (name) => ap.locator(`.panel ul li[data-id]:has(.layer-name:text-is("${name}"))`).first();
+  const rows = () => ap.locator(".panel ul.layer-list li[data-id]").count();
+  const focused = () => ap.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.tagName);
+  await add("Rectangle");
+  await add("Ellipse");
+  const names = await ap.locator(".panel ul.layer-list li[data-id] .layer-name").allTextContents();
+  const [top, under] = names.map((n) => n.trim());
+  // The Angle box keeps the caret through an undo.
+  await row(under).click();
+  await ap.waitForTimeout(150);
+  await ap.locator('[aria-label="Angle"]').click();
+  await ap.locator('[aria-label="Angle"]').fill("30");
+  await ap.keyboard.press("Enter");
+  await ap.waitForTimeout(250);
+  await ap.keyboard.press("Control+z");
+  await ap.waitForTimeout(250);
+  assert((await focused()) === "Angle", `an undo leaves the caret in the Angle box (${await focused()})`);
+  await ap.keyboard.press("Backspace");
+  await ap.waitForTimeout(250);
+  assert((await rows()) === 2, `and Backspace there deletes no layer (${await rows()} rows)`);
+  // A number typed into X and not entered goes to the layer Ctrl+J copies.
+  await row(under).click();
+  await ap.waitForTimeout(150);
+  await ap.locator('[aria-label="X position"]').click();
+  await ap.locator('[aria-label="X position"]').fill("300");
+  await ap.keyboard.press("Control+j");
+  await ap.waitForTimeout(400);
+  assert((await rows()) === 3, `Ctrl+J copies the layer (${await rows()} rows)`);
+  await ap.keyboard.press("Escape");
+  await row(under).click();
+  await ap.waitForTimeout(200);
+  const x = await ap.locator('[aria-label="X position"]').inputValue();
+  assert(Number(x) === 300, `and the layer itself took the 300 typed first (X says ${x})`);
+  // Copy picked first, another added with Ctrl, the copy undone.
+  const copy = (await ap.locator(".panel ul.layer-list li[data-id] .layer-name").allTextContents())
+    .map((n) => n.trim())
+    .find((n) => n !== top && n !== under);
+  await row(copy).click();
+  await row(top).click({ modifiers: ["Control"] });
+  await ap.waitForTimeout(150);
+  await ap.evaluate(() => document.activeElement?.blur());
+  await ap.keyboard.press("Control+z");
+  await ap.waitForTimeout(400);
+  assert(
+    (await ap.locator('[aria-label="X position"]').count()) === 1,
+    "an undo taking the first-picked layer away leaves the panel with the one still picked"
+  );
+  // A bold-faced block, one word picked, Bold pressed.
+  const page0 = await ap.locator("#engine-page").boundingBox();
+  await ap.locator('button[aria-label="Text"]').first().click();
+  await ap.mouse.click(page0.x + 200, page0.y + 150);
+  await ap.waitForTimeout(400);
+  await ap.locator(".panel ul li[data-id]").first().click();
+  await ap.waitForTimeout(300);
+  const content = ap.locator('textarea[aria-label="Text content"]');
+  await content.evaluate((el, v) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, v);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+  }, "one two three");
+  await ap.waitForTimeout(300);
+  await ap.selectOption('select[aria-label="Font"]', "DejaVu Sans Bold");
+  await ap.waitForTimeout(300);
+  await content.focus();
+  await content.evaluate((el) => el.setSelectionRange(4, 7));
+  await ap.waitForTimeout(100);
+  await ap.click('button[aria-label="Bold"]');
+  await ap.waitForTimeout(400);
+  await content.focus();
+  await content.evaluate((el) => el.setSelectionRange(0, 3));
+  await ap.waitForTimeout(150);
+  const font = await ap.locator('select[aria-label="Font"]').inputValue();
+  const bold = await ap.locator('button[aria-label="Bold"]').getAttribute("aria-pressed");
+  assert(
+    font === "DejaVu Sans Bold" && bold === "true",
+    `Bold with "two" picked leaves "one" bold (font ${font}, Bold ${bold})`
+  );
+  await content.focus();
+  await content.evaluate((el) => el.setSelectionRange(4, 7));
+  await ap.waitForTimeout(150);
+  const two = await ap.locator('button[aria-label="Bold"]').getAttribute("aria-pressed");
+  assert(two === "false", `and "two" regular (Bold ${two})`);
+  await ctx.close();
+}
+
 // 11b. A hand on glass: two fingers tapped undo and three redo, a
 // finger held still asks for the canvas's menu, a pen landing takes the
 // page from the palm that got there first, and the screen holds shift

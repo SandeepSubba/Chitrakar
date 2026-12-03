@@ -76,6 +76,29 @@ impl AuthoredColor {
         }
     }
 
+    /// The same colour, standing for the same name, at another alpha.
+    pub fn with_alpha(&self, alpha: f32) -> AuthoredColor {
+        match self {
+            AuthoredColor::Srgb { r, g, b, .. } => AuthoredColor::Srgb {
+                r: *r,
+                g: *g,
+                b: *b,
+                a: alpha,
+            },
+            AuthoredColor::Cmyk { c, m, y, k, .. } => AuthoredColor::Cmyk {
+                c: *c,
+                m: *m,
+                y: *y,
+                k: *k,
+                a: alpha,
+            },
+            AuthoredColor::Named { name, means } => AuthoredColor::Named {
+                name: name.clone(),
+                means: Box::new(means.with_alpha(alpha)),
+            },
+        }
+    }
+
     /// The swatch this colour stands for, if it stands for one.
     pub fn swatch_name(&self) -> Option<&str> {
         match self {

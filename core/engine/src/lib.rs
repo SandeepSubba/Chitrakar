@@ -2564,6 +2564,34 @@ impl Session {
                 "the lowest of those layers is clipped to the one under it and the others are not, and one picture cannot be clipped in part: merge it with the layer it is clipped to, or unclip it first".into(),
             ));
         }
+        // Several layers blended other than plainly: each blend spends
+        // itself on the scratch group's empty surface, and the picture
+        // came back plain, the page changed under it without a word. Two
+        // multiplying layers (or two screening, darkening, lightening)
+        // make together what the one mode makes of them, so the picture
+        // keeps it; anything else cannot be one picture.
+        let shared_blend = {
+            use chitrakar_doc::BlendMode as B;
+            let blends = showing
+                .iter()
+                .map(|id| scratch.node(*id).map(|n| n.blend))
+                .collect::<Result<Vec<_>, _>>()?;
+            let plain = |b: &B| *b == B::Normal;
+            if showing.len() > 1 && !blends.iter().all(plain) {
+                let first = blends[0];
+                if blends.iter().all(|b| *b == first)
+                    && matches!(first, B::Multiply | B::Screen | B::Darken | B::Lighten)
+                {
+                    Some(first)
+                } else {
+                    return Err(EngineError::BadCommand(
+                        "those layers come down on what is under them in different ways, and one picture can come down in only one: merge the ones blended alike, or set them to Normal first".into(),
+                    ));
+                }
+            } else {
+                None
+            }
+        };
         let carried = match showing.as_slice() {
             _ if all_clipped => {
                 for id in &showing {
@@ -2572,7 +2600,10 @@ impl Session {
                         clipped: false,
                     });
                 }
-                Some((chitrakar_doc::BlendMode::Normal, true))
+                Some((
+                    shared_blend.unwrap_or(chitrakar_doc::BlendMode::Normal),
+                    true,
+                ))
             }
             [only] => {
                 let node = scratch.node(*only)?;
@@ -2604,7 +2635,7 @@ impl Session {
                 });
                 Some(kept)
             }
-            _ => None,
+            _ => shared_blend.map(|b| (b, false)),
         };
         scratch.apply(Command::Batch(gather))?;
         // What the layers that draw something reach. An adjustment or a
@@ -4313,10 +4344,20 @@ impl Session {
         // Opacity stays where it is. Source-over with a weight is
         // associative, so it comes out the same either way — and leaving
         // it means the adjustment reads the layer as the page shows it.
+        //
+        // So do its effects. Left on the layer inside, a shadow and an
+        // outline were part of what the adjustment read — Invert turned a
+        // black shadow white — and the wrapper's whole outline, shadow and
+        // all, became what layers clipped to it were held to, spreading
+        // them over the shadow. On the wrapper they are drawn from the
+        // adjusted layer, and stay out of what is clipped to it, as they
+        // were before.
         let held = self.doc.node(id)?;
         let mut wrapper = Node::group(&name);
         wrapper.blend = held.blend;
         wrapper.clipped = held.clipped;
+        wrapper.effects = held.effects.clone();
+        let had_effects = !held.effects.is_empty();
         let mut cmds = vec![
             Command::AddNode {
                 parent,
@@ -4337,6 +4378,12 @@ impl Session {
         }
         if held.clipped {
             cmds.push(Command::SetClipped { id, clipped: false });
+        }
+        if had_effects {
+            cmds.push(Command::SetEffects {
+                id,
+                effects: Vec::new(),
+            });
         }
         cmds.push(Command::AddNode {
             parent: group_id,
@@ -16102,9 +16149,13 @@ mod tests {
             node: Box::new(n),
         })
         .unwrap();
+        // The line and its head go down solid, faded once together, as
+        // the page lays them (a reader's pixels are checked beside the
+        // writer, `a_see_through_lines_head_is_one_paint_with_it`).
         let svg = s.export_svg().unwrap();
         let marker = svg.split("<marker").nth(1).expect("a marker");
-        assert!(marker.contains(r#"fill-opacity="0.5""#), "{marker}");
+        assert!(!marker.contains("fill-opacity"), "{marker}");
+        assert!(svg.contains(r#" opacity="0.5""#), "{svg}");
     }
 
     /// Joined, each end keeps its own marker: an arrow on the second
@@ -21242,6 +21293,139 @@ mod tests {
             session.last_touched_node(),
             Some(id),
             "and redo restores it"
+        );
+    }
+
+    /// Merged, two multiplying layers keep their mode and the page is
+    /// as it was; layers blended in different ways are refused in words.
+    /// Each blend was spent on the scratch group's empty surface, and the
+    /// picture came back plain: the sky stopped showing through.
+    #[test]
+    fn merged_blended_layers_keep_the_page_or_are_refused() {
+        let c = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        let root = s.document().root();
+        for (i, (name, w, colour, x)) in [
+            ("sky", 60.0, c(0.4, 0.6, 0.9), 0.0),
+            ("a", 30.0, c(0.9, 0.8, 0.2), 5.0),
+            ("b", 30.0, c(0.5, 0.9, 0.9), 20.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut n = rect_of(name, w, 40.0, colour);
+            n.transform = Transform::translation(x, 0.0);
+            if i > 0 {
+                n.blend = chitrakar_doc::BlendMode::Multiply;
+            }
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: n,
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        let before = s.render().unwrap().to_srgb8();
+        let merged = s.merge_layers(&[kids[1], kids[2]]).unwrap();
+        assert_eq!(
+            s.document().node(merged).unwrap().blend,
+            chitrakar_doc::BlendMode::Multiply
+        );
+        let after = s.render().unwrap().to_srgb8();
+        let most = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(most <= 2, "the page is as it was, to {most} levels");
+        s.undo().unwrap();
+        s.apply(Command::SetBlendMode {
+            id: kids[1],
+            blend: chitrakar_doc::BlendMode::Normal,
+        })
+        .unwrap();
+        let err = s.merge_layers(&[kids[1], kids[2]]).unwrap_err().to_string();
+        assert!(err.contains("different ways"), "{err}");
+    }
+
+    /// An adjustment given to one layer adjusts the layer, not its
+    /// effects, and leaves what is clipped to the layer held to the
+    /// layer: Invert turned the layer's black shadow white, and a picture
+    /// clipped to a shadowed base spread over the shadow.
+    #[test]
+    fn an_adjustment_on_one_layer_leaves_its_effects_and_its_clipping_alone() {
+        let shadow = chitrakar_doc::Effect::DropShadow {
+            dx: 10.0,
+            dy: 10.0,
+            blur: 0.0,
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+            spread: 0.0,
+        };
+        let mut s = Session::new(80, 80, ColorMode::Rgb);
+        let base = add_rect(&mut s, "base", 40.0, 40.0);
+        s.apply(Command::SetEffects {
+            id: base,
+            effects: vec![shadow],
+        })
+        .unwrap();
+        // A picture clipped to the base, as wide as the page.
+        let over = add_rect(&mut s, "over", 80.0, 80.0);
+        s.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        let before = s.render().unwrap().to_srgb8();
+        // Neutral: nothing changes.
+        s.adjust_node(
+            base,
+            Node::adjustment(
+                "Exposure",
+                chitrakar_doc::Adjustment::Exposure { stops: 0.0 },
+            ),
+        )
+        .unwrap();
+        let after = s.render().unwrap().to_srgb8();
+        let shadowed = |p: &Vec<u8>| p[((45 * 80 + 45) * 4)..((45 * 80 + 45) * 4 + 4)].to_vec();
+        assert_eq!(
+            shadowed(&after),
+            shadowed(&before),
+            "the shadow past the base is still the shadow"
+        );
+        assert!(
+            before.iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 1),
+            "a neutral adjustment changes nothing"
+        );
+        // Invert: the shadow stays black.
+        s.undo().unwrap();
+        s.apply(Command::SetClipped {
+            id: over,
+            clipped: false,
+        })
+        .unwrap();
+        s.apply(Command::SetVisible {
+            id: over,
+            visible: false,
+        })
+        .unwrap();
+        s.adjust_node(
+            base,
+            Node::adjustment("Invert", chitrakar_doc::Adjustment::Invert { amount: 1.0 }),
+        )
+        .unwrap();
+        let inverted = s.render().unwrap();
+        let sh = inverted.get(45, 45).to_srgb8();
+        assert!(
+            sh[0] < 10 && sh[3] > 250,
+            "the shadow is still black: {sh:?}"
         );
     }
 

@@ -480,6 +480,19 @@ export function ExportDialog({
       return 1;
     }
   }, [session]);
+  /** How many layers a PDF draws a page-sized picture for: a soft mask
+   * for each mask and each shadow, glow or outline. Six masked and
+   * shadowed photographs held the window fourteen seconds after PDF was
+   * pressed, encoded without being asked. */
+  const softCount = useMemo(() => {
+    try {
+      return (JSON.parse(session.layers_json()) as { has_mask?: boolean; has_effects?: boolean }[]).filter(
+        (l) => l.has_mask || l.has_effects,
+      ).length;
+    } catch {
+      return 0;
+    }
+  }, [session]);
   /** The photograph's camera and lens, for the window to say what a JPEG
    * will carry; empty where the page holds no photograph that said. */
   const cameraSummary = useMemo(
@@ -597,7 +610,8 @@ export function ExportDialog({
     // A Photoshop file draws every layer alone over the whole page, so
     // it costs the page once a layer: two thousand small shapes froze
     // the window for a minute and a half before it said a size.
-    const layers = format === "psd" ? Math.max(1, layerCount) : 1;
+    const layers =
+      format === "psd" ? Math.max(1, layerCount) : format === "pdf" ? 1 + softCount : 1;
     const big = allPixels * layers * (set ? SET.reduce((n, s) => n + s * s, 0) : 1) > AUTO_LIMIT;
     if (big && measure === 0) {
       setSize(-1);
@@ -647,7 +661,7 @@ export function ExportDialog({
       }
     }, 350);
     return () => clearTimeout(timer);
-  }, [encode, encodeAt, set, refusal, outW, outH, measure, spec.shows, spec.mime, session, format, layerCount]);
+  }, [encode, encodeAt, set, refusal, outW, outH, measure, spec.shows, spec.mime, session, format, layerCount, softCount]);
 
   // Asking for a size is about the export as it now stands, so changing
   // any of it puts the question back.

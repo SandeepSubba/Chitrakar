@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-first: open SVG strokes crossing twice and losing their
+     gradient, arrowheads darker over their line, an inverted brushed
+     mask forgetting itself when feathered, "Only on" adjusting a
+     shadow, blended merges going plain, PDF text out of order, a face
+     of no height stopping the editor, kerning lost to colour, the Angle
+     box's undo deleting a layer, typing lost to Ctrl+J.
      The seventieth: the knife and the histogram copying every picture,
      a palette colour making see-through shapes solid, an icon's open
      strokes coming in closed, Join paths moving arrowheads, a butt line's
@@ -13168,6 +13174,77 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-first audit (December 2026).** Its check of round 70: a
+  stroked SVG path of several open pieces, split into lines last round,
+  laid a see-through stroke twice where its pieces crossed and gave a
+  gradient stroke to the last piece alone (the pieces go into a group
+  that is faded once, each with its own stretch of the gradient); a
+  translucent line's arrowhead in SVG and PDF was darker where the line
+  ran under it (line and heads go down solid and are faded together, an
+  element `opacity` in SVG, a transparency group in PDF); a palette
+  colour given to half see-through text made it solid (it keeps its own,
+  as shapes do); a dashed line with square ends reached past its box at
+  a corner (every dash's end is in it). Limits: a palette entry made
+  see-through by a file and then solid again leaves its uses at the old
+  see-through; an SVG path of twenty thousand ticks comes in as twenty
+  thousand lines in one group; the Levels histogram over two dozen
+  large photographs takes seconds.
+  Its editing pass, a photographic composite: a brushed mask with a
+  feather forgot it was inverted, on the page and in every export (it is
+  turned before it is softened); "Only on" a layer adjusted the layer's
+  shadow and outline too, and spread what was clipped to it over its
+  shadow (the effects go onto the group the adjustment is made in);
+  merging several blended layers made one plain picture and changed the
+  page without a word (two layers of one multiplying, screening,
+  darkening or lightening mode keep it; others are refused in words); a
+  PDF of masked and shadowed photographs was encoded on the window's own
+  thread as it opened, freezing it for seconds (a mask or an effect
+  counts against the size it waits to be asked for). Limits: Turn into
+  a picture of a clipping base wearing effects spreads what is clipped
+  to it over them; Reveal or Hide selection replaces a brushed mask's
+  strokes, and the brush will not touch up a mask made from a
+  selection; Layer's shape on a feathered mask is a hard edge traced at
+  half; a layer pasted into a smaller document keeps its coordinates.
+  Its files pass, text and fonts: a PDF's text copied out with every
+  styled word after the plain ones (stretches go in the order they are
+  read); a face whose lines have no height was taken and sized its
+  letters at infinity, until the editor stopped (refused, saying why);
+  colouring letters lost their kerning and rewrapped the paragraph
+  (stretches that differ in nothing that moves a letter are shaped as
+  one); a run in a face of other proportions took the block's size in
+  SVG (it says its own em); a 2 KB face whose character map runs past
+  Unicode held a PDF export for minutes (ranges are read only as far as
+  there are characters and glyphs); an SVG's nonzero fill of rings
+  along one another, one wound against the rest, came in with holes
+  (traced off a fine grid where the exact trace fails); Bold with a word
+  of a bold-faced block picked un-bolded the whole block (that word goes
+  to the regular twin). Limits: SVG `direction="rtl"` is not read, so
+  such text stands on the wrong side of its anchor; a CFF2 face with no
+  variations draws nothing; an SVG names a face it does not carry
+  without a note; a face with no PostScript name carried in an SVG is
+  not found on reading it back; U+0007 draws as a box; SVG small caps
+  and upright vertical text are not read.
+  Its interface pass, the panels: an undo in the Angle or Skew box took
+  the box away from under the caret, and the next Backspace deleted the
+  layer (the boxes are kept and shown afresh); a row dragged to the
+  list's edge scrolled the list while the drop stayed on a row scrolled
+  away, as it did when a wheel was turned mid-drag (the line follows the
+  rows); a drop just under a folded group that a search shows open went
+  after the group (to its top, where the line was); a number typed and
+  not entered went to the copy Ctrl+J made, and Ctrl+S saved the layer
+  where it had been (a command from the keyboard takes the typing
+  first); an undo that took the first-picked layer away left the rest
+  picked with the panel empty (another is made first); every layer's
+  picture in the list was encoded again after every edit (only those
+  whose pixels changed); the opacity slider drew the whole page each
+  move for one layer (a plain command, not a batch of one). Limits:
+  every layer's picture is still worked out after each edit to know
+  whether it changed; the slider over several picked layers draws the
+  whole page; arrows in mm step a hundredth of one; R reads the angle in
+  the layer's group; each arrow press on Opacity or Blend is a step;
+  there is no drop at the very bottom of the list under an open group;
+  Shift-click toggles rather than picking a range; a row is three Tab
+  stops.
   **A seventieth audit (December 2026).** Its check of round 69: a palette
   colour given to see-through shapes made every one of them solid, the
   moment the palette settled it (a use keeps its own see-through under a

@@ -767,6 +767,11 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                             0.0
                         };
                         let last = points.len() - 2;
+                        // Dashed, every dash has square ends of its own,
+                        // which reach past a corner a dash ends at along
+                        // the piece it ends: so every piece reaches as
+                        // far as an end does.
+                        let dashed = stroke.dash.iter().any(|d| *d > 0.0);
                         let mut b = Bounds::None;
                         let mut put = |x: f32, y: f32| {
                             let (px, py) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
@@ -780,8 +785,8 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                             }
                             let (ux, uy) = (dx / len, dy / len);
                             let (nx, ny) = (-uy * hw, ux * hw);
-                            let back = if i == 0 { reach } else { 0.0 };
-                            let on = if i == last { reach } else { 0.0 };
+                            let back = if i == 0 || dashed { reach } else { 0.0 };
+                            let on = if i == last || dashed { reach } else { 0.0 };
                             let a = [w[0][0] - ux * back, w[0][1] - uy * back];
                             let c = [w[1][0] + ux * on, w[1][1] + uy * on];
                             for p in [a, c] {
@@ -7487,7 +7492,7 @@ pub fn text_outlines(
 /// What rings cover by the nonzero rule, traced off a grid of samples
 /// over them to within an eighth of a pixel: for when the exact answer
 /// could not be traced.
-fn nonzero_on_grid(rings: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<[f32; 2]>>> {
+pub fn nonzero_on_grid(rings: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<[f32; 2]>>> {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in rings.iter().flatten() {
         x0 = x0.min(p[0]);
@@ -10570,7 +10575,17 @@ impl<'a> MaskRef<'a> {
                         x1: clip.x1.saturating_add(pad).min(surface.0),
                         y1: clip.y1.saturating_add(pad).min(surface.1),
                     };
-                    softened(paint_plane(doc, strokes, parent, grown, surface), sigma)
+                    // Turned inside out before it is softened, as every
+                    // other kind is: a softened plane is read as it stands
+                    // (`coverage_at`), so a brushed mask with a feather
+                    // forgot it was inverted.
+                    let mut plane = paint_plane(doc, strokes, parent, grown, surface);
+                    if m.invert {
+                        for c in &mut plane.cover {
+                            *c = 1.0 - *c;
+                        }
+                    }
+                    softened(plane, sigma)
                 }
                 None => paint_plane(doc, strokes, parent, clip, surface),
             });
@@ -21816,6 +21831,45 @@ mod tests {
         );
     }
 
+    /// A brushed mask turned inside out stays inside out when its edge is
+    /// softened: softened, it forgot, and showed what it had hidden.
+    #[test]
+    fn an_inverted_brushed_mask_stays_inverted_when_feathered() {
+        for feather in [0.0f32, 4.0] {
+            let mut doc = Document::new(60, 60, ColorMode::Rgb);
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: filled_rect("photo", 60.0, 60.0, RED),
+            })
+            .unwrap();
+            let photo = doc.children_of(root).unwrap()[0];
+            let mut rub = stroke(&[[30.0, 30.0]], 8.0, RED);
+            rub.erase = true;
+            doc.apply(Command::SetMask {
+                id: photo,
+                mask: Some(Box::new(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Painted { strokes: vec![rub] },
+                    invert: true,
+                    feather,
+                })),
+            })
+            .unwrap();
+            let s = render(&doc).unwrap();
+            assert!(
+                s.get(30, 30).a > 0.6,
+                "feather {feather}: the rubbed piece is what shows ({})",
+                s.get(30, 30).a
+            );
+            assert!(
+                s.get(5, 5).a < 0.05,
+                "feather {feather}: and the rest is hidden ({})",
+                s.get(5, 5).a
+            );
+        }
+    }
+
     /// A painted mask starts showing the whole layer, and an eraser
     /// stroke takes a piece out of it — without touching the layer, so
     /// undoing the stroke brings the piece back.
@@ -28018,6 +28072,57 @@ mod tests {
             assert!(s.get((x0 - 1.0) as u32, 100).a < 0.05, "{cap:?}");
             assert!(s.get((x0 + 1.0) as u32, 100).a > 0.9, "{cap:?}");
         }
+    }
+
+    /// A dashed line with square ends reaches as far as a dash's end does:
+    /// a dash ending at a sharp corner squares off past the corner along
+    /// its own piece, past the band the box had been made of.
+    #[test]
+    fn a_dashed_square_ended_lines_box_holds_each_dash() {
+        let mut doc = Document::new(300, 200, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector(
+            "Line",
+            VectorShape::Path {
+                points: vec![[100.0, 100.0], [200.0, 100.0], [100.0, 110.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: RED,
+                width: 10.0,
+                widths: Vec::new(),
+                dash: vec![100.0, 20.0],
+                dash_offset: 0.0,
+                cap: StrokeCap::Square,
+                join: chitrakar_doc::StrokeJoin::Bevel,
+                start_marker: Marker::None,
+                end_marker: Marker::None,
+                align: None,
+            });
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        let Bounds::Rect(_, _, x1, _) = node_visual_bounds(&doc, id).unwrap() else {
+            panic!("a box")
+        };
+        let s = render(&doc).unwrap();
+        let inked = (0..200u32).filter(|y| s.get(203, *y).a > 0.5).count();
+        assert!(
+            inked > 0,
+            "the first dash's end squares off past the corner"
+        );
+        assert!(x1 >= 204.9, "and the box holds it: it ends at {x1}");
     }
 
     /// A line's box with a head on it reaches where the head is drawn —

@@ -3115,22 +3115,54 @@ fn walk(
                                     && b.right() <= x1
                                     && b.bottom() <= y1
                             });
-                    for (k, mut node) in shapes_of(p, said, opacity).into_iter().enumerate() {
-                        node.mask = if uncut { None } else { worn.clone() };
-                        node.blend = place.blend;
-                        // A path that came in as a fill and a stroke over
-                        // it casts its shadow once, from the first.
-                        if k == 0 {
-                            if let Some(fade) = place.fade {
-                                unfade(&mut node, fade);
+                    let painted = shapes_of(p, said, opacity);
+                    let pieces = painted.pieces;
+                    for (k, mut node) in painted.nodes.into_iter().enumerate() {
+                        let mask = if uncut { None } else { worn.clone() };
+                        // The pieces of one stroke go into a group of
+                        // their own, which is what is faded, cut, blended
+                        // and shadowed.
+                        let inside = match pieces {
+                            Some((first, fade)) if k >= first => {
+                                if k == first {
+                                    got.groups.push(ImportedGroup {
+                                        name: if p.id().is_empty() {
+                                            "Path".to_string()
+                                        } else {
+                                            p.id().to_string()
+                                        },
+                                        mask: mask.clone(),
+                                        opacity: fade,
+                                        blend: place.blend,
+                                        effects: if k == 0 {
+                                            place.effects.clone()
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        within,
+                                    });
+                                }
+                                Some(got.groups.len() - 1)
                             }
-                            node.effects = place.effects.clone();
+                            _ => None,
+                        };
+                        if inside.is_none() {
+                            node.mask = mask;
+                            node.blend = place.blend;
+                            // A path that came in as a fill and a stroke
+                            // over it casts its shadow once, from the first.
+                            if k == 0 {
+                                if let Some(fade) = place.fade {
+                                    unfade(&mut node, fade);
+                                }
+                                node.effects = place.effects.clone();
+                            }
                         }
                         if let Some(f) = fixed {
                             node.transform = f.compose(node.transform);
                         }
                         got.shapes.push(node);
-                        got.within.push(within);
+                        got.within.push(inside.or(within));
                     }
                 }
             }
@@ -4166,8 +4198,16 @@ fn as_even_odd(path: &usvg::Path, rings: Vec<Ring>) -> Vec<Ring> {
     // nudging what only touches apart. Asked of each cluster of rings
     // that reach each other, so one far off wound the other way does not
     // spoil it for the rest.
-    let edge =
-        chitrakar_render::boolean::nonzero_as_even_odd_or(&flat, &|c| union_if_wound_alike(c));
+    //
+    // And where neither can — rings that lie along one another, one of
+    // them wound against the rest, as a box with a slot beside another
+    // box sharing its edge, or the letters of a tightly tracked word made
+    // outlines — what the rule fills is traced off a fine grid, as Text
+    // to shapes does: left as it stood, the even-odd rule cut a hole
+    // where the two overlapped.
+    let edge = chitrakar_render::boolean::nonzero_as_even_odd_or(&flat, &|c| {
+        union_if_wound_alike(c).or_else(|| chitrakar_render::nonzero_on_grid(c))
+    });
     match edge {
         Some(edge) => edge
             .into_iter()
@@ -4245,7 +4285,7 @@ fn union_if_wound_alike(flat: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<[f32; 2]>>> {
 /// up, a crossing turned into a corner. So the fill goes on the region,
 /// and the stroke on the file's own path above it, which is the order SVG
 /// paints the two in.
-fn shapes_of(path: &usvg::Path, abs: usvg::Transform, opacity: f32) -> Vec<Node> {
+fn shapes_of(path: &usvg::Path, abs: usvg::Transform, opacity: f32) -> Painted {
     let space = own_space(path, abs);
     let mut out = shapes_in(
         path,
@@ -4261,7 +4301,7 @@ fn shapes_of(path: &usvg::Path, abs: usvg::Transform, opacity: f32) -> Vec<Node>
             e: t.tx,
             f: t.ty,
         };
-        for node in &mut out {
+        for node in &mut out.nodes {
             node.transform = placed;
         }
     }
@@ -4270,10 +4310,102 @@ fn shapes_of(path: &usvg::Path, abs: usvg::Transform, opacity: f32) -> Vec<Node>
 
 /// The layers a path comes in as, its rings through `t` — the page's
 /// transform, or none when the layer is to carry it (`own_space`).
-fn shapes_in(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Vec<Node> {
-    let mut out = shapes_painted(path, t, opacity);
-    painted_stroke(path, t, opacity, &mut out);
-    out
+fn shapes_in(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Painted {
+    let (mut nodes, pieces) = shapes_painted(path, t, opacity);
+    let Some(first) = pieces else {
+        painted_stroke(path, t, opacity, &mut nodes);
+        return Painted {
+            nodes,
+            pieces: None,
+        };
+    };
+    // The pieces of one stroke are seen through one fade, the group's,
+    // and each is drawn whole: each carrying the stroke's own see-through,
+    // a plus's crossing was laid twice and came in darker than its arms.
+    let fade = path.stroke().map_or(1.0, |s| s.opacity().get() * opacity);
+    for line in &mut nodes[first..] {
+        if let NodeKind::Vector {
+            stroke: Some(pen), ..
+        } = &mut line.kind
+        {
+            pen.color = pen.color.with_alpha(1.0);
+        }
+    }
+    // A gradient stroke is laid on every piece, each piece seeing its
+    // own stretch of the one gradient (a layer's gradient is laid across
+    // its own box, so each is given the file's gradient as it falls on
+    // that box): on the last piece alone, the others came in flat in its
+    // first colour.
+    if let Some(s) = path.stroke() {
+        if matches!(
+            s.paint(),
+            usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_)
+        ) {
+            for line in &mut nodes[first..] {
+                let Some(mut band) = band_of(line) else {
+                    continue;
+                };
+                if let NodeKind::Vector {
+                    shape,
+                    fill,
+                    gradient,
+                    ..
+                } = &mut band.kind
+                {
+                    let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
+                    *gradient = gradient_of(s.paint(), t, [x0, y0, x1, y1], 1.0);
+                    *fill = solid_of(s.paint(), 1.0);
+                }
+                *line = band;
+            }
+        }
+    }
+    Painted {
+        nodes,
+        pieces: Some((first, fade)),
+    }
+}
+
+/// What a path comes in as: its layers, and where they are the pieces of
+/// one stroke (an icon's two chevrons, a plus), the first of them and the
+/// fade the group they go into is seen through.
+struct Painted {
+    nodes: Vec<Node>,
+    pieces: Option<(usize, f32)>,
+}
+
+/// A line's stroke as the shape it covers, named after it, where it
+/// covers anything: the line itself is not kept.
+fn band_of(line: &Node) -> Option<Node> {
+    let NodeKind::Vector {
+        shape,
+        stroke: Some(pen),
+        ..
+    } = &line.kind
+    else {
+        return None;
+    };
+    let mut rings = chitrakar_render::stroke_outline(shape, pen)?;
+    rings.retain(|r| r.len() >= 3);
+    if rings.is_empty() {
+        return None;
+    }
+    let main = rings.remove(0);
+    let outline = VectorShape::Path {
+        handles: vec![[0.0; 4]; main.len()],
+        points: main,
+        closed: true,
+        smooth: false,
+        subpaths: rings,
+    };
+    let mut band = Node::vector(&format!("{} stroke", line.name), outline);
+    band.transform = line.transform;
+    band.mask = line.mask.clone();
+    if let NodeKind::Vector { fill, stroke, .. } = &mut band.kind {
+        *fill = None;
+        *stroke = None;
+    }
+    Some(band)
 }
 
 /// A stroke painted with a gradient is a thing this engine's strokes
@@ -4299,42 +4431,35 @@ fn painted_stroke(path: &usvg::Path, t: usvg::Transform, opacity: f32, out: &mut
     }) else {
         return;
     };
-    let line = &mut out[at];
-    let NodeKind::Vector { shape, stroke, .. } = &mut line.kind else {
+    let Some(mut band) = band_of(&out[at]) else {
         return;
     };
-    let Some(pen) = stroke.take() else { return };
-    let Some(mut rings) = chitrakar_render::stroke_outline(shape, &pen) else {
-        return;
-    };
-    rings.retain(|r| r.len() >= 3);
-    if rings.is_empty() {
-        return;
+    if let NodeKind::Vector { stroke, .. } = &mut out[at].kind {
+        *stroke = None;
     }
-    let main = rings.remove(0);
-    let outline = VectorShape::Path {
-        handles: vec![[0.0; 4]; main.len()],
-        points: main,
-        closed: true,
-        smooth: false,
-        subpaths: rings,
-    };
-    let (x0, y0, x1, y1) = chitrakar_render::gradient_box(&outline);
     let alpha = s.opacity().get() * opacity;
-    let mut band = Node::vector(&format!("{} stroke", line.name), outline);
-    band.transform = line.transform;
-    band.mask = line.mask.clone();
-    if let NodeKind::Vector { fill, gradient, .. } = &mut band.kind {
+    if let NodeKind::Vector {
+        shape,
+        fill,
+        gradient,
+        ..
+    } = &mut band.kind
+    {
+        let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
         *gradient = gradient_of(s.paint(), t, [x0, y0, x1, y1], alpha);
         *fill = solid_of(s.paint(), alpha);
     }
     out.insert(at + 1, band);
 }
 
-fn shapes_painted(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Vec<Node> {
+fn shapes_painted(
+    path: &usvg::Path,
+    t: usvg::Transform,
+    opacity: f32,
+) -> (Vec<Node>, Option<usize>) {
     let rings = rings_in(path, t);
     if rings.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let edge = as_even_odd(path, rings.clone());
     // A stroked path of several pieces, some of them open (an icon's two
@@ -4352,6 +4477,7 @@ fn shapes_painted(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Vec<No
                 out.push(fill);
             }
         }
+        let first = out.len();
         for ring in rings {
             if let Some(mut line) = shape_of(path, vec![ring], t, opacity) {
                 if let NodeKind::Vector { fill, gradient, .. } = &mut line.kind {
@@ -4361,12 +4487,13 @@ fn shapes_painted(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Vec<No
                 out.push(line);
             }
         }
-        return out;
+        let pieces = (out.len() > first).then_some(first);
+        return (out, pieces);
     }
     let corrected =
         edge.len() != rings.len() || edge.iter().zip(&rings).any(|(a, b)| a.points != b.points);
     if !corrected || path.stroke().is_none() || path.fill().is_none() {
-        return shape_of(path, edge, t, opacity).into_iter().collect();
+        return (shape_of(path, edge, t, opacity).into_iter().collect(), None);
     }
     let mut out = Vec::new();
     if let Some(mut fill) = shape_of(path, edge, t, opacity) {
@@ -4382,7 +4509,7 @@ fn shapes_painted(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Vec<No
         }
         out.push(line);
     }
-    out
+    (out, None)
 }
 
 /// The outline a path's stroke covers, in the page's space.
@@ -7540,6 +7667,90 @@ mod tests {
             })
             .collect();
         assert_eq!(open, vec![true, true], "two open lines");
+    }
+
+    /// A nonzero fill of rings lying along one another, one wound
+    /// against the rest, fills what the file fills: two boxes sharing a
+    /// top edge, the first with a slot cut in it, came in with their
+    /// overlap a hole.
+    #[test]
+    fn rings_along_one_another_fill_as_the_file_does() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='140'><path d='M20 20 H120 V120 H20 Z M30 60 V70 H110 V60 Z M80 20 H180 V120 H80 Z' fill='black'/></svg>";
+        let page = chitrakar_render::render(&brought_in(svg, 200, 140)).unwrap();
+        for (x, y, filled) in [
+            (100u32, 40u32, true),
+            (100, 65, true),
+            (50, 65, false),
+            (150, 100, true),
+            (25, 25, true),
+        ] {
+            let a = page.get(x, y).a;
+            assert!(
+                (a > 0.9) == filled,
+                "at {x},{y} the page has {a} where the file is {}",
+                if filled { "filled" } else { "clear" }
+            );
+        }
+    }
+
+    /// A see-through stroke of several pieces is seen through once: each
+    /// piece carrying the stroke's own fade, a plus's crossing was laid
+    /// twice and came in darker than its arms. And a gradient stroke is
+    /// laid on every piece, across the box of them all, as the file
+    /// paints it: on the last piece alone, the first came in flat.
+    #[test]
+    fn a_stroke_of_several_pieces_is_one_paint() {
+        let draw = |svg: &str, w: u32, h: u32| {
+            let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+            let mut pix = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::identity(),
+                &mut pix.as_mut(),
+            );
+            pix
+        };
+        for fade in ["stroke-opacity='0.5'", "opacity='0.5'"] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><path d='M20 50 L80 50 M50 20 L50 80' fill='none' stroke='blue' stroke-width='10' {fade}/></svg>"
+            );
+            let page = chitrakar_render::render(&brought_in(&svg, 100, 100)).unwrap();
+            let (arm, crossing) = (page.get(30, 50), page.get(50, 50));
+            assert!(
+                (arm.a - 0.5).abs() < 0.02 && (crossing.a - arm.a).abs() < 0.02,
+                "with {fade}, the crossing ({crossing:?}) is as light as an arm ({arm:?})"
+            );
+        }
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='100'><defs><linearGradient id='g'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient></defs><path d='M10 30 L60 30 M60 80 L110 80' fill='none' stroke='url(#g)' stroke-width='12'/></svg>";
+        let doc = brought_in(svg, 120, 100);
+        let flat = doc.nodes().any(|(_, n)| {
+            matches!(
+                &n.kind,
+                NodeKind::Vector {
+                    stroke: Some(_),
+                    ..
+                }
+            )
+        });
+        assert!(!flat, "no piece is left a flat stroke");
+        let page = chitrakar_render::render(&doc).unwrap();
+        let theirs = draw(svg, 120, 100);
+        for (x, y) in [
+            (15u32, 30u32),
+            (35, 30),
+            (55, 30),
+            (65, 80),
+            (85, 80),
+            (105, 80),
+        ] {
+            let ours = page.get(x, y).to_srgb8();
+            let p = theirs.pixel(x, y).unwrap();
+            let want = [p.red(), p.green(), p.blue()];
+            assert!(
+                (0..3).all(|c| (ours[c] as i32 - want[c] as i32).abs() <= 16),
+                "at {x},{y} the page has {ours:?} where the file has {want:?}"
+            );
+        }
     }
 
     #[test]

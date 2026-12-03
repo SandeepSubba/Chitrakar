@@ -1873,6 +1873,7 @@ impl Page {
                                     chitrakar_doc::StrokeJoin::Round => 1,
                                     chitrakar_doc::StrokeJoin::Bevel => 2,
                                 };
+                                let mut heads_left = true;
                                 // A band to one side of a closed path: the
                                 // line twice as wide, clipped to the path
                                 // for one inside and to all but the path
@@ -1880,7 +1881,39 @@ impl Page {
                                 // it. (A clip's edge meets the fill's at
                                 // the outline, which the one-sided moves a
                                 // rect and an ellipse get cannot do here.)
+                                let pieces = marker_outlines(shape, stroke);
+                                let a = opacity * stroke.color.alpha();
                                 match chitrakar_doc::stroke_align(shape, stroke) {
+                                    // A see-through line with something at
+                                    // its ends: the line and its heads are
+                                    // one paint on the page, laid on once.
+                                    // Each faded on its own, a head was
+                                    // darker where the line ran under it —
+                                    // so the two go down solid in a group,
+                                    // which the fade comes down on.
+                                    chitrakar_doc::StrokeAlign::Centre
+                                        if !pieces.is_empty() && a < 1.0 =>
+                                    {
+                                        let mut inner = format!(
+                                            "{cap} J {join} j {} M {} w\n{path}S\n",
+                                            num(chitrakar_doc::MITER_LIMIT),
+                                            num(stroke.width)
+                                        );
+                                        let ink = self.color_op(&stroke.color, false)?;
+                                        for piece in &pieces {
+                                            let _ = writeln!(inner, "{ink}\n{piece}f");
+                                        }
+                                        let obj = self.push(&[]);
+                                        let name = format!("Fm{}", self.forms.len());
+                                        self.xobjects.push((name.clone(), obj));
+                                        self.forms.push((obj, inner, false));
+                                        let _ = writeln!(self.content, "q");
+                                        if let Some(gs) = self.gstate(a, a, blend) {
+                                            let _ = writeln!(self.content, "/{gs} gs");
+                                        }
+                                        let _ = writeln!(self.content, "/{name} Do\nQ");
+                                        heads_left = false;
+                                    }
                                     chitrakar_doc::StrokeAlign::Centre => {
                                         let _ = writeln!(
                                             self.content,
@@ -1912,9 +1945,7 @@ impl Page {
                                 // Filled at the line's own see-through,
                                 // not the fill's: under the shape's state a
                                 // translucent line's heads came out solid.
-                                let pieces = marker_outlines(shape, stroke);
-                                if !pieces.is_empty() {
-                                    let a = opacity * stroke.color.alpha();
+                                if heads_left && !pieces.is_empty() {
                                     let gs = self.gstate(a, a, blend);
                                     let _ = writeln!(self.content, "q");
                                     if let Some(gs) = gs {

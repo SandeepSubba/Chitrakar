@@ -604,6 +604,83 @@ mod tests {
         );
     }
 
+    /// A see-through line's arrowhead is as light where the line runs
+    /// under it as off it: the page lays the line and its head down as
+    /// one paint, and the PDF laid the head over the line, each faded,
+    /// a dark stripe through every head.
+    #[test]
+    fn a_see_through_lines_head_is_one_paint_with_it() {
+        use chitrakar_doc::{Command, Document, Node, NodeKind, VectorShape};
+        for (alpha, opacity) in [(0.5, 1.0), (1.0, 0.5)] {
+            let mut doc = Document::new(200, 100, chitrakar_color::ColorMode::Rgb);
+            let root = doc.root();
+            let mut n = Node::vector(
+                "line",
+                VectorShape::Path {
+                    points: vec![[20.0, 50.0], [180.0, 50.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            n.opacity = opacity;
+            if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: chitrakar_color::AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 1.0,
+                        a: alpha,
+                    },
+                    width: 6.0,
+                    widths: Vec::new(),
+                    cap: chitrakar_doc::StrokeCap::Butt,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    align: None,
+                    start_marker: chitrakar_doc::Marker::None,
+                    end_marker: chitrakar_doc::Marker::Arrow,
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(n),
+            })
+            .unwrap();
+            let bytes = chitrakar_codecs::export_pdf_document(&doc).unwrap();
+            let page = render_pdf_page(&bytes, 0, 72.0).unwrap();
+            let at = |x: u32, y: u32| {
+                let i = ((y * page.width + x) * 4) as usize;
+                [
+                    page.rgba8[i],
+                    page.rgba8[i + 1],
+                    page.rgba8[i + 2],
+                    page.rgba8[i + 3],
+                ]
+            };
+            // The page is clear where nothing is drawn, so what the line
+            // lets through is its alpha.
+            let line = at(100, 50);
+            let head = at(170, 50);
+            let beside = at(170, 46);
+            assert!(
+                line[3] > 100 && line[3] < 160,
+                "the line is see-through: {line:?}"
+            );
+            for (what, got) in [("over the line", head), ("beside it", beside)] {
+                assert!(
+                    (0..4).all(|c| (got[c] as i32 - line[c] as i32).abs() <= 4),
+                    "the head {what} reads {got:?} where the line reads {line:?} \
+                     (alpha {alpha}, opacity {opacity})"
+                );
+            }
+        }
+    }
+
     /// A live copy wearing a shadow of its own keeps it in the PDF when
     /// what it copies draws an effect too (an outline on a layer of the
     /// original): the copy's shadow was on the page and in the PNG and

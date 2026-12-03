@@ -112,7 +112,19 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
     // megabyte for the bundled one — and it is written down here because
     // it is the sort of thing that is otherwise found by wondering where
     // the memory went.
-    FontRef::try_from_slice(&bytes).map_err(|e| e.to_string())?;
+    let read = FontRef::try_from_slice(&bytes).map_err(|e| e.to_string())?;
+    // Type is sized by the height a face gives its lines, so a face that
+    // gives them none sizes every letter at infinity: taken, it drew
+    // nothing, wrote `inf` into SVG and PDF, and stopped the editor at
+    // its next zoom.
+    let height = read.height_unscaled();
+    if !(height.is_finite() && height.abs() > 0.0) {
+        return Err(
+            "this face gives its lines no height (its ascent and descent are both 0), \
+             so there is nothing to size its letters by"
+                .to_string(),
+        );
+    }
     rustybuzz::Face::from_slice(&bytes, 0).ok_or("not a font the shaper can read")?;
     if let Some(why) = composites_past_reason(&bytes) {
         return Err(why);
@@ -1477,12 +1489,41 @@ fn shape_line_in(
     let mut pen = 0f32;
     // A block with no runs is one piece: the common case pays nothing
     // for the machinery and shapes exactly as it always did.
-    for (from, to, run, rtl) in in_reading_order_in(line, at, spec, way) {
+    //
+    // Pieces side by side that are set alike — the same face, size,
+    // tracking, weight, rise and way — and differ only in what does not
+    // move a letter (a colour, a line under them) are shaped as one, so
+    // the face still kerns and joins across where they meet: shaped
+    // apart, every other letter of "AVATAR" coloured lost each pair's
+    // kerning, the line grew by a twentieth and a paragraph rewrapped.
+    let pieces = in_reading_order_in(line, at, spec, way);
+    let mut k = 0;
+    while k < pieces.len() {
+        let (from, to, run, rtl) = pieces[k];
         let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
+        let alike = |other: Option<usize>| {
+            let theirs = spec.styling_under(other.map(|i| &spec.runs[i]));
+            std::ptr::eq(fonts_for(&theirs), fonts_for(&styling))
+                && theirs.size == styling.size
+                && theirs.letter_spacing == styling.letter_spacing
+                && smear(&theirs, scale) == smear(&styling, scale)
+                && raised(spec, other, &theirs, scale) == raised(spec, run, &styling, scale)
+        };
+        // Read rightward, the next piece starts where this one ends; read
+        // leftward, the next is the one before it in the line.
+        let (mut lo, mut hi, mut end) = (from, to, k + 1);
+        while let Some(&(f, t, r, w)) = pieces.get(end) {
+            let meets = if rtl { t == lo } else { f == hi };
+            if w != rtl || !meets || !alike(r) {
+                break;
+            }
+            (lo, hi) = (lo.min(f), hi.max(t));
+            end += 1;
+        }
         let first = glyphs.len();
         shape_piece(
-            &line[from..to],
-            from,
+            &line[lo..hi],
+            lo,
             &styling,
             scale,
             run,
@@ -1490,6 +1531,18 @@ fn shape_line_in(
             &mut pen,
             &mut glyphs,
         );
+        if end > k + 1 {
+            // Each glyph belongs to the piece its text is in.
+            for g in &mut glyphs[first..] {
+                if let Some(&(_, _, r, _)) = pieces[k..end]
+                    .iter()
+                    .find(|(f, t, _, _)| (*f..*t).contains(&g.cluster))
+                {
+                    g.run = r;
+                }
+            }
+        }
+        k = end;
         // A run raised off the baseline, or lowered: its glyphs move by
         // that share of its own size, and the line makes room for them
         // (`line_metrics`).
@@ -2443,6 +2496,108 @@ pub fn is_presentation_form(c: char) -> bool {
     matches!(c as u32, 0xFB00..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
+/// Every (glyph, character) a face's Unicode character maps pair, each
+/// glyph at least once with the character ranking first for it.
+///
+/// Walked by hand where a map is made of ranges of codes (formats 12
+/// and 13): a range may say it runs to 0xFFFFFFFF, and walked code by
+/// code — as the font reader's own list of codes does — a 2 KB face of
+/// fifty such ranges kept a PDF export going for minutes. A range is
+/// walked only as far as there are characters, and as there are glyphs
+/// for it to reach; a range of codes all given one glyph, only until a
+/// character that ranks first for it.
+fn each_char_glyph(fonts: &Fonts, mut found: impl FnMut(u16, char)) {
+    use rustybuzz::ttf_parser::cmap::Format;
+    // The missing glyph stands for no character, whichever reach it.
+    let mut put = |g: u16, c: char| {
+        if g != 0 {
+            found(g, c);
+        }
+    };
+    let face: &rustybuzz::ttf_parser::Face = &fonts.face;
+    let glyphs = face.number_of_glyphs() as u32;
+    if let Some(cmap) = face.tables().cmap {
+        for sub in cmap.subtables {
+            if !sub.is_unicode()
+                || matches!(
+                    sub.format,
+                    Format::SegmentedCoverage(_) | Format::ManyToOneRangeMappings(_)
+                )
+            {
+                continue;
+            }
+            sub.codepoints(|c| {
+                if let (Some(ch), Some(g)) = (char::from_u32(c), sub.glyph_index(c)) {
+                    put(g.0, ch);
+                }
+            });
+        }
+    }
+    let Some(raw) = face
+        .raw_face()
+        .table(rustybuzz::ttf_parser::Tag::from_bytes(b"cmap"))
+    else {
+        return;
+    };
+    let be16 = |at: usize| {
+        raw.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as u32)
+    };
+    let be32 = |at: usize| {
+        raw.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let Some(records) = be16(2) else { return };
+    let mut seen = std::collections::HashSet::new();
+    for r in 0..records as usize {
+        let at = 4 + r * 8;
+        let (Some(platform), Some(encoding), Some(offset)) = (be16(at), be16(at + 2), be32(at + 4))
+        else {
+            continue;
+        };
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
+        let sub = offset as usize;
+        // Two encodings may share one map.
+        if !unicode || !seen.insert(sub) {
+            continue;
+        }
+        let Some(format) = be16(sub) else { continue };
+        if format != 12 && format != 13 {
+            continue;
+        }
+        let Some(groups) = be32(sub + 12) else {
+            continue;
+        };
+        for i in 0..groups as usize {
+            let g = sub + 16 + i * 12;
+            let (Some(start), Some(end), Some(first)) = (be32(g), be32(g + 4), be32(g + 8)) else {
+                break;
+            };
+            let end = end.min(0x10FFFF);
+            if start > end || first >= glyphs {
+                continue;
+            }
+            if format == 12 {
+                let last = end.min(start + (glyphs - 1 - first));
+                for c in start..=last {
+                    if let Some(ch) = char::from_u32(c) {
+                        put((first + (c - start)) as u16, ch);
+                    }
+                }
+            } else {
+                for c in start..=end {
+                    if let Some(ch) = char::from_u32(c) {
+                        put(first as u16, ch);
+                        if !is_presentation_form(ch) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl FaceFile {
     /// Each glyph the face's character map reaches, with the character
     /// that reaches it (the lowest, where several share a glyph): the
@@ -2453,15 +2608,16 @@ impl FaceFile {
         // A plain character before a presentation form, which a face maps
         // its ligatures and Arabic's joined letters to (`is_presentation_form`).
         let rank = |c: char| (is_presentation_form(c), c);
-        for (g, c) in fonts_named(&self.name).font.codepoint_ids() {
-            out.entry(g.0)
+        let fonts = fonts_named(&self.name);
+        each_char_glyph(fonts, |g, c| {
+            out.entry(g)
                 .and_modify(|was: &mut char| {
                     if rank(c) < rank(*was) {
                         *was = c;
                     }
                 })
                 .or_insert(c);
-        }
+        });
         out
     }
 
@@ -2611,13 +2767,21 @@ fn cluster_texts(line: &str, clusters: &[usize]) -> Vec<String> {
 
 pub fn placed(spec: &TextSpec) -> PlacedText {
     let l = layout(spec, 1.0);
-    // Glyphs are gathered per run and handed over in the order the runs
-    // are drawn, so an exporter switches face and colour once a stretch
-    // rather than once a letter.
-    let mut by_run: Vec<Vec<PlacedGlyph>> = (0..spec.runs.len() + 1).map(|_| Vec::new()).collect();
+    // Glyphs are handed over a stretch at a time, a stretch being the
+    // glyphs set one way that follow one another, so an exporter switches
+    // face and colour once a stretch rather than once a letter — and in
+    // the order they are read. Gathered per run instead, a block's plain
+    // words came out first and each styled word after them: text copied
+    // out of a PDF read "The quick fox … brown", and a search for "brown
+    // fox" found nothing.
+    let last_run = spec.runs.len();
+    let mut by_run: Vec<(usize, Vec<PlacedGlyph>)> = Vec::new();
     let mut push = |run: Option<usize>, glyph: PlacedGlyph| {
-        let at = run.map_or(0, |i| i + 1).min(by_run.len() - 1);
-        by_run[at].push(glyph);
+        let at = run.map_or(0, |i| i + 1).min(last_run);
+        match by_run.last_mut() {
+            Some((was, glyphs)) if *was == at => glyphs.push(glyph),
+            _ => by_run.push((at, vec![glyph])),
+        }
     };
     if spec.along.is_some() {
         let (along, line) = along_glyphs(spec, 1.0);
@@ -2671,10 +2835,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
     }
 
     let mut runs = Vec::new();
-    for (at, glyphs) in by_run.into_iter().enumerate() {
-        if glyphs.is_empty() {
-            continue;
-        }
+    for (at, glyphs) in by_run {
         let which = (at > 0).then(|| &spec.runs[at - 1]);
         let styling = spec.styling_under(which);
         let fonts = fonts_for(&styling);
@@ -5065,6 +5226,38 @@ mod tests {
         out
     }
 
+    /// Letters coloured one by one still kern with their neighbours: a
+    /// colour moves no letter, so the face is asked about the pairs
+    /// across where the runs meet. Shaped run by run, "AVATAR" with every
+    /// other letter red was a twentieth wider than plain, and a block
+    /// just wide enough for it wrapped once coloured.
+    #[test]
+    fn coloured_letters_keep_their_kerning() {
+        let plain = spec("AVATAR WAVE Today", 60.0);
+        let mut striped = plain.clone();
+        striped.runs = (0..plain.text.len())
+            .step_by(2)
+            .map(|i| {
+                let mut run = chitrakar_doc::StyleRun::over(i, i + 1);
+                run.fill = Some(RED);
+                run
+            })
+            .collect();
+        let width = |s: &TextSpec| shape_line(&s.text, 0, s, 1.0).1;
+        let (was, now) = (width(&plain), width(&striped));
+        assert!((was - now).abs() < 0.01, "plain {was}, coloured {now}");
+        // And each letter is still drawn in its own colour.
+        let (glyphs, _) = shape_line(&striped.text, 0, &striped, 1.0);
+        let reds = glyphs.iter().filter(|g| g.run.is_some()).count();
+        assert_eq!(reds, 9, "every other of seventeen letters");
+        // A rise or another size still sets a run apart.
+        let mut raised = plain.clone();
+        let mut run = chitrakar_doc::StyleRun::over(1, 2);
+        run.size = Some(30.0);
+        raised.runs = vec![run];
+        assert!(width(&raised) < was - 5.0, "a smaller V is narrower");
+    }
+
     /// A run set at its own size: its letters drawn at that size, the
     /// words after it pushed along by the wider advances, the line as
     /// tall as its largest run and every letter on it on one baseline —
@@ -5129,13 +5322,16 @@ mod tests {
                 .find(|&y| (x0..x1).any(|x| r.sample(x, y) > 0.3))
                 .unwrap_or(r.height)
         };
-        let split = (b
-            .runs
-            .iter()
-            .flat_map(|r| r.glyphs.iter())
-            .nth(3)
-            .unwrap()
-            .x) as u32;
+        let x_of = |text: &str| {
+            b.runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter())
+                .find(|g| g.text == text)
+                .unwrap()
+                .x as u32
+        };
+        // Everything up to the small "r" against what follows it.
+        let split = x_of("r");
         assert!(
             ink_top(0, split) + 8 < ink_top(split + 4, r.width),
             "the big letters reach higher: {} against {}",
@@ -5297,8 +5493,9 @@ mod tests {
         );
     }
 
-    /// What an exporter is handed: one stretch per run, each with the
-    /// face and colour it is set in, and every glyph accounted for once.
+    /// What an exporter is handed: one stretch per stretch of letters set
+    /// one way, in the order they are read, each with the face and colour
+    /// it is set in, and every glyph accounted for once.
     #[test]
     fn placed_hands_over_one_stretch_per_run() {
         let plain = spec("abcdef", 20.0);
@@ -5306,7 +5503,17 @@ mod tests {
 
         let split = coloured(&plain, 2, 4);
         let out = placed(&split);
-        assert_eq!(out.runs.len(), 2, "the block's letters and the run's");
+        assert_eq!(
+            out.runs.len(),
+            3,
+            "the letters before the run, the run's, and those after"
+        );
+        let read: String = out
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| g.text.as_str()))
+            .collect();
+        assert_eq!(read, "abcdef", "in the order they are read");
         let total: usize = out.runs.iter().map(|r| r.glyphs.len()).sum();
         assert_eq!(total, 6, "every letter placed once");
         let reds: Vec<_> = out.runs.iter().filter(|r| r.fill == RED).collect();
@@ -5788,6 +5995,117 @@ mod composite_bombs {
     fn a_face_past_the_most_is_not_added() {
         let said = super::register_font("Huge", vec![0; super::FACE_MOST + 1]).unwrap_err();
         assert!(said.contains("past the"), "{said}");
+    }
+
+    /// A face's characters are read from its map by ranges where the map
+    /// is made of ranges, not code by code: a range said to run to the
+    /// end of the codes kept a PDF export of a 2 KB face going for
+    /// minutes. Read so, the map says what it always said.
+    #[test]
+    fn a_character_map_of_ranges_is_read_as_far_as_there_are_glyphs() {
+        let pairs = |bytes: &'static [u8]| {
+            let fonts = parse(bytes).unwrap();
+            let rank = |c: char| (is_presentation_form(c), c);
+            let mut out = std::collections::HashMap::new();
+            each_char_glyph(&fonts, |g, c| {
+                out.entry(g)
+                    .and_modify(|was: &mut char| {
+                        if rank(c) < rank(*was) {
+                            *was = c;
+                        }
+                    })
+                    .or_insert(c);
+            });
+            (out, fonts)
+        };
+        let (ours, fonts) = pairs(FONT_BYTES);
+        let mut theirs = std::collections::HashMap::new();
+        let rank = |c: char| (is_presentation_form(c), c);
+        for (g, c) in fonts.font.codepoint_ids() {
+            theirs
+                .entry(g.0)
+                .and_modify(|was: &mut char| {
+                    if rank(c) < rank(*was) {
+                        *was = c;
+                    }
+                })
+                .or_insert(c);
+        }
+        let mut differ: Vec<_> = theirs
+            .iter()
+            .filter(|(g, c)| ours.get(g) != Some(c))
+            .map(|(g, c)| (*g, *c, ours.get(g).copied()))
+            .collect();
+        differ.sort();
+        assert!(
+            differ.is_empty() && ours.len() == theirs.len(),
+            "the bundled face's map, read either way: {} against {}, {:?}",
+            ours.len(),
+            theirs.len(),
+            &differ[..differ.len().min(12)]
+        );
+        // Every range of the face's long map stretched to the last code.
+        let mut b = FONT_BYTES.to_vec();
+        let be16 = |b: &[u8], at: usize| u16::from_be_bytes([b[at], b[at + 1]]) as usize;
+        let be32 = |b: &[u8], at: usize| {
+            u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+        };
+        let cmap = (0..be16(&b, 4))
+            .map(|i| 12 + i * 16)
+            .find(|at| &b[*at..*at + 4] == b"cmap")
+            .map(|at| be32(&b, at + 8))
+            .unwrap();
+        let mut stretched = 0;
+        for r in 0..be16(&b, cmap + 2) {
+            let sub = cmap + be32(&b, cmap + 4 + r * 8 + 4);
+            if be16(&b, sub) == 12 {
+                for i in 0..be32(&b, sub + 12) {
+                    let end = sub + 16 + i * 12 + 4;
+                    b[end..end + 4].copy_from_slice(&0xFFFF_FF00u32.to_be_bytes());
+                    stretched += 1;
+                }
+            }
+        }
+        assert!(stretched > 100, "{stretched} ranges");
+        let started = std::time::Instant::now();
+        let (stretched_map, _) = pairs(Box::leak(b.into_boxed_slice()));
+        assert!(
+            started.elapsed().as_secs_f32() < 5.0,
+            "read in {:?}",
+            started.elapsed()
+        );
+        let a = fonts.font.glyph_id('A').0;
+        assert_eq!(stretched_map.get(&a), Some(&'A'));
+    }
+
+    /// A face whose lines have no height is refused: every letter is
+    /// sized by that height, and taken, it sized them at infinity.
+    #[test]
+    fn a_face_with_lines_of_no_height_is_refused() {
+        let mut b = FONT_BYTES.to_vec();
+        let be16 = |b: &[u8], at: usize| u16::from_be_bytes([b[at], b[at + 1]]) as usize;
+        let be32 = |b: &[u8], at: usize| {
+            u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+        };
+        let table = |b: &[u8], tag: &[u8]| {
+            (0..be16(b, 4))
+                .map(|i| 12 + i * 16)
+                .find(|at| &b[*at..*at + 4] == tag)
+                .map(|at| be32(b, at + 8))
+                .unwrap()
+        };
+        // The line's ascent and descent, as the horizontal header and as
+        // OS/2's typographic and Windows figures say them.
+        let (hhea, os2) = (table(&b, b"hhea"), table(&b, b"OS/2"));
+        for at in [hhea + 4, hhea + 6, os2 + 68, os2 + 70, os2 + 74, os2 + 76] {
+            b[at..at + 2].copy_from_slice(&[0, 0]);
+        }
+        assert!(
+            FontRef::try_from_slice(&b).unwrap().height_unscaled() == 0.0,
+            "the face says no height"
+        );
+        let said = super::register_font("Flat", b).unwrap_err();
+        assert!(said.contains("no height"), "{said}");
     }
 
     /// The bundled face with glyphs `from..=to` each rewritten as a
