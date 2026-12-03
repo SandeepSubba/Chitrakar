@@ -1909,12 +1909,25 @@ impl Page {
                                 // outlines in the line's own colour,
                                 // which keeps them vector rather than a
                                 // picture of themselves.
-                                for piece in marker_outlines(shape, stroke) {
-                                    let _ = writeln!(
-                                        self.content,
-                                        "{}\n{piece}f",
-                                        self.color_op(&stroke.color, false)?
-                                    );
+                                // Filled at the line's own see-through,
+                                // not the fill's: under the shape's state a
+                                // translucent line's heads came out solid.
+                                let pieces = marker_outlines(shape, stroke);
+                                if !pieces.is_empty() {
+                                    let a = opacity * stroke.color.alpha();
+                                    let gs = self.gstate(a, a, blend);
+                                    let _ = writeln!(self.content, "q");
+                                    if let Some(gs) = gs {
+                                        let _ = writeln!(self.content, "/{gs} gs");
+                                    }
+                                    for piece in pieces {
+                                        let _ = writeln!(
+                                            self.content,
+                                            "{}\n{piece}f",
+                                            self.color_op(&stroke.color, false)?
+                                        );
+                                    }
+                                    let _ = writeln!(self.content, "Q");
                                 }
                             }
                         }

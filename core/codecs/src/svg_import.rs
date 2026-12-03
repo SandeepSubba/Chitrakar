@@ -4337,6 +4337,32 @@ fn shapes_painted(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Vec<No
         return Vec::new();
     }
     let edge = as_even_odd(path, rings.clone());
+    // A stroked path of several pieces, some of them open (an icon's two
+    // chevrons, a plus of two strokes): a path here closes every piece
+    // after its first, so each one is a line of its own, with its own
+    // ends — kept as one, a chevron came in a triangle and a plus's
+    // second stroke lost its round caps. What it fills is filled as one.
+    if path.stroke().is_some() && rings.len() > 1 && rings.iter().any(|r| !r.closed) {
+        let mut out = Vec::new();
+        if path.fill().is_some() {
+            if let Some(mut fill) = shape_of(path, edge, t, opacity) {
+                if let NodeKind::Vector { stroke, .. } = &mut fill.kind {
+                    *stroke = None;
+                }
+                out.push(fill);
+            }
+        }
+        for ring in rings {
+            if let Some(mut line) = shape_of(path, vec![ring], t, opacity) {
+                if let NodeKind::Vector { fill, gradient, .. } = &mut line.kind {
+                    *fill = None;
+                    *gradient = None;
+                }
+                out.push(line);
+            }
+        }
+        return out;
+    }
     let corrected =
         edge.len() != rings.len() || edge.iter().zip(&rings).any(|(a, b)| a.points != b.points);
     if !corrected || path.stroke().is_none() || path.fill().is_none() {
@@ -7492,6 +7518,30 @@ mod tests {
     /// file is asked: wrapped as one, groups a thousand deep crashed the
     /// tab and a slow style rule held the engine forty seconds. Left out
     /// and said; the file around it still comes in.
+    /// A stroked path of several open pieces comes in as open lines, each
+    /// with its own ends: every piece after the first came in closed, and
+    /// an icon's second chevron was a triangle.
+    #[test]
+    fn a_path_of_open_pieces_comes_in_as_open_lines() {
+        let svg = br#"<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><path d='M10 10 L30 30 L10 50 M30 10 L50 30 L30 50' fill='none' stroke='black' stroke-width='4' stroke-linecap='round'/></svg>"#;
+        let got = import_svg(svg).expect("it comes in");
+        let open: Vec<bool> = got
+            .shapes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Vector {
+                    shape:
+                        VectorShape::Path {
+                            closed, subpaths, ..
+                        },
+                    ..
+                } => Some(!closed && subpaths.is_empty()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(open, vec![true, true], "two open lines");
+    }
+
     #[test]
     fn a_drawing_carried_as_a_picture_is_checked_as_a_file() {
         let wrap = |inner: &str| {

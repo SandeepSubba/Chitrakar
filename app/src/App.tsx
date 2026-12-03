@@ -253,6 +253,16 @@ function ShownField({
 /** `next` with the alpha `was` had. A colour well knows only the
  * colour, so recolouring a translucent fill, stroke or stop through one
  * made it opaque: a 40% red picked to green came back a solid green. */
+/** `next` with exactly `was`'s see-through, solid included: a colour
+ * given to several shapes keeps each one's own. */
+function withAlphaOf(next: AuthoredColor, was: AuthoredColor | null | undefined): AuthoredColor {
+  if (!was) return next;
+  const w = flatColor(was);
+  const a = "Srgb" in w ? w.Srgb.a : w.Cmyk.a;
+  if ("Named" in next) return { Named: { ...next.Named, means: withAlphaOf(next.Named.means, was) } };
+  return "Srgb" in next ? { Srgb: { ...next.Srgb, a } } : { Cmyk: { ...next.Cmyk, a } };
+}
+
 function alphaKept(
   next: AuthoredColor,
   was: AuthoredColor | null | undefined,
@@ -3648,6 +3658,11 @@ export function App() {
   const [guides, setGuides] = useState<Guides>({ x: [], y: [] });
   /** The guides the user has placed, read back from the document. */
   const [docGuides, setDocGuides] = useState<DocGuide[]>([]);
+  /** The view and the guides as they are now, for a guide's drag to read
+   * as it goes: read from the press, a zoom in the middle of the drag
+   * left the guide fifty pixels from the pointer. */
+  const guideNow = useRef({ view: { zoom: 1, x: 0, y: 0 }, guides: [] as DocGuide[] });
+  guideNow.current = { view, guides: docGuides };
   const showGuides = prefs.showGuides;
   const setShowGuides = (v: boolean | ((was: boolean) => boolean)) =>
     setPrefs({ showGuides: typeof v === "function" ? v(prefs.showGuides) : v });
@@ -6700,10 +6715,11 @@ export function App() {
     // hidden it went down unseen and unfelt.
     if (!showGuides) setShowGuides(true);
     const rect = host.getBoundingClientRect();
-    const positionOf = (ev: { clientX: number; clientY: number }) =>
-      vertical
-        ? (ev.clientX - rect.left - view.x) / view.zoom
-        : (ev.clientY - rect.top - view.y) / view.zoom;
+    const positionOf = (ev: { clientX: number; clientY: number }) => {
+      const v = guideNow.current.view;
+      const r = host.getBoundingClientRect();
+      return vertical ? (ev.clientX - r.left - v.x) / v.zoom : (ev.clientY - r.top - v.y) / v.zoom;
+    };
     // Dropping a guide back on a ruler is how one is thrown away, so the
     // gesture has to know where the rulers are.
     const overRuler = (ev: { clientX: number; clientY: number }) =>
@@ -6735,7 +6751,7 @@ export function App() {
       const at = Math.round(positionOf(ev) * 100) / 100;
       const limit = vertical ? docSizeRef.current[0] : docSizeRef.current[1];
       const keep = !overRuler(ev) && at >= 0 && at <= limit;
-      const next = docGuides.filter((_, i) => i !== index);
+      const next = guideNow.current.guides.filter((_, i) => i !== index);
       if (keep) {
         next.push(vertical ? { Vertical: at } : { Horizontal: at });
       } else if (index === null) {
@@ -6833,7 +6849,7 @@ export function App() {
   /** A brush stroke in flight: the engine holds the stroke itself, this
    * only remembers that one is being drawn and how thick the last sample
    * was, so the width eases rather than jumping sample to sample. */
-  const paintingRef = useRef<{ width: number; at: number } | null>(null);
+  const paintingRef = useRef<{ width: number; at: number; run?: number } | null>(null);
   /** The stroke in hand had to make what it lands on — a paint or clone
    * layer, or a mask to rub into — which is a step of its own: when the
    * stroke is kept the two are folded into one (one Undo takes the stroke
@@ -8200,18 +8216,22 @@ export function App() {
     if (painting && session) {
       for (const sample of samplesOf(e)) {
         const [px, py] = docPoint(sample);
-        // Each sample at its own time, so a mouse's speed reads the same
-        // however many arrive together.
         const now = sample.timeStamp || performance.now();
         // The same reading the vector brush takes: a pen's real pressure,
-        // and a mouse's speed standing in for it.
+        // and a mouse's speed standing in for it — read over at least a
+        // few milliseconds, the way across them gathered first: a reading
+        // a sample, a mouse sampled eight thousand times a second had its
+        // time held to a millisecond, read slow, and painted twice as wide.
         const step = Math.hypot(px - lastPaint.current[0], py - lastPaint.current[1]);
-        const want =
-          sample.pointerType === "pen" && sample.pressure > 0
-            ? 0.25 + sample.pressure * 0.75
-            : speedWidth((step * view.zoom) / Math.max(1, now - painting.at));
-        painting.width += (want - painting.width) * 0.35;
-        painting.at = now;
+        painting.run = (painting.run ?? 0) + step;
+        const pen = sample.pointerType === "pen" && sample.pressure > 0;
+        const spent = now - painting.at;
+        if (pen || spent >= 4) {
+          const want = pen ? 0.25 + sample.pressure * 0.75 : speedWidth((painting.run * view.zoom) / spent);
+          painting.width += (want - painting.width) * 0.35;
+          painting.at = now;
+          painting.run = 0;
+        }
         lastPaint.current = [px, py];
         try {
           session.paint_extend(px, py, (paintSize / 2) * painting.width);
@@ -11276,12 +11296,11 @@ export function App() {
       return;
     }
     const [w, h] = [Math.max(1, box[2] - box[0]), Math.max(1, box[3] - box[1])];
+    // Held to the view's own limits: held to 5%, a region wider than the
+    // window at that zoom ran off both sides of it.
     const zoom = Math.min(
-      8,
-      Math.max(
-        0.05,
-        Math.min(host.clientWidth / w, host.clientHeight / h) * 0.8,
-      ),
+      MAX_ZOOM,
+      Math.max(MIN_ZOOM, Math.min(host.clientWidth / w, host.clientHeight / h) * 0.8),
     );
     setView({
       zoom,
@@ -12480,10 +12499,12 @@ export function App() {
         // given a fill, it kept its colour and filled solid where it was
         // closed, and a line could never follow a palette entry.
         const v = kind.Vector;
+        // Each shape keeps its own see-through, as the panel's wells keep
+        // it: a palette colour made every half see-through shape solid.
         if (!v.fill && !v.gradient && v.stroke) {
-          return [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: colour } } } } }];
+          return [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: withAlphaOf(colour, v.stroke.color) } } } } }];
         }
-        return [{ SetKind: { id, kind: { Vector: { ...v, fill: colour, gradient: null } } } }];
+        return [{ SetKind: { id, kind: { Vector: { ...v, fill: withAlphaOf(colour, v.fill), gradient: null } } } }];
       }
       if ("Text" in kind) {
         // Part of one block picked: that part takes it, as the panel's
@@ -12922,12 +12943,7 @@ export function App() {
           const v = k.Vector;
           // The colour, with each shape's own transparency: given the first
           // one's, a shape half see-through came out solid.
-          const own = (next: AuthoredColor, was: AuthoredColor): AuthoredColor => {
-            const w = flatColor(was);
-            const a = "Srgb" in w ? w.Srgb.a : w.Cmyk.a;
-            if ("Named" in next) return { Named: { ...next.Named, means: own(next.Named.means, was) } };
-            return "Srgb" in next ? { Srgb: { ...next.Srgb, a } } : { Cmyk: { ...next.Cmyk, a } };
-          };
+          const own = withAlphaOf;
           if (fill) return v.fill && !v.gradient ? [{ SetKind: { id, kind: { Vector: { ...v, fill: own(b.fill!, v.fill) } } } }] : [];
           return v.stroke
             ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]

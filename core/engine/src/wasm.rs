@@ -185,7 +185,7 @@ impl WasmSession {
         self.inner
             .document()
             .resource(id)
-            .map(|r| r.rgba8.clone())
+            .map(|r| r.rgba8.to_vec())
             .unwrap_or_default()
     }
 

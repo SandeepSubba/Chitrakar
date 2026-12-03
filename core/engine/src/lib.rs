@@ -6629,7 +6629,37 @@ impl Session {
         if let (Some(w), Some((_, w2))) = (ws.as_mut(), widths.as_ref()) {
             w.extend_from_slice(&w2[skip..]);
         }
-        let (kind, transform) = self.path_rewritten(a, path(pts, hs, false), ws)?;
+        let (mut kind, transform) = self.path_rewritten(a, path(pts, hs, false), ws)?;
+        // The ends' markers go with the ends: the joined path begins where
+        // the first did (turned, its end) and ends where the second does.
+        // Kept as the first one had them, an arrow on the second's far end
+        // was lost, and one on a turned first pointed back the other way.
+        let markers = |id: NodeId| match &self.doc.node(id).map(|n| &n.kind) {
+            Ok(NodeKind::Vector {
+                stroke: Some(s), ..
+            }) => Some((s.start_marker, s.end_marker)),
+            _ => None,
+        };
+        if let (
+            NodeKind::Vector {
+                stroke: Some(st), ..
+            },
+            Some(ma),
+            mb,
+        ) = (&mut kind, markers(a), markers(b))
+        {
+            st.start_marker = if turn_a { ma.1 } else { ma.0 };
+            st.end_marker = match mb {
+                Some(mb) => {
+                    if turn_b {
+                        mb.0
+                    } else {
+                        mb.1
+                    }
+                }
+                None => chitrakar_doc::Marker::None,
+            };
+        }
         self.apply_labeled(
             Command::Batch(vec![
                 Command::SetKind {
@@ -11324,23 +11354,21 @@ impl Session {
                 })
                 .max(pad)
                 .min(PAST_THE_WINDOW);
-                // Less than the page: one layer on its own, or the
-                // picture under the work. Neither has a filter stack
-                // left under it to reach across, so neither wants the
-                // padded region a filter makes necessary.
-                if self.showing != chitrakar_render::Showing::Everything {
+                // Less than the page — one layer on its own, or the
+                // picture under the work — is drawn with the same room
+                // past the window as the page: a feathered mask, or a
+                // filter in a group shown alone, reads past the window's
+                // edge there as much, and drawn to the edge alone it came
+                // out solid or cut by where the window sat.
+                let showing = self.showing;
+                let everything = showing == chitrakar_render::Showing::Everything;
+                if past == 0 {
                     let cache = self.cache.as_mut().unwrap();
-                    chitrakar_render::render_showing_at(
-                        &self.doc,
-                        cache,
-                        clip,
-                        view,
-                        self.showing,
-                    )?;
-                    self.pixels_recomputed += clip.area();
-                } else if past == 0 {
-                    let cache = self.cache.as_mut().unwrap();
-                    chitrakar_render::render_region_at(&self.doc, cache, clip, view)?;
+                    if everything {
+                        chitrakar_render::render_region_at(&self.doc, cache, clip, view)?;
+                    } else {
+                        chitrakar_render::render_showing_at(&self.doc, cache, clip, view, showing)?;
+                    }
                     self.pixels_recomputed += clip.area();
                 } else {
                     // A scratch surface the window's size and `past` more
@@ -11371,7 +11399,13 @@ impl Session {
                         x1: clip.x1 + past,
                         y1: clip.y1 + past,
                     });
-                    chitrakar_render::render_region_at(&self.doc, scratch, compute, shifted)?;
+                    if everything {
+                        chitrakar_render::render_region_at(&self.doc, scratch, compute, shifted)?;
+                    } else {
+                        chitrakar_render::render_showing_at(
+                            &self.doc, scratch, compute, shifted, showing,
+                        )?;
+                    }
                     let cache = self.cache.as_mut().unwrap();
                     for y in clip.y0..clip.y1 {
                         let from = (((y + past) * sw + clip.x0 + past) as usize)
@@ -16025,6 +16059,139 @@ mod tests {
     /// joined path kept the first one's smoothing for both, so a smooth
     /// stroke joined to a straight line came out faceted, or the line's
     /// corners came out waves.
+    /// A translucent line's markers are written as see-through as the
+    /// line, in SVG and in PDF: a marker does not take the line's own
+    /// opacity, and the heads came out solid on a faint line.
+    #[test]
+    fn a_translucent_lines_markers_export_as_see_through_as_it() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut n = Node::vector(
+            "line",
+            VectorShape::Path {
+                points: vec![[20.0, 50.0], [180.0, 50.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 1.0,
+                    a: 0.5,
+                },
+                width: 4.0,
+                widths: Vec::new(),
+                cap: chitrakar_doc::StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                align: None,
+                start_marker: chitrakar_doc::Marker::Arrow,
+                end_marker: chitrakar_doc::Marker::None,
+            });
+        }
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(n),
+        })
+        .unwrap();
+        let svg = s.export_svg().unwrap();
+        let marker = svg.split("<marker").nth(1).expect("a marker");
+        assert!(marker.contains(r#"fill-opacity="0.5""#), "{marker}");
+    }
+
+    /// Joined, each end keeps its own marker: an arrow on the second
+    /// line's far end stays there, pointing on, and one on a first line
+    /// that is turned to meet the second moves with its end.
+    #[test]
+    fn joined_paths_keep_each_ends_marker() {
+        let line =
+            |points: Vec<[f32; 2]>, start: chitrakar_doc::Marker, end: chitrakar_doc::Marker| {
+                let mut n = Node::vector(
+                    "line",
+                    VectorShape::Path {
+                        points,
+                        closed: false,
+                        smooth: false,
+                        handles: Vec::new(),
+                        subpaths: Vec::new(),
+                    },
+                );
+                if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+                    *fill = None;
+                    *stroke = Some(chitrakar_doc::Stroke {
+                        color: chitrakar_color::AuthoredColor::Srgb {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                        width: 3.0,
+                        widths: Vec::new(),
+                        cap: chitrakar_doc::StrokeCap::Butt,
+                        join: chitrakar_doc::StrokeJoin::Miter,
+                        dash: Vec::new(),
+                        dash_offset: 0.0,
+                        align: None,
+                        start_marker: start,
+                        end_marker: end,
+                    });
+                }
+                Box::new(n)
+            };
+        use chitrakar_doc::Marker::{Arrow, None as No};
+        // (first's points, its markers, second's points, its markers,
+        // the joined path's markers)
+        let cases = [
+            (
+                vec![[100.0, 100.0], [300.0, 100.0]],
+                (No, No),
+                vec![[300.0, 100.0], [300.0, 300.0]],
+                (No, Arrow),
+                (No, Arrow),
+            ),
+            (
+                vec![[300.0, 100.0], [100.0, 100.0]],
+                (No, Arrow),
+                vec![[300.0, 100.0], [300.0, 300.0]],
+                (No, No),
+                (Arrow, No),
+            ),
+        ];
+        for (pa, (sa, ea), pb, (sb, eb), want) in cases {
+            let mut s = Session::new(400, 400, ColorMode::Rgb);
+            let root = s.document().root();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: line(pa, sa, ea),
+            })
+            .unwrap();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 1,
+                node: line(pb, sb, eb),
+            })
+            .unwrap();
+            let ids = s.document().children_of(root).unwrap().to_vec();
+            let one = s.join_paths(ids[0], ids[1]).unwrap();
+            let NodeKind::Vector {
+                stroke: Some(st), ..
+            } = &s.document().node(one).unwrap().kind
+            else {
+                panic!("a stroked path");
+            };
+            assert_eq!((st.start_marker, st.end_marker), want);
+        }
+    }
+
     #[test]
     fn a_smooth_path_and_a_straight_one_join_as_they_were() {
         let line = |points: Vec<[f32; 2]>, smooth: bool| {
@@ -19848,6 +20015,51 @@ mod tests {
                 "pixel {i}: {p:?} after moving, {q:?} looked at fresh"
             );
         }
+    }
+
+    /// Before adjustments and a layer shown alone are drawn with the
+    /// room past the window the page has: a feathered mask at the
+    /// window's edge came out nearly solid there, by where the window sat.
+    #[test]
+    fn the_view_before_adjustments_is_drawn_with_room_past_the_window() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let id = add_rect(&mut s, "r", 300.0, 200.0);
+        s.apply(Command::SetTransform {
+            id,
+            transform: Transform::translation(50.0, 50.0),
+        })
+        .unwrap();
+        s.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: chitrakar_doc::VectorShape::Ellipse {
+                        rx: 150.0,
+                        ry: 100.0,
+                    },
+                    transform: Transform::translation(200.0, 150.0),
+                },
+                invert: false,
+                feather: 40.0,
+            })),
+        })
+        .unwrap();
+        // Document x 60 at the window's left edge, at 800%, and panned
+        // on from there, so the frame is drawn in strips.
+        let frame = |s: &mut Session| {
+            for x in [-480.0, -440.0, -400.0, -360.0] {
+                s.set_viewport(8.0, x, -1200.0, 200, 100);
+                s.render_cached().unwrap();
+            }
+            s.render_cached().unwrap().0.to_srgb8()
+        };
+        let page = frame(&mut s);
+        assert!(s.set_untouched(true));
+        let before = frame(&mut s);
+        assert!(page == before, "nothing to take away: the same picture");
+        assert!(s.set_untouched(false));
+        assert!(s.set_solo(Some(id)));
+        assert!(page == frame(&mut s), "and the layer alone is the page");
     }
 
     #[test]

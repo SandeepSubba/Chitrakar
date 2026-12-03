@@ -421,10 +421,23 @@ fn settle_color(
     let Some(says) = palette.get(name.as_str()) else {
         return false;
     };
-    if **means == *says {
+    // The entry's colour, and where the entry is solid, the use's own
+    // see-through: a palette colour given to shapes half see-through made
+    // every one of them solid, the moment it settled. An entry that is
+    // see-through itself says so for everything that reaches for it.
+    let mut now = says.flat().clone();
+    if now.alpha() >= 1.0 {
+        let keep = means.alpha();
+        if let chitrakar_color::AuthoredColor::Srgb { a, .. }
+        | chitrakar_color::AuthoredColor::Cmyk { a, .. } = &mut now
+        {
+            *a = keep;
+        }
+    }
+    if **means == now {
         return false;
     }
-    **means = says.clone();
+    **means = now;
     true
 }
 
@@ -570,8 +583,11 @@ pub struct KeptStyle {
 pub struct Resource {
     pub width: u32,
     pub height: u32,
+    /// Shared, not copied, by a copy of the document: the engine works
+    /// some steps out on a scratch copy of it, and with the pictures
+    /// copied too, a few dozen large photographs ran it out of memory.
     #[serde(skip)]
-    pub rgba8: Vec<u8>,
+    pub rgba8: std::sync::Arc<Vec<u8>>,
     /// How the photograph these pixels are was taken, where the file
     /// they came from said: what a JPEG exported from it carries again
     /// as its EXIF. Written when the picture is added, like its pixels.
@@ -707,7 +723,7 @@ impl Document {
         self.resources.entry(id.clone()).or_insert(Resource {
             width,
             height,
-            rgba8,
+            rgba8: std::sync::Arc::new(rgba8),
             capture: None,
         });
         id
@@ -826,7 +842,7 @@ impl Document {
             // release build is worse: the product wraps, and a handful
             // of bytes can be accepted for an enormous picture.
             Some(r) if rgba8.len() as u64 == r.width as u64 * r.height as u64 * 4 => {
-                r.rgba8 = rgba8;
+                r.rgba8 = std::sync::Arc::new(rgba8);
                 true
             }
             _ => false,
@@ -4420,7 +4436,7 @@ mod tests {
         // … and the container layer restores them, validating the length.
         assert!(!restored.restore_resource_bytes(&id1, vec![1u8; 3]));
         assert!(restored.restore_resource_bytes(&id1, bytes.clone()));
-        assert_eq!(restored.resource(&id1).unwrap().rgba8, bytes);
+        assert_eq!(*restored.resource(&id1).unwrap().rgba8, bytes);
     }
 
     #[test]
@@ -4487,6 +4503,36 @@ mod tests {
     /// carrying its own copy of the same colour, does not follow — which
     /// is the difference between the two, and the reason the reference is
     /// worth having.
+    /// A use of a solid palette colour keeps its own see-through as the
+    /// palette settles it: a colour given to half see-through shapes made
+    /// each one solid the moment it settled.
+    #[test]
+    fn a_named_colour_keeps_its_own_see_through_under_a_solid_entry() {
+        let red = |a: f32| chitrakar_color::AuthoredColor::Srgb {
+            r: 0.9,
+            g: 0.1,
+            b: 0.1,
+            a,
+        };
+        let mut palette = HashMap::new();
+        palette.insert("ink".to_string(), red(1.0));
+        let mut used = chitrakar_color::AuthoredColor::Named {
+            name: "ink".into(),
+            means: Box::new(chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            }),
+        };
+        assert!(settle_color(&palette, &mut used));
+        assert_eq!(used.flat(), &red(0.5));
+        // A see-through entry says so for every use.
+        palette.insert("ink".to_string(), red(0.25));
+        assert!(settle_color(&palette, &mut used));
+        assert_eq!(used.flat(), &red(0.25));
+    }
+
     #[test]
     fn a_colour_that_stands_for_a_swatch_follows_the_palette() {
         let f = fixture::everything();

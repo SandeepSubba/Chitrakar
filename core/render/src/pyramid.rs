@@ -369,7 +369,7 @@ mod tests {
         Resource {
             width: w,
             height: h,
-            rgba8,
+            rgba8: rgba8.into(),
             capture: None,
         }
     }

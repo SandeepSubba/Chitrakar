@@ -739,9 +739,79 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                 }
                 plain.start_marker = Marker::None;
                 plain.end_marker = Marker::None;
-                let pad = stroke_pad(shape, &plain) * max_scale(t);
-                if let Bounds::Rect(x0, y0, x1, y1) = bounds {
-                    bounds = Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+                // An open line with flat or square ends reaches only as far
+                // as the band it lays down: half a width to either side of
+                // each piece, and past its ends only as far as a square
+                // end goes. Padded half a width every way, a butt-ended
+                // line of 200 was said to be 210 long, and aligned five
+                // pixels off its ink.
+                let band = match flat.as_ref() {
+                    VectorShape::Path {
+                        points,
+                        closed: false,
+                        subpaths,
+                        ..
+                    } if subpaths.is_empty()
+                        && points.len() >= 2
+                        && stroke.widths.is_empty()
+                        && matches!(
+                            stroke.cap,
+                            chitrakar_doc::StrokeCap::Butt | chitrakar_doc::StrokeCap::Square
+                        )
+                        && stroke_align(shape, stroke) == StrokeAlign::Centre =>
+                    {
+                        let hw = stroke.width / 2.0;
+                        let reach = if stroke.cap == chitrakar_doc::StrokeCap::Square {
+                            hw
+                        } else {
+                            0.0
+                        };
+                        let last = points.len() - 2;
+                        let mut b = Bounds::None;
+                        let mut put = |x: f32, y: f32| {
+                            let (px, py) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
+                            b = b.union(Bounds::Rect(px, py, px, py));
+                        };
+                        for (i, w) in points.windows(2).enumerate() {
+                            let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                            let len = (dx * dx + dy * dy).sqrt();
+                            if len <= 0.0 {
+                                continue;
+                            }
+                            let (ux, uy) = (dx / len, dy / len);
+                            let (nx, ny) = (-uy * hw, ux * hw);
+                            let back = if i == 0 { reach } else { 0.0 };
+                            let on = if i == last { reach } else { 0.0 };
+                            let a = [w[0][0] - ux * back, w[0][1] - uy * back];
+                            let c = [w[1][0] + ux * on, w[1][1] + uy * on];
+                            for p in [a, c] {
+                                put(p[0] + nx, p[1] + ny);
+                                put(p[0] - nx, p[1] - ny);
+                            }
+                        }
+                        // A round corner is a disc about its point.
+                        if stroke.join == chitrakar_doc::StrokeJoin::Round {
+                            let (hx, hy) = (
+                                ((t.a * hw).powi(2) + (t.c * hw).powi(2)).sqrt(),
+                                ((t.b * hw).powi(2) + (t.d * hw).powi(2)).sqrt(),
+                            );
+                            for p in &points[1..points.len() - 1] {
+                                let (px, py) =
+                                    (t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f);
+                                b = b.union(Bounds::Rect(px - hx, py - hy, px + hx, py + hy));
+                            }
+                        }
+                        Some(b)
+                    }
+                    _ => None,
+                };
+                if let Some(Bounds::Rect(x0, y0, x1, y1)) = band {
+                    bounds = Bounds::Rect(x0, y0, x1, y1);
+                } else {
+                    let pad = stroke_pad(shape, &plain) * max_scale(t);
+                    if let Bounds::Rect(x0, y0, x1, y1) = bounds {
+                        bounds = Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+                    }
                 }
                 if mitred {
                     for [x, y] in miter_tips(flat.as_ref(), shape, stroke) {
@@ -27891,6 +27961,65 @@ mod tests {
         assert!(((y1 - y0) - h).abs() < 0.01, "{} against {h}", y1 - y0);
     }
 
+    /// A butt-ended line's box stops at its ends and reaches half a width
+    /// to either side; a square end reaches half a width past its point,
+    /// and turned, the box is round its band: padded half a width every
+    /// way, a line of 200 was said to be 210 long.
+    #[test]
+    fn a_flat_ended_lines_box_is_its_band() {
+        for (cap, past) in [(StrokeCap::Butt, 0.0f32), (StrokeCap::Square, 5.0)] {
+            let mut doc = Document::new(600, 400, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = Node::vector(
+                "Line",
+                VectorShape::Path {
+                    points: vec![[200.0, 100.0], [400.0, 100.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 10.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap,
+                    join: chitrakar_doc::StrokeJoin::Round,
+                    start_marker: Marker::None,
+                    end_marker: Marker::None,
+                    align: None,
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let id = doc.children_of(root).unwrap()[0];
+            let Bounds::Rect(x0, y0, x1, y1) = node_visual_bounds(&doc, id).unwrap() else {
+                panic!("a box")
+            };
+            for (got, want) in [
+                (x0, 200.0 - past),
+                (x1, 400.0 + past),
+                (y0, 95.0),
+                (y1, 105.0),
+            ] {
+                assert!((got - want).abs() < 0.01, "{cap:?}: {x0} {y0} {x1} {y1}");
+            }
+            // The pixels agree: no ink left of where the box begins.
+            let s = render(&doc).unwrap();
+            assert!(s.get((x0 - 1.0) as u32, 100).a < 0.05, "{cap:?}");
+            assert!(s.get((x0 + 1.0) as u32, 100).a > 0.9, "{cap:?}");
+        }
+    }
+
     /// A line's box with a head on it reaches where the head is drawn —
     /// its tip on the last point, its wings either side — not three
     /// widths past every side.
@@ -27934,8 +28063,11 @@ mod tests {
             panic!("a box")
         };
         let wing = 6.0 * chitrakar_doc::MARKER_REACH;
-        assert!(x1 <= 150.0 + 3.01, "the tip is on the last point: {x1}");
-        assert!(x0 >= -3.01, "and the tail has no head: {x0}");
+        assert!(x1 <= 150.0 + 0.01, "the tip is on the last point: {x1}");
+        assert!(
+            x0 >= -0.01,
+            "and the butt-ended tail stops at its point: {x0}"
+        );
         assert!(
             (y0 + wing).abs() < 0.01 && (y1 - wing).abs() < 0.01,
             "{y0} {y1}"

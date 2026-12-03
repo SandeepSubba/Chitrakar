@@ -4089,7 +4089,7 @@ pub fn opaque_page(seed: u64) -> Document {
             if let Some(res) = doc.resource(&r.resource_id) {
                 if res.rgba8.chunks_exact(4).any(|p| p[3] != 255) {
                     let (w, h) = (res.width, res.height);
-                    let mut bytes = res.rgba8.clone();
+                    let mut bytes = res.rgba8.to_vec();
                     for p in bytes.chunks_exact_mut(4) {
                         p[3] = 255;
                     }

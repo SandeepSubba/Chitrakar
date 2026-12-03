@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventieth: the knife and the histogram copying every picture,
+     a palette colour making see-through shapes solid, an icon's open
+     strokes coming in closed, Join paths moving arrowheads, a butt line's
+     box half a width long, Before adjustments wrong at the window's edge.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13164,6 +13168,54 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventieth audit (December 2026).** Its check of round 69: a palette
+  colour given to see-through shapes made every one of them solid, the
+  moment the palette settled it (a use keeps its own see-through under a
+  solid entry, and the palette click gives it); the knife, Turn into a
+  picture and the Levels histogram still copied every picture with the
+  document they work on, and two dozen large photographs stopped the
+  engine (a document's pictures are shared by its copies, not copied);
+  a mouse sampled thousands of times a second painted twice as wide, its
+  speed read over a fraction of a millisecond (read over a few); a layer
+  clipped in a chain was taken for a clipping base by the PSD notes, and
+  said things that were not so (only an unclipped layer is a base).
+  Limits: a batch adding to a copy and then taking the new layer away by
+  its id is refused; the bar's Undo drops unsettled typing and undoes the
+  step before, where Ctrl+Z only drops it; a press anywhere on the
+  History panel drops such typing; keys stay held back if a pen's stroke
+  is cancelled with a palm still down.
+  Its editing pass, diagrams and charts: Join paths moved an arrowhead
+  from the second line's far end to the first's, or lost it (each end
+  keeps its own marker); a butt-ended line's box ran half a width past
+  each end, so aligning, snapping and the panel were out by as much
+  (its box is the band it lays down); a translucent line's arrowheads and
+  dots were written solid in SVG and PDF (as see-through as the line).
+  Limits: Blend shapes refuses two lines; Split at anchor gives both
+  pieces both markers; Space evenly sorts by centres, so a wide box can
+  be moved past its neighbour; SVG bold without a bold face is thinner
+  in a browser; a new text block takes the fill in hand.
+  Its files pass, SVG both ways: a stroked path of several open pieces —
+  an icon's chevrons, a plus of two strokes — came in with every piece
+  after the first closed (each piece a line of its own, its ends its
+  own); writing ten thousand layers of one name as SVG took seconds, the
+  numbering tried from 2 each time (carried on from the last given).
+  Limits: `opacity` on an element with fill and stroke fades each paint,
+  as the page does, so the fill shows through the stroke's inner half; a
+  stroked path of thousands of long crossing segments holds the engine
+  for many seconds, and at hundreds of thousands stops it; the miter
+  limit, `@font-face` weights, a gradient's `fr` and `image-rendering`
+  are not read; a PNG in an SVG with a bad chunk check is refused.
+  Its interface pass, the view: Before adjustments and a layer shown
+  alone were drawn to the window's edge with nothing past it, so a
+  feathered mask came out solid there (drawn with the page's room past
+  the window); a guide dragged while the view was zoomed stayed where
+  the old view put it (read from the view as it is); Zoom to selection
+  stopped at 5% and a large region ran off the window (the view's own
+  limits). Limits: on a page whose sides together pass 32,000 pixels an
+  8-pixel grid is drawn but not snapped to; a pan with the wheel turned
+  mid-drag jumps; the grid draws every line of the page; rulers at 1 dpi
+  in millimetres smear their labels, and at 2400 dpi show one; guides
+  land at fractions of a pixel.
   **A sixty-ninth audit (December 2026).** Its check of round 68: Stroke
   to shape on a copy's own layer, and any drag into or out of a copy,
   still copied the whole document to check the copy's layers, and with

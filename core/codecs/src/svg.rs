@@ -2125,7 +2125,7 @@ fn paint_attrs(
                     r#" stroke="{}" stroke-width="{}"{}"#,
                     color_hex(doc, &stroke.color),
                     stroke.width,
-                    stroke_attrs(doc, stroke, ends, id, defs)
+                    stroke_attrs(doc, stroke, ends, id, defs, fade)
                 );
                 alpha(&mut s, "stroke", fade * stroke.color.alpha());
             }
@@ -2145,7 +2145,7 @@ fn paint_attrs(
             r#" stroke="{}" stroke-width="{}"{}"#,
             color_hex(doc, &stroke.color),
             stroke.width,
-            stroke_attrs(doc, stroke, ends, id, defs)
+            stroke_attrs(doc, stroke, ends, id, defs, fade)
         );
         // A stroke's own alpha: dropped from its colour like a fill's and
         // never written anywhere else, so a translucent stroke went into
@@ -2227,6 +2227,10 @@ fn stroke_attrs(
     ends: bool,
     id: NodeId,
     defs: &mut String,
+    // The layer's own fade, which a marker takes as the line does: a
+    // marker does not take the line's `stroke-opacity`, and a translucent
+    // line's arrowheads came out solid.
+    fade: f32,
 ) -> String {
     let mut s = String::new();
     if !stroke.dash.is_empty() && stroke.dash.iter().any(|d| *d > 0.0) {
@@ -2303,7 +2307,7 @@ fn stroke_attrs(
             concat!(
                 r#"    <marker id="{name}" markerUnits="strokeWidth" markerWidth="{w}""#,
                 r#" markerHeight="{h}" refX="{rx}" refY="{ry}" orient="auto" overflow="visible">"#,
-                "\n      <path d=\"{shape}\" fill=\"{fill}\"/>\n    </marker>\n"
+                "\n      <path d=\"{shape}\" fill=\"{fill}\"{alpha}/>\n    </marker>\n"
             ),
             name = name,
             w = l,
@@ -2315,6 +2319,14 @@ fn stroke_attrs(
             ry = r,
             shape = shape,
             fill = color_hex(doc, &stroke.color),
+            alpha = {
+                let a = (fade * stroke.color.alpha()).clamp(0.0, 1.0);
+                if a < 1.0 {
+                    format!(r#" fill-opacity="{a}""#)
+                } else {
+                    String::new()
+                }
+            },
         );
         let _ = write!(
             s,
@@ -2593,12 +2605,16 @@ thread_local! {
 struct LayerIds {
     taken: std::collections::HashSet<String>,
     given: std::collections::HashMap<(Option<NodeId>, NodeId), String>,
+    /// For each base, the number to try next: tried from 2 each time, ten
+    /// thousand layers called "Path" took seconds to name.
+    next: std::collections::HashMap<String, usize>,
 }
 
 impl LayerIds {
     fn clear(&mut self) {
         self.taken.clear();
         self.given.clear();
+        self.next.clear();
     }
 }
 
@@ -2645,11 +2661,12 @@ fn layer_id(layer: NodeId, name: &str) -> String {
             return id.clone();
         }
         let mut id = base.clone();
-        let mut n = 2;
+        let mut n = ids.next.get(&base).copied().unwrap_or(2);
         while ids.taken.contains(&id) {
             id = format!("{base}_{n}");
             n += 1;
         }
+        ids.next.insert(base.clone(), n);
         ids.taken.insert(id.clone());
         ids.given.insert(key, id.clone());
         id

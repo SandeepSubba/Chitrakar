@@ -957,9 +957,16 @@ fn read_layers(
     // (Photoshop's "bounding section divider"), then what is in it, then
     // the record that names it.
     let mut stack: Vec<Vec<PsdItem>> = vec![Vec::new()];
-    // Whether the record above each is clipped to it: a base.
+    // Whether the record above each is clipped to it: a base, which is a
+    // layer of pixels not clipped itself. A layer clipped in a chain is
+    // not one (what is above it is clipped to the base under it), nor a
+    // group's closing record.
     let bases: Vec<bool> = (0..records.len())
-        .map(|i| records.get(i + 1).is_some_and(|r| r.clipped))
+        .map(|i| {
+            !records[i].clipped
+                && matches!(records[i].section, Section::Pixels)
+                && records.get(i + 1).is_some_and(|r| r.clipped)
+        })
         .collect();
     for (((rec, px), group_mask), base) in
         records.into_iter().zip(pixels).zip(group_masks).zip(bases)
@@ -2104,6 +2111,25 @@ mod tests {
             both.iter().any(|n| n.contains("blends it as one")),
             "{both:?}"
         );
+        // A layer clipped in a chain is no base: nothing is said of it.
+        let mut base = layer("Base", [0, 0, 4, 4], solid(4, 4, [255, 0, 0, 255]));
+        base.blend = *b"norm";
+        let mut mid = layer("Mid", [0, 0, 4, 4], solid(4, 4, [0, 255, 0, 255]));
+        mid.clipped = true;
+        mid.blend = *b"mul ";
+        mid.blocks.push((*b"iOpa", vec![128, 0, 0, 0]));
+        mid.blocks.push((*b"clbl", vec![1, 0, 0, 0]));
+        let mut top = layer("Top", [0, 0, 4, 4], solid(4, 4, [0, 0, 255, 255]));
+        top.clipped = true;
+        let chain = read_psd(&write(
+            4,
+            4,
+            &[base, mid, top],
+            &solid(4, 4, [0, 0, 0, 255]),
+        ))
+        .unwrap()
+        .lost;
+        assert!(!chain.iter().any(|n| n.contains("\"Mid\"")), "{chain:?}");
         let alone = file(None, Some(0));
         assert!(alone.is_empty(), "{alone:?}");
     }

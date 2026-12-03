@@ -3501,7 +3501,7 @@ mod tests {
         let restored = load_chitra(&bytes).unwrap();
         let res = restored.resource(&id).unwrap();
         assert_eq!((res.width, res.height), (2, 2));
-        assert_eq!(res.rgba8, rgba8, "pixel bytes survive the PNG roundtrip");
+        assert_eq!(*res.rgba8, rgba8, "pixel bytes survive the PNG roundtrip");
     }
 
     /// Needs a real CMYK press profile; see CHITRAKAR_TEST_CMYK_ICC in
