@@ -1561,11 +1561,19 @@ fn shape_line_in(
                     .filter(|&o| o > c)
                     .min()
                     .unwrap_or(hi);
-                let crosses = pieces[k..end].iter().any(|&(f, _, _, _)| f > c && f < next);
+                // Only a cluster that takes in a letter of its own after
+                // its first character, as Thai's SARA AM is: marks alone —
+                // a Hebrew vowel and the shin dot after it — are the
+                // first one's, and a red qamats was drawn in the shin's
+                // look when they were taken for the letter's.
+                let mark = |x: char| unicode_bidi::bidi_class(x) == unicode_bidi::BidiClass::NSM;
+                let spacing = line
+                    .get(c..next.min(line.len()))
+                    .is_some_and(|t| t.chars().skip(1).any(|ch| !mark(ch)));
+                let crosses =
+                    spacing && pieces[k..end].iter().any(|&(f, _, _, _)| f > c && f < next);
                 let at = if crosses {
                     // Back over the marks to the letter they sit on.
-                    let mark =
-                        |x: char| unicode_bidi::bidi_class(x) == unicode_bidi::BidiClass::NSM;
                     let mut b = c;
                     while line[b..].chars().next().is_some_and(mark) {
                         match line[..b].char_indices().next_back() {
@@ -5419,6 +5427,19 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+        // A Hebrew vowel under a shin whose dot the shaper folds into it
+        // keeps its own colour.
+        let shalom = spec("\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd}", 40.0);
+        let vowel = red_at(&shalom, &[(2, 4)]);
+        let (glyphs, _) = shape_line(&vowel.text, 0, &vowel, 1.0);
+        assert!(
+            glyphs.iter().any(|g| g.run.is_some()),
+            "the qamats is red: {:?}",
+            glyphs
+                .iter()
+                .map(|g| (g.cluster, g.run))
+                .collect::<Vec<_>>()
+        );
         // Alternate letters red, and the i of the "fi" too.
         let plain = spec("AVAVAVAV fi", 60.0);
         let mut every: Vec<(usize, usize)> = (0..8).step_by(2).map(|i| (i, i + 1)).collect();

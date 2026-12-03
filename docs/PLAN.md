@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-sixth: a frame exported at its own scale stopping the
+     engine, an old window marking the new build's page whole, a Hebrew
+     vowel losing its colour, locked layers merged and outlined away, an
+     eraser making empty layers across frames, sign keys given to Undo
+     firing inside text and number boxes.
      The seventy-fifth: Inverse dropping regions that were not the whole
      page, the installed editor blank offline after a share or a full
      disk, a closed tab's draft offered to two tabs, grain four times too
@@ -13195,6 +13200,60 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-sixth audit (December 2026).** Its check of round 75: an
+  older build's window still open sent what it had loaded, the worker
+  fetched "./" — the newer build's page — and marked it whole against the
+  older build's files, so offline opened blank (only a page whose own
+  scripts are among the build just checked is marked whole); a Hebrew
+  vowel under a dotted shin lost its colour to round 75's Thai rule (a
+  cluster is its letter's only where it takes in a spacing character);
+  Merge, Stroke to shape, Join and Text to shapes rewrote locked layers
+  (refused, as Combine is); Colorize unticked threw away a saturation of
+  -0.5 set on purpose (only the tint's own start is put back); a page
+  covered by a turned square, turned inside out, was kept as a region
+  of nothing (the page less the region is measured, by the shape
+  booleans); a live copy of a straight line was the whole page to the
+  size fields and alignment (the line's own band where the copy is put);
+  an adjustment clipped to a layer read the whole page for its graph and
+  Auto (the layer it is clipped to); grain lost a quarter of its strength
+  between 100% and 99% (whole specks a pixel spans, damped past them).
+  Limits: a press within a hundredth of an end's input moves that end.
+  Its editing pass, painting and brushed masks: the Eraser, its stroke
+  begun outside the picked layer's frame, made an empty layer and rubbed
+  at that (it rubs at the picked layer); the Brush's shift-click ran a
+  line from another document's stroke or an undone one (forgotten); a
+  kept brush of a fractional width was kept twice and never in hand
+  (kept and compared whole); wide brushes worked out every segment over
+  every pixel in reach, and fell seconds behind (a pixel wholly covered
+  already is not asked again — a hard brush keeps up, a soft one of
+  several hundred is still behind). Limits: a stroke painted inside a
+  picked region carries its own copy of the region, so many strokes in a
+  busy Wand region make large files, slow drafts and slow brushing; the
+  pen's eraser end does nothing; the clone source outlives an opened
+  file; a mouse stroke starts with a small blob; a varying-width Brush
+  stroke shows seams in a browser's SVG; a paint layer's box counts
+  paint since erased.
+  Its files pass, the Export window and batch raws: a frame exported at
+  its own scale past a hundred megapixels stopped the engine, and one
+  past 16384 a side was said to be no frame (its size and the room for
+  it are asked first, as the page's are, and any size a page may be is
+  drawn); Each layer comp counted the page once and encoded every comp
+  on each change, unasked (each comp counts). Limits: a comp's JPEG
+  carries the page's camera data; Each frame as a picture leaves earlier
+  files written when one fails; an export setup carries its JPEG quality
+  into the next JPEG; a share sheet's names are not made distinct.
+  Its interface pass, preferences: a sign given to Undo or Redo still
+  fired while typing in the canvas text box and the develop window's
+  number boxes (a key that types is the field's there too); a stored
+  command chord the Keys page would refuse — hand-edited, or "shift+!"
+  from before Shift+1 was read so — was kept and fired beside a tool
+  (dropped on reading); the keys sheet listed chords the browser keeps
+  (left out); the Tools page ran past the pane on phones at the larger
+  sizes (one column by the pane's own width in rem). Limits: digits on
+  a French keyboard pick tools only with Shift; a few Mac words in the
+  Tools page's tips; a hand-edited grid of another size shows "No grid";
+  a chord on a row that comes and goes is listed nowhere while it is
+  gone; long stored recent lists slow the start.
   **A seventy-fifth audit (December 2026).** Its check of round 74:
   Inverse took a feathered whole page (a vignette), a diamond through
   the page's middles and a triangle corner to corner for the whole page

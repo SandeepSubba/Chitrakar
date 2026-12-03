@@ -236,8 +236,22 @@ self.addEventListener("message", (e) => {
           break;
         }
       }
+      // And only the page of the build just checked: an older build's
+      // window, still open, sends what it loaded, and asking for "./"
+      // above brought the newer build's page — marked whole against the
+      // older build's files, offline it opened blank. The page's own
+      // scripts are what say which build it is.
       const page = await cache.match(new URL("./", self.registration.scope).href);
-      if (whole && page) await keepIt(cache, WHOLE, page);
+      let checkedPage = false;
+      if (whole && page) {
+        const html = await page.clone().text();
+        const scripts = [...html.matchAll(/["']([^"']*assets\/index-[^"']*\.js)["']/g)].map(
+          (m) => new URL(m[1], self.registration.scope).href,
+        );
+        const checked = new Set([...wanted, ...(build ?? [])]);
+        checkedPage = scripts.length > 0 && scripts.every((u) => checked.has(u));
+      }
+      if (checkedPage) await keepIt(cache, WHOLE, page);
       for (const req of alone ? await cache.keys() : []) {
         if (req.url === WHOLE) continue;
         // A page kept under an address with a query, by a build that

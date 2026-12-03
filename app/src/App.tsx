@@ -1537,6 +1537,10 @@ function dropUnsettled(el: Element | null): boolean {
   return true;
 }
 
+/** Whether the Colorize box, ticked, started the tint itself (from a
+ * saturation of nought), so unticking it can put that back. */
+let tintStarted = false;
+
 /** The drops whose messages are being gathered, newest last, and the
  * alert they stand in for. Each drop gathering by itself put back what
  * it found in its place: two drops close together put back the first
@@ -3497,6 +3501,11 @@ export function App() {
   const zoomBoxRef = useRef<[number, number, number, number] | null>(null);
   /** Where the brush's last stroke ended, for a shift-click to join on. */
   const brushEndRef = useRef<[number, number] | null>(null);
+  // Nor from another document's: a shift-click with the Brush on a new
+  // page ran a line from where the last page's stroke ended.
+  useEffect(() => {
+    brushEndRef.current = null;
+  }, [session]);
   const [zoomBox, setZoomBox] = useState<[number, number, number, number] | null>(null);
   // Anything that lets go of the anchors lets go of their handles too.
   useEffect(() => {
@@ -4263,8 +4272,10 @@ export function App() {
     // redo put the anchors back and the step undone could not be redone.
     penTaken.current = [];
     if (session?.undo()) {
-      // The stroke it ended with may be the one taken back.
+      // The stroke it ended with may be the one taken back — the vector
+      // Brush's as much as the paint brush's.
       strokeEnd.current = null;
+      brushEndRef.current = null;
       followHistory(session);
     }
   }, [session, followHistory, penMidPath, penPoints, penHandles]);
@@ -7592,6 +7603,12 @@ export function App() {
           return;
         }
         if (!hadMask) strokeMade.current = true;
+        layer = picked.id;
+      } else if (erasing && picked) {
+        // The eraser rubs at the picked paint layer wherever the stroke
+        // begins: sent through where paint is laid, a stroke begun in
+        // another frame than the layer's made an empty layer and rubbed
+        // at that.
         layer = picked.id;
       } else {
         layer = paintTarget(session, false, [x, y]);
@@ -16606,7 +16623,9 @@ export function App() {
           hint={TOOL_HINT}
           chordOf={chords.of}
           own={keyableRows(menus)
-            .filter((r) => chords.menuOf[r.id])
+            // Not one the browser keeps for itself: listed, it promised a
+            // key that opened a tab instead.
+            .filter((r) => chords.menuOf[r.id] && (isTauri() || !browserKeeps(chords.menuOf[r.id])))
             .map((r) => [chordLabel(chords.menuOf[r.id]), `${r.path} › ${r.label}`])}
           nudge={[prefs.nudge, prefs.nudgeBig]}
           onClose={() => setShowKeys(false)}
@@ -16917,7 +16936,12 @@ export function App() {
           initial={developing.initial}
           action={developing.layer !== null ? "Develop" : rawUndoOpen.current ? "Open" : "Place"}
           historyKey={(e) => {
-            const fired = chords.byChord[chordFromEvent(e)];
+            // A key that types is the field's, in a number box as much
+            // as a name: a "-" given to Undo undid a step instead of
+            // starting a negative number.
+            const chord = chordFromEvent(e);
+            if (typesAlone(chord) && isTextEntry(e.target)) return undefined;
+            const fired = chords.byChord[chord];
             return fired === "undo" || fired === "redo" ? fired : undefined;
           }}
           presets={prefs.developPresets}
@@ -17854,7 +17878,7 @@ export function App() {
               <div className="palette brushes" role="group" aria-label="Brushes">
                 {prefs.brushes.map((br) => {
                   const inHand =
-                    br.size === paintSize && Math.abs(br.softness - paintSoftness) < 0.005;
+                    br.size === Math.round(paintSize) && Math.abs(br.softness - paintSoftness) < 0.005;
                   return (
                     <button
                       key={br.name}
@@ -17890,7 +17914,7 @@ export function App() {
                   onClick={() => {
                     // The brush in hand kept already is kept once: pressed
                     // twice, it made two chips alike, both marked in hand.
-                    const same = prefs.brushes.find((o) => o.size === paintSize && o.softness === paintSoftness);
+                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness);
                     if (same) {
                       alert(`This brush is kept already, as ${same.name}.`);
                       return;
@@ -17905,7 +17929,7 @@ export function App() {
                     setPrefs({
                       brushes: [
                         ...prefs.brushes,
-                        { name: `Brush ${n}`, size: paintSize, softness: paintSoftness },
+                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness },
                       ],
                     });
                   }}
@@ -18603,9 +18627,13 @@ export function App() {
                   onKeyDown={(e) => {
                     // Undo and redo walk the editor's own steps, styling
                     // and all, rather than the box's.
-                    const fired = e.nativeEvent.isComposing
-                      ? undefined
-                      : chordsRef.current.byChord[chordFromEvent(e.nativeEvent)];
+                    // Not a key that types (a sign given to Undo): it is
+                    // the box's, as in every other field.
+                    const chord = chordFromEvent(e.nativeEvent);
+                    const fired =
+                      e.nativeEvent.isComposing || typesAlone(chord)
+                        ? undefined
+                        : chordsRef.current.byChord[chord];
                     if (fired === "undo" || fired === "redo") {
                       e.preventDefault();
                       e.stopPropagation();
@@ -24473,12 +24501,17 @@ function KindProps({
                       // And turned off again from there, it goes back:
                       // left at -0.5 it meant half the colour taken out,
                       // and ticking the box on and off greyed the picture.
-                      saturation:
-                        e.target.checked && p.saturation === 0
-                          ? -0.5
-                          : !e.target.checked && p.saturation === -0.5
-                            ? 0
-                            : p.saturation,
+                      // Only the tint's own start: a saturation of -0.5
+                      // set on purpose before ticking stays.
+                      saturation: (() => {
+                        if (e.target.checked) {
+                          tintStarted = p.saturation === 0;
+                          return tintStarted ? -0.5 : p.saturation;
+                        }
+                        const back = tintStarted && p.saturation === -0.5;
+                        tintStarted = false;
+                        return back ? 0 : p.saturation;
+                      })(),
                     },
                   }),
                   false,

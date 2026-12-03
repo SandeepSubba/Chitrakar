@@ -895,6 +895,17 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
         // where it has none, everything if its original is still here.
         NodeKind::Instance { of, .. } => match local_bounds_of(doc, id) {
             Ok(Some(b)) => boxed(b),
+            // A copy of a straight line has no box of its own, but its
+            // original has one with its stroke: that, carried where the
+            // copy is put. Taken for everything, the copy of a line was
+            // the whole page to the size fields and alignment.
+            Ok(None) if copies_a_line(doc, *of) => {
+                let original = doc.node(*of)?.transform;
+                match invert(original) {
+                    Some(back) => visual_box(doc, *of, t.compose(back))?,
+                    None => Bounds::None,
+                }
+            }
             Ok(None) if doc.node(*of).is_ok() => Bounds::Everything,
             _ => Bounds::None,
         },
@@ -1154,6 +1165,28 @@ fn bounds_in_parent_space_inner(
             // blend decides how a layer meets what is under it and never
             // what it covers, so the two have to cover the same pixels, and
             // they differed by 97 of them.
+            // A copy of a straight line has the line's band, where the
+            // copy is put.
+            Ok(None) if copies_a_line(doc, *of) => {
+                let original = doc.node(*of)?.transform;
+                match (
+                    invert(original),
+                    bounds_in_parent_space_inner(doc, *of, effects)?,
+                ) {
+                    (Some(back), Bounds::Rect(x0, y0, x1, y1)) => {
+                        let local = back;
+                        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                        let (mut a, mut b, mut c, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                        let t = node.transform.compose(local);
+                        for (x, y) in corners {
+                            let (px, py) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
+                            (a, b, c, d) = (a.min(px), b.min(py), c.max(px), d.max(py));
+                        }
+                        Bounds::Rect(a, b, c, d)
+                    }
+                    _ => Bounds::Everything,
+                }
+            }
             Ok(None) if doc.node(*of).is_ok() => Bounds::Everything,
             Ok(None) => Bounds::None,
             Err(_) => Bounds::None,
@@ -1183,6 +1216,13 @@ fn quad_box(q: [[f32; 2]; 4]) -> [f32; 4] {
 /// Groups report document space, because a group's own transform is not
 /// applied to its children (their transforms are absolute), so its local
 /// space and the document's are the same one.
+/// Whether `of` is a shape that draws a line with no box of its own (a
+/// level or upright straight line), which a copy of it draws too.
+fn copies_a_line(doc: &Document, of: NodeId) -> bool {
+    doc.node(of)
+        .is_ok_and(|n| matches!(n.kind, NodeKind::Vector { .. }))
+}
+
 /// Whether a copy of `of` — or a copy with `instance`'s own layers
 /// standing in — draws anything that reaches beyond its own box.
 ///
@@ -11028,7 +11068,11 @@ pub fn grain_shift(cell: (i32, i32), seed: u32, amount: f32) -> f32 {
 /// GPU's `filtered` reads it the same way.
 pub fn grain_samples(foot: f32, step: f32) -> (u32, f32) {
     let ratio = (foot / step.max(1e-3)).max(1.0);
-    let k = ratio.ceil().min(4.0) as u32;
+    // Whole specks a pixel spans, so each sample is a speck of its own
+    // and the damping carries the rest: by the ceiling, a hair under 100%
+    // read four samples of mostly the same speck, and the grain weakened
+    // by a quarter all at once.
+    let k = ratio.floor().min(4.0) as u32;
     let damp = if ratio > k as f32 {
         k as f32 / ratio
     } else {
@@ -12939,6 +12983,15 @@ fn stroke_cover(
         };
         for py in sb.y0..sb.y1 {
             for px in sb.x0..sb.x1 {
+                // Already wholly covered by a segment before: the pieces
+                // combine by the most any lays, so nothing more can come
+                // of this one here. Each pixel of a wide brush was asked
+                // of every segment within reach of it, twice the width
+                // over the spacing — a brush of 600 fell seconds behind.
+                let k = ((py - bbox.y0) * w + (px - bbox.x0)) as usize;
+                if cover[k] >= 1.0 {
+                    continue;
+                }
                 let (lx, ly) = inv.at(px as f32 + 0.5, py as f32 + 0.5);
                 let along = segment_parameter(lx, ly, a, b);
                 let r = ra + (rb - ra) * along;
@@ -12946,7 +12999,6 @@ fn stroke_cover(
                     continue;
                 }
                 let c = brush_edge(r, segment_distance(lx, ly, a, b), softness, band);
-                let k = ((py - bbox.y0) * w + (px - bbox.x0)) as usize;
                 if c > cover[k] {
                     cover[k] = c;
                 }
@@ -13491,6 +13543,24 @@ fn covers(
 /// its contents, not its angle.
 ///
 /// `None` when the node is not a frame, or has collapsed to nothing.
+/// The size in pixels a frame comes out at times `scale` (see
+/// [`artboard_pixels`]); `None` when the node is not a frame. Asked first
+/// by whoever has to be sure there is room for it.
+pub fn artboard_out_size(doc: &Document, id: NodeId, scale: f32) -> Option<(f32, f32)> {
+    let node = doc.node(id).ok()?;
+    let (width, height) = frame_size(doc, id)?;
+    let world = ancestor_space(doc, id).compose(node.transform);
+    // How much the page enlarges the frame, on each of its own axes.
+    let (sx, sy) = (
+        (world.a * world.a + world.b * world.b).sqrt(),
+        (world.c * world.c + world.d * world.d).sqrt(),
+    );
+    Some((
+        (width * sx * scale).round().max(1.0),
+        (height * sy * scale).round().max(1.0),
+    ))
+}
+
 pub fn artboard_pixels(
     doc: &Document,
     id: NodeId,
@@ -13511,7 +13581,9 @@ pub fn artboard_pixels(
         (width * sx * scale).round().max(1.0),
         (height * sy * scale).round().max(1.0),
     );
-    if !(pw.is_finite() && ph.is_finite() && pw <= 16384.0 && ph <= 16384.0) {
+    // As large as a page may be drawn (`canvas_fits`): held to 16384 a
+    // side, a frame wider than that was said to be no frame at all.
+    if !(pw.is_finite() && ph.is_finite() && chitrakar_doc::canvas_fits(pw as u32, ph as u32)) {
         return Ok(None);
     }
     // Drawn with room past each side, as the page's exports are, and cut

@@ -2460,6 +2460,7 @@ impl Session {
     /// were. A picked layer that is hidden is not drawn and is left as it
     /// was. One step in the history; the answer is the picture.
     pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
+        self.none_locked(ids, "merged")?;
         if ids.is_empty() {
             return Err(EngineError::BadCommand("nothing is picked".into()));
         }
@@ -2790,6 +2791,7 @@ impl Session {
     /// The text itself is gone: a shape cannot be typed into. One step
     /// in the history; the answer is the group.
     pub fn text_to_outlines(&mut self, id: NodeId) -> Result<NodeId, EngineError> {
+        self.none_locked(&[id], "set as shapes")?;
         let node = self.doc.node(id)?.clone();
         let NodeKind::Text(spec) = &node.kind else {
             return Err(EngineError::BadCommand(
@@ -3377,6 +3379,7 @@ impl Session {
     /// one place the page can differ. One step in the history; the
     /// answer is the layer that took its place.
     pub fn outline_stroke(&mut self, id: NodeId) -> Result<NodeId, EngineError> {
+        self.none_locked(&[id], "outlined")?;
         let node = self.doc.node(id)?.clone();
         let NodeKind::Vector {
             shape,
@@ -3513,11 +3516,7 @@ impl Session {
         // A locked layer is not rewritten into a combination, any more
         // than it is moved: one was replaced by the union, the other
         // layer gone.
-        if ids.iter().any(|id| self.unlocked(*id).is_err()) {
-            return Err(EngineError::BadCommand(
-                "a locked layer is not combined: unlock it first".into(),
-            ));
-        }
+        self.none_locked(ids, "combined")?;
         let parent = self
             .doc
             .parent_of(ids[0])
@@ -4563,29 +4562,48 @@ impl Session {
                 // layers under it and nothing from outside: read off the
                 // whole page under the group, its graph and Auto answered
                 // for a picture it never touches.
-                let inside: Option<std::collections::HashSet<NodeId>> = doc
-                    .parent_of(id)
-                    .filter(|p| *p != doc.root())
-                    .filter(|p| {
-                        doc.node(*p)
-                            .is_ok_and(|n| matches!(n.kind, NodeKind::Group))
-                    })
-                    .map(|group| {
-                        let mut kept = std::collections::HashSet::new();
-                        let mut up = Some(group);
-                        while let Some(a) = up {
-                            kept.insert(a);
-                            up = doc.parent_of(a);
-                        }
-                        let mut stack = vec![group];
-                        while let Some(n) = stack.pop() {
-                            kept.insert(n);
-                            if let Ok(kids) = doc.children_of(n) {
-                                stack.extend(kids.iter().copied());
-                            }
-                        }
-                        kept
+                // Clipped to the layer under it, it is given that layer (and
+                // whatever else is clipped to it below this one) alone: read
+                // off the page, a Levels clipped to a dark photograph on
+                // white had its Auto reach to white.
+                let clipped_to: Option<Vec<NodeId>> = doc
+                    .node(id)
+                    .ok()
+                    .filter(|n| n.clipped)
+                    .and_then(|_| doc.parent_of(id))
+                    .and_then(|parent| doc.children_of(parent).ok().map(|k| k.to_vec()))
+                    .and_then(|kids| {
+                        let at = kids.iter().position(|k| *k == id)?;
+                        let base = (0..at)
+                            .rev()
+                            .find(|&j| doc.node(kids[j]).is_ok_and(|n| !n.clipped))?;
+                        Some(kids[base..at].to_vec())
                     });
+                let roots: Option<Vec<NodeId>> = clipped_to.or_else(|| {
+                    doc.parent_of(id)
+                        .filter(|p| *p != doc.root())
+                        .filter(|p| {
+                            doc.node(*p)
+                                .is_ok_and(|n| matches!(n.kind, NodeKind::Group))
+                        })
+                        .map(|group| vec![group])
+                });
+                let inside: Option<std::collections::HashSet<NodeId>> = roots.map(|roots| {
+                    let mut kept = std::collections::HashSet::new();
+                    let mut up = doc.parent_of(id);
+                    while let Some(a) = up {
+                        kept.insert(a);
+                        up = doc.parent_of(a);
+                    }
+                    let mut stack = roots;
+                    while let Some(n) = stack.pop() {
+                        kept.insert(n);
+                        if let Ok(kids) = doc.children_of(n) {
+                            stack.extend(kids.iter().copied());
+                        }
+                    }
+                    kept
+                });
                 let hide: Vec<NodeId> = order
                     .iter()
                     .enumerate()
@@ -5592,6 +5610,28 @@ impl Session {
     /// page times `scale`. Errors when the node is not a frame.
     pub fn artboard_png(&self, id: NodeId, scale: f32) -> Result<Vec<u8>, EngineError> {
         let scale = scale.clamp(MIN_EXPORT_SCALE, 16.0);
+        // Its size asked first, and the room for it, as the page's export
+        // asks (`drawn_with_room`): a 5000 × 4000 frame at its own 3×
+        // stopped the engine, and one past 16384 a side was said to be
+        // no frame at all.
+        let Some((pw, ph)) = chitrakar_render::artboard_out_size(&self.doc, id, scale) else {
+            return Err(EngineError::BadCommand("that layer is not a frame".into()));
+        };
+        let (pw, ph) = (
+            pw.min(u32::MAX as f32) as u32,
+            ph.min(u32::MAX as f32) as u32,
+        );
+        if !chitrakar_doc::canvas_fits(pw, ph) {
+            return Err(EngineError::BadCommand(format!(
+                "an export of {pw}x{ph} is larger than can be made"
+            )));
+        }
+        let past = self.export_past(scale).min(1024);
+        if !Self::export_room(pw, ph, past, false, self.surfaces_deep()) {
+            return Err(EngineError::BadCommand(format!(
+                "there is not enough memory left to make a picture of {pw} × {ph}; remove some layers, or make it smaller"
+            )));
+        }
         let Some(surface) = chitrakar_render::artboard_pixels(&self.doc, id, scale)? else {
             return Err(EngineError::BadCommand("that layer is not a frame".into()));
         };
@@ -5821,6 +5861,19 @@ impl Session {
     /// is merely *inside* the shape is not asking for one.
     /// Refused where the layer, or a group it is in, is locked: its
     /// anchors are as held as the rest of it.
+    /// Refused, in words naming what was asked, when any of `ids` (or a
+    /// group holding one) is locked: a step that rewrites a layer into
+    /// another — merged, outlined, joined, set as shapes — is an edit of
+    /// it as much as a move is, and each of them took a locked layer.
+    fn none_locked(&self, ids: &[NodeId], doing: &str) -> Result<(), EngineError> {
+        if ids.iter().any(|id| self.unlocked(*id).is_err()) {
+            return Err(EngineError::BadCommand(format!(
+                "a locked layer is not {doing}: unlock it first"
+            )));
+        }
+        Ok(())
+    }
+
     fn unlocked(&self, id: NodeId) -> Result<(), EngineError> {
         let mut at = Some(id);
         while let Some(here) = at {
@@ -6593,6 +6646,7 @@ impl Session {
     /// one where they meet. One step in the history; the answer is the
     /// joined path's layer.
     pub fn join_paths(&mut self, a: NodeId, b: NodeId) -> Result<NodeId, EngineError> {
+        self.none_locked(&[a, b], "joined")?;
         /// Within this, two ends are the same place.
         const MEET: f32 = 0.5;
         let (pa, mut ha, closed_a, smooth, wa) = self.open_path_parts(a)?;
@@ -8728,31 +8782,19 @@ impl Session {
         let whole = !selection.invert
             && selection.feather <= 0.0
             && matches!(selection.kind, chitrakar_doc::MaskKind::Vector { .. })
-            && matches!(self.region_rings(&selection).as_deref(), Ok([ring]) if {
-                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for p in ring {
-                    x0 = x0.min(p[0]);
-                    y0 = y0.min(p[1]);
-                    x1 = x1.max(p[0]);
-                    y1 = y1.max(p[1]);
-                }
-                const NEAR: f32 = 1e-3;
-                x0 <= NEAR
-                    && y0 <= NEAR
-                    && x1 >= w - NEAR
-                    && y1 >= h - NEAR
-                    // Each edge along a side of the box, not only each
-                    // corner on one: a diamond through the sides' middles
-                    // had every corner on the box and left the page's
-                    // corners out.
-                    && (0..ring.len()).all(|i| {
-                        let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
-                        let along = |a: f32, b: f32, at: f32| (a - at).abs() <= NEAR && (b - at).abs() <= NEAR;
-                        along(p[0], q[0], x0)
-                            || along(p[0], q[0], x1)
-                            || along(p[1], q[1], y0)
-                            || along(p[1], q[1], y1)
-                    })
+            // And it covers the page: the page with the region taken
+            // from it leaves nothing. Tested by its corners and edges
+            // alone, a turned square larger than the page was kept as a
+            // region of nothing, and a diamond through the sides' middles
+            // was let go with the page's corners still to pick.
+            && self.region_rings(&selection).is_ok_and(|rings| {
+                let page = vec![vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]];
+                chitrakar_render::boolean::combine_or_nudge(
+                    &page,
+                    &rings,
+                    chitrakar_render::boolean::BoolOp::Subtract,
+                )
+                .is_some_and(|left| chitrakar_render::boolean::without_slivers(left, 0.1).is_empty())
             });
         selection.invert = !selection.invert;
         self.apply_labeled(
@@ -20834,6 +20876,13 @@ mod tests {
             "one is locked"
         );
         assert_eq!(session.document().children_of(root).unwrap().len(), 3);
+        // Nor merged, outlined, joined or set as shapes: each said so.
+        let said = |r: Result<NodeId, EngineError>| r.unwrap_err().to_string();
+        assert!(said(session.merge_layers(&ids)).contains("locked"));
+        assert!(said(session.outline_stroke(ids[0])).contains("locked"));
+        assert!(said(session.join_paths(ids[1], ids[0])).contains("locked"));
+        assert!(said(session.text_to_outlines(ids[0])).contains("locked"));
+        assert_eq!(session.document().children_of(root).unwrap().len(), 3);
     }
 
     #[test]
@@ -21931,6 +21980,38 @@ mod tests {
         let bins = session.histogram(Some(adj)).unwrap();
         let counted: u32 = bins[..256].iter().sum();
         assert_eq!(counted, 400, "the one layer's pixels, not the page's");
+
+        // Clipped to a layer, the same: that layer alone.
+        let mut session = Session::new(64, 32, ColorMode::Rgb);
+        let _left = add_rect(&mut session, "left", 20.0, 20.0);
+        let right = add_rect(&mut session, "right", 20.0, 20.0);
+        session
+            .apply(Command::SetTransform {
+                id: right,
+                transform: Transform::translation(40.0, 0.0),
+            })
+            .unwrap();
+        let root = session.document().root();
+        let adj = session.document().peek_next_id();
+        session
+            .apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: Box::new(Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: -1.0 },
+                )),
+            })
+            .unwrap();
+        session
+            .apply(Command::SetClipped {
+                id: adj,
+                clipped: true,
+            })
+            .unwrap();
+        let bins = session.histogram(Some(adj)).unwrap();
+        let counted: u32 = bins[..256].iter().sum();
+        assert_eq!(counted, 400, "the layer it is clipped to, not the page");
     }
 
     #[test]
@@ -32838,6 +32919,32 @@ mod tests {
             session.selection_covers(5.0, 5.0),
             "the corner is what is picked"
         );
+        // A square larger than the page, turned, covers it: inside out it
+        // is nothing, and is let go of.
+        let (c, sn) = (0.3f32.cos(), 0.3f32.sin());
+        session
+            .pick_region(
+                VectorShape::Rect {
+                    width: 600.0,
+                    height: 600.0,
+                    radius: 0.0,
+                },
+                Transform {
+                    a: c,
+                    b: sn,
+                    c: -sn,
+                    d: c,
+                    e: 100.0 - (c * 300.0 - sn * 300.0),
+                    f: 100.0 - (sn * 300.0 + c * 300.0),
+                },
+                "replace",
+            )
+            .unwrap();
+        assert!(session.pick_inverse().unwrap());
+        assert!(
+            session.selection().is_none(),
+            "a turned square over the page"
+        );
     }
 
     #[test]
@@ -34710,6 +34817,35 @@ mod tests {
     /// sides: aligned to its top it sits along the top, wholly inside.
     /// Lined up with the upright box round the frame on the page, most
     /// of it went outside and was cut away.
+    /// A frame exported at a scale that makes it larger than any export
+    /// can be is refused in words — it stopped the engine — and one past
+    /// 16384 a side is still a frame.
+    #[test]
+    fn a_frame_too_large_to_export_is_said_so() {
+        let mut s = Session::new(6000, 5000, ColorMode::Rgb);
+        let root = s.document().root();
+        let frame = s.document().peek_next_id();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::artboard("poster", 5000.0, 4000.0, None)),
+        })
+        .unwrap();
+        let said = s.artboard_png(frame, 3.0).unwrap_err().to_string();
+        assert!(said.contains("larger than can be made"), "{said}");
+        // A wide one past 16384 at its scale is a frame, not "not a frame".
+        let wide = s.document().peek_next_id();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::artboard("strip", 6000.0, 20.0, None)),
+        })
+        .unwrap();
+        let png = s.artboard_png(wide, 3.0).unwrap();
+        let img = chitrakar_codecs::decode(&png).unwrap();
+        assert_eq!((img.width, img.height), (18000, 60));
+    }
+
     #[test]
     fn a_layer_in_a_turned_frame_aligns_to_the_frames_own_sides() {
         let mut s = Session::new(400, 400, ColorMode::Rgb);
@@ -36276,6 +36412,69 @@ mod tests {
     /// A live copy of a frame is exported as a frame: a picture the
     /// frame's own, and a page of the PDF of the frames. It was drawn as a
     /// frame and left out of both.
+    /// A live copy of a level straight line has the line's box where the
+    /// copy is put — not the whole page — and a group holding it a box
+    /// its width can be typed against.
+    #[test]
+    fn a_live_copy_of_a_line_has_the_lines_box() {
+        let mut s = Session::new(400, 400, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut line = Node::vector(
+            "line",
+            VectorShape::Path {
+                points: vec![[0.0, 0.0], [100.0, 0.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut line.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 4.0,
+                widths: Vec::new(),
+                cap: chitrakar_doc::StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                align: Some(chitrakar_doc::StrokeAlign::Centre),
+                start_marker: chitrakar_doc::Marker::None,
+                end_marker: chitrakar_doc::Marker::None,
+            });
+        }
+        line.transform = Transform::translation(20.0, 20.0);
+        let id = s.document().peek_next_id();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(line),
+        })
+        .unwrap();
+        let copy = s.make_instance(id).unwrap();
+        s.apply(Command::SetTransform {
+            id: copy,
+            transform: Transform::translation(50.0, 200.0),
+        })
+        .unwrap();
+        let b = s.bounds_of(copy).unwrap();
+        assert!(
+            (b[0] - 50.0).abs() < 0.5 && (b[2] - 100.0).abs() < 0.5 && b[3] < 10.0,
+            "the line's box where the copy is: {b:?}"
+        );
+        let group = s.group_nodes(&[copy], "g").unwrap();
+        assert!(
+            s.local_bounds_of(group).is_some(),
+            "and a group of it has a box"
+        );
+    }
+
     #[test]
     fn a_live_copy_of_a_frame_exports_as_one() {
         let mut session = Session::new(400, 300, ColorMode::Rgb);

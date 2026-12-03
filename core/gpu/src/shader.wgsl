@@ -1688,7 +1688,7 @@ fn filtered(kind: i32, p: vec4f, g: vec4f, e: vec3f, at: vec2f, was: vec4f, weig
     // up to four by four, and a damping for what is left past that.
     let foot = max(length(vec2f(g.x, g.y)), length(vec2f(g.z, g.w)));
     let ratio = max(foot / step, 1.0);
-    let k = i32(min(ceil(ratio), 4.0));
+    let k = i32(min(floor(ratio), 4.0));
     var damp = 1.0;
     if ratio > f32(k) {
         damp = f32(k) / ratio;

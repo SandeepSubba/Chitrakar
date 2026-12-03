@@ -4310,8 +4310,19 @@ button.fold:hover {
   min-width: 0;
 }
 
-/* Too narrow for two: one column. */
+/* Too narrow for two: one column. Judged by the pane's own width in the
+   interface's own size (rem), not the window's: at 125% on a phone of
+   390 the two columns ran past the pane, a key button off its edge and
+   a box over the next tool's key. */
+.prefs-pane {
+  container-type: inline-size;
+}
 @media (max-width: 360px) {
+  .prefs-tools {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container (max-width: 22rem) {
   .prefs-tools {
     grid-template-columns: minmax(0, 1fr);
   }

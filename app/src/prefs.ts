@@ -19,7 +19,7 @@
  * document and goes through a `Command`.
  */
 
-import { COMMANDS, claimable, isChord, type CommandKeys, type MenuKeys } from "./commands";
+import { COMMANDS, asPressed, claimable, isChord, type CommandKeys, type MenuKeys } from "./commands";
 import { useCallback, useEffect, useState } from "react";
 import { cleanPresets, KEPT_MOST, NAME_MOST, type DevelopPreset } from "./develop";
 import { ALWAYS_SHOWN, KEYED_TOOLS, TOOL_KEYS, type Tool, type ToolKeys, isTool } from "./tools";
@@ -463,6 +463,11 @@ export function clamp(p: Prefs): Prefs {
         }
         if (!known || !isChord(chord) || seen.has(chord)) continue;
         if (known.chord === chord) continue;
+        // A chord the Keys page would not give (a bare letter, which is a
+        // tool's), as it will be pressed: kept from a hand-edited value,
+        // or from before "shift+!" was read as Shift+1, one press ran a
+        // tool and the command both.
+        if (!claimable(asPressed(chord))) continue;
         seen.add(chord);
         out[known.id] = chord;
       }

@@ -253,7 +253,8 @@ export function boundChords(
   const held = new Map<CommandId, string>();
   for (const c of COMMANDS) held.set(c.id, c.chord);
   for (const [id, chord] of Object.entries(rebound)) {
-    if (isCommandId(id) && (isChord(chord) || chord === "")) held.set(id, asPressed(chord));
+    if (isCommandId(id) && ((isChord(chord) && claimable(asPressed(chord))) || chord === ""))
+      held.set(id, asPressed(chord));
   }
   // Defaults first and rebindings after, so a rebinding takes its chord
   // from whoever held it.

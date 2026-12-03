@@ -369,7 +369,11 @@ export function ExportDialog({
             ? [px(b[2] - b[0], k), px(b[3] - b[1], k)]
             : [outW, outH];
         })
-      : [[outW, outH]];
+      : // Each comp is the page once: counted once, eight comps of a
+        // four-megapixel page were encoded unasked on every change.
+        area === "comps" && keptComps.length > 0
+        ? keptComps.map((): [number, number] => [outW, outH])
+        : [[outW, outH]];
   const [largestW, largestH] = slicesOut.reduce<[number, number]>(
     ([a, b], [c, d]) => [Math.max(a, c), Math.max(b, d)],
     [1, 1],
