@@ -1937,21 +1937,63 @@ impl Session {
         if untold.is_empty() {
             return Ok(());
         }
-        let mut scratch = self.doc.clone();
-        if scratch.apply(cmd.clone()).is_ok()
-            && untold.iter().all(|copy| {
-                let (Ok(before), Ok(after)) =
-                    (self.doc.children_of(*copy), scratch.children_of(*copy))
-                else {
-                    return false;
-                };
-                before.len() == after.len()
-                    && before
-                        .iter()
-                        .zip(after)
-                        .all(|(b, a)| b == a || (!after.contains(b) && !before.contains(a)))
+        // Played over the copies' lists of their own layers alone, not over
+        // a copy of the document: with its pictures, that ran the engine
+        // out of memory as a copy's own line was made a shape.
+        let mut lists: std::collections::HashMap<NodeId, Vec<NodeId>> = untold
+            .iter()
+            .map(|c| {
+                (
+                    *c,
+                    self.doc
+                        .children_of(*c)
+                        .map(|k| k.to_vec())
+                        .unwrap_or_default(),
+                )
             })
-        {
+            .collect();
+        let mut fresh = u64::MAX;
+        fn play(
+            cmd: &Command,
+            lists: &mut std::collections::HashMap<NodeId, Vec<NodeId>>,
+            fresh: &mut u64,
+        ) {
+            match cmd {
+                Command::Batch(cmds) => cmds.iter().for_each(|c| play(c, lists, fresh)),
+                Command::AddNode { parent, index, .. } => {
+                    if let Some(list) = lists.get_mut(parent) {
+                        *fresh -= 1;
+                        list.insert((*index).min(list.len()), NodeId(*fresh));
+                    }
+                }
+                Command::RemoveNode { id } => {
+                    for list in lists.values_mut() {
+                        list.retain(|c| c != id);
+                    }
+                }
+                Command::MoveNode { id, parent, index } => {
+                    for list in lists.values_mut() {
+                        list.retain(|c| c != id);
+                    }
+                    if let Some(list) = lists.get_mut(parent) {
+                        list.insert((*index).min(list.len()), *id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        play(cmd, &mut lists, &mut fresh);
+        let kept = untold.iter().all(|copy| {
+            let (Ok(before), Some(after)) = (self.doc.children_of(*copy), lists.get(copy)) else {
+                return false;
+            };
+            before.len() == after.len()
+                && before
+                    .iter()
+                    .zip(after)
+                    .all(|(b, a)| b == a || (!after.contains(b) && !before.contains(a)))
+        });
+        if kept {
             return Ok(());
         }
         refused()
@@ -12028,6 +12070,13 @@ impl Session {
             Command::SetBlendMode {
                 id: parent,
                 blend: chitrakar_doc::BlendMode::Normal,
+            },
+            // Nor its mask: the group goes into the file as a group with
+            // its mask, which Photoshop lays over this picture again. Drawn
+            // in as well, a soft mask came out twice, half as a quarter.
+            Command::SetMask {
+                id: parent,
+                mask: None,
             },
         ]);
         scratch.apply(Command::Batch(hide))?;
@@ -33990,6 +34039,52 @@ mod tests {
                     "{case}, at ({x}, {y}): page {a:?}, file {b:?}"
                 );
             }
+        }
+    }
+
+    /// An adjustment in a group with a soft mask goes into a PSD once
+    /// masked: its picture is drawn without the group's mask, which the
+    /// group carries into the file. Drawn in as well, the mask came out
+    /// twice, a half as a quarter.
+    #[test]
+    fn an_adjustment_in_a_softly_masked_group_is_masked_once_in_a_psd() {
+        let mut s = Session::new(200, 40, ColorMode::Rgb);
+        let rect = add_rect(&mut s, "Rect", 200.0, 40.0);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::adjustment(
+                "Invert",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            )),
+        })
+        .unwrap();
+        let invert = s.document().children_of(root).unwrap()[1];
+        let group = s.group_nodes(&[rect, invert], "Group").unwrap();
+        s.apply(Command::SetMask {
+            id: group,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    from: [0.0, 20.0],
+                    to: [200.0, 20.0],
+                    radial: false,
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let page = s.color_at(100.0, 20.0).unwrap();
+        let (psd, _) = s.export_psd().unwrap();
+        let mut back = Session::new(200, 40, ColorMode::Rgb);
+        back.place_psd(&psd, "back").unwrap();
+        let again = back.color_at(100.0, 20.0).unwrap();
+        for c in 0..4 {
+            assert!(
+                (page[c] as i32 - again[c] as i32).abs() <= 6,
+                "{page:?} on the page, {again:?} from the file"
+            );
         }
     }
 

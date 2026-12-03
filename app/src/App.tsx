@@ -477,6 +477,16 @@ const BLEND_NAMES: Partial<Record<BlendMode, string>> = {
 const TEXT_BOXES = ["Text on canvas", "Text content"];
 
 const BRUSH_STEP = 3;
+
+/** Every sample a move carries: the browser sends one move a frame and
+ * keeps the pointer's other readings since the last as its coalesced
+ * events. Read one a frame, a fast circle came out a fifteen-sided
+ * polygon, and a flick inside one frame a single dab. */
+function samplesOf(e: React.PointerEvent): PointerEvent[] {
+  const native = e.nativeEvent;
+  const all = typeof native.getCoalescedEvents === "function" ? native.getCoalescedEvents() : [];
+  return all.length > 0 ? all : [native];
+}
 /** How many pixels a layer's picture in the panel is across. Twice the
  * size it is shown at, so it stays crisp on a display that has the
  * pixels for it. */
@@ -3368,6 +3378,11 @@ export function App() {
   /** Where the last stroke ended, so shift-clicking can draw a straight
    * line on from there — what a brush does everywhere else. */
   const strokeEnd = useRef<[number, number] | null>(null);
+  // Not from another document's stroke: a first shift-click on a new page
+  // drew a line from where the last one ended in the one before.
+  useEffect(() => {
+    strokeEnd.current = null;
+  }, [session]);
   /** Pen tool: anchors of the path being drawn, in doc coordinates. */
   const [penPoints, setPenPoints] = useState<[number, number][]>([]);
   /** The pen's curve handles, one per anchor beside `penPoints`:
@@ -4126,7 +4141,11 @@ export function App() {
       setPenHandles((hs) => hs.slice(0, -1));
       return;
     }
-    if (session?.undo()) followHistory(session);
+    if (session?.undo()) {
+      // The stroke it ended with may be the one taken back.
+      strokeEnd.current = null;
+      followHistory(session);
+    }
   }, [session, followHistory, penMidPath]);
   const redo = useCallback(() => {
     if (session?.redo()) followHistory(session);
@@ -5173,6 +5192,17 @@ export function App() {
           !isTextEntry(e.target)
         )
           e.preventDefault();
+        return;
+      }
+      // A stroke being laid down takes no command but Escape, which lets
+      // it go: undo mid-stroke left the rest of the drag painting nothing,
+      // Delete took away the layer under the brush, and Save wrote half a
+      // stroke. The modifiers and the space bar stay the hand's.
+      if (
+        (paintingRef.current || toolDragRef.current?.tool === "Brush") &&
+        !["Escape", "Shift", "Alt", "Control", "Meta", " "].includes(e.key)
+      ) {
+        e.preventDefault();
         return;
       }
       // F10 is heard on the way down (below), from any field.
@@ -8133,9 +8163,12 @@ export function App() {
         drag.moved = true;
         // A lasso keeps every sample; a box keeps only where it is now.
         if (drag.tool === "Lasso") {
-          const last = drag.stroke?.[drag.stroke.length - 1];
-          if (!last || Math.hypot(x - last[0], y - last[1]) > 0.75 / view.zoom) {
-            drag.stroke?.push([x, y]);
+          for (const sample of samplesOf(e)) {
+            const [sx, sy] = docPoint(sample);
+            const last = drag.stroke?.[drag.stroke.length - 1];
+            if (!last || Math.hypot(sx - last[0], sy - last[1]) > 0.75 / view.zoom) {
+              drag.stroke?.push([sx, sy]);
+            }
           }
         }
         // A key held from the press is the combining, not the shape: only
@@ -8147,22 +8180,26 @@ export function App() {
     }
     const painting = paintingRef.current;
     if (painting && session) {
-      const [px, py] = docPoint(e);
-      const now = performance.now();
-      // The same reading the vector brush takes: a pen's real pressure,
-      // and a mouse's speed standing in for it.
-      const step = Math.hypot(px - lastPaint.current[0], py - lastPaint.current[1]);
-      const want =
-        e.pointerType === "pen" && e.pressure > 0
-          ? 0.25 + e.pressure * 0.75
-          : speedWidth((step * view.zoom) / Math.max(1, now - painting.at));
-      painting.width += (want - painting.width) * 0.35;
-      painting.at = now;
-      lastPaint.current = [px, py];
-      try {
-        session.paint_extend(px, py, (paintSize / 2) * painting.width);
-      } catch {
-        /* the layer went away under the stroke; the gesture ends below */
+      for (const sample of samplesOf(e)) {
+        const [px, py] = docPoint(sample);
+        // Each sample at its own time, so a mouse's speed reads the same
+        // however many arrive together.
+        const now = sample.timeStamp || performance.now();
+        // The same reading the vector brush takes: a pen's real pressure,
+        // and a mouse's speed standing in for it.
+        const step = Math.hypot(px - lastPaint.current[0], py - lastPaint.current[1]);
+        const want =
+          sample.pointerType === "pen" && sample.pressure > 0
+            ? 0.25 + sample.pressure * 0.75
+            : speedWidth((step * view.zoom) / Math.max(1, now - painting.at));
+        painting.width += (want - painting.width) * 0.35;
+        painting.at = now;
+        lastPaint.current = [px, py];
+        try {
+          session.paint_extend(px, py, (paintSize / 2) * painting.width);
+        } catch {
+          /* the layer went away under the stroke; the gesture ends below */
+        }
       }
       refresh(session);
       return;
@@ -8219,26 +8256,32 @@ export function App() {
     }
     if (drag.stroke) {
       // Only keep points that add something: a stroke sampled at screen
-      // resolution carries hundreds of anchors nobody can edit.
-      const last = drag.stroke[drag.stroke.length - 1];
-      const step = Math.hypot(drag.lastX - last[0], drag.lastY - last[1]);
-      if (step >= BRUSH_STEP) {
-        const now = performance.now();
+      // resolution carries hundreds of anchors nobody can edit. A step
+      // measured on the screen, so drawn zoomed in, what is drawn is
+      // kept: three of the page's pixels was a zigzag lost at 800%.
+      // Every sample the move carries, not only its last.
+      const samples = samplesOf(e);
+      samples.forEach((sample, k) => {
+        const [sx, sy] = k === samples.length - 1 ? [drag.lastX, drag.lastY] : docPoint(sample);
+        const last = drag.stroke![drag.stroke!.length - 1];
+        const step = Math.hypot(sx - last[0], sy - last[1]);
+        if (step * view.zoom < BRUSH_STEP) return;
+        const now = sample.timeStamp || performance.now();
         // A pen reports real pressure; a mouse always reads 0.5, so fall
         // back to speed — a fast stroke thins out, the way ink does.
         const w =
-          e.pointerType === "pen" && e.pressure > 0
-            ? 0.25 + e.pressure * 0.75
+          sample.pointerType === "pen" && sample.pressure > 0
+            ? 0.25 + sample.pressure * 0.75
             : speedWidth((step * view.zoom) / Math.max(1, now - (drag.lastAt ?? now)));
         const prev = drag.widths?.[drag.widths.length - 1] ?? 1;
         // Ease toward the new width: sample-to-sample jitter would show up
         // as a lumpy edge.
         drag.widths?.push(prev + (w - prev) * 0.35);
         drag.lastAt = now;
-        drag.stroke.push([drag.lastX, drag.lastY]);
+        drag.stroke!.push([sx, sy]);
         drag.moved = true;
-        setPenPoints([...drag.stroke]); // live line while drawing
-      }
+      });
+      if (drag.moved) setPenPoints([...drag.stroke]); // live line while drawing
     }
     if (drag.tool === "Crop") {
       if (toolNow.current !== "Crop") return;
@@ -8624,7 +8667,9 @@ export function App() {
         stroke = drag.shift && from ? [from, [px, py]] : [[px, py], [px + 0.01, py]];
         strokeWidths = [1, 1];
       }
-      const kept = withWidths(simplifyStroke(stroke, BRUSH_TOLERANCE), strokeWidths);
+      // Within two of the screen's pixels, not the page's: zoomed in, a
+      // stroke's turns were smoothed away.
+      const kept = withWidths(simplifyStroke(stroke, BRUSH_TOLERANCE / Math.max(view.zoom, 1e-3)), strokeWidths);
       if (kept.length < 2) return;
       const pts = kept.map((i) => stroke[i]);
       const widths = kept.map((i) => strokeWidths[i] ?? 1);
@@ -10514,6 +10559,15 @@ export function App() {
           !["select-all", "copy", "cut", "paste", "undo", "redo", "zoom-in", "zoom-out", "zoom-fit"].includes(held)
         )
           e.preventDefault();
+        return;
+      }
+      // Nothing but Escape while a stroke is being laid down (see the
+      // editor's own keys): Save wrote half a stroke.
+      if (
+        (paintingRef.current || toolDragRef.current?.tool === "Brush") &&
+        !["Escape", "Shift", "Alt", "Control", "Meta", " "].includes(e.key)
+      ) {
+        e.preventDefault();
         return;
       }
       const typing = isTextEntry(e.target);
@@ -12848,8 +12902,18 @@ export function App() {
           }
           if (!k || typeof k !== "object" || !("Vector" in k)) return [];
           const v = k.Vector;
-          if (fill) return v.fill && !v.gradient ? [{ SetKind: { id, kind: { Vector: { ...v, fill: b.fill } } } }] : [];
-          return v.stroke ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: b.stroke!.color } } } } }] : [];
+          // The colour, with each shape's own transparency: given the first
+          // one's, a shape half see-through came out solid.
+          const own = (next: AuthoredColor, was: AuthoredColor): AuthoredColor => {
+            const w = flatColor(was);
+            const a = "Srgb" in w ? w.Srgb.a : w.Cmyk.a;
+            if ("Named" in next) return { Named: { ...next.Named, means: own(next.Named.means, was) } };
+            return "Srgb" in next ? { Srgb: { ...next.Srgb, a } } : { Cmyk: { ...next.Cmyk, a } };
+          };
+          if (fill) return v.fill && !v.gradient ? [{ SetKind: { id, kind: { Vector: { ...v, fill: own(b.fill!, v.fill) } } } }] : [];
+          return v.stroke
+            ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]
+            : [];
         });
         if (more.length > 0) cmd = { Batch: [cmd, ...more] };
       }

@@ -74,6 +74,11 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
 /// that the file does not carry and that are not one of the fourteen
 /// every reader has, each with whether it is for Chinese, Japanese or
 /// Korean text.
+/// The most fonts not carried that are named, and the most fonts looked
+/// at in finding them.
+const NAMES_SAID_MOST: usize = 64;
+const FONTS_LOOKED_MOST: usize = 4096;
+
 /// What the walk for fonts has been through: the names said, and the
 /// forms looked in. A form listed many times over, in forms listed many
 /// times over, was walked each time: five forms each naming the next
@@ -81,10 +86,17 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
 #[derive(Default)]
 struct Seen {
     names: std::collections::HashSet<Vec<u8>>,
-    forms: std::collections::HashSet<(i32, i32)>,
+    /// Each form looked in, with the shallowest depth it was looked in
+    /// at: met first deep, where its own forms are not walked, and then
+    /// nearer the page, it is walked again from there. Kept once, from
+    /// wherever it was met first, a font two forms down was not said or
+    /// was, by the order of the page's names.
+    forms: std::collections::HashMap<(i32, i32), usize>,
     /// Forms looked in, all told, so a file of many different forms is
     /// read only so far.
     looked: usize,
+    /// Fonts looked at, all told.
+    fonts: usize,
 }
 
 fn fonts_not_carried(
@@ -103,6 +115,11 @@ fn fonts_not_carried(
         })
     };
     for key in fonts.keys().take(256) {
+        // Enough said, or enough looked at.
+        seen.fonts += 1;
+        if seen.names.len() >= NAMES_SAID_MOST || seen.fonts > FONTS_LOOKED_MOST {
+            break;
+        }
         let Some(font) = fonts.get::<Dict<'_>>(key.as_ref()) else {
             continue;
         };
@@ -180,7 +197,9 @@ fn fonts_not_carried(
         } else {
             base
         };
-        if seen.names.insert(name.as_bytes().to_vec()) {
+        // A few dozen said are enough to say it; a file listing tens of
+        // thousands held the reader half a minute counting them.
+        if seen.names.len() < NAMES_SAID_MOST && seen.names.insert(name.as_bytes().to_vec()) {
             out.push((name, cjk));
         }
     }
@@ -188,9 +207,11 @@ fn fonts_not_carried(
         for key in forms.keys().take(256) {
             // Each form once, and a few hundred in all.
             if let Some(r) = forms.get_ref(key.as_ref()) {
-                if !seen.forms.insert((r.obj_number, r.gen_number)) {
+                let at = (r.obj_number, r.gen_number);
+                if seen.forms.get(&at).is_some_and(|d| *d <= depth + 1) {
                     continue;
                 }
+                seen.forms.insert(at, depth + 1);
             }
             seen.looked += 1;
             if seen.looked > 512 {
@@ -460,6 +481,44 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(page.missing_fonts, vec![("Gill".to_string(), false)]);
+    }
+
+    /// A form met deep first and then nearer the page is walked from
+    /// there: kept from wherever it was met first, a font two forms
+    /// further down was said or not by the order of the page's names.
+    #[test]
+    fn a_form_met_again_nearer_the_page_is_walked_from_there() {
+        // The reader keeps a dictionary's names in the order of their
+        // hashes, so each pair of names is tried both ways round.
+        let pairs = [("XA", "XD"), ("A", "D"), ("P", "Q"), ("Fm0", "Fm1")];
+        for page_forms in pairs.iter().flat_map(|(a, b)| {
+            [
+                format!("/{a} 5 0 R /{b} 8 0 R"),
+                format!("/{b} 5 0 R /{a} 8 0 R"),
+            ]
+        }) {
+            let form = |inner: &str, fonts: &str| {
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << {inner} >> /Font << {fonts} >> >> /Length 0 >>\nstream\n\nendstream")
+            };
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /XObject << {page_forms} >> >> >>"),
+                "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+                form("/X 6 0 R", ""),
+                form("/X 7 0 R", ""),
+                form("/X 8 0 R", ""),
+                form("/X 9 0 R", ""),
+                form("", "/F 10 0 R"),
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Calibri >>".to_string(),
+            ];
+            let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+            assert_eq!(
+                page.missing_fonts,
+                vec![("Calibri".to_string(), false)],
+                "{page_forms}"
+            );
+        }
     }
 
     #[test]

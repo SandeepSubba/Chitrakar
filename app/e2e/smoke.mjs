@@ -6308,6 +6308,18 @@ assert(
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
   assert((await canvasPixel(280, 320))[3] === 0, "the line and the dab undo away");
+  // Taken back, the line has nothing to run on from: a shift-click after
+  // undo lays a dab, not a line from where the undone stroke ended.
+  await page.keyboard.down("Shift");
+  await page.mouse.move(...at(440, 360));
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  await page.waitForTimeout(300);
+  assert((await canvasPixel(280, 340))[3] === 0, "after undo, shift-click lays a dab, not a line from the old end");
+  assert((await canvasPixel(440, 360))[3] > 200, "the dab itself is there");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(250);
 
   // The eraser takes paint off this layer and leaves the page bare.
   await pickTool("Eraser");

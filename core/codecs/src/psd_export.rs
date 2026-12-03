@@ -480,6 +480,14 @@ pub fn write_psd(
         extra.extend_from_slice(&0u32.to_be_bytes()); // no blending ranges
         extra.extend(pascal(&r.name));
         block(b"luni", &unicode_name(&r.name), &mut extra);
+        // A layer with a mode of its own blends alone, with what is
+        // clipped to it each blending in its own mode, as the page draws
+        // them: left to Photoshop's default, the whole clipping group
+        // took the base's mode, and a red clipped to a Multiply base came
+        // out nearly black.
+        if &r.blend != b"norm" && &r.blend != b"pass" {
+            block(b"clbl", &[0, 0, 0, 0], &mut extra);
+        }
         if let Some((kind, key)) = r.section {
             let mut body = kind.to_be_bytes().to_vec();
             if kind == 1 {

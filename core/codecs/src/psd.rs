@@ -372,6 +372,11 @@ struct Record {
     blend: Option<BlendMode>,
     blend_key: [u8; 4],
     opacity: f32,
+    /// Its Fill, which is folded into `opacity` here.
+    fill: f32,
+    /// Whether Photoshop blends what is clipped to it as one group in
+    /// its mode (`clbl`, on unless the file says otherwise).
+    clips_as_group: bool,
     clipped: bool,
     visible: bool,
     section: Section,
@@ -952,7 +957,31 @@ fn read_layers(
     // (Photoshop's "bounding section divider"), then what is in it, then
     // the record that names it.
     let mut stack: Vec<Vec<PsdItem>> = vec![Vec::new()];
-    for ((rec, px), group_mask) in records.into_iter().zip(pixels).zip(group_masks) {
+    // Whether the record above each is clipped to it: a base.
+    let bases: Vec<bool> = (0..records.len())
+        .map(|i| records.get(i + 1).is_some_and(|r| r.clipped))
+        .collect();
+    for (((rec, px), group_mask), base) in
+        records.into_iter().zip(pixels).zip(group_masks).zip(bases)
+    {
+        // What Photoshop does with a clipping group that this does not:
+        // said, rather than drawn differently without a word.
+        if base && rec.fill < 1.0 {
+            lost.push(format!(
+                "the Fill of \"{}\", taken as its opacity: what is clipped to it is faded with it",
+                rec.name
+            ));
+        }
+        if base
+            && rec.clips_as_group
+            && !matches!(&rec.blend_key, b"norm" | b"pass")
+            && matches!(rec.section, Section::Pixels)
+        {
+            lost.push(format!(
+                "how what is clipped to \"{}\" blends: Photoshop blends it as one in that layer's mode, and here each keeps its own",
+                rec.name
+            ));
+        }
         if rec.adjustment {
             lost.push(format!("the adjustment layer \"{}\"", rec.name));
         }
@@ -1254,6 +1283,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let mut vector = None;
     let mut artboard = false;
     let mut group_blend: Option<[u8; 4]> = None;
+    let mut clips_as_group = true;
     while extra.left() >= 12 {
         let sig = extra.take(4)?;
         if sig != b"8BIM" && sig != b"8B64" {
@@ -1291,6 +1321,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
                 }
             }
             b"iOpa" => fill = d.u8().unwrap_or(255) as f32 / 255.0,
+            b"clbl" => clips_as_group = d.u8().unwrap_or(1) != 0,
             b"lfx2" | b"lrFX" | b"lmfx" => effects = true,
             b"vmsk" | b"vsms" => {
                 drawn = true;
@@ -1318,6 +1349,8 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
         blend,
         blend_key: key,
         opacity: opacity * fill,
+        fill,
+        clips_as_group,
         clipped,
         visible: flags & 2 == 0,
         section,
@@ -2038,6 +2071,41 @@ mod tests {
 
     fn solid(w: usize, h: usize, px: [u8; 4]) -> Vec<u8> {
         px.repeat(w * h)
+    }
+
+    /// What Photoshop does with a clipping group and this does not is
+    /// said: a base's Fill below 100%, taken as its opacity, and a base
+    /// with a mode of its own whose clipped layers Photoshop blends as one
+    /// in it. A file that says to blend them alone (`clbl` off) is drawn
+    /// here as Photoshop draws it, and says nothing.
+    #[test]
+    fn a_clipping_groups_fill_and_blending_are_said() {
+        let file = |fill: Option<u8>, clbl: Option<u8>| {
+            let mut base = layer("Base", [0, 0, 4, 4], solid(4, 4, [255, 0, 0, 255]));
+            base.blend = *b"mul ";
+            if let Some(f) = fill {
+                base.blocks.push((*b"iOpa", vec![f, 0, 0, 0]));
+            }
+            if let Some(c) = clbl {
+                base.blocks.push((*b"clbl", vec![c, 0, 0, 0]));
+            }
+            let mut top = layer("Top", [0, 0, 4, 4], solid(4, 4, [0, 0, 255, 255]));
+            top.clipped = true;
+            read_psd(&write(4, 4, &[base, top], &solid(4, 4, [0, 0, 0, 255])))
+                .unwrap()
+                .lost
+        };
+        let both = file(Some(0), None);
+        assert!(
+            both.iter().any(|n| n.contains("Fill of \"Base\"")),
+            "{both:?}"
+        );
+        assert!(
+            both.iter().any(|n| n.contains("blends it as one")),
+            "{both:?}"
+        );
+        let alone = file(None, Some(0));
+        assert!(alone.is_empty(), "{alone:?}");
     }
 
     #[test]

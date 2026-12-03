@@ -231,6 +231,10 @@ without reading anything else.*
      group made a picture, fractional frames exporting grey hairlines,
      float and YCbCr TIFFs losing their profiles, the monitor profile
      dropped by File › New.
+     The sixty-ninth: Stroke to shape on a copy copying the document,
+     PDF fonts said by the order of names, fast brush strokes drawn as
+     polygons, a zoomed brush losing what was drawn, a PSD group's soft
+     mask written twice, clipped layers blended as Photoshop's group.
      ⬜ until a broad pass finds nothing.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
@@ -13160,6 +13164,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A sixty-ninth audit (December 2026).** Its check of round 68: Stroke
+  to shape on a copy's own layer, and any drag into or out of a copy,
+  still copied the whole document to check the copy's layers, and with
+  enough large pictures stopped the engine (the copies' lists of their
+  own layers are played over alone); a form met first deep in a PDF,
+  where its own forms are not walked, was then passed over nearer the
+  page, so a font two forms down was said or not by the order of the
+  page's names (walked again from the shallower place); a PDF listing
+  tens of thousands of fonts it does not carry held the reader half a
+  minute counting them (sixty-four said, four thousand looked at); a
+  colour given to several picked shapes gave them the first one's
+  transparency too (each keeps its own). Limits: Each frame as a picture
+  writes frames in groups and in hidden groups, which the frames' PDF
+  leaves out; a lossless JPEG is still said to be damaged; Paste style
+  between two followers of one style detaches the target as a step.
+  Its editing pass, a digital painter: every brush kept one pointer
+  sample a frame, so a fast circle came out a polygon and a flick a
+  single dab (every sample the browser kept is laid); the vector Brush
+  dropped and smoothed away what was drawn zoomed in, measuring in the
+  page's pixels (in the screen's); a shift-click ran a line on from
+  where a stroke ended in another document, or one undone (forgotten on
+  a new document and on undo); undo, Delete or Save pressed in the middle
+  of a stroke cut it off, took the layer away or wrote half of it (held
+  back until the stroke ends; Escape still lets it go). Limits: painting
+  slows with the strokes under it on the same layer, past about a
+  hundred it falls behind the screen, and undoing one over two hundred
+  costs most of a second; alt-picking on a translucent stroke picks its
+  full colour; after undoing past the layer's making and redoing it, the
+  layer is not picked again; a brushed eraser hole on a shape stays put
+  when the shape moves.
+  Its files pass, Photoshop files both ways: a layered PSD with an
+  adjustment inside a softly masked group wrote the group's mask into
+  the adjustment's picture as well as on the group, so half came out a
+  quarter (drawn without it); a layer with its own mode was left to
+  Photoshop's default of blending what is clipped to it as one group in
+  that mode, so a red clipped to a Multiply base came out nearly black
+  (written to blend alone, as the page draws it); coming in, a base's
+  Fill below 100% faded what was clipped to it, and a blended base's
+  group blending was dropped, both without a word (said). Limits: a
+  layer's Fill is taken as its opacity; Photoshop's blending of a
+  clipping group as one in its base's mode is not drawn; Fill on the
+  special eight modes blends as opacity; a layer clipped to an
+  adjustment layer, which is left out, is clipped to the layer under it;
+  missing blend modes are named by their codes; transparency locks are
+  dropped.
   **A sixty-eighth audit (December 2026).** Its check of round 67: the
   new walk for a PDF's fonts went into every form each time it was
   named, so five forms each naming the next sixty-four times held the
