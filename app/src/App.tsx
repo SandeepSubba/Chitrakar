@@ -4564,7 +4564,14 @@ export function App() {
       // given, and the matte is stretched back over the page.
       const across = Math.max(session.width, session.height);
       const page = session.export_png_at(Math.min(1, 1280 / across), 0, 0, 0, 0);
+      const mark = session.history_mark();
       const { matte, side } = await subjectMatte(page);
+      // The page it was found on changed meanwhile (an undo, an edit, its
+      // layer gone): the matte would pick out what is no longer there.
+      if (liveSession.current !== session || session.history_mark() !== mark) {
+        alert("The subject was not picked: the document changed while it was looked for. Ask again.");
+        return true;
+      }
       session.pick_matte_grey(matte, side, side, id, selectionFeather, "replace");
       refresh(session);
       return true;
@@ -6788,6 +6795,25 @@ export function App() {
       // carrying on with one would make the page jump to wherever that
       // finger happens to be.
       if (touchesRef.current.size < 2) pinchRef.current = null;
+      // One of the pinch's own two lifted with a third still down: the
+      // two left take it on from where they are. Left to the two that
+      // began it, the page stood still under the fingers until all of
+      // them were lifted.
+      else if (
+        pinchRef.current &&
+        touchesRef.current.size === 2 &&
+        pinchRef.current.ids.includes(e.pointerId)
+      ) {
+        const pts = [...touchesRef.current.values()];
+        pinchRef.current = {
+          ids: [...touchesRef.current.keys()] as [number, number],
+          dist: Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]) || 1,
+          mid: [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2],
+          zoom: view.zoom,
+          x: view.x,
+          y: view.y,
+        };
+      }
       // Two fingers tapped and lifted is undo, three is redo — the
       // gesture every drawing app on a tablet has taught. Their pinch
       // has already let go of whatever the first finger had begun, so
@@ -7114,7 +7140,7 @@ export function App() {
     if (
       picked &&
       picked.kind === want &&
-      !picked.locked &&
+      !heldByLock(picked.id as NodeId) &&
       still(picked.id) &&
       frameOf(picked.parent as NodeId | undefined) === here
     )
@@ -7390,7 +7416,7 @@ export function App() {
       for (const c of [hit, selected]) {
         // Not a locked one, as the Fill tool passes it over: picked and
         // locked, a drag on empty page gave it a gradient.
-        if (c === undefined || c === null || layerAt(c)?.locked) continue;
+        if (c === undefined || c === null || heldByLock(c)) continue;
         const k = JSON.parse(session.kind_json(c)) as NodeKind;
         if (typeof k === "object" && "Vector" in k) {
           id = c;
@@ -7527,7 +7553,7 @@ export function App() {
     if (tool === "Fill") {
       const hit = session.hit_test(x, y);
       const ink = currentInk();
-      if (hit !== undefined && !layerAt(hit)?.locked) {
+      if (hit !== undefined && !heldByLock(hit)) {
         const k = JSON.parse(session.kind_json(hit)) as NodeKind;
         let next: NodeKind | null = null;
         if (typeof k === "object") {
@@ -7633,21 +7659,21 @@ export function App() {
       const onMask =
         !!picked &&
         picked.kind !== "paint" &&
-        !picked.locked &&
+        !heldByLock(picked.id as NodeId) &&
         (erasing || picked.painted_mask);
       let layer: NodeId | null;
       // The eraser with nothing it can rub at — nothing picked, or a
       // locked layer — does nothing; it used to make an empty paint layer
       // and rub at that, which changed nothing anyone could see.
-      if (erasing && !onMask && !(picked && picked.kind === "paint" && !picked.locked)) {
+      if (erasing && !onMask && !(picked && picked.kind === "paint" && !heldByLock(picked.id as NodeId))) {
         // Said once a visit, rather than nothing at all: the stroke
         // went nowhere and nothing said why.
-        const why = picked?.locked ? "locked" : "none";
+        const why = picked && heldByLock(picked.id as NodeId) ? "locked" : "none";
         if (!toldEraser.has(why)) {
           toldEraser.add(why);
           alert(
-            picked?.locked
-              ? `The eraser rubs at the picked layer, and ${picked.name} is locked.`
+            picked && heldByLock(picked.id as NodeId)
+              ? `The eraser rubs at the picked layer, and ${picked.name} ${picked.locked ? "is locked" : "is in a locked group"}.`
               : "The eraser rubs at the picked layer: pick one first. A paint layer is rubbed out; any other has a piece taken out of it, which the brush puts back.",
           );
         }
@@ -10435,6 +10461,10 @@ export function App() {
     /** What the block said when it was opened: a block just put down
      * says its placeholder until something is typed over it. */
     start?: string;
+    /** What it said when it was opened, kept when `start` is let go by
+     * typing: stepped all the way back, the block is as it was opened,
+     * and untouched again. */
+    origin?: string;
     /** Where the history stood when the Text tool had just put this
      * block down: the typing then joins the step that added it, and
      * letting it go unwritten takes the block away again. */
@@ -10537,6 +10567,7 @@ export function App() {
       id: selectedLayer.id,
       value: selectedKind.Text.text,
       start: selectedKind.Text.text,
+      origin: selectedKind.Text.text,
       fresh: fresh ? session.history_mark() : undefined,
     });
     setTimeout(() => {
@@ -10605,7 +10636,11 @@ export function App() {
     const was = selectedKind.Text;
     to.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
     typedOn.at = null;
-    setInlineText({ ...inlineText, value: step.text, start: undefined });
+    // Back to where it was opened: nothing of it is typed now, and a
+    // block just put down goes on Escape as one never typed into does —
+    // it stayed, its placeholder a step of its own.
+    const opened = back && from.current.length === 0;
+    setInlineText({ ...inlineText, value: step.text, start: opened ? inlineText.origin : undefined });
     preview({ SetKind: { id: inlineText.id, kind: { Text: { ...was, text: step.text, runs: step.runs } } } });
     requestAnimationFrame(() => {
       const el = inlineRef.current;
@@ -13704,8 +13739,17 @@ export function App() {
   const exportArtboards = () => {
     if (!session) return;
     // Not a hidden one, as the frames' PDF leaves it out: written, it
-    // came out a picture of nothing at all.
-    const boards = layers.filter(exportsAsFrame).filter((l) => l.visible);
+    // came out a picture of nothing at all. Nor one in a hidden group,
+    // which the page does not draw either: it was written whole.
+    const shown = (id: NodeId | null): boolean => {
+      let at = layerAt(id);
+      for (let depth = 0; at && depth < 256; depth++) {
+        if (!at.visible) return false;
+        at = layerAt(at.parent as NodeId | null);
+      }
+      return true;
+    };
+    const boards = layers.filter(exportsAsFrame).filter((l) => shown(l.id as NodeId));
     if (boards.length === 0) return;
     // One frame that will not come out stops the set: a page of
     // half-written files is worse than a page that says why.
@@ -14335,6 +14379,10 @@ export function App() {
    * kept from before File › New read the old one. */
   const openNextRawRef = useRef(openNextRaw);
   openNextRawRef.current = openNextRaw;
+  /** Why a development that took a while is not laid on: the document
+   * was undone or edited meanwhile, and what it was going onto is gone. */
+  const movedMeanwhile =
+    "the document was changed while it was developed (an undo or an edit), so it was not laid on; do it again";
   const finishDevelop = async (given: RawSettings, all = false) => {
     const d = developing;
     setDeveloping(null);
@@ -14355,6 +14403,7 @@ export function App() {
     await nextPaint();
     try {
       const was: [number, number] = [session.width, session.height];
+      const mark = session.history_mark();
       const got = await developedElsewhere(rawPacked.current, d.name, json);
       // Another document took the editor while this was developed (a
       // file opened from elsewhere): said, rather than placed into a
@@ -14374,6 +14423,11 @@ export function App() {
         );
         return;
       }
+      // Undone or edited while it was developed: landed then, a Place on
+      // a history undone to nothing became an Open of the raw alone, the
+      // undone steps beyond redoing, and a development again whose layer
+      // had been undone away was said in the engine's own words.
+      if (session.history_mark() !== mark) throw new Error(movedMeanwhile);
       if (d.layer === null) {
         placed(
           got
@@ -14419,6 +14473,7 @@ export function App() {
         const own = JSON.stringify(
           info.lensProfile && !unprofiled.uncorrected ? { ...unprofiled, lens_profile: info.lensProfile } : unprofiled,
         );
+        const mark = session.history_mark();
         const got = await developedElsewhere(packed, next.name, own);
         // The document went while this one was developed (File › New, an
         // Open): what is left is not placed into a page nobody can see,
@@ -14428,6 +14483,7 @@ export function App() {
           alert(`${lost.join(", ")} not placed: the document ${lost.length > 1 ? "they were" : "it was"} going into was closed while ${lost.length > 1 ? "they were" : "it was"} developed.`);
           break;
         }
+        if (session.history_mark() !== mark) throw new Error(movedMeanwhile);
         placed(
           got
             ? session.place_raw_pixels(got.rgba, got.width, got.height, own)
@@ -14489,6 +14545,12 @@ export function App() {
       if (liveSession.current !== session) {
         againBusy.current = false;
         alert(`${layer.name} was not developed again: its document was closed while its raw file was read.`);
+        return;
+      }
+      // Nor on one undone or deleted meanwhile.
+      if (!(JSON.parse(session.layers_json()) as LayerInfo[]).some((l) => l.id === layer.id)) {
+        againBusy.current = false;
+        alert(`${layer.name} was not developed again: it was taken away while its raw file was read.`);
         return;
       }
       await giveLensProfiles(session);
@@ -20394,8 +20456,8 @@ export function App() {
                             onBlur={() => {
                               if (effectGesture.current === `${at}:${field}`) endGesture();
                             }}
-                            title={`${EFFECT_LABELS[kind]} ${called}`}
-                            aria-label={`${EFFECT_LABELS[kind]} ${called}`}
+                            title={`${effectTitle(effect)} ${called}`}
+                            aria-label={`${effectTitle(effect)} ${called}`}
                           />
                         ))}
                         {/* Order matters: an outline under a drop shadow
@@ -20403,10 +20465,10 @@ export function App() {
                         <button
                           className="mask-button"
                           disabled={at === 0}
-                          aria-label={`Move ${EFFECT_LABELS[kind]} down`}
+                          aria-label={`Move ${effectTitle(effect)} down`}
                           onClick={() => {
                             setEffects(swapEffects(at, at - 1));
-                            keepEffectFocus(at - 1, `Move ${EFFECT_LABELS[kind]} down`);
+                            keepEffectFocus(at - 1, `Move ${effectTitle(effect)} down`);
                           }}
                         >
                           <Icon name="lower" size={14} />
@@ -20414,17 +20476,17 @@ export function App() {
                         <button
                           className="mask-button"
                           disabled={at === selectedEffects.length - 1}
-                          aria-label={`Move ${EFFECT_LABELS[kind]} up`}
+                          aria-label={`Move ${effectTitle(effect)} up`}
                           onClick={() => {
                             setEffects(swapEffects(at, at + 1));
-                            keepEffectFocus(at + 1, `Move ${EFFECT_LABELS[kind]} up`);
+                            keepEffectFocus(at + 1, `Move ${effectTitle(effect)} up`);
                           }}
                         >
                           <Icon name="raise" size={14} />
                         </button>
                         <button
                           className="mask-button"
-                          aria-label={`Remove ${EFFECT_LABELS[kind]}`}
+                          aria-label={`Remove ${effectTitle(effect)}`}
                           onClick={() =>
                             setEffects(
                               selectedEffects.filter((_, i) => i !== at),
@@ -20452,7 +20514,7 @@ export function App() {
                               onPointerUp={endGesture}
                               onKeyUp={endGesture}
                               onBlur={endGesture}
-                              aria-label={`${EFFECT_LABELS[kind]} ${label.toLowerCase()}`}
+                              aria-label={`${effectTitle(effect)} ${label.toLowerCase()}`}
                             />
                           </label>
                           );

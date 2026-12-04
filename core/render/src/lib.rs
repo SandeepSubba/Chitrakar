@@ -13566,6 +13566,62 @@ pub fn artboard_pixels(
     id: NodeId,
     scale: f32,
 ) -> Result<Option<Surface>, DocError> {
+    artboard_pixels_with(doc, id, scale, true)
+}
+
+/// The room a frame's export is drawn with past each side, in pixels
+/// (see [`artboard_pixels`]): what its effects, filters and feathers
+/// reach, held to 1024, and none on a frame whose margin would make it
+/// large. Asked first by whoever counts the memory the drawing takes,
+/// since a margin of a thousand doubles the pixels of a frame of four.
+pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> u32 {
+    let Ok(node) = doc.node(id) else { return 0 };
+    let Some((pw, ph)) = artboard_out_size(doc, id, scale) else {
+        return 0;
+    };
+    let world = ancestor_space(doc, id).compose(node.transform);
+    let (sx, sy) = (
+        (world.a * world.a + world.b * world.b).sqrt(),
+        (world.c * world.c + world.d * world.d).sqrt(),
+    );
+    let reach = (filter_reach(doc) as f32)
+        .max(effects_reach(doc) * 2.0)
+        .max(softening_reach(doc))
+        * scale
+        * sx.max(sy);
+    let past = if reach.is_finite() && reach > 0.0 {
+        ((reach.ceil() as u32).saturating_add(2)).min(1024)
+    } else {
+        0
+    };
+    // Only on a frame of a size whose margin is cheap. Asked for blind,
+    // the margin on a frame ten thousand pixels square with a shadow
+    // stopped the engine; and asking first whether there was room grew
+    // the engine's memory to its ceiling to find out — memory a
+    // WebAssembly page never gives back — so the drawing after it found
+    // none, and frames of eight thousand that had exported stopped it.
+    // Past this many pixels a frame is drawn to its edge, as it was.
+    const MARGIN_MOST: u64 = 48_000_000;
+    let (w, h) = (
+        pw.min(u32::MAX as f32) as u64,
+        ph.min(u32::MAX as f32) as u64,
+    );
+    if (w + 2 * past as u64) * (h + 2 * past as u64) > MARGIN_MOST {
+        0
+    } else {
+        past
+    }
+}
+
+/// [`artboard_pixels`], drawn to the frame's edge and no further when
+/// `margin` is false: what an export falls back to when the margin
+/// would not fit in memory but the frame alone does.
+pub fn artboard_pixels_with(
+    doc: &Document,
+    id: NodeId,
+    scale: f32,
+    margin: bool,
+) -> Result<Option<Surface>, DocError> {
     let node = doc.node(id)?;
     let Some((width, height)) = frame_size(doc, id) else {
         return Ok(None);
@@ -13590,28 +13646,12 @@ pub fn artboard_pixels(
     // back: drawn to the frame's edge and no further, a feathered mask
     // meeting the edge was softened as if it carried on past it, full
     // to the last row where the canvas fades.
-    let reach = (filter_reach(doc) as f32)
-        .max(effects_reach(doc) * 2.0)
-        .max(softening_reach(doc))
-        * scale
-        * sx.max(sy);
-    let mut past = if reach.is_finite() && reach > 0.0 {
-        ((reach.ceil() as u32).saturating_add(2)).min(1024)
+    let past = if margin {
+        artboard_margin(doc, id, scale)
     } else {
         0
     };
     let (w, h) = (pw as u32, ph as u32);
-    // Only on a frame of a size whose margin is cheap. Asked for blind,
-    // the margin on a frame ten thousand pixels square with a shadow
-    // stopped the engine; and asking first whether there was room grew
-    // the engine's memory to its ceiling to find out — memory a
-    // WebAssembly page never gives back — so the drawing after it found
-    // none, and frames of eight thousand that had exported stopped it.
-    // Past this many pixels a frame is drawn to its edge, as it was.
-    const MARGIN_MOST: u64 = 48_000_000;
-    if (w as u64 + 2 * past as u64) * (h as u64 + 2 * past as u64) > MARGIN_MOST {
-        past = 0;
-    }
     // At the frame's own scale, not stretched to whole pixels: a frame
     // 415.35 wide drawn into 415 was shrunk by a part in a thousand, and
     // every crisp hairline in it came out grey. What a fraction of a

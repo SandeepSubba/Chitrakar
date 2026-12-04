@@ -289,23 +289,7 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
                 break;
             }
             let key: [u8; 4] = lm.take(4)?.try_into().unwrap_or([0; 4]);
-            let wide = big
-                && matches!(
-                    &key,
-                    b"Lr16"
-                        | b"Lr32"
-                        | b"Layr"
-                        | b"LMsk"
-                        | b"Mt16"
-                        | b"Mt32"
-                        | b"Mtrn"
-                        | b"Alph"
-                        | b"FMsk"
-                        | b"lnk2"
-                        | b"FEid"
-                        | b"FXid"
-                        | b"PxSD"
-                );
+            let wide = big && wide_key(&key);
             let n = if wide {
                 lm.len(true)?
             } else {
@@ -400,6 +384,36 @@ struct Record {
     artboard: bool,
 }
 
+/// The tagged blocks whose length a PSB says in eight bytes rather than
+/// four: Adobe's list, and those other readers have met in files (a
+/// shape's links and paths, a smart object's, an artboard's).
+fn wide_key(key: &[u8; 4]) -> bool {
+    matches!(
+        key,
+        b"Lr16"
+            | b"Lr32"
+            | b"Layr"
+            | b"LMsk"
+            | b"Mt16"
+            | b"Mt32"
+            | b"Mtrn"
+            | b"Alph"
+            | b"FMsk"
+            | b"lnk2"
+            | b"lnk3"
+            | b"lnkE"
+            | b"FEid"
+            | b"FXid"
+            | b"FELS"
+            | b"PxSD"
+            | b"cinf"
+            | b"pths"
+            | b"extd"
+            | b"extn"
+            | b"artd"
+    )
+}
+
 /// A vector mask: its subpaths, each with how it combines with those
 /// before it and a run of knots (the control point coming in, the
 /// anchor, the control point going out, as x and y in fractions of the
@@ -423,6 +437,10 @@ impl VectorMask {
             return None;
         }
         let mut paths: Vec<(i16, Vec<[f64; 6]>)> = Vec::new();
+        // The initial fill record: whether the mask starts out showing
+        // everything, which with no path is Reveal All and without it
+        // Hide All.
+        let mut reveal = false;
         let fixed =
             |b: &[u8]| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64 / (1 << 24) as f64;
         while d.left() >= 26 {
@@ -446,11 +464,18 @@ impl VectorMask {
                         path.push(knot);
                     }
                 }
+                8 => reveal = u16::from_be_bytes([rec[2], rec[3]]) != 0,
                 _ => {}
             }
         }
         paths.retain(|(_, p)| p.len() >= 2);
-        (!paths.is_empty()).then_some(VectorMask {
+        // No path: Reveal All is no mask at all, and Hide All a mask of
+        // nothing (no paths, filled from nothing) — read as no mask, it
+        // showed the whole layer.
+        if paths.is_empty() && reveal {
+            return None;
+        }
+        Some(VectorMask {
             paths,
             invert: flags & 1 != 0,
             density: 1.0,
@@ -458,20 +483,40 @@ impl VectorMask {
         })
     }
 
-    /// How much of each pixel of a box the mask shows. Each subpath is
+    /// How much of each pixel of a box the mask shows. The subpaths are
+    /// read as shapes: one that says how it combines begins a shape, and
+    /// each after it saying -1 is part of that shape (the hole in a ring,
+    /// the inside of a letter), filled with it even-odd. Each shape is
     /// combined with those before it as it says — added, taken away,
-    /// overlapped, or either but not both — from nothing; a file from
-    /// before shapes said how (every one -1) fills them all even-odd, as
-    /// Photoshop's classic paths are. Then inverted and its density laid
-    /// on, as the file says.
+    /// overlapped, or either but not both — from nothing, except that a
+    /// first shape taking away or overlapping starts from everything (a
+    /// lone Subtract shows all but the shape). A file from before shapes
+    /// said how (every one -1) fills them all even-odd, as Photoshop's
+    /// classic paths are. Then inverted and its density laid on, as the
+    /// file says. Each -1 read as a shape of its own, a ring came in a
+    /// filled square; a first Subtract hid the whole layer.
     fn coverage(&self, page: (f64, f64), x0: i32, y0: i32, w: usize, h: usize) -> Vec<f32> {
         let mut out = if self.paths.iter().all(|(op, _)| *op < 0) {
             let all: Vec<&[[f64; 6]]> = self.paths.iter().map(|(_, p)| p.as_slice()).collect();
-            fill_knots(&all, page, x0, y0, w, h)
+            if all.is_empty() {
+                vec![0f32; w * h]
+            } else {
+                fill_knots(&all, page, x0, y0, w, h)
+            }
         } else {
-            let mut acc = vec![0f32; w * h];
+            let mut shapes: Vec<(i16, Vec<&[[f64; 6]]>)> = Vec::new();
             for (op, path) in &self.paths {
-                let c = fill_knots(&[path.as_slice()], page, x0, y0, w, h);
+                match shapes.last_mut() {
+                    Some((_, parts)) if *op == -1 => parts.push(path.as_slice()),
+                    _ => shapes.push((*op, vec![path.as_slice()])),
+                }
+            }
+            let mut acc = vec![0f32; w * h];
+            for (k, (op, parts)) in shapes.iter().enumerate() {
+                if k == 0 && matches!(op, 2 | 3) {
+                    acc.iter_mut().for_each(|a| *a = 1.0);
+                }
+                let c = fill_knots(parts, page, x0, y0, w, h);
                 for (a, c) in acc.iter_mut().zip(c) {
                     *a = match op {
                         2 => *a * (1.0 - c),
@@ -1062,8 +1107,39 @@ fn read_layers(
         }
     }
     let mut items = stack.pop().unwrap_or_default();
+    clipped_to_nothing(&mut items, lost);
     settle_passes(&mut items, lost);
     Ok(items)
+}
+
+/// The bottom layers of a group (or of the file) clipped to the layer
+/// under them have none: Photoshop shows nothing of them. The page draws
+/// the bottom one of a run whole, whatever it says, so they come in
+/// hidden — shown, a layer the file had nowhere covered the page.
+fn clipped_to_nothing(items: &mut [PsdItem], lost: &mut Vec<String>) {
+    let mut leading = true;
+    for item in items.iter_mut() {
+        let (clipped, visible) = match item {
+            PsdItem::Pixels(p) => (p.clipped, &mut p.visible),
+            PsdItem::Group {
+                clipped,
+                visible,
+                children,
+                ..
+            } => {
+                clipped_to_nothing(children, lost);
+                (*clipped, visible)
+            }
+        };
+        leading &= clipped;
+        if leading && *visible {
+            *visible = false;
+            let note = "layers clipped with nothing under them, which Photoshop shows nothing of, come in hidden";
+            if !lost.iter().any(|l| l == note) {
+                lost.push(note.to_string());
+            }
+        }
+    }
 }
 
 /// Pass Through, every Photoshop group's own mode, blends what is in the
@@ -1297,7 +1373,15 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
             break;
         }
         let key: [u8; 4] = extra.take(4)?.try_into().unwrap_or([0; 4]);
-        let n = extra.u32()? as usize;
+        // In a PSB some blocks say their length in eight bytes, in a
+        // layer's record as much as after the layers: read in four, a
+        // group's name and its kind after such a block were lost, and
+        // the group came in a picture of one pixel.
+        let n = if big && wide_key(&key) {
+            extra.len(true)?
+        } else {
+            extra.u32()? as usize
+        };
         let mut d = extra.sub(n.min(extra.left()))?;
         if n % 2 == 1 && extra.left() > 0 {
             extra.p += 1;
@@ -2292,6 +2376,102 @@ mod tests {
             (at([1, 2], 5, 4), at([1, 2], 5, 2), at([1, 2], 2, 4)),
             (0, 255, 0)
         );
+
+        // A ring: the square inside says -1, part of the shape before it,
+        // so it is the ring's hole.
+        let one = |rects: &[([f64; 4], i16)], fill: Option<u16>, x: i32, y: i32| {
+            let mut red = layer("Cut", [0, 0, 8, 10], solid(10, 8, [255, 0, 0, 255]));
+            let mut v = vector_mask_of(10.0, 8.0, rects);
+            if let Some(fill) = fill {
+                // The initial fill record, after the fill rule's.
+                let mut r = 8u16.to_be_bytes().to_vec();
+                r.extend_from_slice(&fill.to_be_bytes());
+                r.extend(std::iter::repeat_n(0u8, 22));
+                v.splice(34..34, r);
+            }
+            red.blocks.push((*b"vmsk", v));
+            let f = read_psd(&write(10, 8, &[red], &solid(10, 8, [0, 0, 0, 255]))).unwrap();
+            let PsdItem::Pixels(p) = &f.items[0] else {
+                panic!()
+            };
+            p.mask.as_ref().map_or(255, |m| {
+                m.rgba[(((y - m.top) * m.width as i32 + (x - m.left)) * 4) as usize]
+            })
+        };
+        let ring = [([1.0, 1.0, 9.0, 7.0], 1), ([3.0, 3.0, 7.0, 5.0], -1)];
+        assert_eq!(
+            (one(&ring, None, 2, 2), one(&ring, None, 5, 4)),
+            (255, 0),
+            "a ring has its hole"
+        );
+        // A lone shape taken away shows all but the shape; one overlapped,
+        // the shape.
+        let alone = |op: i16, x: i32, y: i32| one(&[([3.0, 3.0, 7.0, 5.0], op)], None, x, y);
+        assert_eq!((alone(2, 1, 1), alone(2, 5, 4)), (255, 0), "subtract first");
+        assert_eq!(
+            (alone(3, 1, 1), alone(3, 5, 4)),
+            (0, 255),
+            "intersect first"
+        );
+        // No path: Hide All hides, Reveal All shows.
+        assert_eq!(one(&[], Some(0), 5, 4), 0, "hide all");
+        assert_eq!(one(&[], Some(1), 5, 4), 255, "reveal all");
+    }
+
+    /// A bottom layer clipped to the layer under it has none, and
+    /// Photoshop shows nothing of it: it comes in hidden, and says so.
+    #[test]
+    fn a_layer_clipped_to_nothing_comes_in_hidden() {
+        let mut low = layer("Low", [0, 0, 8, 10], solid(10, 8, [255, 0, 0, 255]));
+        low.clipped = true;
+        let high = layer("High", [0, 0, 4, 4], solid(4, 4, [0, 0, 255, 255]));
+        let f = read_psd(&write(10, 8, &[low, high], &solid(10, 8, [0, 0, 0, 255]))).unwrap();
+        let shown: Vec<bool> = f
+            .items
+            .iter()
+            .map(|i| match i {
+                PsdItem::Pixels(p) => p.visible,
+                PsdItem::Group { visible, .. } => *visible,
+            })
+            .collect();
+        assert_eq!(shown, [false, true]);
+        assert!(f.lost.iter().any(|l| l.contains("clipped with nothing")));
+    }
+
+    /// In a PSB a layer's record can hold a block whose length is eight
+    /// bytes (a shape's `cinf`); read in four, what came after it — the
+    /// group's kind and its name — was lost.
+    #[test]
+    fn a_psbs_wide_block_in_a_layer_record_is_stepped_over() {
+        let mut b = Vec::new();
+        for v in [0i32, 0, 0, 0] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        b.extend_from_slice(&0u16.to_be_bytes()); // no channels
+        b.extend_from_slice(b"8BIMnorm");
+        b.extend_from_slice(&[255, 0, 0, 0]);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0u32.to_be_bytes()); // no mask
+        extra.extend_from_slice(&0u32.to_be_bytes()); // no ranges
+        extra.extend_from_slice(&[1, b'g', 0, 0]);
+        extra.extend_from_slice(b"8BIMcinf");
+        extra.extend_from_slice(&8u64.to_be_bytes());
+        extra.extend_from_slice(&[7; 8]);
+        extra.extend_from_slice(b"8BIMlsct");
+        extra.extend_from_slice(&4u32.to_be_bytes());
+        extra.extend_from_slice(&1u32.to_be_bytes());
+        extra.extend_from_slice(b"8BIMluni");
+        extra.extend_from_slice(&12u32.to_be_bytes());
+        extra.extend_from_slice(&2u32.to_be_bytes());
+        for c in "Gr".encode_utf16() {
+            extra.extend_from_slice(&c.to_be_bytes());
+        }
+        extra.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        b.extend(extra);
+        let rec = read_record(&mut R { b: &b, p: 0 }, true).unwrap();
+        assert!(matches!(rec.section, Section::Opens), "a group");
+        assert_eq!(rec.name, "Gr");
     }
 
     #[test]

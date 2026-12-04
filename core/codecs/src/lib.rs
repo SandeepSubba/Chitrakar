@@ -226,11 +226,14 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     // read them and says in the EXIF which way is up; every viewer turns
     // the picture to match, so it comes in turned.
     // A JPEG's by its first EXIF segment, as every viewer reads it.
-    let orientation = crate::exif::jpeg_orientation(bytes)
-        .and_then(image::metadata::Orientation::from_exif)
-        .map(Ok)
-        .unwrap_or_else(|| image::ImageDecoder::orientation(&mut decoder))
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    // Only a JPEG with no EXIF segment is left to the decoder, which
+    // reads the last: one whose first segment did not say was turned by
+    // what a second said, where every viewer shows it as it lies.
+    let orientation = match crate::exif::jpeg_said_orientation(bytes) {
+        Some(said) => said.and_then(image::metadata::Orientation::from_exif),
+        None => image::ImageDecoder::orientation(&mut decoder).ok(),
+    }
+    .unwrap_or(image::metadata::Orientation::NoTransforms);
     let (width, height, mut rgba8) = match eight_bit(decoder)? {
         Ok(done) => done,
         Err(decoder) => {
@@ -813,6 +816,25 @@ mod tests {
         file.extend_from_slice(&jpeg[2..]);
         let img = decode(&file).unwrap();
         assert_eq!((img.width, img.height), (h, w), "by the first segment");
+        // A first segment that says nothing a reader takes (0 is no
+        // orientation) is the one read all the same: the 6 after it is
+        // not, and the picture comes in as it lies.
+        let mut file = jpeg[..2].to_vec();
+        file.extend_from_slice(&segment(0));
+        file.extend_from_slice(&segment(6));
+        file.extend_from_slice(&jpeg[2..]);
+        let img = decode(&file).unwrap();
+        assert_eq!((img.width, img.height), (w, h), "a first segment silent");
+        // Nor is an orientation said to be two numbers.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x02\0\0\0".to_vec();
+        exif.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut file = jpeg[..2].to_vec();
+        file.extend_from_slice(&[0xff, 0xe1]);
+        file.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        file.extend_from_slice(&exif);
+        file.extend_from_slice(&jpeg[2..]);
+        let img = decode(&file).unwrap();
+        assert_eq!((img.width, img.height), (w, h), "a count of two");
     }
 
     #[test]

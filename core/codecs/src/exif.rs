@@ -49,7 +49,19 @@ fn exif_of_jpeg(file: &[u8]) -> Option<&[u8]> {
 /// decoder kept the last one, and a file with two came in turned unlike
 /// it does everywhere else. `None` when there is none to say.
 pub fn jpeg_orientation(file: &[u8]) -> Option<u8> {
+    jpeg_said_orientation(file).flatten()
+}
+
+/// [`jpeg_orientation`], told apart from a JPEG with no EXIF at all
+/// (`None`): one whose first EXIF segment says nothing, or nothing a
+/// reader takes, is `Some(None)` — shown as it lies, whatever a later
+/// segment says, as Chromium shows it.
+pub fn jpeg_said_orientation(file: &[u8]) -> Option<Option<u8>> {
     let t = exif_of_jpeg(file)?;
+    Some(orientation_in(t))
+}
+
+fn orientation_in(t: &[u8]) -> Option<u8> {
     let little = match t.get(..4)? {
         [b'I', b'I', 42, 0] => true,
         [b'M', b'M', 0, 42] => false,
@@ -72,7 +84,15 @@ pub fn jpeg_orientation(file: &[u8]) -> Option<u8> {
     let n = u16_at(ifd)? as usize;
     (0..n.min(512)).find_map(|i| {
         let e = ifd + 2 + i * 12;
-        (u16_at(e)? == 0x0112 && u16_at(e + 2)? == 3)
+        // One SHORT, as the standard has it and the browsers ask: one
+        // said to be two of them was turned where Chromium shows it as
+        // it lies.
+        let count = if little {
+            u32::from(u16_at(e + 4)?) | u32::from(u16_at(e + 6)?) << 16
+        } else {
+            u32::from(u16_at(e + 4)?) << 16 | u32::from(u16_at(e + 6)?)
+        };
+        (u16_at(e)? == 0x0112 && u16_at(e + 2)? == 3 && count == 1)
             .then(|| u16_at(e + 8))
             .flatten()
             .and_then(|v| u8::try_from(v).ok())

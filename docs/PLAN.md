@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-eighth: a frame's shadows stopping the engine on
+     export, two halves of the page turned inside out kept as nothing,
+     comps losing a layer put back as another, a live copy drawing its
+     stand-in over the original's, Photoshop vector masks with holes
+     filled, a raw development landing on an undone history.
      The seventy-seventh: Inverse holding the page a minute on a wand's
      sky, frames of 64 megapixels refused, styling the whole text leaving
      the block's controls dead, double spaces breaking justification, a
@@ -13204,6 +13209,73 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-eighth audit (December 2026).** Its check of round 77: a
+  frame's export counted the memory of the frame alone, and the room
+  drawn past its edges for shadows and feathers — up to a thousand
+  pixels a side — doubled it, so a 4800-square frame of shadowed groups
+  stopped the engine (counted with the room, and drawn to its edge where
+  only the room does not fit); two halves of the page added together and
+  turned inside out were kept as a region of nothing, the page's middle
+  read on the hair between them (a point is held if any of a few around
+  it is inside), two triangles meeting on the diagonal added together
+  came out one of them inside out (a ring is the page's frame only if it
+  fills its box), and a box a hair short of the page was kept as a rim
+  (thin as a region, even-odd, is nothing); one of a pinch's own two
+  fingers lifted with a third down left the two still down doing nothing
+  (they take the pinch on); Paint, the Eraser, Fill and Gradient worked
+  on layers inside a locked group (held as moves are; the engine refuses
+  a brush and a painted mask on one); a JPEG whose first EXIF segment
+  did not say its orientation was turned by a later one, and an
+  orientation said to be two numbers was taken (the first segment alone,
+  one number). Limits: a damaged JPEG sampled 0 is said to be a rare
+  sampling.
+  Its editing pass, frames, comps, live copies and Repeat: a layer put
+  back in its place as another — Text to shapes, Stroke to shape, one
+  layer merged, the knife's pieces — was lost from every comp, and two
+  comps then said they were showing (carried to what took its place,
+  moved as it was moved); the original's layer a copy stood in for,
+  grouped or moved into another group, left the copy drawing its own
+  over the original's (its own goes, as when the layer goes); a copy of
+  a frame stretched with its holder was moved its whole change on a
+  right or centre pin and ran past its margin (less what it grew); a
+  live copy of a Multiply layer went into a PSD as Normal (the blend it
+  draws with); Each frame as a picture wrote frames in a hidden group.
+  Limits: hiding an original hides its copies; pins set with several
+  layers picked go to one; a frame's ground unticked and ticked comes
+  back white; a stand-in text is not opened by a double-click on the
+  canvas.
+  Its files pass, Photoshop both ways: a vector mask's -1 subpaths were
+  read as shapes of their own, so a ring came in a filled square, a
+  first Subtract or Intersect hid the whole layer, and Hide All showed
+  everything (shapes as Photoshop's: -1 is part of the shape before; a
+  first Subtract starts from everything; the initial fill read); in a
+  PSB, blocks whose length is eight bytes were read in four inside a
+  layer's record, and a group became a picture of a pixel, and some
+  after the layers dropped every layer (Adobe's and other readers' list,
+  in both places); a layer clipped with nothing under it, which the page
+  draws whole, went out clipped and Photoshop showed nothing, and came
+  in shown where Photoshop shows nothing (written unclipped; read
+  hidden, said); a layer clipped to an adjustment, which the page holds
+  to nothing, was clipped to the adjustment's picture (written
+  unclipped). Limits: a 16-bit file of three 100-megapixel layers with
+  its composite runs the engine out of memory; a vector mask of hundreds
+  of thousands of knots takes minutes; a pixel mask under about 1500
+  pixels written with its real mask before its parameters is dropped;
+  duotone, multichannel and spot channels come in without a note.
+  Its interface pass, undo and history: a raw file being developed —
+  placed, or developed again — landed on whatever the history had become
+  meanwhile, so two undos during it made the Place an Open of the raw
+  alone with the undone steps beyond redoing, and a layer undone away
+  was said in the engine's words (a development that lands on a history
+  that moved is refused and said, and so is the subject the model found);
+  a new text block typed into and undone back to its placeholder in the
+  editor stayed on Escape (stepped back to where it was opened, it is
+  untouched again); an outer glow's sliders were named a drop shadow's.
+  Limits: a colour well's change undone while it holds the focus cannot
+  be redone; Delete with a history row focused deletes the picked layer;
+  undoing an Open keeps the picture's name and dpi; the bar's Undo takes
+  a whole new text block where Ctrl+Z walks its typing; selection steps
+  are all called "Select".
   **A seventy-seventh audit (December 2026).** Its check of round 76:
   Inverse measured every region with the shape booleans to ask whether
   it was the whole page, and a wand's sky of fifty thousand rings held

@@ -2397,6 +2397,26 @@ assert(
     (await inkCount(740, 590, 1100, 710)) === 0,
   "Escape on a block nothing was written into takes it away",
 );
+// And so does one whose typing was all undone in the editor: stepped
+// back to its placeholder it is unwritten again, and stayed as a step.
+await pickTool("Text");
+await page.mouse.click(box.x + 750 * sx, box.y + 600 * sy);
+await page.waitForTimeout(300);
+await page.keyboard.type("ab");
+await page.waitForTimeout(150);
+for (let i = 0; i < 3; i++) {
+  if ((await page.locator(".inline-text").inputValue()) === "Text") break;
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(150);
+}
+assert((await page.locator(".inline-text").inputValue()) === "Text", "the typing is undone in the editor");
+await page.keyboard.press("Escape");
+await page.waitForTimeout(200);
+assert(
+  (await page.locator(".panel ul li", { hasText: "Text" }).count()) === 0 &&
+    (await inkCount(740, 590, 1100, 710)) === 0,
+  "Escape on a block whose typing was undone takes it away",
+);
 // What is typed into a new block is part of putting it down: one step,
 // so one undo takes the block, not the typing and then a "Text".
 await pickTool("Text");
@@ -3281,7 +3301,7 @@ assert(
     `a light glow lands on both sides alike (${left} | ${right})`,
   );
   const spreadAt = async (v) => {
-    await setSlider("Drop shadow spread", v);
+    await setSlider("Outer glow spread", v);
     await page.waitForTimeout(250);
     return (await canvasPixel(510, 200))[3];
   };
@@ -3312,15 +3332,15 @@ assert(
     `an inner glow lights the shape's own edge (${rim} against ${middle})`,
   );
   const unchoked = rim[0];
-  await setSlider("Inner shadow choke", 0.9);
+  await setSlider("Inner glow choke", 0.9);
   await page.waitForTimeout(250);
   assert(
     (await canvasPixel(490, 200))[0] > middle[0] + 40 &&
       (await canvasPixel(497, 200))[0] >= unchoked,
     "choked, it lights further in",
   );
-  await page.click('button[aria-label="Remove Inner shadow"]');
-  await page.click('button[aria-label="Remove Drop shadow"]');
+  await page.click('button[aria-label="Remove Inner glow"]');
+  await page.click('button[aria-label="Remove Outer glow"]');
   await page.waitForTimeout(300);
   assert(
     (await page.locator('.panel ul li [title="This layer has effects"]').count()) === 0,

@@ -2332,6 +2332,74 @@ impl Session {
     /// move of the group is undone by showing the comp, as a move of its
     /// layers was before they were grouped. `None` where no comp keeps
     /// any of them.
+    /// A layer put back in its place as others — text turned to shapes,
+    /// a stroke outlined, one layer merged, a shape cut with the knife —
+    /// is in every comp as the layer was: shown or hidden, as opaque, and
+    /// moved as it was moved (the comp's place for the old layer, carried
+    /// onto the new one's place relative to it). Left naming the layer
+    /// that went, a comp lost it, and two comps were said to be showing.
+    fn comps_replaced(&self, from: NodeId, to: &[(NodeId, Transform)]) -> Option<Command> {
+        let now = self.doc.node(from).ok()?.transform;
+        Self::comps_carried_onto(self.doc.comps(), now, from, to)
+            .map(|comps| Command::SetComps { comps })
+    }
+
+    /// [`Self::comps_replaced`] over a list of comps, for the layer `from`
+    /// whose place is `now`.
+    fn comps_carried_onto(
+        comps: &[chitrakar_doc::LayerComp],
+        now: Transform,
+        from: NodeId,
+        to: &[(NodeId, Transform)],
+    ) -> Option<Vec<chitrakar_doc::LayerComp>> {
+        let back = chitrakar_render::invert(now)?;
+        let mut changed = false;
+        let comps = comps
+            .iter()
+            .map(|comp| {
+                let mut out = comp.clone();
+                if let Some(at) = out.layers.iter().position(|k| k.id == from) {
+                    let kept = out.layers.remove(at);
+                    for (i, (id, placed)) in to.iter().enumerate() {
+                        out.layers.insert(
+                            at + i,
+                            chitrakar_doc::CompLayer {
+                                id: *id,
+                                visible: kept.visible,
+                                opacity: kept.opacity,
+                                transform: kept.transform.compose(back.compose(*placed)),
+                            },
+                        );
+                    }
+                    changed = true;
+                }
+                out
+            })
+            .collect();
+        changed.then_some(comps)
+    }
+
+    /// The blend a layer is drawn with. A live copy left at Normal draws
+    /// with its original's blend, so that is the blend a picture of it
+    /// keeps (merged, or written into a PSD) — unless a copy on the way
+    /// wears effects of its own: it is drawn on a surface of its own,
+    /// where the copied blend is spent, and what it drew was Normal.
+    fn drawn_blend(doc: &Document, id: NodeId) -> Result<chitrakar_doc::BlendMode, EngineError> {
+        let mut at = doc.node(id)?;
+        let mut blend = at.blend;
+        for _ in 0..64 {
+            let NodeKind::Instance { of, .. } = &at.kind else {
+                break;
+            };
+            if blend != chitrakar_doc::BlendMode::Normal || !at.effects.is_empty() {
+                break;
+            }
+            at = doc.node(*of)?;
+            blend = at.blend;
+        }
+        Ok(blend)
+    }
+
     fn comps_with_group(&self, group: NodeId, members: &[NodeId]) -> Option<Command> {
         let comps: Vec<chitrakar_doc::LayerComp> = self
             .doc
@@ -2424,6 +2492,11 @@ impl Session {
             node: Box::new(group),
         }];
         cmds.extend(carried);
+        // A live copy's own layer for one of these stands in for a layer
+        // of the original's that is the original's no longer, but the
+        // group's: it goes. Left, the copy drew the original's layer in
+        // the group and its own over it, with no row to let it go by.
+        cmds.extend(self.stand_ins_let_go(&ordered));
         if all_clipped {
             cmds.extend(ordered.iter().map(|id| Command::SetClipped {
                 id: *id,
@@ -2608,23 +2681,7 @@ impl Session {
             }
             [only] => {
                 let node = scratch.node(*only)?;
-                // A live copy left at Normal draws with its original's
-                // blend, so that is the blend its picture must keep —
-                // unless a copy on the way wears effects of its own: it
-                // is drawn on a surface of its own, where the copied
-                // blend is spent, and what it drew was Normal.
-                let mut blend = node.blend;
-                let mut at = node;
-                for _ in 0..64 {
-                    let NodeKind::Instance { of, .. } = &at.kind else {
-                        break;
-                    };
-                    if blend != chitrakar_doc::BlendMode::Normal || !at.effects.is_empty() {
-                        break;
-                    }
-                    at = scratch.node(*of)?;
-                    blend = at.blend;
-                }
+                let blend = Self::drawn_blend(&scratch, *only)?;
                 let kept = (blend, node.clipped);
                 gather.push(Command::SetBlendMode {
                     id: *only,
@@ -2734,6 +2791,7 @@ impl Session {
         // were pinned alike: made Start/Start, a picture of layers pinned
         // to a frame's far corner stayed put when the frame grew.
         picture.pinned = self.shared_pinning(&showing);
+        let placed = picture.transform;
         let new_id = self.doc.peek_next_id();
         let mut cmds = vec![Command::AddNode {
             parent,
@@ -2757,6 +2815,7 @@ impl Session {
         };
         if let Some(only) = one_layer {
             cmds.extend(self.stand_ins_carried(only, new_id));
+            cmds.extend(self.comps_replaced(only, &[(new_id, placed)]));
         } else {
             cmds.extend(self.stand_ins_let_go(&showing));
         }
@@ -2878,6 +2937,7 @@ impl Session {
         }
         cmds.push(Command::RemoveNode { id });
         cmds.extend(self.stand_ins_carried(id, group_id));
+        cmds.extend(self.comps_replaced(id, &[(group_id, node.transform)]));
         self.apply_labeled(
             Command::Batch(cmds),
             Some("Turn the text into shapes".into()),
@@ -3431,11 +3491,15 @@ impl Session {
             .unwrap_or(0);
         let new_id = self.doc.peek_next_id();
         let mut cmds = Vec::new();
+        // Where what takes its place is put: the group in the layer's own
+        // place, or the outline alone at its box.
+        let mut placed = node.transform;
         if fill.is_none() && gradient.is_none() {
             // Nothing under the line: the layer is the line, now a shape.
             let mut outline = node.clone();
             outline.kind = outline_kind;
             outline.transform = node.transform.compose(Transform::translation(x0, y0));
+            placed = outline.transform;
             // The outline is a fill now, no longer the look a style gave
             // the line: still following, a style kept again gave the ring
             // the style's fill and a fresh stroke.
@@ -3502,6 +3566,7 @@ impl Session {
         }
         cmds.push(Command::RemoveNode { id });
         cmds.extend(self.stand_ins_carried(id, new_id));
+        cmds.extend(self.comps_replaced(id, &[(new_id, placed)]));
         self.apply_labeled(Command::Batch(cmds), Some("Outline the stroke".into()))?;
         Ok(new_id)
     }
@@ -3963,6 +4028,9 @@ impl Session {
         let mut work = self.doc.clone();
         let (mut cmds, mut made) = (Vec::new(), Vec::new());
         let mut cut_away: Vec<NodeId> = Vec::new();
+        // Each shape cut: where it stood, and what took its place where.
+        type Placed = Vec<(NodeId, Transform)>;
+        let mut replaced: Vec<(NodeId, Transform, Placed)> = Vec::new();
         for id in asked {
             let node = work.node(id)?.clone();
             let NodeKind::Vector {
@@ -4099,6 +4167,7 @@ impl Session {
                 (parent, index)
             };
             let mut index = at_start;
+            let made_before = made.len();
             let was_box = chitrakar_render::gradient_box(shape);
             for half in halves {
                 for piece in pieces(half) {
@@ -4160,9 +4229,29 @@ impl Session {
             work.apply(remove.clone())?;
             cmds.push(remove);
             cut_away.push(id);
+            // Into the comps as the shape was: the group, or each piece.
+            let into_comps: Vec<(NodeId, Transform)> = if held {
+                vec![(into, Transform::default())]
+            } else {
+                made[made_before..]
+                    .iter()
+                    .filter_map(|m| work.node(*m).ok().map(|n| (*m, n.transform)))
+                    .collect()
+            };
+            replaced.push((id, node.transform, into_comps));
         }
         if apply && !cmds.is_empty() {
             cmds.extend(self.stand_ins_let_go(&cut_away));
+            // Each in turn, over the comps as the one before left them.
+            let mut comps = self.doc.comps().to_vec();
+            for (id, now, into) in &replaced {
+                if let Some(next) = Self::comps_carried_onto(&comps, *now, *id, into) {
+                    comps = next;
+                }
+            }
+            if comps.as_slice() != self.doc.comps() {
+                cmds.push(Command::SetComps { comps });
+            }
             self.apply_labeled(Command::Batch(cmds), Some("Cut with the knife".into()))?;
         }
         Ok(made)
@@ -4998,6 +5087,9 @@ impl Session {
                 kept.transform = by.compose(kept.transform);
             }
         }));
+        // Out of an original's own layers, a live copy's stand-in for it
+        // goes, as when it is grouped (`group_nodes`).
+        cmds.extend(self.stand_ins_let_go(&[id]));
         self.apply_labeled(Command::Batch(cmds), Some(label))
     }
 
@@ -5509,24 +5601,58 @@ impl Session {
                             n.pinned.y == chitrakar_doc::Pin::Stretch,
                         )
                     });
-                if let Some((by_x, by_y)) = stretched {
-                    if (by_x && sx != 1.0) || (by_y && sy != 1.0) {
-                        let (ax, ay) = (if by_x { 1.0 } else { sx }, if by_y { 1.0 } else { sy });
-                        let outer = Transform {
-                            a: ax,
-                            b: 0.0,
-                            c: 0.0,
-                            d: ay,
-                            e: tx + x0 * (1.0 - ax),
-                            f: ty + y0 * (1.0 - ay),
-                        };
-                        cmds.push(Command::SetTransform {
-                            id: child,
-                            transform: outer.compose(kid.transform),
-                        });
-                        Self::carry_mask_and_effects(kid, child, outer, &mut cmds);
+                if let Some((by_x, by_y)) = stretched.filter(|(x, y)| *x || *y) {
+                    // The original grows by the frame's change on the axes
+                    // it is stretched on, and the copy draws it grown by as
+                    // much at the copy's own size against the original's:
+                    // a copy pinned to the far edge or the middle is moved
+                    // the less for it. Moved the whole change, a copy
+                    // pinned right ran half its growth past its margin.
+                    let (kt, ot) = (
+                        kid.transform,
+                        self.doc.node(*of).map(|n| n.transform).unwrap_or_default(),
+                    );
+                    let level = kt.b == 0.0 && kt.c == 0.0 && ot.b == 0.0 && ot.c == 0.0;
+                    let share = |pin: chitrakar_doc::Pin| match pin {
+                        chitrakar_doc::Pin::End => 1.0,
+                        chitrakar_doc::Pin::Middle => 0.5,
+                        _ => 0.0,
+                    };
+                    let grown = |by: bool, change: f32, k: f32, o: f32| {
+                        if by && level && o != 0.0 {
+                            change * (k / o).abs()
+                        } else {
+                            0.0
+                        }
+                    };
+                    let (gx, gy) = (grown(by_x, dw, kt.a, ot.a), grown(by_y, dh, kt.d, ot.d));
+                    let (ax, ex) = if by_x {
+                        (1.0, tx - gx * share(kid.pinned.x))
+                    } else {
+                        (sx, tx + x0 * (1.0 - sx))
+                    };
+                    let (ay, ey) = if by_y {
+                        (1.0, ty - gy * share(kid.pinned.y))
+                    } else {
+                        (sy, ty + y0 * (1.0 - sy))
+                    };
+                    if ax == 1.0 && ay == 1.0 && ex == 0.0 && ey == 0.0 {
                         continue;
                     }
+                    let outer = Transform {
+                        a: ax,
+                        b: 0.0,
+                        c: 0.0,
+                        d: ay,
+                        e: ex,
+                        f: ey,
+                    };
+                    cmds.push(Command::SetTransform {
+                        id: child,
+                        transform: outer.compose(kid.transform),
+                    });
+                    Self::carry_mask_and_effects(kid, child, outer, &mut cmds);
+                    continue;
                 }
             }
             // A frame inside, stretched with this one, is resized — as a
@@ -5632,16 +5758,27 @@ impl Session {
         // it, and the eight-bit copy encoded. Asked of the allocator first
         // (`export_room`), the asking grew the engine's memory to hold it
         // — memory WebAssembly never gives back — and a frame of 8000
-        // square, which had exported, was refused.
-        let needs = (pw as u64)
-            .saturating_mul(ph as u64)
-            .saturating_mul(16 * (1 + self.surfaces_deep().saturating_sub(1) as u64) + 4);
-        if needs > 3_500_000_000 {
+        // square, which had exported, was refused. Counted with the room
+        // drawn past each side (`artboard_margin`), which can be twice
+        // the frame's own pixels: counted without it, a frame of 4800
+        // square with shadows in groups stopped the engine. Where the
+        // margin is what does not fit, the frame is drawn to its edge.
+        let per = 16 * (1 + self.surfaces_deep().saturating_sub(1) as u64) + 4;
+        let needs = |past: u32| {
+            (pw as u64 + 2 * past as u64)
+                .saturating_mul(ph as u64 + 2 * past as u64)
+                .saturating_mul(per)
+        };
+        const ROOM: u64 = 3_500_000_000;
+        let past = chitrakar_render::artboard_margin(&self.doc, id, scale);
+        let margin = needs(past) <= ROOM;
+        if !margin && needs(0) > ROOM {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory to make a picture of {pw} × {ph}; make it smaller"
             )));
         }
-        let Some(surface) = chitrakar_render::artboard_pixels(&self.doc, id, scale)? else {
+        let Some(surface) = chitrakar_render::artboard_pixels_with(&self.doc, id, scale, margin)?
+        else {
             return Err(EngineError::BadCommand("that layer is not a frame".into()));
         };
         chitrakar_codecs::encode_png(surface.width, surface.height, &surface.to_srgb8())
@@ -5672,6 +5809,10 @@ impl Session {
                 "a number past what the editor can hold".into(),
             ));
         }
+        // Not into a locked layer, nor one a locked group holds, any more
+        // than it is moved: a paint layer inside a locked group took
+        // strokes and an eraser without a word.
+        self.unlocked(layer)?;
         let index = self.stroke_count(layer, on_mask)?;
         let Some((lx, ly)) = self.point_in_layer(layer, on_mask, x, y)? else {
             return Ok(());
@@ -5757,6 +5898,9 @@ impl Session {
             Some(chitrakar_doc::MaskKind::Painted { .. }) => Ok(true),
             Some(_) => Ok(false),
             None => {
+                // A locked layer is not given a mask here any more than by
+                // `mask_from_selection`.
+                self.unlocked(id)?;
                 self.apply(Command::SetMask {
                     id,
                     mask: Some(Box::new(chitrakar_doc::Mask {
@@ -8389,7 +8533,18 @@ impl Session {
                     || (p[1] - y0).abs() <= NEAR
                     || (p[1] - y1).abs() <= NEAR
             });
-            round_page && on_its_box
+            // And fills its box: a triangle from corner to corner has
+            // every point on its box too, and two of them added together
+            // came out as one of them inside out.
+            let area = ring
+                .iter()
+                .zip(ring.iter().cycle().skip(1))
+                .map(|(p, q)| f64::from(p[0]) * f64::from(q[1]) - f64::from(q[0]) * f64::from(p[1]))
+                .sum::<f64>()
+                .abs()
+                / 2.0;
+            let fills = area >= f64::from(x1 - x0) * f64::from(y1 - y0) * 0.999;
+            round_page && on_its_box && fills
         };
         let framing = (rings.len() > 1)
             .then(|| rings.iter().position(frames))
@@ -8822,10 +8977,23 @@ impl Session {
                     (x0, y0, x1, y1) = (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1]));
                 }
                 let e = 0.25;
-                let boxed = x0 <= 1e-3 && y0 <= 1e-3 && x1 >= w - 1e-3 && y1 >= h - 1e-3;
+                // Short of the page by what the booleans below let go as
+                // a sliver (`without_slivers`), as they would.
+                let t = 0.1;
+                let boxed = x0 <= t && y0 <= t && x1 >= w - t && y1 >= h - t;
+                // Each point held if any of a few around it is inside: two
+                // halves added together meet with a hair between them,
+                // and the page's middle, on the seam, was read as outside
+                // and the region kept as one of nothing. This only rules
+                // out; whatever passes is measured below.
+                let near = |x: f32, y: f32| {
+                    [(0.0, 0.0), (0.037, 0.021), (-0.023, -0.041), (0.029, -0.033)]
+                        .iter()
+                        .any(|&(dx, dy)| inside(x + dx, y + dy))
+                };
                 let held = [(e, e), (w - e, e), (w - e, h - e), (e, h - e), (w / 2.0, h / 2.0)]
                     .iter()
-                    .all(|&(x, y)| inside(x, y));
+                    .all(|&(x, y)| near(x, y));
                 if !(boxed && held) {
                     return false;
                 }
@@ -8842,7 +9010,60 @@ impl Session {
                     &rings,
                     chitrakar_render::boolean::BoolOp::Subtract,
                 )
-                .is_some_and(|left| chitrakar_render::boolean::without_slivers(left, 0.1).is_empty())
+                .is_some_and(|left| {
+                    let left = chitrakar_render::boolean::without_slivers(left, 0.1);
+                    // Nor is a rim the page keeps round a box a hair short
+                    // of it: its outline is the page's own, a ring no
+                    // thinner than the page, with the box as its hole. As
+                    // the region the two make, even-odd, it is twice its
+                    // area across its outlines' length thin.
+                    let area = |r: &Vec<[f32; 2]>| {
+                        r.iter()
+                            .zip(r.iter().cycle().skip(1))
+                            .map(|(p, q)| {
+                                f64::from(p[0]) * f64::from(q[1])
+                                    - f64::from(q[0]) * f64::from(p[1])
+                            })
+                            .sum::<f64>()
+                            .abs()
+                            / 2.0
+                    };
+                    let length = |r: &Vec<[f32; 2]>| {
+                        r.iter()
+                            .zip(r.iter().cycle().skip(1))
+                            .map(|(p, q)| {
+                                f64::from(q[0] - p[0]).hypot(f64::from(q[1] - p[1]))
+                            })
+                            .sum::<f64>()
+                    };
+                    let ring_in = |r: &Vec<[f32; 2]>, o: &Vec<[f32; 2]>| {
+                        let [x, y] = r[0];
+                        let mut odd = false;
+                        for i in 0..o.len() {
+                            let (p, q) = (o[i], o[(i + 1) % o.len()]);
+                            if (p[1] > y) != (q[1] > y)
+                                && x < p[0] + (y - p[1]) / (q[1] - p[1]) * (q[0] - p[0])
+                            {
+                                odd = !odd;
+                            }
+                        }
+                        odd
+                    };
+                    let held: f64 = left
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let deep = left
+                                .iter()
+                                .enumerate()
+                                .filter(|&(j, o)| j != i && ring_in(r, o))
+                                .count();
+                            if deep % 2 == 0 { area(r) } else { -area(r) }
+                        })
+                        .sum();
+                    let round: f64 = left.iter().map(length).sum();
+                    left.is_empty() || 2.0 * held <= 0.1 * round
+                })
             });
         selection.invert = !selection.invert;
         self.apply_labeled(
@@ -12152,22 +12373,35 @@ impl Session {
         let mut base: Option<(Vec<u8>, f32, bool)> = None;
         let mut run_unclipped = false;
         let siblings = self.doc.children_of(parent)?.to_vec();
+        // Whether each is held to a layer under it as the page draws it:
+        // the bottom one's flag has nothing to bite on, and a run whose
+        // base is an adjustment or a filter is confined to nothing
+        // (`confines_nothing`). Written clipped, Photoshop showed the
+        // first nothing and cut the others to the adjustment's picture.
+        let mut held_to: Vec<bool> = Vec::with_capacity(siblings.len());
+        let mut free_run = false;
         for (at, &id) in siblings.iter().enumerate() {
             let node = self.doc.node(id)?;
-            if !node.clipped {
+            if at == 0 || !node.clipped {
+                free_run = chitrakar_render::confines_nothing(&self.doc, id);
+                held_to.push(false);
+            } else {
+                held_to.push(!free_run);
+            }
+        }
+        for (at, &id) in siblings.iter().enumerate() {
+            let node = self.doc.node(id)?;
+            let clipped = held_to[at];
+            if !clipped {
                 base = None;
                 run_unclipped = false;
             }
             // Whether the next layer is clipped to this one, which then
             // needs the coverage it shows with: worked out only then.
-            let clipped_to = !node.clipped
-                && siblings
-                    .get(at + 1)
-                    .and_then(|n| self.doc.node(*n).ok())
-                    .is_some_and(|n| n.clipped);
+            let clipped_to = !clipped && held_to.get(at + 1).copied().unwrap_or(false);
             let plain_group = matches!(node.kind, NodeKind::Group)
                 && node.effects.is_empty()
-                && !node.clipped
+                && !clipped
                 && depth < chitrakar_doc::MAX_DEPTH;
             if plain_group {
                 out.push(PsdOutItem::Group {
@@ -12211,7 +12445,7 @@ impl Session {
                     NodeKind::Group if !node.effects.is_empty() => {
                         note("a group wearing effects comes as one picture", notes)
                     }
-                    NodeKind::Group if node.clipped => note(
+                    NodeKind::Group if clipped => note(
                         "a group held to the layer under it comes as one picture",
                         notes,
                     ),
@@ -12270,13 +12504,13 @@ impl Session {
             // Read off the picture, a faded base over a solid layer showed
             // twice, and over a clear page every clipped picture went
             // unclipped and what was clipped above it held to the picture.
-            let doubles = if node.clipped {
+            let doubles = if clipped {
                 base.as_ref()
                     .is_none_or(|(px, opacity, _)| *opacity < 1.0 || see_through(px))
             } else {
                 see_through(&rgba)
             };
-            let clip_stamp = applies && node.clipped && !doubles;
+            let clip_stamp = applies && clipped && !doubles;
             if applies && node.visible && doubles {
                 note(
                     "under an adjustment over see-through pixels, the layers it was made from are kept hidden",
@@ -12289,7 +12523,7 @@ impl Session {
                     }
                 }
             }
-            if applies && node.clipped && doubles {
+            if applies && clipped && doubles {
                 run_unclipped = true;
             }
             // Clipped above a picture that stands unclipped, a layer is held
@@ -12298,7 +12532,7 @@ impl Session {
             // in the file, it was held to the picture, and showed over the
             // whole of what was under it.
             let mut rgba = rgba;
-            let held = !applies && node.clipped && run_unclipped;
+            let held = !applies && clipped && run_unclipped;
             if held {
                 if let Some((px, opacity, shows)) = &base {
                     for (p, b) in rgba.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
@@ -12330,8 +12564,10 @@ impl Session {
                 PsdOutLayer::trimmed(&name, self.doc.meta.width, self.doc.meta.height, &rgba);
             if !applies {
                 layer.opacity = if faded_in { 1.0 } else { node.opacity };
-                layer.blend = node.blend;
-                layer.clipped = node.clipped && !held;
+                // As it is drawn: a live copy of a Multiply layer was
+                // written Normal, and came back from Photoshop so.
+                layer.blend = Self::drawn_blend(&self.doc, id)?;
+                layer.clipped = clipped && !held;
                 if own_mask {
                     layer.mask = self.psd_mask(id);
                 }
@@ -17953,6 +18189,47 @@ mod tests {
         assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
     }
 
+    /// The original's layer a copy's own stood in for, grouped or moved
+    /// into another group, is no longer one of the original's own: the
+    /// copy lets its own go, as it does when the layer goes, rather than
+    /// drawing it over the original's.
+    #[test]
+    fn a_copys_own_layer_goes_when_its_layer_is_grouped_or_moved() {
+        for how in ["group", "move"] {
+            let mut s = Session::new(200, 200, ColorMode::Rgb);
+            let a = add_rect(&mut s, "a", 40.0, 40.0);
+            let b = add_rect(&mut s, "b", 40.0, 40.0);
+            let c = add_rect(&mut s, "c", 40.0, 40.0);
+            let group = s.group_nodes(&[a, b, c], "three").unwrap();
+            let copy = s.make_instance(group).unwrap();
+            s.override_child(copy, 0).unwrap();
+            assert_eq!(s.document().children_of(copy).unwrap().len(), 1);
+            match how {
+                "group" => {
+                    s.group_nodes(&[a, b], "two").unwrap();
+                }
+                _ => {
+                    let inner = s.group_nodes(&[c], "inner").unwrap();
+                    s.reparent(a, inner, 0).unwrap();
+                }
+            }
+            let NodeKind::Instance { replaces, .. } = &s.document().node(copy).unwrap().kind else {
+                panic!("still a copy")
+            };
+            assert!(replaces.is_empty(), "{how}: it stands in for nothing");
+            assert!(
+                s.document().children_of(copy).unwrap().is_empty(),
+                "{how}: and its own layer is let go"
+            );
+            assert!(s.undo().unwrap());
+            assert_eq!(
+                s.document().children_of(copy).unwrap().len(),
+                1,
+                "{how}: one undo brings it back"
+            );
+        }
+    }
+
     /// The eyedropper reads what the view shows: the picture before its
     /// adjustments, or one layer on its own, not the whole page.
     #[test]
@@ -18589,6 +18866,55 @@ mod tests {
     /// Round 23's three: a copy of a group holding an adjustment keeps
     /// its box once a part is its own; a copy merged alone keeps the
     /// blend it drew with, its original's; a frame's resize is named.
+    /// A live copy of a frame stretched with its holder draws it grown,
+    /// so a copy pinned to the far edge or the middle is moved by its pin
+    /// less what it grew: its margin, or its middle, is kept.
+    #[test]
+    fn a_copy_of_a_stretched_frame_keeps_its_own_pin() {
+        use chitrakar_doc::{Pin, Pinning};
+        for (pin, want) in [(Pin::End, 450.0), (Pin::Middle, 350.0), (Pin::Start, 450.0)] {
+            let mut s = Session::new(600, 400, ColorMode::Rgb);
+            let outer = s.add_artboard("F", 0.0, 0.0, 400.0, 300.0, None).unwrap();
+            let inner = s.add_artboard("O", 20.0, 20.0, 100.0, 100.0, None).unwrap();
+            s.reparent(inner, outer, 0).unwrap();
+            s.apply(Command::SetPinning {
+                id: inner,
+                pinned: Pinning {
+                    x: Pin::Stretch,
+                    y: Pin::Start,
+                },
+            })
+            .unwrap();
+            let copy = s.make_instance(inner).unwrap();
+            s.apply(Command::SetTransform {
+                id: copy,
+                transform: Transform::translation(250.0, 20.0),
+            })
+            .unwrap();
+            s.apply(Command::SetPinning {
+                id: copy,
+                pinned: Pinning {
+                    x: pin,
+                    y: Pin::Start,
+                },
+            })
+            .unwrap();
+            let json = s.artboard_resize(outer, 500.0, 300.0, 0.0, 0.0).unwrap();
+            s.apply(serde_json::from_str(&json).unwrap()).unwrap();
+            let [x0, _, w, _] = s.bounds_of(copy).unwrap();
+            let x1 = x0 + w;
+            assert!((w - 200.0).abs() < 0.5, "{pin:?}: drawn grown: {x0} {w}");
+            let at = match pin {
+                Pin::Middle => (x0 + x1) / 2.0,
+                _ => x1,
+            };
+            assert!(
+                (at - want).abs() < 0.5,
+                "{pin:?}: {x0}..{x1}, wanted {want}"
+            );
+        }
+    }
+
     #[test]
     fn a_copys_box_blend_and_a_frames_resize() {
         let mut s = Session::new(400, 300, chitrakar_color::ColorMode::Rgb);
@@ -19304,6 +19630,52 @@ mod tests {
 
     /// A comp kept before its layers were grouped: the group moved after
     /// is put back by showing the comp, as the layers' own move was.
+    #[test]
+    fn a_comp_follows_a_layer_put_back_as_another() {
+        // Merged on its own, or cut with the knife, a layer is put back in
+        // its place as others; the comps kept before have them as they
+        // had it, and only the comp the page matches is said to show.
+        for how in ["merge", "knife"] {
+            let mut session = Session::new(400, 300, ColorMode::Rgb);
+            let a = add_rect(&mut session, "a", 40.0, 40.0);
+            let set = |session: &mut Session, x: f32, y: f32, visible: bool| {
+                session
+                    .apply(Command::SetTransform {
+                        id: a,
+                        transform: Transform::translation(x, y),
+                    })
+                    .unwrap();
+                session
+                    .apply(Command::SetVisible { id: a, visible })
+                    .unwrap();
+            };
+            set(&mut session, 200.0, 100.0, false);
+            session.keep_comp("Hidden").unwrap();
+            set(&mut session, 50.0, 50.0, true);
+            session.keep_comp("Shown").unwrap();
+            let made = match how {
+                "merge" => vec![session.merge_layers(&[a]).unwrap()],
+                _ => session.knife(&[a], [70.0, 30.0], [70.0, 110.0]).unwrap(),
+            };
+            assert!(!made.is_empty(), "{how}");
+            assert!(session.comp_showing("Shown"), "{how}: as it is");
+            assert!(!session.comp_showing("Hidden"), "{how}: not the other");
+            session.apply_comp("Hidden").unwrap();
+            assert!(!session.comp_showing("Shown"), "{how}: one at a time");
+            let (mut x0, mut y0) = (f32::MAX, f32::MAX);
+            for id in &made {
+                let n = session.document().node(*id).unwrap();
+                assert!(!n.visible, "{how}: hidden again");
+                let [x, y, _, _] = session.bounds_of(*id).unwrap();
+                (x0, y0) = (x0.min(x), y0.min(y));
+            }
+            assert!(
+                (x0 - 200.0).abs() < 0.5 && (y0 - 100.0).abs() < 0.5,
+                "{how}: moved with it to 200,100: {x0} {y0}"
+            );
+        }
+    }
+
     #[test]
     fn a_comp_puts_back_a_group_made_after_it() {
         let mut session = Session::new(400, 300, ColorMode::Rgb);
@@ -33004,6 +33376,59 @@ mod tests {
             session.selection().is_none(),
             "a turned square over the page"
         );
+        // Two halves added together are the page, though they meet with
+        // a hair between them through its middle; and so are two
+        // triangles meeting on the diagonal, and a box a hair short.
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        let at = |e: f32, f: f32| Transform {
+            e,
+            f,
+            ..Transform::default()
+        };
+        let tri = |points: Vec<[f32; 2]>| VectorShape::Path {
+            points,
+            closed: true,
+            smooth: false,
+            handles: Vec::new(),
+            subpaths: Vec::new(),
+        };
+        for (first, second, how) in [
+            (
+                (rect(100.0, 200.0), at(0.0, 0.0)),
+                (rect(100.0, 200.0), at(100.0, 0.0)),
+                "left and right halves",
+            ),
+            (
+                (rect(200.0, 100.0), at(0.0, 0.0)),
+                (rect(200.0, 100.0), at(0.0, 100.0)),
+                "top and bottom halves",
+            ),
+            (
+                (
+                    tri(vec![[0.0, 0.0], [200.0, 0.0], [0.0, 200.0]]),
+                    Transform::default(),
+                ),
+                (
+                    tri(vec![[200.0, 0.0], [200.0, 200.0], [0.0, 200.0]]),
+                    Transform::default(),
+                ),
+                "triangles on the diagonal",
+            ),
+        ] {
+            session.pick_region(first.0, first.1, "replace").unwrap();
+            session.pick_region(second.0, second.1, "union").unwrap();
+            assert!(session.pick_inverse().unwrap());
+            assert!(session.selection().is_none(), "{how}");
+        }
+        session
+            .pick_region(rect(199.95, 199.95), at(0.0, 0.0), "replace")
+            .unwrap();
+        assert!(session.pick_inverse().unwrap());
+        assert!(session.selection().is_none(), "a box a hair short");
     }
 
     #[test]
@@ -35476,6 +35901,82 @@ mod tests {
         let composite = s.render_png().unwrap();
         let page = chitrakar_codecs::decode(&composite).unwrap();
         assert_eq!(&top.rgba[..4], &page.rgba8[..4]);
+    }
+
+    /// A layer the page draws whole though it says it is clipped — the
+    /// bottom one, with nothing under it, or one over an adjustment, which
+    /// confines nothing — goes into a PSD unclipped: clipped there, it
+    /// showed nothing, or only where the adjustment's picture was.
+    #[test]
+    fn a_layer_clipped_to_nothing_goes_into_a_psd_unclipped() {
+        use chitrakar_codecs::psd::{read_psd, PsdItem};
+        let clipped_in_file = |s: &Session| -> Vec<bool> {
+            read_psd(&s.export_psd().unwrap().0)
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| match i {
+                    PsdItem::Pixels(p) => p.clipped,
+                    PsdItem::Group { .. } => false,
+                })
+                .collect()
+        };
+        let mut s = Session::new(20, 20, ColorMode::Rgb);
+        let a = add_rect(&mut s, "A", 10.0, 10.0);
+        let b = add_rect(&mut s, "B", 10.0, 10.0);
+        for id in [a, b] {
+            s.apply(Command::SetClipped { id, clipped: true }).unwrap();
+        }
+        assert_eq!(
+            clipped_in_file(&s),
+            [false, true],
+            "the bottom one is a base"
+        );
+
+        let mut s = Session::new(20, 20, ColorMode::Rgb);
+        add_rect(&mut s, "Ground", 20.0, 20.0);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::adjustment(
+                "Invert",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            )),
+        })
+        .unwrap();
+        let top = add_rect(&mut s, "Top", 10.0, 10.0);
+        s.apply(Command::SetClipped {
+            id: top,
+            clipped: true,
+        })
+        .unwrap();
+        assert_eq!(
+            clipped_in_file(&s).last(),
+            Some(&false),
+            "over an adjustment, drawn whole"
+        );
+    }
+
+    /// A live copy of a Multiply layer is drawn Multiply, and goes into a
+    /// PSD so: written Normal, Photoshop put it together otherwise.
+    #[test]
+    fn a_live_copy_goes_into_a_psd_with_the_blend_it_draws_with() {
+        use chitrakar_codecs::psd::{read_psd, PsdItem};
+        let mut s = Session::new(40, 40, ColorMode::Rgb);
+        add_rect(&mut s, "Ground", 40.0, 40.0);
+        let top = add_rect(&mut s, "Top", 20.0, 20.0);
+        s.apply(Command::SetBlendMode {
+            id: top,
+            blend: chitrakar_doc::BlendMode::Multiply,
+        })
+        .unwrap();
+        s.make_instance(top).unwrap();
+        let f = read_psd(&s.export_psd().unwrap().0).unwrap();
+        let PsdItem::Pixels(copy) = f.items.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(copy.blend, chitrakar_doc::BlendMode::Multiply);
     }
 
     /// An SVG larger than a page can be opens on the largest page that
