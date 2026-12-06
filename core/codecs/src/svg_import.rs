@@ -4133,7 +4133,10 @@ fn keywords_cased(data: &[u8]) -> Option<Vec<u8>> {
             .map_or(data.len(), |e| j + e + 1);
         out.extend_from_slice(&data[j..close]);
         i = close;
-        if tag == b"style" && i < data.len() {
+        // A sheet follows only a `<style>` that is not closed in itself: after
+        // `<style/>`, the file's own text up to its end was read as rules.
+        let open_tag = close >= 2 && data[close - 2] != b'/';
+        if tag == b"style" && open_tag && i < data.len() {
             let end = data[i..]
                 .windows(8)
                 .position(|w| w.eq_ignore_ascii_case(b"</style>"))
@@ -5097,6 +5100,7 @@ mod tests {
         for kept in [
             r#"<rect fill="none"/>"#,
             "<text>Round and NONE</text>",
+            "<style/><text>Stroke: Round;</text>",
             r#"<rect class="NONE" id="Round"/>"#,
             "<!-- fill=\"NONE\" -->",
             r#"<rect fill="url(#g) NONE"/>"#,

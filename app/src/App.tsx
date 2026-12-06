@@ -5644,7 +5644,13 @@ export function App() {
       if (
         !typing &&
         (fired === "keys-sheet" ||
-          (e.key === "?" && chords.of["keys-sheet"] === "shift+/" && !chords.menuByChord[chordFromEvent(e)]))
+          (e.key === "?" &&
+            chords.of["keys-sheet"] === "shift+/" &&
+            !chords.menuByChord[chordFromEvent(e)] &&
+            // Nor where a command was given what this keyboard calls "?"
+            // (Shift and the key beside 0 in German, Shift+M in French):
+            // the sheet opened, and Group, given it, never ran.
+            !chords.byChord[chordFromEvent(e)]))
       ) {
         e.preventDefault();
         setShowKeys((open) => !open);
@@ -7827,7 +7833,12 @@ export function App() {
         // Folded into the picking only when the picking was a step: the
         // same region picked again is none, and the softness is its own.
         const picked = session.history_mark() !== before;
-        if (newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
+        // Only a region picked afresh: added to, taken from or overlapped,
+        // the region keeps its own softness, as the engine carries it —
+        // softened again to the bar's number, a region kept at 25 and
+        // added to came out at 4, the part kept with it.
+        const fresh = how === "replace" || !was || was === "null";
+        if (fresh && newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
         // Picked sharp and softened again to just what it was: no step.
         if (session.history_mark() !== before && session.selection_json() === was) session.take_back();
         refresh(session);
@@ -9004,7 +9015,12 @@ export function App() {
         // One step with the picking, not a second one to undo apart —
         // when the picking was a step at all.
         const picked = session.history_mark() !== before;
-        if (newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
+        // Only a region picked afresh: added to, taken from or overlapped,
+        // the region keeps its own softness, as the engine carries it —
+        // softened again to the bar's number, a region kept at 25 and
+        // added to came out at 4, the part kept with it.
+        const fresh = how === "replace" || !was || was === "null";
+        if (fresh && newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
         // Picked sharp and softened again to just what it was: no step.
         if (session.history_mark() !== before && session.selection_json() === was) session.take_back();
         refresh(session);

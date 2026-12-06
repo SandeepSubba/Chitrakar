@@ -605,7 +605,14 @@ export function writePrefs(p: Prefs) {
     } catch {
       kept = {};
     }
-    const text = JSON.stringify({ ...kept, ...p });
+    // In one order whatever the build: in its own (the keys it does not
+    // know first, then its defaults'), two builds open side by side never
+    // wrote the same text, and each answered the other's write with one
+    // of its own, hundreds a second, for as long as both stood open.
+    const merged: Record<string, unknown> = { ...kept, ...p };
+    const text = JSON.stringify(
+      Object.fromEntries(Object.keys(merged).sort().map((k) => [k, merged[k]])),
+    );
     // Only what changed: written back unchanged, an answer to another
     // tab's change would be one more change for it to answer.
     if (localStorage.getItem(KEY) !== text) localStorage.setItem(KEY, text);
@@ -627,7 +634,12 @@ export function usePrefs() {
   // presets kept in another since.
   useEffect(() => {
     const taken = (e: StorageEvent) => {
-      if (e.key === KEY || e.key === null) setAll(readPrefs());
+      if (e.key !== KEY && e.key !== null) return;
+      // Only when something did change: read afresh, the same settings
+      // were new objects, and an open Export window took its watermark's
+      // for a change and began its encoding again at every write.
+      const next = readPrefs();
+      setAll((p) => (JSON.stringify(p) === JSON.stringify(next) ? p : next));
     };
     window.addEventListener("storage", taken);
     return () => window.removeEventListener("storage", taken);

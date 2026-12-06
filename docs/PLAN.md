@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eightieth: Inverse keeping nothing for a diamond round the
+     page, comps losing their showing to a rounding, two builds' tabs
+     rewriting the preferences hundreds of times a second, a region added
+     to softened to the bar's number, a soft hide softening a hard mask,
+     grouped frames missing from the frames' PDF.
      The seventy-ninth: a frame's feathered edge drawn hard for a filter
      in another frame, comps fading a merged layer twice, Inverse losing
      a hole, a stroke into a feathered mask leaving stale pixels, SVG
@@ -13214,6 +13219,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eightieth audit (December 2026).** Its check of round 79: the
+  points of a region pressed onto the page's edges before Inverse
+  measured it pressed points far past the page too, so a diamond round
+  the page became the diamond through its sides' middles and was kept as
+  a region of nothing (only points within a tenth of an edge, either
+  side); a comp's fade carried through its share came back 0.8000001,
+  and the comp showing was said not to be (the comp's own where the
+  fades are the same); a `<style/>` closed in itself made the rest of an
+  SVG a style sheet, and the keywords in its text were rewritten (only a
+  sheet that is opened). Limits: a live copy of a stretched frame turned
+  a quarter grows the wrong way; two comps differing only in a fade the
+  replacement already holds both say they show.
+  Its editing pass, selections and masks: a region added to, taken from
+  or overlapped by Shift or Alt was softened again to the bar's feather,
+  the part kept with it (only a region picked afresh takes the bar's;
+  combined, it keeps its own); a soft region hidden on a layer whose
+  mask was hard elsewhere gave the mask the softer feather, every edge
+  of it (two softnesses become a brushed mask of two strokes, each with
+  its own); the wash over what is not picked was worked out over the
+  page alone, and near its edges said wholly picked where the mask and
+  the export said three quarters (worked out with room past the edges).
+  Limits: Grow on a soft region traced at the page's edge fades there;
+  the bar's feather box shows the next region's softness, not the
+  region's; a row clicked before Delete deletes the layer, not the
+  region; arrows move the layer, not the outline; combining with a
+  matte hardens its edge; kept regions are renamed by keeping again.
+  Its files pass, PDF both ways: All frames as a PDF took the frames at
+  the top of the page alone, so frames kept in a group came out as the
+  whole canvas on one page and a frame in a frame had none (every frame
+  that shows, each with what holds it). Limits: a PDF of forms drawing
+  each other twice over doubles its drawing time each level, and is
+  drawn on the page's own thread; an annotation on a hidden layer, or
+  marked not to be viewed, is drawn; an annotation with no appearance is
+  not; a damaged embedded font drops its text without a word.
+  Its interface pass, preferences, persistence and tabs: two tabs of
+  builds that know different settings wrote them in different orders,
+  so each answered the other's write with one of its own, hundreds a
+  second, and an open Export window began its encoding again at each
+  (written in one order; another tab's write taken up only when it
+  changes something); "?" given to a command on a keyboard where "?" is
+  not Shift+/ opened the keys sheet instead (the sheet's "?" stands down
+  for a command holding the key). Limits: a reloaded tab can be offered
+  another closed tab's draft first; Put everything back leaves the brush
+  in hand as it was until a reload; View › Grid lacks the 64 Preferences
+  offers; lens profiles added in one tab reach others on reload.
   **A seventy-ninth audit (December 2026).** Its check of round 78: a
   frame's export counted the whole document's surfaces, so a filter in
   another frame dropped the room this one's feathered edge was drawn

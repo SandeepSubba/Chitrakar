@@ -402,18 +402,29 @@ pub fn export_pdf_frames(doc: &Document) -> Result<Vec<u8>, PdfError> {
 /// marked as `export_pdf_document_marked` marks the document.
 pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
     let root = doc.root();
-    let frames: Vec<NodeId> = doc
-        .children_of(root)
-        .map(|kids| {
-            kids.iter()
-                .copied()
-                .filter(|id| {
-                    doc.node(*id).is_ok_and(|n| n.visible)
-                        && chitrakar_render::frame_size(doc, *id).is_some()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Every frame that shows, wherever it is: in a group, or inside
+    // another frame, as Each frame as a picture finds them. Only those at
+    // the top were pages, so frames kept in a group came out as the whole
+    // canvas on one page, and a frame in a frame never had one.
+    fn gather(doc: &Document, at: NodeId, depth: usize, out: &mut Vec<NodeId>) {
+        let Ok(kids) = doc.children_of(at) else {
+            return;
+        };
+        for &id in kids {
+            let Ok(node) = doc.node(id) else { continue };
+            if !node.visible || depth > chitrakar_doc::MAX_DEPTH {
+                continue;
+            }
+            if chitrakar_render::frame_size(doc, id).is_some() {
+                out.push(id);
+            }
+            if matches!(node.kind, NodeKind::Group | NodeKind::Artboard { .. }) {
+                gather(doc, id, depth + 1, out);
+            }
+        }
+    }
+    let mut frames: Vec<NodeId> = Vec::new();
+    gather(doc, root, 0, &mut frames);
     if frames.is_empty() {
         return export_pdf_document_marked(doc, marks);
     }
@@ -457,17 +468,31 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         // Put aside into a hidden group rather than hidden themselves, as
         // `place_rendered` does: a live copy of a frame draws the frame
         // only while that is visible, and its page came out blank.
+        // At every level down to it, beside the way to it: a frame in a
+        // group or in another frame shows with what holds it, and nothing
+        // else.
         let mut alone = doc.clone();
-        let aside: Vec<NodeId> = alone
-            .children_of(root)?
-            .iter()
-            .copied()
-            .filter(|&id| id != frame)
-            .collect();
-        if !aside.is_empty() {
+        let mut chain = vec![frame];
+        while let Some(up) = doc.parent_of(*chain.last().unwrap_or(&frame)) {
+            chain.push(up);
+            if up == root {
+                break;
+            }
+        }
+        for pair in chain.windows(2) {
+            let (keep, parent) = (pair[0], pair[1]);
+            let aside: Vec<NodeId> = alone
+                .children_of(parent)?
+                .iter()
+                .copied()
+                .filter(|&id| id != keep)
+                .collect();
+            if aside.is_empty() {
+                continue;
+            }
             let holder = alone.peek_next_id();
             alone.apply(Command::AddNode {
-                parent: root,
+                parent,
                 index: 0,
                 node: Box::new(chitrakar_doc::Node::group("aside")),
             })?;
@@ -4462,6 +4487,43 @@ mod tests {
             page_content(&pdf, 1).starts_with("q\n1 0 0 -1 -140 60 cm\n"),
             "{}",
             page_content(&pdf, 1)
+        );
+        // Kept in a group, the frames are pages all the same, and so is a
+        // frame inside a frame: grouped, they were the whole canvas on one
+        // page, and the inner one never had a page.
+        let mut grouped = doc.clone();
+        let root = grouped.root();
+        let sheets: Vec<NodeId> = grouped.children_of(root).unwrap()[..2].to_vec();
+        let holder = add(
+            &mut grouped,
+            chitrakar_doc::Node::group("cards"),
+            [0.0, 0.0],
+        );
+        for (k, id) in sheets.iter().enumerate() {
+            grouped
+                .apply(Command::MoveNode {
+                    id: *id,
+                    parent: holder,
+                    index: k,
+                })
+                .unwrap();
+        }
+        let text = String::from_utf8_lossy(&export_pdf_frames(&grouped).unwrap()).into_owned();
+        assert!(
+            text.contains("/Count 2"),
+            "two frames in a group, two pages"
+        );
+        grouped
+            .apply(Command::AddNode {
+                parent: sheets[1],
+                index: 1,
+                node: Box::new(chitrakar_doc::Node::artboard("inner", 30.0, 20.0, None)),
+            })
+            .unwrap();
+        let text = String::from_utf8_lossy(&export_pdf_frames(&grouped).unwrap()).into_owned();
+        assert!(
+            text.contains("/Count 3") && text.contains("/MediaBox [0 0 30.000 20.000]"),
+            "and a frame in a frame is a page of its own"
         );
         // A document with no frames is the one page it always was.
         let plain = Document::new(40, 30, chitrakar_color::ColorMode::Rgb);

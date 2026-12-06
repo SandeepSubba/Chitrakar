@@ -2378,7 +2378,10 @@ impl Session {
                 if let Some(at) = out.layers.iter().position(|k| k.id == from) {
                     let kept = out.layers.remove(at);
                     for (i, (id, placed, fade)) in to.iter().enumerate() {
-                        let opacity = if faded > 0.0 {
+                        // Exactly the comp's own where the fade is the same:
+                        // worked through the share, 0.8 came back 0.8000001,
+                        // and the comp showing was said not to be.
+                        let opacity = if faded > 0.0 && fade != &faded {
                             (kept.opacity * fade / faded).clamp(0.0, 1.0)
                         } else {
                             kept.opacity
@@ -9053,10 +9056,13 @@ impl Session {
                 // in it is. Measured as it was, the rim was a ring no
                 // thinner than the page; judged with the hole as one
                 // thin region, the hole was let go with it.
+                // Only a point that close to an edge, either side of it: one
+                // far past the page stays where it is, or a diamond round
+                // the page was pressed onto its sides and left its corners.
                 let snap = |v: f32, end: f32| {
-                    if v <= t {
+                    if v.abs() <= t {
                         0.0
-                    } else if v >= end - t {
+                    } else if (v - end).abs() <= t {
                         end
                     } else {
                         v
@@ -9203,6 +9209,46 @@ impl Session {
                     "this layer sits in a space with no thickness".into(),
                 ));
             };
+            // Two softnesses, which one outline cannot carry: a brushed
+            // mask of two strokes over the whole page, each confined to
+            // its own region with its own feather — what the old mask hid,
+            // and what is picked (or, keeping only what is inside, all but
+            // it). Given the softer of the two, a box hidden fifteen soft
+            // pixels softened every hard edge of the mask round it.
+            if (was.feather - selection.feather).abs() > 0.01 {
+                let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+                let covering = |confine: chitrakar_doc::Mask| chitrakar_doc::PaintStroke {
+                    points: vec![[w * 0.5, h * 0.5]],
+                    radii: vec![(w * w + h * h).sqrt().max(1_000_000.0)],
+                    color: chitrakar_color::AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    softness: 0.0,
+                    erase: true,
+                    source: [0.0, 0.0],
+                    heal: false,
+                    clip: Some(Box::new(confine)),
+                };
+                let mut hidden = was.clone();
+                hidden.invert = !hidden.invert;
+                let mut picked = selection.clone();
+                if how == Holding::Inside {
+                    picked.invert = !picked.invert;
+                }
+                let over = chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Painted {
+                        strokes: vec![covering(hidden), covering(picked)],
+                    },
+                    invert: false,
+                    feather: 0.0,
+                };
+                return Self::carried_into(&over, parent).ok_or_else(|| {
+                    EngineError::BadCommand("this layer sits in a space with no thickness".into())
+                });
+            }
             let op = if how == Holding::Hide {
                 chitrakar_render::boolean::BoolOp::Subtract
             } else {
@@ -10410,21 +10456,33 @@ impl Session {
             ((w as f32 * scale).ceil() as u32).max(1),
             ((h as f32 * scale).ceil() as u32).max(1),
         );
+        // With room past each side for the region's softness, as the page
+        // and its exports soften it, then cut back: worked out over the
+        // page alone, a region drawn past its edge was softened as if it
+        // ended there, and the wash said wholly picked where the mask and
+        // the export said three quarters.
+        let past = ((region.feather.max(0.0) * scale * 3.0).ceil() as u32 + 2).min(1024);
+        let (pw, ph) = (w + 2 * past, h + 2 * past);
         let clip = chitrakar_render::ClipRect {
             x0: 0,
             y0: 0,
-            x1: w,
-            y1: h,
+            x1: pw,
+            y1: ph,
         };
         let seen = Transform {
             a: scale,
             b: 0.0,
             c: 0.0,
             d: scale,
-            e: 0.0,
-            f: 0.0,
+            e: past as f32,
+            f: past as f32,
         };
-        let cover = chitrakar_render::mask_plane_over(&self.doc, region, seen, clip, (w, h));
+        let wide = chitrakar_render::mask_plane_over(&self.doc, region, seen, clip, (pw, ph));
+        let mut cover = Vec::with_capacity((w * h) as usize);
+        for row in 0..h {
+            let at = ((row + past) * pw + past) as usize;
+            cover.extend_from_slice(&wide[at..at + w as usize]);
+        }
         let mut rgba8 = Vec::with_capacity(cover.len() * 4);
         for c in &cover {
             // Straight bytes rather than premultiplied: a PNG carries a
@@ -19702,11 +19760,13 @@ mod tests {
             session.keep_comp("Hidden").unwrap();
             set(&mut session, 50.0, 50.0, true);
             // Faded as it is put back: a merged picture holds the fade in
-            // its pixels, and the comp has it as the picture is.
+            // its pixels, and the comp has it as the picture is. At 0.8, a
+            // share worked through to it came back 0.8000001, and the comp
+            // showing was said not to be.
             session
                 .apply(Command::SetOpacity {
                     id: a,
-                    opacity: 0.5,
+                    opacity: 0.8,
                 })
                 .unwrap();
             session.keep_comp("Shown").unwrap();
@@ -31003,6 +31063,86 @@ mod tests {
     /// A dodge layer changes nothing until it is painted: then it
     /// lightens where the brush went, half a stop, and nowhere else; it
     /// came as one step of history, and a burn darkens the same way.
+    /// The wash over what is not picked says what the mask a layer is given
+    /// says, at the page's edge too: worked out over the page alone, a
+    /// soft region drawn past the edge was wholly picked there in the wash
+    /// and three quarters picked on the layer.
+    #[test]
+    fn the_wash_agrees_with_the_mask_at_the_pages_edge() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let id = add_rect(&mut s, "white", 200.0, 100.0);
+        s.pick_region(
+            VectorShape::Rect {
+                width: 150.0,
+                height: 100.0,
+                radius: 0.0,
+            },
+            Transform::translation(-30.0, 0.0),
+            "replace",
+        )
+        .unwrap();
+        assert!(s.feather_selection(40.0).unwrap());
+        let veil = chitrakar_codecs::decode(&s.selection_veil().unwrap()).unwrap();
+        s.mask_from_selection(id, false).unwrap();
+        // As the page exports, with room past its edges.
+        let png = chitrakar_codecs::decode(&s.render_png().unwrap()).unwrap();
+        for x in [0u32, 10, 60] {
+            let washed =
+                veil.rgba8[((50 * veil.width + x) * 4 + 3) as usize] as f32 / (0.55 * 255.0);
+            let shown = png.rgba8[((50 * png.width + x) * 4 + 3) as usize] as f32 / 255.0;
+            let picked = 1.0 - washed;
+            assert!(
+                (picked - shown).abs() < 0.04,
+                "at {x}: the wash says {picked}, the layer shows {shown}"
+            );
+        }
+    }
+
+    /// A soft region hidden on a layer whose mask is hard elsewhere keeps
+    /// the mask's hard edge hard: given one softness, the softer, every
+    /// edge of the mask was softened fifteen pixels, and the layer showed
+    /// where it had been hidden.
+    #[test]
+    fn hiding_a_soft_region_keeps_a_hard_masks_edges() {
+        let mut s = Session::new(400, 200, ColorMode::Rgb);
+        let id = add_rect(&mut s, "photo", 400.0, 200.0);
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        s.pick_region(
+            rect(360.0, 200.0),
+            Transform::translation(20.0, 0.0),
+            "replace",
+        )
+        .unwrap();
+        s.mask_from_selection(id, false).unwrap();
+        s.pick_region(
+            rect(100.0, 100.0),
+            Transform::translation(150.0, 50.0),
+            "replace",
+        )
+        .unwrap();
+        assert!(s.feather_selection(15.0).unwrap());
+        s.mask_from_selection(id, true).unwrap();
+        let page = chitrakar_render::render(s.document()).unwrap();
+        let a = |x: u32, y: u32| page.get(x, y).a;
+        assert!(
+            a(17, 10) < 0.02 && a(23, 10) > 0.98,
+            "the hard edge stays hard: {} {}",
+            a(17, 10),
+            a(23, 10)
+        );
+        assert!(a(200, 100) < 0.05, "the region is hidden: {}", a(200, 100));
+        assert!(a(80, 100) > 0.98, "and the rest shows: {}", a(80, 100));
+        assert!(
+            a(150, 100) > 0.2 && a(150, 100) < 0.8,
+            "softly at its edge: {}",
+            a(150, 100)
+        );
+    }
+
     #[test]
     fn a_dodge_layer_lightens_only_where_it_is_painted() {
         let mut session = Session::new(80, 60, ColorMode::Rgb);
@@ -33554,6 +33694,23 @@ mod tests {
             session.selection_covers(100.0, 100.0) && !session.selection_covers(50.0, 50.0),
             "the hole is what is picked"
         );
+        // A diamond far round the page covers it: inside out it is
+        // nothing. Its corners pressed onto the page's edges, it was the
+        // diamond through the sides' middles, and was kept.
+        session
+            .pick_region(
+                tri(vec![
+                    [100.0, -300.0],
+                    [500.0, 100.0],
+                    [100.0, 500.0],
+                    [-300.0, 100.0],
+                ]),
+                Transform::default(),
+                "replace",
+            )
+            .unwrap();
+        assert!(session.pick_inverse().unwrap());
+        assert!(session.selection().is_none(), "a diamond round the page");
         // The page with a small corner cut off, and a square taken from
         // it: the corner stays out. Taken for the page's own frame, it
         // came back.
