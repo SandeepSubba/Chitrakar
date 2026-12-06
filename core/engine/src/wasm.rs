@@ -1220,6 +1220,16 @@ impl WasmSession {
         self.inner.comp_jpeg(index, scale, quality).map_err(to_js)
     }
 
+    pub fn comp_jpeg_with_capture(
+        &mut self,
+        index: usize,
+        jpeg: &[u8],
+    ) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .comp_jpeg_with_capture(index, jpeg)
+            .map_err(to_js)
+    }
+
     /// A kept region as a JPEG: the box that holds it, on white.
     pub fn kept_region_jpeg(
         &self,

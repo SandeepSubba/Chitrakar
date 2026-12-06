@@ -7837,7 +7837,13 @@ export function App() {
         // the region keeps its own softness, as the engine carries it —
         // softened again to the bar's number, a region kept at 25 and
         // added to came out at 4, the part kept with it.
-        const fresh = how === "replace" || !was || was === "null";
+        // A sharp region added to takes it too, as a page-wide pick
+        // feathered by nothing did before.
+        const fresh =
+          how === "replace" ||
+          !was ||
+          was === "null" ||
+          !((JSON.parse(was) as { feather?: number } | null)?.feather ?? 0);
         if (fresh && newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
         // Picked sharp and softened again to just what it was: no step.
         if (session.history_mark() !== before && session.selection_json() === was) session.take_back();
@@ -9019,7 +9025,13 @@ export function App() {
         // the region keeps its own softness, as the engine carries it —
         // softened again to the bar's number, a region kept at 25 and
         // added to came out at 4, the part kept with it.
-        const fresh = how === "replace" || !was || was === "null";
+        // A sharp region added to takes it too, as a page-wide pick
+        // feathered by nothing did before.
+        const fresh =
+          how === "replace" ||
+          !was ||
+          was === "null" ||
+          !((JSON.parse(was) as { feather?: number } | null)?.feather ?? 0);
         if (fresh && newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
         // Picked sharp and softened again to just what it was: no step.
         if (session.history_mark() !== before && session.selection_json() === was) session.take_back();
@@ -14404,7 +14416,10 @@ export function App() {
       // for a preference changed the white balance unseen — and opens
       // only on the document it was asked for.
       setImporting(null);
-      while (document.querySelector(".modal-scrim, .sheet-scrim")) {
+      // Nor while a development again or a run of them holds the one raw
+      // file the engine has open: opened then, the two took each other's
+      // file, and a picture landed under the other's name and original.
+      while (document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current) {
         await new Promise((r) => setTimeout(r, 200));
       }
       if (liveSession.current !== session) {
@@ -14607,6 +14622,11 @@ export function App() {
   const developAgain = async () => {
     const layer = layerAt(selected);
     if (!session || !layer?.developed) return;
+    // One raw file at a time: another being developed holds the engine's.
+    if (rawBusy.current || againBusy.current) {
+      alert(`${layer.name} was not opened to develop again: another raw file is being developed. Try again when it is done.`);
+      return;
+    }
     // Busy as a first development is, until it lands or is put away: a
     // document dropped meanwhile opened the moment the window went, and
     // the new development was lost.
@@ -14683,6 +14703,11 @@ export function App() {
    * development went into whatever step was last instead. */
   const developLike = async (settings: string, others: LayerInfo[], joinAfter?: number) => {
     if (!session || others.length === 0) return;
+    // One raw file at a time: another being developed holds the engine's.
+    if (rawBusy.current || againBusy.current) {
+      alert("The develop settings were not given: another raw file is being developed. Try again when it is done.");
+      return;
+    }
     // Busy as a development is, so a file that arrives meanwhile waits:
     // opened at once, it took the editor, and the panel then showed this
     // document's layers over it — one deleted there was some other layer.

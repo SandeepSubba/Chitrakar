@@ -159,6 +159,21 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             .flatten(),
         Some(6 | 7)
     );
+    // Colour sampled at less than every pixel (YCbCrSubSampling, 2×2 when
+    // unsaid) outside a JPEG is not something the decoder reads: said so,
+    // rather than as the "damaged or cut short" its shortfall came out as.
+    if matches!(color, ColorType::YCbCr(_)) && !jpeg_inside {
+        let sampling = dec
+            .find_tag_unsigned_vec::<u16>(Tag::Unknown(530))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![2, 2]);
+        if sampling.iter().any(|&s| s > 1) {
+            return Err(bad(
+                "a YCbCr picture with its colour sampled at less than every pixel is read only when JPEG-compressed; save it again as RGB",
+            ));
+        }
+    }
     let (channels, bits) = match color {
         ColorType::Gray(b) | ColorType::Palette(b) => (1, b),
         ColorType::GrayA(b) => (2, b),
@@ -283,6 +298,21 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
                 }
             })
             .collect()
+    } else {
+        samples
+    };
+    // Inks a JPEG inside the file carries with no Adobe marker are read
+    // by the decoder as Adobe's, stored the other way up, and turned: so
+    // they are turned back. libtiff writes them so (Pillow, GIMP,
+    // ImageMagick), and every such file came in as its own negative.
+    let samples = if jpeg_inside
+        && matches!(color, ColorType::CMYK(_))
+        // APP14: FF EE, its length, then "Adobe".
+        && !bytes
+            .windows(9)
+            .any(|w| w[0] == 0xff && w[1] == 0xee && &w[4..] == b"Adobe")
+    {
+        samples.into_iter().map(|v| 255 - v.min(255)).collect()
     } else {
         samples
     };

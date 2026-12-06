@@ -466,16 +466,19 @@ export function ExportDialog({
         session.set_output_sharpen(0);
         session.set_output_watermark("");
       }
+      // A comp's camera is its own photograph's, asked with the comp shown.
       const out =
         format === "jpeg" && prefs.exportCameraData
-          ? pickedOnly
-            ? session.jpeg_with_capture_of(bytes, new Float64Array(pickedIds()))
-            : session.jpeg_with_capture(bytes)
+          ? slice !== null && area === "comps"
+            ? session.comp_jpeg_with_capture(slice, bytes)
+            : pickedOnly
+              ? session.jpeg_with_capture_of(bytes, new Float64Array(pickedIds()))
+              : session.jpeg_with_capture(bytes)
           : bytes;
       made.set(key, out);
       return out;
     };
-  }, [encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, session]);
+  }, [area, encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, session]);
   /** How many layers a Photoshop file draws, each alone over the page. */
   const layerCount = useMemo(() => {
     try {

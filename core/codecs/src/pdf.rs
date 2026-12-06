@@ -542,10 +542,14 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         // frame as a picture gives them (`artboard_pixels`): a frame held
         // to the layer under it, alone with that layer hidden, showed
         // nothing at all, and its page was blank.
-        alone.apply(Command::SetClipped {
-            id: frame,
-            clipped: false,
-        })?;
+        // And what holds it, set aside from the layer under each: a group
+        // held to the layer below it, with that layer now in the hidden
+        // group beside it, was held to nothing and its frame's page blank.
+        for &id in chain.iter().filter(|&&id| id != root) {
+            if alone.node(id).is_ok_and(|n| n.clipped) {
+                alone.apply(Command::SetClipped { id, clipped: false })?;
+            }
+        }
         // For the press the frame reaches out by the bleed, for this page
         // only: a frame cuts what is in it to its box and its box is the
         // trim, so otherwise its page bled nothing but white. Grown about
@@ -1263,6 +1267,23 @@ impl Page {
         self.gstate_masked(fill_alpha, stroke_alpha, blend, None)
     }
 
+    /// [`Self::gstate`], written even when it is the plain one: for what is
+    /// painted inside a shape's own state, which a state of nothing leaves
+    /// in force — a solid border or arrowhead on a see-through fill came out
+    /// at the fill's see-through.
+    fn gstate_always(&mut self, fill_alpha: f32, stroke_alpha: f32, blend: BlendMode) -> String {
+        if let Some(gs) = self.gstate(fill_alpha, stroke_alpha, blend) {
+            return gs;
+        }
+        if let Some((name, _)) = self.gstates.iter().find(|(n, _)| n.ends_with("plain")) {
+            return name.clone();
+        }
+        let obj = self.push(b"<< /Type /ExtGState /ca 1 /CA 1 /BM /Normal >>");
+        let name = format!("GS{}plain", self.gstates.len() + 1);
+        self.gstates.push((name.clone(), obj));
+        name
+    }
+
     /// The same, and a soft mask: a group and how it is read — its grey
     /// (`Luminosity`, a mask's picture) or its alpha (`Alpha`, the layer a
     /// held one is held to) — saying how much of what is painted under
@@ -1783,9 +1804,8 @@ impl Page {
                         }
                     }
                     let a = opacity * s.color.alpha();
-                    if let Some(gs) = self.gstate(a, a, blend) {
-                        let _ = writeln!(self.content, "/{gs} gs");
-                    }
+                    let gs = self.gstate_always(a, a, blend);
+                    let _ = writeln!(self.content, "/{gs} gs");
                     let _ = write!(
                         self.content,
                         "{}\n{}f\nQ\n",
@@ -1977,11 +1997,9 @@ impl Page {
                                 // not the fill's: under the shape's state a
                                 // translucent line's heads came out solid.
                                 if heads_left && !pieces.is_empty() {
-                                    let gs = self.gstate(a, a, blend);
+                                    let gs = self.gstate_always(a, a, blend);
                                     let _ = writeln!(self.content, "q");
-                                    if let Some(gs) = gs {
-                                        let _ = writeln!(self.content, "/{gs} gs");
-                                    }
+                                    let _ = writeln!(self.content, "/{gs} gs");
                                     for piece in pieces {
                                         let _ = writeln!(
                                             self.content,
@@ -3709,6 +3727,51 @@ mod tests {
             *f = fill;
         }
         node
+    }
+
+    /// A solid line's heads on a see-through fill are drawn solid: under
+    /// the shape's state, set for the fill, they came out at its half.
+    #[test]
+    fn a_solid_lines_heads_on_a_see_through_fill_are_solid() {
+        let mut doc = Document::new(60, 40, chitrakar_color::ColorMode::Rgb);
+        let mut line = shape(
+            "arrow",
+            VectorShape::Path {
+                points: vec![[5.0, 20.0], [30.0, 5.0], [50.0, 20.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+            Some(AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            }),
+        );
+        if let NodeKind::Vector { stroke, .. } = &mut line.kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: BLUE,
+                width: 4.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: chitrakar_doc::StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                start_marker: chitrakar_doc::Marker::None,
+                end_marker: chitrakar_doc::Marker::Arrow,
+                align: None,
+            });
+        }
+        add(&mut doc, line, [0.0, 0.0]);
+        let pdf = export_pdf_document_marked(&doc, PrintMarks::default()).unwrap();
+        let content = page_content(&pdf, 0);
+        let heads = content
+            .rfind("plain gs")
+            .expect("the heads under a state of their own");
+        let fill = content.find("f*").expect("the fill");
+        assert!(heads > fill, "{content}");
     }
 
     /// A soft dab inking a 10px box: a layer PDF has to take as pixels,

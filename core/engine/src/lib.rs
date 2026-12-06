@@ -9059,6 +9059,8 @@ impl Session {
                 // Only a point that close to an edge, either side of it: one
                 // far past the page stays where it is, or a diamond round
                 // the page was pressed onto its sides and left its corners.
+                // A tenth and a hair, for what a float makes of 399.9.
+                let t = t + 1e-3;
                 let snap = |v: f32, end: f32| {
                     if v.abs() <= t {
                         0.0
@@ -9100,7 +9102,36 @@ impl Session {
         // A locked layer is not given a mask any more than it is brushed:
         // Delete hid part of one without a word.
         self.unlocked(id)?;
-        let mask = self.selection_mask(id, if hide { Holding::Hide } else { Holding::Show })?;
+        // A region that is a brushed mask with regions of its own on its
+        // strokes (a layer's mask picked out) goes in as the picture of
+        // what it covers, as a brush takes one (`region_in`): put whole
+        // into the next mask, each round of hiding held the last inside
+        // it, and drawing it doubled in time each round.
+        let picked = self
+            .doc
+            .selection()
+            .cloned()
+            .ok_or_else(|| EngineError::BadCommand("nothing is picked out".into()))?;
+        // Only where it would go inside a stroke's confine — hidden on a
+        // layer with a mask already — so a mask handed straight over as a
+        // layer's own stays exactly what it was.
+        let nested = matches!(
+            &picked.kind,
+            chitrakar_doc::MaskKind::Painted { strokes } if strokes.iter().any(|s| s.clip.is_some())
+        ) && hide
+            && self
+                .doc
+                .node(id)?
+                .mask
+                .as_ref()
+                .is_some_and(|m| !matches!(m.kind, chitrakar_doc::MaskKind::Gradient { .. }));
+        let picked = if nested {
+            self.region_as_picture(&picked).unwrap_or(picked)
+        } else {
+            picked
+        };
+        let mask =
+            self.selection_mask_of(id, if hide { Holding::Hide } else { Holding::Show }, picked)?;
         self.apply_labeled(
             Command::SetMask {
                 id,
@@ -9130,9 +9161,20 @@ impl Session {
     /// The mask a layer would wear for the region picked out of the page,
     /// held the way `how` says, without giving it.
     fn selection_mask(&self, id: NodeId, how: Holding) -> Result<chitrakar_doc::Mask, EngineError> {
-        let Some(mut selection) = self.doc.selection().cloned() else {
+        let Some(selection) = self.doc.selection().cloned() else {
             return Err(EngineError::BadCommand("nothing is picked out".into()));
         };
+        self.selection_mask_of(id, how, selection)
+    }
+
+    /// [`Self::selection_mask`] for a region given rather than the one
+    /// picked.
+    fn selection_mask_of(
+        &self,
+        id: NodeId,
+        how: Holding,
+        mut selection: chitrakar_doc::Mask,
+    ) -> Result<chitrakar_doc::Mask, EngineError> {
         let parent = chitrakar_render::ancestor_space(&self.doc, id);
         let existing = self.doc.node(id)?.mask.clone();
         // A mask brushed by hand keeps every stroke it has, and the region
@@ -9215,7 +9257,16 @@ impl Session {
             // and what is picked (or, keeping only what is inside, all but
             // it). Given the softer of the two, a box hidden fifteen soft
             // pixels softened every hard edge of the mask round it.
-            if (was.feather - selection.feather).abs() > 0.01 {
+            // Not for a region that is itself a brushed mask (a layer's
+            // mask taken back out): put inside a stroke's confine, each
+            // round of hiding nested the last inside the next, and drawing
+            // it doubled in time every round.
+            let brushed =
+                |m: &chitrakar_doc::Mask| matches!(m.kind, chitrakar_doc::MaskKind::Painted { .. });
+            if (was.feather - selection.feather).abs() > 0.01
+                && !brushed(&selection)
+                && !brushed(&was)
+            {
                 let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
                 let covering = |confine: chitrakar_doc::Mask| chitrakar_doc::PaintStroke {
                     points: vec![[w * 0.5, h * 0.5]],
@@ -10217,8 +10268,13 @@ impl Session {
                         b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
                     }
                 }
+                // Only strokes that rub out: a brushed mask starts showing
+                // everything, so what it covers is the page less them, and
+                // the whole page is what to draw. Refused as nothing, a
+                // layer's two-stroke mask picked out went into the next
+                // mask whole, and each round nested the last.
                 if b[0] > b[2] {
-                    return None;
+                    b = [0.0, 0.0, pw as f32, ph as f32];
                 }
                 reach = [
                     (b[0] - pad).max(0.0),
@@ -13405,6 +13461,18 @@ impl Session {
             Some(c) => chitrakar_codecs::exif::with_capture(jpeg, &c),
             None => jpeg.to_vec(),
         }
+    }
+
+    /// `jpeg_with_capture` for a comp's JPEG: the camera of the photograph
+    /// that comp shows, asked with the comp on the page. Asked after, the
+    /// page put back, a comp of one camera's photograph carried the
+    /// camera of another the page showed then.
+    pub fn comp_jpeg_with_capture(
+        &mut self,
+        index: usize,
+        jpeg: &[u8],
+    ) -> Result<Vec<u8>, EngineError> {
+        self.with_comp(index, |s| Ok(s.jpeg_with_capture(jpeg)))
     }
 
     /// `jpeg_with_capture` for an export of what is picked: the camera
@@ -31063,6 +31131,49 @@ mod tests {
     /// A dodge layer changes nothing until it is painted: then it
     /// lightens where the brush went, half a stop, and nowhere else; it
     /// came as one step of history, and a burn darkens the same way.
+    /// A layer's mask picked out and hidden on another, back and forth,
+    /// stays the size it was: each round nested the last mask inside the
+    /// next, and the document and its drawing doubled every round.
+    #[test]
+    fn masks_handed_back_and_forth_do_not_nest() {
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 300.0, 200.0);
+        let b = add_rect(&mut s, "b", 300.0, 200.0);
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        s.pick_region(
+            rect(280.0, 180.0),
+            Transform::translation(10.0, 10.0),
+            "replace",
+        )
+        .unwrap();
+        s.mask_from_selection(a, false).unwrap();
+        s.mask_from_selection(b, false).unwrap();
+        let mut sizes = Vec::new();
+        for i in 0..8 {
+            let (tgt, src) = if i % 2 == 1 { (a, b) } else { (b, a) };
+            s.pick_region(
+                rect(25.0, 25.0),
+                Transform::translation(20.0 + i as f32 * 30.0, 20.0),
+                "replace",
+            )
+            .unwrap();
+            s.feather_selection(5.0 + i as f32).unwrap();
+            s.mask_from_selection(src, true).unwrap();
+            s.pick_layer_mask(src, "replace").unwrap();
+            s.feather_selection(2.0 + i as f32).unwrap();
+            s.mask_from_selection(tgt, true).unwrap();
+            sizes.push(serde_json::to_string(s.document()).unwrap().len());
+        }
+        assert!(
+            sizes[7] < sizes[3] * 2,
+            "the document stays its size: {sizes:?}"
+        );
+    }
+
     /// The wash over what is not picked says what the mask a layer is given
     /// says, at the page's edge too: worked out over the page alone, a
     /// soft region drawn past the edge was wholly picked there in the wash
@@ -31302,6 +31413,59 @@ mod tests {
                 merged.capture(),
                 Some(taken.clone()),
                 "a merge keeps the camera"
+            );
+        }
+        // A comp's JPEG carries the camera of the photograph it shows, not
+        // the one the page shows when it is written.
+        {
+            let other = chitrakar_doc::Capture {
+                make: "FUJIFILM".into(),
+                model: "X-T5".into(),
+                ..Default::default()
+            };
+            // Other pixels: the same picture is one resource, with one
+            // camera.
+            let blue: Vec<chitrakar_color::LinearRgba> = px
+                .iter()
+                .map(|p| chitrakar_color::LinearRgba { b: 0.9, ..*p })
+                .collect();
+            let fuji = chitrakar_codecs::exif::with_capture(
+                &chitrakar_codecs::encode_jpeg(48, 32, &blue, 90).unwrap(),
+                &other,
+            );
+            let mut two = Session::new(100, 100, ColorMode::Rgb);
+            two.place_image(&fuji, "DSCF0001.JPG").unwrap();
+            two.place_image(&camera, "IMG_0001.JPG").unwrap();
+            let kids = two
+                .document()
+                .children_of(two.document().root())
+                .unwrap()
+                .to_vec();
+            // The Canon alone, kept as a comp; then both shown, the Fuji
+            // the bottom one the page's camera is read from.
+            two.apply(Command::SetVisible {
+                id: kids[0],
+                visible: false,
+            })
+            .unwrap();
+            two.keep_comp("Canon only").unwrap();
+            two.apply(Command::SetVisible {
+                id: kids[0],
+                visible: true,
+            })
+            .unwrap();
+            assert_eq!(two.capture(), Some(other.clone()));
+            let index = two
+                .document()
+                .comps()
+                .iter()
+                .position(|c| c.name == "Canon only")
+                .unwrap();
+            let jpeg = two.comp_jpeg(index, 1.0, 85).unwrap();
+            let out = two.comp_jpeg_with_capture(index, &jpeg).unwrap();
+            assert_eq!(
+                chitrakar_codecs::exif::capture_of(&out),
+                Some(taken.clone())
             );
         }
         // A picture with nothing to say leaves a JPEG as it was.

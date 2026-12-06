@@ -4137,10 +4137,19 @@ fn keywords_cased(data: &[u8]) -> Option<Vec<u8>> {
         // `<style/>`, the file's own text up to its end was read as rules.
         let open_tag = close >= 2 && data[close - 2] != b'/';
         if tag == b"style" && open_tag && i < data.len() {
-            let end = data[i..]
-                .windows(8)
-                .position(|w| w.eq_ignore_ascii_case(b"</style>"))
-                .map_or(data.len(), |e| i + e);
+            // `</style`, then whatever spaces XML allows before its `>`:
+            // looked for as `</style>` alone, a sheet closed `</style >`
+            // ran to the end of the file.
+            let end = (i..data.len())
+                .find(|&at| {
+                    data[at..].len() >= 7
+                        && data[at..at + 7].eq_ignore_ascii_case(b"</style")
+                        && data[at + 7..]
+                            .iter()
+                            .find(|b| !b.is_ascii_whitespace())
+                            .is_none_or(|b| *b == b'>')
+                })
+                .unwrap_or(data.len());
             match cased_declarations(&data[i..end]) {
                 Some(sheet) => {
                     out.extend_from_slice(&sheet);
@@ -5101,6 +5110,7 @@ mod tests {
             r#"<rect fill="none"/>"#,
             "<text>Round and NONE</text>",
             "<style/><text>Stroke: Round;</text>",
+            "<style>.a{x:1}</style >\n<text>Visibility: Hidden</text>",
             r#"<rect class="NONE" id="Round"/>"#,
             "<!-- fill=\"NONE\" -->",
             r#"<rect fill="url(#g) NONE"/>"#,

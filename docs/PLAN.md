@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-first: a frame's page blank under a clipped holder,
+     masks handed back and forth doubling every round, a comp's JPEG
+     carrying another photograph's camera, libtiff's CMYK JPEG TIFFs as
+     negatives, a raw developed again taking another's file, a solid
+     border on a see-through fill faded in PDF.
      The eightieth: Inverse keeping nothing for a diamond round the
      page, comps losing their showing to a rounding, two builds' tabs
      rewriting the preferences hundreds of times a second, a region added
@@ -13219,6 +13224,55 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-first audit (December 2026).** Its check of round 80: a
+  frame's page in the frames' PDF was blank when what held it was
+  clipped to the layer under it, set aside with the rest (what holds it
+  is let go of the layer below for its page); Select All then Alt-drag
+  with the bar's feather above nothing cut a sharp hole (a region
+  softened by nothing added to takes the bar's softness, as before); a
+  layer's mask of two softnesses picked out and hidden on another, back
+  and forth, held the last inside the next, and the document and its
+  drawing doubled every round (a region a brushed mask with regions of
+  its own goes in as the picture of what it covers, and one of eraser
+  strokes alone is the whole page less them, not nothing); `</style >`
+  with a space was not taken for the end of a sheet (any space before
+  its `>`); 399.9 was not a tenth from 400 in a float (a hair more).
+  Limits: a frame's PDF page carries what holds it — its opacity, mask
+  and an outer frame's ground — where its picture does not; a mask of
+  two softnesses costs about twice as much to draw, and one handed back
+  as a picture about a second to hide on a page of a megapixel; the
+  wash is slower at very large feathers.
+  Its editing pass, colour, fills, strokes, styles and the palette: a
+  solid border of varying width, or a line's heads, on a see-through
+  fill came out at the fill's see-through in a PDF, under the state the
+  fill had set (each under a state of its own, the plain one written).
+  Limits: Add stop on a CMYK gradient mixes the inks evenly where the
+  ramp mixes them as shown, so the ramp moves a little; a press PDF
+  writes a gradient's inks as separated from what is shown, not as
+  typed; a style follower pasted into its own file reopened follows
+  nothing; the bucket makes a see-through shape solid.
+  Its files pass, everyday pictures and their colour: a layer comp's
+  JPEG carried the camera of the photograph the page showed when it was
+  written (the camera of the comp's own, asked with it shown); a CMYK
+  TIFF holding JPEG strips without Adobe's marker, as libtiff writes
+  them (Pillow, GIMP, ImageMagick), came in as its own negative (turned
+  back where the marker is missing); an uncompressed YCbCr TIFF sampled
+  at less than every pixel was called damaged (said as what it is).
+  Limits: a watermark of many letters runs off a portrait; a kept
+  region's JPEG carries the page's camera; CMYK pictures are read
+  without black-point compensation; the 150-megapixel cap refuses a
+  200-megapixel phone's JPEG; WebP is refused at 16384 a side.
+  Its interface pass, the raw develop window and batch: the engine
+  holds one raw file open, and Develop again, Apply develop settings and
+  a Place each took it while another was being developed, so a picture
+  landed under the other's name with the other's original, and the
+  window opened on nothing (Place waits for a development again;
+  Develop again and Apply settings wait their turn, said). Limits:
+  Remove chromatic aberration holds the page while it measures; the 1:1
+  square near the picture's edge shows a little way in from its mark;
+  Auto settings given to others go as the first picture's numbers; a
+  preset forgotten cannot be undone; the batch holds every JPEG until
+  the end.
   **An eightieth audit (December 2026).** Its check of round 79: the
   points of a region pressed onto the page's edges before Inverse
   measured it pressed points far past the page too, so a diamond round
