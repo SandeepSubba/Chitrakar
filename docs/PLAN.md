@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The seventy-ninth: a frame's feathered edge drawn hard for a filter
+     in another frame, comps fading a merged layer twice, Inverse losing
+     a hole, a stroke into a feathered mask leaving stale pixels, SVG
+     export ill-formed by a layer's name, `currentcolor` black, square
+     dots missing, Tab beside Straighten keeping its turn.
      The seventy-eighth: a frame's shadows stopping the engine on
      export, two halves of the page turned inside out kept as nothing,
      comps losing a layer put back as another, a live copy drawing its
@@ -13209,6 +13214,65 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A seventy-ninth audit (December 2026).** Its check of round 78: a
+  frame's export counted the whole document's surfaces, so a filter in
+  another frame dropped the room this one's feathered edge was drawn
+  with and the edge came out hard (counted down the frame's own branch,
+  `surfaces_deep_of`); a comp's opacity was carried onto a merged
+  picture or an outlined line's group that already held the fade, so
+  it was taken twice (carried as a share of the layer's own); the
+  thinness test that let go of a rim a hair inside the page let go of a
+  real hole in it too (the region is measured as reaching the edges it
+  is within a tenth of, and the rim is no part of what is left); a page
+  with a corner cut off was still taken for the page's frame when the
+  cut was small (a frame goes round all four corners of its box);
+  Dodge or Burn added in a locked group put the brush in hand and the
+  strokes became opaque paint on a new layer (refused, in the engine as
+  well); a flipped or half-turned live copy of a stretched frame grew
+  past the frame's start whatever its pin (moved on by what it grew); a
+  layer clipped to a hidden adjustment was written unclipped (only a
+  shown one frees its run); an empty first EXIF segment hid the one
+  after it, and "Exif" with an odd sixth byte was not read (as Chromium
+  reads them); Each frame as a picture said nothing when every frame
+  was hidden. Limits: a comp brighter than the fade a merged picture
+  holds cannot be shown; four fingers down and two lifted leave the two
+  left doing nothing.
+  Its editing pass, painting and retouching: a stroke into a brushed
+  mask softened by a feather repainted only its own box, so the soft
+  band beside it kept stale pixels until the view was redrawn (grown by
+  the feather's reach); the brush on a brushed mask in a locked group
+  laid opaque paint on a new layer (refused and said). Limits: a clone
+  or an adjustment in an upright frame that reads the page round the
+  frame goes into the PDF, the frame's own export and the PSD without
+  what is outside it; new paint, clone and heal layers go to the top of
+  the page or frame; heal strokes go onto a clone layer last used.
+  Its files pass, SVG both ways: an omitted layer's name with two dashes
+  in it ended the export's comment early, and the whole file was not
+  well-formed (dashes broken up until none are left); keywords in
+  another case — `currentcolor`, as a browser saves a style, `NONE`,
+  `ROUND`, `EvenOdd`, `HIDDEN` — came in black, filled or butt-ended
+  (put in the reader's spelling where they are such a property's value);
+  dots of dashes of no length with square ends, and a line of no length
+  squared off, were not drawn (a hundredth of a pixel along the line
+  gives them their way, and one of no length runs along x); text with no
+  size came in at 12 pixels where browsers set 16 (16). Limits: ten
+  thousand letters at 800 pixels hold the engine two minutes on
+  placing; many plain curves are slow to draw; a compressed SVG bomb is
+  refused but grows the engine's memory for good; `M x y z` with round
+  caps is dropped.
+  Its interface pass, the keyboard alone: Tab out of a colour well or a
+  slider beside Straighten or Feather committed the window's preview,
+  and its Cancel then undid nothing (only a drag's own preview ends with
+  the focus); Space on a panel button beside Straighten acted on the
+  turned preview page (it lets the window go first, as Enter does); Enter
+  on Ungroup left the focus on Group, and a second Enter grouped them
+  again (the picked row takes it); on a phone, Tab left the focused tool
+  mostly off the rail (scrolled wholly into sight); Enter in Find replaced
+  every match with the empty Replace box (it moves on to Replace). Limits:
+  a layer mask's place and shape cannot be set from the keyboard; the
+  effects list's up and down read the other way from the layers'; a
+  clipped row does not say so to a screen reader; the zoom box's arrows
+  change the view only on Enter.
   **A seventy-eighth audit (December 2026).** Its check of round 77: a
   frame's export counted the memory of the frame alone, and the room
   drawn past its edges for shadows and feathers — up to a thousand

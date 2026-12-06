@@ -112,7 +112,7 @@ const FORMATS: Record<
     scales: false,
     area: false,
     shows: true,
-    note: "Markup. Adjustment layers cannot go this way.",
+    note: "Markup. Adjustment layers, most filters and clone layers cannot go this way.",
   },
   tiff: {
     label: "TIFF",

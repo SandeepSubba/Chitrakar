@@ -1194,6 +1194,30 @@ if (typeof document !== "undefined") {
     },
     true,
   );
+  // Reached by the keyboard inside a row that scrolls sideways (a phone's
+  // rail and bar), the control is brought wholly into sight: the browser
+  // leaves one alone that already shows a sliver, and Tab went on to a
+  // Fill a sixth on screen and a "+" hardly at all.
+  document.addEventListener(
+    "focusin",
+    (e) => {
+      if (performance.now() - pointerAt < 300 || !(e.target instanceof HTMLElement)) return;
+      const el = e.target;
+      let up: HTMLElement | null = el.parentElement;
+      while (up && up !== document.body) {
+        const overflow = getComputedStyle(up).overflowX;
+        if (up.scrollWidth > up.clientWidth + 1 && (overflow === "auto" || overflow === "scroll")) {
+          const [a, b] = [el.getBoundingClientRect(), up.getBoundingClientRect()];
+          if (a.left < b.left - 0.5 || a.right > b.right + 0.5) {
+            el.scrollIntoView({ inline: "nearest", block: "nearest" });
+          }
+          break;
+        }
+        up = up.parentElement;
+      }
+    },
+    true,
+  );
 }
 
 /** The stretch of each text box a press elsewhere let go of, until the
@@ -4713,8 +4737,18 @@ export function App() {
       letGo(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (["Shift", "Control", "Alt", "Meta", " ", "Escape", "Tab"].includes(e.key)) return;
+      if (["Shift", "Control", "Alt", "Meta", "Escape", "Tab"].includes(e.key)) return;
       const panel = panelOf(e.target);
+      // The space bar is the hand on the page, but on a button or a box
+      // elsewhere it presses it: let through, Duplicate pressed so beside
+      // Straighten made its copy turned on the previewed page.
+      if (
+        e.key === " " &&
+        (panel ||
+          !(e.target instanceof Element) ||
+          !e.target.closest("button, input, select, textarea, [role=button], [role=checkbox], [role=switch], [role=menuitem], [role=option], [role=tab]"))
+      )
+        return;
       const chord = e.ctrlKey || e.metaKey;
       // Typing in the window's own box, its text keys included, is the
       // window's.
@@ -7679,6 +7713,25 @@ export function App() {
         }
         return;
       }
+      // The brush with a brushed mask picked paints the rubbed piece back
+      // into it; held by a lock, it lays nothing rather than opaque ink
+      // on a new layer, which is not what painting back means — or a
+      // Dodge's "paint to lighten" turned into paint.
+      if (
+        !erasing &&
+        picked &&
+        picked.kind !== "paint" &&
+        picked.painted_mask &&
+        heldByLock(picked.id as NodeId)
+      ) {
+        if (!toldEraser.has("brush-locked")) {
+          toldEraser.add("brush-locked");
+          alert(
+            `The brush paints into the picked layer's mask, and ${picked.name} ${picked.locked ? "is locked" : "is in a locked group"}.`,
+          );
+        }
+        return;
+      }
       strokeMade.current = false;
       if (onMask) {
         const hadMask = picked.painted_mask;
@@ -9886,6 +9939,12 @@ export function App() {
       if (!session) return;
       try {
         const [parent, index] = adjustmentPlace();
+        // Not into a locked group: its brush is held off what the lock
+        // holds, and the strokes went onto a new paint layer at the top.
+        if (heldByLock(parent as NodeId)) {
+          alert(`${key === "dodge" ? "Dodge" : "Burn"}: the picked layer is in a locked group, whose layers are not painted on; unlock it first.`);
+          return;
+        }
         const id = session.add_dodge_burn(parent, index, key === "dodge") as NodeId;
         setSelected(id);
         setMultiSel([]);
@@ -10012,7 +10071,12 @@ export function App() {
   const effectGesture = useRef<string | null>(null);
   const endGesture = () => {
     effectGesture.current = null;
-    if (session?.commit_preview()) refresh(session);
+    // Only a drag's or a slider's own preview: a window's held open beside
+    // the panel (Straighten, Feather) is the window's to keep or cancel.
+    // Ended here as the focus left a colour well, a turn previewed by
+    // Straighten was kept while its window still stood, and its Cancel
+    // undid nothing.
+    if (session?.previewing() && session.commit_preview()) refresh(session);
   };
   // A press anywhere but an effect's own controls finishes its gesture:
   // the canvas keeps the focus where it was, so a colour picked in a well
@@ -13750,7 +13814,11 @@ export function App() {
       return true;
     };
     const boards = layers.filter(exportsAsFrame).filter((l) => shown(l.id as NodeId));
-    if (boards.length === 0) return;
+    // Every frame hidden: said, rather than a press that did nothing.
+    if (boards.length === 0) {
+      if (layers.some(exportsAsFrame)) alert("Every frame is hidden, or in a hidden group: show one to export it.");
+      return;
+    }
     // One frame that will not come out stops the set: a page of
     // half-written files is worse than a page that says why.
     saveMany(
@@ -17049,7 +17117,10 @@ export function App() {
           onApply={() => {
             setStraightenOpen(false);
             setLevelling(false);
-            endGesture();
+            // The window's own preview, which only its Apply keeps (a
+            // panel's gesture ending no longer does).
+            effectGesture.current = null;
+            if (session?.commit_preview()) refresh(session);
           }}
         />
       )}
@@ -19469,7 +19540,16 @@ export function App() {
                 <Icon name="group" size={16} />
               </button>
               <button
-                onClick={ungroupSelection}
+                onClick={(e) => {
+                  // Ungrouped, the button goes grey and lets the focus go —
+                  // to Group beside it, where the next Enter grouped the
+                  // layers again. It goes to the picked row instead.
+                  const button = e.currentTarget;
+                  ungroupSelection();
+                  requestAnimationFrame(() => {
+                    if (button.disabled) document.querySelector<HTMLElement>(".layer-list li.selected")?.focus();
+                  });
+                }}
                 disabled={!selectionSet.some((id) => layerAt(id)?.kind === "group")}
                 title="Ungroup selected group"
                 aria-label="Ungroup selected group"
@@ -20668,7 +20748,8 @@ export function App() {
                       if (session?.commit_preview()) refresh(session);
                     }}
                     onBlur={() => {
-                      if (session?.commit_preview()) refresh(session);
+                      // Its own drag's preview, not a window's held beside it.
+                      if (session?.previewing() && session.commit_preview()) refresh(session);
                     }}
                   />
                   <span className="num">
@@ -21288,6 +21369,7 @@ function FindReplaceDialog({
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [onCancel]);
+  const replaceRef = useRef<HTMLInputElement>(null);
   const field = (label: string, value: string, set: (v: string) => void, focus: boolean) => (
     <label className="row">
       {label}
@@ -21295,6 +21377,7 @@ function FindReplaceDialog({
         type="text"
         value={value}
         autoFocus={focus}
+        ref={focus ? undefined : replaceRef}
         onChange={(e) => set(e.target.value)}
         onKeyDown={(e) => {
           e.stopPropagation();
@@ -21303,7 +21386,10 @@ function FindReplaceDialog({
             // which the key would otherwise press: the Edit menu's Undo,
             // or a Delete button last pressed.
             e.preventDefault();
-            go();
+            // From the Find box, on to what to put instead: run from
+            // there, every match was replaced with the empty box beside it.
+            if (focus) replaceRef.current?.focus();
+            else go();
           }
           if (e.key === "Escape") onCancel();
         }}

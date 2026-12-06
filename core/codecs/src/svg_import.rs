@@ -349,6 +349,17 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     } else {
         data
     };
+    // Keywords in another case than the reader's: CSS takes them in any,
+    // and a browser saving a style set from script writes `currentcolor`,
+    // which came in black; `NONE` filled black, `ROUND` capped butt.
+    let cased;
+    let data = match keywords_cased(data) {
+        Some(c) => {
+            cased = c;
+            &cased[..]
+        }
+        None => data,
+    };
     // draw.io puts a line for readers that cannot show its labels, behind
     // a <switch> no browser takes; the reader here takes it, and every
     // diagram came in saying "Text is not SVG - cannot display" along its
@@ -489,6 +500,9 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         fonts.set_monospace_family("DejaVu Sans");
     }
     opt.font_family = "DejaVu Sans".to_string();
+    // A browser's size for text that says none, and for an `em`: the
+    // reader's own 12 set every such label a quarter too small.
+    opt.font_size = 16.0;
     REFUSED_PICTURES.with(|n| n.set(0));
     OTHER_PICTURES.with(|n| n.set(0));
     DRAWN_USED.with(|d| d.set(0.0));
@@ -3898,6 +3912,245 @@ fn upright_if_turned(bytes: &[u8]) -> Option<Vec<u8>> {
 /// labels: every `<text>` element whose whole content is "Text is not
 /// SVG - cannot display", taken out tag and all. A label that only says
 /// it among other words is left as it is. Nothing when there is none.
+/// The properties whose keyword values the reader knows in one spelling
+/// alone, and those spellings.
+const CASED_PROPS: [&[u8]; 14] = [
+    b"fill",
+    b"stroke",
+    b"color",
+    b"stop-color",
+    b"flood-color",
+    b"lighting-color",
+    b"stroke-linecap",
+    b"stroke-linejoin",
+    b"fill-rule",
+    b"clip-rule",
+    b"visibility",
+    b"display",
+    b"overflow",
+    b"pointer-events",
+];
+const CASED_WORDS: [&[u8]; 17] = [
+    b"currentColor",
+    b"none",
+    b"transparent",
+    b"butt",
+    b"round",
+    b"square",
+    b"miter",
+    b"miter-clip",
+    b"arcs",
+    b"bevel",
+    b"nonzero",
+    b"evenodd",
+    b"visible",
+    b"hidden",
+    b"collapse",
+    b"inherit",
+    b"inline",
+];
+
+/// A value that is one of the keywords in another case, in the reader's
+/// spelling, whitespace and `!important` kept as they stand.
+fn cased_value(v: &[u8]) -> Option<Vec<u8>> {
+    let start = v.iter().position(|b| !b.is_ascii_whitespace())?;
+    let end = v
+        .iter()
+        .position(|b| *b == b'!')
+        .unwrap_or(v.len())
+        .max(start);
+    let word_end = v[..end]
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    let word = &v[start..word_end];
+    let canon = CASED_WORDS.iter().find(|k| k.eq_ignore_ascii_case(word))?;
+    if *canon == word {
+        return None;
+    }
+    let mut out = v[..start].to_vec();
+    out.extend_from_slice(canon);
+    out.extend_from_slice(&v[word_end..]);
+    Some(out)
+}
+
+fn cased_prop(name: &[u8]) -> bool {
+    CASED_PROPS.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// CSS declarations (a `style` attribute's, or a `<style>` sheet's) with
+/// the keyword values of the properties above in the reader's spelling.
+fn cased_declarations(css: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(css.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < css.len() {
+        if css[i] != b':' {
+            out.push(css[i]);
+            i += 1;
+            continue;
+        }
+        // The property is the word just before the colon.
+        let mut j = out.len();
+        while j > 0 && out[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        let mut k = j;
+        while k > 0 && (out[k - 1].is_ascii_alphanumeric() || out[k - 1] == b'-') {
+            k -= 1;
+        }
+        let prop = out[k..j].to_vec();
+        out.push(b':');
+        i += 1;
+        let end = css[i..]
+            .iter()
+            .position(|b| matches!(b, b';' | b'}' | b'{'))
+            .map_or(css.len(), |e| i + e);
+        // A selector's colon (`a:hover {`) runs into a brace: no value.
+        let value = &css[i..end];
+        match (cased_prop(&prop), css.get(end)) {
+            (true, Some(b';' | b'}') | None) => match cased_value(value) {
+                Some(v) => {
+                    out.extend_from_slice(&v);
+                    changed = true;
+                }
+                None => out.extend_from_slice(value),
+            },
+            _ => out.extend_from_slice(value),
+        }
+        i = end;
+    }
+    changed.then_some(out)
+}
+
+/// The file with the keywords above in the reader's spelling, in the
+/// attributes of those properties, in `style` attributes and in `<style>`
+/// sheets, and nowhere else — never in text. `None` when none needed it.
+fn keywords_cased(data: &[u8]) -> Option<Vec<u8>> {
+    let lower = |b: &[u8]| b.to_ascii_lowercase();
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    let mut changed = false;
+    let mut i = 0;
+    let find = |from: usize, what: &[u8]| {
+        data[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|p| from + p)
+    };
+    while i < data.len() {
+        if data[i] != b'<' {
+            out.push(data[i]);
+            i += 1;
+            continue;
+        }
+        // Comments, character data and declarations go through untouched.
+        for (open, close) in [
+            (&b"<!--"[..], &b"-->"[..]),
+            (&b"<![CDATA["[..], &b"]]>"[..]),
+            (&b"<?"[..], &b"?>"[..]),
+            (&b"<!"[..], &b">"[..]),
+        ] {
+            if data[i..].starts_with(open) {
+                let end = find(i + open.len(), close).map_or(data.len(), |e| e + close.len());
+                out.extend_from_slice(&data[i..end]);
+                i = end;
+                break;
+            }
+        }
+        if i >= data.len() || data[i] != b'<' {
+            continue;
+        }
+        // A tag: its name, then attributes.
+        let mut j = i + 1;
+        while j < data.len() && !data[j].is_ascii_whitespace() && data[j] != b'>' && data[j] != b'/'
+        {
+            j += 1;
+        }
+        let tag = lower(&data[i + 1..j]);
+        out.extend_from_slice(&data[i..j]);
+        loop {
+            while j < data.len() && data[j].is_ascii_whitespace() {
+                out.push(data[j]);
+                j += 1;
+            }
+            if j >= data.len() || data[j] == b'>' || data[j] == b'/' {
+                break;
+            }
+            let name_start = j;
+            while j < data.len()
+                && !matches!(data[j], b'=' | b'>' | b'/')
+                && !data[j].is_ascii_whitespace()
+            {
+                j += 1;
+            }
+            let name = data[name_start..j].to_vec();
+            out.extend_from_slice(&name);
+            while j < data.len() && data[j].is_ascii_whitespace() {
+                out.push(data[j]);
+                j += 1;
+            }
+            if j >= data.len() || data[j] != b'=' {
+                continue;
+            }
+            out.push(b'=');
+            j += 1;
+            while j < data.len() && data[j].is_ascii_whitespace() {
+                out.push(data[j]);
+                j += 1;
+            }
+            let Some(&quote) = data.get(j).filter(|q| matches!(q, b'"' | b'\'')) else {
+                continue;
+            };
+            let value_end = data[j + 1..]
+                .iter()
+                .position(|b| *b == quote)
+                .map_or(data.len(), |e| j + 1 + e);
+            let value = &data[j + 1..value_end];
+            let new = if name.eq_ignore_ascii_case(b"style") {
+                cased_declarations(value)
+            } else if cased_prop(&name) {
+                cased_value(value)
+            } else {
+                None
+            };
+            out.push(quote);
+            match new {
+                Some(v) => {
+                    out.extend_from_slice(&v);
+                    changed = true;
+                }
+                None => out.extend_from_slice(value),
+            }
+            if value_end < data.len() {
+                out.push(quote);
+            }
+            j = (value_end + 1).min(data.len());
+        }
+        // The rest of the tag, and a sheet's rules after `<style>`.
+        let close = data[j..]
+            .iter()
+            .position(|b| *b == b'>')
+            .map_or(data.len(), |e| j + e + 1);
+        out.extend_from_slice(&data[j..close]);
+        i = close;
+        if tag == b"style" && i < data.len() {
+            let end = data[i..]
+                .windows(8)
+                .position(|w| w.eq_ignore_ascii_case(b"</style>"))
+                .map_or(data.len(), |e| i + e);
+            match cased_declarations(&data[i..end]) {
+                Some(sheet) => {
+                    out.extend_from_slice(&sheet);
+                    changed = true;
+                }
+                None => out.extend_from_slice(&data[i..end]),
+            }
+            i = end;
+        }
+    }
+    changed.then_some(out)
+}
+
 fn without_drawio_warning(data: &[u8]) -> Option<Vec<u8>> {
     const WARNING: &[u8] = b">Text is not SVG - cannot display</text>";
     let find = |hay: &[u8], needle: &[u8], from: usize| {
@@ -4820,6 +5073,37 @@ fn shape_of(
 
 #[cfg(test)]
 mod tests {
+
+    /// Keywords in another case are read in the reader's spelling, where
+    /// they are values of the properties that take them, and nowhere
+    /// else: lower-case `currentcolor`, as browsers save it, came in black.
+    #[test]
+    fn keywords_in_any_case_are_read() {
+        let read =
+            |svg: &str| keywords_cased(svg.as_bytes()).map(|v| String::from_utf8(v).unwrap());
+        assert_eq!(
+            read(r#"<rect style="fill: currentcolor; stroke: CURRENTCOLOR !important"/>"#)
+                .as_deref(),
+            Some(r#"<rect style="fill: currentColor; stroke: currentColor !important"/>"#)
+        );
+        assert_eq!(
+            read(r#"<path fill="NONE" stroke-linecap='ROUND' fill-rule="EvenOdd" visibility="HIDDEN"/>"#).as_deref(),
+            Some(r#"<path fill="none" stroke-linecap='round' fill-rule="evenodd" visibility="hidden"/>"#)
+        );
+        assert_eq!(
+            read("<style>rect:hover{x:1} .a { display : None; stroke-linejoin:Round }</style><text>NONE</text>").as_deref(),
+            Some("<style>rect:hover{x:1} .a { display : none; stroke-linejoin:round }</style><text>NONE</text>")
+        );
+        for kept in [
+            r#"<rect fill="none"/>"#,
+            "<text>Round and NONE</text>",
+            r#"<rect class="NONE" id="Round"/>"#,
+            "<!-- fill=\"NONE\" -->",
+            r#"<rect fill="url(#g) NONE"/>"#,
+        ] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+    }
 
     #[test]
     fn rebeccapurple_is_read_only_where_it_is_a_colour() {
@@ -6499,6 +6783,33 @@ mod tests {
             place(br#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><g transform="translate(20 10)"><text font-family="DejaVu Sans" font-size="10" transform="translate(5 0)" x="0" y="10">Hi</text></g></svg>"#),
             (25.0, 10.0)
         );
+    }
+
+    /// Text that says no size is set at a browser's 16 pixels, and an em
+    /// is 16: the reader's own 12 set such labels a quarter too small.
+    #[test]
+    fn text_with_no_size_is_a_browsers_size() {
+        let imported = import_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text font-family="DejaVu Sans" x="0" y="30">Hi</text></svg>"#,
+        )
+        .unwrap();
+        // Drawn as outlines here: its capitals stand about 0.73 of the
+        // size, 11.7 at 16 and 8.8 at 12.
+        let (mut top, mut foot) = (f32::MAX, f32::MIN);
+        for n in &imported.shapes {
+            if let NodeKind::Vector {
+                shape: chitrakar_doc::VectorShape::Path { points, .. },
+                ..
+            } = &n.kind
+            {
+                for p in points {
+                    let y = p[1] + n.transform.f;
+                    (top, foot) = (top.min(y), foot.max(y));
+                }
+            }
+        }
+        let tall = foot - top;
+        assert!((11.0..12.5).contains(&tall), "{tall}");
     }
 
     /// A page exported and brought back in is the colour it was.

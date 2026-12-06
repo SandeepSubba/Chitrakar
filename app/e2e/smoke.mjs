@@ -24400,6 +24400,29 @@ assert(
     panels === 0 && Math.abs(widthNow - wasW) < 1,
     `a drag beside Straighten lets its preview go (open ${panels}, ${wasW} → ${widthNow}, from ${mx},${my})`,
   );
+  // But the focus passing through the panel by Tab is no edit: a colour
+  // well let go of kept the turn, and Cancel then undid nothing.
+  await c.click(`.panel ul li .layer-name >> nth=0`);
+  await c.waitForTimeout(200);
+  await c.click('.menu-label:text-is("Page")');
+  await c.waitForTimeout(100);
+  await c.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
+  await c.waitForTimeout(300);
+  await c.locator('input[aria-label="Straighten degrees"]').fill("10");
+  await c.locator('input[aria-label="Straighten degrees"]').press("Tab");
+  await c.waitForTimeout(300);
+  const well = c.locator('aside input[type="color"]').first();
+  if ((await well.count()) > 0) {
+    await well.focus();
+    await c.keyboard.press("Tab");
+    await c.waitForTimeout(300);
+  }
+  await c.click('button[aria-label="Cancel, leaving the page as it is"]');
+  await c.waitForTimeout(400);
+  assert(
+    (await well.count()) > 0 && Math.abs((await pageW()) - wasW) < 1,
+    `Tab past a colour well beside Straighten keeps nothing; Cancel puts the page back (${wasW} → ${await pageW()})`,
+  );
   // Enter in New document's Width makes the document.
   await c.keyboard.press("Escape");
   await c.click('.menu-label:text-is("File")');

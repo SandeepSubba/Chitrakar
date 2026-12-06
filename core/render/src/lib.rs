@@ -2367,7 +2367,7 @@ pub fn rewrites_what_is_under_it(doc: &Document, id: NodeId) -> bool {
 ///
 /// The same margin `MaskRef::plane_over` grows its plane by, because the
 /// point is to give that plane room to be softened over.
-fn feathered_reach(node: &chitrakar_doc::Node, parent: Transform) -> Option<f32> {
+pub fn feathered_reach(node: &chitrakar_doc::Node, parent: Transform) -> Option<f32> {
     let sigma = feather_of(node.mask.as_ref()?, parent)?;
     Some(blur::plane_reach(sigma) as f32 + 1.0)
 }
@@ -6540,8 +6540,11 @@ pub fn dashed_rings(
     // a circle drawn as a rounded rect (rx half its side) comes in from an
     // SVG with sides of no length, and a dashed one had a spike into its
     // ring where its dashes came round to its start.
-    // A dash of no length is a dot, and keeps its two points.
-    let settled = |run: Vec<[f32; 2]>| -> Vec<[f32; 2]> {
+    // A dash of no length is a dot, and keeps two points: the second a
+    // hundredth of a pixel on along the line, so a square end knows which
+    // way the line runs. Two points on one another, square-capped dots
+    // were not drawn at all.
+    let settled = |run: Vec<[f32; 2]>, along: [f32; 2]| -> Vec<[f32; 2]> {
         let mut out: Vec<[f32; 2]> = Vec::with_capacity(run.len());
         for p in run {
             if out
@@ -6552,7 +6555,7 @@ pub fn dashed_rings(
             }
         }
         if out.len() == 1 {
-            out.push(out[0]);
+            out.push([out[0][0] + along[0] * 0.01, out[0][1] + along[1] * 0.01]);
         }
         out
     };
@@ -6564,6 +6567,7 @@ pub fn dashed_rings(
         let mut left = first_left;
         let mut on = first_on;
         let mut run: Vec<[f32; 2]> = vec![points[0]];
+        let mut along = [1.0f32, 0.0];
         let segments = if closed {
             points.len()
         } else {
@@ -6576,6 +6580,7 @@ pub fn dashed_rings(
             if len <= 0.0 {
                 continue;
             }
+            along = [dx / len, dy / len];
             let mut at = 0.0f32;
             while len - at > left {
                 at += left;
@@ -6583,7 +6588,7 @@ pub fn dashed_rings(
                 if on {
                     run.push(p);
                     if run.len() >= 2 {
-                        out.push(settled(std::mem::take(&mut run)));
+                        out.push(settled(std::mem::take(&mut run), along));
                     } else {
                         run.clear();
                     }
@@ -6600,7 +6605,7 @@ pub fn dashed_rings(
             }
         }
         if on && run.len() >= 2 {
-            out.push(settled(run));
+            out.push(settled(run, along));
         }
     }
     out
@@ -8077,9 +8082,13 @@ fn cap_piece(
         chitrakar_doc::StrokeCap::Butt => {}
         chitrakar_doc::StrokeCap::Round => out.push(StrokePiece::Disc { at: v, r: h }),
         chitrakar_doc::StrokeCap::Square => {
-            let Some(d) = direction(ring.points[inward], v) else {
-                return;
-            };
+            // A line of no length runs along x, as SVG says of one: its
+            // square ends were not drawn at all.
+            let d = direction(ring.points[inward], v).unwrap_or(if end < inward {
+                [-1.0, 0.0]
+            } else {
+                [1.0, 0.0]
+            });
             let nrm = [-d[1], d[0]];
             let at = |sn: f32, sd: f32| {
                 [
@@ -28244,6 +28253,60 @@ mod tests {
             assert!(s.get((x0 - 1.0) as u32, 100).a < 0.05, "{cap:?}");
             assert!(s.get((x0 + 1.0) as u32, 100).a > 0.9, "{cap:?}");
         }
+    }
+
+    /// Dots of dashes of no length with square ends are squares, turned
+    /// with the line, as SVG draws them; and a line of no length squared
+    /// off is a square along x. Neither was drawn at all.
+    #[test]
+    fn square_dots_are_squares() {
+        let draw = |points: Vec<[f32; 2]>, dash: Vec<f32>| {
+            let mut doc = Document::new(100, 60, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = Node::vector(
+                "Dots",
+                VectorShape::Path {
+                    points,
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 6.0,
+                    widths: Vec::new(),
+                    dash,
+                    dash_offset: 0.0,
+                    cap: StrokeCap::Square,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    start_marker: Marker::None,
+                    end_marker: Marker::None,
+                    align: None,
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        // A square's corner, past the disc a round end would make.
+        let page = draw(vec![[10.0, 20.0], [90.0, 20.0]], vec![0.0, 20.0]);
+        assert!(page.get(12, 22).a > 0.9, "a dotted line's square dot");
+        assert!(page.get(32, 22).a > 0.9, "and the next");
+        assert!(page.get(22, 20).a < 0.1, "with gaps between");
+        // On a line at 45°, turned with it: a square's corner points along
+        // the line, past where an upright square would reach.
+        let page = draw(vec![[20.0, 10.0], [60.0, 50.0]], vec![0.0, 1000.0]);
+        assert!(page.get(16, 9).a > 0.5, "turned with the line");
+        let page = draw(vec![[50.0, 30.0], [50.0, 30.0]], Vec::new());
+        assert!(page.get(52, 32).a > 0.9, "a line of no length");
     }
 
     /// A dashed line with square ends reaches as far as a dash's end does:

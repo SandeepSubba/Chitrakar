@@ -835,6 +835,15 @@ mod tests {
         file.extend_from_slice(&jpeg[2..]);
         let img = decode(&file).unwrap();
         assert_eq!((img.width, img.height), (w, h), "a count of two");
+        // An empty EXIF segment first is passed over, as Chromium passes
+        // it: the one after it says, and the picture is turned.
+        let mut file = jpeg[..2].to_vec();
+        file.extend_from_slice(&[0xff, 0xe1, 0, 8]);
+        file.extend_from_slice(b"Exif\0\0");
+        file.extend_from_slice(&segment(6));
+        file.extend_from_slice(&jpeg[2..]);
+        let img = decode(&file).unwrap();
+        assert_eq!((img.width, img.height), (h, w), "past an empty segment");
     }
 
     #[test]

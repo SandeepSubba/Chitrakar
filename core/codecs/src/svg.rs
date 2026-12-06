@@ -1508,7 +1508,9 @@ fn write_node(
                         NodeKind::Filter(_) => "filter",
                         _ => "clone",
                     },
-                    escape_xml(&node.name)
+                    // Not escaped alone: two dashes in a name ended the
+                    // comment, and the whole file was not well-formed.
+                    in_comment(&node.name)
                 );
             }
         }
@@ -2807,7 +2809,12 @@ fn escape_xml(s: &str) -> String {
 
 /// Text inside a comment, where two dashes would end it early.
 fn in_comment(s: &str) -> String {
-    escape_xml(s).replace("--", "- -")
+    // Until none are left: a run of three became "- --" in one pass.
+    let mut s = escape_xml(s);
+    while s.contains("--") {
+        s = s.replace("--", "- -");
+    }
+    s
 }
 
 #[cfg(test)]
@@ -4877,6 +4884,23 @@ mod tests {
 
         let svg = export_svg(&doc).unwrap();
         assert!(svg.contains("adjustment layer 'exp' has no SVG equivalent"));
+        // Dashes in its name stay out of the comment's end: "--" inside a
+        // comment made the whole file ill-formed.
+        let mut dashed = doc.clone();
+        let exp = dashed.children_of(root).unwrap()[0];
+        dashed
+            .apply(Command::SetName {
+                id: exp,
+                name: "Curves -- warm ---".into(),
+            })
+            .unwrap();
+        let svg = export_svg(&dashed).unwrap();
+        let comment = svg
+            .lines()
+            .find(|l| l.contains("has no SVG equivalent"))
+            .unwrap();
+        let inside = &comment[comment.find("<!--").unwrap() + 4..comment.rfind("-->").unwrap()];
+        assert!(!inside.contains("--"), "{comment}");
         // A blur is the one of them that does have an equivalent, and it
         // is written rather than omitted. Its `stdDeviation` is not the
         // sigma the document asks for but the spread this renderer's

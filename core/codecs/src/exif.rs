@@ -37,7 +37,10 @@ fn exif_of_jpeg(file: &[u8]) -> Option<&[u8]> {
         }
         let len = u16::from_be_bytes([*file.get(at + 2)?, *file.get(at + 3)?]) as usize;
         let body = file.get(at + 4..at + 2 + len)?;
-        if marker[1] == 0xE1 && body.starts_with(b"Exif\0\0") {
+        // As Chromium reads it: "Exif" and a nought, the next byte
+        // whatever it is, and a segment with nothing after that passed
+        // over for the next (an empty one first hid the one that said).
+        if marker[1] == 0xE1 && body.starts_with(b"Exif\0") && body.len() > 6 {
             return Some(&body[6..]);
         }
         at += 2 + len;
