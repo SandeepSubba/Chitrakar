@@ -181,7 +181,16 @@ fn write_children(
     // at the same mark each time.
     let start = out.len();
     let pad = "  ".repeat(depth);
-    for &child in doc.children_of(group)? {
+    let children = doc.children_of(group)?;
+    let mut k = 0;
+    while k < children.len() {
+        let child = children[k];
+        if let Some(end) = grouped_run(doc, children, k, space)? {
+            write_grouped(doc, &children[k..end], out, depth, defs, cut, space)?;
+            k = end;
+            continue;
+        }
+        k += 1;
         if let Some(sigma) = softening(doc, child) {
             let name = fresh_def_id(defs, &format!("soft{}", child.0));
             // Where the filter is allowed to write. SVG's default is a
@@ -228,6 +237,60 @@ fn write_children(
         }
         write_node(doc, child, out, depth, defs, true, cut, space)?;
     }
+    Ok(())
+}
+
+/// Where the run of layers held to `layers[at]` ends, when the engine
+/// draws the run as one isolated group in the base's blend
+/// (`held_as_a_group`, a base with a blend of its own); `None` otherwise,
+/// and the run goes layer by layer as it always has.
+fn grouped_run(
+    doc: &Document,
+    layers: &[NodeId],
+    at: usize,
+    space: Transform,
+) -> Result<Option<usize>, DocError> {
+    // A layer held to the one under it is in that one's run, not the
+    // start of one of its own; the bottom one's flag has nothing to bite on.
+    if at > 0 && doc.node(layers[at])?.clipped {
+        return Ok(None);
+    }
+    let mut end = at + 1;
+    while end < layers.len() && doc.node(layers[end])?.clipped {
+        end += 1;
+    }
+    let blended = doc.node(layers[at])?.blend != BlendMode::Normal;
+    Ok((end > at + 1
+        && blended
+        && chitrakar_render::held_as_a_group(doc, layers[at], &layers[at + 1..end], space)?)
+    .then_some(end))
+}
+
+/// A run held to a blended base, as the engine draws it: inside a group
+/// isolated from the page, where the base meets nothing — its blend spent,
+/// as on the engine's surface — and what is held, cut by the base as ever
+/// (`clip_attrs`), blends onto the base alone; the group brought down once
+/// in the base's blend. Written layer by layer, the base's blend never
+/// reached what was held to it.
+fn write_grouped(
+    doc: &Document,
+    run: &[NodeId],
+    out: &mut String,
+    depth: usize,
+    defs: &mut String,
+    cut: &str,
+    space: Transform,
+) -> Result<(), DocError> {
+    let pad = "  ".repeat(depth);
+    let blend = css_blend(doc.node(run[0])?.blend);
+    let _ = writeln!(
+        out,
+        r#"{pad}<g{cut} style="isolation:isolate;mix-blend-mode:{blend}">"#
+    );
+    for &layer in run {
+        write_node(doc, layer, out, depth + 1, defs, true, "", space)?;
+    }
+    let _ = writeln!(out, "{pad}</g>");
     Ok(())
 }
 
@@ -540,20 +603,38 @@ fn write_node(
                     STANDING.with(|s| s.borrow_mut().push(child));
                     WITHIN.with(|w| w.borrow_mut().push(child));
                     let mut written = Ok(());
-                    for part in stand_ins {
-                        written = write_node(
-                            doc,
-                            part,
-                            out,
-                            depth + 1,
-                            defs,
-                            true,
-                            "",
-                            space.compose(node.transform),
-                        );
-                        if written.is_err() {
-                            break;
-                        }
+                    let within = space.compose(node.transform);
+                    let mut k = 0;
+                    while k < stand_ins.len() && written.is_ok() {
+                        written = match grouped_run(doc, &stand_ins, k, within) {
+                            Ok(Some(end)) => {
+                                let w = write_grouped(
+                                    doc,
+                                    &stand_ins[k..end],
+                                    out,
+                                    depth + 1,
+                                    defs,
+                                    "",
+                                    within,
+                                );
+                                k = end;
+                                w
+                            }
+                            Ok(None) => {
+                                k += 1;
+                                write_node(
+                                    doc,
+                                    stand_ins[k - 1],
+                                    out,
+                                    depth + 1,
+                                    defs,
+                                    true,
+                                    "",
+                                    within,
+                                )
+                            }
+                            Err(e) => Err(e),
+                        };
                     }
                     STANDING.with(|s| s.borrow_mut().pop());
                     WITHIN.with(|w| w.borrow_mut().pop());
@@ -4251,6 +4332,78 @@ mod tests {
             head.contains(r#"width="80""#) && head.contains(r#"height="60""#),
             "over the box of what it is clipped to: {head}"
         );
+    }
+
+    /// What is held to a layer with a blend of its own travels as the
+    /// engine draws it, as Photoshop does: the base and what is held to it
+    /// in a group isolated from the page, brought down once in the base's
+    /// blend. Red, a Multiply grey over the left half, a blue held to the
+    /// grey: Photoshop shows 35/19/52 over the grey, and so does a reader.
+    /// Written layer by layer, the blue came down plain over the grey.
+    #[test]
+    fn what_is_held_to_a_blended_layer_travels_in_its_blend() {
+        let srgb = |r: u8, g: u8, b: u8| AuthoredColor::Srgb {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: 1.0,
+        };
+        let mut doc = Document::new(40, 20, ColorMode::Rgb);
+        let mut ids = Vec::new();
+        for (name, w, colour) in [
+            ("red", 40.0, srgb(223, 61, 60)),
+            ("grey", 20.0, srgb(128, 128, 128)),
+            ("blue", 40.0, srgb(40, 80, 220)),
+        ] {
+            let mut rect = Node::vector(
+                name,
+                VectorShape::Rect {
+                    width: w,
+                    height: 20.0,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { fill, .. } = &mut rect.kind {
+                *fill = Some(colour);
+            }
+            let root = doc.root();
+            let index = ids.len();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(rect),
+            })
+            .unwrap();
+            ids.push(doc.children_of(root).unwrap()[index]);
+        }
+        doc.apply(Command::SetBlendMode {
+            id: ids[1],
+            blend: BlendMode::Multiply,
+        })
+        .unwrap();
+        doc.apply(Command::SetClipped {
+            id: ids[2],
+            clipped: true,
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        assert!(
+            svg.contains(r#"style="isolation:isolate;mix-blend-mode:multiply""#),
+            "the run is a group isolated from the page, in the grey's blend: {svg}"
+        );
+        let theirs = resvg_pixels(&doc);
+        let ours = chitrakar_render::render(&doc).unwrap();
+        for (x, y, want) in [(10u32, 10u32, [35u8, 19, 52]), (30, 10, [223, 61, 60])] {
+            let k = ((y * 40 + x) * 4) as usize;
+            let mine = ours.get(x, y).to_srgb8();
+            for c in 0..3 {
+                assert!(
+                    mine[c].abs_diff(want[c]) <= 1 && theirs[k + c].abs_diff(want[c]) <= 2,
+                    "({x},{y}): the engine {mine:?}, a reader {:?}, Photoshop {want:?}",
+                    &theirs[k..k + 4]
+                );
+            }
+        }
     }
 
     /// A mask travels as a picture of what it lets through, on a wrapper

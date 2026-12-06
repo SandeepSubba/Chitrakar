@@ -13209,6 +13209,41 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **Clipping groups blend as Photoshop's (December 2026).** A run of
+  layers held to a base with a blend of its own was drawn as the base in
+  its blend and each held layer in its own straight onto the page, so
+  the base's blend never reached them: a blue held to a Multiply grey
+  over red was plain blue where Photoshop shows 35/19/52, and high pass
+  sharpening done as in Photoshop (a copy set to Overlay, High pass held
+  to it) turned the page grey, the filter reading the page rather than
+  the copy. Photoshop, with "Blend clipped layers as group" on (its
+  default), isolates the base and what is clipped to it as one group and
+  brings the group down in the base's blend. The page does that now
+  (`held_as_a_group`, `draw_isolated_run` in `core/render`): the run on a
+  transparent surface cut to the region being drawn, the base there
+  (its blend spent against nothing), what is held onto it cut by its
+  alpha as before, the surface down once in the base's blend. The base's
+  fade stays where the page always put it, on the base and on its cut,
+  so a run covers what it covered (`a_blend_never_changes_what_a_page_
+  covers`). That check found the second half: a filter held to a base
+  now reads the base alone under any blend, a Normal one included, or
+  taking a blend off would change what a held blur covers. A Normal base
+  holding only layers that read nothing around them is drawn straight,
+  the same picture. The GPU backend hands such a run back (`held_to`);
+  its table now says a held filter is the CPU's. The PDF draws the run
+  live as a transparency group in the base's blend, the SVG as an
+  isolated `<g>` in it (read back by ghostscript and resvg at
+  Photoshop's numbers). The layered PSD leaves Photoshop's default on
+  (it wrote `clbl` off, to match the old page) except over a base a
+  stamp of an adjustment is clipped to, a picture of the finished page
+  already; a PSD read in with `clbl` off is said, where the default was.
+  Smoke 9o25e2. Limits: a faded base still fades what is held to it
+  twice over (its fade on the base and on the cut, as for a Normal base
+  — Photoshop fades the group once); a run holding a clone layer or a
+  copy of one is drawn as before, the base's blend not reaching it (a
+  clone lifts from the page); a layer clipped above a stamp in a PSD
+  under a blended base blends alone there; in the GPU frames a page with
+  such a run is drawn by the processor.
   **A seventy-eighth audit (December 2026).** Its check of round 77: a
   frame's export counted the memory of the frame alone, and the room
   drawn past its edges for shadows and feathers — up to a thousand
@@ -13817,11 +13852,13 @@ without reading anything else.*
   quarter (drawn without it); a layer with its own mode was left to
   Photoshop's default of blending what is clipped to it as one group in
   that mode, so a red clipped to a Multiply base came out nearly black
-  (written to blend alone, as the page draws it); coming in, a base's
+  (written to blend alone, as the page then drew it; the page draws
+  Photoshop's group now, and the file says so); coming in, a base's
   Fill below 100% faded what was clipped to it, and a blended base's
   group blending was dropped, both without a word (said). Limits: a
   layer's Fill is taken as its opacity; Photoshop's blending of a
-  clipping group as one in its base's mode is not drawn; Fill on the
+  clipping group as one in its base's mode is not drawn (fixed since:
+  see "Clipping groups blend as Photoshop's", above); Fill on the
   special eight modes blends as opacity; a layer clipped to an
   adjustment layer, which is left out, is clipped to the layer under it;
   missing blend modes are named by their codes; transparency locks are

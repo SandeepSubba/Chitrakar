@@ -1979,6 +1979,13 @@ fn render_siblings(
                 .fold(0.0f32, f32::max);
             (reach * max_scale(parent)).max(soft).ceil() as u32
         });
+        if let Some(pad) = capture {
+            if held_as_a_group(doc, children[i], &children[i + 1..end], parent)? {
+                draw_isolated_run(doc, &children[i..end], dst, clip, parent, pad, bare)?;
+                i = end;
+                continue;
+            }
+        }
         let cover =
             draw_layer(doc, children[i], dst, clip, parent, None, capture, bare)?.map(|c| Cover {
                 base: Some(children[i]),
@@ -1989,6 +1996,170 @@ fn render_siblings(
         }
         i = end;
     }
+    Ok(())
+}
+
+/// Whether a run of layers held to `base` is drawn as Photoshop draws a
+/// clipping group, with "Blend clipped layers as group" on, its default:
+/// the base and what is held to it isolated together, what is held
+/// blending onto the base alone, and the whole meeting the page once, in
+/// the base's blend (`draw_isolated_run`).
+///
+/// Where the base has a blend of its own, which never reached what was
+/// held to it before: the base took its blend and each held layer took its
+/// own straight onto the page, so a blue held to a Multiply grey was plain
+/// blue, and a filter held to an Overlay copy of a photograph read the
+/// whole page rather than the copy — high pass sharpening, done as in
+/// Photoshop, turned the page grey.
+///
+/// And where something held reads the pixels around it, a filter or a
+/// copy of one (`reads_around`), whatever the base's blend: it reads the
+/// base alone, as it does under a blended one. Otherwise taking a blend
+/// off the base changed what such a layer read, and with it what the page
+/// covers (`a_blend_never_changes_what_a_page_covers`, which found it). A
+/// Normal base holding only layers that read nothing around them is the
+/// same picture either way — source-over is associative — and is drawn
+/// straight, as it always was.
+///
+/// Not a base that works on what is under it — an adjustment, a filter, a
+/// copy of either — which confines nothing and has nothing of its own to
+/// isolate; nor a clone layer, a copy of one, or a frame drawn where it
+/// stands (`frame_in_place`), all of which paint with the page under them
+/// and on a surface of their own would have none. Nor a run holding a
+/// clone layer or a copy of one: it lifts what it lays from the page under
+/// it, and from a surface holding the base alone it would lift less where
+/// the base is see-through, which a blend may not change; such a run is
+/// drawn as before, the base's blend not reaching what is held. A base
+/// hidden or at no opacity takes everything held to it away, as it always
+/// did.
+///
+/// The GPU backend hands a layer held this way back (`chitrakar-gpu`,
+/// `held_to`), asking with the one layer as `held`.
+pub fn held_as_a_group(
+    doc: &Document,
+    base: NodeId,
+    held: &[NodeId],
+    parent: Transform,
+) -> Result<bool, DocError> {
+    let node = doc.node(base)?;
+    if !node.visible
+        || node.opacity <= 0.0
+        || matches!(
+            node.kind,
+            NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+        )
+        || rewrites_what_is_under_it(doc, base)
+        || copies_a_clone(doc, base)
+        || frame_in_place(doc, base, parent)?
+        || held.iter().any(|&h| {
+            doc.node(h)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Clone { .. }))
+                || copies_a_clone(doc, h)
+        })
+    {
+        return Ok(false);
+    }
+    Ok(node.blend != BlendMode::Normal || held.iter().any(|&h| reads_around(doc, h)))
+}
+
+/// Whether a layer reads the pixels around the ones it lands on, and so
+/// what it covers depends on what is under it: a filter (a blur moves
+/// coverage about) or a copy of one. An adjustment reads each pixel alone
+/// and keeps its coverage. A clone layer reads around too, but a run
+/// holding one is not isolated at all (`held_as_a_group`).
+fn reads_around(doc: &Document, id: NodeId) -> bool {
+    let mut at = id;
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        match doc.node(at).map(|n| &n.kind) {
+            Ok(NodeKind::Filter(_)) => return true,
+            Ok(NodeKind::Instance { of, .. }) => at = *of,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A run held to its base as one isolated group (see
+/// [`held_as_a_group`]): the base into a transparent surface of its own;
+/// what is held to it onto that, cut by the base's alpha, so a held
+/// adjustment or filter reads the base alone; then the surface onto the
+/// page once, in the base's blend. The same layers in a group of their
+/// own, the group in the base's blend, are the same picture.
+///
+/// Against a transparent surface every blend is Normal (the backdrop's
+/// alpha is nothing, so the blended term drops out), so the base drawn
+/// there in its own blend is the base drawn plainly. Its fade stays where
+/// the page has always put it, on the base and on its cut, so the group
+/// covers exactly what the same run with a Normal base covers: compositing
+/// alpha does not depend on the blend (`a_blend_never_changes_what_a_page_covers`).
+///
+/// The surface is cut to the region being drawn, grown by what reads past
+/// it — the held layers' effects and softening (`pad`), the base's own —
+/// and to the base's box grown as far, as a group's surface is.
+fn draw_isolated_run(
+    doc: &Document,
+    run: &[NodeId],
+    dst: &mut Surface,
+    clip: ClipRect,
+    parent: Transform,
+    pad: u32,
+    bare: bool,
+) -> Result<(), DocError> {
+    let base = run[0];
+    let node = doc.node(base)?;
+    let scale = max_scale(parent);
+    let room = (Effect::reach_of(&node.effects) * scale)
+        .max(feathered_reach(node, parent).unwrap_or(0.0))
+        .max(softening_within(doc, base, parent, 0))
+        .max(effects_within(doc, base, parent, 0))
+        .ceil() as u32;
+    let room = room.max(pad);
+    let extent = match bounds_in_parent_space(doc, base)? {
+        Bounds::Rect(x0, y0, x1, y1) => transformed_local_bounds(parent, (x0, y0, x1, y1)),
+        other => other,
+    };
+    let Some(boxed) = extent.to_clip(dst.width, dst.height) else {
+        return Ok(());
+    };
+    let draw_clip =
+        grow(boxed, room, dst.width, dst.height).intersect(grow(clip, room, dst.width, dst.height));
+    let lay = clip.intersect(draw_clip);
+    if lay.is_empty() || draw_clip.is_empty() {
+        return Ok(());
+    }
+    let (ox, oy) = (draw_clip.x0, draw_clip.y0);
+    let window = Transform::translation(-(ox as f32), -(oy as f32));
+    let inner = ClipRect {
+        x0: 0,
+        y0: 0,
+        x1: draw_clip.x1 - ox,
+        y1: draw_clip.y1 - oy,
+    };
+    let mut sub = Surface::new(inner.x1, inner.y1);
+    sub.wanted = dst.wanted.map(|w| {
+        let kept = grow(w, room, dst.width, dst.height).intersect(draw_clip);
+        if kept.is_empty() {
+            ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            }
+        } else {
+            shift_clip(kept, (ox, oy))
+        }
+    });
+    let space = window.compose(parent);
+    let cover = draw_layer(doc, base, &mut sub, inner, space, None, Some(pad), bare)?
+        .map(|c| Cover {
+            base: Some(base),
+            ..c
+        })
+        .unwrap_or_else(Cover::nothing);
+    for &above in &run[1..] {
+        draw_layer(doc, above, &mut sub, inner, space, Some(&cover), None, bare)?;
+    }
+    composite_from(dst, &sub, (ox, oy), 1.0, node.blend, lay);
     Ok(())
 }
 
@@ -31194,6 +31365,260 @@ mod tests {
             b[0] > a[0] + 0.03,
             "the inside of the edge lifts: {a:?} -> {b:?}"
         );
+    }
+
+    /// Red, a grey over the left half, and a blue held to the grey: with
+    /// the grey in a blend of its own, Photoshop blends the blue onto the
+    /// grey and the two onto the red in the grey's blend ("Blend clipped
+    /// layers as group", its default, and what the layered PSD says). The
+    /// page drew the blue plainly in every mode. Values as Photoshop
+    /// shows them, 8-bit sRGB.
+    #[test]
+    fn what_is_held_to_a_blended_layer_meets_the_page_in_its_blend() {
+        let srgb = |r: u8, g: u8, b: u8| AuthoredColor::Srgb {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: 1.0,
+        };
+        let page = |blend: BlendMode, opacity: f32| {
+            let mut doc = Document::new(40, 20, ColorMode::Rgb);
+            add(&mut doc, filled_rect("red", 40.0, 20.0, srgb(223, 61, 60)));
+            let grey = add(
+                &mut doc,
+                filled_rect("grey", 20.0, 20.0, srgb(128, 128, 128)),
+            );
+            doc.apply(Command::SetBlendMode { id: grey, blend })
+                .unwrap();
+            doc.apply(Command::SetOpacity { id: grey, opacity })
+                .unwrap();
+            let blue = add(&mut doc, filled_rect("blue", 40.0, 20.0, srgb(40, 80, 220)));
+            doc.apply(Command::SetClipped {
+                id: blue,
+                clipped: true,
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        for (blend, want) in [
+            (BlendMode::Multiply, [35, 19, 52]),
+            (BlendMode::Screen, [228, 122, 228]),
+            (BlendMode::Overlay, [201, 38, 104]),
+            (BlendMode::Normal, [40, 80, 220]),
+        ] {
+            let s = page(blend, 1.0);
+            let got = s.get(10, 10).to_srgb8();
+            for c in 0..3 {
+                assert!(
+                    got[c].abs_diff(want[c]) <= 1,
+                    "{blend:?}: {got:?} over the grey, Photoshop shows {want:?}"
+                );
+            }
+            assert_eq!(
+                s.get(30, 10).to_srgb8(),
+                [223, 61, 60, 255],
+                "{blend:?}: past the grey the red is left alone"
+            );
+        }
+        // Which is the same picture as the grey and the blue grouped, the
+        // group in the grey's blend — faded or not, the grey's fade staying
+        // on the grey and on its cut, as the page fades any base.
+        for blend in [BlendMode::Multiply, BlendMode::Screen, BlendMode::Overlay] {
+            for opacity in [1.0, 0.5] {
+                let held = page(blend, opacity);
+                let mut doc = Document::new(40, 20, ColorMode::Rgb);
+                add(&mut doc, filled_rect("red", 40.0, 20.0, srgb(223, 61, 60)));
+                let mut g = Node::group("clipping group");
+                g.blend = blend;
+                let g = add(&mut doc, Box::new(g));
+                let mut grey = filled_rect("grey", 20.0, 20.0, srgb(128, 128, 128));
+                grey.opacity = opacity;
+                let mut blue = filled_rect("blue", 40.0, 20.0, srgb(40, 80, 220));
+                blue.clipped = true;
+                for (index, node) in [grey, blue].into_iter().enumerate() {
+                    doc.apply(Command::AddNode {
+                        parent: g,
+                        index,
+                        node,
+                    })
+                    .unwrap();
+                }
+                let want = render(&doc).unwrap();
+                for (i, (p, q)) in held.pixels.iter().zip(&want.pixels).enumerate() {
+                    for (x, y) in [(p.r, q.r), (p.g, q.g), (p.b, q.b), (p.a, q.a)] {
+                        assert!(
+                            (x - y).abs() < 1e-5,
+                            "{blend:?} at {opacity}, pixel {i}: {p:?} against {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// High pass sharpening as Photoshop does it: a copy of the photograph
+    /// set to Overlay, a high pass held to the copy. The high pass reads
+    /// the copy alone and the copy, so changed, is laid over by Overlay:
+    /// the photograph comes back sharpened, its flat stretches as they
+    /// were. Held straight onto the page, the high pass read the whole page
+    /// and laid the grey of no detail over all of it.
+    #[test]
+    fn a_high_pass_held_to_an_overlay_copy_sharpens_the_photograph() {
+        const W: u32 = 48;
+        const H: u32 = 32;
+        let mut rgba8 = Vec::with_capacity((W * H * 4) as usize);
+        for y in 0..H {
+            for x in 0..W {
+                // Soft bands with a hard square: some flat, some edges.
+                let v = 0.3 + 0.2 * ((x as f32 * 0.3).sin() * (y as f32 * 0.2).cos());
+                let lit = (16..32).contains(&x) && (8..24).contains(&y);
+                let (r, g, b) = if lit {
+                    (0.85, 0.7, 0.4)
+                } else {
+                    (v, v * 0.9, v * 1.2)
+                };
+                for c in [r, g, b] {
+                    rgba8.push((c * 255.0f32).round().clamp(0.0, 255.0) as u8);
+                }
+                rgba8.push(255);
+            }
+        }
+        let photo = |doc: &mut Document, id: &str| {
+            add(
+                doc,
+                Box::new(Node::raster(
+                    "photo",
+                    chitrakar_doc::RasterRef {
+                        resource_id: id.to_string(),
+                        width: W,
+                        height: H,
+                        corners: None,
+                        develop: None,
+                    },
+                )),
+            )
+        };
+        let page = |held: bool| {
+            let mut doc = Document::new(W, H, ColorMode::Rgb);
+            let id = doc.add_resource(W, H, rgba8.clone());
+            photo(&mut doc, &id);
+            let copy = photo(&mut doc, &id);
+            doc.apply(Command::SetBlendMode {
+                id: copy,
+                blend: BlendMode::Overlay,
+            })
+            .unwrap();
+            let hp = add(
+                &mut doc,
+                Box::new(Node::filter("high pass", Filter::HighPass { sigma: 2.0 })),
+            );
+            if held {
+                doc.apply(Command::SetClipped {
+                    id: hp,
+                    clipped: true,
+                })
+                .unwrap();
+            }
+            (doc.clone(), render(&doc).unwrap())
+        };
+        let mut plain = Document::new(W, H, ColorMode::Rgb);
+        let id = plain.add_resource(W, H, rgba8.clone());
+        photo(&mut plain, &id);
+        let plain = render(&plain).unwrap();
+        let (doc, sharp) = page(true);
+        let mean = |s: &Surface| {
+            let mut m = [0.0f64; 3];
+            for p in &s.pixels {
+                let p = p.to_srgb8();
+                for c in 0..3 {
+                    m[c] += p[c] as f64;
+                }
+            }
+            m.map(|v| v / s.pixels.len() as f64)
+        };
+        let (a, b) = (mean(&plain), mean(&sharp));
+        for c in 0..3 {
+            assert!(
+                (a[c] - b[c]).abs() < 6.0,
+                "the photograph's mean colour is kept: {a:?} against {b:?}"
+            );
+        }
+        // Not the flat grey of the high pass alone: the square still
+        // stands out from the bands.
+        let (inside, outside) = (sharp.get(24, 16).to_srgb8(), sharp.get(4, 16).to_srgb8());
+        assert!(
+            inside[0] as i32 - outside[0] as i32 > 80,
+            "the picture is still there: {inside:?} against {outside:?}"
+        );
+        // Sharper: just inside the square's edge it is lighter than it was.
+        let (was, now) = (plain.get(17, 16).to_srgb8(), sharp.get(17, 16).to_srgb8());
+        assert!(now[0] > was[0], "the edge lifts: {was:?} -> {now:?}");
+        // And the same picture as the copy and the high pass grouped, in
+        // Overlay — which is what being held to a blended layer means.
+        let mut grouped = Document::new(W, H, ColorMode::Rgb);
+        let id = grouped.add_resource(W, H, rgba8.clone());
+        photo(&mut grouped, &id);
+        let mut g = Node::group("sharpen");
+        g.blend = BlendMode::Overlay;
+        let g = add(&mut grouped, Box::new(g));
+        for (i, node) in [
+            Box::new(Node::raster(
+                "copy",
+                chitrakar_doc::RasterRef {
+                    resource_id: id.clone(),
+                    width: W,
+                    height: H,
+                    corners: None,
+                    develop: None,
+                },
+            )),
+            Box::new(Node::filter("high pass", Filter::HighPass { sigma: 2.0 })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            grouped
+                .apply(Command::AddNode {
+                    parent: g,
+                    index: i,
+                    node,
+                })
+                .unwrap();
+        }
+        let want = render(&grouped).unwrap();
+        for (i, (p, q)) in sharp.pixels.iter().zip(&want.pixels).enumerate() {
+            assert!(
+                (p.r - q.r).abs() < 1e-4 && (p.g - q.g).abs() < 1e-4 && (p.b - q.b).abs() < 1e-4,
+                "pixel {i}: {p:?} against the group's {q:?}"
+            );
+        }
+        // And a rectangle of it repainted is the group's rectangle
+        // repainted: the high pass reads past the rectangle as far as the
+        // group's surface lets it, no further and no less.
+        let window = ClipRect {
+            x0: 10,
+            y0: 6,
+            x1: 30,
+            y1: 20,
+        };
+        let repaint = |doc: &Document| {
+            let mut s = Surface::new(W, H);
+            render_region(doc, &mut s, window).unwrap();
+            s
+        };
+        let (part, part_grouped) = (repaint(&doc), repaint(&grouped));
+        for y in window.y0..window.y1 {
+            for x in window.x0..window.x1 {
+                let (p, q) = (part.get(x, y), part_grouped.get(x, y));
+                assert!(
+                    (p.r - q.r).abs() < 1e-4 && (p.a - q.a).abs() < 1e-4,
+                    "({x},{y}) repainted: {p:?} against the group's {q:?}"
+                );
+            }
+        }
+        // Unheld, the high pass reads the page — not this change.
+        let (_, loose) = page(false);
+        assert_ne!(loose.get(24, 16), sharp.get(24, 16));
     }
 
     #[test]

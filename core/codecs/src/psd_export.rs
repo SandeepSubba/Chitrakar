@@ -38,6 +38,10 @@ pub struct PsdOutLayer {
     /// A layer mask, which Photoshop keeps as one: painted on, turned
     /// off, applied or thrown away there.
     pub mask: Option<PsdOutMask>,
+    /// A picture of what is under an adjustment or a filter with it
+    /// applied, which stands in for it: the finished page there, not a
+    /// layer of its own to be blended (see `Record::alone`).
+    pub stamp: bool,
 }
 
 /// A layer mask at its place on the page: grey, white showing the
@@ -139,6 +143,7 @@ impl PsdOutLayer {
             visible: true,
             clipped: false,
             mask: None,
+            stamp: false,
         };
         if x0 >= x1 {
             return out;
@@ -273,6 +278,15 @@ struct Record {
     section: Option<(u32, [u8; 4])>,
     /// The mask's box (top, left, bottom, right) and default.
     mask: Option<([i32; 4], u8)>,
+    /// Whether what is clipped to it blends alone, each layer in its own
+    /// mode straight onto what is under the base (`clbl` off), rather than
+    /// as Photoshop's default has it and the page draws it: the base and
+    /// what is clipped to it as one group, meeting what is under them in
+    /// the base's mode (`held_as_a_group` in the renderer). Only for a
+    /// blended base something clipped to which is a stamp: the stamp is
+    /// the finished page already, base's mode and all, and blended again
+    /// as part of the group it took the mode twice.
+    alone: bool,
 }
 
 /// One plane as a channel's data: compressed, or nothing for no pixels.
@@ -312,7 +326,14 @@ fn mask_channel(
 }
 
 fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
-    for item in items {
+    for (at, item) in items.iter().enumerate() {
+        let alone = items[at + 1..]
+            .iter()
+            .map_while(|i| match i {
+                PsdOutItem::Layer(l) if l.clipped => Some(l.stamp),
+                _ => None,
+            })
+            .any(|stamp| stamp);
         match item {
             PsdOutItem::Layer(l) => {
                 let (w, h) = (l.width as usize, l.height as usize);
@@ -336,6 +357,7 @@ fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
                     name: l.name.clone(),
                     section: None,
                     mask,
+                    alone,
                 });
             }
             PsdOutItem::Group {
@@ -364,6 +386,7 @@ fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
                     name: "</Layer group>".into(),
                     section: Some((3, *b"norm")),
                     mask: None,
+                    alone: false,
                 });
                 records(children, out);
                 let mut channels = empty();
@@ -378,6 +401,7 @@ fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
                     name: name.clone(),
                     section: Some((1, *blend_key(*blend))),
                     mask,
+                    alone,
                 });
             }
         }
@@ -480,12 +504,11 @@ pub fn write_psd(
         extra.extend_from_slice(&0u32.to_be_bytes()); // no blending ranges
         extra.extend(pascal(&r.name));
         block(b"luni", &unicode_name(&r.name), &mut extra);
-        // A layer with a mode of its own blends alone, with what is
-        // clipped to it each blending in its own mode, as the page draws
-        // them: left to Photoshop's default, the whole clipping group
-        // took the base's mode, and a red clipped to a Multiply base came
-        // out nearly black.
-        if &r.blend != b"norm" && &r.blend != b"pass" {
+        // Photoshop's default blends what is clipped to a layer with a
+        // mode of its own as one group with it, in its mode, which is how
+        // the page draws it now; said otherwise only where a stamp is
+        // clipped to it (`Record::alone`).
+        if r.alone && &r.blend != b"norm" && &r.blend != b"pass" {
             block(b"clbl", &[0, 0, 0, 0], &mut extra);
         }
         if let Some((kind, key)) = r.section {

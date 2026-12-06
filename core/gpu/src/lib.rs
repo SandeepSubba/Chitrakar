@@ -3578,9 +3578,11 @@ fn gathered(
         // matched — `layer_coverage_at`, the base drawn aside —
         // so its opacity, its mask and its blend are already in
         // the number both sides read and none of the three is a
-        // reason to hand the page back. Asked directly, a base
-        // faded, masked or blended lands within a thousandth of
-        // the reference, which is where a plain one lands.
+        // reason to hand the page back for the *cut*. Asked
+        // directly, a base faded, masked or blended lands within a
+        // thousandth of the reference, which is where a plain one
+        // lands. (A blend goes back all the same, below, for what
+        // it does to the run rather than to the cut.)
         //
         // An *effect* on the base used to be: the base drawn
         // aside took its shadow with it, and what the page holds
@@ -3596,6 +3598,18 @@ fn gathered(
         // held to a frame casting a shadow is the reference's
         // picture (`a_layer_held_to_a_base_with_a_shadow_is_held_
         // to_the_base`) and so are the random pages that hold one.
+        //
+        // A run the reference draws as one isolated group does go back
+        // (`held_as_a_group`): a base with a blend of its own, which the
+        // layers held to it blend onto alone before the whole meets the
+        // page in the base's blend, and a filter held to any base, which
+        // reads the base alone. Here each held layer goes down onto the
+        // page in its own blend, and the base's never reaches it.
+        if let Some(b) = base {
+            if chitrakar_render::held_as_a_group(doc, b, &[child], parent).ok()? {
+                return none!();
+            }
+        }
         base
     } else {
         None
@@ -19727,6 +19741,9 @@ mod tests {
     ///   has one — what its strokes lay — and wearing an effect is what
     ///   puts one on a surface of its own, reading the surface under it
     ///   as it goes.
+    /// - A **filter** held to the layer under it reads that layer alone:
+    ///   the reference isolates the run as one group, as Photoshop draws a
+    ///   clipping group, and here the filter would read the whole page.
     /// - A **copy** is drawn by walking what it copies, and that walk
     ///   ends this one, so there is no surface of its own to fade, blend,
     ///   mask or cast a shadow from. This is the one row here that is a
@@ -19766,8 +19783,11 @@ mod tests {
             // under it. Handing the page back for an effect that changes
             // nothing was a page declined for no reason.
             [true, true, true, true, true, true], // adjustment
-            [true, true, true, true, true, true], // filter
-            [true, true, true, true, true, true], // copy
+            // A filter held to the layer under it reads that layer alone,
+            // the run isolated as one group (`held_as_a_group`), where
+            // here it would read the page.
+            [true, true, true, true, false, true], // filter
+            [true, true, true, true, true, true],  // copy
         ];
         let mut wrong = Vec::new();
         for (k, kind) in KINDS.iter().enumerate() {
@@ -21169,7 +21189,9 @@ mod tests {
                  (worst {in_worst:.3} at {spot:?}, {over} over)"
             );
         }
-        for seed in [830, 1115, 2924, 2956, 3186, 4204] {
+        // Page 830 was among these until a run held to a blended base
+        // went back to the reference (`held_as_a_group`); it holds two.
+        for seed in [1115, 2924, 2956, 3186, 4204] {
             let doc = chitrakar_doc::fixture::page(seed);
             assert!(GpuRenderer::can_render(&doc), "page {seed} is drawn");
             let mine = gpu.render(&doc).unwrap();
@@ -23003,9 +23025,12 @@ mod tests {
 
         // A layer held to the one under it is drawn, since that layer's
         // own alpha is a coverage like a mask's — and that reading comes
-        // from the renderer being matched, so the base's own opacity,
-        // mask and blend are already in the number both sides read.
-        // Faded, masked or blended, the base is fine.
+        // from the renderer being matched, so the base's own opacity and
+        // mask are already in the number both sides read. Faded or
+        // masked, the base is fine. Blended, the page goes back: the
+        // reference draws the run as one isolated group brought down in
+        // the base's blend (`held_as_a_group`), and here each held layer
+        // goes down onto the page in its own.
         let mut held = doc.clone();
         let over = add(
             &mut held,
@@ -23018,18 +23043,22 @@ mod tests {
         })
         .unwrap();
         assert!(GpuRenderer::can_render(&held), "held to a plain layer");
-        for dress in [
-            Command::SetOpacity { id, opacity: 0.5 },
-            Command::SetBlendMode {
-                id,
-                blend: BlendMode::Multiply,
-            },
+        for (dress, drawn) in [
+            (Command::SetOpacity { id, opacity: 0.5 }, true),
+            (
+                Command::SetBlendMode {
+                    id,
+                    blend: BlendMode::Multiply,
+                },
+                false,
+            ),
         ] {
             let mut dressed = held.clone();
             let what = format!("{dress:?}");
             dressed.apply(dress).unwrap();
-            assert!(
+            assert_eq!(
                 GpuRenderer::can_render(&dressed),
+                drawn,
                 "held to a base wearing {what}"
             );
         }

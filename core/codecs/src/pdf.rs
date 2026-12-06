@@ -2413,7 +2413,55 @@ impl Page {
     /// held above it only where that one is (`draw_node_held`). A layer
     /// held to one that draws nothing — hidden, or faded to nothing —
     /// draws nothing, as on the page.
+    ///
+    /// A run the engine draws as one isolated group (`held_as_a_group`: a
+    /// base with a blend of its own) goes into a transparency group of its
+    /// own, laid down once in the base's blend: inside it the base meets
+    /// nothing, so its blend is spent as on the engine's surface, and what
+    /// is held blends onto the base alone. Drawn straight onto the page,
+    /// the base's blend never reached what was held to it.
     fn draw_siblings(&mut self, kids: &[NodeId]) -> Result<(), PdfError> {
+        let mut k = 0;
+        while k < kids.len() {
+            let mut end = k + 1;
+            while end < kids.len() && self.doc.node(kids[end])?.clipped {
+                end += 1;
+            }
+            let base = self.doc.node(kids[k])?;
+            let blend = base.blend;
+            let grouped = end > k + 1
+                && blend != BlendMode::Normal
+                && chitrakar_render::held_as_a_group(
+                    &self.doc,
+                    kids[k],
+                    &kids[k + 1..end],
+                    chitrakar_render::ancestor_space(&self.doc, kids[k]),
+                )?;
+            if grouped {
+                let outer = std::mem::take(&mut self.content);
+                let drawn = self.draw_held(&kids[k..end]);
+                let inner = std::mem::replace(&mut self.content, outer);
+                drawn?;
+                let obj = self.push(&[]);
+                let name = format!("Fm{}", self.forms.len());
+                self.xobjects.push((name.clone(), obj));
+                self.forms.push((obj, inner, false));
+                self.content.push_str("q\n");
+                if let Some(gs) = self.gstate(1.0, 1.0, blend) {
+                    let _ = writeln!(self.content, "/{gs} gs");
+                }
+                let _ = writeln!(self.content, "/{name} Do\nQ");
+            } else {
+                self.draw_held(&kids[k..end])?;
+            }
+            k = end;
+        }
+        Ok(())
+    }
+
+    /// [`Self::draw_siblings`] for one run, or several, drawn where they
+    /// stand.
+    fn draw_held(&mut self, kids: &[NodeId]) -> Result<(), PdfError> {
         let mut base: Option<NodeId> = None;
         let mut held_to: Option<usize> = None;
         for (k, &c) in kids.iter().enumerate() {
@@ -6715,6 +6763,62 @@ mod tests {
                 (o - g).abs() < 0.03,
                 "({x}, {y}): ghostscript covers {g:.3} where the page covers {o:.3}"
             );
+        }
+    }
+
+    /// What is held to a layer with a blend of its own goes live as the
+    /// engine draws it, as Photoshop does: the base and what is held to it
+    /// in a transparency group of their own, laid down once in the base's
+    /// blend. Red, a Multiply grey over the left half, a blue held to the
+    /// grey: Photoshop shows 35/19/52 over the grey, and so does
+    /// ghostscript. Drawn straight onto the page, the blue came down plain.
+    #[test]
+    fn what_is_held_to_a_blended_layer_goes_live_in_its_blend() {
+        let srgb = |r: u8, g: u8, b: u8| AuthoredColor::Srgb {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: 1.0,
+        };
+        let rect = |w: f32| VectorShape::Rect {
+            width: w,
+            height: 20.0,
+            radius: 0.0,
+        };
+        let mut doc = Document::new(40, 20, chitrakar_color::ColorMode::Rgb);
+        add(
+            &mut doc,
+            shape("red", rect(40.0), Some(srgb(223, 61, 60))),
+            [0.0, 0.0],
+        );
+        let mut grey = shape("grey", rect(20.0), Some(srgb(128, 128, 128)));
+        grey.blend = BlendMode::Multiply;
+        add(&mut doc, grey, [0.0, 0.0]);
+        let mut blue = shape("blue", rect(40.0), Some(srgb(40, 80, 220)));
+        blue.clipped = true;
+        add(&mut doc, blue, [0.0, 0.0]);
+
+        let pdf = export_pdf_document(&doc).unwrap();
+        let content = content_of(&pdf);
+        assert!(
+            !content.contains("/Im"),
+            "nothing went as pixels: {content}"
+        );
+        assert!(String::from_utf8_lossy(&pdf).contains("/BM /Multiply"));
+        let ours = chitrakar_render::render(&doc).unwrap();
+        assert_eq!(ours.get(10, 10).to_srgb8()[..3], [35, 19, 52]);
+        let Some(theirs) = ghostscript_rgba(&doc) else {
+            eprintln!("skipped: no ghostscript");
+            return;
+        };
+        for (x, y, want) in [(10usize, 10usize, [35u8, 19, 52]), (30, 10, [223, 61, 60])] {
+            let g = theirs[y * 40 + x];
+            for c in 0..3 {
+                assert!(
+                    g[c].abs_diff(want[c]) <= 3,
+                    "({x},{y}): ghostscript {g:?}, Photoshop {want:?}"
+                );
+            }
         }
     }
 

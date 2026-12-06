@@ -1024,13 +1024,16 @@ fn read_layers(
                 rec.name
             ));
         }
+        // Photoshop's default, blending what is clipped to a layer with a
+        // mode of its own as one group with it in that mode, is how the
+        // page draws it (`held_as_a_group`); the other way is not.
         if base
-            && rec.clips_as_group
+            && !rec.clips_as_group
             && !matches!(&rec.blend_key, b"norm" | b"pass")
             && matches!(rec.section, Section::Pixels)
         {
             lost.push(format!(
-                "how what is clipped to \"{}\" blends: Photoshop blends it as one in that layer's mode, and here each keeps its own",
+                "how what is clipped to \"{}\" blends: the file blends each alone in its own mode, and here they blend as one with it in its mode",
                 rec.name
             ));
         }
@@ -2166,9 +2169,10 @@ mod tests {
 
     /// What Photoshop does with a clipping group and this does not is
     /// said: a base's Fill below 100%, taken as its opacity, and a base
-    /// with a mode of its own whose clipped layers Photoshop blends as one
-    /// in it. A file that says to blend them alone (`clbl` off) is drawn
-    /// here as Photoshop draws it, and says nothing.
+    /// with a mode of its own whose clipped layers the file says to blend
+    /// alone (`clbl` off), where the page blends them as one with it in
+    /// its mode. Photoshop's default, blending them as one, is drawn here
+    /// as Photoshop draws it, and says nothing.
     #[test]
     fn a_clipping_groups_fill_and_blending_are_said() {
         let file = |fill: Option<u8>, clbl: Option<u8>| {
@@ -2191,10 +2195,7 @@ mod tests {
             both.iter().any(|n| n.contains("Fill of \"Base\"")),
             "{both:?}"
         );
-        assert!(
-            both.iter().any(|n| n.contains("blends it as one")),
-            "{both:?}"
-        );
+        assert!(!both.iter().any(|n| n.contains("blends")), "{both:?}");
         // A layer clipped in a chain is no base: nothing is said of it.
         let mut base = layer("Base", [0, 0, 4, 4], solid(4, 4, [255, 0, 0, 255]));
         base.blend = *b"norm";
@@ -2215,7 +2216,12 @@ mod tests {
         .lost;
         assert!(!chain.iter().any(|n| n.contains("\"Mid\"")), "{chain:?}");
         let alone = file(None, Some(0));
-        assert!(alone.is_empty(), "{alone:?}");
+        assert!(
+            alone.len() == 1 && alone[0].contains("blends each alone"),
+            "{alone:?}"
+        );
+        let grouped = file(None, Some(1));
+        assert!(grouped.is_empty(), "{grouped:?}");
     }
 
     #[test]

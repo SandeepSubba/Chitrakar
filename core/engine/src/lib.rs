@@ -12578,6 +12578,7 @@ impl Session {
                 // unclipped, the picture covered the page and the layer
                 // above was held to it, showing past the base.
                 layer.clipped = clip_stamp;
+                layer.stamp = true;
             }
             layer.visible = node.visible;
             out.push(PsdOutItem::Layer(layer));

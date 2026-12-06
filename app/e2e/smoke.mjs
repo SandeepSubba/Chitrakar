@@ -9154,6 +9154,74 @@ assert(
   assert(wide > narrow, `a wider radius reaches further in from the edge (${narrow} -> ${wide})`);
 }
 
+// 9o25e2. Held to a blended layer: the layer and what is held to it are
+// one group, which meets the page in the layer's blend, as Photoshop
+// draws a clipping group. A blue held to a Multiply grey over red is
+// Photoshop's 35/19/52, not the blue; and high pass sharpening done as in
+// Photoshop (a copy set to Overlay, High pass held to the copy) gives the
+// photograph back sharpened, where it turned the page grey.
+{
+  await newDocument(400, 200, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 200) * b.height];
+  const rect = async (colour, x0, y0, x1, y1) => {
+    await setColor("Fill colour", colour);
+    await pickTool("Rect");
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await rect("#df3d3c", 20, 20, 380, 180);
+  await rect("#808080", 20, 20, 200, 180);
+  await page.selectOption('select[aria-label="Blend mode"]', "Multiply");
+  await page.waitForTimeout(200);
+  await rect("#2850dc", 20, 20, 380, 180);
+  await page.click('button[aria-label="Clip to layer below"]');
+  await page.waitForTimeout(300);
+  const held = await canvasPixel(100, 100);
+  assert(
+    [35, 19, 52].every((c, i) => Math.abs(held[i] - c) <= 2),
+    `the blue held to a Multiply grey over red is Photoshop's 35/19/52 (${held})`,
+  );
+  const past = await canvasPixel(300, 100);
+  assert(past.slice(0, 3).join() === "223,61,60", `past the grey, the red alone (${past})`);
+
+  await newDocument(400, 200, "rgb");
+  await rect("#c08040", 50, 40, 350, 160);
+  const plain = await canvasPixel(200, 100);
+  const across = async () => {
+    const row = [];
+    for (let x = 54; x <= 72; x++) row.push(await canvasPixel(x, 100));
+    return row;
+  };
+  const edgeBefore = await across();
+  // The copy lands a little down and to the right of the photograph;
+  // its left edge, over the photograph's flat middle, is the edge read.
+  await page.keyboard.press("Control+j");
+  await page.waitForTimeout(300);
+  await page.selectOption('select[aria-label="Blend mode"]', "Overlay");
+  await page.waitForTimeout(200);
+  await menuClick("Filter", "High pass");
+  await page.waitForTimeout(300);
+  await page.locator(".panel ul li").first().click();
+  await page.waitForTimeout(150);
+  await page.click('button[aria-label="Clip to layer below"]');
+  await page.waitForTimeout(400);
+  const flat = await canvasPixel(200, 100);
+  assert(
+    flat.slice(0, 3).every((c, i) => Math.abs(c - plain[i]) <= 3),
+    `held to the Overlay copy, high pass leaves the flat middle as it was (${plain} -> ${flat})`,
+  );
+  const edge = await across();
+  const moved = edge.filter((p, k) => p.some((c, i) => Math.abs(c - edgeBefore[k][i]) > 6));
+  assert(
+    moved.length > 0,
+    `and moves the edge (${edgeBefore.join(" ")} -> ${edge.join(" ")})`,
+  );
+}
+
 // 9o25f. A line along what is picked: Select › Stroke what is picked…
 // asks how wide and which side, and draws it as a shape layer in the
 // ink in hand — inside the edge, the middle left alone; one undo.
