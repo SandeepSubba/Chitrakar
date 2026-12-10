@@ -484,9 +484,20 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 })
                 .cloned()
                 .collect();
+            // And by the name as written, escapes and all, which is how the
+            // reader takes it from the text's own attribute: a face named
+            // `Say "Hi"` was known only unescaped, and its text came back
+            // in the bundled face.
+            let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
             for mut info in added {
                 info.families =
                     vec![(family.clone(), usvg::fontdb::Language::English_UnitedStates)];
+                if escaped != family {
+                    info.families.push((
+                        escaped.clone(),
+                        usvg::fontdb::Language::English_UnitedStates,
+                    ));
+                }
                 fonts.push_face_info(info);
             }
         }
@@ -508,10 +519,19 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // in place of every glyph, so a line in Inter with a word of Hebrew in
     // another face came back wholly in the fallback.
     let fallback = usvg::FontResolver::default_fallback_selector();
+    // Only a face some text asks for by name: any face the file carries
+    // was enough, and a letter of a span whose face lacked it came out as
+    // a box where a face carried for nothing had it.
+    let asked = families_asked(data);
     opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
         let elsewhere = db
             .faces()
             .filter(|f| !bundled.contains(&f.id) && !used.contains(&f.id))
+            .filter(|f| {
+                f.families
+                    .iter()
+                    .any(|(n, _)| asked.contains(&n.to_lowercase()))
+            })
             .any(|f| {
                 db.with_face_data(f.id, |data, index| {
                     chitrakar_render::text::face_has_char(data, index, c)
@@ -985,6 +1005,51 @@ fn face_family(text: &str, lower: &str, at: std::ops::Range<usize>) -> Option<St
     }
     let value = value.split([';', '}']).next()?.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The families the file's text asks for by name, in its `font-family`
+/// attributes and style properties — not those its `@font-face` rules
+/// name, which name every face carried — lowercased, with each quoted name
+/// as it is written as well as unescaped.
+fn families_asked(data: &[u8]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let Ok(text) = std::str::from_utf8(data) else {
+        return out;
+    };
+    let lower = text.to_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("font-family") {
+        let at = from + found;
+        from = at + "font-family".len();
+        // Inside an @font-face rule: a face carried, not text asking.
+        if let Some(rule) = lower[..at].rfind("@font-face") {
+            if !unquoted(&entities_read(&lower[rule..at])).contains('}') {
+                continue;
+            }
+        }
+        let rest = lower[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        // An attribute's value, to its closing quote; a property's, to ';'
+        // or the end of the attribute it sits in.
+        let value = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+            _ => rest.split([';', '"', '\'', '}', '>']).next().unwrap_or(""),
+        };
+        for name in entities_read(value).split(',') {
+            let name = name.trim();
+            let bare = name
+                .strip_prefix('"')
+                .and_then(|n| n.strip_suffix('"'))
+                .or_else(|| name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')))
+                .unwrap_or(name);
+            out.insert(bare.to_string());
+            out.insert(bare.replace("\\\"", "\"").replace("\\\\", "\\"));
+        }
+    }
+    out
 }
 
 /// The entities a style sheet in an SVG may be written with, read.
@@ -6723,6 +6788,44 @@ mod tests {
                 .zip(&beside)
                 .all(|(a, b)| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01),
             "the W is the serif's W"
+        );
+    }
+
+    /// A face the file carries that no text asks for is no reason to
+    /// leave a letter without a face: a span's Hebrew came out as boxes
+    /// because a face carried for nothing had it.
+    #[test]
+    fn a_face_carried_for_nothing_takes_no_letters_away() {
+        let serif = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        let sans = include_bytes!("../../../core/render/assets/DejaVuSans.ttf");
+        let rule = |name: &str, bytes: &[u8]| {
+            format!(
+                r#"@font-face{{font-family:"{name}";src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
+                crate::svg::base64_for_tests(bytes)
+            )
+        };
+        let last = |sheet: String| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><style>{sheet}</style><text x="0" y="50" font-family="Serif X" font-size="40">Wave שלום</text></svg>"##
+            );
+            let got = import_svg(svg.as_bytes()).unwrap();
+            match &got.shapes.last().unwrap().kind {
+                chitrakar_doc::NodeKind::Vector {
+                    shape: chitrakar_doc::VectorShape::Path { points, .. },
+                    ..
+                } => points.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let alone = last(rule("Serif X", serif));
+        let beside = last(format!(
+            "{}{}",
+            rule("Serif X", serif),
+            rule("Unused Y", sans)
+        ));
+        assert_eq!(
+            alone, beside,
+            "the Hebrew is set as it was without the unused face"
         );
     }
 

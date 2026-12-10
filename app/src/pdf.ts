@@ -59,7 +59,16 @@ export function drawPdfPage(
     worker.onerror = (e) => {
       e.preventDefault();
       worker.terminate();
-      reject(new Error(e.message || "the PDF reader stopped"));
+      // Nothing said is a reader that never came, not one that stopped:
+      // offline, it is the one thing that can be missing.
+      reject(
+        new Error(
+          e.message ||
+            (navigator.onLine === false
+              ? "the PDF reader could not be loaded while offline — open a PDF once while online and it is kept"
+              : "the PDF reader could not be loaded"),
+        ),
+      );
     };
   });
   const copy = bytes.slice();

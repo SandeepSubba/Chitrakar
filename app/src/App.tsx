@@ -1595,6 +1595,29 @@ function aWindowIsUp(): boolean {
  * settling the typing over it and losing that step's redo. */
 const settlesOnLeave = new WeakSet<HTMLInputElement>();
 
+/** What was typed into such a field and not yet settled when the menu
+ * bar was pressed, put aside: the press takes the focus, and leaving the
+ * field settled it as a step of its own before Edit › Undo could drop it
+ * (as the bar's Undo does) — it undid the typing it had just made a step,
+ * and Redo lost what it was to redo. Undo and Redo drop it; any other
+ * row, or the menu let go of, takes it as leaving the field does. */
+let menuTyped: { el: HTMLInputElement; typed: string } | null = null;
+function putTypingAside(): void {
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement && settlesOnLeave.has(el) && el.value !== el.defaultValue) {
+    menuTyped = { el, typed: el.value };
+    el.value = el.defaultValue;
+  }
+}
+function takeTypingPutAside(row?: string): void {
+  const kept = menuTyped;
+  menuTyped = null;
+  if (!kept || row === "undo" || row === "redo" || !kept.el.isConnected) return;
+  kept.el.value = kept.typed;
+  kept.el.focus();
+  kept.el.blur();
+}
+
 /** Drops what was typed into such a field and not yet settled. */
 function dropUnsettled(el: Element | null): boolean {
   if (!(el instanceof HTMLInputElement) || !settlesOnLeave.has(el)) return false;
@@ -3338,6 +3361,11 @@ export function App() {
   const [openMenu, setOpenMenu] = useState<MenuId | null>(
     null,
   );
+  // Let go of with nothing chosen, a number put aside as the menu was
+  // pressed is taken, as leaving its field takes it (`putTypingAside`).
+  useEffect(() => {
+    if (openMenu === null) takeTypingPutAside();
+  }, [openMenu]);
   // The bar and the phone's drawer are different menus: one open in the
   // bar when the window narrows has no bar to be shown in, and stayed
   // open unseen, to come back over the page on its own when it widened
@@ -3667,6 +3695,10 @@ export function App() {
   /** When the oldest change not yet in the draft was made: the draft waits
    * a breath after each change, and at most ten seconds after this. */
   const draftWaiting = useRef<number | null>(null);
+  /** Whether this tab has said that its work has no draft slot. */
+  const toldNoSlot = useRef(false);
+  /** The draft whose Restore has been pressed, while it comes back. */
+  const restoring = useRef<unknown>(null);
   /** This tab's draft slot, once it holds one: nothing is written before. */
   const slotReady = useRef<Promise<number> | null>(null);
   /** Slots whose drafts were offered and answered this visit. */
@@ -3781,10 +3813,18 @@ export function App() {
           }
         })
         .then(() => putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []))
-        .catch(() => {
+        .catch((err) => {
           // A draft that cannot be written is not worth an alert, but the
           // engine stopping must not promise it back (`draftsAreKept`).
           draftsAreKept(false);
+          // Except where every slot holds a draft nobody has answered: the
+          // tab's work went without one, unsaid, until the bar was.
+          if (err instanceof Error && err.message === "the offered draft has nowhere to go" && !toldNoSlot.current) {
+            toldNoSlot.current = true;
+            alert(
+              `This tab's work is not being kept as a crash draft: ${DRAFT_SLOTS} drafts from earlier visits are waiting. Restore or discard the one offered at the top, and its work is kept again.`,
+            );
+          }
         });
     };
     const t = setTimeout(keep, wait);
@@ -5667,6 +5707,9 @@ export function App() {
       } else if (fired === "undo" || fired === "redo") {
         e.preventDefault();
         if (fired === "undo" && dropUnsettled(document.activeElement)) return;
+        // Redo drops the typing too, and redoes, as the bar's button does:
+        // left in the box, it landed as a step of its own on leaving.
+        if (fired === "redo") dropUnsettled(document.activeElement);
         if (undoMidGesture()) return;
         if (fired === "redo") redo();
         else undo();
@@ -6349,7 +6392,7 @@ export function App() {
   ): [number, number, number, number] | null => {
     if (!session) return null;
     let acc: [number, number, number, number] | null = null;
-    for (const id of ids) {
+    for (const id of boxedOnly(ids)) {
       const b = drawn ? session.drawn_bounds_of(id) : session.bounds_of(id);
       if (b.length !== 4) continue;
       const box: [number, number, number, number] = [
@@ -11126,7 +11169,9 @@ export function App() {
         setCollapsed((prev) => prev.filter((id) => !above.includes(id)));
       }
     }
+    // Nor a kind of layer asked for that is not this one's.
     setLayerQuery("");
+    setLayerKind("");
     setRenaming({ id: l.id, value: l.name });
   };
   const commitRename = () => {
@@ -11593,7 +11638,18 @@ export function App() {
     }
     return false;
   };
-  const movableSelection = withoutNested(selectionSet).filter((id) => !heldByLock(id));
+  /** `ids` without the layers that reach the whole page (an adjustment,
+   * a filter) where others are picked with them: counted, an exposure
+   * layer picked with two shapes made their box the page, the handles
+   * stood on its corners and a drag snapped back onto its edges. */
+  const boxedOnly = (ids: NodeId[]): NodeId[] => {
+    const wide = (id: NodeId) => {
+      const k = layerAt(id)?.kind;
+      return k === "adjustment" || k === "filter";
+    };
+    return ids.every(wide) ? ids : ids.filter((id) => !wide(id));
+  };
+  const movableSelection = boxedOnly(withoutNested(selectionSet).filter((id) => !heldByLock(id)));
 
   /** What one layer's alignment is measured against: the frame it sits
    * in, or the page. Only the word, for what the buttons say — the
@@ -11719,7 +11775,12 @@ export function App() {
   /** Mirror the picked layers about their shared box, one history
    * entry: a pair flips as a pair, a lone layer flips in place. */
   const flipSelection = (horizontal: boolean) => {
-    if (!session || movableSelection.length === 0) return;
+    if (!session) return;
+    // Said, as Align says it: picked, but locked, the row did nothing.
+    if (movableSelection.length === 0) {
+      if (selectionSet.length > 0) alert("Flip: the layers picked are locked, and a locked layer stays as it is.");
+      return;
+    }
     try {
       session.flip_nodes(new Float64Array(movableSelection), horizontal);
       refresh(session);
@@ -11806,6 +11867,12 @@ export function App() {
    * copies are picked after it. */
   const repeatSelection = () => {
     if (!session || selectionSet.length === 0) return;
+    // Refused before the window, as Combine and Merge refuse at once:
+    // asked first, every press of Repeat in it said the same no.
+    if (!groupable) {
+      alert("Repeat: the layers picked are in different groups — repeated layers have to share a group.");
+      return;
+    }
     setRepeatFor([...selectionSet]);
   };
   const repeatAs = (step: RepeatStep) => {
@@ -11860,6 +11927,15 @@ export function App() {
     if (!session) return;
     if (selectionSet.length !== 2) {
       alert("Blend: pick exactly two shapes");
+      return;
+    }
+    // Refused before the question, not after it was answered.
+    if (!groupable) {
+      alert("Blend: the two shapes are in different groups — blended shapes have to be in the same group.");
+      return;
+    }
+    if (selectionSet.some((id) => layerAt(id)?.kind !== "vector")) {
+      alert("Blend: only shapes can be blended — a picture or a block of text cannot.");
       return;
     }
     const answer = window.prompt("How many shapes between the two? (1 to 100)", "5");
@@ -16757,6 +16833,11 @@ export function App() {
               // not saved is asked about first, as New and Open ask.
               if (!mayDiscard()) return;
               const draft = recoverable;
+              // Once: a second press while its pictures were read restored
+              // it again, and the next draft waiting was hidden from every
+              // tab for the rest of the visit.
+              if (restoring.current === draft) return;
+              restoring.current = draft;
               const parts = await getDraftParts(draft.parts);
               setRecoverable(null);
               // Said, as a big file's opening is, by the size of what
@@ -16856,7 +16937,7 @@ export function App() {
           </button>
         )}
         {(!isTauri() || nativeMenuFailed) && !compact && (
-          <nav className="menubar" aria-label="Main menu">
+          <nav className="menubar" aria-label="Main menu" onPointerDownCapture={putTypingAside}>
             {menus.map((m) => (
               <MenuButton
                 key={m.id}
@@ -17283,7 +17364,16 @@ export function App() {
             const chosen = Array.from(e.target.files ?? []);
             e.target.value = "";
             const raws = chosen.filter((f) => importKind(f.name) === "raw");
-            if (raws.length === 0) return;
+            // Said: a choice with no raw in it did nothing, and the files
+            // in a mixed one that were not raws went unsaid.
+            const others = chosen.filter((f) => importKind(f.name) !== "raw").map((f) => f.name);
+            if (raws.length === 0) {
+              if (chosen.length > 0)
+                alert(`Develop and export raws: ${others.join(", ")} ${others.length === 1 ? "is not a camera's raw file" : "are not camera raw files"} — this develops raws only.`);
+              return;
+            }
+            if (others.length > 0)
+              alert(`Left out, not being camera raw files: ${others.join(", ")}.`);
             setBatch(raws.map((f) => ({ name: f.name, read: async () => new Uint8Array(await f.arrayBuffer()) })));
           }}
           aria-label="Raw files to develop and export"
@@ -17425,7 +17515,9 @@ export function App() {
                 {selectedLayer?.visible ? "Hide" : "Show"}
               </MenuItem>
               <hr />
-              {selectionSet.length > 1 && (
+              {/* Where Layer › Group would act: offered with layers in two
+                  groups, it could only refuse. */}
+              {selectionSet.length > 1 && groupable && (
                 <MenuItem icon="group" onClick={groupSelection}>
                   Group
                 </MenuItem>
@@ -24250,7 +24342,16 @@ function MenuRows({ entries }: { entries: MenuEntry[] }) {
         ) : e.kind === "sub" ? (
           <SubMenu key={e.id} entry={e} />
         ) : (
-          <MenuItem key={e.id} icon={e.icon as IconName} onClick={e.run} hint={e.hint} disabled={e.disabled}>
+          <MenuItem
+            key={e.id}
+            icon={e.icon as IconName}
+            onClick={() => {
+              takeTypingPutAside(e.id);
+              e.run();
+            }}
+            hint={e.hint}
+            disabled={e.disabled}
+          >
             {e.label}
           </MenuItem>
         ),

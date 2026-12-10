@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-first: an adjustment picked with shapes as a page-sized
+     box, copies landing inside a clipping run, a flip in a turned frame,
+     a crossing star refused with its copy, Edit › Undo undoing typing it
+     had just made a step, a PDF not opening offline, drafts past eight
+     not kept unsaid.
      The ninetieth: a line of our own SVG in another run's face, faces
      told apart only by case, a family's name taken for another's cut,
      odd face names and line heights, an anchor deleted that nobody
@@ -13275,6 +13280,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-first audit (December 2026).** Its check of round 90: a
+  star crossing itself, its exact copy and a third shape were refused,
+  the pair's shortcut handing the star on as an answer traced (traced
+  first); Rename with a kind of layer filtered still had no box (the
+  filter let go too); the SVG reader's fallback, held back for any face a
+  file carries, left a span's Hebrew as boxes where a face carried for
+  nothing had it (only for faces some text asks for); a face named like
+  one held but for case came in through Open beside it unrenamed (renamed,
+  as Add font does); a face named with a quote or a backslash was lost in
+  our own SVG's round trip (known by its name as written as well); a
+  hidden layer clipped to a merged base was let through (hidden or not).
+  Limit: counting a hostile PDF of forms each drawing all the others is
+  slow, though the worker can be stopped.
+  Its editing pass, arranging and transforming: an adjustment picked with
+  shapes counted as a box the page's size, so aligning sent them to the
+  page's edges and a flip threw them across it (left out where others
+  have boxes); ungrouping a group a layer above is clipped to held that
+  layer to its top child alone (refused, said); a flip in a turned frame
+  ran along the page's axes (along the frame's sides); a copy of a clip's
+  base, an offset of it, a live copy and a repeat went between it and
+  what is clipped to it, which then clipped to the copy (above the run);
+  Reset corners squared a locked picture (refused). Limits: an ellipse's
+  border is drawn between two ellipses rx±w, ry±w rather than a band of
+  even width, thinner at its sides when long and thin, and its box differs
+  from its ink by a pixel or two when turned; arranging a clip's base
+  leaves what is clipped to it.
+  Its files pass, drafts, tabs and offline: past eight drafts left
+  unanswered a tab kept none of its work and said nothing (said); a PDF
+  could not be opened offline, its reader's worker never kept (kept with
+  the other readers, and a reader that never came is said as that); two
+  presses of Restore hid the next draft from every tab (Restore runs
+  once). Limits: an edit left within its first breath while a draft is
+  offered is lost; a share's files never opened wait until the next.
+  Its interface pass, menus and dialogs: Edit › Undo and Redo from the
+  menu bar made a number typed and not entered into a step, and undid
+  that (put aside as the menu is pressed: Undo and Redo drop it, anything
+  else takes it); Ctrl+Shift+Z left the typing to land as a step after
+  (dropped); Flip on a locked layer did nothing unsaid (said); Repeat and
+  Blend asked, then refused, layers in two groups (refused first); a raws
+  export of no raws did nothing unsaid (said); the canvas menu's Group
+  was offered where Layer › Group is greyed (offered where it acts).
+  Limits: a menu row runs with a window's preview showing; Paste style
+  greys until the next draw after Copy style from the menu.
   **A ninetieth audit (December 2026).**
   Its files pass, text and fonts across formats: our own SVG opened again
   set a whole line in another run's face, the reader shaping each run's

@@ -2769,7 +2769,8 @@ impl Session {
             // clipped to whatever lay there).
             let rider = siblings.iter().any(|s| {
                 !showing.contains(s)
-                    && self.doc.node(*s).is_ok_and(|n| n.clipped && n.visible)
+                    // Hidden or not: shown again, it covered the other.
+                    && self.doc.node(*s).is_ok_and(|n| n.clipped)
                     && base_of(*s).is_some_and(|base| showing.contains(&base))
             });
             if rider {
@@ -3593,12 +3594,14 @@ impl Session {
             };
         }
         moved.transform = node.transform.compose(Transform::translation(x0, y0));
+        // Above what is clipped to the shape, not between: put between,
+        // the clip was held to the new outline and the page changed.
         let index = self
             .doc
             .children_of(parent)?
             .iter()
             .position(|c| *c == id)
-            .map_or(0, |i| i + 1);
+            .map_or(0, |i| self.past_clip_run(parent, i));
         let new_id = self.doc.peek_next_id();
         self.apply_labeled(
             Command::AddNode {
@@ -3849,7 +3852,12 @@ impl Session {
             ));
         }
         let mut acc = rings.remove(0);
-        for (step, next) in rings.into_iter().enumerate() {
+        // Whether `acc` is an answer traced here, which crosses nothing:
+        // not the first shape as drawn, nor one handed on whole after an
+        // exclusion left nothing (a star crossing itself, handed on so,
+        // was refused for crossing itself as the next shape met it).
+        let mut traced = false;
+        for next in rings.into_iter() {
             let crossing = |r: &[Vec<[f32; 2]>]| {
                 crosses_itself(r)
                     .unwrap_or_else(|| chitrakar_render::boolean::uncrossed(r).is_some())
@@ -3862,13 +3870,16 @@ impl Session {
                 use chitrakar_render::boolean::BoolOp;
                 if matches!(op, BoolOp::Union | BoolOp::Exclude) {
                     acc = next;
+                    traced = false;
                 }
                 continue;
             }
             // After the first, what is combined is an answer traced here,
             // which crosses nothing (an exclusion's is its outlines kept
             // whole, and asks nothing of them).
-            acc = chitrakar_render::boolean::combine_or_nudge_traced(&acc, &next, op, step > 0)
+            let was_traced = traced;
+            traced = true;
+            acc = chitrakar_render::boolean::combine_or_nudge_traced(&acc, &next, op, was_traced)
                 .ok_or_else(|| {
                     // Said for what it is: an outline that crosses itself
                     // was told its edges overlapped exactly, which they
@@ -5424,12 +5435,29 @@ impl Session {
         let target = of;
         let name = copy_name(&self.doc.node(target)?.name);
         let parent = self.doc.parent_of(of).unwrap_or_else(|| self.doc.root());
+        // Above the run of layers clipped where it stands: a copy is not
+        // clipped, and put among them, those above it were clipped to it.
         let index = self
             .doc
             .children_of(parent)?
             .iter()
             .position(|&c| c == of)
-            .map(|i| i + 1)
+            .map(|i| {
+                let mut at = i + 1;
+                let children = self
+                    .doc
+                    .children_of(parent)
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                while children
+                    .get(at)
+                    .and_then(|id| self.doc.node(*id).ok())
+                    .is_some_and(|n| n.clipped)
+                {
+                    at += 1;
+                }
+                at
+            })
             .unwrap_or(0);
         let mut copy = chitrakar_doc::Node::instance(&name, target);
         // Where the layer picked is, in the space it and the new copy
@@ -5694,6 +5722,9 @@ impl Session {
         id: NodeId,
         corners: Option<[[f32; 2]; 4]>,
     ) -> Result<String, EngineError> {
+        // Locked, as a flip leaves it: Reset corners squared a locked
+        // picture with no word.
+        self.none_locked(&[id], "given new corners")?;
         let NodeKind::Raster(r) = &self.doc.node(id)?.kind else {
             return Err(EngineError::BadCommand(
                 "that layer is not a picture".into(),
@@ -7423,18 +7454,24 @@ impl Session {
                 .doc
                 .parent_of(id)
                 .ok_or_else(|| EngineError::BadCommand("cannot duplicate the root".into()))?;
-            let index = self
+            let pos = self
                 .doc
                 .children_of(parent)?
                 .iter()
                 .position(|s| *s == id)
-                .unwrap_or(0)
-                + 1;
-            slots.push((at, id, parent, index));
+                .unwrap_or(0);
+            let index = self.past_clip_run(parent, pos);
+            slots.push((at, id, parent, index, pos));
         }
         // Topmost first: an insertion shifts everything above it, so the
         // slots read a moment ago stay true if they are filled downwards.
-        slots.sort_by(|a, b| b.3.cmp(&a.3));
+        // Two for one slot (a base and what is clipped to it, both picked),
+        // the higher first, so it ends up above.
+        slots.sort_by(|a, b| b.3.cmp(&a.3).then(b.4.cmp(&a.4)));
+        let slots: Vec<_> = slots
+            .into_iter()
+            .map(|(a, i, p, x, _)| (a, i, p, x))
+            .collect();
         let mut next = self.doc.peek_next_id().0;
         // Which id each layer being copied is about to be given — for
         // all of them before any of them, since a copy of another layer
@@ -7570,10 +7607,12 @@ impl Session {
                 ))
         };
         let step = |k: u32| back.compose(step(k)).compose(space);
+        // Above the topmost picked and anything clipped to it: between a
+        // base and what is clipped to it, the copies took the clip.
         let mut index = siblings
             .iter()
             .position(|s| Some(s) == ordered.last())
-            .map_or(siblings.len(), |i| i + 1);
+            .map_or(siblings.len(), |i| self.past_clip_run(parent, i));
         let mut next = self.doc.peek_next_id().0;
         let mut cmds = Vec::new();
         let mut made = Vec::with_capacity(copies as usize * ordered.len());
@@ -8311,7 +8350,7 @@ impl Session {
         mode: &str,
         to: AlignTo,
     ) -> Result<(), EngineError> {
-        let ids = &self.without_nested(ids)[..];
+        let ids = &self.boxed_only(&self.without_nested(ids))[..];
         // Spacing evenly is a statement about the gaps between layers,
         // so it needs layers to have gaps between; the rest is a
         // statement about edges, and one layer has edges.
@@ -11945,13 +11984,68 @@ impl Session {
     /// parent's space, so the document-space mirror is carried through
     /// the ancestors and back.
     pub fn flip_nodes(&mut self, ids: &[NodeId], horizontal: bool) -> Result<(), EngineError> {
-        let ids = &self.without_nested(ids)[..];
+        let ids = &self.boxed_only(&self.without_nested(ids))[..];
         let boxes: Vec<(NodeId, [f32; 4])> = ids
             .iter()
             .filter_map(|id| self.bounds_of(*id).map(|b| (*id, b)))
             .collect();
         if boxes.is_empty() {
             return Err(EngineError::BadCommand("nothing to flip".into()));
+        }
+        // All in one turned or skewed group or frame: mirrored along its
+        // own sides, as aligning and spacing there are. Along the page's,
+        // a layer square to a frame turned 30° was leant 60° to its sides.
+        let parents: Vec<Option<NodeId>> = boxes
+            .iter()
+            .map(|(id, _)| self.doc.parent_of(*id))
+            .collect();
+        if let Some(Some(parent)) = parents.first().copied() {
+            let space = chitrakar_render::ancestor_space(&self.doc, boxes[0].0);
+            let turned = space.b.abs() > 1e-6 || space.c.abs() > 1e-6;
+            if turned && parents.iter().all(|p| *p == Some(parent)) {
+                let mut union = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for (id, _) in &boxes {
+                    if let Ok(Bounds::Rect(x0, y0, x1, y1)) =
+                        chitrakar_render::bounds_in_parent_space(&self.doc, *id)
+                    {
+                        union = [
+                            union[0].min(x0),
+                            union[1].min(y0),
+                            union[2].max(x1),
+                            union[3].max(y1),
+                        ];
+                    }
+                }
+                if union[0] <= union[2] {
+                    let mirror = if horizontal {
+                        Transform {
+                            a: -1.0,
+                            e: union[0] + union[2],
+                            ..Default::default()
+                        }
+                    } else {
+                        Transform {
+                            d: -1.0,
+                            f: union[1] + union[3],
+                            ..Default::default()
+                        }
+                    };
+                    let mut cmds = Vec::new();
+                    for (id, _) in &boxes {
+                        let t = self.doc.node(*id)?.transform;
+                        cmds.push(Command::SetTransform {
+                            id: *id,
+                            transform: mirror.compose(t),
+                        });
+                    }
+                    let label = if horizontal {
+                        "Flip horizontal"
+                    } else {
+                        "Flip vertical"
+                    };
+                    return self.apply_labeled(Command::Batch(cmds), Some(label.to_string()));
+                }
+            }
         }
         let union = boxes
             .iter()
@@ -12123,6 +12217,20 @@ impl Session {
             .position(|s| *s == id)
             .unwrap();
         let children = self.doc.children_of(id)?.to_vec();
+        // A layer above clipped to the group is held to the shape of all
+        // it holds; ungrouped, it would be held to the top one alone, and
+        // a bar clipped over two ellipses lost the lower one's part with
+        // no word. (One layer inside is that shape already.)
+        let rides = self.doc.children_of(parent)?[position + 1..]
+            .iter()
+            .map_while(|s| self.doc.node(*s).ok().filter(|n| n.clipped))
+            .next()
+            .is_some();
+        if rides && children.len() > 1 {
+            return Err(EngineError::BadCommand(
+                "a layer above is clipped to this group, and ungrouped it would be clipped to its top layer alone: unclip it first, or merge the group's layers".into(),
+            ));
+        }
         // A group holding one layer with no effects of its own hands its
         // effects to that layer, which draws the same: what an "Only on"
         // wrapper is once its adjustment has gone, and it could not be
@@ -15259,6 +15367,50 @@ impl Session {
             .map_err(|e| EngineError::BadCommand(e.to_string()))
     }
 
+    /// Where a layer put beside the one at `pos` among `parent`'s children
+    /// goes: just above it — or, for one that is not clipped, above the
+    /// layers clipped to it. Put just above a base, a copy came between
+    /// it and what was clipped to it, which was then clipped to the copy.
+    fn past_clip_run(&self, parent: NodeId, pos: usize) -> usize {
+        let Ok(children) = self.doc.children_of(parent) else {
+            return pos + 1;
+        };
+        if children
+            .get(pos)
+            .and_then(|id| self.doc.node(*id).ok())
+            .is_none_or(|n| n.clipped)
+        {
+            return pos + 1;
+        }
+        let mut at = pos + 1;
+        while children
+            .get(at)
+            .and_then(|id| self.doc.node(*id).ok())
+            .is_some_and(|n| n.clipped)
+        {
+            at += 1;
+        }
+        at
+    }
+
+    /// `ids` without those that reach the whole page (an adjustment, a
+    /// filter) where others have boxes of their own: picked with shapes,
+    /// an exposure layer counted as a box the page's size, and aligning
+    /// the shapes' left edges sent them to the page's, a flip threw them
+    /// across the page.
+    fn boxed_only(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        let wide = |id: &NodeId| {
+            matches!(
+                chitrakar_render::node_visual_bounds(&self.doc, *id),
+                Ok(Bounds::Everything)
+            )
+        };
+        if ids.iter().all(wide) {
+            return ids.to_vec();
+        }
+        ids.iter().copied().filter(|id| !wide(id)).collect()
+    }
+
     /// Doc-space bounds of a node as `[x, y, w, h]`, if it has any.
     pub fn bounds_of(&self, id: NodeId) -> Option<[f32; 4]> {
         // The layer's own box, not what its effects can reach: this is the
@@ -15751,8 +15903,15 @@ impl Session {
         use chitrakar_render::text::{font_bytes, has_font, register_font};
         let mut opened = chitrakar_codecs::load_chitra_with_fonts(bytes)
             .map_err(|e| EngineError::BadCommand(e.to_string()))?;
+        // Whatever the case: "brand" opened where "Brand" is another face
+        // was registered beside it, and an SVG of the two (a style sheet
+        // reads names without case) set one's text in the other's letters.
+        let held_names = chitrakar_render::text::font_names();
         let differs = |name: &str, bytes: &[u8]| {
-            has_font(name) && font_bytes(name).is_some_and(|held| held != bytes)
+            (has_font(name) && font_bytes(name).is_some_and(|held| held != bytes))
+                || held_names
+                    .iter()
+                    .any(|k| k != name && k.to_lowercase() == name.to_lowercase())
         };
         // The families the document names, longest first, so a face is
         // counted under the most particular family it belongs to ("Brand
@@ -18771,6 +18930,212 @@ mod tests {
                 after.get(x, y)
             );
         }
+    }
+
+    /// A star drawn in five clicks, crossing itself, with its exact copy
+    /// and a square: united as one shape. Handed on as drawn by the
+    /// copy's shortcut, the star was taken for an answer that crossed
+    /// nothing, and the square was refused against it.
+    #[test]
+    fn a_crossing_star_its_copy_and_a_square_unite() {
+        let mut s = Session::new(300, 300, chitrakar_color::ColorMode::Rgb);
+        let root = s.document().root();
+        let star: Vec<[f32; 2]> = (0..5)
+            .map(|i| {
+                let t = std::f32::consts::PI * 2.0 * (i as f32 * 2.0) / 5.0
+                    - std::f32::consts::FRAC_PI_2;
+                [150.0 + 100.0 * t.cos(), 150.0 + 100.0 * t.sin()]
+            })
+            .collect();
+        let path = |name: &str, points: Vec<[f32; 2]>| {
+            let mut n = chitrakar_doc::Node::vector(
+                name,
+                VectorShape::Path {
+                    handles: vec![[0.0; 4]; points.len()],
+                    points,
+                    closed: true,
+                    smooth: false,
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                *fill = Some(AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                });
+            }
+            Box::new(n)
+        };
+        for (i, n) in [
+            path("star", star.clone()),
+            path("copy", star),
+            path(
+                "square",
+                vec![[120.0, 20.0], [220.0, 20.0], [220.0, 120.0], [120.0, 120.0]],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: n,
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        for op in ["union", "intersect"] {
+            let made = s.boolean_nodes(&kids, op);
+            assert!(made.is_ok(), "{op}: {made:?}");
+            s.undo().unwrap();
+        }
+    }
+
+    /// A layer square to a frame turned 30° stays square to it when
+    /// flipped: mirrored along the page's axes, it leant 60° to the
+    /// frame's sides.
+    #[test]
+    fn a_flip_in_a_turned_frame_runs_along_its_sides() {
+        let mut s = Session::new(400, 400, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 60.0, 30.0);
+        let group = s.group_nodes(&[a], "frame").unwrap();
+        let (c, sn) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
+        s.apply(Command::SetTransform {
+            id: group,
+            transform: Transform {
+                a: c,
+                b: sn,
+                c: -sn,
+                d: c,
+                e: 200.0,
+                f: 100.0,
+            },
+        })
+        .unwrap();
+        s.flip_nodes(&[a], true).unwrap();
+        let t = s.document().node(a).unwrap().transform;
+        assert!(
+            t.b.abs() < 1e-4 && t.c.abs() < 1e-4,
+            "square to the frame: {t:?}"
+        );
+        assert!((t.a + 1.0).abs() < 1e-4, "mirrored: {t:?}");
+    }
+
+    /// A copy of a clip's base goes above what is clipped to it, not
+    /// between: put between, the clipped layer was held to the copy, and
+    /// with the base and its clipped layer both copied, the original lost
+    /// its clipped layer to the copy.
+    #[test]
+    fn copies_of_a_clips_base_go_above_its_run() {
+        let setup = || {
+            let mut s = Session::new(200, 200, ColorMode::Rgb);
+            let base = add_rect(&mut s, "base", 60.0, 60.0);
+            let bar = add_rect(&mut s, "bar", 200.0, 20.0);
+            s.apply(Command::SetClipped {
+                id: bar,
+                clipped: true,
+            })
+            .unwrap();
+            (s, base, bar)
+        };
+        let order = |s: &Session| {
+            let root = s.document().root();
+            s.document()
+                .children_of(root)
+                .unwrap()
+                .iter()
+                .map(|id| {
+                    let n = s.document().node(*id).unwrap();
+                    format!("{}{}", n.name, if n.clipped { "^" } else { "" })
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (mut s, base, _) = setup();
+        let page = chitrakar_render::render(s.document()).unwrap();
+        s.duplicate_nodes(&[base], false).unwrap();
+        assert_eq!(order(&s), "base bar^ base copy");
+        let (mut s, base, bar) = setup();
+        s.duplicate_nodes(&[base, bar], false).unwrap();
+        assert_eq!(order(&s), "base bar^ base copy bar copy^");
+        let after = chitrakar_render::render(s.document()).unwrap();
+        assert!(page
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            .all(|(p, q)| (p.a - q.a).abs() < 1e-4));
+        let (mut s, base, _) = setup();
+        s.make_instance(base).unwrap();
+        assert!(order(&s).starts_with("base bar^ "), "{}", order(&s));
+    }
+
+    /// A group a layer above is clipped to is not ungrouped into pieces:
+    /// the clipped layer would be held to the top one alone.
+    #[test]
+    fn a_group_clipped_to_is_not_ungrouped_into_pieces() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 50.0, 50.0);
+        let b = add_rect(&mut s, "b", 50.0, 50.0);
+        s.apply(Command::SetTransform {
+            id: b,
+            transform: Transform::translation(80.0, 0.0),
+        })
+        .unwrap();
+        let group = s.group_nodes(&[a, b], "pair").unwrap();
+        let bar = add_rect(&mut s, "bar", 200.0, 20.0);
+        s.apply(Command::SetClipped {
+            id: bar,
+            clipped: true,
+        })
+        .unwrap();
+        assert!(s.ungroup_node(group).is_err());
+        s.apply(Command::SetClipped {
+            id: bar,
+            clipped: false,
+        })
+        .unwrap();
+        assert!(s.ungroup_node(group).is_ok(), "unclipped, it ungroups");
+    }
+
+    /// An adjustment picked with shapes is left out of the box they line
+    /// up and flip by: counted as the page, aligning left edges sent the
+    /// shapes to the page's, and a flip threw them across it.
+    #[test]
+    fn an_adjustment_picked_with_shapes_is_no_box() {
+        let mut s = Session::new(1280, 720, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 50.0, 50.0);
+        let b = add_rect(&mut s, "b", 50.0, 50.0);
+        for (id, x) in [(a, 300.0), (b, 450.0)] {
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 200.0),
+            })
+            .unwrap();
+        }
+        let root = s.document().root();
+        let index = s.document().children_of(root).unwrap().len();
+        s.apply(Command::AddNode {
+            parent: root,
+            index,
+            node: Box::new(chitrakar_doc::Node::adjustment(
+                "exposure",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            )),
+        })
+        .unwrap();
+        let adj = s.document().children_of(root).unwrap()[index];
+        s.align_nodes(&[a, b, adj], "left").unwrap();
+        let x = |s: &Session, id| s.bounds_of(id).unwrap()[0];
+        assert_eq!((x(&s, a), x(&s, b)), (300.0, 300.0));
+        s.flip_nodes(&[a, b, adj], true).unwrap();
+        assert!(
+            (x(&s, a) - 300.0).abs() < 0.01,
+            "flipped in their own box: {}",
+            x(&s, a)
+        );
     }
 
     /// Everything but the overlap of a shape, its exact copy and a third
@@ -40908,6 +41273,36 @@ mod tests {
         );
         let again = chitrakar_codecs::load_chitra_with_fonts(&session.save().unwrap()).unwrap();
         assert_eq!(again.fonts.len(), 2, "both faces go back into the file");
+    }
+
+    /// A face a file carries under a name held here in another case is
+    /// kept beside it: both registered, an SVG of the two (a style sheet
+    /// reads names without case) set one's text in the other's letters.
+    #[test]
+    fn a_files_face_named_like_another_but_for_case_goes_beside_it() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        Session::register_font("Case Open Brand", SERIF.to_vec()).unwrap();
+        let mut doc = chitrakar_doc::Document::new(64, 64, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(text_in("case open brand")),
+        })
+        .unwrap();
+        let bytes =
+            chitrakar_codecs::save_chitra_with_fonts(&doc, &[("case open brand", MONO)]).unwrap();
+        let session = Session::load(&bytes).unwrap();
+        assert_eq!(
+            session.fonts_used(),
+            ["case open brand 2"],
+            "{:?}",
+            session.import_notes()
+        );
+        assert!(!chitrakar_render::text::font_names()
+            .iter()
+            .any(|n| n == "case open brand"));
     }
 
     /// A family whose name begins another's is not that one's cut: a file

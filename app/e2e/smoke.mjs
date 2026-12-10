@@ -24913,6 +24913,23 @@ assert(
   await p.keyboard.press("Tab");
   await p.waitForTimeout(250);
   assert((await steps()) === before, "Tab after it settles nothing");
+  // Edit › Undo from the menu bar with a number typed does the same as the
+  // bar's Undo: the typing dropped and the step before it undone. Pressing
+  // the menu took the focus, which settled the typing as a step of its own,
+  // and that was what was undone.
+  await X.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("333");
+  await p.click('.menu-label:text-is("Edit")');
+  await p.locator(".menu-pop .menu-item", { hasText: /^Undo/ }).first().click();
+  await p.waitForTimeout(300);
+  assert(
+    (await steps()) === before - 1,
+    `Edit › Undo drops the typing and undoes the step before (${before} → ${await steps()})`,
+  );
+  await p.keyboard.press("Control+Shift+z");
+  await p.waitForTimeout(250);
+  assert((await steps()) === before, "and Redo puts that step back");
   // Space pans after Preferences was opened by its chord over a clicked tool.
   await p.keyboard.press("v");
   await p.locator('.toolbar button[aria-label="Move"], .tool-group > button[aria-label="Move"]').first().click();

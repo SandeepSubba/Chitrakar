@@ -3148,6 +3148,35 @@ mod tests {
         assert!(tag.contains(r#"fill-opacity="1""#), "{tag}");
     }
 
+    /// A face whose name holds a quote or a backslash comes back in itself
+    /// from our own SVG: the rule's name was read unescaped while the
+    /// text's attribute was read as written, and the two did not meet.
+    #[test]
+    fn a_faces_name_with_quotes_comes_back_in_itself() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        let first = |font: &str| {
+            let mut doc = Document::new(300, 80, ColorMode::Rgb);
+            let root = doc.root();
+            let mut spec = chitrakar_doc::TextSpec::new("Hi", 40.0, RED);
+            spec.font = font.into();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::text("t", spec)),
+            })
+            .unwrap();
+            let svg = export_svg(&doc).unwrap();
+            let got = crate::svg_import::import_svg(svg.as_bytes()).unwrap();
+            format!("{:?}", got.shapes.first().map(|n| &n.kind))
+        };
+        chitrakar_render::text::register_font("Serif Plain Quote", SERIF.to_vec()).unwrap();
+        let plain = first("Serif Plain Quote");
+        for name in [r#"Say "Hi""#, r"Back\slash"] {
+            chitrakar_render::text::register_font(name, SERIF.to_vec()).unwrap();
+            assert_eq!(first(name), plain, "{name} came back in another face");
+        }
+    }
+
     /// A face whose name holds a line break is named with a space in its
     /// rule, as a reader reads the name where the text asks for it: kept,
     /// the break ended the rule's string, and every face after it was lost.

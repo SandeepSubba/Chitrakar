@@ -276,6 +276,12 @@ pub fn combine_or_nudge_traced(
         });
     if same {
         return Some(match op {
+            // The shape itself, traced if it was not: handed back as drawn,
+            // a star crossing itself went on as an answer that crossed
+            // nothing, and the next shape was refused.
+            BoolOp::Union | BoolOp::Intersect if !a_traced => {
+                uncrossed(a).unwrap_or_else(|| a.to_vec())
+            }
             BoolOp::Union | BoolOp::Intersect => a.to_vec(),
             _ => Vec::new(),
         });

@@ -51,7 +51,9 @@ export function keepForOffline() {
           window.setTimeout(() => {
             void built.then((build) => {
               const readers = build.filter((u) =>
-                /chitrakar_(pdf|raw)_in|rawWorker|rawThread|developWorker|wasm-threads\//.test(u),
+                // The PDF reader's worker too, which came after this list:
+                // without it, a PDF could not be opened offline at all.
+                /chitrakar_(pdf|raw)_in|pdfWorker|rawWorker|rawThread|developWorker|wasm-threads\//.test(u),
               );
               if (readers.length > 0)
                 reg.active?.postMessage({ keep: [new URL("./", location.href).href, ...readers], build, since: performance.timeOrigin });
