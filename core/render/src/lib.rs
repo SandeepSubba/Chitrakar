@@ -7875,8 +7875,21 @@ fn marker_pieces(shape: &VectorShape, stroke: &chitrakar_doc::Stroke, out: &mut 
     // put the last one down twice): measured from it, the line had no
     // direction there and the head was dropped.
     let apart = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > 1e-12;
-    let into_last = handle(n - 1, false)
-        .or_else(|| handle(n - 2, true))
+    // The handles of every segment that ends on the end's spot, nearest
+    // first, and the segment that arrives there: a run of anchors on the
+    // last one (a curve, then a line of no length) took its direction
+    // from the chord to the first anchor apart.
+    let mut first_on_last = n - 1;
+    while first_on_last > 0 && !apart(points[first_on_last - 1], points[n - 1]) {
+        first_on_last -= 1;
+    }
+    let mut last_on_first = 0;
+    while last_on_first + 1 < n && !apart(points[last_on_first + 1], points[0]) {
+        last_on_first += 1;
+    }
+    let into_last = (first_on_last.max(1)..n)
+        .rev()
+        .find_map(|k| handle(k, false).or_else(|| handle(k - 1, true)))
         .or_else(|| {
             (0..n - 1)
                 .rev()
@@ -7884,8 +7897,8 @@ fn marker_pieces(shape: &VectorShape, stroke: &chitrakar_doc::Stroke, out: &mut 
                 .find(|&p| apart(p, points[n - 1]))
         })
         .unwrap_or(points[n - 2]);
-    let out_of_first = handle(0, true)
-        .or_else(|| handle(1, false))
+    let out_of_first = (0..=last_on_first.min(n - 2))
+        .find_map(|k| handle(k, true).or_else(|| handle(k + 1, false)))
         .or_else(|| (1..n).map(|i| points[i]).find(|&p| apart(p, points[0])))
         .unwrap_or(points[1]);
     // At each end, the way the line is travelling there: into the last
@@ -7951,6 +7964,36 @@ fn ring_pieces(
     if n < 2 {
         return;
     }
+    // A point on top of the one before it is no length of line, and is
+    // laid as one point: kept, a band of no length was drawn across the
+    // end in a hair's direction (a curve of no length flattens that far
+    // off its anchor), and the corner and the end read that hair. A ring
+    // that is all one point is a dot, and stays as it is for its caps.
+    let close = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-3;
+    if (1..n).any(|i| close(ring.points[i - 1], ring.points[i]))
+        || (ring.closed && n > 2 && close(ring.points[n - 1], ring.points[0]))
+    {
+        let (mut points, mut half) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (p, h) in ring.points.iter().zip(&ring.half) {
+            if points.last().is_some_and(|&l| close(l, *p)) {
+                continue;
+            }
+            points.push(*p);
+            half.push(*h);
+        }
+        if ring.closed && points.len() > 2 && close(points[points.len() - 1], points[0]) {
+            points.pop();
+            half.pop();
+        }
+        if points.len() >= 2 {
+            let one = StrokeRing {
+                points,
+                half,
+                closed: ring.closed,
+            };
+            return ring_pieces(&one, cap, join, out);
+        }
+    }
     let segments = if ring.closed { n } else { n - 1 };
     for i in 0..segments {
         let j = (i + 1) % n;
@@ -8000,6 +8043,12 @@ fn heading(ring: &StrokeRing, i: usize, step: isize) -> Option<[f32; 2]> {
             return None;
         }
         let w = ring.points[j as usize];
+        // Nearer than a thousandth of a pixel is the same point: a curve
+        // of no length flattened lands that far off its anchor in f32's
+        // last bits, and read as a direction the noise turned the corner.
+        if (w[0] - v[0]).hypot(w[1] - v[1]) < 1e-3 {
+            continue;
+        }
         if let Some(d) = if step > 0 {
             direction(v, w)
         } else {
@@ -28535,6 +28584,88 @@ mod tests {
         // Non-vacuity: the miter's tip past the corner is ink.
         let once = draw(vec![a, b, c], false, Miter, StrokeCap::Butt);
         assert!(once.get(168, 42).a > 0.9, "the miter's tip");
+    }
+
+    /// The same on a curve: a curve that ends on a point put twice keeps
+    /// its corner there, and a square end and an arrow on a doubled curved
+    /// end follow the curve. A curve of no length flattens a hair off its
+    /// anchor, and that hair was read as the line's direction.
+    #[test]
+    fn a_point_put_twice_after_a_curve_is_drawn_as_once() {
+        let draw = |points: Vec<[f32; 2]>, handles: Vec<[f32; 4]>, cap, end: Marker| {
+            let mut doc = Document::new(240, 200, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = Node::vector(
+                "Curve",
+                VectorShape::Path {
+                    points,
+                    closed: false,
+                    smooth: false,
+                    handles,
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 16.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    start_marker: Marker::None,
+                    end_marker: end,
+                    align: None,
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        let differ = |a: &Surface, b: &Surface| {
+            a.pixels
+                .iter()
+                .zip(&b.pixels)
+                .filter(|(p, q)| (p.a - q.a).abs() > 0.1)
+                .count()
+        };
+        let (a, b, c) = ([40.0, 60.0], [160.0, 60.0], [160.0, 170.0]);
+        let curve_in = [-30.0, -30.0, 0.0, 0.0];
+        let flat = [0.0; 4];
+        let out_of_a = [0.0, 0.0, 30.0, -30.0];
+        // A corner after a curve, the corner's point put twice.
+        let once = draw(
+            vec![a, b, c],
+            vec![out_of_a, curve_in, flat],
+            StrokeCap::Butt,
+            Marker::None,
+        );
+        let twice = draw(
+            vec![a, b, b, c],
+            vec![out_of_a, curve_in, flat, flat],
+            StrokeCap::Butt,
+            Marker::None,
+        );
+        assert_eq!(differ(&once, &twice), 0, "the corner after a curve");
+        // A curved end, its last point put twice: square, and an arrow.
+        for (cap, end) in [
+            (StrokeCap::Square, Marker::None),
+            (StrokeCap::Butt, Marker::Arrow),
+        ] {
+            let once = draw(vec![a, b], vec![out_of_a, curve_in], cap, end);
+            let twice = draw(vec![a, b, b], vec![out_of_a, curve_in, flat], cap, end);
+            assert_eq!(
+                differ(&once, &twice),
+                0,
+                "{cap:?} {end:?} on a doubled curved end"
+            );
+        }
     }
 
     /// A dashed line with square ends reaches as far as a dash's end does:

@@ -3624,7 +3624,7 @@ export function App() {
         setImportNotes({
           name: "This tab",
           notes: [
-            "no crash draft is kept here: the editor is open in eight other tabs, which keep theirs. Save this work, or close another tab and reload this one.",
+            "no crash draft is kept here: all eight places for one are taken, by other tabs open and by drafts they are still offering back. Save this work, or answer those drafts or close another tab, and reload this one.",
           ],
         });
       return n;
@@ -4242,6 +4242,7 @@ export function App() {
       setCmyk(useCmyk);
       setSelected(null);
       setMultiSel([]);
+      setRenaming(null);
       setHasIcc(false);
       setProofing(false);
       setGamutWarn(false);
@@ -6067,17 +6068,24 @@ export function App() {
    * one it is inside — worked out once for a drag: asked of each layer
    * against each moving one, every pair walking the tree by a search of
    * the whole list, a press on two thousand picked layers took 25 s. */
-  const relatedToAny = (moving: NodeId[]): Set<number> => {
+  const relatedToAny = (moving: NodeId[], framesHold = false): Set<number> => {
     const parent = new Map<number, number>();
-    for (const l of layers) parent.set(l.id, l.parent);
+    const frames = new Set<number>();
+    for (const l of layers) {
+      parent.set(l.id, l.parent);
+      if (l.kind === "artboard") frames.add(l.id);
+    }
     const moved = new Set<number>(moving);
     const out = new Set<number>(moving);
-    // Up from each moving layer: what it is inside.
+    // Up from each moving layer: what it is inside — a group, whose box
+    // moves with it; but a frame's does not, and its edges and middle
+    // are what a layer inside it is laid out against: left out, a layer
+    // dragged in a frame caught nothing of the frame.
     for (const m of moving) {
       let up = parent.get(m);
       for (let hops = 0; up !== undefined && hops <= layers.length; hops++) {
         if (out.has(up) && !moved.has(up)) break;
-        out.add(up);
+        if (!(framesHold && frames.has(up) && !moved.has(up))) out.add(up);
         const next = parent.get(up);
         if (next === up) break;
         up = next;
@@ -6161,7 +6169,7 @@ export function App() {
     }
     if (!session) return [xs, ys];
     const seen = seenLayers();
-    const related = relatedToAny(moving);
+    const related = relatedToAny(moving, true);
     for (const layer of layers) {
       const id = layer.id as NodeId;
       if (!seen.has(layer.id)) continue;
@@ -6185,6 +6193,10 @@ export function App() {
       const id = layer.id as NodeId;
       if (!seen.has(layer.id)) continue;
       if (related.has(id)) continue;
+      // A group's box is its members' and ends where the last of them
+      // does: counted beside them, it took the place of the one before,
+      // and the even spacing they make was not offered.
+      if (layer.kind === "group") continue;
       const b = session.bounds_of(id);
       if (b.length === 4) out.push([b[0], b[1], b[0] + b[2], b[1] + b[3]]);
     }
@@ -9708,6 +9720,26 @@ export function App() {
    * origin), moving what is in it by how each layer is pinned. The
    * engine works out the whole thing as one command, so a drag previews
    * it every move and records one entry when it lets go. */
+  /** How far a frame's own corner moves for it to be `nw` by `nh` with
+   * its box on the page keeping its top-left corner where it is. Upright,
+   * nothing; flipped or turned half round, its own corner is the box's
+   * far one, and grown from there the frame moved by what it grew. */
+  const frameShift = (id: NodeId, fw: number, fh: number, nw: number, nh: number): [number, number] => {
+    if (!session) return [0, 0];
+    const t = composeT(toTransform(session.parent_space_of(id)), toTransform(session.transform_of(id)));
+    const least = (w: number, h: number) => {
+      const xs = [0, w * t.a, h * t.c, w * t.a + h * t.c];
+      const ys = [0, w * t.b, h * t.d, w * t.b + h * t.d];
+      return [Math.min(...xs), Math.min(...ys)];
+    };
+    const [x0, y0] = least(fw, fh);
+    const [x1, y1] = least(nw, nh);
+    const det = t.a * t.d - t.b * t.c;
+    if (Math.abs(det) < 1e-12) return [0, 0];
+    const [ex, ey] = [x0 - x1, y0 - y1];
+    return [(t.d * ex - t.c * ey) / det, (-t.b * ex + t.a * ey) / det];
+  };
+
   const resizeFrame = (
     id: NodeId,
     width: number,
@@ -13172,14 +13204,11 @@ export function App() {
       // the chain said so, and a frame kept its height.
       const { width: fw, height: fh } = kind.Artboard;
       const tied = keepRatio && fw > 0 && fh > 0;
-      resizeFrame(
-        selected,
-        field === "w" ? value : tied ? (fw * value) / fh : fw,
-        field === "h" ? value : tied ? (fh * value) / fw : fh,
-        0,
-        0,
-        false,
-      );
+      const nw = field === "w" ? value : tied ? (fw * value) / fh : fw;
+      const nh = field === "h" ? value : tied ? (fh * value) / fw : fh;
+      // Its box stays where it is on the page, flipped or turned as well.
+      const [dx, dy] = frameShift(selected, fw, fh, nw, nh);
+      resizeFrame(selected, nw, nh, dx, dy, false);
       return;
     }
     const ratio = value / from;
@@ -13200,8 +13229,11 @@ export function App() {
     const placed = composeT(parent, t0);
     const back = invertT(parent);
     // So too flipped or turned half round: along its own sides, its far
-    // edge stayed put and X jumped.
-    if ((Math.abs(placed.b) > 1e-9 || Math.abs(placed.c) > 1e-9 || placed.a < 0 || placed.d < 0) && back) {
+    // edge stayed put and X jumped. And upright too: the box the fields
+    // show takes in a stroke lying on or outside the outline, and
+    // stretched about the outline's corner, X and Y moved by the stroke's
+    // share of the stretch.
+    if (back) {
       const stretch: Transform = { a: sx, b: 0, c: 0, d: sy, e: (1 - sx) * x, f: (1 - sy) * y };
       run({ SetTransform: { id: selected, transform: composeT(back, composeT(stretch, placed)) } });
       return;
@@ -16081,6 +16113,9 @@ export function App() {
             if (session.trim_page()) {
               refresh(session);
               fitView();
+            } else {
+              // Said, as an empty page's is: nothing happened, silently.
+              alert("Trim: no edge of the page is empty — the artwork already reaches every side.");
             }
           } catch (err) {
             alert(`Trim: ${said(err)}`);
@@ -16256,8 +16291,10 @@ export function App() {
       "bring-forward": reorderCommands(1).length === 0,
       "bring-front": reorderCommands(1).length === 0,
       group: selectionSet.length === 0 || !groupable,
-      "align-distribute-h": selectionSet.length < 2,
-      "align-distribute-v": selectionSet.length < 2,
+      // Two have nothing between them to space, unless spread over the
+      // page: live, the rows did nothing and said nothing.
+      "align-distribute-h": selectionSet.length < (prefs.alignTo === "page" ? 2 : 3),
+      "align-distribute-v": selectionSet.length < (prefs.alignTo === "page" ? 2 : 3),
       "square-corners": !selCorners?.moved,
       ...Object.fromEntries(BOOLEAN_BUTTONS.map(([op]) => [`combine-${op}`, selectionSet.length < 2])),
     });
@@ -16390,11 +16427,28 @@ export function App() {
               // and coming back must not make it look as if it had been.
               setDocPath(draft.path);
               if (!draft.saved) setSavedAt(-1);
-              // A closed tab's draft is this tab's now, kept in its slot
-              // from the next change; the old slot lets it go, leaving
-              // the pictures for this tab's draft to take over.
-              if (draft.slot !== draftSlot)
-                void clearDraft(draft.slot, true).then(() => releaseMovedSlot(draft.slot));
+              // A closed tab's draft is this tab's now: kept in its slot
+              // at once, and only then let go of by the old one. Let go
+              // of first, its pictures were listed by no draft until this
+              // tab's was written a breath later — another tab's draft
+              // swept them as stale, and a crash or a close in that time
+              // lost the whole document.
+              if (draft.slot !== draftSlot) {
+                const restored = liveSession.current;
+                const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved };
+                void (async () => {
+                  await (slotReady.current ?? Promise.resolve(0));
+                  // Not over a draft this tab is still offering from its
+                  // own slot; the old slot then waits for the next.
+                  const offered = recoverableRef.current;
+                  if (!restored || draftSlot < 0 || (offered && offered.slot === draftSlot)) return;
+                  await putDraft(restored, () => true, notes, [...draft.parts, ...(offered?.parts ?? [])]);
+                  await clearDraft(draft.slot, true);
+                  releaseMovedSlot(draft.slot);
+                })().catch(() => {
+                  // Kept where it was: offered again rather than lost.
+                });
+              }
               offerNextDraft(draft.slot);
             }}
           >
@@ -16975,10 +17029,13 @@ export function App() {
                 Duplicate
               </MenuItem>
               <hr />
+              {/* Greyed where there is nowhere to go, as the bar's are:
+                  live, they did nothing and said nothing. */}
               <MenuItem
                 icon="raise"
                 onClick={() => orderSelected(true)}
                 hint={hint("to-front")}
+                disabled={reorderCommands(1).length === 0}
               >
                 Bring to front
               </MenuItem>
@@ -16986,6 +17043,7 @@ export function App() {
                 icon="lower"
                 onClick={() => orderSelected(false)}
                 hint={hint("to-back")}
+                disabled={reorderCommands(-1).length === 0}
               >
                 Send to back
               </MenuItem>
@@ -17664,7 +17722,8 @@ export function App() {
               min={0}
               max={200}
               step={1}
-              value={Math.round(selectionFeather)}
+              // As it is, to a tenth: rounded, 2.5 read 3.
+              value={Math.round(selectionFeather * 10) / 10}
               title="How far the edge is softened over, in page pixels; Enter (or leaving the box) applies it"
               aria-label="Selection feather"
               // Applied when it has been typed, not at each keystroke:
@@ -20100,7 +20159,7 @@ export function App() {
                   <button
                     key={mode}
                     onClick={() => alignSelection(mode)}
-                    disabled={spread && alone}
+                    disabled={spread && selectionSet.length < (prefs.alignTo === "page" ? 2 : 3)}
                     title={title}
                     aria-label={label}
                   >
@@ -20573,9 +20632,12 @@ export function App() {
                   }
                   bins={histogram}
                   dpi={docDpi}
-                  onFrameSize={(w, h) =>
-                    selected !== null && resizeFrame(selected, w, h, 0, 0, false)
-                  }
+                  onFrameSize={(w, h) => {
+                    if (selected === null || !selectedKind || typeof selectedKind !== "object" || !("Artboard" in selectedKind)) return;
+                    const { width: fw, height: fh } = selectedKind.Artboard;
+                    const [dx, dy] = frameShift(selected, fw, fh, w, h);
+                    resizeFrame(selected, w, h, dx, dy, false);
+                  }}
                   onEdit={setKind}
                   onGestureEnd={endGesture}
                   onAutoLevels={autoLevels}
@@ -22988,7 +23050,7 @@ function FeatherDialog({
             type="range"
             min={0}
             max={100}
-            step={1}
+            step={0.5}
             value={Math.min(100, radius)}
             onChange={(e) => set(Number(e.target.value))}
             aria-label="Feather slider"
@@ -23000,7 +23062,8 @@ function FeatherDialog({
             min={0}
             max={200}
             step={1}
-            value={Math.round(radius)}
+            // To a tenth, as the region is softened: rounded, 2.5 read 3.
+            value={Math.round(radius * 10) / 10}
             onValue={set}
             onKeyDown={(e) => {
               if (e.key === "Enter") {

@@ -1878,11 +1878,13 @@ assert(
     modifiers: [MOD],
   });
   await page.waitForTimeout(200);
+  // Two have nothing between them to space unless spread over the page,
+  // so the two spacing buttons stay held back until a third is picked.
   assert(
     (await page
       .locator(".align-bar:not(.combine-bar) button:not([disabled])")
-      .count()) === 8,
-    "a multi-selection offers align and distribute",
+      .count()) === 6,
+    "a multi-selection offers align",
   );
   // Where the two paths' left edges are before and after.
   const leftEdge = async (nth) => {
@@ -7874,15 +7876,20 @@ assert(
     `the menu opened where the click was (${where.x},${where.y} against ${mx},${my})`,
   );
 
-  // Choosing an item does what it says: this one is under the other, and
-  // comes out over it.
+  // Choosing an item does what it says: this one was drawn last and is
+  // on top, so Bring to front has nothing to do and says so, greyed;
+  // Send to back takes it under the other.
+  assert(
+    await menu.locator(".menu-item", { hasText: "Bring to front" }).isDisabled(),
+    "Bring to front is greyed for the layer already on top",
+  );
   const rows = await page.locator(".panel ul li .layer-name").count();
-  await menu.locator("text=Bring to front").click();
+  await menu.locator("text=Send to back").click();
   await page.waitForTimeout(300);
   assert((await menu.count()) === 0, "choosing an item closes the menu");
   assert(
     (await page.locator(".panel ul li .layer-name").first().innerText()).includes(
-      "Rect 2",
+      "Rect 1",
     ),
     "and it did what it said",
   );

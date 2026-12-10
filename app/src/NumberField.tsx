@@ -158,9 +158,19 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
    * double-click on the slider — and the box shows it rather than what
    * was being typed. */
   const handed = useRef(value);
+  /** A number was just handed on, and the value coming back is the
+   * window's answer to it — rounded to whole pixels, or worked back into
+   * millimetres — not a change from outside: taken as one, it replaced
+   * what was being typed under the caret, "100" mm becoming "1.06" after
+   * its first digit, and Enter made the page four pixels wide. */
+  const answering = useRef(false);
   useEffect(() => {
     if (value !== handed.current) {
       handed.current = value;
+      if (answering.current) {
+        answering.current = false;
+        return;
+      }
       setDraft(null);
     }
   }, [value]);
@@ -171,7 +181,12 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
   latestKeyDown.current = onKeyDown;
   const give = (v: number) => {
     handed.current = v;
+    answering.current = true;
     onValue(v);
+    // Only the render this hands on brings the answer.
+    setTimeout(() => {
+      answering.current = false;
+    }, 0);
   };
   const shown = show ?? (Number.isFinite(value) ? String(Math.round(value * 1000) / 1000) : "");
   const fits = (v: number) => (min === undefined || v >= min) && (max === undefined || v <= max);

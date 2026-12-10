@@ -60,20 +60,23 @@ async function share(req) {
   } catch {
     cache = null;
   }
+  // Each share's files under a name of its own, which the page is told:
+  // a share whose page never took them was brought into the next one.
+  const share = `${Date.now()}`;
   let i = 0;
   for (const f of form.getAll("files")) {
     if (typeof f === "string") continue;
     try {
       if (!cache) throw new Error("no cache");
       await cache.put(
-        new URL(`./shared/${Date.now()}-${i++}`, self.registration.scope).href,
+        new URL(`./shared/${share}-${i++}`, self.registration.scope).href,
         new Response(f, { headers: { "Content-Type": f.type, "X-Name": encodeURIComponent(f.name) } }),
       );
     } catch {
       lost.push(f.name);
     }
   }
-  const to = new URL("./?shared=1", self.registration.scope);
+  const to = new URL(`./?shared=${share}`, self.registration.scope);
   if (lost.length > 0) to.searchParams.set("lost", lost.join("/"));
   return Response.redirect(to.href, 303);
 }

@@ -83,6 +83,8 @@ export async function takeShared(): Promise<{ files: File[]; lost: string[] }> {
   if (!url.searchParams.has("shared")) return { files: [], lost: [] };
   // What the worker could not keep, by name (the site's storage full).
   const lost = (url.searchParams.get("lost") ?? "").split("/").filter((n) => n.length > 0);
+  // Which share this page is for (an older worker said only "1").
+  const share = url.searchParams.get("shared") ?? "1";
   url.searchParams.delete("shared");
   url.searchParams.delete("lost");
   history.replaceState(null, "", url.href);
@@ -90,6 +92,17 @@ export async function takeShared(): Promise<{ files: File[]; lost: string[] }> {
   const cache = await caches.open(SHARED);
   const files: File[] = [];
   for (const req of await cache.keys()) {
+    // Only this share's files: a share whose page was closed before it
+    // took them was brought into the next, the picture placed twice.
+    // Those left over are let go once they are ten minutes old; younger
+    // ones may be another window's share on its way.
+    const key = new URL(req.url).pathname.split("/").pop() ?? "";
+    const made = Number(key.split("-")[0]);
+    const mine = share === "1" || key.startsWith(`${share}-`);
+    if (!mine) {
+      if (Number.isFinite(made) && Date.now() - made > 600_000) await cache.delete(req);
+      continue;
+    }
     const got = await cache.match(req);
     if (got) {
       const name = decodeURIComponent(got.headers.get("X-Name") ?? "shared");

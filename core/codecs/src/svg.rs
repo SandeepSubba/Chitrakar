@@ -1442,7 +1442,10 @@ fn write_node(
                         // is the same to all of them.
                         if set.rtl {
                             let spaces = set.text.bytes().filter(|b| *b == b' ').count() as f32;
-                            let middle = x + (set.width + set.gap * spaces) / 2.0;
+                            // A reader spaces out after the line's last
+                            // letter too, which the page does not: its
+                            // middle is half a tracking further on.
+                            let middle = x + (set.width + set.gap * spaces + track) / 2.0;
                             let _ = write!(
                                 out,
                                 r#"<tspan x="{middle:.2}" y="{y:.2}" text-anchor="middle">"#

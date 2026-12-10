@@ -3708,6 +3708,30 @@ impl Session {
                     .collect(),
             );
         }
+        // A line covers nothing to combine: said so, where a straight one
+        // was told the edges overlapped exactly, or that the shapes did not
+        // overlap though it crossed the other.
+        let area = |r: &[Vec<[f32; 2]>]| -> f32 {
+            r.iter()
+                .map(|ring| {
+                    let n = ring.len();
+                    (0..n)
+                        .map(|i| {
+                            let (p, q) = (ring[i], ring[(i + 1) % n]);
+                            p[0] * q[1] - q[0] * p[1]
+                        })
+                        .sum::<f32>()
+                        .abs()
+                        / 2.0
+                })
+                .sum()
+        };
+        if rings.iter().any(|r| area(r) < 1e-3) {
+            return Err(EngineError::BadCommand(
+                "a line covers nothing to combine — make its stroke a shape first (Stroke to shape)"
+                    .into(),
+            ));
+        }
         let mut acc = rings.remove(0);
         for next in rings {
             let crossing = |r: &[Vec<[f32; 2]>]| {
@@ -5583,7 +5607,12 @@ impl Session {
         dx: f32,
         dy: f32,
     ) -> Result<String, EngineError> {
-        let cmds = self.artboard_resize_cmds(id, width, height, dx, dy)?;
+        let mut cmds = self.artboard_resize_cmds(id, width, height, dx, dy)?;
+        // The comps that keep the frame and what it holds follow the places
+        // the resize gives them: pulled by its west edge, the frame's
+        // corner moved, and a comp shown after put it back where its
+        // corner had been, at its new width — a place it never had.
+        cmds.extend(self.comps_following(&Self::placed_anew(&cmds)));
         serde_json::to_string(&Command::Batch(cmds))
             .map_err(|e| EngineError::BadCommand(e.to_string()))
     }
@@ -6163,6 +6192,11 @@ impl Session {
         let Some(added) = self.anchored(id, x, y, within)? else {
             return Ok(0);
         };
+        if added.existing {
+            return Err(EngineError::BadCommand(
+                "there is an anchor there already".into(),
+            ));
+        }
         let at = added.at;
         self.replace_path(id, added.shape, added.widths, "Add anchor")?;
         Ok(at)
@@ -6273,21 +6307,26 @@ impl Session {
         // to a press just off a corner or past an end is that anchor —
         // there is nothing to add: put on top of it, a second anchor was
         // a line of no length, and a cut there made a layer of two.
+        // Said as that anchor, so a cut can be made at it.
         let at_end = |p: [f32; 2]| (m[0] - p[0]).hypot(m[1] - p[1]) < 1e-3;
         if at_end(a) || at_end(b) {
-            return Err(EngineError::BadCommand(
-                "there is an anchor there already".into(),
-            ));
+            return Ok(Some(Anchored {
+                shape: shape.clone(),
+                widths: None,
+                at: if at_end(a) { at } else { j },
+                existing: true,
+            }));
         }
         // How far along the segment the anchor is, for its width: on a
         // straight one, by its place along the line, which is how the
         // width runs there — the curve's own parameter eases in and out
         // along a straight line, and set by it a tapered line's width
         // moved under the new anchor.
-        let straight = hs[at][2..]
-            .iter()
-            .chain(&hs[j][..2])
-            .all(|v| v.abs() <= 1e-6);
+        // Only where the whole path has no handles: once any segment
+        // curves, every segment's width is read along the curve's own
+        // parameter (`flatten_widths`), and the split a curve has keeps
+        // that reading exactly.
+        let straight = hs.iter().all(|h| h.iter().all(|v| v.abs() <= 1e-6));
         let along = if straight {
             let span = (b[0] - a[0]).hypot(b[1] - a[1]);
             if span > 0.0 {
@@ -6342,6 +6381,7 @@ impl Session {
             },
             widths,
             at: at + 1,
+            existing: false,
         }))
     }
 
@@ -6818,6 +6858,11 @@ impl Session {
         let added = self
             .anchored(id, x, y, within)?
             .ok_or_else(|| EngineError::BadCommand("no outline near that point".into()))?;
+        // Pressed at a corner, the cut is made there: refused, a corner
+        // could not be cut by pressing at all.
+        if added.existing {
+            return self.split_path(id, added.at);
+        }
         let chitrakar_doc::VectorShape::Path {
             points,
             closed,
@@ -8165,8 +8210,17 @@ impl Session {
         }
         // Spaced out inside one turned frame, they are spaced along its own
         // sides: spread along the page's, the outer two went past the
-        // frame's edges and the row came out as a staircase.
-        let in_frame = spreading
+        // frame's edges and the row came out as a staircase. So too lined
+        // up with each other or with a key layer there: along the page's
+        // sides, a top edge lined up carried a layer out of the frame,
+        // where it was cut away. (Lined up with the frame itself goes its
+        // own way, `aligned_in_turned_frame`.)
+        let to_each_other = match to {
+            AlignTo::Selection => boxes.len() > 1,
+            AlignTo::Key(_) => true,
+            AlignTo::Page => false,
+        };
+        let in_frame = (spreading || to_each_other)
             .then(|| {
                 let (fid, fw, fh, placed) = self.turned_frame_of(boxes[0].0)?;
                 let same = boxes
@@ -15617,6 +15671,8 @@ struct Anchored {
     shape: chitrakar_doc::VectorShape,
     widths: Option<Vec<f32>>,
     at: usize,
+    /// The press was on an anchor already there, `at`: nothing added.
+    existing: bool,
 }
 
 /// How a copy differs from what it was made from.
@@ -18974,6 +19030,149 @@ mod tests {
         assert!(s.insert_anchor(id, 14.0, 60.0, 10.0).is_err());
         assert!(s.cut_path_at(id, 14.0, 60.0, 10.0).is_err());
         assert_eq!(anchors(&s), had, "nothing added on the first anchor");
+    }
+
+    /// An anchor added on a straight run of a tapered path that curves
+    /// elsewhere leaves it as drawn: its widths are read along every
+    /// segment's own curve there, and a split with no handles eased each
+    /// half on its own. And a press just off a corner cuts the path at
+    /// that corner, where it was refused.
+    #[test]
+    fn an_anchor_on_a_curving_tapered_path_changes_nothing() {
+        let mut s = Session::new(320, 240, chitrakar_color::ColorMode::Rgb);
+        let root = s.document().root();
+        let mut node = chitrakar_doc::Node::vector(
+            "mixed",
+            VectorShape::Path {
+                points: vec![[10.0, 120.0], [60.0, 40.0], [280.0, 200.0]],
+                closed: false,
+                smooth: false,
+                handles: vec![
+                    [0.0, 0.0, 0.0, -60.0],
+                    [-40.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 30.0,
+                widths: vec![0.5, 1.0, 0.05],
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: chitrakar_doc::StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                start_marker: chitrakar_doc::Marker::None,
+                end_marker: chitrakar_doc::Marker::None,
+                align: None,
+            });
+        }
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let before = chitrakar_render::render(s.document()).unwrap();
+        // A quarter of the way along the straight run.
+        s.insert_anchor(id, 115.0, 80.0, 2.0).unwrap();
+        let after = chitrakar_render::render(s.document()).unwrap();
+        let moved = before
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            // Past a sixteenth of the edge's shading, which a curve
+            // flattened at other points moves by.
+            .filter(|(p, q)| (p.a - q.a).abs() > 0.1)
+            .count();
+        assert!(moved < 10, "{moved} pixels moved under the new anchor");
+
+        // A closed square, pressed just off its corner: cut there.
+        let square = chitrakar_doc::Node::vector(
+            "square",
+            VectorShape::Path {
+                points: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]],
+                closed: true,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(square),
+        })
+        .unwrap();
+        let sq = s.document().children_of(root).unwrap()[1];
+        let made = s.cut_path_at(sq, 104.0, -3.0, 10.0).unwrap();
+        assert!(!made.is_empty(), "the corner is cut");
+        match &s.document().node(sq).unwrap().kind {
+            NodeKind::Vector {
+                shape: VectorShape::Path { closed, .. },
+                ..
+            } => assert!(!closed, "and the square opened there"),
+            _ => unreachable!(),
+        }
+    }
+
+    /// A frame pulled out by its west edge, with a comp keeping it, stays
+    /// where it was pulled to when the comp is shown: the pull moved the
+    /// frame's corner, and the comp put that corner back under the new
+    /// width — the frame at a place it never had.
+    #[test]
+    fn a_comp_follows_a_frame_pulled_by_its_west_edge() {
+        let mut s = Session::new(800, 400, chitrakar_color::ColorMode::Rgb);
+        let frame = s
+            .add_artboard("F", 150.0, 50.0, 300.0, 200.0, None)
+            .unwrap();
+        s.keep_comp("A").unwrap();
+        let resize = s.artboard_resize(frame, 400.0, 200.0, -100.0, 0.0).unwrap();
+        s.apply_json(&resize).unwrap();
+        let pulled = s.document().node(frame).unwrap().transform;
+        assert_eq!(pulled.e, 50.0, "the corner moved with the west edge");
+        assert!(s.comp_showing("A"), "still the comp showing");
+        s.apply_comp("A").unwrap();
+        assert_eq!(s.document().node(frame).unwrap().transform, pulled);
+    }
+
+    /// A straight line combined with a shape is refused for what it is —
+    /// a line covering nothing — not as edges overlapping exactly, or as
+    /// shapes that do not overlap though the line crossed the other.
+    #[test]
+    fn a_line_is_refused_a_combine_for_what_it_is() {
+        let mut s = Session::new(300, 200, chitrakar_color::ColorMode::Rgb);
+        let rect = add_rect(&mut s, "r", 200.0, 100.0);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(chitrakar_doc::Node::vector(
+                "line",
+                VectorShape::Path {
+                    points: vec![[0.0, 50.0], [250.0, 50.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            )),
+        })
+        .unwrap();
+        let line = s.document().children_of(root).unwrap()[1];
+        for op in ["union", "subtract", "intersect"] {
+            let err = s.boolean_nodes(&[rect, line], op).unwrap_err().to_string();
+            assert!(err.contains("a line covers nothing"), "{op}: {err}");
+        }
     }
 
     /// A path edited while a comp keeps it — an anchor taken off, the path
@@ -36356,6 +36555,36 @@ mod tests {
                 .all(|id| (s.document().node(*id).unwrap().transform.f - 45.0).abs() < 1e-2),
             "still in a row"
         );
+        // Lined up with each other, and with a key, along the frame's own
+        // sides: along the page's, a top edge lined up carried a layer
+        // out of the frame, where it was cut away.
+        s.apply(Command::SetTransform {
+            id: row[1],
+            transform: Transform::translation(80.0, 70.0),
+        })
+        .unwrap();
+        s.align_nodes_to(&row, "top", AlignTo::Selection).unwrap();
+        for id in &row {
+            let t = s.document().node(*id).unwrap().transform;
+            assert!(
+                (t.f - 45.0).abs() < 1e-2,
+                "tops in a row in the frame: {t:?}"
+            );
+        }
+        s.apply(Command::SetTransform {
+            id: row[2],
+            transform: Transform::translation(120.0, 10.0),
+        })
+        .unwrap();
+        s.align_nodes_to(&row, "left", AlignTo::Key(row[2]))
+            .unwrap();
+        for id in &row {
+            let t = s.document().node(*id).unwrap().transform;
+            assert!(
+                (t.e - 120.0).abs() < 1e-2,
+                "lefts at the key's in the frame: {t:?}"
+            );
+        }
     }
 
     /// Text set in a face neither the machine nor the file has is said

@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-fourth: a restored draft let go of before this tab kept
+     it, a share's file brought into the next share, an anchor moving a
+     curving path's taper, Alt refused a cut at a corner, Align leaving a
+     turned frame, a layer not catching its frame's edges, a frame's
+     corner put back by a comp, a typed size moving a stroked shape, the
+     Resize page box rewritten under the caret.
      The eighty-third: a point put twice losing its corner, a path edited
      under a comp moving when the comp was shown, a tapered line's taper
      moved by a new anchor, tracking pushing accents off their letters, a
@@ -13235,6 +13241,63 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-fourth audit (December 2026).** Its check of round 83: an
+  anchor added on a straight run of a tapered path that curved elsewhere
+  moved the taper along the run, since such a path's widths are read
+  along every segment's curve (the curve's own split, unless the whole
+  path is straight); a point put twice after a curve still lost its
+  corner, and a square end or an arrow on a doubled curved end went
+  askew, as a curve of no length flattens a hair off its anchor (points
+  on top of one another are laid as one, and an arrow reads past them to
+  the curve's handle); the scissors refused a press at a corner (cut
+  there); a frame pulled by its west edge was put back by a comp to its
+  old corner at its new width (comps follow a frame's resize); tracked
+  right-to-left text sat half a tracking off in an SVG (placed by the
+  middle a reader finds). Limits: a ring that is all one point draws a
+  dot where a reader may not, and back; tracked Arabic is spaced where a
+  browser leaves it joined; a soft edge's reach past a surface is held to
+  five hundred pixels.
+  Its editing pass, arranging and transforming: a width or height typed
+  for a shape with a centred or outside stroke moved its X and Y, the box
+  shown taking in the stroke and the stretch made about the outline's
+  corner (made about the box's own); inside a turned frame, lined up with
+  each other or a key layer, layers were lined up along the page's sides
+  and carried out of the frame, where they were cut away (along the
+  frame's own); a layer dragged in a frame caught nothing of the frame's
+  edges or middle (a frame's box does not move with what it holds, and is
+  caught); spacing evenly offered nothing beside grouped neighbours, the
+  group's own box taking a member's place (left out); a size typed for a
+  flipped or half-turned frame moved it by what it grew (its box keeps
+  its corner); a straight line combined with a shape was said to overlap
+  exactly, or not at all (a line covers nothing, and is said to). Limits:
+  a corner handle dragged on a stroked shape sizes its outline, not the
+  box round its stroke; the angle box reads a layer's own angle, not the
+  one seen on the page; a flipped frame exports unflipped.
+  Its files pass, drafts, tabs and offline: a closed tab's draft restored
+  in another was let go of at once, its pictures listed by no draft until
+  this tab's was written a breath later, so another tab's draft swept them
+  and a crash or a close in that time lost the whole document (this tab's
+  draft is written first, then the old one let go); a share whose page
+  was closed before it took its files was brought into the next share,
+  the picture placed twice (each share's files are its own); a tab that
+  found every draft place taken said the editor was open in eight other
+  tabs, where four can hold them all with the drafts they offer (said for
+  what it is). Limits: after a reload, a tab can take another closed
+  tab's first place and offer its work as "your last session"; a restore
+  that fails to open holds its draft until the next visit; a crafted
+  file's picture ids are trusted.
+  Its interface pass, menus and dialogs: the Resize page box in
+  millimetres or inches was rewritten under the caret, the window's own
+  rounding of each keystroke taken for a change from outside, and Enter
+  made the page four pixels wide (a number box keeps what is typed
+  through the window's answer to it); the Feather window and the bar's
+  feather box showed a half rounded (to a tenth, the slider in halves);
+  the canvas's menu offered Bring to front and Send to back where there
+  was nowhere to go, Space evenly was live with two picked, and Trim
+  empty edges did nothing silently where no edge was empty (greyed, and
+  said). Limits: Find and replace rewrites locked text; Straighten takes
+  60 as 45 and does nothing with -60; the long edge is held to 16384 for
+  every format; View › Grid lists three sizes.
   **An eighty-third audit (December 2026).** Its check of round 82:
   Levels laid light above white back on whatever the output, so with
   the output turned round the brightest light came back white, and past
