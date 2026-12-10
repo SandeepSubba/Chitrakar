@@ -7983,6 +7983,34 @@ fn direction(a: [f32; 2], b: [f32; 2]) -> Option<[f32; 2]> {
     (len > 1e-9).then(|| [dx / len, dy / len])
 }
 
+/// Which way a ring runs at point `i`, looking `step` (1 or -1) along it
+/// past any points lying on top of it: a point put twice is no length of
+/// line, and read as one its corner had no direction — a Miter or a Bevel
+/// lost there entirely, a square cap turned to run along x — where a
+/// reader of the same path in a file looks past it and draws them.
+fn heading(ring: &StrokeRing, i: usize, step: isize) -> Option<[f32; 2]> {
+    let n = ring.points.len() as isize;
+    let v = ring.points[i];
+    let mut j = i as isize;
+    for _ in 1..n {
+        j += step;
+        if ring.closed {
+            j = j.rem_euclid(n);
+        } else if j < 0 || j >= n {
+            return None;
+        }
+        let w = ring.points[j as usize];
+        if let Some(d) = if step > 0 {
+            direction(v, w)
+        } else {
+            direction(w, v)
+        } {
+            return Some(d);
+        }
+    }
+    None
+}
+
 /// How little a line has to bend at a point, as the cosine of the turn,
 /// for a round join there to be filled as a miter: fifteen degrees.
 const SLIGHT_TURN: f32 = 0.965_925_8;
@@ -7998,15 +8026,15 @@ fn join_piece(
     join: chitrakar_doc::StrokeJoin,
     out: &mut Vec<StrokePiece>,
 ) {
-    let (n, v, h) = (ring.points.len(), ring.points[i], ring.half[i]);
+    let (v, h) = (ring.points[i], ring.half[i]);
     if h <= 0.0 {
         return;
     }
-    let (Some(d1), Some(d2)) = (
-        direction(ring.points[(i + n - 1) % n], v),
-        direction(v, ring.points[(i + 1) % n]),
-    ) else {
-        if join == chitrakar_doc::StrokeJoin::Round {
+    let (back, on) = (heading(ring, i, -1), heading(ring, i, 1));
+    let (Some(d1), Some(d2)) = (back, on) else {
+        // Line on one side only is an end, put twice, and its cap closes
+        // it; a ring that is all one point is a dot.
+        if back.is_none() && on.is_none() && join == chitrakar_doc::StrokeJoin::Round {
             out.push(StrokePiece::Disc { at: v, r: h });
         }
         return;
@@ -8084,7 +8112,13 @@ fn cap_piece(
         chitrakar_doc::StrokeCap::Square => {
             // A line of no length runs along x, as SVG says of one: its
             // square ends were not drawn at all.
-            let d = direction(ring.points[inward], v).unwrap_or(if end < inward {
+            // Read past any points on top of the end, as a corner is.
+            let d = if end < inward {
+                heading(ring, end, 1).map(|d| [-d[0], -d[1]])
+            } else {
+                heading(ring, end, -1)
+            }
+            .unwrap_or(if end < inward {
                 [-1.0, 0.0]
             } else {
                 [1.0, 0.0]
@@ -10665,16 +10699,33 @@ impl<'a> MaskRef<'a> {
         // Held to a thousand or so, as the margins round an export are: a
         // feather past reason reached past any page, and the plane did too.
         let pad = blur::plane_reach(sigma).saturating_add(1).min(1024);
-        let shifted = Transform::translation(pad as f32, pad as f32).compose(parent);
+        // How far past the surface's edges, held to half a thousand: the
+        // band a soft edge crossing one draws from lies mostly that near,
+        // and past the whole reach on every side a wash of a page with a
+        // margin of its own already worked out seventeen million pixels.
+        let past = pad.min(512);
+        let shifted = Transform::translation(past as f32, past as f32).compose(parent);
+        let x0 = clip.x0.saturating_add(past).saturating_sub(pad);
+        let y0 = clip.y0.saturating_add(past).saturating_sub(pad);
         let wide = ClipRect {
-            x0: clip.x0,
-            y0: clip.y0,
-            x1: clip.x1.saturating_add(2 * pad),
-            y1: clip.y1.saturating_add(2 * pad),
+            x0,
+            y0,
+            x1: (clip
+                .x1
+                .saturating_add(pad)
+                .min(surface.0.saturating_add(past))
+                + past)
+                .max(x0),
+            y1: (clip
+                .y1
+                .saturating_add(pad)
+                .min(surface.1.saturating_add(past))
+                + past)
+                .max(y0),
         };
         let wide_surface = (
-            surface.0.saturating_add(2 * pad),
-            surface.1.saturating_add(2 * pad),
+            surface.0.saturating_add(2 * past),
+            surface.1.saturating_add(2 * past),
         );
         let softened_wide = if let MaskKind::Painted { strokes } = &m.kind {
             // Turned inside out before it is softened, as every other kind
@@ -10738,9 +10789,9 @@ impl<'a> MaskRef<'a> {
             (grown.x1.saturating_sub(grown.x0) * grown.y1.saturating_sub(grown.y0)) as usize,
         );
         for y in grown.y0..grown.y1 {
-            // In the moved space, row y is row y + pad.
-            let row = (y + pad - wide.y0) as usize;
-            let from = row * ww + (grown.x0 + pad - wide.x0) as usize;
+            // In the moved space, row y is row y + past.
+            let row = (y + past - wide.y0) as usize;
+            let from = row * ww + (grown.x0 + past - wide.x0) as usize;
             let to = from + grown.x1.saturating_sub(grown.x0) as usize;
             match softened_wide.cover.get(from..to) {
                 Some(part) => cover.extend_from_slice(part),
@@ -15586,10 +15637,14 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             // shows: what is past input white is output white, the ceiling
             // it is said to be — left to run on, input 0.8 and output 0.6
             // took 255 to 189. Light above white itself is no part of that
-            // range and is laid back on as it was, so levels at their
-            // neutral setting are no levels at all, above white too.
+            // range: where output white is white it is laid back on as it
+            // was, so levels at their neutral setting are no levels at
+            // all, above white too; below it, output white is a ceiling
+            // over that light as well, and a turned-round output stays
+            // turned round (laid on, the brightest came back white).
+            let open = *out_white >= 1.0 && out_white >= out_black;
             let f = |v: f32| {
-                let over = (v - 1.0).hi(0.0);
+                let over = if open { (v - 1.0).hi(0.0) } else { 0.0 };
                 let v = ((v.min(1.0) - in_black) / span).hi(0.0).min(1.0);
                 let v = if exponent == 1.0 { v } else { power.of(v) };
                 (out_black + v * (out_white - out_black)).hi(0.0) + over
@@ -28399,6 +28454,89 @@ mod tests {
         assert!(page.get(52, 32).a > 0.9, "a line of no length");
     }
 
+    /// A point put twice is no length of line: the corner at it keeps its
+    /// miter or bevel, a closed path ending where it began keeps that
+    /// corner, and a square end on a doubled point runs along the line —
+    /// drawn as the same path without the double, as a reader of the file
+    /// draws it. The corner was lost and the end turned upright.
+    #[test]
+    fn a_point_put_twice_is_drawn_as_once() {
+        let draw = |points: Vec<[f32; 2]>, closed: bool, join, cap| {
+            let mut doc = Document::new(240, 200, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = Node::vector(
+                "Line",
+                VectorShape::Path {
+                    points,
+                    closed,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 20.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap,
+                    join,
+                    start_marker: Marker::None,
+                    end_marker: Marker::None,
+                    align: None,
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        let differ = |a: &Surface, b: &Surface| {
+            a.pixels
+                .iter()
+                .zip(&b.pixels)
+                .filter(|(p, q)| (p.a - q.a).abs() > 0.02)
+                .count()
+        };
+        use chitrakar_doc::StrokeJoin::{Bevel, Miter, Round};
+        let (a, b, c) = ([40.0, 50.0], [160.0, 50.0], [160.0, 150.0]);
+        for join in [Miter, Bevel, Round] {
+            for cap in [StrokeCap::Butt, StrokeCap::Square, StrokeCap::Round] {
+                for closed in [false, true] {
+                    let once = draw(vec![a, b, c], closed, join, cap);
+                    let twice = draw(vec![a, b, b, c], closed, join, cap);
+                    assert_eq!(
+                        differ(&once, &twice),
+                        0,
+                        "{join:?} {cap:?} closed {closed}: a doubled corner"
+                    );
+                    let ends = draw(vec![a, a, b, c, c], closed, join, cap);
+                    assert_eq!(
+                        differ(&once, &ends),
+                        0,
+                        "{join:?} {cap:?} closed {closed}: doubled ends"
+                    );
+                }
+                let back = draw(vec![a, b, c, a], true, join, cap);
+                let once = draw(vec![a, b, c], true, join, cap);
+                assert_eq!(
+                    differ(&once, &back),
+                    0,
+                    "{join:?} {cap:?}: closed where it began"
+                );
+            }
+        }
+        // Non-vacuity: the miter's tip past the corner is ink.
+        let once = draw(vec![a, b, c], false, Miter, StrokeCap::Butt);
+        assert!(once.get(168, 42).a > 0.9, "the miter's tip");
+    }
+
     /// A dashed line with square ends reaches as far as a dash's end does:
     /// a dash ending at a sharp corner squares off past the corner along
     /// its own piece, past the band the box had been made of.
@@ -34252,6 +34390,70 @@ mod tests {
             px[0] == px[1] && px[1] == px[2],
             "desaturated to grey, got {px:?}"
         );
+    }
+
+    /// Light above white under Levels with output white below white, or
+    /// the output turned round: output white is still the ceiling, and
+    /// the turned-round output stays turned round. Laid back on top, the
+    /// brightest light came back white past either.
+    #[test]
+    fn levels_hold_light_above_white_under_their_output() {
+        let grey = AuthoredColor::Srgb {
+            r: 0.5371,
+            g: 0.5371,
+            b: 0.5371,
+            a: 1.0,
+        };
+        let mut doc = Document::new(2, 2, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: filled_rect("r", 2.0, 2.0, grey),
+        })
+        .unwrap();
+        // Three stops: a quarter to twice white.
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::adjustment(
+                "lift",
+                Adjustment::Exposure { stops: 3.0 },
+            )),
+        })
+        .unwrap();
+        let level = |doc: &mut Document, out_black: f32, out_white: f32| {
+            let at = doc.children_of(root).unwrap().len();
+            if at > 2 {
+                let id = doc.children_of(root).unwrap()[2];
+                doc.apply(Command::RemoveNode { id }).unwrap();
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: Box::new(Node::adjustment(
+                    "levels",
+                    Adjustment::Levels {
+                        in_black: 0.0,
+                        in_white: 1.0,
+                        gamma: 1.0,
+                        out_black,
+                        out_white,
+                    },
+                )),
+            })
+            .unwrap();
+            render(doc).unwrap().get(0, 0).r
+        };
+        let neutral = level(&mut doc, 0.0, 1.0);
+        assert!(
+            (neutral - 2.0).abs() < 0.02,
+            "neutral passes it ({neutral})"
+        );
+        let capped = level(&mut doc, 0.0, 0.6);
+        assert!((capped - 0.6).abs() < 0.01, "a ceiling holds it ({capped})");
+        let turned = level(&mut doc, 1.0, 0.0);
+        assert!(turned < 1e-3, "turned round, it is black ({turned})");
     }
 
     #[test]

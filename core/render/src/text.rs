@@ -1846,17 +1846,24 @@ fn shape_piece(
     // narrower than the same text anywhere else, an SVG of it included.
     let out = shaped(fonts, face, piece, spec.letter_spacing == 0.0, rtl, breaks);
     glyphs.reserve(out.len());
-    for g in out.iter() {
+    for (i, g) in out.iter().enumerate() {
+        // Tracking, and a thickened glyph's extra width, come once a
+        // letter as it is read — after the last glyph of its cluster — not
+        // after every glyph: a face that sets "é" as an e and an accent
+        // put the spacing between them, and the accent drifted off its
+        // letter by exactly the tracking, a matra off its consonant too.
+        let ends = out.get(i + 1).is_none_or(|n| n.cluster != g.cluster);
+        let extra = if ends { heavier } else { 0.0 };
         glyphs.push(Shaped {
             id: ab_glyph::GlyphId(g.glyph as u16),
             x: *pen + g.x_offset as f32 * unit,
             y: -(g.y_offset as f32) * unit,
-            advance: g.x_advance as f32 * unit + heavier,
+            advance: g.x_advance as f32 * unit + extra,
             cluster: from + g.cluster as usize,
             run,
             marker: false,
         });
-        *pen += g.x_advance as f32 * unit + heavier + track;
+        *pen += g.x_advance as f32 * unit + extra + if ends { track } else { 0.0 };
     }
 }
 
@@ -4551,6 +4558,27 @@ mod tests {
             assert!(
                 w <= 200.0 + 0.01 || !line.contains(' '),
                 "{line:?} is {w} wide, past the 200 it wraps at"
+            );
+        }
+    }
+
+    /// Tracking comes once a letter, not once a glyph: an "x" with a
+    /// combining tilde, which the shipped face sets as two glyphs, is as
+    /// wide tracked as the bare "x", and a synthesized bold widens it as
+    /// much. The tilde was pushed off its letter by the tracking.
+    #[test]
+    fn tracking_comes_once_a_letter() {
+        for bold in [false, true] {
+            let width = |text: &str| {
+                let mut s = spec(text, 36.0);
+                s.letter_spacing = 0.5;
+                s.bold = bold;
+                line_width(text, 0, &s, 1.0)
+            };
+            let (bare, marked) = (width("xxxx"), width("x\u{303}x\u{303}x\u{303}x\u{303}"));
+            assert!(
+                (bare - marked).abs() < 0.5,
+                "bold {bold}: four x's set {bare} wide, four x\u{303}'s {marked}"
             );
         }
     }

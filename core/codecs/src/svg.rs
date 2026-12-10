@@ -145,7 +145,13 @@ fn carried_faces(doc: &Document) -> String {
         let _ = write!(
             css,
             r#"@font-face{{font-family:"{}";{}{}src:url(data:font/{kind};base64,{}) format("{}")}}"#,
-            family.replace('\\', "\\\\").replace('"', "\\\""),
+            // A line break or a tab in the name is a space, as a reader
+            // reads it in the text's own attribute: kept, it ended the
+            // CSS string, and every face after it was lost.
+            family
+                .replace(|c: char| c.is_control(), " ")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\""),
             if bold { "font-weight:bold;" } else { "" },
             if italic { "font-style:italic;" } else { "" },
             base64(bytes),
@@ -2979,6 +2985,30 @@ mod tests {
         );
         let plain = export_svg(&Document::new(100, 60, ColorMode::Rgb)).unwrap();
         assert!(!plain.contains("@font-face"), "and none without text");
+    }
+
+    /// A face whose name holds a line break is named with a space in its
+    /// rule, as a reader reads the name where the text asks for it: kept,
+    /// the break ended the rule's string, and every face after it was lost.
+    #[test]
+    fn a_line_break_in_a_faces_name_keeps_the_rules_whole() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        chitrakar_render::text::register_font("Brand\nNew", SERIF.to_vec()).unwrap();
+        let mut doc = Document::new(100, 60, ColorMode::Rgb);
+        let root = doc.root();
+        let mut spec = chitrakar_doc::TextSpec::new("Hello", 12.0, RED);
+        spec.font = "Brand\nNew".into();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text("t", spec)),
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        let at = svg.find("@font-face").expect("a face is carried");
+        let rule = &svg[at..at + svg[at..].find('}').unwrap()];
+        assert!(!rule.contains('\n'), "{rule:.60}");
+        assert!(rule.contains("Brand New"), "{rule:.60}");
     }
 
     /// A run in a face of other proportions says its own em: the same

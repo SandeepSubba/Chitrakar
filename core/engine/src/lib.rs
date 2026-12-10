@@ -797,8 +797,14 @@ impl Watermark {
 /// picture going out.
 const OUTPUT_SHARPEN_SIGMA: f32 = 0.7;
 
-/// A region, the box its picture covers, and the picture's grey bytes.
-type RegionPicture = (chitrakar_doc::Mask, (u32, u32, u32, u32), Vec<u8>);
+/// A region, the page it was drawn on, the box its picture covers, and
+/// the picture's grey bytes.
+type RegionPicture = (
+    chitrakar_doc::Mask,
+    (u32, u32),
+    (u32, u32, u32, u32),
+    Vec<u8>,
+);
 
 pub struct Session {
     doc: Document,
@@ -2413,6 +2419,51 @@ impl Session {
         changed.then_some(comps)
     }
 
+    /// The comps carried through paths rewritten in place: each `(from,
+    /// to)` a layer whose anchors were moved to a new origin, and the
+    /// layers and places it now is. A comp keeps a layer's whole place, so
+    /// the shift a path edit folds into the transform is folded into the
+    /// comp's too: left as it was, a comp shown after an anchor was
+    /// dragged put the path back by the anchor's move.
+    fn comps_following(&self, moves: &[(NodeId, Vec<(NodeId, Transform)>)]) -> Option<Command> {
+        let mut comps = self.doc.comps().to_vec();
+        let mut changed = false;
+        for (from, to) in moves {
+            let Ok(node) = self.doc.node(*from) else {
+                continue;
+            };
+            let to: Vec<(NodeId, Transform, f32)> =
+                to.iter().map(|(id, t)| (*id, *t, node.opacity)).collect();
+            if let Some(c) =
+                Self::comps_carried_onto(&comps, (node.transform, node.opacity), *from, &to)
+            {
+                comps = c;
+                changed = true;
+            }
+        }
+        changed.then_some(Command::SetComps { comps })
+    }
+
+    /// The comps as they follow a path layer the app gives a new origin
+    /// while one of its anchors is dragged (`transform`, its place with
+    /// the anchors moved to their corner): a command to lay on with the
+    /// drag's own, or nothing where no comp keeps the layer.
+    pub fn comps_following_path(&self, id: NodeId, transform: Transform) -> Option<Command> {
+        self.comps_following(&[(id, vec![(id, transform)])])
+    }
+
+    /// Each layer a list of commands places anew, as [`Self::comps_following`]
+    /// takes it: for a path edit's commands, where every place set is a
+    /// path's new origin.
+    fn placed_anew(cmds: &[Command]) -> Vec<(NodeId, Vec<(NodeId, Transform)>)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Command::SetTransform { id, transform } => Some((*id, vec![(*id, *transform)])),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The blend a layer is drawn with. A live copy left at Normal draws
     /// with its original's blend, so that is the blend a picture of it
     /// keeps (merged, or written into a PSD) — unless a copy on the way
@@ -3686,6 +3737,11 @@ impl Session {
                 match op {
                     chitrakar_render::boolean::BoolOp::Intersect => {
                         "nothing would be left — these shapes do not overlap"
+                    }
+                    // Exclude takes nothing away: what is left of it is
+                    // where the shapes do not lie over one another.
+                    chitrakar_render::boolean::BoolOp::Exclude => {
+                        "nothing would be left — these shapes lie exactly over one another"
                     }
                     _ => "nothing would be left — what is taken away covers it all",
                 }
@@ -6213,15 +6269,52 @@ impl Session {
         let m = mix(p012, p123);
         let off = |from: [f32; 2], to: [f32; 2]| [to[0] - from[0], to[1] - from[1]];
 
+        // On an anchor already there — the nearest point of the outline
+        // to a press just off a corner or past an end is that anchor —
+        // there is nothing to add: put on top of it, a second anchor was
+        // a line of no length, and a cut there made a layer of two.
+        let at_end = |p: [f32; 2]| (m[0] - p[0]).hypot(m[1] - p[1]) < 1e-3;
+        if at_end(a) || at_end(b) {
+            return Err(EngineError::BadCommand(
+                "there is an anchor there already".into(),
+            ));
+        }
+        // How far along the segment the anchor is, for its width: on a
+        // straight one, by its place along the line, which is how the
+        // width runs there — the curve's own parameter eases in and out
+        // along a straight line, and set by it a tapered line's width
+        // moved under the new anchor.
+        let straight = hs[at][2..]
+            .iter()
+            .chain(&hs[j][..2])
+            .all(|v| v.abs() <= 1e-6);
+        let along = if straight {
+            let span = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if span > 0.0 {
+                (m[0] - a[0]).hypot(m[1] - a[1]) / span
+            } else {
+                t
+            }
+        } else {
+            t
+        };
         let mut points = points.clone();
-        hs[at] = [hs[at][0], hs[at][1], off(a, p01)[0], off(a, p01)[1]];
-        hs[j] = [off(b, p23)[0], off(b, p23)[1], hs[j][2], hs[j][3]];
-        let fresh = [
-            off(m, p012)[0],
-            off(m, p012)[1],
-            off(m, p123)[0],
-            off(m, p123)[1],
-        ];
+        // A straight segment stays two straight ones, its new anchor with
+        // no handles: given the handles a curve's split has, the path
+        // became a curved one, and every straight segment's taper was
+        // read again along the curve's eased parameter.
+        let fresh = if straight {
+            [0.0; 4]
+        } else {
+            hs[at] = [hs[at][0], hs[at][1], off(a, p01)[0], off(a, p01)[1]];
+            hs[j] = [off(b, p23)[0], off(b, p23)[1], hs[j][2], hs[j][3]];
+            [
+                off(m, p012)[0],
+                off(m, p012)[1],
+                off(m, p123)[0],
+                off(m, p123)[1],
+            ]
+        };
         points.insert(at + 1, m);
         hs.insert(at + 1, fresh);
         // The new anchor takes the width the line already had where it
@@ -6234,7 +6327,7 @@ impl Session {
             } if s.widths.len() == points.len() - 1 => {
                 let mut w = s.widths.clone();
                 let (a, b) = (w[at], w[j]);
-                w.insert(at + 1, a + (b - a) * t);
+                w.insert(at + 1, a + (b - a) * along);
                 Some(w)
             }
             _ => None,
@@ -6417,16 +6510,15 @@ impl Session {
         label: &str,
     ) -> Result<(), EngineError> {
         let (kind, transform) = self.path_rewritten(id, shape, widths)?;
-        self.apply_labeled(
-            Command::Batch(vec![
-                Command::SetKind {
-                    id,
-                    kind: Box::new(kind),
-                },
-                Command::SetTransform { id, transform },
-            ]),
-            Some(label.to_string()),
-        )
+        let mut cmds = vec![
+            Command::SetKind {
+                id,
+                kind: Box::new(kind),
+            },
+            Command::SetTransform { id, transform },
+        ];
+        cmds.extend(self.comps_following(&[(id, vec![(id, transform)])]));
+        self.apply_labeled(Command::Batch(cmds), Some(label.to_string()))
     }
 
     /// A layer's kind and transform with its path replaced: the anchors
@@ -6704,6 +6796,7 @@ impl Session {
             .filter(|c| matches!(c, Command::SetKind { .. }))
             .count();
         if count > 0 {
+            cmds.extend(self.comps_following(&Self::placed_anew(&cmds)));
             self.apply_labeled(Command::Batch(cmds), Some("Round the corners".into()))?;
         }
         Ok(count)
@@ -6786,17 +6879,15 @@ impl Session {
             let pts = order.iter().map(|&k| points[k]).collect();
             let widths = widths.map(|w| order.iter().map(|&k| w[k]).collect());
             let (kind, transform) = self.path_rewritten(id, path(pts, hs), widths)?;
-            return Ok((
-                vec![
-                    Command::SetKind {
-                        id,
-                        kind: Box::new(kind),
-                    },
-                    Command::SetTransform { id, transform },
-                ],
-                vec![id],
-                "Open the path",
-            ));
+            let mut cmds = vec![
+                Command::SetKind {
+                    id,
+                    kind: Box::new(kind),
+                },
+                Command::SetTransform { id, transform },
+            ];
+            cmds.extend(self.comps_following(&[(id, vec![(id, transform)])]));
+            return Ok((cmds, vec![id], "Open the path"));
         }
         if index == 0 || index + 1 >= n {
             return Err(EngineError::BadCommand(
@@ -6833,22 +6924,23 @@ impl Session {
         second.kind = second_kind;
         second.transform = second_transform;
         let new_id = self.doc.peek_next_id();
-        Ok((
-            vec![
-                Command::SetKind {
-                    id,
-                    kind: Box::new(kind),
-                },
-                Command::SetTransform { id, transform },
-                Command::AddNode {
-                    parent,
-                    index: at + 1,
-                    node: Box::new(second),
-                },
-            ],
-            vec![id, new_id],
-            "Cut the path",
-        ))
+        let mut cmds = vec![
+            Command::SetKind {
+                id,
+                kind: Box::new(kind),
+            },
+            Command::SetTransform { id, transform },
+            Command::AddNode {
+                parent,
+                index: at + 1,
+                node: Box::new(second),
+            },
+        ];
+        // Both pieces where a comp had the path: the second was in none.
+        cmds.extend(
+            self.comps_following(&[(id, vec![(id, transform), (new_id, second_transform)])]),
+        );
+        Ok((cmds, vec![id, new_id], "Cut the path"))
     }
 
     /// Join two open paths into one, at the two ends nearest each other:
@@ -7032,17 +7124,16 @@ impl Session {
                 None => chitrakar_doc::Marker::None,
             };
         }
-        self.apply_labeled(
-            Command::Batch(vec![
-                Command::SetKind {
-                    id: a,
-                    kind: Box::new(kind),
-                },
-                Command::SetTransform { id: a, transform },
-                Command::RemoveNode { id: b },
-            ]),
-            Some("Join the paths".into()),
-        )?;
+        let mut cmds = vec![
+            Command::SetKind {
+                id: a,
+                kind: Box::new(kind),
+            },
+            Command::SetTransform { id: a, transform },
+        ];
+        cmds.extend(self.comps_following(&[(a, vec![(a, transform)])]));
+        cmds.push(Command::RemoveNode { id: b });
+        self.apply_labeled(Command::Batch(cmds), Some("Join the paths".into()))?;
         Ok(a)
     }
 
@@ -10277,95 +10368,68 @@ impl Session {
             invert: false,
             feather: 0.0,
         };
-        if let Some((was, (x0, y0, w, h), rgba)) = &self.region_picture {
-            if was == region {
+        if let Some((was, page, (x0, y0, w, h), rgba)) = &self.region_picture {
+            // Kept for the page it was drawn on as well as the region: a
+            // page grown since (a crop undone, a canvas made larger) has
+            // room the kept picture never covered.
+            if was == region && *page == (pw, ph) {
                 let (x0, y0, w, h, rgba) = (*x0, *y0, *w, *h, rgba.clone());
                 let resource_id = self.doc.add_resource(w, h, rgba);
                 return Some(picture(x0, y0, w, h, resource_id));
             }
         }
         // A picture reads nothing outside its box, so its box has to hold
-        // all the region covers. The strokes that paint bound it where
-        // nothing round them is covered; where the page's corners past
-        // them are (a brushed region starts showing everything, and one
-        // rubbed out by erasers covers all but them), the whole page.
-        let mut reach = [0.0, 0.0, pw as f32, ph as f32];
-        if let chitrakar_doc::MaskKind::Painted { strokes } = &region.kind {
-            if !region.invert {
-                let pad = region.feather.max(0.0) * 3.0 + 2.0;
-                let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-                for s in strokes.iter().filter(|s| !s.erase) {
-                    if let Some([x0, y0, x1, y1]) = s.bounds() {
-                        b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
-                    }
-                }
-                if b[0] <= b[2] {
-                    let boxed = [
-                        (b[0] - pad).max(0.0),
-                        (b[1] - pad).max(0.0),
-                        (b[2] + pad).min(pw as f32),
-                        (b[3] + pad).min(ph as f32),
-                    ];
-                    let outside_covered = [(0, 0), (pw - 1, 0), (0, ph - 1), (pw - 1, ph - 1)]
-                        .iter()
-                        .filter(|&&(x, y)| {
-                            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
-                            x < boxed[0] || y < boxed[1] || x > boxed[2] || y > boxed[3]
-                        })
-                        .any(|&(x, y)| {
-                            let clip = chitrakar_render::ClipRect {
-                                x0: x,
-                                y0: y,
-                                x1: x + 1,
-                                y1: y + 1,
-                            };
-                            chitrakar_render::mask_plane_over(
-                                &self.doc,
-                                region,
-                                Transform::default(),
-                                clip,
-                                (pw, ph),
-                            )
-                            .first()
-                            .is_some_and(|c| *c > 1e-4)
-                        });
-                    if !outside_covered {
-                        reach = boxed;
-                    }
-                }
-            }
-        }
-        let (x0, y0) = (reach[0].floor() as u32, reach[1].floor() as u32);
-        let (x1, y1) = (
-            (reach[2].ceil().max(0.0) as u32).min(pw),
-            (reach[3].ceil().max(0.0) as u32).min(ph),
-        );
-        if x1 <= x0 || y1 <= y0 {
+        // all the region covers. Drawn over the whole page and cut to
+        // where it covers anything: a brushed region starts showing
+        // everything, so its strokes do not bound it — guessed from them
+        // and the page's corners, one rubbed out at the corners alone
+        // stood for its brush strokes only.
+        if pw == 0 || ph == 0 {
             return None;
         }
-        let (w, h) = (x1 - x0, y1 - y0);
-        let clip = chitrakar_render::ClipRect { x0, y0, x1, y1 };
+        let whole = chitrakar_render::ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: pw,
+            y1: ph,
+        };
         let plane = chitrakar_render::mask_plane_over(
             &self.doc,
             region,
             Transform::default(),
-            clip,
+            whole,
             (pw, ph),
         );
-        if plane.len() != (w as usize) * (h as usize) {
+        if plane.len() != (pw as usize) * (ph as usize) {
             return None;
         }
+        let (mut x0, mut y0, mut x1, mut y1) = (pw, ph, 0, 0);
+        for (i, c) in plane.iter().enumerate() {
+            if *c > 0.0 {
+                let (x, y) = ((i % pw as usize) as u32, (i / pw as usize) as u32);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+        // Covering nothing, a pixel of nothing stands for it.
+        if x1 <= x0 || y1 <= y0 {
+            (x0, y0, x1, y1) = (0, 0, 1, 1);
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
         // Encoded as a picture mask is read back — its grey as shown, taken
         // to light — so the coverage comes back as it went: written as it
         // was, a soft edge came back a quarter off.
-        let rgba: Vec<u8> = plane
-            .iter()
-            .flat_map(|c| {
+        let mut rgba: Vec<u8> = Vec::with_capacity((w * h * 4) as usize);
+        for y in y0..y1 {
+            let row = (y * pw) as usize;
+            for c in &plane[row + x0 as usize..row + x1 as usize] {
                 let v = chitrakar_color::linear_to_srgb8(c.clamp(0.0, 1.0));
-                [v, v, v, 255]
-            })
-            .collect();
-        self.region_picture = Some((region.clone(), (x0, y0, w, h), rgba.clone()));
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        self.region_picture = Some((region.clone(), (pw, ph), (x0, y0, w, h), rgba.clone()));
         let resource_id = self.doc.add_resource(w, h, rgba);
         Some(picture(x0, y0, w, h, resource_id))
     }
@@ -10558,33 +10622,27 @@ impl Session {
             ((w as f32 * scale).ceil() as u32).max(1),
             ((h as f32 * scale).ceil() as u32).max(1),
         );
-        // With room past each side for the region's softness, as the page
-        // and its exports soften it, then cut back: worked out over the
-        // page alone, a region drawn past its edge was softened as if it
-        // ended there, and the wash said wholly picked where the mask and
-        // the export said three quarters.
-        let past = ((region.feather.max(0.0) * scale * 3.0).ceil() as u32 + 2).min(1024);
-        let (pw, ph) = (w + 2 * past, h + 2 * past);
+        // Softened past the page's edges as the page and its exports
+        // soften it (`mask_plane_over` reaches past the surface it is
+        // given): worked out over the page alone, a region drawn past its
+        // edge was softened as if it ended there, and the wash said wholly
+        // picked where the mask and the export said three quarters. Room
+        // of its own on top of that worked the margin out twice.
         let clip = chitrakar_render::ClipRect {
             x0: 0,
             y0: 0,
-            x1: pw,
-            y1: ph,
+            x1: w,
+            y1: h,
         };
         let seen = Transform {
             a: scale,
             b: 0.0,
             c: 0.0,
             d: scale,
-            e: past as f32,
-            f: past as f32,
+            e: 0.0,
+            f: 0.0,
         };
-        let wide = chitrakar_render::mask_plane_over(&self.doc, region, seen, clip, (pw, ph));
-        let mut cover = Vec::with_capacity((w * h) as usize);
-        for row in 0..h {
-            let at = ((row + past) * pw + past) as usize;
-            cover.extend_from_slice(&wide[at..at + w as usize]);
-        }
+        let cover = chitrakar_render::mask_plane_over(&self.doc, region, seen, clip, (w, h));
         let mut rgba8 = Vec::with_capacity(cover.len() * 4);
         for c in &cover {
             // Straight bytes rather than premultiplied: a PNG carries a
@@ -15393,10 +15451,7 @@ impl Session {
             let faces: Vec<&(String, Vec<u8>)> = opened
                 .fonts
                 .iter()
-                .filter(|(name, _)| {
-                    of_family(name, family)
-                        && families.iter().find(|f| of_family(name, f)) == Some(family)
-                })
+                .filter(|(name, _)| of_family(name, family))
                 .collect();
             if !faces.iter().any(|(name, bytes)| differs(name, bytes)) {
                 continue;
@@ -15420,9 +15475,22 @@ impl Session {
             renamed.push((family.clone(), to));
         }
         for (name, bytes) in std::mem::take(&mut opened.fonts) {
-            let name = families
-                .iter()
-                .find(|f| of_family(&name, f))
+            // A cut of a family renamed is that family's cut under its new
+            // name as well, even where text names the cut as a family of
+            // its own ("FreeSerif Bold" picked by name): counted only
+            // under the longest family naming it, the Bold of a "FreeSerif"
+            // kept as "FreeSerif 2" stayed behind, and its bold text was
+            // drawn thickened from the upright.
+            let longest = families.iter().find(|f| of_family(&name, f));
+            for (from, to) in &renamed {
+                if of_family(&name, from) && Some(from) != longest {
+                    let cut = format!("{to}{}", &name[from.len()..]);
+                    if !has_font(&cut) || !differs(&cut, &bytes) {
+                        let _ = register_font(&cut, bytes.clone());
+                    }
+                }
+            }
+            let name = longest
                 .and_then(|f| renamed.iter().find(|(from, _)| from == f))
                 .map_or(name.clone(), |(from, to)| {
                     format!("{to}{}", &name[from.len()..])
@@ -18836,6 +18904,135 @@ mod tests {
         assert_eq!(held.document().node(rect).unwrap().transform.e, 0.0);
         // And the session itself still shows the drag.
         assert_eq!(s.document().node(rect).unwrap().transform.e, 90.0);
+    }
+
+    /// An anchor added to a tapered straight line leaves the line as it
+    /// was drawn, and a press whose nearest point of the outline is an
+    /// anchor already there adds nothing. The first made the path curved
+    /// and moved its taper along the whole line; the second put a second
+    /// anchor on the first, a line of no length that lost its corner.
+    #[test]
+    fn an_anchor_on_a_tapered_line_changes_nothing() {
+        let mut s = Session::new(300, 120, chitrakar_color::ColorMode::Rgb);
+        let root = s.document().root();
+        let mut node = chitrakar_doc::Node::vector(
+            "taper",
+            VectorShape::Path {
+                points: vec![[20.0, 60.0], [160.0, 60.0], [280.0, 20.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 30.0,
+                widths: vec![0.1, 1.0, 0.3],
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: chitrakar_doc::StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                start_marker: chitrakar_doc::Marker::None,
+                end_marker: chitrakar_doc::Marker::None,
+                align: None,
+            });
+        }
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let before = chitrakar_render::render(s.document()).unwrap();
+        s.insert_anchor(id, 48.0, 60.0, 2.0).unwrap();
+        let after = chitrakar_render::render(s.document()).unwrap();
+        let moved = before
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            .filter(|(p, q)| (p.a - q.a).abs() > 1.0 / 255.0)
+            .count();
+        assert!(moved < 10, "{moved} pixels moved under the new anchor");
+        // Just past the line's start, the nearest point is its first anchor.
+        let anchors = |s: &Session| match &s.document().node(id).unwrap().kind {
+            NodeKind::Vector {
+                shape: VectorShape::Path { points, .. },
+                ..
+            } => points.len(),
+            _ => unreachable!(),
+        };
+        let had = anchors(&s);
+        assert!(s.insert_anchor(id, 14.0, 60.0, 10.0).is_err());
+        assert!(s.cut_path_at(id, 14.0, 60.0, 10.0).is_err());
+        assert_eq!(anchors(&s), had, "nothing added on the first anchor");
+    }
+
+    /// A path edited while a comp keeps it — an anchor taken off, the path
+    /// cut, an anchor dragged by the app — stays where it is drawn when
+    /// the comp is shown, and the comp is still the one showing. The edit
+    /// moved the anchors to a new corner and the comp kept the old place,
+    /// so showing it put the path back by the anchors' move.
+    #[test]
+    fn a_comp_follows_a_path_edited_under_it() {
+        let mut s = Session::new(400, 300, chitrakar_color::ColorMode::Rgb);
+        let root = s.document().root();
+        let node = chitrakar_doc::Node::vector(
+            "tri",
+            VectorShape::Path {
+                points: vec![[0.0, 0.0], [300.0, 70.0], [250.0, 250.0], [40.0, 200.0]],
+                closed: true,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        s.apply(Command::SetTransform {
+            id,
+            transform: Transform::translation(50.0, 20.0),
+        })
+        .unwrap();
+        s.keep_comp("Poster").unwrap();
+        // The corner anchor off: the path's corner moves.
+        s.remove_anchor(id, 0).unwrap();
+        assert!(s.comp_showing("Poster"), "still the comp showing");
+        let drawn = chitrakar_render::render(s.document()).unwrap();
+        s.apply_comp("Poster").unwrap();
+        let shown = chitrakar_render::render(s.document()).unwrap();
+        assert_eq!(drawn.pixels, shown.pixels, "shown, the path stays put");
+        // An anchor dragged in the app: its own new place, with the comps
+        // following it, laid on as one.
+        let t = s.document().node(id).unwrap().transform;
+        let placed = Transform {
+            e: t.e - 30.0,
+            f: t.f + 10.0,
+            ..t
+        };
+        let follow = s.comps_following_path(id, placed).expect("a comp keeps it");
+        s.apply(Command::Batch(vec![
+            Command::SetTransform {
+                id,
+                transform: placed,
+            },
+            follow,
+        ]))
+        .unwrap();
+        assert!(s.comp_showing("Poster"), "and after the app's drag");
     }
 
     /// A press exactly on a curve, between the points it is sampled at,
@@ -31331,6 +31528,84 @@ mod tests {
         assert!(worst < 0.03, "B is A's mask turned round, off by {worst}");
     }
 
+    /// A brush confined to a layer's mask picked out paints wherever that
+    /// mask shows: one rubbed out at the page's corners alone covers the
+    /// page's edges between them, and a page grown after the region was
+    /// first drawn as a picture is covered in its new part. Boxed to the
+    /// brush strokes, the first painted only round them; kept for the
+    /// region alone, the second painted nothing past the old page.
+    #[test]
+    fn a_brush_inside_a_picked_mask_paints_wherever_it_shows() {
+        let ink = |r: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let (w, h) = (200u32, 120u32);
+        let mut s = Session::new(w, h, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", w as f32, h as f32);
+        s.ensure_painted_mask(a).unwrap();
+        s.pick_region(
+            VectorShape::Rect {
+                width: w as f32,
+                height: h as f32,
+                radius: 0.0,
+            },
+            Transform::default(),
+            "replace",
+        )
+        .unwrap();
+        for (x, y) in [
+            (0.0, 0.0),
+            (w as f32, 0.0),
+            (0.0, h as f32),
+            (w as f32, h as f32),
+        ] {
+            s.paint_begin(a, x, y, 15.0, ink(0.0), 0.0, true, true)
+                .unwrap();
+            assert!(s.commit_preview());
+        }
+        s.paint_begin(a, 90.0, 60.0, 10.0, ink(0.0), 0.0, false, true)
+            .unwrap();
+        s.paint_extend(110.0, 60.0, 10.0).unwrap();
+        assert!(s.commit_preview());
+        s.pick_none().unwrap();
+        s.pick_layer_mask(a, "replace").unwrap();
+        s.apply(Command::SetVisible {
+            id: a,
+            visible: false,
+        })
+        .unwrap();
+        let p = s.add_paint_layer("P").unwrap();
+        let line = |s: &mut Session, y: f32, x0: f32, x1: f32| {
+            s.paint_begin(p, x0, y, 6.0, ink(1.0), 0.0, false, false)
+                .unwrap();
+            s.paint_extend(x1, y, 6.0).unwrap();
+            assert!(s.commit_preview());
+        };
+        line(&mut s, 60.0, 0.0, w as f32);
+        let page = chitrakar_render::render(s.document()).unwrap();
+        for x in [5u32, 40, 100, 160, 195] {
+            assert!(s.selection_covers(x as f32 + 0.5, 60.5));
+            assert!(
+                page.get(x, 60).a > 0.9,
+                "the brush paints at {x}, where the region shows"
+            );
+        }
+        assert!(page.get(3, 3).a < 0.1, "and not where it was rubbed out");
+        // The page grown to the right: the region covers the new part, and
+        // so does the brush.
+        s.resize_canvas(2 * w, h, 0.0, 0.0).unwrap();
+        assert!(s.selection_covers(w as f32 + 55.5, 100.5));
+        line(&mut s, 100.0, w as f32 + 50.0, w as f32 + 60.0);
+        let page = chitrakar_render::render(s.document()).unwrap();
+        assert!(
+            page.get(w + 55, 100).a > 0.9,
+            "the brush paints in the page's new part"
+        );
+    }
+
     /// A layer's mask picked out and hidden on another, back and forth,
     /// stays the size it was: each round nested the last mask inside the
     /// next, and the document and its drawing doubled every round.
@@ -39338,6 +39613,52 @@ mod tests {
         );
         let again = chitrakar_codecs::load_chitra_with_fonts(&session.save().unwrap()).unwrap();
         assert_eq!(again.fonts.len(), 2, "both faces go back into the file");
+    }
+
+    /// A file whose family is renamed on opening, because a face here
+    /// already holds its name, brings its Bold cut under the new name too
+    /// — even where other text names that cut as a family of its own. The
+    /// cut was left behind under the old name, and the family's bold text
+    /// was drawn thickened from the upright, and saved that way.
+    #[test]
+    fn a_renamed_familys_bold_goes_with_it() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        Session::register_font("Cut Brand", MONO.to_vec()).unwrap();
+        let mut doc = chitrakar_doc::Document::new(64, 64, ColorMode::Rgb);
+        let root = doc.root();
+        for (i, face) in ["Cut Brand", "Cut Brand Bold"].iter().enumerate() {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: Box::new(text_in(face)),
+            })
+            .unwrap();
+        }
+        let bytes = chitrakar_codecs::save_chitra_with_fonts(
+            &doc,
+            &[("Cut Brand", SERIF), ("Cut Brand Bold", OBLIQUE)],
+        )
+        .unwrap();
+        let session = Session::load(&bytes).unwrap();
+        assert_eq!(
+            chitrakar_render::text::font_bytes("Cut Brand 2"),
+            Some(SERIF),
+            "{:?}",
+            session.import_notes()
+        );
+        assert_eq!(
+            chitrakar_render::text::font_bytes("Cut Brand 2 Bold"),
+            Some(OBLIQUE),
+            "the Bold goes with its family"
+        );
+        assert_eq!(
+            chitrakar_render::text::font_bytes("Cut Brand Bold"),
+            Some(OBLIQUE),
+            "and stays for the text that names it"
+        );
     }
 
     /// A file carrying a face that is not one opens, and says its text is

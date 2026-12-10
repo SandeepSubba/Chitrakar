@@ -1197,8 +1197,21 @@ if (typeof document !== "undefined") {
   // The middle button on the page pans it. On Linux the same press pastes
   // the primary selection where the focus is — into the box or the text
   // being typed, or as an SVG placed on the page — so a pan edited the
-  // document. A paste that comes of a middle press on the page is let go.
+  // document. A paste that comes of a middle press on the page is let go —
+  // where a middle press pastes at all, and never one the keys asked for:
+  // a Ctrl+V pressed just after a pan was swallowed, and the chord fell
+  // back on pasting the editor's own last copy instead.
+  const middlePastes = /Linux|X11|CrOS/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
   let middleAt = -1e9;
+  let keysAt = -1e9;
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      const k = e.key.toLowerCase();
+      if (((e.ctrlKey || e.metaKey) && k === "v") || (e.shiftKey && k === "insert")) keysAt = performance.now();
+    },
+    true,
+  );
   const onPage = (t: EventTarget | null) => {
     const host = document.getElementById("engine-canvas")?.parentElement;
     return !!host && t instanceof Node && host.contains(t);
@@ -1215,7 +1228,8 @@ if (typeof document !== "undefined") {
   window.addEventListener(
     "paste",
     (e) => {
-      if (performance.now() - middleAt < 800) {
+      const now = performance.now();
+      if (middlePastes && now - middleAt < 800 && now - keysAt > 1000) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -3864,10 +3878,15 @@ export function App() {
   // first away left the rest highlighted on the page and in the list,
   // the arrows and Delete acting on them, and the panel empty and its
   // buttons greyed as if nothing were picked.
+  // And the first one is not among the rest as well: Select all, a band,
+  // Similar layers and the knife put it in both, so a Ctrl-click on its
+  // row made it first again rather than letting it go, and Delete took it.
   useEffect(() => {
     if (selected === null && multiSel.length > 0) {
       setSelected(multiSel[0]);
       setMultiSel((m) => m.slice(1));
+    } else if (selected !== null && multiSel.includes(selected)) {
+      setMultiSel((m) => m.filter((id) => id !== selected));
     }
   }, [selected, multiSel]);
   /** The region being dragged out, while it is being dragged. Only the
@@ -4222,6 +4241,7 @@ export function App() {
       setDocumentSize(width, height);
       setCmyk(useCmyk);
       setSelected(null);
+      setMultiSel([]);
       setHasIcc(false);
       setProofing(false);
       setGamutWarn(false);
@@ -11810,7 +11830,12 @@ export function App() {
   ];
 
   const groupSelection = () => {
-    if (!session || selectionSet.length === 0 || !groupable) return;
+    if (!session || selectionSet.length === 0) return;
+    // Said, as the panel's greyed button says it: Ctrl+G did nothing.
+    if (!groupable) {
+      alert("Group: layers in different groups cannot be grouped together.");
+      return;
+    }
     try {
       // Numbered after the groups this document has, not a count kept
       // across documents (and of tries that failed).
@@ -12008,6 +12033,14 @@ export function App() {
     const subpaths = (path.subpaths ?? []).map((ring) =>
       ring.map((p) => [p[0] - minX, p[1] - minY] as [number, number]),
     );
+    const placed = {
+      ...t0,
+      e: t0.e + minX * t0.a + minY * t0.c,
+      f: t0.f + minX * t0.b + minY * t0.d,
+    };
+    // The comps that keep this layer follow its new origin: left as they
+    // were, showing one after the drag put the path back by its move.
+    const comps = session.comps_following_path(selected, JSON.stringify(placed));
     preview({
       Batch: [
         {
@@ -12023,16 +12056,8 @@ export function App() {
             },
           },
         },
-        {
-          SetTransform: {
-            id: selected,
-            transform: {
-              ...t0,
-              e: t0.e + minX * t0.a + minY * t0.c,
-              f: t0.f + minX * t0.b + minY * t0.d,
-            },
-          },
-        },
+        { SetTransform: { id: selected, transform: placed } },
+        ...(comps ? [JSON.parse(comps) as Command] : []),
       ],
     });
   };
@@ -13143,10 +13168,14 @@ export function App() {
         ? (JSON.parse(session.kind_json(selected)) as NodeKind)
         : null;
     if (kind && typeof kind === "object" && "Artboard" in kind) {
+      // Tied, the other side follows, as it does for any other layer:
+      // the chain said so, and a frame kept its height.
+      const { width: fw, height: fh } = kind.Artboard;
+      const tied = keepRatio && fw > 0 && fh > 0;
       resizeFrame(
         selected,
-        field === "w" ? value : kind.Artboard.width,
-        field === "h" ? value : kind.Artboard.height,
+        field === "w" ? value : tied ? (fw * value) / fh : fw,
+        field === "h" ? value : tied ? (fh * value) / fw : fh,
         0,
         0,
         false,
@@ -13991,7 +14020,12 @@ export function App() {
       setSession(s);
       setDocumentSize(s.width, s.height);
       setCmyk(s.cmyk);
+      // Nothing of the last document stays picked or half renamed: kept,
+      // its other picks lit the new document's layers of the same ids,
+      // and Delete or Enter acted on a layer nobody had picked there.
       setSelected(null);
+      setMultiSel([]);
+      setRenaming(null);
       setHasIcc(s.has_cmyk_profile);
       setProofing(false);
       setGamutWarn(false);
@@ -16219,6 +16253,9 @@ export function App() {
       clip: !clippable,
       "send-backward": reorderCommands(-1).length === 0,
       "send-back": reorderCommands(-1).length === 0,
+      "bring-forward": reorderCommands(1).length === 0,
+      "bring-front": reorderCommands(1).length === 0,
+      group: selectionSet.length === 0 || !groupable,
       "align-distribute-h": selectionSet.length < 2,
       "align-distribute-v": selectionSet.length < 2,
       "square-corners": !selCorners?.moved,
@@ -20478,11 +20515,12 @@ export function App() {
                   // Layers picked together that blend differently say so:
                   // shown as the first one's mode, choosing that mode
                   // changed nothing, and the others kept theirs.
-                  value={
-                    new Set(selectionSet.filter(blends).map((id) => layerAt(id)?.blend)).size > 1
-                      ? ""
-                      : selectedLayer.blend
-                  }
+                  // And the mode shown is theirs: an adjustment leading
+                  // showed its own Normal over two layers on Multiply.
+                  value={(() => {
+                    const modes = new Set(selectionSet.filter(blends).map((id) => layerAt(id)?.blend));
+                    return modes.size > 1 ? "" : (modes.values().next().value ?? selectedLayer.blend);
+                  })()}
                   onChange={(e) => {
                     if (e.target.value) setBlendOfSelection(e.target.value as BlendMode);
                   }}
@@ -20835,7 +20873,8 @@ export function App() {
                     }}
                   />
                   <span className="num">
-                    {Math.round(selectedMask.feather ?? 0)}
+                    {/* To the half the slider steps by: rounded, 2.5 read 3. */}
+                    {+(selectedMask.feather ?? 0).toFixed(1)}
                   </span>
                 </label>
               )}

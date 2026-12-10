@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-third: a point put twice losing its corner, a path edited
+     under a comp moving when the comp was shown, a tapered line's taper
+     moved by a new anchor, tracking pushing accents off their letters, a
+     renamed font family leaving its Bold behind, another document's
+     picks carried into one just opened, Levels' light above white past
+     a lowered or turned-round output.
      The eighty-second: a feathered mask hard where its softening met a
      surface's edge (Merge, the PSD, the PDF's pictures), Levels running
      past output white, a pan with the middle button pasting into the
@@ -13229,6 +13235,70 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-third audit (December 2026).** Its check of round 82:
+  Levels laid light above white back on whatever the output, so with
+  the output turned round the brightest light came back white, and past
+  a lowered output white it ran over the ceiling (laid back on only where
+  output white is white; on the GPU as well); a region's picture was kept
+  for the region alone, so after a crop was undone or the canvas grown a
+  brush confined to it painted nothing in the page's new part (kept for
+  the page too); a brushed region rubbed out at the page's corners alone
+  was boxed to its brush strokes, and a brush confined to it painted only
+  round them (drawn over the whole page once and cut to what it covers);
+  the middle button's paste guard swallowed a Ctrl+V pressed just after
+  a pan, and the chord pasted the editor's own last copy instead (a paste
+  the keys asked for is let through, and the guard stands only where a
+  middle press pastes); the wash over what is not picked worked a soft
+  region's margin past the page out twice, its own room and the
+  softening's on top, and a region softened past reason took seconds to
+  wash (the softening's alone, which reaches past a surface's edges up
+  to five hundred pixels). Limit: a feathered mask's softening is worked
+  out past the view's edges as well, which is what keeps its band right
+  at the window's edge, and a pan costs about twice what it did at a
+  feather of two hundred.
+  Its editing pass, paths and the Pen: a point put twice — which the Node
+  tool made by adding an anchor where the nearest point of the outline
+  was an anchor already, a press just off a corner or past an end — was
+  a line of no length, and the corner there lost its miter or bevel and a
+  square end turned upright (a corner and an end are read past points on
+  top of them, and an anchor is not added on one); editing a path's
+  anchors moved its origin into its place, which a comp keeps whole, so
+  showing the comp put the path back by the anchors' move (the comps
+  that keep it follow, cuts and joins included, the second piece of a
+  cut in them too); an anchor added to a straight tapered line made the
+  path a curved one and moved its taper along the whole line (a straight
+  segment stays two, the width taken by the place along the line);
+  Exclude said what is taken away covers it all. Limits: a 0.01-pixel
+  stroke made a shape is refused as covering nothing.
+  Its files pass, text and fonts: a family renamed on opening, because a
+  face here held its name, left its Bold behind where other text named
+  the Bold as a family of its own, and its bold text was drawn thickened
+  from the upright and saved that way (a cut goes with its family under
+  the new name as well); tracking and a thickened bold's extra width came
+  after every glyph, so an accent a face sets apart from its letter, or
+  a matra, drifted off by the tracking (once a letter); a line break in a
+  face's name ended the SVG's CSS string and lost every face after it.
+  Limits: a colour (COLR) face draws nothing, and its text is said to
+  have no letters to outline; Chrome's PDF viewer copies a line of mixed
+  sizes a character a line and splits Devanagari; the SVG reader reads
+  only the faces an SVG carries; a collection is offered by its first
+  face under its file's name.
+  Its interface pass, the layers and properties panels: opening a
+  document kept the last one's other picks and a rename in progress,
+  which lit and acted on the new document's layers of the same ids
+  (cleared on opening, and on New); Select all, a band, Similar layers
+  and the knife put the first picked among the rest as well, so a
+  Ctrl-click on its row did not let it go and Delete took it (the first
+  is never among the rest); Blend showed an adjustment's own Normal when
+  one led a pick of layers on Multiply; Group, Bring to front and Bring
+  forward were live where they had nothing to do, and Ctrl+G across
+  groups did nothing without a word; a frame ignored the tied
+  proportions; a mask's feather read rounded. Limits: dragging one of
+  several picked rows moves only it; a layer dropped between a clipped
+  layer and its base becomes the base; typing into a locked layer's
+  fields is dropped without a word; the Angle and Skew arrows step a
+  tenth and ignore Shift; the opacity slider over thousands of picked
+  layers is slow.
   **An eighty-second audit (December 2026).** Its check of round 81: a
   region drawn as a picture of its coverage (`region_as_picture`) was
   boxed to the strokes that brush, though a brushed region starts showing

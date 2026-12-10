@@ -5986,6 +5986,19 @@ assert(
     (await page.locator(".panel ul li").count()) === 2,
     "while Ctrl+V pastes what is in hand",
   );
+  // A Ctrl+V pressed straight after a pan is the keys' own paste, not the
+  // middle button's: it was swallowed, and a box took nothing.
+  await page.evaluate(() => navigator.clipboard.writeText("150"));
+  await page.mouse.move(...at(250, 150));
+  await page.mouse.down({ button: "middle" });
+  await page.mouse.move(...at(240, 150), { steps: 2 });
+  await page.mouse.up({ button: "middle" });
+  const zoomBox = page.locator('input[aria-label="Zoom"]');
+  await zoomBox.click({ clickCount: 3 });
+  await page.keyboard.press("Control+v");
+  const typed = await zoomBox.inputValue();
+  await page.keyboard.press("Escape");
+  assert(typed === "150", `a Ctrl+V just after a pan pastes into the box (${typed})`);
 }
 
 // 9. CMYK doc smoke: new doc, draw, still renders.
@@ -12110,11 +12123,15 @@ assert(
     after[0] === moving[1] && after[1] === moving[0],
     `both came to the front, in the order they were in (${before} -> ${after})`,
   );
-  // Asked again with them already there, nothing is recorded: the undo
-  // below is the move itself rather than a move to where they already
-  // were.
-  await menuClick("Layer", "Bring to front");
-  await page.waitForTimeout(300);
+  // Asked again with them already there, there is nothing to do, and
+  // the row says so — greyed, as Send to back is at the bottom — so the
+  // undo below is the move itself rather than a move to where they
+  // already were.
+  const again = await menuItem("Layer", "Bring to front");
+  assert(await again.isDisabled(), "with them at the front, Bring to front is greyed");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
   assert(

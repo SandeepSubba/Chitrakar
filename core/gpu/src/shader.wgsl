@@ -1042,7 +1042,8 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
             let e = 1.0 / max(p.w, 0.05);
             // Held to the input range at both ends over what a screen
             // shows, light above white laid back on, as `apply_adjustment`.
-            let over = max(c - vec3f(1.0), vec3f(0.0));
+            // Only where output white is white: below it, a ceiling.
+            let over = select(vec3f(0.0), max(c - vec3f(1.0), vec3f(0.0)), q.y >= 1.0 && q.y >= q.x);
             let v = pow(clamp((min(c, vec3f(1.0)) - vec3f(p.y)) / span, vec3f(0.0), vec3f(1.0)), vec3f(e));
             return max(vec3f(q.x) + v * (q.y - q.x), vec3f(0.0)) + over;
         }
