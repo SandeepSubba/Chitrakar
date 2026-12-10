@@ -2517,7 +2517,25 @@ impl Mask {
     /// the page as the page's own map says (`Transform::length_correction`).
     pub fn carried_between(&self, m: Transform, from: Transform, to: Transform) -> Mask {
         let mut out = self.carried_through(m);
-        out.feather *= Transform::length_correction(m, from, to);
+        // All the way down: the regions a brushed mask's strokes are held
+        // to are softened in the same space, and corrected at the top
+        // alone, a mask carried into a stretched group had its strokes'
+        // regions four times as soft, and Delete there smeared the rest
+        // of the layer.
+        fn soften(mask: &mut Mask, k: f32) {
+            mask.feather *= k;
+            if let MaskKind::Painted { strokes } = &mut mask.kind {
+                for stroke in strokes {
+                    if let Some(held) = &mut stroke.clip {
+                        soften(held, k);
+                    }
+                }
+            }
+        }
+        let k = Transform::length_correction(m, from, to);
+        if k != 1.0 {
+            soften(&mut out, k);
+        }
         out
     }
 

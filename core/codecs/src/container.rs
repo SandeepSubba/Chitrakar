@@ -512,6 +512,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     // than being grounds to refuse the file.
     doc.settle_next_id();
     doc.drop_lists_off_the_tree();
+    doc.give_holders_lists();
     // Layers are named to the page by number, and the page's numbers are
     // exact only to two to the fifty-third: past it a layer opened and
     // could not be picked, and at the very top the count wrapped round
@@ -557,10 +558,21 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
             height: doc.meta.height,
         });
     }
+    // Only the originals a layer develops from, and no more of them all
+    // together than a shoot's worth: three hundred listed that nothing
+    // used, a few kilobytes each packed and sixteen megabytes each read,
+    // took the engine's memory with them, and the document already open
+    // could not be exported after.
+    let used = doc.in_use();
+    const ORIGINALS_MOST: u64 = 2 << 30;
+    let mut read_so_far: u64 = 0;
     for (written, name) in &entries {
         let Some(id) = name.strip_prefix(ORIGINALS) else {
             continue;
         };
+        if !used.originals.contains(id) {
+            continue;
+        }
         // One that cannot be read is left out, as a picture's is: the
         // layer keeps its development and says its raw file is missing.
         // A flipped bit in a 40-megabyte raw refused the whole document.
@@ -578,6 +590,9 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         if bombed(&entry) {
             continue;
         }
+        if read_so_far + entry.size() > ORIGINALS_MOST {
+            continue;
+        }
         if entry
             .take(ORIGINAL_MOST + 1)
             .read_to_end(&mut bytes)
@@ -586,6 +601,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         {
             continue;
         }
+        read_so_far += bytes.len() as u64;
         // Kept only when they are the bytes the manifest names: a file
         // that has been tampered with is not developed from.
         doc.restore_original_bytes(id, bytes);
@@ -1264,6 +1280,77 @@ mod tests {
             .expect_err("a file nested past the limit is refused")
             .to_string();
         assert!(said.contains("nested more than"), "and says why: {said}");
+    }
+
+    /// A file whose page or group names no list of what it holds opens,
+    /// and a layer can be added to it: the first one added stopped the
+    /// engine. One whose page is a shape is refused for what it is: it
+    /// opened blank, its layers gone, and nothing could be drawn on it.
+    #[test]
+    fn a_files_holders_without_lists_open_and_take_layers() {
+        let mut doc = Document::new(16, 16, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::group("g")),
+        })
+        .unwrap();
+        let bytes = save_chitra(&doc).unwrap();
+        let rewrite = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut zip = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+            let mut manifest = String::new();
+            zip.by_name(MANIFEST_PATH)
+                .unwrap()
+                .read_to_string(&mut manifest)
+                .unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+            edit(&mut value);
+            let mut out = Vec::new();
+            {
+                let mut w = ZipWriter::new(Cursor::new(&mut out));
+                w.start_file(MANIFEST_PATH, SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(value.to_string().as_bytes()).unwrap();
+                w.finish().unwrap();
+            }
+            out
+        };
+        let listless = rewrite(&|v| {
+            let children = v["document"]["children"].as_object_mut().unwrap();
+            let group = children
+                .iter()
+                .find(|(k, _)| k.as_str() != "0")
+                .map(|(k, _)| k.clone())
+                .unwrap();
+            children.remove(&group);
+        });
+        let mut opened = load_chitra(&listless).expect("opens");
+        let group = opened.children_of(opened.root()).unwrap()[0];
+        opened
+            .apply(Command::AddNode {
+                parent: group,
+                index: 0,
+                node: Box::new(Node::group("inside")),
+            })
+            .expect("and a layer goes into the group");
+        let page_a_shape = rewrite(&|v| {
+            let root = v["document"]["root"].to_string();
+            let shape = serde_json::to_value(Node::vector(
+                "s",
+                chitrakar_doc::VectorShape::Rect {
+                    width: 1.0,
+                    height: 1.0,
+                    radius: 0.0,
+                },
+            ))
+            .unwrap();
+            v["document"]["nodes"][root.as_str()] = shape;
+        });
+        assert!(
+            load_chitra(&page_a_shape).is_err(),
+            "a page that is a shape"
+        );
     }
 
     /// A file whose id counter is behind the ids in it opens, and the next

@@ -545,6 +545,20 @@ impl TextLook {
     /// are its own and stay.
     pub fn give(&self, spec: &mut TextSpec) {
         spec.font = self.font.clone();
+        // A superscript or a subscript is a share of its block's size, and
+        // goes with it, as the Size slider takes it: left at its old size,
+        // one pasted onto a block made twice as big was a third of the
+        // text, and taken off it came back at the old size.
+        if spec.size > 0.0 && self.size > 0.0 && self.size != spec.size {
+            let k = self.size / spec.size;
+            for run in &mut spec.runs {
+                if run.baseline.is_some_and(|b| b != 0.0) {
+                    if let Some(size) = &mut run.size {
+                        *size = (*size * k * 100.0).round() / 100.0;
+                    }
+                }
+            }
+        }
         spec.size = self.size;
         spec.bold = self.bold;
         spec.italic = self.italic;
@@ -2402,6 +2416,12 @@ impl Document {
         if !self.nodes.contains_key(&self.root) {
             return Err(DocError::UnknownNode(self.root));
         }
+        // The page is a group of layers: a file whose page is a shape
+        // opened blank, its layers gone without a word, and nothing could
+        // be drawn on it.
+        if !matches!(self.nodes[&self.root].kind, NodeKind::Group) {
+            return Err(DocError::NotATree(self.root));
+        }
         let mut seen = std::collections::HashSet::new();
         seen.insert(self.root);
         let mut stack = vec![self.root];
@@ -2482,6 +2502,21 @@ impl Document {
         let reach = (depth + 1, draws);
         known.insert(id, reach);
         Some(reach)
+    }
+
+    /// Every layer that holds others given a list of them, empty where a
+    /// file named none: a page or a group read without one opened, and
+    /// the first layer added to it stopped the engine.
+    pub fn give_holders_lists(&mut self) {
+        let holders: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.kind.holds_children())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in holders {
+            self.children.entry(id).or_default();
+        }
     }
 
     /// Forget the child lists of layers the page does not reach. A file
@@ -3098,6 +3133,45 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look given to a block takes its superscripts with its size: a
+    /// look twice as big made them a third of the text.
+    #[test]
+    fn a_looks_size_takes_raised_runs_with_it() {
+        let black = chitrakar_color::AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut spec = TextSpec::new("E=mc2", 48.0, black.clone());
+        let run = |size: f32, baseline: Option<f32>| StyleRun {
+            start: 4,
+            end: 5,
+            fill: None,
+            bold: None,
+            italic: None,
+            underline: None,
+            strike: None,
+            font: None,
+            size: Some(size),
+            baseline,
+        };
+        spec.runs = vec![run(28.8, Some(0.33))];
+        let big = TextLook::of(&TextSpec::new("Heading", 96.0, black.clone()));
+        big.give(&mut spec);
+        assert_eq!(spec.size, 96.0);
+        assert_eq!(
+            spec.runs[0].size,
+            Some(57.6),
+            "the superscript goes with it"
+        );
+        // A run sized on its own, on the baseline, stays as it was.
+        let mut plain = TextSpec::new("Big word", 48.0, black);
+        plain.runs = vec![run(30.0, None)];
+        big.give(&mut plain);
+        assert_eq!(plain.runs[0].size, Some(30.0));
+    }
 
     fn rect(name: &str) -> Box<Node> {
         Box::new(Node::vector(

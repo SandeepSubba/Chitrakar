@@ -917,18 +917,30 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
     })
 }
 
-/// How unevenly a space stretches: its larger scale over its smaller.
-/// An effect is drawn at the larger (`draw_effect`), so its reach written
-/// in a layer's own space has to grow by this much to hold it along the
-/// shorter axis: grown by the reach alone, a shadow or an outline in a
-/// group stretched three times across was cut flat at top and bottom.
-fn stretch_of(t: Transform) -> f32 {
-    let most = max_scale(t);
-    let det = (t.a * t.d - t.b * t.c).abs();
-    if most.is_nan() || det.is_nan() || most <= 0.0 || det <= 0.0 {
-        return 1.0;
+/// How far a reach of `reach`, written in the space `t` carries onto the
+/// page, comes back along that space's two axes. An effect is drawn at the
+/// carry's larger scale (`draw_effect`), so on the page it reaches
+/// `reach × max_scale` every way; that disc, taken back through the carry,
+/// reaches further along the axis the carry shortens. Grown by the reach
+/// alone, a shadow or an outline in a group stretched three across was cut
+/// flat at top and bottom; grown by the stretch on every side, its box
+/// ran three times too far across and repainting it cost ten times.
+fn reach_along(reach: f32, t: Transform) -> (f32, f32) {
+    let det = t.a * t.d - t.b * t.c;
+    if reach <= 0.0 || det.is_nan() || det.abs() < 1e-12 {
+        return (reach.max(0.0), reach.max(0.0));
     }
-    (most * most / det).clamp(1.0, 1000.0)
+    let on_page = reach * max_scale(t);
+    let px = on_page * (t.d * t.d + t.c * t.c).sqrt() / det.abs();
+    let py = on_page * (t.a * t.a + t.b * t.b).sqrt() / det.abs();
+    let held = |v: f32| {
+        if v.is_finite() {
+            v.min(reach * 1000.0)
+        } else {
+            reach
+        }
+    };
+    (held(px), held(py))
 }
 
 fn node_bounds_inner(doc: &Document, id: NodeId, effects: bool) -> Result<Bounds, DocError> {
@@ -943,10 +955,11 @@ fn node_bounds_inner(doc: &Document, id: NodeId, effects: bool) -> Result<Bounds
         while let Some(p) = cur {
             let group = doc.node(p)?;
             if let Bounds::Rect(x0, y0, x1, y1) = acc {
-                let pad = Effect::reach_of(&group.effects) * stretch_of(ancestor_space(doc, p));
+                let (px, py) =
+                    reach_along(Effect::reach_of(&group.effects), ancestor_space(doc, p));
                 acc = match transformed_local_bounds(group.transform, (x0, y0, x1, y1)) {
                     Bounds::Rect(x0, y0, x1, y1) => {
-                        Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+                        Bounds::Rect(x0 - px, y0 - py, x1 + px, y1 + py)
                     }
                     other => other,
                 };
@@ -1042,17 +1055,15 @@ fn drawn_bounds_inner(doc: &Document, id: NodeId, effects: bool) -> Result<Bound
         }
         acc = acc.union(drawn_bounds_inner(doc, child, effects)?);
     }
-    let pad = if effects {
-        Effect::reach_of(&node.effects) * stretch_of(ancestor_space(doc, id))
+    let (px, py) = if effects {
+        reach_along(Effect::reach_of(&node.effects), ancestor_space(doc, id))
     } else {
-        0.0
+        (0.0, 0.0)
     };
     Ok(match acc {
         Bounds::Rect(x0, y0, x1, y1) => {
             match transformed_local_bounds(node.transform, (x0, y0, x1, y1)) {
-                Bounds::Rect(x0, y0, x1, y1) => {
-                    Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
-                }
+                Bounds::Rect(x0, y0, x1, y1) => Bounds::Rect(x0 - px, y0 - py, x1 + px, y1 + py),
                 other => other,
             }
         }
@@ -1070,18 +1081,15 @@ fn bounds_in_parent_space_inner(
     // whole function answers in, so they widen the box the renderer and
     // the dirty tracking are cut from — but not the one the layer is said
     // to occupy, which is why the caller chooses.
-    let effect_pad = if effects && !node.effects.is_empty() {
-        Effect::reach_of(&node.effects) * stretch_of(ancestor_space(doc, id))
+    let (pad_x, pad_y) = if effects && !node.effects.is_empty() {
+        reach_along(Effect::reach_of(&node.effects), ancestor_space(doc, id))
     } else {
-        0.0
+        (0.0, 0.0)
     };
     let grow = |b: Bounds| match b {
-        Bounds::Rect(x0, y0, x1, y1) if effect_pad > 0.0 => Bounds::Rect(
-            x0 - effect_pad,
-            y0 - effect_pad,
-            x1 + effect_pad,
-            y1 + effect_pad,
-        ),
+        Bounds::Rect(x0, y0, x1, y1) if pad_x > 0.0 || pad_y > 0.0 => {
+            Bounds::Rect(x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y)
+        }
         other => other,
     };
     Ok(grow(match &node.kind {
@@ -5228,16 +5236,20 @@ const OUTLINE_STEP: f32 = 0.08;
 /// however steep: it would have to rise by no more than `step` on one
 /// side and fall by more than it on the other.
 ///
-/// And the top of what is round it, not a step on a slope: a line's
-/// middle, or its end, has nothing higher beside it the other way either.
-/// A soft edge that curves stands above its neighbours along the way it
-/// runs — its level line bends away from them — but the other way it
-/// climbs into the shape; taken for a ridge, the outline of a blurred or
-/// feathered disc grew spikes in eight directions.
+/// And a crest by more than it is a slope: a line's middle falls away
+/// across it further than it rises along it — a thin line at a shallow
+/// angle rises a little from row to row as it drifts, and its crest is
+/// most of its coverage. A soft edge that curves stands a little above
+/// its neighbours the way it runs — its level line bends away from them —
+/// and climbs the other way into the shape by much more; taken for a
+/// ridge, the outline of a blurred or feathered disc grew spikes in eight
+/// directions.
 fn ridge(a: f32, across_x: [f32; 2], across_y: [f32; 2], step: f32) -> bool {
     let crest = |[p, q]: [f32; 2]| a >= p.max(q) - step && (a > p + step || a > q + step);
-    let top = |[p, q]: [f32; 2]| p.max(q) <= a + step;
-    (crest(across_x) && top(across_y)) || (crest(across_y) && top(across_x))
+    let falls = |[p, q]: [f32; 2]| a - p.min(q);
+    let rises = |[p, q]: [f32; 2]| p.max(q) - a;
+    (crest(across_x) && rises(across_y) <= falls(across_x))
+        || (crest(across_y) && rises(across_x) <= falls(across_y))
 }
 
 fn outline_band(
@@ -8413,22 +8425,61 @@ impl PieceIndex {
         let (w, h) = ((x1 - x0).max(1e-3), (y1 - y0).max(1e-3));
         // About as many cells as pieces, held to a grid a page can carry.
         let side = ((pieces.len() as f32).sqrt() * 2.0).clamp(4.0, 512.0);
-        let cell = (w.max(h) / side).max(1e-3);
+        // And no finer than the line is wide: a band crosses as many cells
+        // as its width spans, and cells a fifth of the width filed every
+        // long band hundreds of times over.
+        let widest = pieces
+            .iter()
+            .map(|p| match *p {
+                StrokePiece::Band { ha, hb, .. } => ha.max(hb),
+                StrokePiece::Disc { r, .. } => r,
+                _ => 0.0,
+            })
+            .fold(0.0f32, f32::max);
+        let cell = (w.max(h) / side).max(widest.min(w.max(h) / 4.0)).max(1e-3);
         let (nx, ny) = (
             ((w / cell).ceil() as usize).max(1),
             ((h / cell).ceil() as usize).max(1),
         );
-        let mut cells = vec![Vec::new(); nx * ny];
-        for (i, p) in pieces.iter().enumerate() {
-            let [a, b, c, d] = p.bounds();
+        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); nx * ny];
+        let mark = |cells: &mut Vec<Vec<u32>>, i: usize, [a, b, c, d]: [f32; 4]| {
             let cx0 = (((a - x0) / cell).floor().max(0.0) as usize).min(nx - 1);
             let cy0 = (((b - y0) / cell).floor().max(0.0) as usize).min(ny - 1);
             let cx1 = (((c - x0) / cell).floor().max(0.0) as usize).min(nx - 1);
             let cy1 = (((d - y0) / cell).floor().max(0.0) as usize).min(ny - 1);
             for cy in cy0..=cy1 {
                 for cx in cx0..=cx1 {
-                    cells[cy * nx + cx].push(i as u32);
+                    let at = &mut cells[cy * nx + cx];
+                    // One piece's steps come one after another, so a cell
+                    // it is already in has it last.
+                    if at.last() != Some(&(i as u32)) {
+                        at.push(i as u32);
+                    }
                 }
+            }
+        };
+        for (i, p) in pieces.iter().enumerate() {
+            match *p {
+                // A band only in the cells along it: filed in every cell of
+                // its box, a long one corner to corner filled the grid, and
+                // a stroke zig-zagging across the page took memory with the
+                // square of its points — a few kilobytes of file stopped the
+                // engine. Stepped along at half a cell, each step's square
+                // grown by the band's half-width and half a step, so every
+                // point within the band is in a cell it is filed in.
+                StrokePiece::Band { a, b, ha, hb } => {
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let len = (dx * dx + dy * dy).sqrt();
+                    let step = cell * 0.5;
+                    let n = ((len / step).ceil() as usize).clamp(1, 1 << 20);
+                    let r = ha.max(hb).max(0.0) + step * 0.5 + 1e-3;
+                    for k in 0..=n {
+                        let t = k as f32 / n as f32;
+                        let (px, py) = (a[0] + dx * t, a[1] + dy * t);
+                        mark(&mut cells, i, [px - r, py - r, px + r, py + r]);
+                    }
+                }
+                _ => mark(&mut cells, i, p.bounds()),
             }
         }
         Some(PieceIndex {
@@ -15556,6 +15607,10 @@ fn levels_exponent(gamma: f32) -> f32 {
     1.0 / gamma.hi(0.05)
 }
 
+/// The least a Black & white's weights are taken to add up to when they
+/// are divided by their total (the shader's `case 7` too).
+const BW_LEAST_TOTAL: f32 = 0.25;
+
 fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) -> LinearRgba {
     if px.a <= 0.0 {
         return px;
@@ -15766,10 +15821,15 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             // Normalized by their own total, so a slider changes the mix
             // and not the brightness. A total of nothing is not a recipe
             // at all, so that falls back to plain luminance.
+            // Held to a quarter at the least: a total near nothing or
+            // below it — red taken right down, green and blue low — turned
+            // every weight round, and one step of a slider took the picture
+            // from black to white. Past a quarter, as it always was.
             let total = red + green + blue;
-            let [wr, wg, wb] = if total.abs() < 1e-4 {
+            let [wr, wg, wb] = if red.abs() < 1e-4 && green.abs() < 1e-4 && blue.abs() < 1e-4 {
                 chitrakar_doc::LUMA
             } else {
+                let total = total.max(BW_LEAST_TOTAL);
                 [red / total, green / total, blue / total]
             };
             let grey = (r * wr + g * wg + b * wb).hi(0.0);
@@ -28659,6 +28719,13 @@ mod tests {
         // times, the band reaches 18 above it.
         assert!(page.get(200, 50 - 12).a > 0.5, "the band over the top");
         assert!(page.get(200, 150 + 12).a > 0.5, "and under the bottom");
+        // And boxed as it is drawn, not three times as far across: grown
+        // by the stretch on every side, the box ran far past the band
+        // and repainting it cost ten times.
+        let ring_id = doc.children_of(group).unwrap()[0];
+        if let Bounds::Rect(x0, _, x1, _) = node_bounds(&doc, ring_id).unwrap() {
+            assert!(x1 - x0 < 300.0 + 2.0 * 18.0 + 30.0, "boxed {x0}..{x1}");
+        }
     }
 
     /// An outline round a blurred disc is a ring, the same all round: a
@@ -28703,6 +28770,76 @@ mod tests {
         let all: Vec<i32> = (0..90).step_by(3).map(|d| reach(d as f32)).collect();
         let (lo, hi) = (*all.iter().min().unwrap(), *all.iter().max().unwrap());
         assert!(hi - lo <= 2, "the band reaches as far all round: {all:?}");
+    }
+
+    /// An outline round a line thinner than a pixel is unbroken at every
+    /// angle: near the axes the line drifts from row to row, a little
+    /// higher beside each pixel the way it runs, and a rule that took any
+    /// rise there for a slope broke the band into pieces.
+    #[test]
+    fn an_outline_round_a_hairline_is_unbroken_at_shallow_angles() {
+        for deg in [5.0f32, 10.0, 15.0, 75.0, 80.0, 85.0] {
+            let mut doc = Document::new(300, 300, ColorMode::Rgb);
+            let root = doc.root();
+            let (s, c) = deg.to_radians().sin_cos();
+            let mut line = Node::vector(
+                "hair",
+                VectorShape::Path {
+                    points: vec![[0.0, 0.0], [c * 200.0, -s * 200.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            line.transform = Transform::translation(20.0, 220.0);
+            if let NodeKind::Vector { fill, stroke, .. } = &mut line.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 0.4,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: StrokeCap::Butt,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    start_marker: Marker::None,
+                    end_marker: Marker::None,
+                    align: None,
+                });
+            }
+            line.effects = vec![Effect::Outline {
+                width: 1.5,
+                color: RED,
+                opacity: 1.0,
+            }];
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(line),
+            })
+            .unwrap();
+            let page = render(&doc).unwrap();
+            // The band's narrowest crossing, every half step along.
+            let mut thinnest = 99.0f32;
+            for k in 40..360 {
+                let t = k as f32 * 0.5;
+                let (x, y) = (20.0 + c * t, 220.0 - s * t);
+                let w: f32 = (-32..=32)
+                    .filter(|j| {
+                        let j = *j as f32 * 0.25;
+                        let (px, py) = ((x + s * j).round(), (y + c * j).round());
+                        page.get(px as u32, py as u32).a > 0.5
+                    })
+                    .count() as f32
+                    * 0.25;
+                thinnest = thinnest.min(w);
+            }
+            // As wide as the outline asks, two of its widths and the
+            // line's: a rule that took the drift for a slope thinned it
+            // to a pixel, and broke it.
+            assert!(thinnest >= 2.5, "{deg}°: the band thins to {thinnest}");
+        }
     }
 
     /// The same through a live copy stretched four times across.
@@ -28752,6 +28889,92 @@ mod tests {
             page.get(240, 90 - 12).a > 0.5,
             "the band over the copy's top: {col:?}"
         );
+    }
+
+    /// A stroke zig-zagging corner to corner of its box thousands of times
+    /// is drawn without taking memory with the square of its points: each
+    /// long band was filed in every cell of its box, and a file of a few
+    /// kilobytes stopped the engine.
+    #[test]
+    fn a_long_zig_zag_stroke_is_drawn_in_reason() {
+        let points: Vec<[f32; 2]> = (0..6000)
+            .map(|i| if i % 2 == 0 { [0.0, 0.0] } else { [48.0, 36.0] })
+            .map(|[x, y]| [x + (0.001 * (x + y)), y])
+            .collect();
+        let shape = VectorShape::Path {
+            points,
+            closed: false,
+            smooth: false,
+            handles: Vec::new(),
+            subpaths: Vec::new(),
+        };
+        let stroke = chitrakar_doc::Stroke {
+            color: RED,
+            width: 2.0,
+            widths: Vec::new(),
+            dash: Vec::new(),
+            dash_offset: 0.0,
+            cap: StrokeCap::Butt,
+            join: chitrakar_doc::StrokeJoin::Round,
+            start_marker: Marker::None,
+            end_marker: Marker::None,
+            align: None,
+        };
+        let pieces = stroke_pieces(&shape, &stroke);
+        let index = PieceIndex::of(&pieces).expect("an index");
+        let filed: usize = index.cells.iter().map(|c| c.len()).sum();
+        assert!(
+            filed < pieces.len() * 400,
+            "{filed} entries for {} pieces",
+            pieces.len()
+        );
+        // And what it files covers what the pieces do.
+        for (x, y) in [(24.0, 18.0), (1.0, 1.0), (47.0, 35.0), (10.0, 30.0)] {
+            assert_eq!(
+                index.covers(&pieces, x, y),
+                pieces.iter().any(|p| p.covers(x, y)),
+                "at {x},{y}"
+            );
+        }
+    }
+
+    /// Black & white with red taken right down: a green patch moves a
+    /// little for each step of green, and a red one is never lighter.
+    /// Divided by a total near nothing or below, every weight turned round,
+    /// and one step of a slider took the picture from black to white.
+    #[test]
+    fn black_and_white_weights_never_turn_round() {
+        let patch = |c: [f32; 3], green: f32| {
+            apply_adjustment(
+                &Adjustment::BlackAndWhite {
+                    red: -0.5,
+                    green,
+                    blue: 0.1,
+                },
+                None,
+                LinearRgba {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a: 1.0,
+                },
+            )
+            .r
+        };
+        let mut last = -1.0f32;
+        for k in 0..=40 {
+            let green = k as f32 * 0.05;
+            let g = patch([0.0, 0.5, 0.0], green);
+            assert!(
+                last < 0.0 || (g - last).abs() < 0.25,
+                "green {green}: {g} after {last}"
+            );
+            last = g;
+            assert!(
+                patch([0.5, 0.0, 0.0], green) <= g + 1e-6,
+                "green {green}: red is not lighter than green"
+            );
+        }
     }
 
     /// A point put twice with two widths is a step in the width there,

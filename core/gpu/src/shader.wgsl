@@ -1069,12 +1069,14 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
         }
         // Black and white: a recipe, normalized by its own total.
         case 7: {
+            // The total held to a quarter at the least, as on the CPU:
+            // below it every weight turned round.
             var w = vec3f(p.y, p.z, p.w);
             let total = w.r + w.g + w.b;
-            if abs(total) < 1e-4 {
+            if all(abs(w) < vec3f(1e-4)) {
                 w = vec3f(0.2126, 0.7152, 0.0722);
             } else {
-                w = w / total;
+                w = w / max(total, 0.25);
             }
             return vec3f(max(dot(c, w), 0.0));
         }
@@ -2306,12 +2308,11 @@ fn field_cover(p: vec2i, size: vec2i, alpha: f32) -> f32 {
 // fading away is a slope and never this.
 // Both by a margin, `step`, so that arithmetic's noise along a soft
 // edge — which is not the same noise here as on the CPU — makes no ridge.
-// And with nothing higher beside it the other way: a curving soft edge
-// stands above its neighbours the way it runs, and climbs into the shape
-// across (the CPU renderer's `ridge`).
+// And a crest by more than it is a slope: falling away across further
+// than it rises the other way (the CPU renderer's `ridge`).
 fn ridge(c: f32, l: f32, r: f32, u: f32, d: f32, step: f32) -> bool {
-    let across_x = c >= max(l, r) - step && (c > l + step || c > r + step) && max(u, d) <= c + step;
-    let across_y = c >= max(u, d) - step && (c > u + step || c > d + step) && max(l, r) <= c + step;
+    let across_x = c >= max(l, r) - step && (c > l + step || c > r + step) && max(u, d) - c <= c - min(l, r);
+    let across_y = c >= max(u, d) - step && (c > u + step || c > d + step) && max(l, r) - c <= c - min(u, d);
     return across_x || across_y;
 }
 

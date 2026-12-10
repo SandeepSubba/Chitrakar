@@ -1344,7 +1344,7 @@ fn write_node(
                 };
                 let _ = write!(
                     out,
-                    r#"{pad}<text font-family="{}, sans-serif" font-size="{:.2}"{spacing}{style}{weight}{decoration}{common} fill="{}" xml:space="preserve">"#,
+                    r#"{pad}<text font-family="{}, sans-serif" font-size="{:.2}"{spacing}{style}{weight}{decoration}{common} fill="{}"{} xml:space="preserve">"#,
                     // A family's name is a file's, and can hold "&" or a
                     // quote: written as it is, the SVG was no XML at all.
                     escape_xml(&css_family(if spec.font.is_empty() {
@@ -1354,6 +1354,9 @@ fn write_node(
                     })),
                     block.em,
                     color_hex(doc, &spec.fill),
+                    // Its see-through, as a shape's is: written as the
+                    // colour alone, see-through text was drawn solid.
+                    see_through(&spec.fill),
                 );
                 // Nothing at all between the tags inside: the block
                 // preserves its space (an indent typed into a line is
@@ -2550,6 +2553,17 @@ fn write_gradient_def(doc: &Document, g: &Gradient, name: &str, defs: &mut Strin
     let _ = writeln!(defs, "{close}");
 }
 
+/// A colour's see-through, as a `fill-opacity` to write beside it, or
+/// nothing for a colour that is solid.
+fn see_through(color: &AuthoredColor) -> String {
+    let a = color.alpha();
+    if a < 1.0 {
+        format!(r#" fill-opacity="{a}""#)
+    } else {
+        String::new()
+    }
+}
+
 /// Resolve an authored color to an sRGB hex, using the document's press
 /// profile for CMYK when one is loaded (matching on-canvas rendering).
 fn color_hex(doc: &Document, color: &AuthoredColor) -> String {
@@ -2618,7 +2632,12 @@ fn run_look(doc: &Document, spec: &chitrakar_doc::TextSpec, run: Option<usize>) 
     };
     let mut out = String::new();
     if let Some(fill) = &run.fill {
-        let _ = write!(out, r#" fill="{}""#, color_hex(doc, fill));
+        let _ = write!(
+            out,
+            r#" fill="{}"{}"#,
+            color_hex(doc, fill),
+            see_through(fill)
+        );
     }
     if let Some(bold) = run.bold {
         let _ = write!(
@@ -2997,6 +3016,33 @@ mod tests {
         );
         let plain = export_svg(&Document::new(100, 60, ColorMode::Rgb)).unwrap();
         assert!(!plain.contains("@font-face"), "and none without text");
+    }
+
+    /// See-through text is see-through in the file, as a shape is: it was
+    /// written as its colour alone, and a reader drew it solid.
+    #[test]
+    fn see_through_text_is_see_through_in_the_file() {
+        let mut doc = Document::new(100, 60, ColorMode::Rgb);
+        let root = doc.root();
+        let faint = AuthoredColor::Srgb {
+            r: 0.8,
+            g: 0.1,
+            b: 0.1,
+            a: 0.4,
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text(
+                "t",
+                chitrakar_doc::TextSpec::new("Hello", 12.0, faint),
+            )),
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        let text = &svg[svg.find("<text").expect("a text element")..];
+        let head = &text[..text.find('>').unwrap()];
+        assert!(head.contains(r#"fill-opacity="0.4""#), "{head}");
     }
 
     /// A face whose name holds a line break is named with a space in its

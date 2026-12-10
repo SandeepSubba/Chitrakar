@@ -1122,7 +1122,7 @@ async function clearDraft(slot: number = draftSlot, keepParts = false): Promise<
 const textSelections = new WeakMap<HTMLTextAreaElement, [number, number]>();
 /** What was picked in the on-canvas text editor when it last lost the
  * caret, as bytes of its text, and when. */
-let lastInlinePick: { range: [number, number]; text: string; at: number } | null = null;
+let lastInlinePick: { range: [number, number]; text: string; at: number; id?: number } | null = null;
 
 /** The part of a text block picked in whichever text box was last used,
  * as bytes into its words — or what was picked in the on-canvas editor a
@@ -2762,6 +2762,17 @@ export function App() {
   /** Waiting for a click to say which pixel of the picture is meant to
    * be grey, for the white balance to be worked out from. */
   const [pickingNeutral, setPickingNeutral] = useState(false);
+  // Let go of when the White balance it was for is no longer the one
+  // picked, or on Escape: left waiting, the next press on the page was
+  // swallowed, with nothing on screen to say a pick was still asked for.
+  useEffect(() => {
+    if (!pickingNeutral) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPickingNeutral(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [pickingNeutral]);
   const [straightenOpen, setStraightenOpen] = useState(false);
   /** Edit › Find and replace, open. */
   const [findOpen, setFindOpen] = useState(false);
@@ -3905,6 +3916,14 @@ export function App() {
       setMultiSel((m) => m.filter((id) => id !== selected));
     }
   }, [selected, multiSel]);
+  // What the canvas's editor had picked is that layer's: another picked —
+  // a copy of it made with Ctrl+J, its words the same — lets it go, where
+  // Italic landed on the copy's hidden word.
+  useEffect(() => {
+    if (lastInlinePick && lastInlinePick.id !== undefined && lastInlinePick.id !== selected) lastInlinePick = null;
+    // And a grey asked for of a White balance is let go of with it.
+    setPickingNeutral(false);
+  }, [selected]);
   /** The region being dragged out, while it is being dragged. Only the
    * overlay wants it: the engine is not told until the pointer comes up,
    * so a drag costs no history and no repaint. */
@@ -10836,6 +10855,11 @@ export function App() {
   type InlineStep = { text: string; runs: StyleRun[]; sel: [number, number] };
   const inlineBack = useRef<InlineStep[]>([]);
   const inlineOn = useRef<InlineStep[]>([]);
+  /** A word being made through an input method: its readings ("n", "に",
+   * "にh" …) are one step with the word it becomes, the text as it was
+   * when the composing began. Each a step, one Undo after 日本 showed
+   * にほん, then にほn, and so on back — text never written. */
+  const composing = useRef<"no" | "begun" | "kept">("no");
   const typeInlineText = (value: string, caret?: number) => {
     if (
       !inlineText ||
@@ -10848,7 +10872,10 @@ export function App() {
     // the placeholder was ("Text" typed over "Text" went on Escape).
     setInlineText({ ...inlineText, value, start: undefined });
     const was = selectedKind.Text;
-    inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
+    if (composing.current !== "kept") {
+      inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
+      if (composing.current === "begun") composing.current = "kept";
+    }
     inlineOn.current = [];
     preview({
       SetKind: {
@@ -13371,12 +13398,15 @@ export function App() {
     // the case that matters most, since an adjustment wearing a mask is a
     // local adjustment. (It used to give up here, and a mask could not be
     // added to one at all.)
+    // The page carried into the space the mask is written in: laid there
+    // as it stands, an adjustment in a group moved or a page resized got
+    // its mask over the group's own corner, a quarter of the picture.
     const own = session.local_bounds_of(selectedLayer.id);
     const lb = own.length === 4 ? own : [0, 0, docSize[0], docSize[1]];
     const t =
       own.length === 4
         ? toTransform(session.transform_of(selectedLayer.id))
-        : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+        : (invertT(toTransform(session.parent_space_of(selectedLayer.id))) ?? { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
     // All four corners: two opposite ones give the box of a layer that
     // is not turned, and a corner-to-corner sliver of one that is.
     const corners = [
@@ -19044,6 +19074,12 @@ export function App() {
                     typeInlineText(e.target.value, e.target.selectionEnd);
                     inlineSel.current = [e.target.selectionStart, e.target.selectionEnd];
                   }}
+                  onCompositionStart={() => {
+                    composing.current = "begun";
+                  }}
+                  onCompositionEnd={() => {
+                    composing.current = "no";
+                  }}
                   // Text pasted or dropped in is the person's, even the
                   // very word that was there: pasted over "Text", it
                   // changed nothing React would call a change, and the
@@ -19069,6 +19105,7 @@ export function App() {
                             ],
                             text: el.value,
                             at: Date.now(),
+                            id: inlineText?.id as number | undefined,
                           }
                         : null;
                     closeInlineText(true);

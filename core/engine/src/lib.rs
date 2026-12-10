@@ -2964,6 +2964,29 @@ impl Session {
         let group_id = self.doc.peek_next_id();
         let mut group = node.clone();
         group.kind = NodeKind::Group;
+        // Text draws its letters as one, so where letters touch or overlap
+        // — an Arabic join, tight tracking — see-through text is no darker.
+        // Each letter carrying the see-through darkened every such seam:
+        // where every letter and line shares one, it is the group's, and
+        // the letters are solid inside it.
+        let shared = letters
+            .iter()
+            .map(|l| l.fill.alpha())
+            .chain(bands.iter().map(|(_, c)| c.alpha()))
+            .try_fold(None::<f32>, |was, a| match was {
+                Some(w) if (w - a).abs() > 1e-6 => Err(()),
+                _ => Ok(Some(a)),
+            })
+            .ok()
+            .flatten()
+            .filter(|a| *a < 1.0);
+        if let Some(a) = shared {
+            group.opacity *= a;
+        }
+        let solid = |c: &chitrakar_color::AuthoredColor| match shared {
+            Some(_) => c.with_alpha(1.0),
+            None => c.clone(),
+        };
         let mut cmds = vec![Command::AddNode {
             parent,
             index,
@@ -3010,7 +3033,7 @@ impl Session {
             cmds.push(Command::AddNode {
                 parent: group_id,
                 index: at,
-                node: Box::new(shape_of(&name, &letter.rings, &letter.fill)),
+                node: Box::new(shape_of(&name, &letter.rings, &solid(&letter.fill))),
             });
             at += 1;
         }
@@ -3019,7 +3042,7 @@ impl Session {
             cmds.push(Command::AddNode {
                 parent: group_id,
                 index: at,
-                node: Box::new(shape_of("line", &[ring], colour)),
+                node: Box::new(shape_of("line", &[ring], &solid(colour))),
             });
             at += 1;
         }
@@ -7770,20 +7793,18 @@ impl Session {
             return Ok(Vec::new());
         };
         // Restore pixels first: content-addressed ids mean nothing is
-        // copied when pasting back into the document the copy came from.
-        // What is not here yet is asked room for first, and refused in
-        // words rather than stopping the engine part way.
-        let wanted: usize = clip
-            .resources
-            .iter()
-            .filter(|p| self.doc.resource(&p.id).is_none())
-            .map(|p| p.rgba8.len())
-            .sum();
-        if wanted > 0 {
-            Self::room_for(wanted, "the pictures being pasted")?;
-        }
+        // copied when pasting back into the document the copy came from,
+        // and nothing into another either — the clipboard's pixels are
+        // shared, not copied, so there is no room to ask for (asked, a
+        // paste of photographs needing no new memory was refused for want
+        // of it). A picture the document names and does not hold is
+        // filled in by the one pasted.
         for picture in &clip.resources {
-            let id = if self.doc.resource(&picture.id).is_some() {
+            let held = self
+                .doc
+                .resource(&picture.id)
+                .is_some_and(|r| !r.rgba8.is_empty());
+            let id = if held {
                 picture.id.clone()
             } else {
                 self.doc
@@ -10634,7 +10655,25 @@ impl Session {
         let keys: Vec<[u8; 4]> = if corners.iter().any(|c| c[3] == 0) {
             vec![[0, 0, 0, 0]]
         } else {
-            corners.to_vec()
+            // The corners' colours by how much of the page's border each
+            // is: the margin to take away runs round the page, and a band
+            // of artwork down one side holds two corners — taken first,
+            // the sidebar was cut away and the margin kept.
+            let near = |p: [u8; 4], k: [u8; 4]| p.iter().zip(&k).all(|(a, b)| a.abs_diff(*b) <= 1);
+            let border = (0..w)
+                .flat_map(|x| [(x, 0), (x, h - 1)])
+                .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+            let mut scored: Vec<([u8; 4], usize)> = corners
+                .iter()
+                .map(|&k| {
+                    (
+                        k,
+                        border.clone().filter(|&(x, y)| near(at(x, y), k)).count(),
+                    )
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1));
+            scored.into_iter().map(|(k, _)| k).collect()
         };
         let boxed = |key: [u8; 4]| {
             let edge = |p: [u8; 4]| {
@@ -10851,29 +10890,46 @@ impl Session {
         // on, by as much as its pixels say and not by its feather: boxed
         // by that trace, its export was cut across the middle of its
         // fade. Boxed by where it covers anything at all.
+        // Looked for on a copy at most a thousand pixels across, as the
+        // wash is, and widened by a step of it: over the whole page it was
+        // worked out at full size on every ask, and the export window,
+        // asking for each kept region as it drew, took seconds a press.
         if !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) && pw > 0 && ph > 0 {
-            let whole = chitrakar_render::ClipRect {
+            let k = (1024.0 / pw.max(ph) as f32).min(1.0);
+            let (sw, sh) = (
+                ((pw as f32 * k).ceil() as u32).max(1),
+                ((ph as f32 * k).ceil() as u32).max(1),
+            );
+            let small = chitrakar_render::ClipRect {
                 x0: 0,
                 y0: 0,
-                x1: pw,
-                y1: ph,
+                x1: sw,
+                y1: sh,
             };
-            let plane = chitrakar_render::mask_plane_over(
-                &self.doc,
-                region,
-                Transform::default(),
-                whole,
-                (pw, ph),
-            );
-            if plane.len() == (pw as usize) * (ph as usize) {
+            let seen = Transform {
+                a: k,
+                b: 0.0,
+                c: 0.0,
+                d: k,
+                e: 0.0,
+                f: 0.0,
+            };
+            let plane = chitrakar_render::mask_plane_over(&self.doc, region, seen, small, (sw, sh));
+            if plane.len() == (sw as usize) * (sh as usize) {
+                let (mut a0, mut b0, mut a1, mut b1) = (u32::MAX, u32::MAX, 0u32, 0u32);
                 for (i, c) in plane.iter().enumerate() {
-                    if *c > 1.0 / 512.0 {
-                        let (x, y) = ((i % pw as usize) as u32, (i / pw as usize) as u32);
-                        clip.x0 = clip.x0.min(x);
-                        clip.y0 = clip.y0.min(y);
-                        clip.x1 = clip.x1.max(x + 1);
-                        clip.y1 = clip.y1.max(y + 1);
+                    if *c > 1.0 / 1024.0 {
+                        let (x, y) = ((i % sw as usize) as u32, (i / sw as usize) as u32);
+                        (a0, b0, a1, b1) = (a0.min(x), b0.min(y), a1.max(x + 1), b1.max(y + 1));
                     }
+                }
+                if a0 <= a1 {
+                    let back = |v: u32, grow: f32| v as f32 / k + grow;
+                    let step = (1.0 / k).ceil() + 1.0;
+                    clip.x0 = clip.x0.min(back(a0, -step).max(0.0) as u32);
+                    clip.y0 = clip.y0.min(back(b0, -step).max(0.0) as u32);
+                    clip.x1 = clip.x1.max((back(a1, step).ceil() as u32).min(pw));
+                    clip.y1 = clip.y1.max((back(b1, step).ceil() as u32).min(ph));
                 }
             }
         }
@@ -26601,6 +26657,24 @@ mod tests {
         };
         let size = |s: &Session| (s.document().meta.width, s.document().meta.height);
 
+        // A white page with a band of colour down its left side and a
+        // block in the middle: the white margin goes, the band stays.
+        let mut s = Session::new(400, 300, chitrakar_color::ColorMode::Rgb);
+        add(
+            &mut s,
+            rect("white", 0.0, 0.0, 400.0, 300.0, srgb(1.0, 1.0, 1.0)),
+        );
+        add(
+            &mut s,
+            rect("band", 0.0, 0.0, 60.0, 300.0, srgb(0.2, 0.3, 0.6)),
+        );
+        add(
+            &mut s,
+            rect("block", 150.0, 100.0, 110.0, 80.0, srgb(0.8, 0.2, 0.2)),
+        );
+        assert!(s.trim_page().unwrap(), "the white margin is trimmed");
+        assert_eq!(size(&s), (260, 300), "to the band and the block");
+
         // Artwork on the top-left corner of a clear page: trimmed to it,
         // the clear rest being empty, where reading the corner's colour
         // alone trimmed nothing and said the artwork reached every side.
@@ -31912,6 +31986,94 @@ mod tests {
         );
     }
 
+    /// Hiding a region on a layer that already wears a soft mask, inside a
+    /// stretched or skewed group, hides the region and nothing else: the
+    /// two-softness mask made for it carried its strokes' regions into the
+    /// group four times as soft, and the rest of the layer faded to a
+    /// smear.
+    #[test]
+    fn hiding_a_region_in_a_stretched_group_hides_only_the_region() {
+        let (w, h) = (300u32, 240u32);
+        for t in [
+            Transform::default(),
+            Transform {
+                a: 2.0,
+                b: 0.0,
+                c: 0.0,
+                d: 0.5,
+                e: 0.0,
+                f: 0.0,
+            },
+            Transform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.6,
+                d: 1.0,
+                e: 0.0,
+                f: 0.0,
+            },
+        ] {
+            let mut s = Session::new(w, h, ColorMode::Rgb);
+            let big = add_rect(&mut s, "big", 20000.0, 20000.0);
+            s.apply(Command::SetTransform {
+                id: big,
+                transform: Transform::translation(-10000.0, -10000.0),
+            })
+            .unwrap();
+            let group = s.group_nodes(&[big], "g").unwrap();
+            s.apply(Command::SetTransform {
+                id: group,
+                transform: t,
+            })
+            .unwrap();
+            s.apply(Command::SetMask {
+                id: big,
+                mask: Some(Box::new(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Ellipse { rx: 50.0, ry: 30.0 },
+                        transform: Transform::translation(60.0, 60.0),
+                    },
+                    invert: false,
+                    feather: 8.0,
+                })),
+            })
+            .unwrap();
+            let before = chitrakar_render::render(s.document()).unwrap();
+            s.pick_region(
+                VectorShape::Rect {
+                    width: 60.0,
+                    height: 240.0,
+                    radius: 0.0,
+                },
+                Transform::translation(120.0, 0.0),
+                "replace",
+            )
+            .unwrap();
+            assert!(s.feather_selection(4.0).unwrap());
+            let region = s.document().selection().unwrap().clone();
+            let whole = ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            };
+            let picked = chitrakar_render::mask_plane_over(
+                s.document(),
+                &region,
+                Transform::default(),
+                whole,
+                (w, h),
+            );
+            s.mask_from_selection(big, true).unwrap();
+            let after = chitrakar_render::render(s.document()).unwrap();
+            let mut worst = 0.0f32;
+            for (i, (a, c)) in before.pixels.iter().zip(&after.pixels).enumerate() {
+                worst = worst.max((c.a - a.a * (1.0 - picked[i])).abs());
+            }
+            assert!(worst < 0.05, "{t:?}: hidden off by {worst}");
+        }
+    }
+
     /// A layer's mask picked out of a group stretched two across and a
     /// half down comes back as soft as it went in, and handing it back
     /// changes nothing: carried out with the wrong pair of spaces, a
@@ -31951,6 +32113,71 @@ mod tests {
             mask,
             "and handed back unchanged"
         );
+    }
+
+    /// See-through text whose letters overlap turns into shapes that look
+    /// as it did: each letter carrying the see-through, every overlap
+    /// came out darker.
+    #[test]
+    fn see_through_text_turned_to_shapes_looks_the_same() {
+        let mut s = Session::new(300, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "WAVY TOW",
+            48.0,
+            AuthoredColor::Srgb {
+                r: 0.8,
+                g: 0.1,
+                b: 0.1,
+                a: 0.4,
+            },
+        );
+        spec.letter_spacing = -0.15;
+        let mut text = chitrakar_doc::Node::text("t", spec);
+        text.transform = Transform::translation(10.0, 20.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(text),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let before = chitrakar_render::render(s.document()).unwrap();
+        s.text_to_outlines(id).unwrap();
+        let after = chitrakar_render::render(s.document()).unwrap();
+        let worst = before
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            .map(|(p, q)| (p.a - q.a).abs())
+            .fold(0.0f32, f32::max);
+        // Overlaps doubled came out 0.24 darker; what is left is the
+        // shading where two letters' soft edges meet.
+        assert!(worst < 0.15, "the shapes differ from the text by {worst}");
+    }
+
+    /// A soft region exports whole: a gradient picked out from the top to
+    /// halfway down fades over all of that, and its file holds all of
+    /// it, where boxed by its half-covered trace it was cut at the middle
+    /// of its fade.
+    #[test]
+    fn a_soft_regions_export_holds_its_whole_fade() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    from: [200.0, 0.0],
+                    to: [200.0, 150.0],
+                    radial: false,
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let [x, y, w, h] = s.region_export_box(None).unwrap();
+        assert_eq!((x, y, w), (0, 0, 400), "across the page");
+        assert!(h >= 148, "down through the fade: {h}");
     }
 
     /// A line laid inside a region stays inside it however wide it is

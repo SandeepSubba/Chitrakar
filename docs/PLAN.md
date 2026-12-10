@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-sixth: Delete smearing a soft mask in a stretched group,
+     outlines of thin lines broken, a stretched effect's box run long, a
+     superscript left small by Paste style, see-through text solid in an
+     SVG, a word typed through an input method undone reading by reading,
+     a file whose page holds no list stopping the engine, a zig-zag
+     stroke's memory, Black & white turned round below a total of nothing.
      The eighty-fifth: a bow-tie refused a combine, effects cut flat in a
      stretched group, an outline's spikes round a soft edge, a paste held
      for seconds by two hundred bytes of comments, a copy of photographs
@@ -13247,6 +13253,55 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-sixth audit (December 2026).** Its check of round 85:
+  Delete over a region on a softly masked layer in a stretched group
+  smeared the rest of the layer, the softness carried into the group
+  corrected at the top and not in the regions its strokes were held to
+  (corrected all the way down); outlines round lines thinner than a pixel
+  pinched to a pixel near the axes, a line drifting from row to row taken
+  for a slope (a crest counts where it falls across further than it
+  rises along, on the GPU as well); an effect's box in a stretched group
+  was grown by the stretch on every side, three times too long the long
+  way, and repainting cost ten times (grown along each axis by what the
+  effect reaches there); the export window took seconds a press with soft
+  kept regions, each boxed over the whole page at full size (on a copy a
+  thousand across); a paste into another document asked room for the
+  pictures it shares (none asked, and a picture the document names and
+  lacks is filled in); Trim took a band of artwork down one side for the
+  margin (the corner colour most of the border is, first).
+  Its editing pass, text on the canvas: Paste style or a kept style left
+  a superscript at its old size beside a block made bigger (scaled with
+  it, as the Size slider does); see-through text was written to an SVG
+  solid (its fill-opacity, a run's too); a word typed through an input
+  method left each reading as a step of its own (one step for the word);
+  Text to shapes gave every letter the see-through, and overlaps came out
+  darker (the group's, where all share one); a word picked in the editor
+  was styled on a copy of the layer made after (let go with the layer).
+  Limits: a justified block's typing box is a little wider than the
+  block; the browser's made-up bold drifts from the page's; text on a
+  path scrolls in its typing box; text in a picked group opens with a
+  second press.
+  Its files pass, the .chitra format: a file whose page, group or frame
+  named no list of what it holds opened, and the first layer added
+  stopped the engine; one whose page was a shape opened blank (lists
+  given, and such a page refused); a 5 MB file listing three hundred
+  originals nothing used took the engine's memory reading them (only
+  those a layer develops from, two gigabytes in all); a stroke zig-zagging
+  across its box was filed in every cell its bands' boxes crossed, its
+  memory the square of its points, and a 3.6 KB file stopped the engine
+  (filed along each band, in cells no finer than the line). Limits: a copy
+  of a layer the file does not hold opens and stops a PSD export; a
+  newer build's fields are dropped by an older one's save; a text run
+  sized past reason is drawn slowly.
+  Its interface pass, adjustments, filters and the develop window: Black &
+  white's weights added up to less than nothing turned every weight
+  round, and near nothing one step went from black to white (the total
+  held to a quarter, on the GPU as well); a mask added to an adjustment in
+  a moved or resized group was laid over the group's corner (the page,
+  carried into its space); Pick a grey stayed armed after the White
+  balance was let go of, and swallowed the next press (let go with it, or
+  on Escape). Limits: the tone curve's histogram is the developed one;
+  a radial mask's centre knob reshapes it; Blend is greyed on adjustments.
   **An eighty-fifth audit (December 2026).** Its check of round 84: a
   bow-tie or a figure eight was refused a combine as a line, its two
   lobes cancelling when measured signed, and so was a small square in a
