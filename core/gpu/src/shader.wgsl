@@ -2306,9 +2306,12 @@ fn field_cover(p: vec2i, size: vec2i, alpha: f32) -> f32 {
 // fading away is a slope and never this.
 // Both by a margin, `step`, so that arithmetic's noise along a soft
 // edge — which is not the same noise here as on the CPU — makes no ridge.
+// And with nothing higher beside it the other way: a curving soft edge
+// stands above its neighbours the way it runs, and climbs into the shape
+// across (the CPU renderer's `ridge`).
 fn ridge(c: f32, l: f32, r: f32, u: f32, d: f32, step: f32) -> bool {
-    let across_x = c >= max(l, r) - step && (c > l + step || c > r + step);
-    let across_y = c >= max(u, d) - step && (c > u + step || c > d + step);
+    let across_x = c >= max(l, r) - step && (c > l + step || c > r + step) && max(u, d) <= c + step;
+    let across_y = c >= max(u, d) - step && (c > u + step || c > d + step) && max(l, r) <= c + step;
     return across_x || across_y;
 }
 

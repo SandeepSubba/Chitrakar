@@ -718,6 +718,27 @@ impl Document {
     /// Add pixel bytes to the resource pool, returning their content id.
     /// Identical content shares one entry. Not a [`Command`]: the pool is an
     /// immutable store, only node references to it are document state.
+    /// [`Self::add_resource`] with pixels already shared elsewhere (the
+    /// clipboard's), kept shared rather than copied.
+    pub fn add_resource_shared(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: std::sync::Arc<Vec<u8>>,
+    ) -> String {
+        let id = content_id(width, height, &rgba8);
+        let held = self.resources.entry(id.clone()).or_insert(Resource {
+            width,
+            height,
+            rgba8: std::sync::Arc::new(Vec::new()),
+            capture: None,
+        });
+        if held.rgba8.is_empty() && (held.width, held.height) == (width, height) {
+            held.rgba8 = rgba8;
+        }
+        id
+    }
+
     pub fn add_resource(&mut self, width: u32, height: u32, rgba8: Vec<u8>) -> String {
         let id = content_id(width, height, &rgba8);
         let held = self.resources.entry(id.clone()).or_insert(Resource {

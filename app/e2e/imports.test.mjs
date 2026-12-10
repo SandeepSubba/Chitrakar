@@ -16,7 +16,7 @@ await build({
   outfile: tmp,
   logLevel: "silent",
 });
-const { importKind, heifBrand, unreadable, said, PLACE_ACCEPT, RAW_EXTENSIONS } = await import("file://" + tmp);
+const { importKind, heifBrand, unreadable, said, startsAsSvg, PLACE_ACCEPT, RAW_EXTENSIONS } = await import("file://" + tmp);
 unlinkSync(tmp);
 
 let ran = 0;
@@ -161,6 +161,21 @@ check(
   "a TIFF with a selection beside its alpha is said in words",
 );
 check(said("The Decoder does not support the image format `CIELab with [8, 8, 8] bits per sample`").includes("Lab"), "a Lab TIFF too");
+
+// Text read as an SVG from its start, in one pass: a run of empty comments
+// held the editor for seconds on a paste.
+check(startsAsSvg('<svg xmlns="http://www.w3.org/2000/svg"/>'), "an svg");
+check(startsAsSvg('<?xml version="1.0"?>\n<!-- made --><!DOCTYPE svg PUBLIC "x" "y">\n<svg>'), "past a declaration, a comment and a doctype");
+check(startsAsSvg('<!DOCTYPE svg [ <!ENTITY a "b"> ]>\n<svg>'), "past a doctype's own subset");
+check(startsAsSvg("<svg:svg xmlns:svg='http://www.w3.org/2000/svg'>"), "a prefixed svg");
+check(!startsAsSvg("<html><svg></svg></html>"), "not html holding one");
+check(!startsAsSvg("hello"), "not words");
+{
+  const bait = "<!---->".repeat(5000) + "x";
+  const t0 = performance.now();
+  check(!startsAsSvg(bait), "a run of comments ending in nothing is not an svg");
+  check(performance.now() - t0 < 50, "and is told at once");
+}
 
 if (fails.length) {
   console.error(`${fails.length} of ${ran} failed:\n  ` + fails.join("\n  "));

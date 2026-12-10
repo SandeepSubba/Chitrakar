@@ -183,7 +183,10 @@ struct ClippedPicture {
     /// Shared, so a paste reads the clipboard without copying every
     /// picture in it first: ten photographs pasted took twice their size
     /// in fresh memory and stopped the engine.
-    rgba8: std::sync::Arc<[u8]>,
+    /// And taken the same way: a copy shares the document's own pixels,
+    /// where it made a second whole copy of every picture, and copying
+    /// sixteen photographs twice stopped the engine.
+    rgba8: std::sync::Arc<Vec<u8>>,
     capture: Option<chitrakar_doc::Capture>,
 }
 
@@ -3711,22 +3714,29 @@ impl Session {
         // A line covers nothing to combine: said so, where a straight one
         // was told the edges overlapped exactly, or that the shapes did not
         // overlap though it crossed the other.
-        let area = |r: &[Vec<[f32; 2]>]| -> f32 {
-            r.iter()
-                .map(|ring| {
-                    let n = ring.len();
-                    (0..n)
-                        .map(|i| {
-                            let (p, q) = (ring[i], ring[(i + 1) % n]);
-                            p[0] * q[1] - q[0] * p[1]
-                        })
-                        .sum::<f32>()
-                        .abs()
-                        / 2.0
-                })
-                .sum()
+        // Measured unsigned, a triangle at a time from the first point —
+        // a bow-tie's two lobes cancel to nothing signed — and against the
+        // shape's own size, so a small square in a group scaled a
+        // thousand times is not taken for a line.
+        let flat = |r: &[Vec<[f32; 2]>]| -> bool {
+            let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+            let mut area = 0.0f32;
+            for ring in r {
+                let Some(&o) = ring.first() else { continue };
+                for w in ring.windows(2) {
+                    let (p, q) = (w[0], w[1]);
+                    area +=
+                        ((p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1])).abs() / 2.0;
+                }
+                for p in ring {
+                    lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                    hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+                }
+            }
+            let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+            size.is_nan() || size <= 0.0 || area <= size * size * 1e-6
         };
-        if rings.iter().any(|r| area(r) < 1e-3) {
+        if rings.iter().any(|r| flat(r)) {
             return Err(EngineError::BadCommand(
                 "a line covers nothing to combine — make its stroke a shape first (Stroke to shape)"
                     .into(),
@@ -7732,7 +7742,7 @@ impl Session {
                         id: rid.to_string(),
                         width: r.width,
                         height: r.height,
-                        rgba8: std::sync::Arc::from(r.rgba8.as_slice()),
+                        rgba8: r.rgba8.clone(),
                         capture: r.capture.clone(),
                     });
                 }
@@ -7777,7 +7787,7 @@ impl Session {
                 picture.id.clone()
             } else {
                 self.doc
-                    .add_resource(picture.width, picture.height, picture.rgba8.to_vec())
+                    .add_resource_shared(picture.width, picture.height, picture.rgba8.clone())
             };
             if let Some(capture) = &picture.capture {
                 self.doc.set_capture(&id, capture.clone());
@@ -9402,9 +9412,7 @@ impl Session {
             how != Holding::Show && !matches!(m.kind, chitrakar_doc::MaskKind::Gradient { .. })
         });
         if let Some(existing) = kept {
-            let Some(was) =
-                Self::seen_from(parent).and_then(|back| Self::carried_into(&existing, back))
-            else {
+            let Some(was) = Self::carried_out(&existing, parent) else {
                 return Err(EngineError::BadCommand(
                     "this layer sits in a space with no thickness".into(),
                 ));
@@ -10339,8 +10347,7 @@ impl Session {
             return Err(EngineError::BadCommand("that layer has no mask".into()));
         };
         let parent = chitrakar_render::ancestor_space(&self.doc, id);
-        let Some(out) = Self::seen_from(parent).and_then(|back| Self::carried_into(&mask, back))
-        else {
+        let Some(out) = Self::carried_out(&mask, parent) else {
             return Err(EngineError::BadCommand(
                 "this layer sits in a space with no thickness".into(),
             ));
@@ -10384,6 +10391,16 @@ impl Session {
         // piece of a layer inside a group scaled by two came back out as
         // a region with the brush still the size it was inside.
         Some(mask.carried_between(Self::seen_from(space)?, Transform::default(), space))
+    }
+
+    /// A mask written in `space`, carried out to the page: the way back
+    /// from [`Self::carried_into`]. Done as that one with the space's
+    /// undoing in its place, the softness was corrected for the wrong pair
+    /// of spaces, and out of a group stretched two by a half a feather of
+    /// eight came back a feather of two — handed back, sharper each time.
+    fn carried_out(mask: &chitrakar_doc::Mask, space: Transform) -> Option<chitrakar_doc::Mask> {
+        Self::seen_from(space)?;
+        Some(mask.carried_between(space, space, Transform::default()))
     }
 
     /// What is picked out of the page, carried into `space`, ready to
@@ -10609,33 +10626,49 @@ impl Session {
             let i = (y * w + x) * 4;
             [px[i], px[i + 1], px[i + 2], px[i + 3]]
         };
-        let corner = at(0, 0);
-        let edge = |p: [u8; 4]| {
-            if corner[3] == 0 {
-                p[3] == 0
-            } else {
-                p.iter().zip(&corner).all(|(a, b)| a.abs_diff(*b) <= 1)
-            }
+        // What counts as empty: clear pixels where any corner is clear,
+        // else each corner's colour in turn. Read from the top-left alone,
+        // a page with artwork on that corner trimmed nothing, though most
+        // of it was clear, and was said to reach every side.
+        let corners = [at(0, 0), at(w - 1, h - 1), at(w - 1, 0), at(0, h - 1)];
+        let keys: Vec<[u8; 4]> = if corners.iter().any(|c| c[3] == 0) {
+            vec![[0, 0, 0, 0]]
+        } else {
+            corners.to_vec()
         };
-        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-        for y in 0..h {
-            for x in 0..w {
-                if !edge(at(x, y)) {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x + 1);
-                    y1 = y1.max(y + 1);
+        let boxed = |key: [u8; 4]| {
+            let edge = |p: [u8; 4]| {
+                if key[3] == 0 {
+                    p[3] == 0
+                } else {
+                    p.iter().zip(&key).all(|(a, b)| a.abs_diff(*b) <= 1)
+                }
+            };
+            let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+            for y in 0..h {
+                for x in 0..w {
+                    if !edge(at(x, y)) {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x + 1);
+                        y1 = y1.max(y + 1);
+                    }
                 }
             }
-        }
-        if x0 == usize::MAX {
+            (x0, y0, x1, y1)
+        };
+        let found: Vec<(usize, usize, usize, usize)> = keys.iter().map(|k| boxed(*k)).collect();
+        if found.iter().all(|b| b.0 == usize::MAX) {
             return Err(EngineError::BadCommand(
                 "there is nothing on the page to trim to".into(),
             ));
         }
-        if (x0, y0, x1, y1) == (0, 0, w, h) {
+        let Some(&(x0, y0, x1, y1)) = found
+            .iter()
+            .find(|b| b.0 != usize::MAX && **b != (0, 0, w, h))
+        else {
             return Ok(false);
-        }
+        };
         self.apply_labeled(
             Command::ResizeCanvas {
                 width: (x1 - x0) as u32,
@@ -10807,12 +10840,44 @@ impl Session {
                 y1: 0,
             };
         }
-        chitrakar_render::ClipRect {
+        let mut clip = chitrakar_render::ClipRect {
             x0: (x0 - pad).max(0.0).floor() as u32,
             y0: (y0 - pad).max(0.0).floor() as u32,
             x1: ((x1 + pad).min(pw as f32).ceil() as u32).min(pw),
             y1: ((y1 + pad).min(ph as f32).ceil() as u32).min(ph),
+        };
+        // A region whose softness is in its pixels — brushed, a matte, a
+        // gradient — fades past the line its half-covered trace is drawn
+        // on, by as much as its pixels say and not by its feather: boxed
+        // by that trace, its export was cut across the middle of its
+        // fade. Boxed by where it covers anything at all.
+        if !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) && pw > 0 && ph > 0 {
+            let whole = chitrakar_render::ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: pw,
+                y1: ph,
+            };
+            let plane = chitrakar_render::mask_plane_over(
+                &self.doc,
+                region,
+                Transform::default(),
+                whole,
+                (pw, ph),
+            );
+            if plane.len() == (pw as usize) * (ph as usize) {
+                for (i, c) in plane.iter().enumerate() {
+                    if *c > 1.0 / 512.0 {
+                        let (x, y) = ((i % pw as usize) as u32, (i / pw as usize) as u32);
+                        clip.x0 = clip.x0.min(x);
+                        clip.y0 = clip.y0.min(y);
+                        clip.x1 = clip.x1.max(x + 1);
+                        clip.y1 = clip.y1.max(y + 1);
+                    }
+                }
+            }
         }
+        clip
     }
 
     /// The box `[x, y, w, h]` an export of a region is: the kept region
@@ -10994,10 +11059,20 @@ impl Session {
             }
         };
         let (outline, [x0, y0, ..]) = self.region_outline(&region)?;
+        // Inside is the edge itself stroked inside it, held to the
+        // region: moved in by half a width, a region narrower than the
+        // stroke had no edge left and was stroked across its edge, half
+        // the ink outside, and a thin arm of it was dropped from the
+        // moved edge and got none.
         let by = match align {
-            chitrakar_doc::StrokeAlign::Inside => -width / 2.0,
+            chitrakar_doc::StrokeAlign::Inside => 0.0,
             chitrakar_doc::StrokeAlign::Centre => 0.0,
             chitrakar_doc::StrokeAlign::Outside => width / 2.0,
+        };
+        let laid = if align == chitrakar_doc::StrokeAlign::Inside {
+            chitrakar_doc::StrokeAlign::Inside
+        } else {
+            chitrakar_doc::StrokeAlign::Centre
         };
         // The edge moved half a width to the side asked for, anchored at
         // its own corner as every path is.
@@ -11043,7 +11118,7 @@ impl Session {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 dash: Vec::new(),
                 dash_offset: 0.0,
-                align: Some(chitrakar_doc::StrokeAlign::Centre),
+                align: Some(laid),
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
             });
@@ -19173,6 +19248,27 @@ mod tests {
             let err = s.boolean_nodes(&[rect, line], op).unwrap_err().to_string();
             assert!(err.contains("a line covers nothing"), "{op}: {err}");
         }
+        // A bow-tie is a shape, though its two lobes cancel when its area
+        // is signed: it was refused as a line.
+        s.apply(Command::RemoveNode { id: line }).unwrap();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(chitrakar_doc::Node::vector(
+                "bow-tie",
+                VectorShape::Path {
+                    points: vec![[0.0, 0.0], [100.0, 100.0], [100.0, 0.0], [0.0, 100.0]],
+                    closed: true,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            )),
+        })
+        .unwrap();
+        let bow = s.document().children_of(root).unwrap()[1];
+        let made = s.boolean_nodes(&[rect, bow], "union");
+        assert!(made.is_ok(), "a bow-tie combines: {made:?}");
     }
 
     /// A path edited while a comp keeps it — an anchor taken off, the path
@@ -26505,6 +26601,17 @@ mod tests {
         };
         let size = |s: &Session| (s.document().meta.width, s.document().meta.height);
 
+        // Artwork on the top-left corner of a clear page: trimmed to it,
+        // the clear rest being empty, where reading the corner's colour
+        // alone trimmed nothing and said the artwork reached every side.
+        let mut s = Session::new(100, 80, chitrakar_color::ColorMode::Rgb);
+        add(
+            &mut s,
+            rect("corner", 0.0, 0.0, 30.0, 20.0, srgb(0.2, 0.4, 0.8)),
+        );
+        assert!(s.trim_page().unwrap(), "trimmed to the corner's artwork");
+        assert_eq!(size(&s), (30, 20));
+
         // On a clear page: to the shape and as far as its shadow reaches.
         let mut s = Session::new(100, 80, chitrakar_color::ColorMode::Rgb);
         assert!(
@@ -31803,6 +31910,86 @@ mod tests {
             page.get(w + 55, 100).a > 0.9,
             "the brush paints in the page's new part"
         );
+    }
+
+    /// A layer's mask picked out of a group stretched two across and a
+    /// half down comes back as soft as it went in, and handing it back
+    /// changes nothing: carried out with the wrong pair of spaces, a
+    /// feather of eight came back two, and every round sharpened it.
+    #[test]
+    fn a_mask_picked_out_of_a_stretched_group_keeps_its_softness() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let rect = add_rect(&mut s, "photo", 100.0, 200.0);
+        let group = s.group_nodes(&[rect], "g").unwrap();
+        s.apply(Command::SetTransform {
+            id: group,
+            transform: Transform {
+                a: 2.0,
+                b: 0.0,
+                c: 0.0,
+                d: 0.5,
+                e: 0.0,
+                f: 0.0,
+            },
+        })
+        .unwrap();
+        s.pick_region(
+            VectorShape::Ellipse { rx: 60.0, ry: 30.0 },
+            Transform::translation(40.0, 20.0),
+            "replace",
+        )
+        .unwrap();
+        assert!(s.feather_selection(8.0).unwrap());
+        s.mask_from_selection(rect, false).unwrap();
+        let mask = s.document().node(rect).unwrap().mask.clone();
+        s.pick_layer_mask(rect, "replace").unwrap();
+        let feather = s.document().selection().unwrap().feather;
+        assert!((feather - 8.0).abs() < 1e-3, "picked out at {feather}");
+        s.mask_from_selection(rect, false).unwrap();
+        assert_eq!(
+            s.document().node(rect).unwrap().mask,
+            mask,
+            "and handed back unchanged"
+        );
+    }
+
+    /// A line laid inside a region stays inside it however wide it is
+    /// asked to be: moved in by half a width, a region narrower than the
+    /// line had no edge left and was stroked across its edge, half the
+    /// ink outside.
+    #[test]
+    fn a_line_inside_a_region_stays_inside_it() {
+        let mut s = Session::new(300, 240, ColorMode::Rgb);
+        s.pick_region(
+            VectorShape::Rect {
+                width: 100.0,
+                height: 80.0,
+                radius: 0.0,
+            },
+            Transform::translation(100.0, 80.0),
+            "replace",
+        )
+        .unwrap();
+        let ink = AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        s.stroke_selection(ink, 100.0, "inside").unwrap();
+        let page = chitrakar_render::render(s.document()).unwrap();
+        let outside = page
+            .pixels
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                let (x, y) = ((i % 300) as u32, (i / 300) as u32);
+                !(99..=201).contains(&x) || !(79..=161).contains(&y) && p.a > 0.0
+            })
+            .filter(|(_, p)| p.a > 0.05)
+            .count();
+        assert_eq!(outside, 0, "no ink outside the region");
+        assert!(page.get(150, 120).a > 0.9, "and it is laid inside");
     }
 
     /// A layer's mask picked out and hidden on another, back and forth,

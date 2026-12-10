@@ -917,6 +917,20 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
     })
 }
 
+/// How unevenly a space stretches: its larger scale over its smaller.
+/// An effect is drawn at the larger (`draw_effect`), so its reach written
+/// in a layer's own space has to grow by this much to hold it along the
+/// shorter axis: grown by the reach alone, a shadow or an outline in a
+/// group stretched three times across was cut flat at top and bottom.
+fn stretch_of(t: Transform) -> f32 {
+    let most = max_scale(t);
+    let det = (t.a * t.d - t.b * t.c).abs();
+    if most.is_nan() || det.is_nan() || most <= 0.0 || det <= 0.0 {
+        return 1.0;
+    }
+    (most * most / det).clamp(1.0, 1000.0)
+}
+
 fn node_bounds_inner(doc: &Document, id: NodeId, effects: bool) -> Result<Bounds, DocError> {
     let local = bounds_in_parent_space_inner(doc, id, effects)?;
     // A group's effects are drawn from everything inside it, so a change
@@ -929,7 +943,7 @@ fn node_bounds_inner(doc: &Document, id: NodeId, effects: bool) -> Result<Bounds
         while let Some(p) = cur {
             let group = doc.node(p)?;
             if let Bounds::Rect(x0, y0, x1, y1) = acc {
-                let pad = Effect::reach_of(&group.effects);
+                let pad = Effect::reach_of(&group.effects) * stretch_of(ancestor_space(doc, p));
                 acc = match transformed_local_bounds(group.transform, (x0, y0, x1, y1)) {
                     Bounds::Rect(x0, y0, x1, y1) => {
                         Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
@@ -1029,7 +1043,7 @@ fn drawn_bounds_inner(doc: &Document, id: NodeId, effects: bool) -> Result<Bound
         acc = acc.union(drawn_bounds_inner(doc, child, effects)?);
     }
     let pad = if effects {
-        Effect::reach_of(&node.effects)
+        Effect::reach_of(&node.effects) * stretch_of(ancestor_space(doc, id))
     } else {
         0.0
     };
@@ -1056,8 +1070,8 @@ fn bounds_in_parent_space_inner(
     // whole function answers in, so they widen the box the renderer and
     // the dirty tracking are cut from — but not the one the layer is said
     // to occupy, which is why the caller chooses.
-    let effect_pad = if effects {
-        Effect::reach_of(&node.effects)
+    let effect_pad = if effects && !node.effects.is_empty() {
+        Effect::reach_of(&node.effects) * stretch_of(ancestor_space(doc, id))
     } else {
         0.0
     };
@@ -5213,9 +5227,17 @@ const OUTLINE_STEP: f32 = 0.08;
 /// not another's. With a margin a uniform slope can never be a ridge,
 /// however steep: it would have to rise by no more than `step` on one
 /// side and fall by more than it on the other.
+///
+/// And the top of what is round it, not a step on a slope: a line's
+/// middle, or its end, has nothing higher beside it the other way either.
+/// A soft edge that curves stands above its neighbours along the way it
+/// runs — its level line bends away from them — but the other way it
+/// climbs into the shape; taken for a ridge, the outline of a blurred or
+/// feathered disc grew spikes in eight directions.
 fn ridge(a: f32, across_x: [f32; 2], across_y: [f32; 2], step: f32) -> bool {
     let crest = |[p, q]: [f32; 2]| a >= p.max(q) - step && (a > p + step || a > q + step);
-    crest(across_x) || crest(across_y)
+    let top = |[p, q]: [f32; 2]| p.max(q) <= a + step;
+    (crest(across_x) && top(across_y)) || (crest(across_y) && top(across_x))
 }
 
 fn outline_band(
@@ -7975,7 +7997,11 @@ fn ring_pieces(
     {
         let (mut points, mut half) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for (p, h) in ring.points.iter().zip(&ring.half) {
-            if points.last().is_some_and(|&l| close(l, *p)) {
+            // Unless the two widths differ: a point put twice to step the
+            // width there is a step, and laid as one it became a taper.
+            if points.last().is_some_and(|&l| close(l, *p))
+                && half.last().is_some_and(|&lh: &f32| (lh - h).abs() < 1e-6)
+            {
                 continue;
             }
             points.push(*p);
@@ -7985,7 +8011,9 @@ fn ring_pieces(
             points.pop();
             half.pop();
         }
-        if points.len() >= 2 {
+        // Laid again only when something was dropped: a ring whose only
+        // doubles are steps is laid as it is.
+        if points.len() >= 2 && points.len() < n {
             let one = StrokeRing {
                 points,
                 half,
@@ -28584,6 +28612,190 @@ mod tests {
         // Non-vacuity: the miter's tip past the corner is ink.
         let once = draw(vec![a, b, c], false, Miter, StrokeCap::Butt);
         assert!(once.get(168, 42).a > 0.9, "the miter's tip");
+    }
+
+    /// An outline on a layer in a group stretched three times across is
+    /// drawn all the way round: it is drawn at the stretch's larger
+    /// scale, and its box, grown by its width in the layer's own space,
+    /// was a third too short top and bottom, where the band was cut flat.
+    #[test]
+    fn an_outline_in_a_stretched_group_goes_all_the_way_round() {
+        let mut doc = Document::new(400, 200, ColorMode::Rgb);
+        let root = doc.root();
+        let group = doc.peek_next_id();
+        let mut g = Node::group("stretched");
+        g.transform = Transform {
+            a: 3.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 50.0,
+            f: 50.0,
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(g),
+        })
+        .unwrap();
+        let mut ring = Node::vector("e", VectorShape::Ellipse { rx: 50.0, ry: 50.0 });
+        ring.transform = Transform::default();
+        if let NodeKind::Vector { fill, .. } = &mut ring.kind {
+            *fill = Some(RED);
+        }
+        ring.effects = vec![Effect::Outline {
+            width: 6.0,
+            color: RED,
+            opacity: 1.0,
+        }];
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 0,
+            node: Box::new(ring),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        // The ellipse's top is at y = 50 on the page; drawn at three
+        // times, the band reaches 18 above it.
+        assert!(page.get(200, 50 - 12).a > 0.5, "the band over the top");
+        assert!(page.get(200, 150 + 12).a > 0.5, "and under the bottom");
+    }
+
+    /// An outline round a blurred disc is a ring, the same all round: a
+    /// curving soft edge was read as a hairline's middle where its level
+    /// line ran near an axis, and the outline grew spikes there, at about
+    /// fifteen degrees either side of each axis.
+    #[test]
+    fn an_outline_round_a_soft_disc_is_a_ring() {
+        let mut doc = Document::new(240, 240, ColorMode::Rgb);
+        let root = doc.root();
+        let mut disc = Node::vector("d", VectorShape::Ellipse { rx: 50.0, ry: 50.0 });
+        disc.transform = Transform::translation(70.0, 70.0);
+        if let NodeKind::Vector { fill, .. } = &mut disc.kind {
+            *fill = Some(RED);
+        }
+        disc.effects = vec![
+            Effect::Blur { sigma: 6.0 },
+            Effect::Outline {
+                width: 3.0,
+                color: RED,
+                opacity: 1.0,
+            },
+        ];
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(disc),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        // How far out from the middle the band reaches, every few degrees.
+        let reach = |deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            (40..115)
+                .rev()
+                .find(|&r| {
+                    let (x, y) = (120.0 + c * r as f32, 120.0 + s * r as f32);
+                    page.get(x as u32, y as u32).a > 0.5
+                })
+                .unwrap_or(0)
+        };
+        let all: Vec<i32> = (0..90).step_by(3).map(|d| reach(d as f32)).collect();
+        let (lo, hi) = (*all.iter().min().unwrap(), *all.iter().max().unwrap());
+        assert!(hi - lo <= 2, "the band reaches as far all round: {all:?}");
+    }
+
+    /// The same through a live copy stretched four times across.
+    #[test]
+    fn an_outline_through_a_stretched_live_copy_goes_all_the_way_round() {
+        let mut doc = Document::new(600, 200, ColorMode::Rgb);
+        let root = doc.root();
+        let original = doc.peek_next_id();
+        let mut ring = Node::vector("e", VectorShape::Ellipse { rx: 25.0, ry: 25.0 });
+        ring.transform = Transform::translation(10.0, 10.0);
+        if let NodeKind::Vector { fill, .. } = &mut ring.kind {
+            *fill = Some(RED);
+        }
+        ring.effects = vec![Effect::Outline {
+            width: 6.0,
+            color: RED,
+            opacity: 1.0,
+        }];
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(ring),
+        })
+        .unwrap();
+        let mut copy = Node::instance("copy", original);
+        copy.transform = Transform {
+            a: 4.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 100.0,
+            f: 80.0,
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(copy),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        // The copy's ellipse is 200 across and 50 high from (140, 90): its
+        // top at y = 90, and its band drawn at four times reaching 24 over.
+        let col: Vec<i32> = (60..95)
+            .map(|y| (page.get(240, y).a * 100.0) as i32)
+            .collect();
+        assert!(
+            page.get(240, 90 - 12).a > 0.5,
+            "the band over the copy's top: {col:?}"
+        );
+    }
+
+    /// A point put twice with two widths is a step in the width there,
+    /// kept as one: laid as one point it became a taper to the next.
+    #[test]
+    fn a_point_put_twice_with_two_widths_is_a_step() {
+        let mut doc = Document::new(300, 120, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector(
+            "step",
+            VectorShape::Path {
+                points: vec![[20.0, 60.0], [150.0, 60.0], [150.0, 60.0], [280.0, 60.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: RED,
+                width: 60.0,
+                widths: vec![1.0, 1.0, 0.2, 0.2],
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                start_marker: Marker::None,
+                end_marker: Marker::None,
+                align: None,
+            });
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        // Just past the step the line is a fifth as wide: 12 across, not
+        // most of the 60 a taper would still have there.
+        assert!(page.get(160, 60 - 20).a < 0.1, "narrow just past the step");
+        assert!(page.get(140, 60 - 20).a > 0.9, "wide just before it");
     }
 
     /// The same on a curve: a curve that ends on a point put twice keeps

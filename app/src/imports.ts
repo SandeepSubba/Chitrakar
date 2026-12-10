@@ -291,3 +291,50 @@ export function unreadable(name: string, bytes: Uint8Array, err: unknown, verb =
   }
   return `Could not ${verb} ${name}: ${said(err)}`;
 }
+
+/** Whether text reads as an SVG from its start: past an XML declaration,
+ * comments, white space and a DOCTYPE (with an internal subset, as
+ * Illustrator writes one), an `<svg` or a prefixed `<svg:svg`. A walk in
+ * one pass: read with a pattern whose comments could stretch over one
+ * another, a run of two hundred bytes of empty comments copied from a
+ * page held the editor for seconds on a paste, and longer for minutes. */
+export function startsAsSvg(text: string): boolean {
+  let at = 0;
+  const n = text.length;
+  const space = () => {
+    while (at < n && /\s/.test(text[at])) at++;
+  };
+  const opens = (word: string) => text.slice(at, at + word.length).toLowerCase() === word;
+  space();
+  if (opens("<?xml")) {
+    const end = text.indexOf(">", at);
+    if (end < 0) return false;
+    at = end + 1;
+  }
+  for (;;) {
+    space();
+    if (opens("<!--")) {
+      const end = text.indexOf("-->", at + 4);
+      if (end < 0) return false;
+      at = end + 3;
+    } else if (opens("<!doctype")) {
+      // To its closing '>', past a bracketed internal subset.
+      const bracket = text.indexOf("[", at);
+      const close = text.indexOf(">", at);
+      if (close < 0) return false;
+      if (bracket >= 0 && bracket < close) {
+        const shut = text.indexOf("]", bracket);
+        if (shut < 0) return false;
+        const after = text.indexOf(">", shut);
+        if (after < 0) return false;
+        at = after + 1;
+      } else {
+        at = close + 1;
+      }
+    } else {
+      break;
+    }
+  }
+  return /^<(?:[\w-]+:)?svg[\s>]/i.test(text.slice(at, at + 64));
+}
+

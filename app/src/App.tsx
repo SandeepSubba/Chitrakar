@@ -74,6 +74,7 @@ import {
   PLACE_EXTENSIONS,
   RAW_EXTENSIONS,
   said,
+  startsAsSvg,
   unreadable,
 } from "./imports";
 import {
@@ -2021,7 +2022,7 @@ interface ToolDrag {
   snapY?: number[];
   /** Move: the other layers' boxes, which the dragged one can be spaced
    * evenly among. */
-  spacers?: Box[];
+  spacers?: Box[][];
 }
 
 /** Effect names as the panel shows them, in the order the picker offers. */
@@ -2256,7 +2257,7 @@ const cropTermsOf = (name: string, page: [number, number]): [number, number] | n
  * other words. */
 const svgFile = (words: string): File | null => {
   const text = words.trim();
-  if (!/^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(text)) return null;
+  if (!startsAsSvg(text)) return null;
   return new File([text], "image.svg", { type: "image/svg+xml" });
 };
 
@@ -2459,17 +2460,30 @@ interface Region {
  * squares off a shape being drawn — and alt draws it from its middle.
  * A lasso is its own outline and takes neither.
  */
+/** The box round points, by a walk: spread into Math.min, a wand's
+ * region of a sky — two hundred thousand points — overflowed the call
+ * stack, and the region would not move. */
+function extentOf(points: Iterable<readonly [number, number] | number[]>): [number, number, number, number] | null {
+  let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const p of points) {
+    if (p[0] < x0) x0 = p[0];
+    if (p[1] < y0) y0 = p[1];
+    if (p[0] > x1) x1 = p[0];
+    if (p[1] > y1) y1 = p[1];
+  }
+  return x0 <= x1 ? [x0, y0, x1, y1] : null;
+}
+
 function regionOutline(drag: ToolDrag, square: boolean): Region | null {
   if (drag.tool === "Lasso") {
     const pts = drag.stroke ?? [];
     if (pts.length < 3) return null;
-    const xs = pts.map((p) => p[0]);
-    const ys = pts.map((p) => p[1]);
+    const [x0, y0, x1, y1] = extentOf(pts) ?? [0, 0, 0, 0];
     return {
-      x: Math.min(...xs),
-      y: Math.min(...ys),
-      w: Math.max(...xs) - Math.min(...xs),
-      h: Math.max(...ys) - Math.min(...ys),
+      x: x0,
+      y: y0,
+      w: x1 - x0,
+      h: y1 - y0,
       points: pts.flat(),
     };
   }
@@ -3520,6 +3534,8 @@ export function App() {
     /** A radial one's axes: the box's units carried onto the page, so
      * its rings are circles there whatever the box's proportions. */
     axes: [number, number, number, number];
+    /** Where the drag is now, in the box's units. */
+    end?: [number, number];
   } | null>(null);
   /** The knife being dragged: where the line started, in document
    * coordinates. */
@@ -6184,23 +6200,45 @@ export function App() {
 
   /** The boxes a dragged layer can be spaced evenly among: every layer
    * not travelling with it, as snapTargets reads them. */
-  const spacerBoxes = (moving: NodeId[]): Box[] => {
+  const spacerBoxes = (moving: NodeId[]): Box[][] => {
     if (!session) return [];
-    const out: Box[] = [];
+    // Two ways of seeing the same page, each asked and the nearer taken:
+    // the layers one by one, groups left out — a group's box ends where
+    // its last member does, and counted beside them it took the place of
+    // the one before, so the spacing they make was not offered — and the
+    // groups as units, their members left out, so the gap between two
+    // grouped objects is offered too.
+    const members: Box[] = [];
+    const units: Box[] = [];
     const seen = seenLayers();
     const related = relatedToAny(moving);
+    const parent = new Map<number, number>();
+    const groups = new Set<number>();
+    for (const l of layers) {
+      parent.set(l.id, l.parent);
+      if (l.kind === "group") groups.add(l.id);
+    }
+    const inGroup = (id: number) => {
+      let up = parent.get(id);
+      for (let hops = 0; up !== undefined && hops <= layers.length; hops++) {
+        if (groups.has(up) && !related.has(up)) return true;
+        const next = parent.get(up);
+        if (next === up) break;
+        up = next;
+      }
+      return false;
+    };
     for (const layer of layers) {
       const id = layer.id as NodeId;
       if (!seen.has(layer.id)) continue;
       if (related.has(id)) continue;
-      // A group's box is its members' and ends where the last of them
-      // does: counted beside them, it took the place of the one before,
-      // and the even spacing they make was not offered.
-      if (layer.kind === "group") continue;
       const b = session.bounds_of(id);
-      if (b.length === 4) out.push([b[0], b[1], b[0] + b[2], b[1] + b[3]]);
+      if (b.length !== 4) continue;
+      const box: Box = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
+      if (layer.kind !== "group") members.push(box);
+      if (!inGroup(layer.id)) units.push(box);
     }
-    return out;
+    return [members, units];
   };
 
   /** Nudge a point being drawn onto the nearest of the lines it can
@@ -7936,8 +7974,13 @@ export function App() {
           // middle rather than by the pointer: what wants to land on
           // the page's edge is the region's edge, not the place inside
           // it the hand happened to take hold of.
-          const xs = antRings.flat().map((p) => p[0]);
-          const ys = antRings.flat().map((p) => p[1]);
+          // A region turned inside out is drawn with the page's own edge
+          // as a ring of it: by its own edges is by the hole's, not the
+          // page's, which a drag's first pixels snapped back onto.
+          const pageRing = (ring: [number, number][]) =>
+            ring.every(([px, py]) => (px === 0 || px === docSize[0]) && (py === 0 || py === docSize[1]));
+          const own = antRings.length > 1 ? antRings.filter((r) => !pageRing(r)) : antRings;
+          const box = extentOf(own.flat());
           const [sx, sy] = snapTargets([]);
           toolDragRef.current = {
             tool,
@@ -7947,9 +7990,7 @@ export function App() {
             lastY: y,
             moved: false,
             region: was,
-            b0: xs.length
-              ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
-              : undefined,
+            b0: box ?? undefined,
             snapX: sx,
             snapY: sy,
           };
@@ -8494,6 +8535,7 @@ export function App() {
         [x, y] = [fx + Math.cos(ang) * len, fy + Math.sin(ang) * len];
       }
       const [u, v] = gradTool.unit(x, y);
+      gradTool.end = [u, v];
       const [su, sv] = gradTool.start;
       const had = gradTool.vector.gradient;
       const white = inkOf("#ffffff");
@@ -8784,7 +8826,12 @@ export function App() {
         for (const axis of ["x", "y"] as const) {
           const caught = axis === "x" ? sx.guide !== null : sy.guide !== null;
           const box: Box = [b[0] + mx, b[1] + my, b[2] + mx, b[3] + my];
-          const even = equalSpacing(box, drag.spacers ?? [], axis, caught ? 1e-6 : tol);
+          const even = (drag.spacers ?? [])
+            .map((boxes) => equalSpacing(box, boxes, axis, caught ? 1e-6 : tol))
+            .reduce<ReturnType<typeof equalSpacing>>(
+              (best, o) => (o && (!best || Math.abs(o.delta) < Math.abs(best.delta)) ? o : best),
+              null,
+            );
           if (!even) continue;
           if (axis === "x") mx += even.delta;
           else my += even.delta;
@@ -8988,8 +9035,16 @@ export function App() {
       return;
     }
     if (gradToolRef.current && session) {
-      // A press that never moved previewed nothing, and commits nothing.
+      // A press that never moved previewed nothing, and commits nothing;
+      // nor does a drag let go where it began, which left a ramp of no
+      // length — one colour on the page, another in an SVG of it.
+      const g = gradToolRef.current;
       gradToolRef.current = null;
+      if (g.end && Math.hypot(g.end[0] - g.start[0], g.end[1] - g.start[1]) < 1e-4) {
+        session.cancel_preview();
+        refresh(session);
+        return;
+      }
       if (session.commit_preview()) refresh(session);
       return;
     }
@@ -10149,6 +10204,17 @@ export function App() {
         const inside = rows
           .slice(at + 1)
           .find((l) => l.parent === group && l.kind !== "group");
+        // Held to the region picked out, as an adjustment over the page
+        // is, and in the same step: Only on a layer inverted the whole
+        // picture with the region still standing.
+        if (inside && antRings.length > 0) {
+          try {
+            session.mask_from_selection(inside.id as NodeId, false);
+            session.merge_last();
+          } catch {
+            // Not held, it is still the adjustment asked for.
+          }
+        }
         setSelected(inside ? inside.id : group);
         setMultiSel([]);
         refresh(session);
@@ -11293,7 +11359,10 @@ export function App() {
         // as it is in every editor: what is inside it goes from the picked
         // layer — hidden by a mask here, since nothing is cut away — where
         // the whole photograph went with no word. On a row, it is the row's.
-        if (!row && antRings.length > 0 && selected !== null) {
+        // With one layer picked, as Edit › Delete (whose row shows this
+        // key) and Copy read it: with two, the key hid the region on one
+        // and the row deleted both.
+        if (!row && aboutRegion()) {
           maskFromSelection(true);
           return;
         }
@@ -15485,14 +15554,16 @@ export function App() {
       // An SVG comes as words, not a file: as image/svg+xml, or as the
       // plain text a drawing program's "Copy as SVG" puts there. Edit ›
       // Paste placed it and Ctrl+V did nothing.
+      // The SVG first, where a drawing program offers it beside a picture
+      // of itself, as Edit › Paste takes it: Ctrl+V placed the flat
+      // picture and the menu the shapes.
       const words = e.clipboardData?.getData("image/svg+xml") || e.clipboardData?.getData("text/plain") || "";
-      const image =
-        Array.from(e.clipboardData?.files ?? []).find((f) => f.type.startsWith("image/")) ??
-        svgFile(words);
+      const svg = svgFile(words);
+      const image = svg ?? Array.from(e.clipboardData?.files ?? []).find((f) => f.type.startsWith("image/"));
       // Said to be there and handed over empty, as Chromium hands an
       // image/svg+xml item to the event: asked for the way the menu's
       // Paste asks, which reads it.
-      if (!image && e.clipboardData?.types.includes("image/svg+xml")) {
+      if (!svg && e.clipboardData?.types.includes("image/svg+xml")) {
         pasteSeen.current = true;
         e.preventDefault();
         pasteFromMenuRef.current();
@@ -16419,8 +16490,12 @@ export function App() {
               let size = draft.bytes.length;
               for (const b of parts?.values() ?? []) size += b.length;
               const name = draft.name ?? "the draft";
-              if (!(await saidOpening(name, size, () => openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map()))))
+              if (!(await saidOpening(name, size, () => openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map())))) {
+                // The rest are still offered: they waited until the next
+                // visit behind one that would not open.
+                offerNextDraft(draft.slot);
                 return;
+              }
               // Back with the file it had, so Save writes there again;
               // and, unless that file already held it, as work still to
               // save — it is a draft because it was not written down,
@@ -26298,10 +26373,13 @@ function KindProps({
         <label className="row">
           <input
             type="checkbox"
-            checked={v.fill !== null}
+            // A gradient is the fill too: unticked with one set, the box
+            // said no fill while the gradient went on painting in its
+            // place. Let go of, both go.
+            checked={v.fill !== null || !!grad}
             onChange={(e) =>
               onEdit(
-                patch({ fill: e.target.checked ? authored("#6c8cff") : null }),
+                patch(e.target.checked ? { fill: authored("#6c8cff") } : { fill: null, gradient: null }),
                 false,
               )
             }

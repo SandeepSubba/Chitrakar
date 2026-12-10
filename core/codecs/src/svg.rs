@@ -2529,6 +2529,15 @@ fn write_gradient_def(doc: &Document, g: &Gradient, name: &str, defs: &mut Strin
             .partial_cmp(&b.offset)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    // A line of no length is its first colour throughout, as the page
+    // paints it; SVG paints such a line its last, and the export of a
+    // ramp dragged out and back to where it began came out another
+    // colour.
+    if let Gradient::Linear { from, to, .. } = g {
+        if (to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) < 1e-12 {
+            stops.truncate(1);
+        }
+    }
     for stop in stops {
         let a = stop.color.alpha();
         let _ = writeln!(

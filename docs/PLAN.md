@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-fifth: a bow-tie refused a combine, effects cut flat in a
+     stretched group, an outline's spikes round a soft edge, a paste held
+     for seconds by two hundred bytes of comments, a copy of photographs
+     stopping the engine, a mask's softness lost out of a stretched group,
+     a soft region's export cut at its half, a line inside a region
+     spilling out.
      The eighty-fourth: a restored draft let go of before this tab kept
      it, a share's file brought into the next share, an anchor moving a
      curving path's taper, Alt refused a cut at a corner, Align leaving a
@@ -13241,6 +13247,58 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-fifth audit (December 2026).** Its check of round 84: a
+  bow-tie or a figure eight was refused a combine as a line, its two
+  lobes cancelling when measured signed, and so was a small square in a
+  group scaled a thousand times (measured unsigned, against its own
+  size); the gap between grouped objects was no longer offered as even
+  spacing (both ways asked, members and groups as units, the nearer
+  taken); Trim said the artwork reached every side of a page whose
+  artwork only covered its top-left corner (clear pixels are empty
+  wherever any corner is clear, else each corner's colour in turn); a
+  point put twice to step a stroke's width there became a taper (kept
+  where its two widths differ); a restore that failed to open stopped the
+  rest being offered. Limit: a frame flipped and given a size moves what
+  is pinned to its start with it.
+  Its editing pass, gradients, fills and effects: in a group stretched
+  unevenly, a shadow, an outline or a blur was drawn at the stretch's
+  larger scale and boxed at its smaller, and cut flat across the short
+  way (boxed by the stretch); an outline round a blurred, feathered or
+  softly brushed edge grew spikes in eight directions, a curving slope
+  taken for a hairline's middle (a crest has nothing higher beside it
+  the other way, on the GPU as well); unticking a gradient-filled
+  shape's Fill left the gradient painting and the box saying no fill
+  (both go); a gradient dragged out and back to where it began kept a
+  ramp of no length, its first colour on the page and its last in an SVG
+  (dropped, and written as its first colour). Limits: a group stretched
+  five times makes every effect's length five times; a bevel's angle in
+  a turned group is the group's; a glow with a large spread bands in an
+  SVG reader.
+  Its files pass, the clipboard and drops: a paste of two hundred bytes
+  of empty comments held the editor for seconds, a pattern reading an
+  SVG's start backtracking through every split of them (read in one
+  pass, which also takes a prefixed <svg:svg> and a doctype with its own
+  subset, as a dropped file is); copying photographs made a second whole
+  copy of every one, and sixteen copied twice stopped the engine (the
+  clipboard shares the document's pixels); Ctrl+V placed a drawing
+  program's flat picture where Edit › Paste placed its SVG (the SVG
+  first, both ways). Limits: a copy of a region where the layer draws
+  nothing pastes a hidden layer; pictures the browser decodes (WebP,
+  GIF, HEIC) lose a wide gamut; a two-bit CMYK TIFF is refused.
+  Its interface pass, selections: a layer's mask picked out of a group
+  stretched two by a half came back a quarter as soft, and each round
+  sharpened it (carried out between the right spaces); moving a wand's
+  region of a sky overflowed the call stack (its box walked, not spread);
+  a soft region's export was cut across the middle of its fade (boxed by
+  where it covers anything); Stroke selection inside a region narrower
+  than the line laid half the ink outside, and none on a thin arm (the
+  edge stroked inside itself); a region turned inside out snapped by the
+  page's edges (by its own); Adjust › Only on a layer ignored the region
+  (held to it, in one step); the Delete key hid the region on one of
+  two picked layers where Edit › Delete took both (both hide it only
+  with one picked). Limits: at the deepest zoom pictures are smoothed;
+  a marquee's edges are fractional away from 100%; the canvas's menu has
+  no region rows.
   **An eighty-fourth audit (December 2026).** Its check of round 83: an
   anchor added on a straight run of a tapered path that curved elsewhere
   moved the taper along the run, since such a path's widths are read
