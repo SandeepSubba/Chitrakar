@@ -2771,7 +2771,7 @@ export function App() {
       if (e.key !== "Escape") return;
       // A window or a menu opened over the pick takes its Escape first:
       // taken here, it stayed open for a second press.
-      if (document.querySelector(WINDOWS)) return;
+      if (document.querySelector(`${WINDOWS}, .tool-flyout`)) return;
       // Only the pick: the same Escape let go of the White balance layer
       // as well, and its sliders went with it.
       e.stopImmediatePropagation();
@@ -5804,11 +5804,19 @@ export function App() {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") spaceRef.current = false;
     };
+    // Let go of with the window: Space released in another window never
+    // comes up here, and every drag after was the hand's, with nothing
+    // on screen to say so.
+    const onBlur = () => {
+      spaceRef.current = false;
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
     // `showKeys` is in here because Escape reads it: without it the
     // listener would keep a closure from before the sheet opened.
@@ -7163,9 +7171,19 @@ export function App() {
     // gesture has to know where the rulers are.
     const overRuler = (ev: { clientX: number; clientY: number }) =>
       vertical ? ev.clientX - rect.left < RULER : ev.clientY - rect.top < RULER;
-    setGuideDrag({ vertical, index, at: positionOf(e) });
+    // A guide taken hold of is held where it was taken, as a layer is:
+    // put where the pointer was, a click on its grab line moved it by as
+    // far as the press was from it, four pixels or sixteen, and each such
+    // click was a step.
+    const held = index !== null ? guideNow.current.guides[index] : undefined;
+    const heldAt = held === undefined ? null : "Vertical" in held ? held.Vertical : held.Horizontal;
+    const pressedAt = positionOf(e);
+    const placedAt = (ev: { clientX: number; clientY: number }) =>
+      heldAt === null ? positionOf(ev) : heldAt + positionOf(ev) - pressedAt;
+    const [downX, downY] = [e.clientX, e.clientY];
+    setGuideDrag({ vertical, index, at: placedAt(e) });
     const onMove = (ev: PointerEvent) =>
-      setGuideDrag((g) => (g ? { ...g, at: positionOf(ev) } : g));
+      setGuideDrag((g) => (g ? { ...g, at: placedAt(ev) } : g));
     const onCancel = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
@@ -7187,10 +7205,23 @@ export function App() {
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey, true);
       setGuideDrag(null);
-      const at = Math.round(positionOf(ev) * 100) / 100;
+      // A press on a guide that did not move is not a move: it was a
+      // click meant for what is under it.
+      if (heldAt !== null && Math.hypot(ev.clientX - downX, ev.clientY - downY) < 3) return;
+      // The guide held, found again by where it was: an undo while it
+      // was held changed the list under it, and the one at its old place
+      // in the list was another guide, thrown away in its stead.
+      const now =
+        heldAt === null
+          ? null
+          : guideNow.current.guides.findIndex((g) =>
+              vertical ? "Vertical" in g && g.Vertical === heldAt : "Horizontal" in g && g.Horizontal === heldAt,
+            );
+      if (now === -1) return; // undone away while it was held
+      const at = Math.round(placedAt(ev) * 100) / 100;
       const limit = vertical ? docSizeRef.current[0] : docSizeRef.current[1];
       const keep = !overRuler(ev) && at >= 0 && at <= limit;
-      const next = guideNow.current.guides.filter((_, i) => i !== index);
+      const next = guideNow.current.guides.filter((_, i) => i !== now);
       if (keep) {
         next.push(vertical ? { Vertical: at } : { Horizontal: at });
       } else if (index === null) {
@@ -9651,10 +9682,16 @@ export function App() {
     // A side catches lines by its middle, below, not by the pointer: on
     // a turned layer the pointer can run along a guide while the side
     // is nowhere near it, and the side stood still on the guide.
-    if (drag.snapX && drag.snapY && !(e.ctrlKey || e.metaKey) && !side) {
-      const tol = prefs.snap / view.zoom;
-      const sx = snapAxis([px], drag.snapX, tol);
-      const sy = snapAxis([py], drag.snapY, tol);
+    // Only a corner pulled free (shift) follows the pointer onto a line.
+    // One keeping its proportions is caught by where it would be (below):
+    // caught by the pointer, it leapt to a guide from three times the
+    // snap distance, on a turned layer far from the pointer, and showed
+    // the line the pointer was near beside the one it landed on.
+    const tol = prefs.snap / view.zoom;
+    const snapsCorner = !!drag.snapX && !!drag.snapY && !(e.ctrlKey || e.metaKey) && !side;
+    if (snapsCorner && e.shiftKey) {
+      const sx = snapAxis([px], drag.snapX!, tol);
+      const sy = snapAxis([py], drag.snapY!, tol);
       px += sx.delta;
       py += sy.delta;
       if (sx.guide !== null) next.x.push(sx.guide);
@@ -9726,15 +9763,33 @@ export function App() {
             : NaN;
       return Number.isFinite(k) && k > 0 ? k : null;
     };
-    const locked = (cx: number, cy: number) =>
-      Math.max(
-        MIN_SIZE / Math.max(w0, h0),
-        // A caught axis is exact — the corner is on that line and the
-        // other side follows from the shape. With neither caught, the
-        // diagonal decides.
-        onCaught() ??
-          (Math.abs(cx - fx) * w0 + Math.abs(cy - fy) * h0) / (w0 * w0 + h0 * h0),
-      );
+    /** With the proportions kept, the line the corner itself comes near
+     * where the diagonal puts it (`k` along it), and how far along it to
+     * go to land on that line — the nearer, where it comes near two. */
+    const cornerCaught = (k: number): number | null => {
+      if (!pageOf || !snapsCorner || e.shiftKey) return null;
+      const pf = pageOf(fx, fy);
+      const pc = pageOf(west ? x0 : x1, north ? y0 : y1);
+      const at = [pf[0] + k * (pc[0] - pf[0]), pf[1] + k * (pc[1] - pf[1])];
+      const sx = snapAxis([at[0]], drag.snapX!, tol);
+      const sy = snapAxis([at[1]], drag.snapY!, tol);
+      const tries: { d: number; k: number; g: Guides }[] = [];
+      if (sx.guide !== null && Math.abs(pc[0] - pf[0]) > 1e-6)
+        tries.push({ d: Math.abs(sx.delta), k: (at[0] + sx.delta - pf[0]) / (pc[0] - pf[0]), g: { x: [sx.guide], y: [] } });
+      if (sy.guide !== null && Math.abs(pc[1] - pf[1]) > 1e-6)
+        tries.push({ d: Math.abs(sy.delta), k: (at[1] + sy.delta - pf[1]) / (pc[1] - pf[1]), g: { x: [], y: [sy.guide] } });
+      const best = tries.filter((t) => t.k > 0).sort((a, b) => a.d - b.d)[0];
+      if (!best) return null;
+      setGuides((g) => (g.x[0] === best.g.x[0] && g.y[0] === best.g.y[0] ? g : best.g));
+      return best.k;
+    };
+    const locked = (cx: number, cy: number) => {
+      // With neither axis caught, the diagonal decides; a caught axis is
+      // exact — the corner is on that line and the other side follows
+      // from the shape.
+      const along = (Math.abs(cx - fx) * w0 + Math.abs(cy - fy) * h0) / (w0 * w0 + h0 * h0);
+      return Math.max(MIN_SIZE / Math.max(w0, h0), onCaught() ?? cornerCaught(along) ?? along);
+    };
     // A side moves one axis and leaves the other be, the way a side
     // handle does everywhere; only a corner keeps the proportions.
     const free = e.shiftKey || side;
@@ -14881,6 +14936,12 @@ export function App() {
   const developAgain = async () => {
     const layer = layerAt(selected);
     if (!session || !layer?.developed) return;
+    // Locked, said before the window opens: refused only when Done was
+    // pressed, the window's work went with the refusal.
+    if (heldByLock(layer.id as NodeId)) {
+      alert(`${layer.name} is locked: unlock it to develop it again.`);
+      return;
+    }
     // One raw file at a time: another being developed holds the engine's.
     if (rawBusy.current || againBusy.current) {
       alert(`${layer.name} was not opened to develop again: another raw file is being developed. Try again when it is done.`);
@@ -15015,8 +15076,17 @@ export function App() {
         // Deleted while it was being developed: passed over, as one
         // deleted before its turn is, rather than ending the run.
         if (!(JSON.parse(session.layers_json()) as LayerInfo[]).some((l) => l.id === t.id)) continue;
-        if (got) session.stage_redevelop_pixels(t.id, got.rgba, got.width, got.height, own);
-        else session.stage_redevelop(t.id, own);
+        // Locked meanwhile: passed over and said, as one locked before.
+        // Read from the layers of the moment the run began, a lock put on
+        // during it was found only by the engine, whose refusal ended the
+        // run and left the pictures after it undeveloped.
+        try {
+          if (got) session.stage_redevelop_pixels(t.id, got.rgba, got.width, got.height, own);
+          else session.stage_redevelop(t.id, own);
+        } catch (err) {
+          if (!/locked layer/.test(said(err))) throw err;
+          lockedHere.push(t.name);
+        }
       }
     } catch (err) {
       alert(`Could not develop every picture: ${said(err)}`);
@@ -15079,6 +15149,11 @@ export function App() {
       answerPdf();
       return;
     }
+    // Another document opened while the page was drawn (the desktop
+    // shell's own menu reaches past the window): the page went into the
+    // document that was gone, and an Open put the one it was opened over
+    // back in place of the one just opened.
+    const gone = () => liveSession.current !== session;
     try {
       const was: [number, number] = [session.width, session.height];
       const drawing = drawPdfPage(ask.bytes, page, dpi);
@@ -15088,6 +15163,11 @@ export function App() {
         drawn = await drawing.done;
       } finally {
         setPdfDrawing(null);
+      }
+      if (gone()) {
+        pdfUndoOpen.current = null;
+        alert(`${ask.name} was not ${ask.opening ? "opened" : "placed"}: another document was opened while its page was drawn.`);
+        return;
       }
       setImporting(`Reading ${ask.name}…`);
       await nextPaint();
@@ -15127,7 +15207,8 @@ export function App() {
       // Stopped is what was asked for, and needs no word.
       if (!(err instanceof Error && err.message === PDF_STOPPED))
         alert(`Could not ${pdfUndoOpen.current ? "open" : "place"} ${ask.name}: ${said(err)}`);
-      pdfUndoOpen.current?.();
+      // Not over a document opened since: it is the one in hand now.
+      if (!gone()) pdfUndoOpen.current?.();
       pdfUndoOpen.current = null;
     } finally {
       setImporting(null);

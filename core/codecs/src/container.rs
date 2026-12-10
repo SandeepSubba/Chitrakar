@@ -118,6 +118,17 @@ struct VersionSaid {
 /// to. A camera's raw file and a face are packed already, or nearly; a
 /// megabyte of deflate that is a gigabyte of noughts is neither, and was
 /// read to its end before its bytes were found to be no file at all.
+/// Whether the first bytes of a PNG are its signature and a header of
+/// this size (either way round, as `says_size` takes it).
+fn png_header_says(head: &[u8], width: u32, height: u32) -> bool {
+    if head.len() < 24 || &head[..8] != b"\x89PNG\r\n\x1a\n" || &head[12..16] != b"IHDR" {
+        return false;
+    }
+    let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+    let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+    (w, h) == (width, height) || (h, w) == (width, height)
+}
+
 fn bombed(entry: &zip::read::ZipFile<'_>) -> bool {
     entry.size() > 16 << 20 && entry.size() / entry.compressed_size().max(1) > 30
 }
@@ -566,6 +577,12 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     let used = doc.in_use();
     const ORIGINALS_MOST: u64 = 2 << 30;
     let mut read_so_far: u64 = 0;
+    // Where each entry read so far keeps its bytes. A zip's directory can
+    // name one stream under a hundred names, each inflating to a
+    // gigabyte for the price of its line in the directory: a 1 MB file
+    // held the page for a minute and a half. A stream is read once, under
+    // the first name that points at it; the rest are left out.
+    let mut streams_read = std::collections::HashSet::new();
     for (written, name) in &entries {
         let Some(id) = name.strip_prefix(ORIGINALS) else {
             continue;
@@ -587,7 +604,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         let Ok(entry) = zip.by_name(written) else {
             continue;
         };
-        if bombed(&entry) {
+        if bombed(&entry) || !streams_read.insert(entry.data_start()) {
             continue;
         }
         if read_so_far + entry.size() > ORIGINALS_MOST {
@@ -606,6 +623,9 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // that has been tampered with is not developed from.
         doc.restore_original_bytes(id, bytes);
     }
+    // Every picture together, no more than the engine can hold at once.
+    const PICTURES_MOST: u64 = 3 << 30;
+    let mut pictures_so_far: u64 = 0;
     for (written, name) in &entries {
         let Some(id) = name
             .strip_prefix("resources/")
@@ -614,6 +634,11 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         else {
             continue;
         };
+        // Only the pictures something shows, as only the originals a layer
+        // develops from: the rest go at the next save in any case.
+        if !used.pictures.contains(&id) {
+            continue;
+        }
         // A picture that cannot be read is left out, as one that is not
         // there is: the document opens and says which layers name what it
         // does not hold (`missing_pictures`). One damaged mask's picture
@@ -622,19 +647,37 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // could be: its pixels whole, with room for PNG's own framing. An
         // entry of four megabytes that inflated to four gigabytes was read
         // to the end, and the engine kept the memory.
-        let Some(most) = doc
+        // And no picture is larger than the editor holds: the manifest
+        // said 100000 × 100000, and forty gigabytes were allowed for.
+        let Some((w, h)) = doc
             .resource(&id)
-            .map(|r| (r.width as u64) * (r.height as u64) * 4 * 101 / 100 + (1 << 20))
+            .map(|r| (r.width, r.height))
+            .filter(|(w, h)| (*w as u64) * (*h as u64) <= crate::MAX_PICTURE_PIXELS)
         else {
             continue;
         };
+        let pixels = (w as u64) * (h as u64) * 4;
+        if pictures_so_far + pixels > PICTURES_MOST {
+            continue;
+        }
+        let most = pixels * 101 / 100 + (1 << 20);
         let mut png = Vec::new();
-        let Ok(entry) = zip.by_name(written) else {
+        let Ok(mut entry) = zip.by_name(written) else {
             continue;
         };
+        if !streams_read.insert(entry.data_start()) {
+            continue;
+        }
+        // Its header first, which says its size in its first few bytes:
+        // the whole entry was read before a picture of another size was
+        // found out.
+        if (&mut entry).take(33).read_to_end(&mut png).is_err() || !png_header_says(&png, w, h) {
+            continue;
+        }
         if entry.take(most + 1).read_to_end(&mut png).is_err() || png.len() as u64 > most {
             continue;
         }
+        pictures_so_far += pixels;
         if !doc
             .resource(&id)
             .is_some_and(|r| crate::says_size(&png, r.width, r.height))
@@ -672,6 +715,11 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     // entry listed four thousand times was read and registered four
     // thousand times, two gigabytes for a file of 220 KB.
     let mut faces_read = std::collections::HashSet::new();
+    // All the faces together, no more than a type library's worth: three
+    // hundred listed under sixteen megabytes each took the engine's whole
+    // memory from a 43 KB file.
+    const FACES_MOST: u64 = 256 << 20;
+    let mut faces_so_far: u64 = 0;
     for font in manifest.fonts {
         if !faces_read.insert(font.file.clone()) {
             continue;
@@ -684,7 +732,10 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // not one, and is not read to its end.
         const FACE_MOST: u64 = chitrakar_render::text::FACE_MOST as u64;
         let read = zip.by_name(&named(&font.file)).ok().and_then(|entry| {
-            if bombed(&entry) {
+            if bombed(&entry)
+                || !streams_read.insert(entry.data_start())
+                || faces_so_far + entry.size() > FACES_MOST
+            {
                 return None;
             }
             let mut bytes = Vec::new();
@@ -696,7 +747,10 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
                 .map(|_| bytes)
         });
         match read {
-            Some(bytes) => fonts.push((font.name, bytes)),
+            Some(bytes) => {
+                faces_so_far += bytes.len() as u64;
+                fonts.push((font.name, bytes))
+            }
             None => lost.push(format!(
                 "its font \"{}\" could not be read, and its text is set in the bundled face",
                 font.name
@@ -868,6 +922,51 @@ mod tests {
         assert!(bomb.len() < 1 << 20, "small on disk: {}", bomb.len());
         let opened = load_chitra(&bomb).unwrap();
         assert!(opened.resource(&red).unwrap().rgba8.is_empty(), "left out");
+    }
+
+    /// A picture the manifest says is larger than the editor holds is not
+    /// read at all, nor one whose header says another size: a hundred
+    /// names in a 1 MB file, each declared 100000 × 100000, were each read
+    /// to the forty gigabytes allowed for them.
+    #[test]
+    fn a_picture_declared_past_what_is_held_is_not_read() {
+        let mut doc = Document::new(16, 16, ColorMode::Rgb);
+        let red = doc.add_resource(2, 2, [255, 0, 0, 255].repeat(4));
+        showing(&mut doc, &red, None);
+        let whole = save_chitra(&doc).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&whole[..])).unwrap();
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..zip.len() {
+            let mut e = zip.by_index(i).unwrap();
+            let name = e.name().to_string();
+            let mut body = Vec::new();
+            e.read_to_end(&mut body).unwrap();
+            if name == MANIFEST_PATH {
+                let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let r = &mut v["document"]["resources"][&red];
+                r["width"] = serde_json::json!(100000);
+                r["height"] = serde_json::json!(100000);
+                body = v.to_string().into_bytes();
+            }
+            out.start_file(&name, SimpleFileOptions::default()).unwrap();
+            out.write_all(&body).unwrap();
+        }
+        let tampered = out.finish().unwrap().into_inner();
+        let opened = load_chitra(&tampered).unwrap();
+        assert!(
+            opened.resource(&red).is_none_or(|r| r.rgba8.is_empty()),
+            "left out"
+        );
+        assert!(!png_header_says(
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03",
+            2,
+            2
+        ));
+        assert!(png_header_says(
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02",
+            2,
+            2
+        ));
     }
 
     /// A draft's fonts are stored, not deflated — they are written after

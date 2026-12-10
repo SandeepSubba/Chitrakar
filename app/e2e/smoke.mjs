@@ -1453,6 +1453,9 @@ assert(px[3] === 0, "resize is a single undo step");
   await page.waitForTimeout(150);
   const se = await page.locator(".handle.se").boundingBox();
   await page.mouse.move(se.x + 5, se.y + 5);
+  // Free (Shift), so the corner is where the pointer is; one keeping its
+  // proportions is caught by where the diagonal puts it instead.
+  await page.keyboard.down("Shift");
   await page.mouse.down();
   // Aim three document pixels short of the page's vertical centre (640).
   await page.mouse.move(...toScreen(637, 500), { steps: 8 });
@@ -1462,6 +1465,7 @@ assert(px[3] === 0, "resize is a single undo step");
   );
   assert(vertical === 1, "a vertical guide shows while the corner is caught");
   await page.mouse.up();
+  await page.keyboard.up("Shift");
   await page.waitForTimeout(250);
   // Outline points are relative to the canvas host, not the viewport.
   const host = await page.locator(".canvas-host").boundingBox();
@@ -3612,6 +3616,21 @@ assert(
   assert(
     (await page.locator(".guide-overlay .guide").count()) === 1,
     "which undoes like any other edit",
+  );
+  // A click on a guide's grab line, a few pixels off the line, leaves it
+  // where it is: it was put where the pointer was, and each click was a
+  // step in the history.
+  const hitX = await page.$eval(".guide-overlay .guide-hit", (el) => Number(el.getAttribute("x1")));
+  const historyRows = async () => (await page.locator(".history-panel li, [aria-label='History'] li").count());
+  const rowsBefore = await historyRows();
+  await page.mouse.move(host.x + hitX + 3, host.y + 250);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const hitAfter = await page.$eval(".guide-overlay .guide-hit", (el) => Number(el.getAttribute("x1")));
+  assert(
+    Math.abs(hitAfter - hitX) < 0.5 && (await historyRows()) === rowsBefore,
+    `a click on a guide leaves it where it was (${hitX} -> ${hitAfter})`,
   );
   await page.screenshot({ path: join(OUT, "guides.png") });
 }

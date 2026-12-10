@@ -1498,6 +1498,40 @@ pub fn filter_reach(doc: &Document) -> u32 {
         .fold(0u32, u32::saturating_add)
 }
 
+/// How far past the page's edge the filters read, drawing the page: as
+/// `filter_reach`, but for a twirl or a pinch on the page itself only as
+/// far as its circle hangs past the edge. Across the whole circle — what
+/// a pixel inside it reads, and what a repaint is grown by — a twirl at
+/// its defaults asked an export for a margin of a thousand pixels round a
+/// photograph whose circle lies inside it, and a 12-megapixel one could
+/// not be exported at its own size.
+pub fn reach_past_page(doc: &Document) -> u32 {
+    let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
+    doc.nodes()
+        .map(|(id, node)| match &node.kind {
+            NodeKind::Filter(Filter::Twirl { radius, center, .. })
+            | NodeKind::Filter(Filter::Pinch { radius, center, .. })
+                if ancestor_space(doc, *id) == Transform::default() =>
+            {
+                let ([cx, cy], r) = warp_circle(*radius, *center, (w, h));
+                let over = (r - cx)
+                    .max(cx + r - w)
+                    .max(r - cy)
+                    .max(cy + r - h)
+                    .max(0.0);
+                // A pixel on the page reads from anywhere in the circle,
+                // and the circle's farthest past the page is this far.
+                if over > 0.0 {
+                    ((over.min(2.0 * r).ceil()) as u32).saturating_add(2)
+                } else {
+                    0
+                }
+            }
+            _ => node_reach(doc, *id, node),
+        })
+        .fold(0u32, u32::saturating_add)
+}
+
 /// How far, in pixels, the filters drawn *after* a layer read what it
 /// left: the summed reach of every layer later in the drawing order —
 /// its later siblings, its ancestors' later siblings, a copy of any of
@@ -4866,10 +4900,20 @@ fn render_child(
                 // Worked out over what is wanted of the surface, and as
                 // far past it as the filters above read, rather than
                 // over the whole margin a frame is drawn with.
+                // That reach is in the page's pixels, and the surface's
+                // are the view's: zoomed in three times, a blur under a
+                // ripple was worked out a third as far past the window as
+                // the ripple reads, and the ripple drew what was not yet
+                // blurred — seams across the middle after a pan.
+                let reach = reach_above(doc, child);
+                let view = max_scale(parent) / max_scale(ancestor_space(doc, child)).max(1e-6);
+                let reach = if reach == u32::MAX || !view.is_finite() {
+                    reach
+                } else {
+                    (reach as f32 * view.max(1.0)).ceil().min(u32::MAX as f32) as u32
+                };
                 let write = match dst.wanted {
-                    Some(wanted) => wanted
-                        .grown(reach_above(doc, child), dst.width, dst.height)
-                        .intersect(clip),
+                    Some(wanted) => wanted.grown(reach, dst.width, dst.height).intersect(clip),
                     None => clip,
                 };
                 apply_filter(doc, filter, node.opacity, mask, dst, clip, write, parent)
@@ -15736,10 +15780,14 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
                     (sat * (1.0 + ds * take)).clamp(0.0, 1.0),
                     band_lightness(light, dl * take),
                 );
+                // What stands above white goes on past it, as through
+                // Curves: read only up to white, a sky held above it by an
+                // exposure was flattened to white and came back grey.
+                let over = |v: f32| (v - 1.0).hi(0.0);
                 (
-                    chitrakar_color::srgb_to_linear(nr),
-                    chitrakar_color::srgb_to_linear(ng),
-                    chitrakar_color::srgb_to_linear(nb),
+                    chitrakar_color::srgb_to_linear(nr) + over(r),
+                    chitrakar_color::srgb_to_linear(ng) + over(g),
+                    chitrakar_color::srgb_to_linear(nb) + over(b),
                 )
             }
         }
@@ -15956,10 +16004,15 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
                 } else {
                     (nr, ng, nb)
                 };
+                // What stands above white goes on past it, as through
+                // Curves: at a setting that changed nothing in a photograph,
+                // an exposure's highlights were flattened to white and
+                // came back grey when the exposure was taken down after.
+                let over = |v: f32| (v - 1.0).hi(0.0);
                 (
-                    chitrakar_color::srgb_to_linear(nr),
-                    chitrakar_color::srgb_to_linear(ng),
-                    chitrakar_color::srgb_to_linear(nb),
+                    chitrakar_color::srgb_to_linear(nr) + over(r),
+                    chitrakar_color::srgb_to_linear(ng) + over(g),
+                    chitrakar_color::srgb_to_linear(nb) + over(b),
                 )
             }
         }
@@ -29745,6 +29798,153 @@ mod tests {
     /// The margin's corner, where nothing above reaches, is left exactly
     /// as the page is with no filter on it at all, which is how the test
     /// knows the trimming is live rather than the whole margin filtered.
+    /// What stands above white goes on past Colour balance and Colour
+    /// bands, as past Curves: read only up to white, a sky an exposure
+    /// held above it was flattened at a setting that moved nothing, and
+    /// an exposure taken back down after showed it grey.
+    #[test]
+    fn colour_balance_and_bands_carry_light_above_white() {
+        let bright = LinearRgba {
+            r: 1.8,
+            g: 2.2,
+            b: 3.0,
+            a: 1.0,
+        };
+        let balance = Adjustment::ColorBalance {
+            shadows: [0.01, 0.0, 0.0],
+            midtones: [0.0; 3],
+            highlights: [0.0; 3],
+            preserve_luminosity: false,
+        };
+        let bands = Adjustment::SelectiveHsl {
+            bands: vec![
+                [0.1, 0.0, 0.0],
+                [0.0; 3],
+                [0.0; 3],
+                [0.0; 3],
+                [0.0; 3],
+                [0.0; 3],
+            ],
+        };
+        let out = apply_adjustment(&balance, None, bright);
+        for (got, was) in [(out.r, bright.r), (out.g, bright.g), (out.b, bright.b)] {
+            assert!((got - was).abs() < 0.05, "{out:?} from {bright:?}");
+        }
+        // A red held above white by an exposure, its hue nudged: it keeps
+        // the light it had past white.
+        let roof = LinearRgba {
+            r: 1.8,
+            g: 0.5,
+            b: 0.2,
+            a: 1.0,
+        };
+        let out = apply_adjustment(&bands, None, roof);
+        assert!(out.r > 1.6, "{out:?} from {roof:?}");
+    }
+
+    /// Zoomed in, a filter above a blur reads the blur worked out as far
+    /// past the window as it reads, in the view's pixels: the reach was
+    /// the page's, and at three times a ripple over a motion blur drew
+    /// what was not yet blurred along the window's edges.
+    #[test]
+    fn a_filter_above_a_blur_is_the_page_when_zoomed_in() {
+        let (w, h) = (60u32, 40u32);
+        let mut doc = Document::new(w, h, ColorMode::Rgb);
+        let root = doc.root();
+        let mut add = |node: Node, at: (f32, f32)| {
+            let index = doc.children_of(root).unwrap().len();
+            let mut node = node;
+            node.transform = Transform::translation(at.0, at.1);
+            doc.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+        };
+        for j in 0..h / 4 {
+            for i in 0..w / 4 {
+                let (r, b) = if (i + j) % 2 == 0 {
+                    (0.9, 0.1)
+                } else {
+                    (0.1, 0.9)
+                };
+                add(
+                    *filled_rect(
+                        "cell",
+                        4.0,
+                        4.0,
+                        AuthoredColor::Srgb {
+                            r,
+                            g: 0.3,
+                            b,
+                            a: 1.0,
+                        },
+                    ),
+                    (i as f32 * 4.0, j as f32 * 4.0),
+                );
+            }
+        }
+        add(
+            Node::filter(
+                "motion",
+                Filter::MotionBlur {
+                    distance: 8.0,
+                    degrees: 0.0,
+                },
+            ),
+            (0.0, 0.0),
+        );
+        add(
+            Node::filter(
+                "ripple",
+                Filter::Ripple {
+                    amplitude: 3.0,
+                    wavelength: 12.0,
+                },
+            ),
+            (0.0, 0.0),
+        );
+        let k = 3.0;
+        let view = Transform {
+            a: k,
+            d: k,
+            ..Default::default()
+        };
+        let (sw, sh) = (w * 3, h * 3);
+        let full = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: sw,
+            y1: sh,
+        };
+        let mut whole = Surface::new(sw, sh);
+        render_region_at(&doc, &mut whole, full, view).unwrap();
+        let wanted = ClipRect {
+            x0: 60,
+            y0: 40,
+            x1: 120,
+            y1: 80,
+        };
+        let mut part = Surface::new(sw, sh);
+        part.wanted = Some(wanted);
+        render_region_at(
+            &doc,
+            &mut part,
+            wanted.grown((filter_reach(&doc) as f32 * k) as u32, sw, sh),
+            view,
+        )
+        .unwrap();
+        let mut worst = 0.0f32;
+        for y in wanted.y0..wanted.y1 {
+            for x in wanted.x0..wanted.x1 {
+                let (p, q) = (part.get(x, y), whole.get(x, y));
+                worst = worst.max((p.r - q.r).abs().max((p.b - q.b).abs()));
+            }
+        }
+        assert!(worst < 1e-4, "the window is off the page by {worst}");
+    }
+
     #[test]
     fn a_filter_is_worked_out_for_the_wanted_part_and_is_the_page_there() {
         use chitrakar_doc::Filter;

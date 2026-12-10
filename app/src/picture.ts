@@ -43,7 +43,7 @@ export async function enginePicture(bytes: Uint8Array, type: string): Promise<Ui
     const [w, h] = [bitmap.width, bitmap.height];
     bitmap.close();
     throw new Error(
-      `the picture is ${w} × ${h} — ${Math.round((w * h) / 1_000_000)} megapixels, more than the ${PICTURE_MOST / 1_000_000} the editor can hold`,
+      `the picture is ${w} × ${h} — ${Math.ceil((w * h) / 1_000_000)} megapixels, more than the ${PICTURE_MOST / 1_000_000} the editor can hold`,
     );
   }
   try {

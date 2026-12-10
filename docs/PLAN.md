@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-ninth: a zip stream read a hundred times, a filter over a
+     blur seamed when zoomed, light above white lost to Colour balance, a
+     twirl too big to export, a PDF landing in another document, a
+     clipped layer merged away from its base, locks during a develop
+     run, a corner snapped by the pointer, a guide moved by a click.
      The eighty-eighth: PDF pages drawn in a worker that can be stopped,
      the form count read as the renderer reads, a clipped layer merged
      with its base, see-through text in a PDF, an SVG rect's corners, a
@@ -13264,6 +13269,52 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-ninth audit (December 2026).** Its check of round 88: a
+  PDF still being drawn landed in another document opened meanwhile from
+  the shell's own menu, and a stopped Open put back the document it was
+  opened over in place of the one just opened (both asked after the page
+  is drawn); a clipped layer merged with a layer other than its base was
+  clipped to that one and vanished (refused, as it was); a layer locked
+  during a develop run was developed all the same, or its lock ended the
+  run (passed over and said, either way), and Develop again on a locked
+  layer opened its window and threw the work away at Done (said first);
+  the PDF reader's count, cut off sixty-four forms deep, was kept and
+  used again for a shallow draw (refused that deep); "150 megapixels,
+  more than the 150" (rounded up); a text run's own see-through was lost
+  in a PDF (each run its own, the block faded once only where they
+  agree). Limits: a plot of a hundred thousand markers draws for half a
+  minute with nothing but Stop to show for it.
+  Its editing pass, adjustments and filters on photographs: zoomed in, a
+  filter over a motion, radial or spin blur read the blur worked out too
+  little past the window, and drew seams across the view after a pan
+  (the reach taken into the view's pixels); Colour balance and Colour
+  bands flattened everything above white even at settings that changed
+  nothing (what is above white goes on past them, as through Curves, on
+  the GPU as well); a twirl or pinch at its defaults could not be
+  exported at a 12-megapixel photograph's own size, the whole circle
+  counted as room past the page (only what hangs past it). Limits: Hue
+  keeps luminance; a clipped adjustment acts on the page under a
+  see-through base; Levels stretch in light; a 1D lookup is resampled to
+  33 points; the largest blurs are slow on a 12-megapixel photograph.
+  Its files pass, the editor's own files: a 1 MB file naming one zip
+  stream a hundred times, each a picture declared 100000 × 100000, held
+  the page for a minute and a half, and a 43 KB one listing three
+  hundred faces took the engine's whole memory (each stream read once,
+  a picture past what the editor holds not read, its header read before
+  the rest, only pictures something shows, all pictures and all faces
+  held to totals). Limits: a comp can hold a transform that hides its
+  layer; an effect past its range can be set by a script.
+  Its interface pass, the canvas view, guides and snapping: a corner
+  keeping its proportions was caught by where the pointer was, leaping
+  to a guide from three times the snap distance and, on a turned layer,
+  far from the pointer (caught by where the corner lands); a click on a
+  guide moved it to the pointer, a step each time (held where taken, a
+  click not a move); Space held as the window lost focus left the hand
+  on for good (let go with the window); an undo while a guide was held
+  threw away another guide (found again by where it was). Limits: a
+  half-pixel offset after a pan; a snap line can outlast Shift or
+  Escape; Shift-drag on a picked layer lets it go rather than holding an
+  axis.
   **An eighty-eighth audit (December 2026).** Its check of round 87:
   the PDF reader's count of forms drawing forms was slipped past seven
   ways — a name spelt `#58`, a comment or a NUL before `Do`, the forms

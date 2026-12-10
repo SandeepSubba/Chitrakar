@@ -341,9 +341,12 @@ fn forms_drawn(
 ) -> u64 {
     use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
     use hayro::hayro_syntax::object::{Dict, Name, Stream};
-    // Deeper than any file means to go (the renderer stops before this).
+    // Deeper than any file means to go, refused: counted as nothing, the
+    // count cut off there was kept for the form at the chain's end and
+    // used again where the page drew that form directly, under a fan of
+    // sixty-eight billion.
     if depth > 64 {
-        return 0;
+        return u64::MAX;
     }
     let mut named: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
     let mut ops = TypedIter::new(content);
@@ -687,6 +690,11 @@ mod tests {
         assert!(
             render_pdf_page(&page(40, 1), 0, 72.0).is_ok(),
             "a deep chain is drawn"
+        );
+        // Past sixty-four, refused, rather than counted short.
+        assert!(
+            render_pdf_page(&page(70, 1), 0, 72.0).is_err(),
+            "and a deeper one refused"
         );
         let drawn = render_pdf_page(&page(3, 3), 0, 72.0).unwrap();
         let at = ((100 - 20) * drawn.width as usize + 20) * 4;

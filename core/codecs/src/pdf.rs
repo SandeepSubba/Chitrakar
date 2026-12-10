@@ -1636,8 +1636,25 @@ impl Page {
         // faded once over the whole of it: letter by letter, every overlap
         // and every underline across a descender came out darker. A group
         // of its own, faded by the colour as by the layer.
+        // Only where every stretch and line shares the block's see-through:
+        // a run of its own (solid red in faded text, or faded in solid)
+        // keeps its own, laid on as it paints.
         let text_fade = match &node.kind {
-            NodeKind::Text(spec) => spec.fill.alpha(),
+            NodeKind::Text(spec) => {
+                let typeset = chitrakar_render::text::placed(spec);
+                let a = spec.fill.alpha();
+                let shared = typeset
+                    .runs
+                    .iter()
+                    .map(|r| r.fill.alpha())
+                    .chain(typeset.decorations.iter().map(|(_, f)| f.alpha()))
+                    .all(|b| (b - a).abs() < 1e-6);
+                if shared {
+                    a
+                } else {
+                    1.0
+                }
+            }
             _ => 1.0,
         };
         let isolate = node.mask.is_some()
@@ -2048,15 +2065,43 @@ impl Page {
                 }
             }
             NodeKind::Text(spec) => {
-                let alpha = if isolate { 1.0 } else { spec.fill.alpha() };
-                if let Some(gs) = self.gstate(opacity * alpha, 1.0, blend) {
-                    let _ = writeln!(self.content, "/{gs} gs");
-                }
+                // Each stretch at its own see-through, unless the group
+                // already fades them all alike (`text_fade`).
+                let faded_by_group = text_fade < 1.0;
+                let alpha_of = |c: &AuthoredColor| if faded_by_group { 1.0 } else { c.alpha() };
                 let typeset = chitrakar_render::text::placed(spec);
+                // One state for the block where its stretches agree, as
+                // before; one for each where they do not, written even
+                // when plain, or a solid run after a faded one stayed
+                // faded.
+                let first = typeset
+                    .runs
+                    .first()
+                    .map_or(spec.fill.alpha(), |r| r.fill.alpha());
+                let mixed = !faded_by_group
+                    && typeset
+                        .runs
+                        .iter()
+                        .map(|r| r.fill.alpha())
+                        .chain(typeset.decorations.iter().map(|(_, f)| f.alpha()))
+                        .any(|a| (a - first).abs() > 1e-6);
+                if !mixed {
+                    if let Some(gs) = self.gstate(
+                        opacity * if faded_by_group { 1.0 } else { first },
+                        1.0,
+                        blend,
+                    ) {
+                        let _ = writeln!(self.content, "/{gs} gs");
+                    }
+                }
                 // One text object per stretch set in one way: a face, a
                 // colour and a weight are chosen once and the glyphs
                 // shown, rather than switched per letter.
                 for run in &typeset.runs {
+                    if mixed {
+                        let gs = self.gstate_always(opacity * alpha_of(&run.fill), 1.0, blend);
+                        let _ = writeln!(self.content, "/{gs} gs");
+                    }
                     let font = self.font_resource(run.face.clone(), &run.glyphs);
                     if run.thicken > 0.0 {
                         self.heavy_run(run, &font)?;
@@ -2084,6 +2129,10 @@ impl Page {
                 // Underline and strike-through: bands in the colour of
                 // whichever stretch each belongs to.
                 for ([x0, y0, x1, y1], fill) in &typeset.decorations {
+                    if mixed {
+                        let gs = self.gstate_always(opacity * alpha_of(fill), 1.0, blend);
+                        let _ = writeln!(self.content, "/{gs} gs");
+                    }
                     let _ = writeln!(
                         self.content,
                         "{}\n{} {} {} {} re f",
@@ -4467,6 +4516,49 @@ mod tests {
         assert!(
             see_through.contains("/ca 0.5"),
             "faded by the group at the colour's alpha"
+        );
+        // A run of its own keeps its own see-through: faded in solid text,
+        // and solid in faded text.
+        let with_run = |block: f32, run: f32| {
+            let mut doc = Document::new(200, 80, chitrakar_color::ColorMode::Rgb);
+            let mut spec = chitrakar_doc::TextSpec::new(
+                "plain RUN",
+                32.0,
+                AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 1.0,
+                    a: block,
+                },
+            );
+            spec.runs = vec![chitrakar_doc::StyleRun {
+                start: 6,
+                end: 9,
+                fill: Some(AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: run,
+                }),
+                bold: None,
+                italic: None,
+                underline: None,
+                strike: None,
+                font: None,
+                size: None,
+                baseline: None,
+            }];
+            add(&mut doc, chitrakar_doc::Node::text("t", spec), [10.0, 10.0]);
+            String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string()
+        };
+        assert!(
+            with_run(1.0, 0.4).contains("/ca 0.4"),
+            "a faded run in solid text"
+        );
+        let solid_run = with_run(0.3, 1.0);
+        assert!(
+            solid_run.contains("/ca 1 /CA 1") && solid_run.contains("/ca 0.3"),
+            "a solid run in faded text is solid"
         );
     }
 

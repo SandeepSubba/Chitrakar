@@ -1340,7 +1340,9 @@ fn adjusted_from_table(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec
                 clamp(hsl.y * (1.0 + d.g * take), 0.0, 1.0),
                 band_lightness(hsl.z, d.b * take),
             ));
-            return vec3f(to_light(moved.r), to_light(moved.g), to_light(moved.b));
+            // What stands above white goes on past it, as through Curves.
+            let over = max(c - vec3f(1.0), vec3f(0.0));
+            return vec3f(to_light(moved.r), to_light(moved.g), to_light(moved.b)) + over;
         }
         // Colour balance: the three ranges of tone pushed along the
         // three opponent pairs, the range read from the pixel's own
@@ -1376,7 +1378,9 @@ fn adjusted_from_table(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec
                 let now = to_hsl(moved);
                 out = from_hsl(vec3f(now.x, now.y, to_hsl(shown).z));
             }
-            return vec3f(to_light(out.r), to_light(out.g), to_light(out.b));
+            // What stands above white goes on past it, as through Curves.
+            let over = max(c - vec3f(1.0), vec3f(0.0));
+            return vec3f(to_light(out.r), to_light(out.g), to_light(out.b)) + over;
         }
         // A channel mixer with a constant to add: the nine numbers where
         // kind 22 has them, and the constant on the one texel bound

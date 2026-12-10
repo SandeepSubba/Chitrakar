@@ -2741,6 +2741,28 @@ impl Session {
         // The lowest clipped and some above it not: gathered, the lowest
         // was clipped to nothing and drawn whole, and the picture spilled
         // over the page. One picture cannot be clipped in part.
+        // Nor one clipped to a layer that is not merged with it: gathered,
+        // it was clipped to whatever lay under it there, and a tag clipped
+        // to its panel, merged with the layer under the panel, vanished.
+        if showing.len() > 1 && !all_clipped {
+            let base_of = |id: NodeId| -> Option<NodeId> {
+                let at = siblings.iter().position(|s| *s == id)?;
+                siblings[..at]
+                    .iter()
+                    .rev()
+                    .find(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
+                    .copied()
+            };
+            let stray = showing.iter().any(|id| {
+                scratch.node(*id).is_ok_and(|n| n.clipped)
+                    && base_of(*id).is_some_and(|base| !showing.contains(&base))
+            });
+            if stray && !scratch.node(showing[0]).is_ok_and(|n| n.clipped) {
+                return Err(EngineError::BadCommand(
+                    "one of those layers is clipped to a layer that is not among them, and merged it would be clipped to another: pick the layer it is clipped to as well, or unclip it first".into(),
+                ));
+            }
+        }
         if showing.len() > 1 && !all_clipped && scratch.node(showing[0]).is_ok_and(|n| n.clipped) {
             return Err(EngineError::BadCommand(
                 "the lowest of those layers is clipped to the one under it and the others are not, and one picture cannot be clipped in part: merge it with the layer it is clipped to, or unclip it first".into(),
@@ -13498,7 +13520,7 @@ impl Session {
     /// How far past its edge an export at `scale` is drawn: as far as a
     /// filter, an effect or a softened edge reads across it.
     fn export_past(&self, scale: f32) -> u32 {
-        let filters = chitrakar_render::filter_reach(&self.doc) as f32 * scale;
+        let filters = chitrakar_render::reach_past_page(&self.doc) as f32 * scale;
         let effects = chitrakar_render::effects_reach(&self.doc) * scale * 2.0;
         let softening = chitrakar_render::softening_reach(&self.doc) * scale;
         let most = filters.max(effects).max(softening);
@@ -14427,6 +14449,11 @@ impl Session {
                 let Ok(NodeKind::Raster(now)) = self.doc.node(id).map(|n| &n.kind) else {
                     return None;
                 };
+                // Nor one locked meanwhile: locked after its turn came, it
+                // was developed all the same.
+                if self.unlocked(id).is_err() {
+                    return None;
+                }
                 let same_file = now.develop.as_ref().map(|d| &d.original)
                     == new.develop.as_ref().map(|d| &d.original);
                 same_file.then(|| Command::SetKind {
@@ -20437,6 +20464,26 @@ mod tests {
             session.commit_staged_develop().unwrap(),
             1,
             "the one left is developed"
+        );
+        // Staged again and locked before the run ends: left as it is.
+        let NodeKind::Raster(mut again) = session.doc.node(b).unwrap().kind.clone() else {
+            unreachable!()
+        };
+        again.develop.as_mut().unwrap().settings.exposure = -1.0;
+        session.staged_develop.push(Command::SetKind {
+            id: b,
+            kind: Box::new(NodeKind::Raster(again)),
+        });
+        session
+            .apply(Command::SetLocked {
+                id: b,
+                locked: true,
+            })
+            .unwrap();
+        assert_eq!(
+            session.commit_staged_develop().unwrap(),
+            0,
+            "a layer locked meanwhile is left"
         );
         let NodeKind::Raster(r) = &session.doc.node(b).unwrap().kind else {
             unreachable!()
@@ -32430,6 +32477,51 @@ mod tests {
         );
     }
 
+    /// A layer clipped to one that is not merged with it is refused
+    /// rather than clipped to another: a tag clipped to its panel, merged
+    /// with the layer under the panel, vanished.
+    #[test]
+    fn a_clipped_layer_is_not_merged_away_from_its_base() {
+        let mut s = Session::new(100, 60, ColorMode::Rgb);
+        let root = s.document().root();
+        let grey = AuthoredColor::Srgb {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        };
+        let under = tests::rect_of("under", 100.0, 60.0, grey.clone());
+        let mut panel = tests::rect_of("panel", 50.0, 60.0, grey);
+        panel.transform = Transform::translation(50.0, 0.0);
+        let mut tag = tests::rect_of(
+            "tag",
+            30.0,
+            20.0,
+            AuthoredColor::Srgb {
+                r: 0.1,
+                g: 0.2,
+                b: 0.9,
+                a: 1.0,
+            },
+        );
+        tag.transform = Transform::translation(60.0, 20.0);
+        tag.clipped = true;
+        for (i, n) in [under, panel, tag].into_iter().enumerate() {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: n,
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        assert!(s.merge_layers(&[kids[0], kids[2]]).is_err());
+        assert!(
+            s.merge_layers(&[kids[0], kids[1], kids[2]]).is_ok(),
+            "with its base it merges"
+        );
+    }
+
     /// A layer clipped to a panel, hanging past its edge and casting a
     /// shadow, turned into a picture leaves the page as it was: drawn
     /// whole, its shadow grew from all of it rather than what shows. Two
@@ -39920,6 +40012,44 @@ mod tests {
             bytes.len(),
             without.len()
         );
+    }
+
+    /// A twirl whose circle lies inside the page asks an export for no
+    /// room past it, and one hanging past the edge asks for that much:
+    /// counted across its whole circle, a twirl at its defaults asked for
+    /// a thousand pixels round a 12-megapixel photograph, which could
+    /// then not be exported at its own size. The export is the page
+    /// either way.
+    #[test]
+    fn a_twirl_inside_the_page_asks_no_room_past_it() {
+        use chitrakar_doc::Filter;
+        for (center, wants_room) in [([0.5, 0.5], false), ([0.05, 0.5], true)] {
+            let mut s = Session::new(400, 300, ColorMode::Rgb);
+            add_rect(&mut s, "Photo", 400.0, 300.0);
+            let root = s.document().root();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 1,
+                node: Box::new(Node::filter(
+                    "twirl",
+                    Filter::Twirl {
+                        degrees: 90.0,
+                        radius: 1.0,
+                        center,
+                    },
+                )),
+            })
+            .unwrap();
+            assert_eq!(
+                s.export_past(1.0) > 0,
+                wants_room,
+                "{center:?}: {}",
+                s.export_past(1.0)
+            );
+            let png = s.render_png().unwrap();
+            let shown = chitrakar_codecs::decode(&png).unwrap();
+            assert_eq!((shown.width, shown.height), (400, 300));
+        }
     }
 
     /// A filter goes where the page goes: a twirl's centre stays on the
