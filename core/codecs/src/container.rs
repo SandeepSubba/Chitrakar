@@ -718,7 +718,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     // All the faces together, no more than a type library's worth: three
     // hundred listed under sixteen megabytes each took the engine's whole
     // memory from a 43 KB file.
-    const FACES_MOST: u64 = 256 << 20;
+    const FACES_MOST: u64 = 512 << 20;
     let mut faces_so_far: u64 = 0;
     for font in manifest.fonts {
         if !faces_read.insert(font.file.clone()) {
@@ -731,11 +731,22 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // No face is larger than this; an entry that inflates past it is
         // not one, and is not read to its end.
         const FACE_MOST: u64 = chitrakar_render::text::FACE_MOST as u64;
+        // Past what the faces together may come to, said as that: called
+        // unreadable, a sound face left out for the others' size was
+        // taken for a damaged one.
+        if zip
+            .by_name(&named(&font.file))
+            .is_ok_and(|entry| faces_so_far + entry.size() > FACES_MOST)
+        {
+            lost.push(format!(
+                "its font \"{}\" is left out, the file's fonts together being more than {} MB, and its text is set in the bundled face",
+                font.name,
+                FACES_MOST >> 20
+            ));
+            continue;
+        }
         let read = zip.by_name(&named(&font.file)).ok().and_then(|entry| {
-            if bombed(&entry)
-                || !streams_read.insert(entry.data_start())
-                || faces_so_far + entry.size() > FACES_MOST
-            {
+            if bombed(&entry) || !streams_read.insert(entry.data_start()) {
                 return None;
             }
             let mut bytes = Vec::new();

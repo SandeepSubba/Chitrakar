@@ -2762,6 +2762,21 @@ impl Session {
                     "one of those layers is clipped to a layer that is not among them, and merged it would be clipped to another: pick the layer it is clipped to as well, or unclip it first".into(),
                 ));
             }
+            // Nor one left out that is clipped to one of them: merged with
+            // others, its base's shape is another, and a tag clipped to a
+            // panel merged with the layer under it showed over that layer
+            // too (or, between two merged, went under the picture and was
+            // clipped to whatever lay there).
+            let rider = siblings.iter().any(|s| {
+                !showing.contains(s)
+                    && self.doc.node(*s).is_ok_and(|n| n.clipped && n.visible)
+                    && base_of(*s).is_some_and(|base| showing.contains(&base))
+            });
+            if rider {
+                return Err(EngineError::BadCommand(
+                    "a layer clipped to one of those is not among them, and merged it would be clipped to the new picture: pick it as well, or unclip it first".into(),
+                ));
+            }
         }
         if showing.len() > 1 && !all_clipped && scratch.node(showing[0]).is_ok_and(|n| n.clipped) {
             return Err(EngineError::BadCommand(
@@ -3834,13 +3849,27 @@ impl Session {
             ));
         }
         let mut acc = rings.remove(0);
-        for next in rings {
+        for (step, next) in rings.into_iter().enumerate() {
             let crossing = |r: &[Vec<[f32; 2]>]| {
                 crosses_itself(r)
                     .unwrap_or_else(|| chitrakar_render::boolean::uncrossed(r).is_some())
             };
-            acc =
-                chitrakar_render::boolean::combine_or_nudge(&acc, &next, op).ok_or_else(|| {
+            // Nothing so far (a shape and its exact copy, kept everything
+            // but their overlap): the next is the answer of a union or an
+            // exclusion, and nothing still of the rest. Handed on, nothing
+            // was refused as edges that overlapped exactly.
+            if acc.is_empty() {
+                use chitrakar_render::boolean::BoolOp;
+                if matches!(op, BoolOp::Union | BoolOp::Exclude) {
+                    acc = next;
+                }
+                continue;
+            }
+            // After the first, what is combined is an answer traced here,
+            // which crosses nothing (an exclusion's is its outlines kept
+            // whole, and asks nothing of them).
+            acc = chitrakar_render::boolean::combine_or_nudge_traced(&acc, &next, op, step > 0)
+                .ok_or_else(|| {
                     // Said for what it is: an outline that crosses itself
                     // was told its edges overlapped exactly, which they
                     // did not, and nothing said what to do.
@@ -15032,18 +15061,26 @@ impl Session {
     /// history, so nothing took it back — and the document saved the new
     /// face in place of its own.
     pub fn register_font_beside(name: &str, bytes: Vec<u8>) -> Result<String, EngineError> {
-        use chitrakar_render::text::{font_bytes, has_font};
-        let free = |n: &str| !has_font(n) || font_bytes(n).is_some_and(|held| held == &bytes[..]);
-        let name = if free(name) {
-            name.to_string()
-        } else {
-            (2..1000)
-                .map(|n| format!("{name} {n}"))
-                .find(|n| free(n))
-                .ok_or_else(|| {
-                    EngineError::BadCommand(format!("too many faces are called \"{name}\""))
-                })?
+        use chitrakar_render::text::{font_bytes, font_names};
+        // Taken whatever its case: a style sheet matches a family without
+        // regard to it, and "Brand" and "brand", two faces, were one to a
+        // reader of the SVG, which set one's text in the other's letters.
+        // The name to register under, if `n` will do: itself where nothing
+        // holds it, the name holding these very bytes where that is so.
+        let held = font_names();
+        let fits = |n: &str| -> Option<String> {
+            match held.iter().find(|k| k.to_lowercase() == n.to_lowercase()) {
+                None => Some(n.to_string()),
+                Some(k) if font_bytes(k).is_some_and(|b| b == &bytes[..]) => Some(k.clone()),
+                Some(_) => None,
+            }
         };
+        let name = std::iter::once(name.to_string())
+            .chain((2..1000).map(|n| format!("{name} {n}")))
+            .find_map(|n| fits(&n))
+            .ok_or_else(|| {
+                EngineError::BadCommand(format!("too many faces are called \"{name}\""))
+            })?;
         Self::register_font(&name, bytes)?;
         Ok(name)
     }
@@ -15743,11 +15780,19 @@ impl Session {
         families.sort();
         families.dedup();
         families.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        // A cut of a family is the family's name and one of the suffixes
+        // a cut is looked up by (`setting` in core/render): any longer
+        // name beginning with it was counted, and a file carrying "Noto
+        // Sans" and "Noto Sans Arabic" had its "Noto Sans" kept as "Noto
+        // Sans 2" because another machine's Arabic differed.
         let of_family = |face: &str, family: &str| {
             face == family
-                || face
-                    .strip_prefix(family)
-                    .is_some_and(|r| r.starts_with(' '))
+                || face.strip_prefix(family).is_some_and(|r| {
+                    matches!(
+                        r,
+                        " Bold" | " Italic" | " Bold Italic" | " Oblique" | " Bold Oblique"
+                    )
+                })
         };
         let mut renamed: Vec<(String, String)> = Vec::new();
         for family in &families {
@@ -18728,6 +18773,59 @@ mod tests {
         }
     }
 
+    /// Everything but the overlap of a shape, its exact copy and a third
+    /// is the third: the pair left nothing, and nothing was handed to the
+    /// next step and refused as edges that overlapped exactly.
+    #[test]
+    fn exclude_past_an_exact_copy_keeps_the_rest() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 40.0, 40.0);
+        let twin = add_rect(&mut s, "twin", 40.0, 40.0);
+        let b = add_rect(&mut s, "b", 30.0, 30.0);
+        s.apply(Command::SetTransform {
+            id: b,
+            transform: Transform::translation(100.0, 100.0),
+        })
+        .unwrap();
+        s.boolean_nodes(&[a, twin, b], "exclude").unwrap();
+        let page = chitrakar_render::render(s.document()).unwrap();
+        assert!(page.get(110, 110).a > 0.9, "the third is there");
+        assert!(page.get(20, 20).a < 0.1, "the pair is gone");
+    }
+
+    /// Uniting a run of shapes asks the running answer nothing it already
+    /// knows: asked again at every step whether it crossed itself, a line
+    /// of 360 letters took over a minute.
+    #[test]
+    fn uniting_a_long_run_of_shapes_is_quick() {
+        let mut s = Session::new(4000, 200, ColorMode::Rgb);
+        let ids: Vec<NodeId> = (0..120)
+            .map(|i| {
+                let id = add_rect(&mut s, "r", 30.0, 60.0);
+                s.apply(Command::SetTransform {
+                    id,
+                    transform: Transform {
+                        a: 0.9,
+                        b: 0.3,
+                        c: -0.3,
+                        d: 0.9,
+                        e: 20.0 + i as f32 * 25.0,
+                        f: 40.0 + (i % 3) as f32 * 8.0,
+                    },
+                })
+                .unwrap();
+                id
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        s.boolean_nodes(&ids, "union").unwrap();
+        assert!(
+            started.elapsed().as_secs_f32() < 8.0,
+            "united in {:?}",
+            started.elapsed()
+        );
+    }
+
     /// A copy's own layer for one of the original's that is combined with
     /// another goes with it, and the copy follows the original's new
     /// layer: it went on drawing its own old rectangle over the union,
@@ -18851,6 +18949,15 @@ mod tests {
         assert_eq!(beside, format!("{name} 2"));
         assert_eq!(chitrakar_render::text::font_bytes(name), Some(SERIF));
         assert_eq!(chitrakar_render::text::font_bytes(&beside), Some(MONO));
+        // Taken whatever its case: a style sheet reads "brand" and "Brand"
+        // as one family.
+        let lower = Session::register_font_beside(&name.to_lowercase(), MONO.to_vec()).unwrap();
+        assert_ne!(lower.to_lowercase(), name.to_lowercase(), "{lower}");
+        // And the same face under another case keeps the name it has.
+        assert_eq!(
+            Session::register_font_beside(&name.to_uppercase(), SERIF.to_vec()).unwrap(),
+            name
+        );
     }
 
     /// The knife across a copy's own layers: across the page with nothing
@@ -32516,6 +32623,11 @@ mod tests {
         }
         let kids = s.document().children_of(root).unwrap().to_vec();
         assert!(s.merge_layers(&[kids[0], kids[2]]).is_err());
+        // Nor its base merged with another, leaving it out.
+        assert!(
+            s.merge_layers(&[kids[0], kids[1]]).is_err(),
+            "the tag left riding on a new shape"
+        );
         assert!(
             s.merge_layers(&[kids[0], kids[1], kids[2]]).is_ok(),
             "with its base it merges"
@@ -40796,6 +40908,52 @@ mod tests {
         );
         let again = chitrakar_codecs::load_chitra_with_fonts(&session.save().unwrap()).unwrap();
         assert_eq!(again.fonts.len(), 2, "both faces go back into the file");
+    }
+
+    /// A family whose name begins another's is not that one's cut: a file
+    /// carrying "Noto Sans" and "Noto Sans Arabic", opened where the same
+    /// Noto Sans and another Arabic are loaded, kept its Noto Sans as
+    /// "Noto Sans 2", said it was not the one loaded, and registered it
+    /// twice.
+    #[test]
+    fn a_family_beginning_anothers_name_is_not_its_cut() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        Session::register_font("Pfx Sans", SERIF.to_vec()).unwrap();
+        Session::register_font("Pfx Sans Arabic", MONO.to_vec()).unwrap();
+        let mut doc = chitrakar_doc::Document::new(64, 64, ColorMode::Rgb);
+        let root = doc.root();
+        for (i, face) in ["Pfx Sans", "Pfx Sans Arabic"].iter().enumerate() {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: Box::new(text_in(face)),
+            })
+            .unwrap();
+        }
+        let bytes = chitrakar_codecs::save_chitra_with_fonts(
+            &doc,
+            &[("Pfx Sans", SERIF), ("Pfx Sans Arabic", OBLIQUE)],
+        )
+        .unwrap();
+        let session = Session::load(&bytes).unwrap();
+        let used = session.fonts_used();
+        assert_eq!(
+            used,
+            ["Pfx Sans", "Pfx Sans Arabic 2"],
+            "{:?}",
+            session.import_notes()
+        );
+        assert!(
+            !session
+                .import_notes()
+                .iter()
+                .any(|n| n.contains("\"Pfx Sans\" is not")),
+            "{:?}",
+            session.import_notes()
+        );
     }
 
     /// A file whose family is renamed on opening, because a face here

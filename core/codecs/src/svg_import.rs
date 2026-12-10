@@ -452,9 +452,11 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // to draw".
     // (Said where they are counted, with what else is left out.)
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let bundled: std::collections::HashSet<usvg::fontdb::ID>;
     {
         let fonts = opt.fontdb_mut();
         fonts.load_font_data(FACE.to_vec());
+        bundled = fonts.faces().map(|f| f.id).collect();
         // And the faces the file carries in its style sheet, which the
         // reader passes over (it reads no `@font-face`): this editor's own
         // SVGs carry their bold face that way, and bold text came back in
@@ -499,6 +501,29 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         fonts.set_fantasy_family("DejaVu Sans");
         fonts.set_monospace_family("DejaVu Sans");
     }
+    // A letter a span's face lacks that another face the file asks for
+    // has is that face's span's to set, not the reader's to fall back for:
+    // the reader shapes a span's face over the whole line, and a fallback
+    // that covered the line (the bundled face covers most scripts) was set
+    // in place of every glyph, so a line in Inter with a word of Hebrew in
+    // another face came back wholly in the fallback.
+    let fallback = usvg::FontResolver::default_fallback_selector();
+    opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
+        let elsewhere = db
+            .faces()
+            .filter(|f| !bundled.contains(&f.id) && !used.contains(&f.id))
+            .any(|f| {
+                db.with_face_data(f.id, |data, index| {
+                    chitrakar_render::text::face_has_char(data, index, c)
+                })
+                .unwrap_or(false)
+            });
+        if elsewhere {
+            None
+        } else {
+            fallback(c, used, db)
+        }
+    });
     opt.font_family = "DejaVu Sans".to_string();
     // A browser's size for text that says none, and for an `em`: the
     // reader's own 12 set every such label a quarter too small.
@@ -927,7 +952,8 @@ fn carried_faces(data: &[u8]) -> Vec<(Option<String>, Vec<u8>)> {
 /// under, "Caladea-BoldItalic" for a face of the family "Caladea").
 fn face_family(text: &str, lower: &str, at: std::ops::Range<usize>) -> Option<String> {
     let start = lower[..at.start].rfind("@font-face")?;
-    if lower[start..at.start].contains('}') {
+    // A brace inside a quoted name is the name's, not the rule's end.
+    if unquoted(&entities_read(&lower[start..at.start])).contains('}') {
         return None;
     }
     let end = at.end + lower[at.end..].find('}').unwrap_or(lower.len() - at.end);
@@ -939,20 +965,57 @@ fn face_family(text: &str, lower: &str, at: std::ops::Range<usize>) -> Option<St
     // which no text asked for: the face came back as the bundled one.
     // (An entity's own ';' ends the value it is in, so read past those
     // first.)
-    let decoded = rest
-        .replace("&quot;", "\"")
+    let decoded = entities_read(rest);
+    let value = decoded.trim_start();
+    // A quoted name is read as a style sheet reads it: to its closing
+    // quote, its escapes taken, as it stands — split at the first ';' or
+    // '}' and trimmed, "Font;2", "Font}2" and " Lead" came back as no
+    // face the text asked for, and it was set in the bundled one.
+    if let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let mut name = String::new();
+        let mut chars = value[1..].chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => name.push(chars.next()?),
+                c if c == quote => return (!name.is_empty()).then_some(name),
+                c => name.push(c),
+            }
+        }
+        return None;
+    }
+    let value = value.split([';', '}']).next()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The entities a style sheet in an SVG may be written with, read.
+fn entities_read(css: &str) -> String {
+    css.replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&#39;", "'")
         .replace("&#34;", "\"")
-        .replace("&amp;", "&");
-    let value = decoded.split([';', '}']).next()?.trim();
-    let value = value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-        .unwrap_or(value)
-        .trim();
-    (!value.is_empty()).then(|| value.to_string())
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// `css` with what is inside its quoted strings taken out, for looking for
+/// what ends a rule or a value.
+fn unquoted(css: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = css.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, c) => out.push(c),
+        }
+    }
+    out
 }
 
 /// Base64 read back, ignoring the white space a long line is broken
@@ -5174,6 +5237,38 @@ mod tests {
                 "{css}"
             );
         }
+        // Read as a style sheet reads a quoted name: to its closing quote,
+        // its escapes taken, as it stands.
+        for (css, name) in [
+            (
+                r#"@font-face{font-family:&quot;Font;2&quot;;src:url(data:font/ttf;base64,AAAA)}"#,
+                "Font;2",
+            ),
+            (
+                r#"@font-face{font-family:&quot;Font}2&quot;;src:url(data:font/ttf;base64,AAAA)}"#,
+                "Font}2",
+            ),
+            (
+                r#"@font-face{font-family:&quot;a&lt;b&quot;;src:url(data:font/ttf;base64,AAAA)}"#,
+                "a<b",
+            ),
+            (
+                r#"@font-face{font-family:&quot; Lead&quot;;src:url(data:font/ttf;base64,AAAA)}"#,
+                " Lead",
+            ),
+            (
+                r#"@font-face{font-family:&quot;Say \&quot;Hi\&quot;&quot;;src:url(data:font/ttf;base64,AAAA)}"#,
+                "Say \"Hi\"",
+            ),
+        ] {
+            let lower = css.to_ascii_lowercase();
+            let at = lower.find("data:").unwrap();
+            assert_eq!(
+                face_family(css, &lower, at..at + 5).as_deref(),
+                Some(name),
+                "{css}"
+            );
+        }
     }
     use chitrakar_color::ColorMode;
     use chitrakar_doc::{Command, Document};
@@ -6590,6 +6685,45 @@ mod tests {
                 ours.get(x, y)
             );
         }
+    }
+
+    /// A line in one carried face with a word in another comes back with
+    /// each in its own: the reader shaped the line's face over the whole
+    /// line, and a fallback covering all of it (the bundled face covers
+    /// Hebrew and Latin alike) was set in place of every glyph, the first
+    /// face's own included.
+    #[test]
+    fn each_run_keeps_its_carried_face_on_a_line_of_two() {
+        let serif = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        let sans = include_bytes!("../../../core/render/assets/DejaVuSans.ttf");
+        let sheet = format!(
+            r#"@font-face{{font-family:"Serif X";src:url(data:font/ttf;base64,{}) format("truetype")}}@font-face{{font-family:"Sans Y";src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
+            crate::svg::base64_for_tests(serif),
+            crate::svg::base64_for_tests(sans)
+        );
+        let first = |body: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><style>{sheet}</style><text x="0" y="50" font-family="Serif X" font-size="40">{body}</text></svg>"##
+            );
+            let got = import_svg(svg.as_bytes()).unwrap();
+            match &got.shapes[0].kind {
+                chitrakar_doc::NodeKind::Vector {
+                    shape: chitrakar_doc::VectorShape::Path { points, .. },
+                    ..
+                } => points.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let alone = first("Wave");
+        let beside = first(r#"Wave <tspan font-family="Sans Y">שלום</tspan>"#);
+        assert_eq!(alone.len(), beside.len(), "the W is the serif's W");
+        assert!(
+            alone
+                .iter()
+                .zip(&beside)
+                .all(|(a, b)| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01),
+            "the W is the serif's W"
+        );
     }
 
     /// A face a drawing carries in its style sheet is the face its text

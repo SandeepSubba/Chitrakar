@@ -339,14 +339,44 @@ fn forms_drawn(
     depth: usize,
     known: &mut FormsKnown,
 ) -> u64 {
+    forms_drawn_to(
+        forms,
+        owner,
+        content,
+        depth,
+        known,
+        &mut FormsKnownDeep::new(),
+    )
+    .0
+}
+
+/// Counts cut off by the depth the renderer stops at, kept by the depth
+/// they were counted from as well, since from a shallower one the same
+/// form draws more.
+type FormsKnownDeep = std::collections::HashMap<((i32, i32), (i32, i32), usize), u64>;
+
+/// How deep the renderer draws forms inside forms before it stops.
+const FORMS_DEEPEST: usize = 50;
+
+/// `forms_drawn`, and whether the count was cut off by that depth.
+fn forms_drawn_to(
+    forms: &hayro::hayro_syntax::object::Dict<'_>,
+    owner: (i32, i32),
+    content: &[u8],
+    depth: usize,
+    known: &mut FormsKnown,
+    deep: &mut FormsKnownDeep,
+) -> (u64, bool) {
     use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
     use hayro::hayro_syntax::object::{Dict, Name, Stream};
-    // Deeper than any file means to go, refused: counted as nothing, the
-    // count cut off there was kept for the form at the chain's end and
-    // used again where the page drew that form directly, under a fan of
-    // sixty-eight billion.
-    if depth > 64 {
-        return u64::MAX;
+    // As deep as the renderer goes, and no deeper: a form drawing itself
+    // (a damaged file's way) is drawn so far and stopped there, and was
+    // refused, entered again and again past sixty-four. A count cut off
+    // here is not kept for the form as a whole: kept, it was used again
+    // where the page drew that form directly, under a fan of sixty-eight
+    // billion.
+    if depth > FORMS_DEEPEST {
+        return (0, true);
     }
     let mut named: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
     let mut ops = TypedIter::new(content);
@@ -356,6 +386,7 @@ fn forms_drawn(
         }
     }
     let mut total: u64 = 0;
+    let mut cut_off = false;
     for (name, times) in named {
         let Some(form) = forms.get::<Stream<'_>>(&name[..]) else {
             continue;
@@ -374,29 +405,44 @@ fn forms_drawn(
             (Some(_), Some(at)) => at,
             _ => owner,
         };
-        let inside = match at.and_then(|at| known.get(&(at, owner))) {
-            Some(n) => *n,
+        let kept = at.and_then(|at| {
+            known
+                .get(&(at, owner))
+                .map(|n| (*n, false))
+                .or_else(|| deep.get(&(at, owner, depth)).map(|n| (*n, true)))
+        });
+        let inside = match kept {
+            Some((n, cut)) => {
+                cut_off |= cut;
+                n
+            }
             None => {
                 let data = form.decoded().map(|d| d.to_vec()).unwrap_or_default();
-                let n = forms_drawn(
+                let (n, cut) = forms_drawn_to(
                     own.as_ref().unwrap_or(forms),
                     owner,
                     &data,
                     depth + 1,
                     known,
+                    deep,
                 );
                 if let Some(at) = at {
-                    known.insert((at, owner), n);
+                    if cut {
+                        deep.insert((at, owner, depth), n);
+                    } else {
+                        known.insert((at, owner), n);
+                    }
                 }
+                cut_off |= cut;
                 n
             }
         };
         total = total.saturating_add(times.saturating_mul(inside.saturating_add(1)));
         if total > FORMS_DRAWN_MOST {
-            return total;
+            return (total, cut_off);
         }
     }
-    total
+    (total, cut_off)
 }
 
 /// Each page's size, in points (72 to the inch), as it would be shown.
@@ -638,6 +684,34 @@ mod tests {
         out
     }
 
+    /// A form drawing itself (a damaged file's way), with no resources of
+    /// its own, is drawn as far as the renderer goes; drawing itself
+    /// twice, it is refused, as it would never finish.
+    #[test]
+    fn a_form_drawing_itself_is_drawn_once_and_refused_twice() {
+        let page = |times: usize| {
+            let draw = format!("1 0 0 rg 10 10 20 20 re f {}", "/X Do ".repeat(times));
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /X 5 0 R >> >> >>".to_string(),
+                "<< /Length 6 >>\nstream\n/X Do \nendstream".to_string(),
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length {} >>\nstream\n{draw}\nendstream", draw.len()),
+            ];
+            pdf_of(&objects)
+        };
+        assert!(
+            render_pdf_page(&page(1), 0, 72.0).is_ok(),
+            "drawn as far as it goes"
+        );
+        let started = std::time::Instant::now();
+        assert!(
+            render_pdf_page(&page(2), 0, 72.0).is_err(),
+            "twice over, refused"
+        );
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
     /// A page of forms each drawing the next eight times over is refused
     /// at once rather than drawn for ever; a form drawn a few times, its
     /// own form inside, still draws.
@@ -691,10 +765,10 @@ mod tests {
             render_pdf_page(&page(40, 1), 0, 72.0).is_ok(),
             "a deep chain is drawn"
         );
-        // Past sixty-four, refused, rather than counted short.
+        // Seventy deep is drawn as far as the renderer draws it.
         assert!(
-            render_pdf_page(&page(70, 1), 0, 72.0).is_err(),
-            "and a deeper one refused"
+            render_pdf_page(&page(70, 1), 0, 72.0).is_ok(),
+            "and a deeper one as far as it goes"
         );
         let drawn = render_pdf_page(&page(3, 3), 0, 72.0).unwrap();
         let at = ((100 - 20) * drawn.width as usize + 20) * 4;

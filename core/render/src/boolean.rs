@@ -249,6 +249,19 @@ fn chain(fragments: Vec<(Point, Point)>) -> Option<Vec<Ring>> {
 /// to leave a selection of one such sliver: invisible, and every brush
 /// confined to it painted nowhere.
 pub fn combine_or_nudge(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>> {
+    combine_or_nudge_traced(a, b, op, false)
+}
+
+/// [`combine_or_nudge`], told whether `a` is itself an answer traced here
+/// — the running result of combining several, which never crosses itself
+/// — so it is not asked again whether it does. Asked of the whole growing
+/// result at every step, uniting a line of 360 letters took over a minute.
+pub fn combine_or_nudge_traced(
+    a: &[Ring],
+    b: &[Ring],
+    op: BoolOp,
+    a_traced: bool,
+) -> Option<Vec<Ring>> {
     // A shape and an exact copy of it — Ctrl+J and the copy typed back
     // into place — is the case every edge overlaps, and nudged, a curve
     // meets its copy at a grazing angle all the way round, which the
@@ -267,7 +280,7 @@ pub fn combine_or_nudge(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>>
             _ => Vec::new(),
         });
     }
-    if let Some(rings) = combine(a, b, op) {
+    if let Some(rings) = combine_traced(a, b, op, a_traced) {
         return Some(rings);
     }
     const NUDGE: f32 = 1.0 / 512.0;
@@ -281,7 +294,7 @@ pub fn combine_or_nudge(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>>
     // way, and every combine after the first failed the same.
     let mut found = None;
     for (dx, dy) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
-        if let Some(rings) = combine(a, &moved_by(dx * NUDGE, dy * NUDGE), op) {
+        if let Some(rings) = combine_traced(a, &moved_by(dx * NUDGE, dy * NUDGE), op, a_traced) {
             found = Some(rings);
             break;
         }
@@ -504,6 +517,11 @@ fn agrees_at(
 /// the outlines are degenerate enough that no closed result can be traced —
 /// shapes that only touch, or share an edge exactly.
 pub fn combine(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>> {
+    combine_traced(a, b, op, false)
+}
+
+/// [`combine`], with `a` known not to cross itself when `a_traced`.
+fn combine_traced(a: &[Ring], b: &[Ring], op: BoolOp, a_traced: bool) -> Option<Vec<Ring>> {
     if a.is_empty() || b.is_empty() {
         return None;
     }
@@ -522,7 +540,8 @@ pub fn combine(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>> {
     // and the pieces could not be chained: refused as edges that
     // overlapped exactly. Said first as the rings it draws, which cross
     // nothing.
-    let (said_a, said_b) = (uncrossed(a), uncrossed(b));
+    let said_a = if a_traced { None } else { uncrossed(a) };
+    let said_b = uncrossed(b);
     let either = said_a.is_some() || said_b.is_some();
     let first = combine_as_given(
         &said_a.unwrap_or_else(|| a.to_vec()),

@@ -1644,6 +1644,10 @@ function settleTyped(): void {
     typed.blur();
     if (typed.isConnected) typed.focus();
   }
+  // A layer's name being typed, taken as leaving its box takes it: Ctrl+S
+  // saved the old name while the row showed the new, and the document
+  // counted as saved, so the name was lost on closing.
+  else if (typed instanceof HTMLInputElement && typed.classList.contains("rename")) typed.blur();
 }
 
 /** Whether a key pressed in a text box goes on to the editor: a chord
@@ -3000,6 +3004,18 @@ export function App() {
     return () => mq.removeEventListener("change", say);
   }, []);
   /** The modifier keys the screen is holding down. */
+  // The wheel over a number box with the caret in it scrolls what it is
+  // in, not the number: a browser built on Chromium steps the box, and
+  // turning the wheel to scroll the panel after typing an angle turned
+  // the layer, a step in the history at the next click.
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      const t = e.target;
+      if (t instanceof HTMLInputElement && t.type === "number" && t === document.activeElement) t.blur();
+    };
+    window.addEventListener("wheel", onWheel, { capture: true, passive: true });
+    return () => window.removeEventListener("wheel", onWheel, { capture: true });
+  }, []);
   const [held, setHeld] = useState<Held>(NONE_HELD);
   // Held by buttons that are only there on a touch screen: when the
   // screen stops being one (a tablet docked to a keyboard), the buttons
@@ -3258,7 +3274,11 @@ export function App() {
    * one-shot startup effect, so reading state there would rebuild the
    * document on every render. */
   const docSizeRef = useRef<[number, number]>([DOC_WIDTH, DOC_HEIGHT]);
-  const setDocumentSize = useCallback((w: number, h: number) => {
+  // `fresh` for a page that is another whatever its size — a document
+  // opened or new, a page turned half round or mirrored: anchors traced on
+  // a 1280 × 720 page were carried into the next 1280 × 720 file opened,
+  // and Enter made a path there of points from the old one.
+  const setDocumentSize = useCallback((w: number, h: number, fresh = false) => {
     const [ow, oh] = docSizeRef.current;
     docSizeRef.current = [w, h];
     setDocSize([w, h]);
@@ -3269,7 +3289,7 @@ export function App() {
     // Said here, where every change of size passes, rather than where a
     // refresh notices one: a turn set the size first, and the refresh
     // after it saw nothing change.
-    if (w !== ow || h !== oh) {
+    if (w !== ow || h !== oh || fresh) {
       setCropFrame(null);
       setPenPoints([]);
       setPenHandles([]);
@@ -4283,7 +4303,8 @@ export function App() {
       s.set_dpi(dpi);
       setDocDpi(dpi);
       setSession(s);
-      setDocumentSize(width, height);
+      setDocumentSize(width, height, true);
+      pickedAnchorRef.current = null;
       setCmyk(useCmyk);
       setSelected(null);
       setMultiSel([]);
@@ -7752,6 +7773,9 @@ export function App() {
         if (e.altKey) {
           try {
             const parts = session.cut_path_at(hit, x, y, 10 / view.zoom);
+            // Its anchors numbered afresh from the cut: the one pressed
+            // before is another now, and Delete took that one.
+            pickedAnchorRef.current = null;
             setSelected(parts[parts.length - 1] ?? hit);
             setMultiSel([]);
           } catch {
@@ -10507,7 +10531,7 @@ export function App() {
     if (!session) return;
     try {
       session.turn_canvas(quarters);
-      setDocumentSize(session.width, session.height);
+      setDocumentSize(session.width, session.height, true);
       refresh(session);
       fitView();
     } catch (err) {
@@ -10521,6 +10545,8 @@ export function App() {
     if (!session) return;
     try {
       session.mirror_canvas(acrossX);
+      setDocumentSize(session.width, session.height, true);
+      pickedAnchorRef.current = null;
       refresh(session);
     } catch (err) {
       alert(`Mirror: ${said(err)}`);
@@ -11083,6 +11109,24 @@ export function App() {
    * made a field nobody could see or type into. */
   const startRename = (l: { id: NodeId; name: string }) => {
     setPanelOpen(true);
+    // Its row shown, where the name box is: inside a folded group or
+    // hidden by a search, the rename had no box to end it, and every row
+    // drag was refused while it stood.
+    const at = layers.findIndex((r) => r.id === l.id);
+    if (at >= 0) {
+      const above: number[] = [];
+      let depth = layers[at].depth;
+      for (let i = at - 1; i >= 0 && depth > 0; i--) {
+        if (layers[i].depth < depth) {
+          above.push(layers[i].id as number);
+          depth = layers[i].depth;
+        }
+      }
+      if (above.some((id) => collapsed.includes(id))) {
+        setCollapsed((prev) => prev.filter((id) => !above.includes(id)));
+      }
+    }
+    setLayerQuery("");
     setRenaming({ id: l.id, value: l.name });
   };
   const commitRename = () => {
@@ -12830,6 +12874,9 @@ export function App() {
     if (!session || delta === 0) return;
     const fromList = !!document.activeElement?.closest(".history");
     session.jump(delta);
+    // As an undo lets go of it: a jump back past an anchor put on left
+    // its number standing, and Delete took a corner off the square.
+    pickedAnchorRef.current = null;
     // What was picked and is still there stays picked, as it does across
     // an undo: a jump of one row in the list let go of it, and an arrow
     // key straight after did nothing.
@@ -14252,7 +14299,10 @@ export function App() {
       // holding the old one, and wrote the work left behind into its file.
       liveSession.current = s;
       setSession(s);
-      setDocumentSize(s.width, s.height);
+      setDocumentSize(s.width, s.height, true);
+      // Nor an anchor pressed there: Delete took the same-numbered
+      // anchor off the new document's layer of the same id.
+      pickedAnchorRef.current = null;
       setCmyk(s.cmyk);
       // Nothing of the last document stays picked or half renamed: kept,
       // its other picks lit the new document's layers of the same ids,
@@ -15038,6 +15088,8 @@ export function App() {
     const unprofiledHere: string[] = [];
     // Locked ones, left as they are, as everything else leaves them.
     const lockedHere: string[] = [];
+    // Those whose development is staged, to be landed as one step.
+    const staged: { id: NodeId; name: string }[] = [];
     try {
       for (const [i, t] of others.entries()) {
         if (gone()) break;
@@ -15083,6 +15135,7 @@ export function App() {
         try {
           if (got) session.stage_redevelop_pixels(t.id, got.rgba, got.width, got.height, own);
           else session.stage_redevelop(t.id, own);
+          staged.push({ id: t.id as NodeId, name: t.name });
         } catch (err) {
           if (!/locked layer/.test(said(err))) throw err;
           lockedHere.push(t.name);
@@ -15099,7 +15152,21 @@ export function App() {
         // that could then not be redone.
         if (joinAfter !== undefined && !gone() && !session.history_holds(joinAfter)) {
           session.discard_staged_develop();
-        } else if (!gone() && session.commit_staged_develop() && join) session.merge_last();
+        } else if (!gone()) {
+          if (session.commit_staged_develop() && join) session.merge_last();
+          // Locked after its turn came, it is passed over as the step
+          // lands — and said, as one locked before its turn is: it was
+          // left as it was without a word.
+          const now = JSON.parse(session.layers_json()) as LayerInfo[];
+          const byId = new Map(now.map((l) => [l.id as NodeId, l]));
+          const locked = (id: NodeId) => {
+            for (let at = byId.get(id), n = 0; at && n < 256; at = byId.get(at.parent as NodeId), n++) {
+              if (at.locked) return true;
+            }
+            return false;
+          };
+          for (const st of staged) if (locked(st.id) && !lockedHere.includes(st.name)) lockedHere.push(st.name);
+        }
       } catch (err) {
         // Said: thrown from here, it was a promise nobody waited on, and
         // the pictures stayed as they were without a word.

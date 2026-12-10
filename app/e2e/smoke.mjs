@@ -1731,6 +1731,25 @@ assert(
   (await page.locator(".panel ul li .layer-kind-icon").count()) > 0,
   "layer rows say what the layer is — a picture of it, or a glyph for its kind",
 );
+// A name typed and not entered is taken before a command acts, as a
+// number typed into X is: Ctrl+J copied the layer under its old name,
+// and Ctrl+S saved the old name while the row showed the new one.
+{
+  await page.locator(".panel ul li", { hasText: "Hero" }).locator(".layer-name").dblclick();
+  await page.locator('input[aria-label="Layer name"]').fill("Hero Two");
+  await page.keyboard.press("Control+j");
+  await page.waitForTimeout(250);
+  const names = await page.locator(".panel ul li .layer-name").allTextContents();
+  assert(
+    names.includes("Hero Two") && names.some((n) => n.startsWith("Hero Two copy")),
+    `the name typed is taken before the copy is made (${names})`,
+  );
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(150);
+  assert(await page.isVisible("text=Hero"), "and both undo back to Hero");
+}
 
 // 8l2. Masks: inscribed ellipse mask hides the rect's corners, invert
 // flips it, remove restores — all non-destructive.

@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninetieth: a line of our own SVG in another run's face, faces
+     told apart only by case, a family's name taken for another's cut,
+     odd face names and line heights, an anchor deleted that nobody
+     pressed, pen anchors carried into another file, uniting letters
+     slow, a rename stuck behind a folded group, the wheel turning a
+     layer.
      The eighty-ninth: a zip stream read a hundred times, a filter over a
      blur seamed when zoomed, light above white lost to Colour balance, a
      twirl too big to export, a PDF landing in another document, a
@@ -13269,6 +13275,53 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninetieth audit (December 2026).**
+  Its files pass, text and fonts across formats: our own SVG opened again
+  set a whole line in another run's face, the reader shaping each run's
+  face over the line and falling back for the other run's letters with a
+  face that covered all of it (no fallback for a letter another face the
+  file carries has); two faces whose names differed only in case were one
+  family to a style sheet, and one block came out in the other's subset
+  of letters (a name taken whatever its case); faces past 256 MB together
+  saved and then lost one on opening, said to be unreadable (512 MB, and
+  said as the total); a family whose name begins another's ("Noto Sans",
+  "Noto Sans Arabic") was taken for its cut and renamed (a cut is a Bold,
+  Italic or Oblique); the SVG reader lost faces named with ';', '}', '<'
+  or a leading space (read to the closing quote, as a style sheet reads
+  it); a face whose lines go downward, or are a sliver of its letters,
+  was taken and drew nothing or a word two hundred thousand wide
+  (refused). Limits: tracked Arabic joins in other readers; a PSD's text
+  comes in as pixels unsaid; the SVG reader knows only the faces a file
+  carries.
+  Its editing pass, paths and booleans: the anchor last pressed outlived
+  a cut with the scissors, a jump in the history list and another
+  document opened, and Delete took an anchor nobody pressed (let go of in
+  each); a path's anchors traced on one page stayed for the next file of
+  the same size, and through a half turn or a mirror (let go of whenever
+  the page is another); uniting a line of letters took seconds to over a
+  minute, the growing answer asked at every step whether it crossed
+  itself (it is traced, and is not); Exclude past a shape and its exact
+  copy was refused (the pair's nothing hands the next on). Limits: the
+  Pen snaps to boxes, not anchors; an open line's offset closes it; a
+  swelling stroke's widths stay on the old anchors after Combine.
+  Its interface pass, the Layers and Properties panels: Rename on a layer
+  whose row was folded away or searched out showed no box, and every row
+  drag after was refused (its row shown, the search cleared); a layer's
+  name typed and not entered was not taken by Ctrl+S or Ctrl+J (taken
+  first, as a number typed is); the wheel over a number box with the
+  caret in it turned or skewed the layer (the box let go, the panel
+  scrolled). Limits: an effect's Up moves it down the list; what is
+  picked after an undo varies; a number past range is dropped unsaid.
+  Its check of round 89: a damaged PDF whose form draws itself, and a
+  chain of seventy forms, were refused past sixty-four deep (counted as
+  deep as the renderer draws, fifty, what is cut off there kept by its
+  depth; a form drawing itself twice still refused); merging a base with
+  another left a clipped layer not picked riding on the new shape, or
+  under the picture clipped to something else (refused); a layer locked
+  after its turn in a develop run was passed over without a word (said).
+  Limits: zoomed far in, a filter over a blur pans several times slower
+  than before, being worked out as far as it reads; a twirl hanging past
+  a 12-megapixel page still asks for more room than there is.
   **An eighty-ninth audit (December 2026).** Its check of round 88: a
   PDF still being drawn landed in another document opened meanwhile from
   the shell's own menu, and a stopped Open put back the document it was

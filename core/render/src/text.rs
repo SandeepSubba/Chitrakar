@@ -125,6 +125,17 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
                 .to_string(),
         );
     }
+    // Nor one whose lines go downward (its ascent below its descent),
+    // which drew nothing and wrote a negative size into an SVG, nor one
+    // whose lines are a sliver of its letters' square, which set a
+    // 40-pixel word two hundred thousand pixels wide.
+    let em = read.units_per_em().unwrap_or(1000.0);
+    if height < em / 50.0 {
+        return Err(format!(
+            "this face gives its lines a height of {height} where its letters are {em} tall, \
+             so its letters cannot be sized by it"
+        ));
+    }
     rustybuzz::Face::from_slice(&bytes, 0).ok_or("not a font the shaper can read")?;
     if let Some(why) = composites_past_reason(&bytes) {
         return Err(why);
@@ -2589,6 +2600,12 @@ pub struct FaceFile {
 /// Whether a character is one of Unicode's presentation forms — a
 /// ligature (ﬃ) or one of Arabic's joined letters (ﻣ) — kept for old
 /// encodings, and not what anybody typed.
+/// Whether the face in `data` (the `index`th of a collection) has a glyph
+/// for `c`.
+pub fn face_has_char(data: &[u8], index: u32, c: char) -> bool {
+    rustybuzz::ttf_parser::Face::parse(data, index).is_ok_and(|f| f.glyph_index(c).is_some())
+}
+
 pub fn is_presentation_form(c: char) -> bool {
     matches!(c as u32, 0xFB00..=0xFDFF | 0xFE70..=0xFEFF)
 }
@@ -6355,8 +6372,26 @@ mod composite_bombs {
             FontRef::try_from_slice(&b).unwrap().height_unscaled() == 0.0,
             "the face says no height"
         );
-        let said = super::register_font("Flat", b).unwrap_err();
+        let said = super::register_font("Flat", b.clone()).unwrap_err();
         assert!(said.contains("no height"), "{said}");
+        // Nor lines that go downward, the ascent below the descent (drawn
+        // as nothing, and a negative size in an SVG), nor lines a sliver
+        // of the letters' square (a word set two hundred thousand wide).
+        // As the fields hold them: the ascender, then the descender (below
+        // the baseline when negative).
+        for (ascent, descent) in [(-200i16, 600i16), (1, 0)] {
+            for at in [hhea + 4, os2 + 68, os2 + 74] {
+                b[at..at + 2].copy_from_slice(&ascent.to_be_bytes());
+            }
+            for at in [hhea + 6, os2 + 70] {
+                b[at..at + 2].copy_from_slice(&descent.to_be_bytes());
+            }
+            b[os2 + 76..os2 + 78].copy_from_slice(&(-descent).to_be_bytes());
+            let height = FontRef::try_from_slice(&b).unwrap().height_unscaled();
+            assert!(height < 2.0, "{ascent}/{descent}: {height}");
+            let said = super::register_font("Odd lines", b.clone()).unwrap_err();
+            assert!(said.contains("height of"), "{ascent}/{descent}: {said}");
+        }
     }
 
     /// The bundled face with glyphs `from..=to` each rewritten as a
