@@ -10984,6 +10984,16 @@ assert(
   await page.waitForTimeout(250);
   await page.locator(".panel ul li", { hasText: "White balance" }).click();
   await page.waitForTimeout(200);
+  // Escape lets go of the pick, and only the pick: the layer stayed
+  // picked, or its sliders went with the same key.
+  await page.click('button[aria-label="Pick a grey"]');
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert(
+    (await page.locator('button[aria-label="Pick a grey"]').count()) === 1,
+    "Escape on a pick keeps the White balance picked",
+  );
   await page.click('button[aria-label="Pick a grey"]');
   await page.waitForTimeout(150);
   await pickTool("Move");
@@ -22608,6 +22618,44 @@ assert(
   await point("pointerup", 2, "touch", bx + 32, by + 32);
   await ph.waitForTimeout(300);
   assert((await rows()) === before, `a pinch with the Text tool adds no text (${await rows()} layers)`);
+  // Nor a slow one, the first finger settled into a press before the
+  // second landed: its block was taken back, its editor left open on
+  // nothing and the tool left on Move, and the next gesture went to it.
+  await point("pointerdown", 1, "touch", ax, ay);
+  await ph.waitForTimeout(300);
+  await point("pointerdown", 2, "touch", bx, by);
+  for (let k = 1; k <= 4; k++) {
+    await point("pointermove", 1, "touch", ax - k * 8, ay - k * 8);
+    await point("pointermove", 2, "touch", bx + k * 8, by + k * 8);
+  }
+  await point("pointerup", 1, "touch", ax - 32, ay - 32);
+  await point("pointerup", 2, "touch", bx + 32, by + 32);
+  await ph.waitForTimeout(300);
+  assert(
+    (await rows()) === before &&
+      (await ph.locator(".inline-text").count()) === 0 &&
+      (await ph.locator('.toolbar button[aria-label="Text"][aria-pressed="true"]').count()) === 1,
+    `a slow pinch with the Text tool leaves no block, no editor, and the Text tool in hand (${await rows()} layers)`,
+  );
+  // Words typed on the page outlast a pinch: they lived in the preview
+  // the pinch let go of, and finishing kept the placeholder.
+  await point("pointerdown", 1, "touch", ax, ay);
+  await point("pointerup", 1, "touch", ax, ay);
+  await ph.waitForTimeout(500);
+  await ph.keyboard.insertText("Hello world");
+  await ph.waitForTimeout(200);
+  await point("pointerdown", 3, "touch", bx, by);
+  await point("pointerdown", 4, "touch", bx + 40, by + 40);
+  for (let k = 1; k <= 4; k++) await point("pointermove", 4, "touch", bx + 40 + k * 10, by + 40 + k * 10);
+  await point("pointerup", 3, "touch", bx, by);
+  await point("pointerup", 4, "touch", bx + 80, by + 80);
+  await ph.waitForTimeout(300);
+  await point("pointerdown", 5, "touch", bx, by - 60);
+  await point("pointerup", 5, "touch", bx, by - 60);
+  await ph.waitForTimeout(500);
+  const typed = await ph.evaluate(() => [...document.querySelectorAll(".panel textarea")].map((t) => t.value));
+  assert(typed.includes("Hello world"), `the words typed before a pinch are kept (${JSON.stringify(typed)})`);
+  assert((await rows()) === before + 1, `in the one block they were typed in (${await rows()} layers)`);
 
   // A palm lands, then the pen paints: the stroke is the pen's.
   await ph.keyboard.press("Escape");

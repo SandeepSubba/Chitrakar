@@ -2768,7 +2768,12 @@ export function App() {
   useEffect(() => {
     if (!pickingNeutral) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPickingNeutral(false);
+      if (e.key !== "Escape") return;
+      // Only the pick: the same Escape let go of the White balance layer
+      // as well, and its sliders went with it.
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      setPickingNeutral(false);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -3011,7 +3016,9 @@ export function App() {
     // of from: an Alt latched on the canvas made a tap on a kept export
     // setup or a develop preset an Alt-tap, which forgets it for good.
     const onEvent = (e: Event) => {
-      if (e.target instanceof Element && e.target.closest(".modal-scrim")) return;
+      // Nor on a kept brush, a preference with no undo: Alt latched for
+      // the Clone tool's source made the next tap on one forget it.
+      if (e.target instanceof Element && e.target.closest(".modal-scrim, .brush-chip")) return;
       wear(e, held, mac);
     };
     const kinds = ["pointerdown", "pointermove", "pointerup", "mousedown", "mouseup", "click", "dblclick", "contextmenu"];
@@ -5041,6 +5048,9 @@ export function App() {
   }, []);
 
   /** Let go of whatever is in flight, and say whether anything was. */
+  /** Whether text is being typed on the canvas (`inlineText`), for
+   * `cancelGesture`, which is made before it. */
+  const typingRef = useRef(false);
   const cancelGesture = useCallback((keepWork = false): boolean => {
     if (!session) return false;
     const held = toolDragRef.current;
@@ -5068,7 +5078,11 @@ export function App() {
       setCropFrame(null);
     }
     cropEditRef.current = null;
-    const cancelled = session.cancel_preview();
+    // The words being typed on the canvas live in the preview, and are
+    // work in hand, not a drag: a pinch, a long press or a palm put the
+    // block back to what it said, with the editor still showing the
+    // words and nothing in the history to bring them back.
+    const cancelled = keepWork && typingRef.current ? false : session.cancel_preview();
     // An alt-drag let go of takes its copies with it.
     if (held?.duplicated) dropCopies(held);
     // A stroke let go of takes what it made for itself with it.
@@ -5182,7 +5196,17 @@ export function App() {
    * with the same finger to take back: the finger had moved far enough
    * to be the tool's before the second one landed. */
   /** The step a held finger's press made once it settled (`releaseHeldPress`). */
-  const heldActed = useRef<{ mark: number; pointer: number; at: number } | null>(null);
+  // With what it changed outside the history — the tool it left in hand
+  // and the colour to draw with (the Eyedropper's pick, the Text tool's
+  // turn to Move) — for the same take-back to put them as they were.
+  const heldActed = useRef<{
+    mark: number | null;
+    pointer: number;
+    at: number;
+    tool: Tool;
+    fill: string;
+    inkFrom: string | null;
+  } | null>(null);
   const justDropped = useRef<{ mark: number; at: number; pointer: number | null } | null>(null);
 
   /** A shape put in the middle of the view at a size it can be seen at,
@@ -6716,8 +6740,11 @@ export function App() {
     if (e.pointerType !== "touch" || touchesRef.current.has(e.pointerId)) return;
     touchesRef.current.set(e.pointerId, canvasPoint(e));
     tapsRef.current.down(e.pointerId, e.clientX, e.clientY, performance.now());
+    if (touchesRef.current.size >= 2) secondFingerAt.current = performance.now();
     if (touchesRef.current.size === 2 && !pinchRef.current) beginPinch();
   };
+  /** When a second finger last joined one on the canvas. */
+  const secondFingerAt = useRef(-Infinity);
 
   /** Whatever one pointer had begun on the canvas, let go of: the
    * preview taken back, a band or a stroke dropped. */
@@ -6754,34 +6781,37 @@ export function App() {
     // which is taken back while nothing has been done since.
     const acted = heldActed.current;
     heldActed.current = null;
-    if (
-      session &&
-      acted &&
-      pointersDown.current.has(acted.pointer) &&
-      performance.now() - acted.at < 400 &&
-      session.history_mark() === acted.mark
-    ) {
-      session.take_back();
-      refresh(session);
-    }
     const dropped = justDropped.current;
     justDropped.current = null;
     // Only while the finger that dropped it is still down: a tap that
     // has lifted put the block down for good, and a two-finger tap (undo)
-    // or a pinch a moment later took it, and the step before, away.
-    if (
+    // or a pinch a moment later took it, and the step before, away. Asked
+    // before the held press's own take-back, which is the same step: it
+    // went first, and the block's editor stayed open on a block that was
+    // gone, taking the next gesture.
+    const dropUndone =
       session &&
       dropped &&
       dropped.pointer !== null &&
       pointersDown.current.has(dropped.pointer) &&
       performance.now() - dropped.at < 1000 &&
-      session.history_mark() === dropped.mark
-    ) {
+      session.history_mark() === dropped.mark;
+    if (session && acted && pointersDown.current.has(acted.pointer) && performance.now() - acted.at < 400) {
+      if (!dropUndone && acted.mark !== null && session.history_mark() === acted.mark) {
+        session.take_back();
+        refresh(session);
+      }
+      setTool(acted.tool);
+      setFill(acted.fill);
+      setInkFrom(acted.inkFrom);
+    }
+    if (session && dropUndone) {
       typeIntoNewText.current = false;
       setInlineText(null);
       session.cancel_preview();
       session.take_back();
       setSelected(null);
+      setTool("Text");
       refresh(session);
     }
     marqueeRef.current = null;
@@ -7353,10 +7383,16 @@ export function App() {
       // What the press did, so a second finger landing late — still a
       // tap's or a pinch's — can take it back (`abandonGesture`).
       const after = session?.history_mark();
-      heldActed.current =
-        session && after !== undefined && after !== before
-          ? { mark: after, pointer: held.e.pointerId, at: performance.now() }
-          : null;
+      heldActed.current = session
+        ? {
+            mark: after !== undefined && after !== before ? after : null,
+            pointer: held.e.pointerId,
+            at: performance.now(),
+            tool,
+            fill,
+            inkFrom,
+          }
+        : null;
     } catch (err) {
       // A capture asked for after the finger lifted.
       console.warn("held press:", err);
@@ -7491,8 +7527,13 @@ export function App() {
       // only finishes it.
       if (e.pointerType === "touch" && touchesRef.current.size <= 1) {
         const close = closeInlineText;
+        const pressed = performance.now();
+        // Not when a second finger landed in the meantime, though both
+        // may be up again: a quick two-finger tap (an undo) is over
+        // within the wait, and read as one finger's tap it closed the
+        // editor after taking the step back.
         window.setTimeout(() => {
-          if (!pinchRef.current && touchesRef.current.size <= 1) close(true);
+          if (!pinchRef.current && touchesRef.current.size <= 1 && secondFingerAt.current < pressed) close(true);
         }, TOUCH_SETTLE_MS);
         return;
       }
@@ -10732,6 +10773,7 @@ export function App() {
     fresh?: number;
   } | null>(null);
   const inlineRef = useRef<HTMLTextAreaElement>(null);
+  typingRef.current = inlineText !== null;
   // While text is typed on the canvas, the block stays in sight. An
   // on-screen keyboard coming up shrinks the window under it, and the
   // view did not move: the block went under the tool rail. The browser
@@ -10924,6 +10966,9 @@ export function App() {
     typedOn.at = null;
     inlineBack.current = [];
     inlineOn.current = [];
+    // A word still being composed when the editor closed never hears
+    // its end: the next block's typing went unrecorded, step by step.
+    composing.current = "no";
     // A block added from the menus by the keyboard hands the focus to its
     // row when the typing is done, as a shape added the same way does:
     // the box it was typed in goes, and the focus went with it to the

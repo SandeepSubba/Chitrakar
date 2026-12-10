@@ -1591,12 +1591,17 @@ impl Page {
         // layer's own surface: a shape's fill and its stroke masked each
         // as it painted would be masked twice where they overlap. The mask
         // goes on the group as it lands, as a soft mask (`soft_mask`).
+        // Text too: the engine draws a block's letters as one and fades
+        // it once, and its letters faded one by one came out darker
+        // wherever two met — an underline over a descender, tight
+        // tracking, a stacked accent.
         let composite = matches!(
             &node.kind,
             NodeKind::Group
                 | NodeKind::Artboard { .. }
                 | NodeKind::Instance { .. }
                 | NodeKind::Paint { .. }
+                | NodeKind::Text(_)
         );
         let many = match &node.kind {
             NodeKind::Paint { strokes } => strokes.len() > 1,
@@ -4391,6 +4396,40 @@ mod tests {
         assert!(
             content.contains(" 10 75 cm\n"),
             "trimmed to the ink, from x=10 down to y=75 ({content})"
+        );
+    }
+
+    /// A faded text layer is faded once, as a group, as the engine fades
+    /// it: faded letter by letter, it was darker wherever two met — an
+    /// underline over a descender, tight tracking, a stacked accent.
+    #[test]
+    fn faded_text_is_faded_once() {
+        let mut doc = Document::new(200, 80, chitrakar_color::ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "jumpy",
+            32.0,
+            AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        spec.underline = true;
+        add(&mut doc, chitrakar_doc::Node::text("t", spec), [10.0, 10.0]);
+        let root = doc.root();
+        let text = doc.children_of(root).unwrap()[0];
+        let plain = String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string();
+        doc.apply(Command::SetOpacity {
+            id: text,
+            opacity: 0.5,
+        })
+        .unwrap();
+        let faded = String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string();
+        let groups = |pdf: &str| pdf.matches("/S /Transparency").count();
+        assert!(
+            groups(&faded) > groups(&plain),
+            "the faded text goes into a group of its own"
         );
     }
 

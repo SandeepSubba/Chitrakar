@@ -2632,12 +2632,14 @@ fn run_look(doc: &Document, spec: &chitrakar_doc::TextSpec, run: Option<usize>) 
     };
     let mut out = String::new();
     if let Some(fill) = &run.fill {
-        let _ = write!(
-            out,
-            r#" fill="{}"{}"#,
-            color_hex(doc, fill),
-            see_through(fill)
-        );
+        // A solid run in see-through text says so: `fill-opacity` is
+        // inherited, and a red word in a block of blue at 0.3 came out
+        // pink.
+        let own = match see_through(fill) {
+            s if s.is_empty() && spec.fill.alpha() < 1.0 => r#" fill-opacity="1""#.to_string(),
+            s => s,
+        };
+        let _ = write!(out, r#" fill="{}"{own}"#, color_hex(doc, fill));
     }
     if let Some(bold) = run.bold {
         let _ = write!(
@@ -3043,6 +3045,44 @@ mod tests {
         let text = &svg[svg.find("<text").expect("a text element")..];
         let head = &text[..text.find('>').unwrap()];
         assert!(head.contains(r#"fill-opacity="0.4""#), "{head}");
+    }
+
+    /// A solid word in see-through text is solid in the file: the
+    /// block's `fill-opacity` is inherited by its runs, and one that said
+    /// nothing came out at the block's see-through.
+    #[test]
+    fn a_solid_run_in_see_through_text_stays_solid() {
+        let mut doc = Document::new(100, 60, ColorMode::Rgb);
+        let root = doc.root();
+        let faint = AuthoredColor::Srgb {
+            r: 0.1,
+            g: 0.1,
+            b: 0.8,
+            a: 0.3,
+        };
+        let mut spec = chitrakar_doc::TextSpec::new("faint SOLID", 12.0, faint);
+        spec.runs = vec![chitrakar_doc::StyleRun {
+            start: 6,
+            end: 11,
+            fill: Some(RED),
+            bold: None,
+            italic: None,
+            underline: None,
+            strike: None,
+            font: None,
+            size: None,
+            baseline: None,
+        }];
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text("t", spec)),
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        let red = svg.find(r##"fill="#ff0000""##).expect("the red run");
+        let tag = &svg[red..red + svg[red..].find('>').unwrap()];
+        assert!(tag.contains(r#"fill-opacity="1""#), "{tag}");
     }
 
     /// A face whose name holds a line break is named with a space in its

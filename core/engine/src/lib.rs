@@ -2718,6 +2718,24 @@ impl Session {
                 ));
             }
         }
+        // A layer clipped to one under it grows its effects — a shadow,
+        // an outline — from what shows of it past that layer's cut, and
+        // drawn whole in the scratch group they grew from all of it: the
+        // shadow of a tag hanging past its panel's edge went from a sliver
+        // to the tag's whole width. One layer keeps them live on its
+        // picture, with its opacity, which they are drawn under; several
+        // have no one place to keep them.
+        let clipped_effects = showing.iter().any(|id| {
+            scratch
+                .node(*id)
+                .is_ok_and(|n| n.clipped && !n.effects.is_empty())
+        });
+        if clipped_effects && showing.len() > 1 {
+            return Err(EngineError::BadCommand(
+                "a layer clipped to another grows its effects from what shows of it, which one picture of several cannot keep: merge them with the layer they are clipped to, or turn each into a picture alone".into(),
+            ));
+        }
+        let mut live: Option<(Vec<chitrakar_doc::Effect>, f32)> = None;
         // The lowest clipped and some above it not: gathered, the lowest
         // was clipped to nothing and drawn whole, and the picture spilled
         // over the page. One picture cannot be clipped in part.
@@ -2771,6 +2789,17 @@ impl Session {
                 let node = scratch.node(*only)?;
                 let blend = Self::drawn_blend(&scratch, *only)?;
                 let kept = (blend, node.clipped);
+                if clipped_effects {
+                    live = Some((node.effects.clone(), node.opacity));
+                    gather.push(Command::SetEffects {
+                        id: *only,
+                        effects: Vec::new(),
+                    });
+                    gather.push(Command::SetOpacity {
+                        id: *only,
+                        opacity: 1.0,
+                    });
+                }
                 gather.push(Command::SetBlendMode {
                     id: *only,
                     blend: chitrakar_doc::BlendMode::Normal,
@@ -2874,6 +2903,10 @@ impl Session {
         if let Some((blend, clipped)) = carried {
             picture.blend = blend;
             picture.clipped = clipped;
+        }
+        if let Some((effects, opacity)) = live {
+            picture.effects = effects;
+            picture.opacity = opacity;
         }
         // Pinned in a frame as the layers it is made from were, when they
         // were pinned alike: made Start/Start, a picture of layers pinned
@@ -2979,7 +3012,23 @@ impl Session {
             })
             .ok()
             .flatten()
-            .filter(|a| *a < 1.0);
+            .filter(|a| *a < 1.0)
+            // Not for a palette entry that is see-through itself: every
+            // colour reaching for it is given its see-through back as it
+            // settles, and the letters came out at it twice over.
+            .filter(|_| {
+                let swatches = self.doc.swatches();
+                !letters
+                    .iter()
+                    .map(|l| &l.fill)
+                    .chain(bands.iter().map(|(_, c)| c))
+                    .any(|c| match c {
+                        chitrakar_color::AuthoredColor::Named { name, .. } => swatches
+                            .iter()
+                            .any(|s| &s.name == name && s.color.flat().alpha() < 1.0),
+                        _ => false,
+                    })
+            });
         if let Some(a) = shared {
             group.opacity *= a;
         }
@@ -32154,6 +32203,123 @@ mod tests {
         // Overlaps doubled came out 0.24 darker; what is left is the
         // shading where two letters' soft edges meet.
         assert!(worst < 0.15, "the shapes differ from the text by {worst}");
+    }
+
+    /// A layer clipped to a panel, hanging past its edge and casting a
+    /// shadow, turned into a picture leaves the page as it was: drawn
+    /// whole, its shadow grew from all of it rather than what shows. Two
+    /// such layers are refused rather than merged wrong.
+    #[test]
+    fn a_clipped_layers_effects_survive_its_turning_into_a_picture() {
+        let mut s = Session::new(160, 120, ColorMode::Rgb);
+        let root = s.document().root();
+        let grey = AuthoredColor::Srgb {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        };
+        let blue = AuthoredColor::Srgb {
+            r: 0.1,
+            g: 0.2,
+            b: 0.9,
+            a: 1.0,
+        };
+        let panel = tests::rect_of("panel", 80.0, 120.0, grey);
+        let mut tag = tests::rect_of("tag", 60.0, 30.0, blue.clone());
+        tag.transform = Transform::translation(50.0, 20.0);
+        tag.clipped = true;
+        tag.opacity = 0.8;
+        tag.effects.push(chitrakar_doc::Effect::DropShadow {
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 0.9,
+            dx: -30.0,
+            dy: 30.0,
+            blur: 0.0,
+            spread: 0.0,
+        });
+        let mut other = tag.clone();
+        other.name = "other".into();
+        other.transform = Transform::translation(50.0, 70.0);
+        for (i, n) in [panel, tag, other].into_iter().enumerate() {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: n,
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        let before = chitrakar_render::render(s.document()).unwrap();
+        assert!(
+            s.merge_layers(&[kids[1], kids[2]]).is_err(),
+            "two such layers have no one place for their shadows"
+        );
+        s.merge_layers(&[kids[1]]).unwrap();
+        let after = chitrakar_render::render(s.document()).unwrap();
+        let worst = before
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            .map(|(p, q)| {
+                (p.r - q.r)
+                    .abs()
+                    .max((p.a - q.a).abs())
+                    .max((p.b - q.b).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(worst < 0.02, "the page moved by {worst}");
+    }
+
+    /// Text in a see-through palette colour turned to shapes looks as it
+    /// did: the see-through laid on the group as well came back on every
+    /// letter as the colour settled, and the shapes were twice as faint.
+    #[test]
+    fn see_through_palette_text_turned_to_shapes_looks_the_same() {
+        let mut s = Session::new(300, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let ink = AuthoredColor::Srgb {
+            r: 0.8,
+            g: 0.1,
+            b: 0.1,
+            a: 0.4,
+        };
+        s.apply(Command::SetSwatches {
+            swatches: vec![chitrakar_doc::Swatch {
+                name: "Ink".into(),
+                color: ink.clone(),
+            }],
+        })
+        .unwrap();
+        let named = AuthoredColor::Named {
+            name: "Ink".into(),
+            means: Box::new(ink),
+        };
+        let mut text =
+            chitrakar_doc::Node::text("t", chitrakar_doc::TextSpec::new("HOLD", 48.0, named));
+        text.transform = Transform::translation(10.0, 20.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(text),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let before = chitrakar_render::render(s.document()).unwrap();
+        s.text_to_outlines(id).unwrap();
+        let after = chitrakar_render::render(s.document()).unwrap();
+        let most =
+            |i: &chitrakar_render::Surface| i.pixels.iter().map(|p| p.a).fold(0.0f32, f32::max);
+        let (was, now) = (most(&before), most(&after));
+        assert!(
+            (was - now).abs() < 0.02,
+            "the text at {was}, its shapes at {now}"
+        );
     }
 
     /// A soft region exports whole: a gradient picked out from the top to

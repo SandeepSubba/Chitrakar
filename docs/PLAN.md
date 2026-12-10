@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-seventh: palette text to shapes twice as faint, a solid
+     word in see-through text faded in an SVG, a clipped layer's shadow
+     regrown whole when merged, a PDF of forms drawing forms held for
+     ever, faded text in a PDF darker where letters meet, typing lost to
+     a pinch, a slow pinch leaving an editor open on nothing, a quick
+     two-finger tap closing the editor, a latched Alt forgetting a brush.
      The eighty-sixth: Delete smearing a soft mask in a stretched group,
      outlines of thin lines broken, a stretched effect's box run long, a
      superscript left small by Paste style, see-through text solid in an
@@ -13253,6 +13259,42 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-seventh audit (December 2026).** Its check of round 86:
+  Text to shapes in a see-through palette colour came out twice as faint,
+  the see-through laid on the group coming back on every letter as the
+  colour settled (left on the letters where the entry is see-through
+  itself); a solid word in see-through text was written to an SVG at the
+  block's see-through, inherited (said solid); the editor closed in the
+  middle of an input method's word left the next block's typing
+  unrecorded (let go of as the editor closes). Limits: a zig-zag stroke
+  three hundred wide still takes seconds a frame; Black & white below a
+  total of a quarter darkens white; a graduated mask in a turned group
+  runs along the group, as every mask is laid in its parent's space.
+  Its editing pass, merging and exports: a layer clipped to another and
+  casting a shadow, turned into a picture, grew the shadow from all of
+  itself rather than what shows (its effects kept live on the picture
+  with its opacity; several such layers refused). Limits: in a group
+  stretched one way, an outline, a shadow's blur and a mask's feather
+  reach differently in a PDF or SVG than on the page, written in the
+  group's space for the reader to stretch; a blended layer wearing
+  effects changes when merged; a group isolates its blends.
+  Its files pass, PDFs: a 2 KB file of forms each drawing the next eight
+  times held the page for ever (the draws counted first, past a hundred
+  thousand refused); faded or blended text exported to a PDF was faded
+  letter by letter and darker where letters meet (one transparency group).
+  Limits, in the reader we carry: a soft mask without a colour space is
+  dropped; an annotation's optional content and NoView are ignored.
+  Its interface pass, touch: a pinch, a long press or a palm while text
+  was typed on the page put the block back to its old words, the editor
+  still showing the new ones and the history holding nothing (the typing
+  kept); a slow pinch with the Text tool took its block back and left the
+  editor open on nothing, the tool on Move, and the next gesture went to
+  it (the block, the editor and the tool all taken back, and the
+  Eyedropper's colour); a quick two-finger tap closed the editor after
+  its undo (a second finger in the wait keeps it); Alt latched on the
+  screen made a tap on a kept brush forget it (brushes are not worn the
+  keys); Escape on Pick a grey let go of the White balance too (the pick
+  only). Limits: the canvas menu is scrolled in a phone held sideways.
   **An eighty-sixth audit (December 2026).** Its check of round 85:
   Delete over a region on a softly masked layer in a stretched group
   smeared the rest of the layer, the softness carried into the group
