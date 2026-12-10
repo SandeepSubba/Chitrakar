@@ -1040,8 +1040,11 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
         case 4: {
             let span = max(p.z - p.y, 1e-3);
             let e = 1.0 / max(p.w, 0.05);
-            let v = pow(max((c - vec3f(p.y)) / span, vec3f(0.0)), vec3f(e));
-            return max(vec3f(q.x) + v * (q.y - q.x), vec3f(0.0));
+            // Held to the input range at both ends over what a screen
+            // shows, light above white laid back on, as `apply_adjustment`.
+            let over = max(c - vec3f(1.0), vec3f(0.0));
+            let v = pow(clamp((min(c, vec3f(1.0)) - vec3f(p.y)) / span, vec3f(0.0), vec3f(1.0)), vec3f(e));
+            return max(vec3f(q.x) + v * (q.y - q.x), vec3f(0.0)) + over;
         }
         // White balance: a gain per channel, half the slider's travel at
         // each end so the extremes still hold a picture.
@@ -1153,11 +1156,17 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
             let through = vec3f(to_light(m.r), to_light(m.g), to_light(m.b))
                 + over * (vec3f(1.0) + (p.yzw - vec3f(1.0)) * q.x);
             if q.y > 0.5 {
+                // Scaled at most twice, the rest given as grey, as
+                // `apply_adjustment`.
                 let luma = vec3f(0.2126, 0.7152, 0.0722);
                 let now = dot(luma, through);
+                let was = dot(luma, c);
+                var k = 1.0;
                 if now > 1e-6 {
-                    return through * (dot(luma, c) / now);
+                    k = min(was / now, 2.0);
                 }
+                let grey = max(was - now * k, 0.0);
+                return through * k + vec3f(grey);
             }
             return through;
         }
@@ -1319,9 +1328,10 @@ fn adjusted_from_table(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec
                 return c;
             }
             // How much of the change a pixel takes is how much colour it
-            // has, though a third of full saturation already takes all
-            // of it: a pale sky is still a sky.
-            let take = clamp(hsl.y * 3.0, 0.0, 1.0);
+            // shows — its chroma, nothing at white and black — though a
+            // third of full chroma already takes all of it, as
+            // `apply_adjustment`.
+            let take = clamp(hsl.y * (1.0 - abs(2.0 * hsl.z - 1.0)) * 3.0, 0.0, 1.0);
             let moved = from_hsl(vec3f(
                 hsl.x + d.r * 0.5 * take,
                 clamp(hsl.y * (1.0 + d.g * take), 0.0, 1.0),

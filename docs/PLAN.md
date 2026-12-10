@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-second: a feathered mask hard where its softening met a
+     surface's edge (Merge, the PSD, the PDF's pictures), Levels running
+     past output white, a pan with the middle button pasting into the
+     document, Ctrl+S during an open saving the work left behind, a
+     mask picked out standing for almost nothing.
      The eighty-first: a frame's page blank under a clipped holder,
      masks handed back and forth doubling every round, a comp's JPEG
      carrying another photograph's camera, libtiff's CMYK JPEG TIFFs as
@@ -13224,6 +13229,59 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-second audit (December 2026).** Its check of round 81: a
+  region drawn as a picture of its coverage (`region_as_picture`) was
+  boxed to the strokes that brush, though a brushed region starts showing
+  everything, so a layer's mask of erasers and a brush back over them
+  picked out and hidden elsewhere stood for the brush alone (the whole
+  page where the page's corners past the box are covered); its coverage
+  was written as grey bytes that a picture mask reads as shown, so a soft
+  edge came back a quarter off (written as shown); drawn again for every
+  stroke, a brush over a twelve-megapixel page began a second late (the
+  last region's picture kept); a CMYK JPEG TIFF with a Photoshop
+  thumbnail beside it was read by the thumbnail's marker (the JPEG's own
+  tables and first strip alone).
+  Its editing pass, adjustments and filters: a feathered mask's
+  softening was held to the surface it was drawn on, so where its soft
+  band crossed that surface's edge it came out hard — a merge, a PSD's
+  mask, a PDF's picture, each drawn on a surface of their own box, up to
+  a hundred and fifty levels off (worked out past the surface in a
+  space moved on by the margin, then cut back); Levels let what was past
+  input white run on past output white, 255 to 189 under a ceiling of
+  153 (held to the input range, on the GPU as well); Colour bands
+  measured a pixel by its saturation, which is high a level short of
+  white, so a sky graded up to white broke into a violet stripe (by its
+  chroma); Photo filter's Keep brightness scaled without bound, so at
+  full density a trace of another channel was blown up a thousand times
+  and pure red came out black (scaled at most twice, the rest as grey);
+  an adjustment Only on a layer wrapped it in a group pinned Start, and
+  it stayed put as its frame grew (the group takes its pinning). Limits:
+  Black & white's weights cancelling make the picture snap; a vignette
+  or a twirl's middle is measured from the page, not a frame; Find edges
+  does not scale with Resize page; Contrast at -1 is not flat grey.
+  Its files pass, .chitra files and drafts: Ctrl+S pressed while a file
+  was still being read reached a handler holding the old document, and
+  in the shell wrote the work left behind into its file (the document
+  read is the live one at once, and Save stands down for any other);
+  Restore cut a dotted ending off the document's name, "Poster v1.2" to
+  "Poster v1" (a draft's name is a document's); any other program's ZIP
+  was called a damaged .chitra (Word, OpenRaster, Krita and their kind
+  are not taken for one, and a ZIP with no document in it is said to
+  be possibly another program's); colour grading's Blending, Balance and
+  zone hues set before any tint were left out of the file (kept unless
+  all is default). Limits: a kept style's effects are held in range only
+  on the next open; content names are 64-bit hashes; a file's own face
+  of a shipped name opened before the shipped faces load gives way.
+  Its interface pass, the canvas view, guides and snapping: on Linux the
+  middle button pastes the primary selection, and a pan with it typed
+  into the focused box, the text being typed, or placed an SVG (a paste
+  that comes of a middle press on the page is let go); a browser zoomed
+  out drew the picture larger than its outlines at the least zoom (the
+  least zoom is a hundredth of a device pixel). Limits: a frame's side
+  handles do not snap, nor the crop frame's edges once drawn; Fit and
+  Zoom to selection centre in the host, rulers included; key zooms drift
+  by a part of a pixel; guides cannot be locked; the pointer readout
+  rounds to the nearest pixel; a frame's two size boxes round apart.
   **An eighty-first audit (December 2026).** Its check of round 80: a
   frame's page in the frames' PDF was blank when what held it was
   clipped to the layer under it, set aside with the rest (what holds it

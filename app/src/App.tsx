@@ -1194,6 +1194,34 @@ if (typeof document !== "undefined") {
     },
     true,
   );
+  // The middle button on the page pans it. On Linux the same press pastes
+  // the primary selection where the focus is — into the box or the text
+  // being typed, or as an SVG placed on the page — so a pan edited the
+  // document. A paste that comes of a middle press on the page is let go.
+  let middleAt = -1e9;
+  const onPage = (t: EventTarget | null) => {
+    const host = document.getElementById("engine-canvas")?.parentElement;
+    return !!host && t instanceof Node && host.contains(t);
+  };
+  for (const kind of ["pointerdown", "pointerup", "auxclick"] as const) {
+    document.addEventListener(
+      kind,
+      (e) => {
+        if ((e as PointerEvent).button === 1 && onPage(e.target)) middleAt = performance.now();
+      },
+      true,
+    );
+  }
+  window.addEventListener(
+    "paste",
+    (e) => {
+      if (performance.now() - middleAt < 800) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    },
+    true,
+  );
   // Reached by the keyboard inside a row that scrolls sideways (a phone's
   // rail and bar), the control is brought wholly into sight: the browser
   // leaves one alone that already shows a sliver, and Tab went on to a
@@ -1875,7 +1903,11 @@ function shownNumber(v: number): string {
 }
 /** A hundredth: a page sixteen thousand pixels long fits a phone's
  * screen, which at a twentieth it did not. */
-const MIN_ZOOM = 0.01;
+/** The least the view zooms out: a hundredth, in the device's own pixels,
+ * which is the least the engine draws at — held to a hundredth of a CSS
+ * pixel, a browser zoomed out (a ratio under one) drew the picture larger
+ * than the page its outlines and handles stood for. */
+const minZoom = () => 0.01 / Math.min(1, typeof window === "undefined" ? 1 : window.devicePixelRatio || 1);
 const MAX_ZOOM = 8;
 
 /** A full frame slower than this draws the view as a draft while it
@@ -4123,7 +4155,7 @@ export function App() {
     const zoom = Math.min(
       MAX_ZOOM,
       Math.max(
-        MIN_ZOOM,
+        minZoom(),
         Math.min(host.clientWidth / docSizeRef.current[0], host.clientHeight / docSizeRef.current[1]) * 0.9,
       ),
     );
@@ -4140,7 +4172,7 @@ export function App() {
     const host = hostRef.current;
     if (!host) return;
     setView((v) => {
-      const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, v.zoom * factor));
+      const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), v.zoom * factor));
       const k = zoom / v.zoom;
       const [cx, cy] = [host.clientWidth / 2, host.clientHeight / 2];
       return { zoom, x: onDevicePixel(cx - (cx - v.x) * k), y: onDevicePixel(cy - (cy - v.y) * k) };
@@ -4151,7 +4183,7 @@ export function App() {
    * document point under it stays under it. */
   const zoomAt = useCallback((cx: number, cy: number, factor: number) => {
     setView((v) => {
-      const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, v.zoom * factor));
+      const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), v.zoom * factor));
       const k = zoom / v.zoom;
       return { zoom, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k };
     });
@@ -4162,7 +4194,7 @@ export function App() {
     const host = hostRef.current;
     if (!host) return;
     setView((v) => {
-      const k = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom)) / v.zoom;
+      const k = Math.min(MAX_ZOOM, Math.max(minZoom(), zoom)) / v.zoom;
       const [cx, cy] = [host.clientWidth / 2, host.clientHeight / 2];
       // On whole pixels of the screen: an odd page centred at Actual size
       // sat on half of one, and every pixel of it was drawn as the mean
@@ -5870,7 +5902,7 @@ export function App() {
       setView((v) => {
         const zoom = Math.min(
           MAX_ZOOM,
-          Math.max(MIN_ZOOM, v.zoom * Math.exp(-Math.sign(dy) * amount)),
+          Math.max(minZoom(), v.zoom * Math.exp(-Math.sign(dy) * amount)),
         );
         // Keep the document point under the cursor fixed.
         return {
@@ -6788,7 +6820,7 @@ export function App() {
         ];
         const zoom = Math.min(
           MAX_ZOOM,
-          Math.max(MIN_ZOOM, (pinch.zoom * dist) / pinch.dist),
+          Math.max(minZoom(), (pinch.zoom * dist) / pinch.dist),
         );
         // The point the fingers began around stays under them: the view
         // is scaled about it and then carried to where the middle is now,
@@ -8888,7 +8920,7 @@ export function App() {
       setView((v) => {
         const [x0, y0] = [(Math.min(zb[0], zb[2]) - v.x) / v.zoom, (Math.min(zb[1], zb[3]) - v.y) / v.zoom];
         const [dw, dh] = [w / v.zoom, h / v.zoom];
-        const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.min(host.clientWidth / dw, host.clientHeight / dh)));
+        const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), Math.min(host.clientWidth / dw, host.clientHeight / dh)));
         return {
           zoom,
           x: host.clientWidth / 2 - (x0 + dw / 2) * zoom,
@@ -11757,7 +11789,7 @@ export function App() {
     // window at that zoom ran off both sides of it.
     const zoom = Math.min(
       MAX_ZOOM,
-      Math.max(MIN_ZOOM, Math.min(host.clientWidth / w, host.clientHeight / h) * 0.8),
+      Math.max(minZoom(), Math.min(host.clientWidth / w, host.clientHeight / h) * 0.8),
     );
     setView({
       zoom,
@@ -13722,7 +13754,7 @@ export function App() {
   /** Save the document, to `path` or, with none, to wherever the save
    * panel says. Only the desktop shell has paths. */
   const saveToPath = async (path: string | null) => {
-    if (!session || saving.current) return;
+    if (!session || saving.current || session !== liveSession.current) return;
     letHeldGo();
     saving.current = true;
     try {
@@ -13749,7 +13781,9 @@ export function App() {
   };
 
   const saveFile = async () => {
-    if (!session) return;
+    // Not a document another has already taken the place of (an open
+    // still being shown): its file is the work just left behind.
+    if (!session || session !== liveSession.current) return;
     letHeldGo();
     if (isTauri()) return saveToPath(docPath);
     const at = session.history_mark();
@@ -13945,8 +13979,15 @@ export function App() {
       // Its name without what it was called by: a document named .png
       // (it is one whatever it is called) kept ".png", and was saved as
       // "….png.chitra".
-      if (name) setDocName(name.replace(/\.[a-z0-9]{1,8}$/i, ""));
+      // A draft's name is a document's already, with no file's ending to
+      // drop: taken for one, "Poster v1.2" came back "Poster v1", and lost
+      // a part more at every Restore.
+      if (name) setDocName(parts ? name : name.replace(/\.[a-z0-9]{1,8}$/i, ""));
       setDocDpi(s.dpi);
+      // The live document at once, ahead of the render that shows it: a
+      // Ctrl+S pressed while the file was read reached a handler still
+      // holding the old one, and wrote the work left behind into its file.
+      liveSession.current = s;
       setSession(s);
       setDocumentSize(s.width, s.height);
       setCmyk(s.cmyk);
@@ -16304,7 +16345,7 @@ export function App() {
               let size = draft.bytes.length;
               for (const b of parts?.values() ?? []) size += b.length;
               const name = draft.name ?? "the draft";
-              if (!(await saidOpening(name, size, () => openDocumentBytes(draft.bytes, draft.name ?? undefined, parts))))
+              if (!(await saidOpening(name, size, () => openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map()))))
                 return;
               // Back with the file it had, so Save writes there again;
               // and, unless that file already held it, as work still to
@@ -16731,7 +16772,7 @@ export function App() {
             // said of the box. The arrows go to the next five (below); the
             // least is the view's own (1%): a large page fitted at 3% read
             // as out of range as well.
-            min={Math.round(MIN_ZOOM * 100)}
+            min={Math.round(minZoom() * 100)}
             max={Math.round(MAX_ZOOM * 100)}
             step="any"
             // Keyed by what the view actually is, so wheeling or fitting
@@ -16747,7 +16788,7 @@ export function App() {
                 const v = Number(el.value);
                 const at = Number.isFinite(v) && v > 0 ? v : Math.round(view.zoom * 100);
                 const next = e.key === "ArrowUp" ? Math.floor(at / 5) * 5 + 5 : Math.ceil(at / 5) * 5 - 5;
-                el.value = String(Math.min(Math.round(MAX_ZOOM * 100), Math.max(Math.round(MIN_ZOOM * 100), next)));
+                el.value = String(Math.min(Math.round(MAX_ZOOM * 100), Math.max(Math.round(minZoom() * 100), next)));
                 return;
               }
               fieldKeys(e);

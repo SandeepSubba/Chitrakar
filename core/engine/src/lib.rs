@@ -797,6 +797,9 @@ impl Watermark {
 /// picture going out.
 const OUTPUT_SHARPEN_SIGMA: f32 = 0.7;
 
+/// A region, the box its picture covers, and the picture's grey bytes.
+type RegionPicture = (chitrakar_doc::Mask, (u32, u32, u32, u32), Vec<u8>);
+
 pub struct Session {
     doc: Document,
     /// Which document this is, for the clipboard: a layer's id means
@@ -883,6 +886,11 @@ pub struct Session {
     /// `preview_held`: another edit, or another preview, lets it go
     /// rather than keeping it, and says so (`take_dropped_preview`).
     held_gesture: bool,
+    /// The last region drawn as a picture of its coverage (`region_as_picture`),
+    /// by what it was: the region, and the picture's box and grey bytes.
+    /// Drawn again for every stroke over a large page, each stroke began a
+    /// second late.
+    region_picture: Option<RegionPicture>,
     /// A held preview let go of by another edit, not yet told.
     dropped_preview: bool,
     /// The stroke a brush is in the middle of drawing: which layer it is
@@ -1020,6 +1028,7 @@ impl Session {
             viewport: None,
             preview_gesture: None,
             held_gesture: false,
+            region_picture: None,
             dropped_preview: false,
             painting: None,
             pixels_recomputed: 0,
@@ -4483,6 +4492,10 @@ impl Session {
         wrapper.blend = held.blend;
         wrapper.clipped = held.clipped;
         wrapper.effects = held.effects.clone();
+        // And its pinning in a frame, as a group made by Group takes its
+        // layers': pinned Start, an adjusted layer stayed put as its
+        // frame grew, whatever it had been pinned to.
+        wrapper.pinned = held.pinned;
         let had_effects = !held.effects.is_empty();
         let mut cmds = vec![
             Command::AddNode {
@@ -10254,10 +10267,28 @@ impl Session {
     /// resource (two the same are one), for a stroke to be confined by.
     fn region_as_picture(&mut self, region: &chitrakar_doc::Mask) -> Option<chitrakar_doc::Mask> {
         let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
-        // Only as much of the page as the strokes reach (and their
-        // softening past them): drawn over the whole of a 24-megapixel
-        // page, each stroke began a second or more late, and later
-        // the more strokes the region held.
+        let picture = |x0: u32, y0: u32, w: u32, h: u32, resource_id: String| chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Raster {
+                resource_id,
+                width: w,
+                height: h,
+                transform: Transform::translation(x0 as f32, y0 as f32),
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        if let Some((was, (x0, y0, w, h), rgba)) = &self.region_picture {
+            if was == region {
+                let (x0, y0, w, h, rgba) = (*x0, *y0, *w, *h, rgba.clone());
+                let resource_id = self.doc.add_resource(w, h, rgba);
+                return Some(picture(x0, y0, w, h, resource_id));
+            }
+        }
+        // A picture reads nothing outside its box, so its box has to hold
+        // all the region covers. The strokes that paint bound it where
+        // nothing round them is covered; where the page's corners past
+        // them are (a brushed region starts showing everything, and one
+        // rubbed out by erasers covers all but them), the whole page.
         let mut reach = [0.0, 0.0, pw as f32, ph as f32];
         if let chitrakar_doc::MaskKind::Painted { strokes } = &region.kind {
             if !region.invert {
@@ -10268,20 +10299,40 @@ impl Session {
                         b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
                     }
                 }
-                // Only strokes that rub out: a brushed mask starts showing
-                // everything, so what it covers is the page less them, and
-                // the whole page is what to draw. Refused as nothing, a
-                // layer's two-stroke mask picked out went into the next
-                // mask whole, and each round nested the last.
-                if b[0] > b[2] {
-                    b = [0.0, 0.0, pw as f32, ph as f32];
+                if b[0] <= b[2] {
+                    let boxed = [
+                        (b[0] - pad).max(0.0),
+                        (b[1] - pad).max(0.0),
+                        (b[2] + pad).min(pw as f32),
+                        (b[3] + pad).min(ph as f32),
+                    ];
+                    let outside_covered = [(0, 0), (pw - 1, 0), (0, ph - 1), (pw - 1, ph - 1)]
+                        .iter()
+                        .filter(|&&(x, y)| {
+                            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                            x < boxed[0] || y < boxed[1] || x > boxed[2] || y > boxed[3]
+                        })
+                        .any(|&(x, y)| {
+                            let clip = chitrakar_render::ClipRect {
+                                x0: x,
+                                y0: y,
+                                x1: x + 1,
+                                y1: y + 1,
+                            };
+                            chitrakar_render::mask_plane_over(
+                                &self.doc,
+                                region,
+                                Transform::default(),
+                                clip,
+                                (pw, ph),
+                            )
+                            .first()
+                            .is_some_and(|c| *c > 1e-4)
+                        });
+                    if !outside_covered {
+                        reach = boxed;
+                    }
                 }
-                reach = [
-                    (b[0] - pad).max(0.0),
-                    (b[1] - pad).max(0.0),
-                    (b[2] + pad).min(pw as f32),
-                    (b[3] + pad).min(ph as f32),
-                ];
             }
         }
         let (x0, y0) = (reach[0].floor() as u32, reach[1].floor() as u32);
@@ -10304,24 +10355,19 @@ impl Session {
         if plane.len() != (w as usize) * (h as usize) {
             return None;
         }
+        // Encoded as a picture mask is read back — its grey as shown, taken
+        // to light — so the coverage comes back as it went: written as it
+        // was, a soft edge came back a quarter off.
         let rgba: Vec<u8> = plane
             .iter()
             .flat_map(|c| {
-                let v = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let v = chitrakar_color::linear_to_srgb8(c.clamp(0.0, 1.0));
                 [v, v, v, 255]
             })
             .collect();
+        self.region_picture = Some((region.clone(), (x0, y0, w, h), rgba.clone()));
         let resource_id = self.doc.add_resource(w, h, rgba);
-        Some(chitrakar_doc::Mask {
-            kind: chitrakar_doc::MaskKind::Raster {
-                resource_id,
-                width: w,
-                height: h,
-                transform: Transform::translation(x0 as f32, y0 as f32),
-            },
-            invert: false,
-            feather: 0.0,
-        })
+        Some(picture(x0, y0, w, h, resource_id))
     }
 
     /// Whether the page point `(x, y)` is inside what is picked out.
@@ -19019,6 +19065,89 @@ mod tests {
     /// Round 23's three: a copy of a group holding an adjustment keeps
     /// its box once a part is its own; a copy merged alone keeps the
     /// blend it drew with, its original's; a frame's resize is named.
+    /// Merged with an adjustment whose feathered mask runs off the page,
+    /// a layer is what the page showed: the merge's surface is the layers'
+    /// box, and softened only over that surface the mask's edge came out
+    /// hard along it.
+    #[test]
+    fn a_merge_keeps_a_feathered_masks_edge_past_the_page() {
+        let mut s = Session::new(200, 120, ColorMode::Rgb);
+        let photo = add_rect(&mut s, "photo", 200.0, 120.0);
+        let root = s.document().root();
+        let mut invert =
+            Node::adjustment("invert", chitrakar_doc::Adjustment::Invert { amount: 1.0 });
+        invert.mask = Some(chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Ellipse { rx: 50.0, ry: 40.0 },
+                transform: Transform::translation(190.0, 110.0),
+            },
+            invert: false,
+            feather: 20.0,
+        });
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(invert),
+        })
+        .unwrap();
+        let adj = s.document().children_of(root).unwrap()[1];
+        // As the page exports, with room past its edges.
+        let page = |s: &Session| {
+            chitrakar_codecs::decode(&s.render_png().unwrap())
+                .unwrap()
+                .rgba8
+        };
+        let before = page(&s);
+        s.merge_layers(&[photo, adj]).unwrap();
+        let after = page(&s);
+        let worst = before
+            .iter()
+            .zip(&after)
+            .map(|(p, q)| (*p as i32 - *q as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 3,
+            "the merge is the page it was, off by {worst} levels"
+        );
+    }
+
+    /// A layer given an adjustment only on itself keeps its pinning in its
+    /// frame: the group it is wrapped in was pinned Start, and the layer
+    /// stayed put as its frame grew.
+    #[test]
+    fn an_adjustment_only_on_a_layer_keeps_its_pin() {
+        use chitrakar_doc::{Pin, Pinning};
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let frame = s.add_artboard("F", 0.0, 0.0, 120.0, 80.0, None).unwrap();
+        let r = add_rect(&mut s, "r", 40.0, 30.0);
+        s.reparent(r, frame, 0).unwrap();
+        s.apply(Command::SetPinning {
+            id: r,
+            pinned: Pinning {
+                x: Pin::Stretch,
+                y: Pin::Stretch,
+            },
+        })
+        .unwrap();
+        let wrap = s
+            .adjust_node(
+                r,
+                Node::adjustment(
+                    "negative",
+                    chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+                ),
+            )
+            .unwrap();
+        let json = s.artboard_resize(frame, 240.0, 160.0, 0.0, 0.0).unwrap();
+        s.apply(serde_json::from_str(&json).unwrap()).unwrap();
+        let [_, _, w, h] = s.bounds_of(r).unwrap();
+        assert!(
+            (w - 160.0).abs() < 0.5 && (h - 110.0).abs() < 0.5,
+            "stretched with its frame: {w} × {h} (wrapped in {wrap:?})"
+        );
+    }
+
     /// A live copy of a frame stretched with its holder draws it grown,
     /// so a copy pinned to the far edge or the middle is moved by its pin
     /// less what it grew: its margin, or its middle, is kept.
@@ -31131,6 +31260,77 @@ mod tests {
     /// A dodge layer changes nothing until it is painted: then it
     /// lightens where the brush went, half a stop, and nowhere else; it
     /// came as one step of history, and a burn darkens the same way.
+    /// A layer's mask picked out — soft, and brushed with erasers and a
+    /// brush back over them — and hidden on another layer that has a mask
+    /// of its own hides that layer where the first shows, at the softness
+    /// it shows with: drawn as a picture of its coverage, it was boxed to
+    /// the brush alone and stood for almost nothing, and its soft edge came
+    /// back a quarter off.
+    #[test]
+    fn a_mask_picked_out_and_hidden_elsewhere_hides_where_it_showed() {
+        let mut s = Session::new(200, 120, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 200.0, 120.0);
+        let b = add_rect(&mut s, "b", 200.0, 120.0);
+        // A: a hard mask with a soft hole.
+        s.pick_region(
+            VectorShape::Rect {
+                width: 180.0,
+                height: 100.0,
+                radius: 0.0,
+            },
+            Transform::translation(10.0, 10.0),
+            "replace",
+        )
+        .unwrap();
+        s.mask_from_selection(a, false).unwrap();
+        s.mask_from_selection(b, false).unwrap();
+        s.pick_region(
+            VectorShape::Ellipse { rx: 30.0, ry: 20.0 },
+            Transform::translation(60.0, 60.0),
+            "replace",
+        )
+        .unwrap();
+        assert!(s.feather_selection(12.0).unwrap());
+        s.mask_from_selection(a, true).unwrap();
+        // B with a soft mask of its own, then A's hidden on it.
+        let mut bmask = s.document().node(b).unwrap().mask.clone().unwrap();
+        bmask.feather = 4.0;
+        s.apply(Command::SetMask {
+            id: b,
+            mask: Some(Box::new(bmask)),
+        })
+        .unwrap();
+        s.pick_layer_mask(a, "replace").unwrap();
+        s.mask_from_selection(b, true).unwrap();
+        let alone = |id| {
+            let mut surface = Surface::new(200, 120);
+            chitrakar_render::render_showing_at(
+                s.document(),
+                &mut surface,
+                ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 200,
+                    y1: 120,
+                },
+                Transform::default(),
+                chitrakar_render::Showing::Alone(id),
+            )
+            .unwrap();
+            surface
+        };
+        let (sa, sb) = (alone(a), alone(b));
+        // Inside B's own (softened) box, B shows where A does not.
+        let mut worst = 0.0f32;
+        for y in 25..95u32 {
+            for x in 25..175u32 {
+                let (pa, pb) = (sa.get(x, y).a, sb.get(x, y).a);
+                worst = worst.max((pb - (1.0 - pa)).abs());
+            }
+        }
+        assert!(worst < 0.03, "B is A's mask turned round, off by {worst}");
+    }
+
     /// A layer's mask picked out and hidden on another, back and forth,
     /// stays the size it was: each round nested the last mask inside the
     /// next, and the document and its drawing doubled every round.

@@ -93,6 +93,12 @@ export function rawByBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
+/** Other programs' files that are ZIPs inside, by name. */
+const OTHER_ZIPS = [
+  "docx", "xlsx", "pptx", "odt", "ods", "odp", "odg", "epub", "ora", "kra", "procreate",
+  "sketch", "xd", "jar", "apk", "aab", "ipa", "3mf", "usdz", "key", "pages", "numbers",
+];
+
 /** What a file is, from its name and, when they are to hand, its first
  * bytes (a few dozen are enough). `null` for nothing the editor takes. */
 export function importKind(name: string, bytes?: Uint8Array, type = ""): ImportKind | null {
@@ -103,7 +109,11 @@ export function importKind(name: string, bytes?: Uint8Array, type = ""): ImportK
   if (bytes) {
     // A .chitra is a ZIP, and is one whatever it is called — a download
     // is often named by the browser rather than by its maker.
-    if (starts(bytes, [0x50, 0x4b, 0x03, 0x04])) return "document";
+    // But not one whose name says it is another program's: Word, Krita,
+    // OpenRaster and their kind are ZIPs too, and were called damaged
+    // documents.
+    if (starts(bytes, [0x50, 0x4b, 0x03, 0x04]))
+      return OTHER_ZIPS.includes(ext) ? null : "document";
     if (starts(bytes, ascii("8BPS"))) return "psd";
     if (starts(bytes, ascii("%PDF-"))) return "pdf";
     // A raw file is a TIFF, or a format of the camera maker's own, and
@@ -242,7 +252,10 @@ export function said(err: unknown): string {
     [/profile device space is Gray, expected RGB/i, "it is a grey profile, and a screen's is a colour (RGB) one"],
     [/profile device space is \w+, expected RGB/i, "it is not a screen's colour (RGB) profile"],
     [/profile device space is \w+, expected CMYK/i, "it is not a press (CMYK) profile"],
-    [/specified file not found in archive/i, "the file is damaged: it is not a whole .chitra"],
+    [
+      /specified file not found in archive/i,
+      "it holds no document of this editor's — another program's file packed the same way, or a .chitra that is damaged",
+    ],
     [
       /failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module/i,
       // Reload, not just try again: a browser keeps a module that failed

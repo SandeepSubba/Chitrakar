@@ -174,6 +174,36 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             ));
         }
     }
+    // Whether the JPEG inside says it is Adobe's (APP14: FF EE, its
+    // length, then "Adobe"), asked of the JPEG alone — its shared tables
+    // and its first strip or tile: asked of the whole file, a Photoshop
+    // thumbnail beside the picture answered for it, and the picture came
+    // in as its own negative after all.
+    let adobe_marked = jpeg_inside && {
+        let marked = |b: &[u8]| {
+            b.windows(9)
+                .any(|w| w[0] == 0xff && w[1] == 0xee && &w[4..] == b"Adobe")
+        };
+        let tables = dec.get_tag_u8_vec(Tag::JPEGTables).ok().unwrap_or_default();
+        let mut first = |offsets: Tag, counts: Tag| {
+            let off = dec
+                .find_tag_unsigned_vec::<u64>(offsets)
+                .ok()
+                .flatten()?
+                .first()
+                .copied()? as usize;
+            let len = dec
+                .find_tag_unsigned_vec::<u64>(counts)
+                .ok()
+                .flatten()?
+                .first()
+                .copied()? as usize;
+            bytes.get(off..off.checked_add(len)?.min(bytes.len()))
+        };
+        marked(&tables)
+            || first(Tag::StripOffsets, Tag::StripByteCounts).is_some_and(marked)
+            || first(Tag::TileOffsets, Tag::TileByteCounts).is_some_and(marked)
+    };
     let (channels, bits) = match color {
         ColorType::Gray(b) | ColorType::Palette(b) => (1, b),
         ColorType::GrayA(b) => (2, b),
@@ -305,13 +335,7 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     // by the decoder as Adobe's, stored the other way up, and turned: so
     // they are turned back. libtiff writes them so (Pillow, GIMP,
     // ImageMagick), and every such file came in as its own negative.
-    let samples = if jpeg_inside
-        && matches!(color, ColorType::CMYK(_))
-        // APP14: FF EE, its length, then "Adobe".
-        && !bytes
-            .windows(9)
-            .any(|w| w[0] == 0xff && w[1] == 0xee && &w[4..] == b"Adobe")
-    {
+    let samples = if jpeg_inside && matches!(color, ColorType::CMYK(_)) && !adobe_marked {
         samples.into_iter().map(|v| 255 - v.min(255)).collect()
     } else {
         samples

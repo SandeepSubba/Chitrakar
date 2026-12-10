@@ -147,6 +147,13 @@ check(
 );
 check(said("manifest error: missing field `meta` at line 1 column 3091").includes("document inside"), "a manifest's field");
 check(said("Invalid checksum").includes("not a whole .chitra"), "a zip's checksum is a damaged document");
+check(
+  said("specified file not found in archive").includes("another program's file"),
+  "a zip with no document inside may be another program's, not only damaged",
+);
+check(importKind("notes.docx", new Uint8Array([0x50, 0x4b, 3, 4])) === null, "a Word file is not a document");
+check(importKind("art.ora", new Uint8Array([0x50, 0x4b, 3, 4])) === null, "nor an OpenRaster one");
+check(importKind("download", new Uint8Array([0x50, 0x4b, 3, 4])) === "document", "a ZIP named nothing is one");
 check(said("SVG data parsing failed cause expected 'g' tag, not 'svg' at 1:152").includes("not well-formed"), "an SVG's XML");
 check(said("The image format Bmp is not supported").includes("could not be decoded"), "a format the engine leaves to the browser");
 check(

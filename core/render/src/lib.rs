@@ -10632,38 +10632,10 @@ impl<'a> MaskRef<'a> {
         surface: (u32, u32),
     ) -> Option<MaskPlane> {
         let m = mask?;
-        if let MaskKind::Painted { strokes } = &m.kind {
-            // Softened, it wants the same margin every other kind is given
-            // below: worked out over exactly the region, the blur found
-            // nothing past its edge and faded there, so a rectangle of the
-            // page repainted over a feathered brushed mask left a seam.
-            // The only kind that had never been on a page nobody wrote,
-            // and so the only one no repaint had ever been asked of.
-            return Some(match feather_of(m, parent) {
-                Some(sigma) => {
-                    let pad = blur::plane_reach(sigma).saturating_add(1);
-                    let grown = ClipRect {
-                        x0: clip.x0.saturating_sub(pad),
-                        y0: clip.y0.saturating_sub(pad),
-                        x1: clip.x1.saturating_add(pad).min(surface.0),
-                        y1: clip.y1.saturating_add(pad).min(surface.1),
-                    };
-                    // Turned inside out before it is softened, as every
-                    // other kind is: a softened plane is read as it stands
-                    // (`coverage_at`), so a brushed mask with a feather
-                    // forgot it was inverted.
-                    let mut plane = paint_plane(doc, strokes, parent, grown, surface);
-                    if m.invert {
-                        for c in &mut plane.cover {
-                            *c = 1.0 - *c;
-                        }
-                    }
-                    softened(plane, sigma)
-                }
-                None => paint_plane(doc, strokes, parent, clip, surface),
-            });
-        }
         let Some(sigma) = feather_of(m, parent) else {
+            if let MaskKind::Painted { strokes } = &m.kind {
+                return Some(paint_plane(doc, strokes, parent, clip, surface));
+            }
             // A hard path of many edges is read row by row, ahead.
             let (MaskKind::Vector { shape, .. }, true) = (&m.kind, m.feather <= 0.0) else {
                 return None;
@@ -10683,44 +10655,99 @@ impl<'a> MaskRef<'a> {
         // where `3 * sigma + 1` allows two. A plane a pixel short softens
         // differently at its own edge, and its own edge is a layer's own
         // edge, which is where a mask matters most.
-        let pad = blur::plane_reach(sigma).saturating_add(1);
+        //
+        // And past the surface's own edges too: held to the surface, the
+        // softening found nothing past them and a soft band crossing one
+        // came out hard — a merged layer, a PSD's mask, a PDF's picture
+        // each drawn on a surface of their own box. Worked out in a space
+        // moved on by the margin, so it can reach before the surface's
+        // start, then cut back to what the surface holds.
+        // Held to a thousand or so, as the margins round an export are: a
+        // feather past reason reached past any page, and the plane did too.
+        let pad = blur::plane_reach(sigma).saturating_add(1).min(1024);
+        let shifted = Transform::translation(pad as f32, pad as f32).compose(parent);
+        let wide = ClipRect {
+            x0: clip.x0,
+            y0: clip.y0,
+            x1: clip.x1.saturating_add(2 * pad),
+            y1: clip.y1.saturating_add(2 * pad),
+        };
+        let wide_surface = (
+            surface.0.saturating_add(2 * pad),
+            surface.1.saturating_add(2 * pad),
+        );
+        let softened_wide = if let MaskKind::Painted { strokes } = &m.kind {
+            // Turned inside out before it is softened, as every other kind
+            // is: a softened plane is read as it stands (`coverage_at`), so
+            // a brushed mask with a feather forgot it was inverted.
+            let mut plane = paint_plane(doc, strokes, shifted, wide, wide_surface);
+            if m.invert {
+                for c in &mut plane.cover {
+                    *c = 1.0 - *c;
+                }
+            }
+            softened(plane, sigma)
+        } else {
+            let hard = Mask {
+                feather: 0.0,
+                ..m.clone()
+            };
+            let read = MaskRef::new(Some(&hard), shifted);
+            let traced = match (&hard.kind, read.inv) {
+                (MaskKind::Vector { shape, .. }, Some(inv)) => path_plane(shape, read.t, inv, wide)
+                    .map(|cover| {
+                        if hard.invert {
+                            cover.into_iter().map(|c| 1.0 - c).collect()
+                        } else {
+                            cover
+                        }
+                    }),
+                _ => None,
+            };
+            let cover = traced.unwrap_or_else(|| {
+                let (w, h) = (
+                    wide.x1.saturating_sub(wide.x0),
+                    wide.y1.saturating_sub(wide.y0),
+                );
+                let mut cover = Vec::with_capacity((w * h) as usize);
+                for y in wide.y0..wide.y1 {
+                    for x in wide.x0..wide.x1 {
+                        cover.push(match doc {
+                            Some(doc) => coverage_at(doc, read, x, y),
+                            // Without a document a raster mask has no pixels
+                            // to read; the rest answer from their own
+                            // geometry.
+                            None => bare_coverage(read, x, y),
+                        });
+                    }
+                }
+                cover
+            });
+            softened(MaskPlane { clip: wide, cover }, sigma)
+        };
+        // Cut back to the surface's own coordinates: the region asked for
+        // and its margin, inside the surface.
         let grown = ClipRect {
             x0: clip.x0.saturating_sub(pad),
             y0: clip.y0.saturating_sub(pad),
             x1: clip.x1.saturating_add(pad).min(surface.0),
             y1: clip.y1.saturating_add(pad).min(surface.1),
         };
-        let hard = Mask {
-            feather: 0.0,
-            ..m.clone()
-        };
-        let read = MaskRef::new(Some(&hard), parent);
-        if let (MaskKind::Vector { shape, .. }, Some(inv)) = (&hard.kind, read.inv) {
-            if let Some(cover) = path_plane(shape, read.t, inv, grown) {
-                let cover = if hard.invert {
-                    cover.into_iter().map(|c| 1.0 - c).collect()
-                } else {
-                    cover
-                };
-                return Some(softened(MaskPlane { clip: grown, cover }, sigma));
-            }
-        }
-        let (w, h) = (
-            grown.x1.saturating_sub(grown.x0),
-            grown.y1.saturating_sub(grown.y0),
+        let ww = wide.x1.saturating_sub(wide.x0) as usize;
+        let mut cover = Vec::with_capacity(
+            (grown.x1.saturating_sub(grown.x0) * grown.y1.saturating_sub(grown.y0)) as usize,
         );
-        let mut cover = Vec::with_capacity((w * h) as usize);
         for y in grown.y0..grown.y1 {
-            for x in grown.x0..grown.x1 {
-                cover.push(match doc {
-                    Some(doc) => coverage_at(doc, read, x, y),
-                    // Without a document a raster mask has no pixels to
-                    // read; the rest answer from their own geometry.
-                    None => bare_coverage(read, x, y),
-                });
+            // In the moved space, row y is row y + pad.
+            let row = (y + pad - wide.y0) as usize;
+            let from = row * ww + (grown.x0 + pad - wide.x0) as usize;
+            let to = from + grown.x1.saturating_sub(grown.x0) as usize;
+            match softened_wide.cover.get(from..to) {
+                Some(part) => cover.extend_from_slice(part),
+                None => return None,
             }
         }
-        Some(softened(MaskPlane { clip: grown, cover }, sigma))
+        Some(MaskPlane { clip: grown, cover })
     }
 }
 
@@ -15514,7 +15541,13 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
                 // a third of the way to full before it takes all of it,
                 // since a pale sky is still a sky and asking for a shift
                 // and getting a third of one is not what was meant.
-                let take = (sat * 3.0).clamp(0.0, 1.0);
+                // Measured by the colour it shows — its chroma, which goes to
+                // nothing towards white and black as its saturation does
+                // not: by saturation, a sky graded up to clipped white
+                // took a band's whole change a level short of white, and
+                // broke into a violet stripe beside it.
+                let chroma = sat * (1.0 - (2.0 * light - 1.0).abs());
+                let take = (chroma * 3.0).clamp(0.0, 1.0);
                 let (nr, ng, nb) = from_hsl(
                     (hue + dh * 0.5 * take).rem_euclid(6.0),
                     (sat * (1.0 + ds * take)).clamp(0.0, 1.0),
@@ -15549,10 +15582,17 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             // A gamma of one — levels set for their black and white
             // points alone, which is most of them — is no power at all,
             // and `x^1` is `x` to the bit.
+            // Held to the input range at both ends over what a screen
+            // shows: what is past input white is output white, the ceiling
+            // it is said to be — left to run on, input 0.8 and output 0.6
+            // took 255 to 189. Light above white itself is no part of that
+            // range and is laid back on as it was, so levels at their
+            // neutral setting are no levels at all, above white too.
             let f = |v: f32| {
-                let v = ((v - in_black) / span).hi(0.0);
+                let over = (v - 1.0).hi(0.0);
+                let v = ((v.min(1.0) - in_black) / span).hi(0.0).min(1.0);
                 let v = if exponent == 1.0 { v } else { power.of(v) };
-                (out_black + v * (out_white - out_black)).hi(0.0)
+                (out_black + v * (out_white - out_black)).hi(0.0) + over
             };
             (f(r), f(g), f(b))
         }
@@ -15783,13 +15823,19 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
                         + chitrakar_doc::LUMA[1] * g
                         + chitrakar_doc::LUMA[2] * b
                 };
+                // Scaled up at most twice, and what is still short given as
+                // grey: scaled without bound, a colour the glass all but
+                // took away had its last trace of another channel blown up a
+                // thousand times — noise on a red turned to confetti, and a
+                // pure red came out black.
                 let (was, now) = (luma(r, g, b), luma(nr, ng, nb));
-                if now > 1e-6 {
-                    let s = was / now;
-                    (nr * s, ng * s, nb * s)
+                let s = if now > 1e-6 {
+                    (was / now).min(2.0)
                 } else {
-                    (nr, ng, nb)
-                }
+                    1.0
+                };
+                let grey = (was - now * s).hi(0.0);
+                (nr * s + grey, ng * s + grey, nb * s + grey)
             }
         }
         // A table read on the values a device shows, between its grid
@@ -22826,6 +22872,26 @@ mod tests {
         let grey = colour(0.5, 0.5, 0.5);
         let untouched = apply_adjustment(&bands, None, grey);
         assert!((untouched.r - grey.r).abs() < 1e-6 && (untouched.b - grey.b).abs() < 1e-6);
+        // Nor, all but, a colour a level short of white: its saturation is
+        // high, but the colour it shows is next to none. Darkened by its
+        // saturation, a sky graded up to white broke into a violet stripe.
+        let darker = Adjustment::SelectiveHsl {
+            bands: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, -0.5],
+                [0.0, 0.0, 0.0],
+            ],
+        };
+        let near_white = colour(251.0 / 255.0, 252.0 / 255.0, 1.0);
+        let kept = apply_adjustment(&darker, None, near_white);
+        assert!(
+            (chitrakar_color::linear_to_srgb(kept.r) - 251.0 / 255.0).abs() < 0.05,
+            "next to white stays next to white: {}",
+            chitrakar_color::linear_to_srgb(kept.r) * 255.0
+        );
 
         // Asked for nothing, it is the identity — exactly, not nearly.
         let none = Adjustment::SelectiveHsl {
@@ -25273,6 +25339,30 @@ mod tests {
         let kept = of(&glass(amber.clone(), 0.8, true), c);
         assert!((luma(kept) - luma([0.6, 0.4, 0.2])).abs() < 1e-5);
         assert!(kept[0] / kept[2] > 0.6 / 0.2 * 1.5, "warmer: {kept:?}");
+        // A cooling glass at full density over pure red, and over reds a
+        // trace off it, kept: brightness back, and neighbours stay near
+        // one another — scaled without bound, a trace of green or blue was
+        // blown up a thousand times, and pure red came out black.
+        let cool = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.42,
+            b: 1.0,
+            a: 1.0,
+        };
+        let full = glass(cool, 1.0, true);
+        let trace = chitrakar_color::srgb_to_linear(1.0 / 255.0);
+        let reds =
+            [px(1.0, 0.0, 0.0), px(1.0, trace, 0.0), px(1.0, 0.0, trace)].map(|p| of(&full, p));
+        for r in &reds {
+            assert!(luma(*r) > 0.15, "not black: {reds:?}");
+        }
+        for pair in [(0, 1), (0, 2), (1, 2)] {
+            let (a, b) = (reds[pair.0], reds[pair.1]);
+            assert!(
+                a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.05),
+                "neighbours stay near: {reds:?}"
+            );
+        }
         // A glass at half alpha is a glass at half the density.
         let thin = AuthoredColor::Srgb {
             r: 1.0,
@@ -34240,6 +34330,14 @@ mod tests {
         );
         set(&mut doc, levels(0.0, 1.0, 1.0, 0.0, 0.0));
         assert_eq!(linear(&doc), 0.0, "an output range of nothing is all black");
+        // Past input white is output white, the ceiling: the grey at twice
+        // an input white of an eighth lands at output white, not past it.
+        set(&mut doc, levels(0.0, 0.125, 1.0, 0.0, 0.6));
+        assert!(
+            (linear(&doc) - 0.6).abs() < 0.01,
+            "past input white is output white ({})",
+            linear(&doc)
+        );
         set(&mut doc, levels(0.5, 0.5, 1.0, 0.0, 1.0));
         let collapsed = linear(&doc);
         assert!(

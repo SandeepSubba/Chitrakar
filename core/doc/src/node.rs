@@ -839,7 +839,7 @@ pub struct RawDevelop {
     pub mixer: [[f32; 3]; 8],
     /// Colour grading: a tint for the shadows, the midtones and the
     /// highlights, and one for everything, as Lightroom has it.
-    #[serde(skip_serializing_if = "Grading::untouched")]
+    #[serde(skip_serializing_if = "Grading::unset")]
     pub grading: Grading,
 }
 
@@ -892,6 +892,14 @@ impl Grading {
         [self.shadows, self.midtones, self.highlights, self.global]
             .iter()
             .all(|z| z[1] == 0.0 && z[2] == 0.0)
+    }
+
+    /// Nothing set at all, the blending, balance and hues included: what
+    /// a file leaves out. Left out whenever no zone was tinted, Blending
+    /// and Balance set ahead of a tint, and a hue picked at no saturation,
+    /// were gone on Develop again and on reopening.
+    pub fn unset(&self) -> bool {
+        *self == Grading::default()
     }
 }
 
@@ -3402,6 +3410,23 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
+
+    /// Colour grading's Blending and Balance, and a zone's hue, set before
+    /// any zone is tinted are kept by a file: left out with the untinted
+    /// zones, they were gone on Develop again and on reopening.
+    #[test]
+    fn grading_set_ahead_of_a_tint_is_kept() {
+        let mut develop = super::RawDevelop::default();
+        develop.grading.blending = 80.0;
+        develop.grading.balance = 30.0;
+        develop.grading.shadows[0] = 210.0;
+        let back: super::RawDevelop =
+            serde_json::from_str(&serde_json::to_string(&develop).unwrap()).unwrap();
+        assert_eq!(back.grading, develop.grading);
+        // And nothing set is nothing written, as before.
+        let plain = serde_json::to_string(&super::RawDevelop::default()).unwrap();
+        assert!(!plain.contains("grading"), "{plain}");
+    }
 
     /// A graduated mask carried through a stretch in one direction and a
     /// skew fades the same at every point of the page as before: carried
