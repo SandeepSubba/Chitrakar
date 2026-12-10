@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The eighty-eighth: PDF pages drawn in a worker that can be stopped,
+     the form count read as the renderer reads, a clipped layer merged
+     with its base, see-through text in a PDF, an SVG rect's corners, a
+     style moving a border's side, a CMYK TIFF paler than its JPEG, raw
+     settings lost to an edit during the run.
      The eighty-seventh: palette text to shapes twice as faint, a solid
      word in see-through text faded in an SVG, a clipped layer's shadow
      regrown whole when merged, a PDF of forms drawing forms held for
@@ -13259,6 +13264,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **An eighty-eighth audit (December 2026).** Its check of round 87:
+  the PDF reader's count of forms drawing forms was slipped past seven
+  ways — a name spelt `#58`, a comment or a NUL before `Do`, the forms
+  inside a tiling pattern, a Type3 glyph, an annotation or a soft mask —
+  and still held the tab for good, while a plot of a hundred thousand
+  markers, each a form, was refused, and every image was decoded at full
+  size to be counted (a page is now drawn in a worker of its own, with a
+  window that can stop it; the count reads the page with the renderer's
+  own reader, opens only forms, allows five million draws and is kept
+  by the resources a form is drawn with); a clipped layer wearing
+  effects could not be merged with the layer it is clipped to (only
+  clipped layers alone are refused); text in a see-through colour was
+  still darker where letters meet in a PDF (a group of its own, faded by
+  the colour); palette text turned to shapes came out twice as faint
+  when its entry was made see-through after (a palette colour never
+  shares its fade); Escape with Pick a grey armed no longer closed a
+  window over it (the window's first); a kept brush could not be
+  forgotten by touch (a long press, as a preset).
+  Its editing pass, colour, strokes and styles: a rect's border across
+  its edge was written to an SVG with the corners it carries, square or
+  cut, where the page draws it round (round in the file); a kept style or
+  Paste style moved a border to the other side of the edge, an unmoved
+  border's side read by the kind of shape it lands on (the side it is
+  drawn on kept). Limits: with several shapes picked, only colour
+  reaches them all; stroke width is a whole-number slider; a line runs
+  to its arrowhead's tip; the eyedropper takes a colour without its
+  see-through; dashes along curves sit a little off in other readers.
+  Its files pass, everyday pictures: a see-through colour on a bare page
+  printed far paler in the CMYK TIFF and the soft proof than in the JPEG
+  and the PSD, mixed with the paper in light (as shown, as the JPEG
+  mixes it); a GIF or BMP past what the editor holds was called damaged
+  (said in numbers, as a PNG's is). Limits: a picture the browser
+  decodes loses colour under faint alpha; a 16-bit premultiplied TIFF
+  is taken to 8 bits before its alpha comes off; a TIFF is CMYK whenever
+  a press profile is loaded; a photograph at no opacity still lends its
+  camera to a JPEG's EXIF.
+  Its interface pass, the develop window and batch: settings given to
+  other raw layers were lost entirely when one of them was deleted during
+  the run, and a perspective given meanwhile was put back (each
+  development laid on the layer as it is when the run ends, one gone
+  passed over, any failure said); a locked raw layer was developed again
+  (refused, and passed over and said in a run). Limits: an edit while a
+  placed raw develops throws its settings away; a long edge of nought
+  makes 16 pixels; a tint past 150 jumps on the first nudge; Remove
+  chromatic aberration does nothing on a DNG that warps each colour.
   **An eighty-seventh audit (December 2026).** Its check of round 86:
   Text to shapes in a see-through palette colour came out twice as faint,
   the see-through laid on the group coming back on every letter as the

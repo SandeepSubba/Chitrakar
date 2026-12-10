@@ -312,71 +312,80 @@ fn fonts_not_carried(
     out
 }
 
-/// How many forms a page draws in all, a form drawn inside a form drawn
-/// eight times counted eight times over — past this, refused. The
-/// renderer has no budget of its own, and a 2 KB file of twelve forms each
-/// drawing the next eight times held the page and never let it go.
-const FORMS_DRAWN_MOST: u64 = 100_000;
+/// How many times a page draws a form in all, a form drawn inside a form
+/// drawn eight times counted eight times over — past this, refused. The
+/// renderer has no budget of its own: a 2 KB file of twelve forms each
+/// drawing the next eight times asks for sixty-eight billion. A plot of
+/// a hundred thousand markers, each a form, asks for a hundred thousand
+/// and is drawn. (What slips past — a tiling pattern's cell, a Type3
+/// glyph — only holds the worker drawing it, which the page can stop.)
+const FORMS_DRAWN_MOST: u64 = 5_000_000;
 
-/// The forms named to be drawn (`/Name Do`) in a content stream, and how
-/// often each.
-fn forms_named(content: &[u8]) -> std::collections::HashMap<Vec<u8>, u64> {
-    let mut out = std::collections::HashMap::new();
-    let delimiter = |b: u8| b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b);
-    let mut i = 0;
-    while i < content.len() {
-        if content[i] != b'/' {
-            i += 1;
-            continue;
-        }
-        let start = i + 1;
-        let mut end = start;
-        while end < content.len() && !delimiter(content[end]) {
-            end += 1;
-        }
-        let mut next = end;
-        while next < content.len() && content[next].is_ascii_whitespace() {
-            next += 1;
-        }
-        if content[next..].starts_with(b"Do") && content.get(next + 2).is_none_or(|b| delimiter(*b))
-        {
-            *out.entry(content[start..end].to_vec()).or_insert(0) += 1;
-        }
-        i = end.max(i + 1);
-    }
-    out
-}
+/// What `forms_drawn` has counted: by a form, and the form whose
+/// resources it was drawn with (the page's are `(0, 0)`).
+type FormsKnown = std::collections::HashMap<((i32, i32), (i32, i32)), u64>;
 
-/// How many forms drawing `content` with `forms` at hand draws, all told.
+/// How many forms drawing `content` with `forms` at hand draws, all told:
+/// read with the renderer's own reader, so a name spelled with `#58`, a
+/// comment or a stray byte before `Do` reads as it draws. Only forms are
+/// opened: an image is drawn once and has nothing inside, and decoding
+/// each at full size to find that out cost a photograph ten times over.
+/// `known` is kept by the form and whose resources it was drawn with,
+/// since a form with none of its own takes its caller's.
 fn forms_drawn(
     forms: &hayro::hayro_syntax::object::Dict<'_>,
+    owner: (i32, i32),
     content: &[u8],
     depth: usize,
-    known: &mut std::collections::HashMap<(i32, i32), u64>,
+    known: &mut FormsKnown,
 ) -> u64 {
-    use hayro::hayro_syntax::object::{Dict, Stream};
-    if depth > 32 {
-        return u64::MAX;
+    use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
+    use hayro::hayro_syntax::object::{Dict, Name, Stream};
+    // Deeper than any file means to go (the renderer stops before this).
+    if depth > 64 {
+        return 0;
+    }
+    let mut named: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
+    let mut ops = TypedIter::new(content);
+    while let Some(op) = ops.next() {
+        if let TypedInstruction::XObject(x) = op {
+            *named.entry(x.0.as_ref().to_vec()).or_insert(0) += 1;
+        }
     }
     let mut total: u64 = 0;
-    for (name, times) in forms_named(content) {
-        let inside = match forms.get_ref(&name[..]) {
-            Some(r) if known.contains_key(&(r.obj_number, r.gen_number)) => {
-                known[&(r.obj_number, r.gen_number)]
-            }
-            r => {
-                let inside = forms.get::<Stream<'_>>(&name[..]).map_or(0, |form| {
-                    let own = form
-                        .dict()
-                        .get::<Dict<'_>>(b"Resources")
-                        .and_then(|res| res.get::<Dict<'_>>(b"XObject"));
-                    let data = form.decoded().map(|d| d.to_vec()).unwrap_or_default();
-                    forms_drawn(own.as_ref().unwrap_or(forms), &data, depth + 1, known)
-                });
-                if let Some(r) = r {
-                    known.insert((r.obj_number, r.gen_number), inside);
+    for (name, times) in named {
+        let Some(form) = forms.get::<Stream<'_>>(&name[..]) else {
+            continue;
+        };
+        if form.dict().get::<Name<'_>>(b"Subtype").as_deref() != Some(&b"Form"[..]) {
+            continue;
+        }
+        let at = forms
+            .get_ref(&name[..])
+            .map(|r| (r.obj_number, r.gen_number));
+        let own = form
+            .dict()
+            .get::<Dict<'_>>(b"Resources")
+            .and_then(|res| res.get::<Dict<'_>>(b"XObject"));
+        let owner = match (&own, at) {
+            (Some(_), Some(at)) => at,
+            _ => owner,
+        };
+        let inside = match at.and_then(|at| known.get(&(at, owner))) {
+            Some(n) => *n,
+            None => {
+                let data = form.decoded().map(|d| d.to_vec()).unwrap_or_default();
+                let n = forms_drawn(
+                    own.as_ref().unwrap_or(forms),
+                    owner,
+                    &data,
+                    depth + 1,
+                    known,
+                );
+                if let Some(at) = at {
+                    known.insert((at, owner), n);
                 }
-                inside
+                n
             }
         };
         total = total.saturating_add(times.saturating_mul(inside.saturating_add(1)));
@@ -387,7 +396,7 @@ fn forms_drawn(
     total
 }
 
-/// Each page's size, in points (72 to the inch), as it would be shown./// Each page's size, in points (72 to the inch), as it would be shown.
+/// Each page's size, in points (72 to the inch), as it would be shown.
 pub fn pdf_page_sizes(bytes: &[u8]) -> Result<Vec<(f32, f32)>, PdfError> {
     let pdf = open(bytes)?;
     let sizes: Vec<(f32, f32)> = pdf.pages().iter().map(|p| p.render_dimensions()).collect();
@@ -430,7 +439,8 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     let (x_scale, y_scale) = (scale.max(1.00001 / w), scale.max(1.00001 / h));
     if let Some(content) = p.page_stream() {
         let mut known = std::collections::HashMap::new();
-        if forms_drawn(&p.resources().x_objects, content, 0, &mut known) > FORMS_DRAWN_MOST {
+        if forms_drawn(&p.resources().x_objects, (0, 0), content, 0, &mut known) > FORMS_DRAWN_MOST
+        {
             return Err(bad(
                 "draws its parts too many times over to be drawn — forms that draw forms, each many times",
             ));
@@ -630,13 +640,13 @@ mod tests {
     /// own form inside, still draws.
     #[test]
     fn forms_fanned_out_are_refused() {
-        let page = |depth: usize, times: usize| {
+        let spelt_page = |depth: usize, times: usize, spelt: &str| {
             let mut objects = vec![
                 "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
                 "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /X 5 0 R >> >> >>".to_string(),
             ];
-            let draw = |times: usize| "/X Do ".repeat(times);
+            let draw = |times: usize| spelt.repeat(times);
             let c = draw(1);
             objects.push(format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
             for level in 0..depth {
@@ -656,10 +666,28 @@ mod tests {
             }
             pdf_of(&objects)
         };
-        let started = std::time::Instant::now();
-        let refused = render_pdf_page(&page(12, 8), 0, 72.0);
-        assert!(refused.is_err_and(|e| e.0.contains("too many times")));
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        let page = |depth: usize, times: usize| spelt_page(depth, times, "/X Do ");
+        // However the draw is spelt, it reads as the renderer reads it: a
+        // name written with `#58`, a comment or a NUL before `Do` slipped
+        // past a count of its own.
+        for spelt in ["/X Do ", "/#58 Do ", "/X%c\nDo ", "/X\0Do "] {
+            let started = std::time::Instant::now();
+            let refused = render_pdf_page(&spelt_page(12, 8, spelt), 0, 72.0);
+            assert!(
+                refused.is_err_and(|e| e.0.contains("too many times")),
+                "{spelt:?}"
+            );
+            assert!(
+                started.elapsed().as_secs() < 5,
+                "{spelt:?}: {:?}",
+                started.elapsed()
+            );
+        }
+        // Forty forms each drawing the next once is deep, not much.
+        assert!(
+            render_pdf_page(&page(40, 1), 0, 72.0).is_ok(),
+            "a deep chain is drawn"
+        );
         let drawn = render_pdf_page(&page(3, 3), 0, 72.0).unwrap();
         let at = ((100 - 20) * drawn.width as usize + 20) * 4;
         assert!(

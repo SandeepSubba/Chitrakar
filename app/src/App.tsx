@@ -65,7 +65,7 @@ import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
 import { enginePicture } from "./picture";
-import { missingFontNotes, pdfReader, unpackPage } from "./pdf";
+import { drawPdfPage, missingFontNotes, PDF_STOPPED, pdfReader } from "./pdf";
 import { readRaw } from "./raw";
 import {
   importKind,
@@ -2769,6 +2769,9 @@ export function App() {
     if (!pickingNeutral) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // A window or a menu opened over the pick takes its Escape first:
+      // taken here, it stayed open for a second press.
+      if (document.querySelector(WINDOWS)) return;
       // Only the pick: the same Escape let go of the White balance layer
       // as well, and its sliders went with it.
       e.stopImmediatePropagation();
@@ -14362,6 +14365,11 @@ export function App() {
    * line across the top while it is, so a pause is not taken for a
    * hang. */
   const [importing, setImporting] = useState<string | null>(null);
+  /** A PDF's page being drawn, in a worker of its own: what it is and how
+   * to stop it. A window while it lasts, as the drawing used to hold the
+   * page — and a file that asks for more than it will ever finish held
+   * it for good. */
+  const [pdfDrawing, setPdfDrawing] = useState<{ name: string; stop: () => void } | null>(null);
   /** What a file had that did not come across as itself (a Photoshop
    * file's effects, adjustments, drawn shapes), said once it is in. */
   const [importNotes, setImportNotes] = useState<{ name: string; notes: string[] } | null>(null);
@@ -14967,11 +14975,17 @@ export function App() {
     // Pictures left as they were, for the lens profile they were developed
     // with that this device does not have.
     const unprofiledHere: string[] = [];
+    // Locked ones, left as they are, as everything else leaves them.
+    const lockedHere: string[] = [];
     try {
       for (const [i, t] of others.entries()) {
         if (gone()) break;
         // A layer deleted meanwhile is passed over, not the end of the run.
         if (!(JSON.parse(session.layers_json()) as LayerInfo[]).some((l) => l.id === t.id)) continue;
+        if (heldByLock(t.id as NodeId)) {
+          lockedHere.push(t.name);
+          continue;
+        }
         setImporting(`Developing ${t.name} (${i + 1} of ${others.length})…`);
         await nextPaint();
         const file = session.raw_original(t.id);
@@ -15016,6 +15030,10 @@ export function App() {
         if (joinAfter !== undefined && !gone() && !session.history_holds(joinAfter)) {
           session.discard_staged_develop();
         } else if (!gone() && session.commit_staged_develop() && join) session.merge_last();
+      } catch (err) {
+        // Said: thrown from here, it was a promise nobody waited on, and
+        // the pictures stayed as they were without a word.
+        alert(`Could not develop the pictures: ${said(err)}`);
       } finally {
         session.raw_close();
         setImporting(null);
@@ -15023,11 +15041,18 @@ export function App() {
         // Drawn only if it is still the document in hand; said if not.
         if (!gone()) refresh(session);
         else alert("The develop settings were not given to the other pictures: their document was closed while they were developed.");
-        if (!gone() && unprofiledHere.length > 0) {
+        if (!gone() && (unprofiledHere.length > 0 || lockedHere.length > 0)) {
           setImportNotes({
             name: "Develop like this",
             notes: [
-              `left as ${unprofiledHere.length === 1 ? "it was" : "they were"}, developed with lensfun's profile for a lens this device has not been given: ${unprofiledHere.join(", ")} — add it in Preferences › Camera raw to develop ${unprofiledHere.length === 1 ? "it" : "them"} here`,
+              ...(unprofiledHere.length > 0
+                ? [
+                    `left as ${unprofiledHere.length === 1 ? "it was" : "they were"}, developed with lensfun's profile for a lens this device has not been given: ${unprofiledHere.join(", ")} — add it in Preferences › Camera raw to develop ${unprofiledHere.length === 1 ? "it" : "them"} here`,
+                  ]
+                : []),
+              ...(lockedHere.length > 0
+                ? [`left as ${lockedHere.length === 1 ? "it was" : "they were"}, locked: ${lockedHere.join(", ")}`]
+                : []),
             ],
           });
         }
@@ -15054,17 +15079,23 @@ export function App() {
       answerPdf();
       return;
     }
-    setImporting(`Reading ${ask.name}…`);
-    await nextPaint();
     try {
       const was: [number, number] = [session.width, session.height];
-      const pdf = await pdfReader();
-      const drawn = unpackPage(pdf.render_page(ask.bytes, page, dpi));
+      const drawing = drawPdfPage(ask.bytes, page, dpi);
+      setPdfDrawing({ name: ask.name, stop: drawing.stop });
+      let drawn: Awaited<typeof drawing.done>;
+      try {
+        drawn = await drawing.done;
+      } finally {
+        setPdfDrawing(null);
+      }
+      setImporting(`Reading ${ask.name}…`);
+      await nextPaint();
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
       placed(session.place_rgba(drawn.width, drawn.height, drawn.rgba, label), was);
       // What its fonts left out, said as any file's import says it.
-      const fontNotes = missingFontNotes(pdf);
+      const fontNotes = missingFontNotes(drawn.missing);
       setImportNotes(fontNotes.length > 0 ? { name: label, notes: fontNotes } : null);
       // Opened, the page is the PDF's page at the resolution asked for:
       // left at 72, an A4 opened at 300 dpi went back out as a PDF a page
@@ -15093,7 +15124,9 @@ export function App() {
       }
       pdfUndoOpen.current = null;
     } catch (err) {
-      alert(`Could not ${pdfUndoOpen.current ? "open" : "place"} ${ask.name}: ${said(err)}`);
+      // Stopped is what was asked for, and needs no word.
+      if (!(err instanceof Error && err.message === PDF_STOPPED))
+        alert(`Could not ${pdfUndoOpen.current ? "open" : "place"} ${ask.name}: ${said(err)}`);
       pdfUndoOpen.current?.();
       pdfUndoOpen.current = null;
     } finally {
@@ -16528,6 +16561,26 @@ export function App() {
       {importing && (
         <div className="recover importing" role="status" aria-label="Reading">
           <span>{importing}</span>
+        </div>
+      )}
+      {pdfDrawing && (
+        <div className="modal-scrim">
+          <div
+            className="modal pdf-drawing"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Drawing ${pdfDrawing.name}`}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") pdfDrawing.stop();
+            }}
+          >
+            <p role="status">Drawing {pdfDrawing.name}…</p>
+            <div className="modal-actions">
+              <button type="button" onClick={() => pdfDrawing.stop()}>
+                Stop
+              </button>
+            </div>
+          </div>
         </div>
       )}
       {importNotes && (
@@ -18407,9 +18460,12 @@ export function App() {
                     <button
                       key={br.name}
                       className={inHand ? "swatch brush-chip active" : "swatch brush-chip"}
-                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft — alt-click (or Delete) to forget it`)}
+                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft — alt-click, Delete or a long press to forget it`)}
                       aria-label={/^brush\b/i.test(br.name) ? br.name : `Brush ${br.name}`}
                       aria-pressed={inHand}
+                      // A finger's way to forget one, as a preset's: the
+                      // screen's latched Alt is not worn here.
+                      {...chipHold(br.name, () => setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) }))}
                       onKeyDown={chipKeys(() =>
                         setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) }),
                       )}
@@ -18444,7 +18500,7 @@ export function App() {
                       return;
                     }
                     if (prefs.brushes.length >= KEPT_MOST) {
-                      alert(macWords(`${KEPT_MOST} brushes are kept, as many as are kept: forget one (alt-click it) to keep this one.`));
+                      alert(macWords(`${KEPT_MOST} brushes are kept, as many as are kept: forget one (alt-click or a long press) to keep this one.`));
                       return;
                     }
                     const taken = new Set(prefs.brushes.map((o) => o.name));

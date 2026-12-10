@@ -37,13 +37,24 @@ pub fn export_cmyk_tiff(
     let sep = chitrakar_color::cms::RgbToCmyk::new(icc).map_err(TiffError::Color)?;
 
     // Composite over white paper: TIFF CMYK has no alpha, and unprinted
-    // areas are paper.
+    // areas are paper. Laid on it as the JPEG lays it (`encode_jpeg`):
+    // the colour as it is shown, mixed with white by how much of it there
+    // is. Mixed in linear light, a soft shadow at 30% printed forty
+    // levels paler than the JPEG and the PSD of the same page.
     let mut srgb = Vec::with_capacity(pixels.len() * 3);
     for px in pixels {
-        let over_white = |v: f32| (v + (1.0 - px.a)).clamp(0.0, 1.0);
-        srgb.push(chitrakar_color::linear_to_srgb(over_white(px.r)));
-        srgb.push(chitrakar_color::linear_to_srgb(over_white(px.g)));
-        srgb.push(chitrakar_color::linear_to_srgb(over_white(px.b)));
+        let a = px.a.clamp(0.0, 1.0);
+        let over_white = |v: f32| {
+            let shown = if a > 0.0 {
+                chitrakar_color::linear_to_srgb((v / a).clamp(0.0, 1.0))
+            } else {
+                0.0
+            };
+            (shown * a + (1.0 - a)).clamp(0.0, 1.0)
+        };
+        srgb.push(over_white(px.r));
+        srgb.push(over_white(px.g));
+        srgb.push(over_white(px.b));
     }
     let cmyk = sep.separate(&srgb).map_err(TiffError::Color)?;
 
@@ -167,6 +178,43 @@ mod tests {
         assert!(
             paper.iter().all(|ink| *ink < 40),
             "transparent area is near-bare paper, got {paper:?}"
+        );
+    }
+
+    /// A see-through colour on bare paper separates as the JPEG lays it
+    /// on white: a black at 30% prints as the grey it is shown as (179),
+    /// not one mixed in linear light (217).
+    #[test]
+    fn a_see_through_colour_prints_as_shown_over_paper() {
+        let Some(icc) = profile() else {
+            eprintln!("skipped: set CHITRAKAR_TEST_CMYK_ICC to run");
+            return;
+        };
+        let faint = LinearRgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.3,
+        };
+        let grey = chitrakar_color::srgb_to_linear(0.7);
+        let shown = LinearRgba {
+            r: grey,
+            g: grey,
+            b: grey,
+            a: 1.0,
+        };
+        let inks = |px: LinearRgba| {
+            let bytes = export_cmyk_tiff(&[px], 1, 1, &icc, 72.0).unwrap();
+            let mut dec = tiff::decoder::Decoder::new(Cursor::new(&bytes)).unwrap();
+            let tiff::decoder::DecodingResult::U8(data) = dec.read_image().unwrap() else {
+                panic!("expected 8-bit samples");
+            };
+            data
+        };
+        let (a, b) = (inks(faint), inks(shown));
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 2),
+            "{a:?} against {b:?}"
         );
     }
 

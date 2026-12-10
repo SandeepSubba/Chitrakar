@@ -31,15 +31,51 @@ export function unpackPage(out: Uint8Array): { width: number; height: number; rg
   return { width, height, rgba: out.subarray(8, 8 + width * height * 4) };
 }
 
-/** What the page drawn last left to stand-in faces, as the notes a
- * placed file's import gives: a font the file names but does not carry
- * is drawn in a stand-in, and one for Chinese, Japanese or Korean has
- * none, so its text is left out — a Japanese PDF came in blank and
- * nothing said why. */
-export function missingFontNotes(pdf: PdfModule): string[] {
+/** What a drawing stopped by `stop` is refused with. */
+export const PDF_STOPPED = "stopped before the page was drawn";
+
+/** A page drawn in a worker of its own (`src/pdfWorker.ts`), with what
+ * its fonts left to stand-ins (the module's `missing_fonts`, as JSON):
+ * and `stop`, which ends the worker and the drawing with it, for a page
+ * that asks for more than it will finish. */
+export function drawPdfPage(
+  bytes: Uint8Array,
+  page: number,
+  dpi: number,
+): { done: Promise<{ width: number; height: number; rgba: Uint8Array; missing: string }>; stop: () => void } {
+  const worker = new Worker(new URL("./pdfWorker.ts", import.meta.url), { type: "module" });
+  let stop = () => {};
+  const done = new Promise<{ width: number; height: number; rgba: Uint8Array; missing: string }>((resolve, reject) => {
+    stop = () => {
+      worker.terminate();
+      reject(new Error(PDF_STOPPED));
+    };
+    worker.onmessage = (e: MessageEvent<{ out?: Uint8Array; missing?: string; error?: string }>) => {
+      worker.terminate();
+      const { out, missing, error } = e.data;
+      if (out) resolve({ ...unpackPage(out), missing: missing ?? "[]" });
+      else reject(new Error(error ?? "the page could not be drawn"));
+    };
+    worker.onerror = (e) => {
+      e.preventDefault();
+      worker.terminate();
+      reject(new Error(e.message || "the PDF reader stopped"));
+    };
+  });
+  const copy = bytes.slice();
+  worker.postMessage({ bytes: copy, page, dpi }, [copy.buffer]);
+  return { done, stop };
+}
+
+/** What a page's drawing left to stand-in faces (`missing_fonts`), as
+ * the notes a placed file's import gives: a font the file names but does
+ * not carry is drawn in a stand-in, and one for Chinese, Japanese or
+ * Korean has none, so its text is left out — a Japanese PDF came in
+ * blank and nothing said why. */
+export function missingFontNotes(said: string): string[] {
   let missing: [string, boolean][] = [];
   try {
-    missing = JSON.parse(pdf.missing_fonts()) as [string, boolean][];
+    missing = JSON.parse(said) as [string, boolean][];
   } catch {
     return [];
   }

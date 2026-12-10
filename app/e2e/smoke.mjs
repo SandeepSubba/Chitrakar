@@ -10994,6 +10994,20 @@ assert(
     (await page.locator('button[aria-label="Pick a grey"]').count()) === 1,
     "Escape on a pick keeps the White balance picked",
   );
+  // A window opened over the pick takes the Escape first: taken by the
+  // pick, Preferences stayed open for a second press.
+  await page.click('button[aria-label="Pick a grey"]');
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Control+Comma");
+  await page.locator('[role="dialog"][aria-label="Preferences"]').waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  assert(
+    (await page.locator('[role="dialog"][aria-label="Preferences"]').count()) === 0,
+    "Escape closes a window opened over the pick",
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
   await page.click('button[aria-label="Pick a grey"]');
   await page.waitForTimeout(150);
   await pickTool("Move");
@@ -16361,6 +16375,52 @@ assert(
   const sq = await canvasPixel(90, 200 - 90);
   assert(sq[2] > 200 && sq[0] < 40, `page 2's blue, the right way up (${sq})`);
   assert((await canvasPixel(150, 20))[3] === 0, "and clear where the page draws nothing");
+
+  // A page that asks for more than it will finish — a tiling pattern
+  // whose cell draws a chain of forms each drawing the next eight times —
+  // is drawn off the page's thread, which says so and can stop it: drawn
+  // on the page, it held the editor for good.
+  const fanned = (() => {
+    const objs = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Pattern << /P0 5 0 R >> >> >>",
+    ];
+    const stream = (dict, body) => `<< ${dict} /Length ${body.length} >>\nstream\n${body}\nendstream`;
+    objs.push(stream("", "/Pattern cs /P0 scn 0 0 200 100 re f"));
+    objs.push(stream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << /XObject << /X 6 0 R >> >>", "/X Do"));
+    for (let level = 0; level < 12; level++) {
+      const last = level === 11;
+      objs.push(
+        stream(
+          `/Type /XObject /Subtype /Form /BBox [0 0 100 100]${last ? "" : ` /Resources << /XObject << /X ${objs.length + 2} 0 R >> >>`}`,
+          last ? "0 0 1 rg 10 10 20 20 re f" : "/X Do ".repeat(8),
+        ),
+      );
+    }
+    let out = "%PDF-1.4\n";
+    const at = [];
+    objs.forEach((o, i) => { at.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+    const xref = out.length;
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + at.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+    out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    return Buffer.from(out, "latin1");
+  })();
+  const layersBefore = await layerNames();
+  lastDialog = "";
+  await place("fan.pdf", fanned, "application/pdf");
+  const fanAsk = page.locator('[role="dialog"][aria-label="Place PDF"]');
+  await fanAsk.waitFor();
+  await fanAsk.locator('button:text-is("Place")').click();
+  const drawing = page.locator('[role="dialog"][aria-label="Drawing fan.pdf"]');
+  await drawing.waitFor({ timeout: 5000 });
+  assert(await page.evaluate(() => 1 + 1) === 2, "the page answers while it is drawn");
+  await drawing.locator('button:text-is("Stop")').click();
+  await drawing.waitFor({ state: "detached", timeout: 3000 });
+  assert(
+    (await layerNames()).join() === layersBefore.join() && lastDialog === "",
+    `and Stop leaves the document as it was, without a word (${await layerNames()}; ${lastDialog})`,
+  );
 
   // A HEIC the browser has no decoder for: what to do about it.
   lastDialog = "";

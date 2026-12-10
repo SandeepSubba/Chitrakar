@@ -2730,7 +2730,9 @@ impl Session {
                 .node(*id)
                 .is_ok_and(|n| n.clipped && !n.effects.is_empty())
         });
-        if clipped_effects && showing.len() > 1 {
+        // With the layer they are clipped to among them, they are clipped
+        // inside the gathering as on the page, and merge exactly.
+        if clipped_effects && all_clipped {
             return Err(EngineError::BadCommand(
                 "a layer clipped to another grows its effects from what shows of it, which one picture of several cannot keep: merge them with the layer they are clipped to, or turn each into a picture alone".into(),
             ));
@@ -3013,21 +3015,16 @@ impl Session {
             .ok()
             .flatten()
             .filter(|a| *a < 1.0)
-            // Not for a palette entry that is see-through itself: every
-            // colour reaching for it is given its see-through back as it
-            // settles, and the letters came out at it twice over.
+            // Not for a palette colour: whatever its entry says now, it
+            // can be made see-through after, and every use is given the
+            // entry's see-through back as it settles — the letters came
+            // out at it inside a group faded already, twice as faint.
             .filter(|_| {
-                let swatches = self.doc.swatches();
                 !letters
                     .iter()
                     .map(|l| &l.fill)
                     .chain(bands.iter().map(|(_, c)| c))
-                    .any(|c| match c {
-                        chitrakar_color::AuthoredColor::Named { name, .. } => swatches
-                            .iter()
-                            .any(|s| &s.name == name && s.color.flat().alpha() < 1.0),
-                        _ => false,
-                    })
+                    .any(|c| matches!(c, chitrakar_color::AuthoredColor::Named { .. }))
             });
         if let Some(a) = shared {
             group.opacity *= a;
@@ -11351,8 +11348,19 @@ impl Session {
                 fill,
                 stroke,
                 gradient,
+                shape,
                 ..
-            } => (fill.clone(), stroke.clone(), gradient.clone()),
+            } => {
+                // The side of the edge the border lies, as drawn: a border
+                // never moved says nothing, and is read by the kind of
+                // shape it is on — inside a rect, across a star — so given
+                // to another kind it went to the other side.
+                let stroke = stroke.clone().map(|mut s| {
+                    s.align = Some(chitrakar_doc::stroke_align(shape, &s));
+                    s
+                });
+                (fill.clone(), stroke, gradient.clone())
+            }
             chitrakar_doc::NodeKind::Text(spec) => (Some(spec.fill.clone()), None, None),
             _ => (None, None, None),
         };
@@ -14401,7 +14409,38 @@ impl Session {
 
     /// Apply what was staged as one step; how many pictures it was.
     pub fn commit_staged_develop(&mut self) -> Result<usize, EngineError> {
-        let cmds = std::mem::take(&mut self.staged_develop);
+        // Each made from its layer as it was when it was staged, and the
+        // run goes on while the document is edited: made again from the
+        // layer as it is now, only its picture and settings taken. A
+        // layer deleted meanwhile is passed over — it failed the whole
+        // step without a word — and one given a perspective meanwhile
+        // kept it, where the step put the plain rectangle back.
+        let cmds: Vec<Command> = std::mem::take(&mut self.staged_develop)
+            .into_iter()
+            .filter_map(|cmd| {
+                let Command::SetKind { id, kind } = cmd else {
+                    return Some(cmd);
+                };
+                let NodeKind::Raster(new) = *kind else {
+                    return Some(Command::SetKind { id, kind });
+                };
+                let Ok(NodeKind::Raster(now)) = self.doc.node(id).map(|n| &n.kind) else {
+                    return None;
+                };
+                let same_file = now.develop.as_ref().map(|d| &d.original)
+                    == new.develop.as_ref().map(|d| &d.original);
+                same_file.then(|| Command::SetKind {
+                    id,
+                    kind: Box::new(NodeKind::Raster(chitrakar_doc::RasterRef {
+                        resource_id: new.resource_id,
+                        width: new.width,
+                        height: new.height,
+                        develop: new.develop,
+                        ..now.clone()
+                    })),
+                })
+            })
+            .collect();
         let n = cmds.len();
         match n {
             0 => Ok(0),
@@ -14432,6 +14471,9 @@ impl Session {
         settings: &RawDevelop,
         img: Option<SourceImage>,
     ) -> Result<Command, EngineError> {
+        // Locked, as Merge and painting are refused on it: Develop again
+        // and settings given from another picture rewrote it regardless.
+        self.none_locked(&[id], "developed again")?;
         let developed = self.developed(id)?;
         self.raw_open_layer(id)?;
         let img = match img {
@@ -20334,6 +20376,77 @@ mod tests {
         let session = Session::new(4000, 3000, ColorMode::Rgb);
         let out = session.render_scaled(100.0 / 4000.0, None).unwrap();
         assert_eq!((out.width, out.height), (100, 75));
+    }
+
+    /// Developments staged for several pictures land on them as they are
+    /// when the run ends: one deleted meanwhile is passed over (it failed
+    /// the whole step), and one given a perspective meanwhile keeps it
+    /// (the step put the plain rectangle back).
+    #[test]
+    fn staged_developments_land_on_the_layers_as_they_are_now() {
+        let mut session = Session::new(8, 8, ColorMode::Rgb);
+        let original = session.doc.add_original("shot.CR2", vec![1, 2, 3, 4]);
+        let place = |session: &mut Session| {
+            session
+                .place_developed(
+                    chitrakar_codecs::SourceImage {
+                        width: 2,
+                        height: 2,
+                        rgba8: [90u8, 120, 150, 255].repeat(4),
+                    },
+                    "shot.CR2",
+                    Some(Developed {
+                        original: original.clone(),
+                        settings: RawDevelop::default(),
+                    }),
+                    None,
+                )
+                .unwrap()
+        };
+        let (a, b) = (place(&mut session), place(&mut session));
+        let brighter = RawDevelop {
+            exposure: 1.5,
+            ..Default::default()
+        };
+        for id in [a, b] {
+            let NodeKind::Raster(mut r) = session.doc.node(id).unwrap().kind.clone() else {
+                unreachable!()
+            };
+            r.resource_id = session
+                .doc
+                .add_resource(2, 2, [200u8, 210, 220, 255].repeat(4));
+            r.develop.as_mut().unwrap().settings = brighter.clone();
+            session.staged_develop.push(Command::SetKind {
+                id,
+                kind: Box::new(NodeKind::Raster(r)),
+            });
+        }
+        session.apply(Command::RemoveNode { id: a }).unwrap();
+        let turned = [[0.0, 0.0], [2.0, 0.2], [1.8, 2.0], [0.1, 1.9]];
+        let NodeKind::Raster(mut r) = session.doc.node(b).unwrap().kind.clone() else {
+            unreachable!()
+        };
+        r.corners = Some(turned);
+        session
+            .apply(Command::SetKind {
+                id: b,
+                kind: Box::new(NodeKind::Raster(r)),
+            })
+            .unwrap();
+        assert_eq!(
+            session.commit_staged_develop().unwrap(),
+            1,
+            "the one left is developed"
+        );
+        let NodeKind::Raster(r) = &session.doc.node(b).unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(r.develop.as_ref().unwrap().settings.exposure, 1.5);
+        assert_eq!(
+            r.corners,
+            Some(turned),
+            "and keeps the perspective given meanwhile"
+        );
     }
 
     /// A developed picture copied into another document takes its raw
@@ -32205,6 +32318,118 @@ mod tests {
         assert!(worst < 0.15, "the shapes differ from the text by {worst}");
     }
 
+    /// A border kept as a style lies on the same side of the edge on
+    /// whatever it is given to: a star's border, across its edge without
+    /// being asked, went inside a rect, and a rect's inside one across a
+    /// star's.
+    #[test]
+    fn a_kept_borders_side_goes_with_it() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let stroked = |shape: VectorShape| {
+            let mut n = Node::vector("s", shape);
+            if let NodeKind::Vector { stroke, .. } = &mut n.kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: AuthoredColor::Srgb {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    width: 20.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: Default::default(),
+                    join: Default::default(),
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                    align: None,
+                });
+            }
+            Box::new(n)
+        };
+        let star = stroked(VectorShape::Polygon {
+            rx: 40.0,
+            ry: 40.0,
+            points: 5,
+            inner: 0.5,
+            corner: 0.0,
+        });
+        let rect = stroked(VectorShape::Rect {
+            width: 60.0,
+            height: 60.0,
+            radius: 0.0,
+        });
+        for (i, n) in [star, rect].into_iter().enumerate() {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: n,
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        let align_of = |s: &Session, id| match &s.document().node(id).unwrap().kind {
+            NodeKind::Vector { shape, stroke, .. } => {
+                chitrakar_doc::stroke_align(shape, stroke.as_ref().unwrap())
+            }
+            _ => unreachable!(),
+        };
+        s.keep_style("Star line", kids[0]).unwrap();
+        s.keep_style("Box line", kids[1]).unwrap();
+        s.apply_style("Star line", &[kids[1]]).unwrap();
+        assert_eq!(align_of(&s, kids[1]), chitrakar_doc::StrokeAlign::Centre);
+        s.apply_style("Box line", &[kids[0]]).unwrap();
+        assert_eq!(align_of(&s, kids[0]), chitrakar_doc::StrokeAlign::Inside);
+    }
+
+    /// Text in a see-through use of a solid palette entry, turned to
+    /// shapes, follows the entry as the text would when the entry is made
+    /// see-through after: faded on the group as well, it came out at the
+    /// entry's see-through twice over.
+    #[test]
+    fn palette_text_turned_to_shapes_follows_its_entry_after() {
+        let mut s = Session::new(300, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let entry = |a: f32| AuthoredColor::Srgb {
+            r: 0.8,
+            g: 0.1,
+            b: 0.1,
+            a,
+        };
+        let palette = |a: f32| Command::SetSwatches {
+            swatches: vec![chitrakar_doc::Swatch {
+                name: "Ink".into(),
+                color: entry(a),
+            }],
+        };
+        s.apply(palette(1.0)).unwrap();
+        let named = AuthoredColor::Named {
+            name: "Ink".into(),
+            means: Box::new(entry(0.4)),
+        };
+        let spec = chitrakar_doc::TextSpec::new("HOLD", 48.0, named);
+        let mut text = chitrakar_doc::Node::text("t", spec);
+        text.transform = Transform::translation(10.0, 20.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(text),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        s.text_to_outlines(id).unwrap();
+        s.apply(palette(0.5)).unwrap();
+        let most =
+            |i: &chitrakar_render::Surface| i.pixels.iter().map(|p| p.a).fold(0.0f32, f32::max);
+        let now = most(&chitrakar_render::render(s.document()).unwrap());
+        assert!(
+            (now - 0.5).abs() < 0.02,
+            "the shapes at {now}, the entry at 0.5"
+        );
+    }
+
     /// A layer clipped to a panel, hanging past its edge and casting a
     /// shadow, turned into a picture leaves the page as it was: drawn
     /// whole, its shadow grew from all of it rather than what shows. Two
@@ -32260,6 +32485,25 @@ mod tests {
             s.merge_layers(&[kids[1], kids[2]]).is_err(),
             "two such layers have no one place for their shadows"
         );
+        // With their panel, they merge, and the page is as it was.
+        s.merge_layers(&kids).unwrap();
+        let merged = chitrakar_render::render(s.document()).unwrap();
+        let off = before
+            .pixels
+            .iter()
+            .zip(&merged.pixels)
+            .map(|(p, q)| {
+                (p.r - q.r)
+                    .abs()
+                    .max((p.a - q.a).abs())
+                    .max((p.b - q.b).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            off < 0.02,
+            "merged with their panel, the page moved by {off}"
+        );
+        s.undo().unwrap();
         s.merge_layers(&[kids[1]]).unwrap();
         let after = chitrakar_render::render(s.document()).unwrap();
         let worst = before

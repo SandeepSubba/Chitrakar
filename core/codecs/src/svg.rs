@@ -739,6 +739,26 @@ fn write_node(
                     format!("{}{}", layer_id(child, &node.name), common_attrs(&plain))
                 };
                 let fade = node.opacity;
+                // A rect's plain border across its edge is drawn as a
+                // distance from it, round at every outer corner whatever its corners
+                // say (the panel hides them): written with the join it
+                // carries, a mitred or bevelled one came out square or
+                // cut in the file and round on the page. Its dashes are
+                // lines, and turn as they are told.
+                let round_rect = match (shape, stroke.as_ref()) {
+                    (VectorShape::Rect { .. }, Some(s))
+                        if !s.dash.iter().any(|d| *d > 0.0)
+                            && chitrakar_doc::stroke_align(shape, s)
+                                == chitrakar_doc::StrokeAlign::Centre =>
+                    {
+                        Some(chitrakar_doc::Stroke {
+                            join: chitrakar_doc::StrokeJoin::Round,
+                            ..s.clone()
+                        })
+                    }
+                    (_, s) => s.cloned(),
+                };
+                let stroke = &round_rect;
                 // A stroke whose width varies along it has no SVG stroke:
                 // it goes as the region it covers, filled (`strokes`).
                 let tapered = stroke
@@ -2966,6 +2986,49 @@ mod tests {
         let svg = export_svg(&doc).unwrap();
         let wanted = format!("id=\"inside{}\"", id.0);
         assert!(svg.matches(&wanted).count() <= 1, "{svg}");
+    }
+
+    /// A rect's plain border across its edge is round at its outer
+    /// corners on the page whatever its corners say, and in the file: a
+    /// mitred one was written square. Inside the edge it stays mitred,
+    /// as the page draws it.
+    #[test]
+    fn a_rects_border_across_its_edge_is_round_cornered_in_the_file() {
+        let svg_of = |align: chitrakar_doc::StrokeAlign| {
+            let mut doc = Document::new(100, 100, ColorMode::Rgb);
+            let root = doc.root();
+            let mut rect = Node::vector(
+                "box",
+                VectorShape::Rect {
+                    width: 60.0,
+                    height: 60.0,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { stroke, .. } = &mut rect.kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 30.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: Default::default(),
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                    align: Some(align),
+                });
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(rect),
+            })
+            .unwrap();
+            export_svg(&doc).unwrap()
+        };
+        assert!(svg_of(chitrakar_doc::StrokeAlign::Centre).contains(r#"stroke-linejoin="round""#));
+        assert!(!svg_of(chitrakar_doc::StrokeAlign::Inside).contains(r#"stroke-linejoin="round""#));
     }
 
     /// Text holding what XML has no room for — a vertical tab is how

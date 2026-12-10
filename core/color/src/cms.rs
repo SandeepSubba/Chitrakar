@@ -357,9 +357,13 @@ impl ProofCms {
             for px in chunk.as_chunks_mut::<4>().0.iter_mut() {
                 if px[3] < 255 {
                     let a = px[3] as f32 / 255.0;
+                    // Laid on the white as the separation lays it
+                    // (`export_cmyk_tiff`) and the JPEG does: as shown,
+                    // not in linear light, which proofed a soft shadow
+                    // forty levels paler than the JPEG of the page.
                     for c in &mut px[..3] {
-                        let lin = crate::srgb_to_linear(*c as f32 / 255.0) * a + (1.0 - a);
-                        *c = (crate::linear_to_srgb(lin).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let shown = *c as f32 / 255.0 * a + (1.0 - a);
+                        *c = (shown.clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                     px[3] = 255;
                 }
@@ -577,16 +581,11 @@ mod tests {
         assert_eq!(&px[0..3], &[128, 128, 128], "gamut mark applied");
 
         // A faded red on bare paper is proofed as the tint it prints, the
-        // same as that tint laid over white, and is not flagged.
+        // same as that tint laid over white as it is shown (as the JPEG
+        // and the separation lay it), and is not flagged.
         let a = 77u8;
-        let lin = crate::srgb_to_linear(1.0) * (a as f32 / 255.0) + (1.0 - a as f32 / 255.0);
-        let g = crate::srgb_to_linear(0.0) * (a as f32 / 255.0) + (1.0 - a as f32 / 255.0);
-        let tint = [
-            (crate::linear_to_srgb(lin) * 255.0).round() as u8,
-            (crate::linear_to_srgb(g) * 255.0).round() as u8,
-            (crate::linear_to_srgb(g) * 255.0).round() as u8,
-            255,
-        ];
+        let g = ((1.0 - a as f32 / 255.0) * 255.0).round() as u8;
+        let tint = [255, g, g, 255];
         let mut faded = vec![255u8, 0, 0, a];
         proof.proof_rgba8(&mut faded, true);
         let mut over_white = tint.to_vec();

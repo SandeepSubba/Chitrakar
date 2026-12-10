@@ -1632,8 +1632,17 @@ impl Page {
             }
             _ => false,
         };
+        // Type in a see-through colour is drawn as one by the engine, and
+        // faded once over the whole of it: letter by letter, every overlap
+        // and every underline across a descender came out darker. A group
+        // of its own, faded by the colour as by the layer.
+        let text_fade = match &node.kind {
+            NodeKind::Text(spec) => spec.fill.alpha(),
+            _ => 1.0,
+        };
         let isolate = node.mask.is_some()
             || hold.is_some()
+            || text_fade < 1.0
             || holds_a_blend
             || (paints_twice && node.blend != BlendMode::Normal)
             || (many && (node.opacity < 1.0 || node.blend != BlendMode::Normal));
@@ -2039,7 +2048,7 @@ impl Page {
                 }
             }
             NodeKind::Text(spec) => {
-                let alpha = spec.fill.alpha();
+                let alpha = if isolate { 1.0 } else { spec.fill.alpha() };
                 if let Some(gs) = self.gstate(opacity * alpha, 1.0, blend) {
                     let _ = writeln!(self.content, "/{gs} gs");
                 }
@@ -2101,7 +2110,11 @@ impl Page {
                 Some(_) => Some(self.soft_mask(id, node.transform)?),
                 None => None,
             };
-            let alpha = if composite { node.opacity } else { 1.0 };
+            let alpha = if composite {
+                node.opacity * text_fade
+            } else {
+                1.0
+            };
             let mask = mask.map(|g| (g, "Luminosity"));
             // Held and masked both, the layer wants two soft masks and a
             // state has one. So its own mask goes on a group of its own,
@@ -4430,6 +4443,30 @@ mod tests {
         assert!(
             groups(&faded) > groups(&plain),
             "the faded text goes into a group of its own"
+        );
+        // And text in a see-through colour, faded once by the group: each
+        // letter at the colour's alpha was darker where letters met.
+        let mut doc = Document::new(200, 80, chitrakar_color::ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "jumpy",
+            32.0,
+            AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            },
+        );
+        spec.underline = true;
+        add(&mut doc, chitrakar_doc::Node::text("t", spec), [10.0, 10.0]);
+        let see_through = String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string();
+        assert!(
+            groups(&see_through) > groups(&plain),
+            "text in a see-through colour goes into a group of its own"
+        );
+        assert!(
+            see_through.contains("/ca 0.5"),
+            "faded by the group at the colour's alpha"
         );
     }
 
