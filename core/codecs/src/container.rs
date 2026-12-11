@@ -458,7 +458,27 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
     // file of ninety thousand of them held the page for minutes before
     // it was called damaged. A file of ours has one, and the pictures
     // inside it may hold the four bytes by chance a few times at most.
-    let ends = bytes.windows(4).filter(|w| *w == b"PK\x05\x06").count();
+    // Counted only when the last of them is not a true end, whose
+    // directory starts where it says: the reader finds that one first.
+    // A picture of ours can hold the four bytes as often as it likes —
+    // one of a colour 80,75,5,6 held two thousand, and the file it was
+    // saved in was refused.
+    let true_end = |at: usize| -> bool {
+        let Some(r) = bytes.get(at..at + 22) else {
+            return false;
+        };
+        let word = |i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]) as usize;
+        let (size, start) = (word(12), word(16));
+        start == 0xFFFF_FFFF
+            || (start.checked_add(size).is_some_and(|e| e <= at)
+                && bytes.get(start..start + 4) == Some(b"PK\x01\x02"))
+    };
+    let last = bytes.windows(4).rposition(|w| w == b"PK\x05\x06");
+    let ends = if last.is_some_and(true_end) {
+        0
+    } else {
+        bytes.windows(4).filter(|w| *w == b"PK\x05\x06").count()
+    };
     if ends > 64 {
         return Err(ContainerError::Zip(zip::result::ZipError::InvalidArchive(
             "more ends than a zip has",
@@ -634,12 +654,11 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // that has been tampered with is not developed from.
         doc.restore_original_bytes(id, bytes);
     }
-    // Every picture together, no more than the engine can hold at once —
-    // and still draw beside: in the browser it has four gigabytes in all,
-    // and a file of five pictures of 150 megapixels (three gigabytes)
-    // opened and stopped the engine at its first frame. Past this, a
-    // picture is left out and said, as one that is not there.
-    const PICTURES_MOST: u64 = 2 << 30;
+    // Every picture together, no more than the engine can hold at once.
+    // (Held to two gigabytes, a file of four pictures of 150 megapixels,
+    // which opens and draws, lost one, and the next save lost it for
+    // good: a picture past this is gone from the file it is saved to.)
+    const PICTURES_MOST: u64 = 3 << 30;
     let mut pictures_so_far: u64 = 0;
     for (written, name) in &entries {
         let Some(id) = name
@@ -806,6 +825,28 @@ mod tests {
         let at = std::time::Instant::now();
         assert!(load_chitra(&bytes).is_err());
         assert!(at.elapsed().as_secs_f32() < 2.0, "{:?}", at.elapsed());
+
+        // A file whose stored entry holds the four bytes two thousand
+        // times, as a picture of the colour 80,75,5,6 does, still opens:
+        // its last end is a true one.
+        let doc = Document::new(16, 16, ColorMode::Rgb);
+        let plain = save_chitra(&doc).unwrap();
+        let mut from = ZipArchive::new(Cursor::new(&plain[..])).unwrap();
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..from.len() {
+            out.raw_copy_file(from.by_index(i).unwrap()).unwrap();
+        }
+        out.start_file(
+            "extra.bin",
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        out.write_all(&b"PK\x05\x06".repeat(2000)).unwrap();
+        let ours = out.finish().unwrap().into_inner();
+        assert!(
+            load_chitra(&ours).is_ok(),
+            "a file with the bytes inside opens"
+        );
     }
 
     /// Put a layer on the page showing `picture` — developed from

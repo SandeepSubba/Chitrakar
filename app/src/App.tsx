@@ -3152,10 +3152,16 @@ export function App() {
   /** Carry the toolbar: it lifts off the edge as soon as it is dragged,
    * and settles back against it when dropped within reach of home. */
   const onGripDown = (e: React.PointerEvent) => {
+    // A palm on it while the pen draws is not heard; and only the pointer
+    // that took it carries it — any other's moves were heard, so a pen
+    // drawing elsewhere dragged the toolbar along.
+    if (e.pointerType === "touch" && pensRef.current.size > 0) return;
     e.preventDefault();
+    const who = e.pointerId;
     const start = [e.clientX, e.clientY];
     const from = floatingAt ?? [8, 96];
     const move = (m: PointerEvent) => {
+      if (m.pointerId !== who) return;
       const at: [number, number] = [
         Math.max(0, Math.min(from[0] + m.clientX - start[0], window.innerWidth - 64)),
         Math.max(0, Math.min(from[1] + m.clientY - start[1], window.innerHeight - 120)),
@@ -3165,7 +3171,8 @@ export function App() {
     // A cancelled touch (a system gesture, a call) lets go as a lift
     // does: listening for the lift alone, the next finger anywhere went
     // on carrying it.
-    const up = () => {
+    const up = (u: PointerEvent) => {
+      if (u.pointerId !== who) return;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
@@ -3223,17 +3230,25 @@ export function App() {
   /** A width for the panel, held to what it can be drawn at. */
   const panelHeld = (w: number) => Math.round(Math.max(180, Math.min(panelMost(), w)));
   const onPanelEdge = (e: React.PointerEvent) => {
+    // A palm resting on the edge while the pen draws is not heard, and
+    // only the pointer that took it moves it: a still palm put down
+    // before the pen widened the panel as the pen drew.
+    if (e.pointerType === "touch" && pensRef.current.size > 0) return;
     e.preventDefault();
+    const who = e.pointerId;
     const startX = e.clientX;
     // From the width it is drawn at: one kept wider than the window now
     // gives it room for did not move under the pointer until the drag
     // had made up the difference.
     const from = Math.min(panelWidth, panelMost());
-    const move = (m: PointerEvent) => setPanelWidth(panelHeld(from + (startX - m.clientX) / prefs.uiScale));
+    const move = (m: PointerEvent) => {
+      if (m.pointerId === who) setPanelWidth(panelHeld(from + (startX - m.clientX) / prefs.uiScale));
+    };
     // A cancelled touch (a system gesture, a call) lets go as a lift
     // does: listening for the lift alone, the next finger anywhere went
     // on carrying it.
-    const up = () => {
+    const up = (u: PointerEvent) => {
+      if (u.pointerId !== who) return;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
@@ -6509,12 +6524,34 @@ export function App() {
     const pens = new Set<number>();
     const palms = new Set<number>();
     const offCanvas = (t: EventTarget | null) => !(t instanceof Element && t.closest(".canvas-host"));
+    // Touches off the canvas lately put down, and where: a heel lands a
+    // moment before the nib, and was never taken for a palm — it lifted
+    // a layer's row and dropped it, or slid the Opacity, as the pen drew.
+    const early = new Map<number, { at: number; target: EventTarget | null }>();
+    /** The cancels this sends itself, which end nothing here. */
+    const ours = new Set<number>();
     const down = (e: PointerEvent) => {
-      if (e.pointerType === "pen") pens.add(e.pointerId);
-      else if (e.pointerType === "touch" && (pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
+      if (e.pointerType === "pen") {
+        pens.add(e.pointerId);
+        const now = performance.now();
+        for (const [id, t] of early) {
+          if (now - t.at > 500) continue;
+          // Told it is over, as a system gesture tells it, then not heard
+          // again until it lifts.
+          ours.add(id);
+          t.target?.dispatchEvent(
+            new PointerEvent("pointercancel", { pointerId: id, pointerType: "touch", bubbles: true }),
+          );
+          ours.delete(id);
+          palms.add(id);
+        }
+        early.clear();
+      } else if (e.pointerType === "touch" && (pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
         palms.add(e.pointerId);
         e.stopImmediatePropagation();
         e.preventDefault();
+      } else if (e.pointerType === "touch" && offCanvas(e.target)) {
+        early.set(e.pointerId, { at: performance.now(), target: e.target });
       }
     };
     const along = (e: PointerEvent) => {
@@ -6524,8 +6561,9 @@ export function App() {
     };
     const lifted = (e: PointerEvent) => {
       pens.delete(e.pointerId);
+      early.delete(e.pointerId);
       along(e);
-      palms.delete(e.pointerId);
+      if (!ours.has(e.pointerId)) palms.delete(e.pointerId);
     };
     const touched = (e: TouchEvent) => {
       if ((pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
@@ -7146,12 +7184,18 @@ export function App() {
       // With text being typed on the canvas, the taps walk its own steps,
       // as Ctrl+Z there does: the document's undo took the whole new
       // block away.
+      // And a number typed in a box and not entered is dropped first, and
+      // is all that is undone, as Ctrl+Z and the bar's Undo drop it: the
+      // tap undid the step before and left the 12 to be laid on after.
       if (tapped === 2) {
         if (inlineText) stepInline(true);
-        else undo();
+        else if (!dropUnsettled(document.activeElement)) undo();
       } else if (tapped === 3) {
         if (inlineText) stepInline(false);
-        else redo();
+        else {
+          dropUnsettled(document.activeElement);
+          redo();
+        }
       }
     }
   };
@@ -7276,10 +7320,16 @@ export function App() {
     // Space held is the hand, here as on a handle: the press is left to
     // the canvas to pan with, where it moved the guide.
     if (index !== null && spaceRef.current) return;
+    // A palm resting on a guide or a ruler while the pen draws is not
+    // heard: its heel moved the guide to where the pen lifted, or drew a
+    // new one out of the ruler.
+    if (e.pointerType === "touch" && pensRef.current.size > 0) return;
     e.preventDefault();
     e.stopPropagation();
     const host = hostRef.current;
     if (!host) return;
+    const who = e.pointerId;
+    const touch = e.pointerType === "touch";
     // A guide drawn out of the ruler is one to be seen: with guides
     // hidden it went down unseen and unfelt.
     if (!showGuides) setShowGuides(true);
@@ -7304,12 +7354,29 @@ export function App() {
       heldAt === null ? positionOf(ev) : heldAt + positionOf(ev) - pressedAt;
     const [downX, downY] = [e.clientX, e.clientY];
     setGuideDrag({ vertical, index, at: placedAt(e) });
-    const onMove = (ev: PointerEvent) =>
+    // Only the pointer that took the guide moves it: any other's moves
+    // and lifts were heard, so a pen drawing elsewhere dragged it along.
+    // A pen coming down, or a second finger (a pinch), lets a finger's
+    // hold go and leaves the guide where it was.
+    const onMove = (ev: PointerEvent) => {
+      if (touch && ev.pointerId !== who && (ev.pointerType === "pen" || ev.pointerType === "touch")) {
+        onCancel();
+        return;
+      }
+      if (ev.pointerId !== who) return;
       setGuideDrag((g) => (g ? { ...g, at: placedAt(ev) } : g));
+    };
+    const onLost = (ev: PointerEvent) => {
+      if (ev.pointerId === who) onCancel();
+    };
+    const onOther = (ev: PointerEvent) => {
+      if (touch && ev.pointerId !== who) onCancel();
+    };
     const onCancel = () => {
+      window.removeEventListener("pointerdown", onOther, true);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("pointercancel", onLost);
       window.removeEventListener("keydown", onKey, true);
       setGuideDrag(null);
     };
@@ -7322,14 +7389,17 @@ export function App() {
       onCancel();
     };
     const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== who) return;
+      window.removeEventListener("pointerdown", onOther, true);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("pointercancel", onLost);
       window.removeEventListener("keydown", onKey, true);
       setGuideDrag(null);
       // A press on a guide that did not move is not a move: it was a
-      // click meant for what is under it.
-      if (heldAt !== null && Math.hypot(ev.clientX - downX, ev.clientY - downY) < 3) return;
+      // click meant for what is under it — within a fingertip's wobble
+      // for a finger, which moved it twelve units and made a step.
+      if (heldAt !== null && Math.hypot(ev.clientX - downX, ev.clientY - downY) < (touch ? TOUCH_SLOP * 2 : 3)) return;
       // The guide held, found again by where it was: an undo while it
       // was held changed the list under it, and the one at its old place
       // in the list was another guide, thrown away in its stead.
@@ -7351,10 +7421,11 @@ export function App() {
       }
       setGuidesDoc(next);
     };
+    window.addEventListener("pointerdown", onOther, true);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     // Cancelled, the guide is left where it was (or not made at all).
-    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("pointercancel", onLost);
     window.addEventListener("keydown", onKey, true);
   };
 
@@ -7741,7 +7812,10 @@ export function App() {
     // from there with alt held — the convention every editor shares.
     if (tool === "Crop" && cropFrame) {
       const [hx, hy] = canvasPoint(e);
-      const edges = cropEdgesAt(hx, hy);
+      // Within a fingertip's reach for a finger, as an anchor is: within
+      // eight pixels, a finger a little off threw the frame away or moved
+      // all of it.
+      const edges = cropEdgesAt(hx, hy, e.pointerType === "touch" ? 18 : 8);
       if (edges) {
         cropEditRef.current = { edges, from: [x, y], frame0: cropFrame };
         (e.target as Element).setPointerCapture(e.pointerId);
@@ -8284,7 +8358,11 @@ export function App() {
         const again =
           e.detail >= 2 || (penPressAt.current !== null && e.timeStamp - penPressAt.current < 500);
         penPressAt.current = e.timeStamp;
-        if (last && again && Math.hypot(ax - last[0], ay - last[1]) < 4 / view.zoom) {
+        // A finger's second tap lands within a fingertip of the first, as
+        // a tap elsewhere is let wobble: refused within four pixels, one
+        // nine off put a stray anchor at the path's end before it closed.
+        const twice = (e.pointerType === "touch" ? TOUCH_SLOP * 2 : 4) / view.zoom;
+        if (last && again && Math.hypot(ax - last[0], ay - last[1]) < twice) {
           return;
         }
         // An anchor put down: what undo took back is not coming back.
@@ -8526,11 +8604,10 @@ export function App() {
 
   /** What a press does to a kept crop frame: the edges a handle there
    * moves, all four inside it (a move), or null outside (a new frame). */
-  const cropEdgesAt = (hx: number, hy: number) => {
+  const cropEdgesAt = (hx: number, hy: number, reach = 8) => {
     if (!cropFrame) return null;
     const [fx, fy] = [view.x + cropFrame[0] * view.zoom, view.y + cropFrame[1] * view.zoom];
     const [fw, fh] = [cropFrame[2] * view.zoom, cropFrame[3] * view.zoom];
-    const reach = 8;
     const near = (v: number, at: number) => Math.abs(v - at) <= reach;
     const within = (v: number, lo: number, hi: number) => v >= lo - reach && v <= hi + reach;
     if (!within(hx, fx, fx + fw) || !within(hy, fy, fy + fh)) return null;

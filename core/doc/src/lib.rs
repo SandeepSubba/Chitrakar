@@ -1118,10 +1118,53 @@ impl Document {
         let before = self.regions.len();
         self.regions.retain(|r| r.mask.within_reason());
         held += before - self.regions.len();
-        // And the places comps keep, the guides and the lengths filters
-        // reach and centres they turn round, which go with the page as
-        // the layers do: one 3e38 there opened, the page scaled twice
-        // carried it to infinity, and the file saved then would not open.
+        // The page has no place of its own (`PageHasNoPlace`): one a file
+        // gives it is let go of.
+        if let Some(root) = self.nodes.get_mut(&self.root) {
+            if root.transform != Transform::default() {
+                root.transform = Transform::default();
+                held += 1;
+            }
+        }
+        for node in self.nodes.values_mut() {
+            // A mask whose points or softness are past reason is let go
+            // of: there is no nearer mask it could have meant, and kept,
+            // the next change of the page carried it to infinity too.
+            if node.mask.as_ref().is_some_and(|m| !m.within_reason()) {
+                node.mask = None;
+                held += 1;
+            }
+            if node.transform.within_reason() {
+                continue;
+            }
+            let t = &mut node.transform;
+            let fallback = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            for (v, plain) in [&mut t.a, &mut t.b, &mut t.c, &mut t.d, &mut t.e, &mut t.f]
+                .into_iter()
+                .zip(fallback)
+            {
+                *v = if v.is_finite() {
+                    v.clamp(-1e9, 1e9)
+                } else {
+                    plain
+                };
+            }
+            held += 1;
+        }
+        held
+    }
+
+    /// The places comps keep, the guides and the lengths filters reach
+    /// and centres they turn round, held as [`hold_places_in_reason`]
+    /// holds layers' places, and how many were: they go with the page as
+    /// the layers do, and one 3e38 there opened, the page scaled twice
+    /// carried it to infinity, and the file saved then would not open.
+    /// Counted apart from the layers, so a note does not call a guide a
+    /// layer.
+    ///
+    /// [`hold_places_in_reason`]: Self::hold_places_in_reason
+    pub fn hold_numbers_in_reason(&mut self) -> usize {
+        let mut held = 0;
         let near = |v: &mut f32, plain: f32| -> bool {
             let was = *v;
             *v = if v.is_finite() {
@@ -1155,39 +1198,6 @@ impl Document {
                     held += 1;
                 }
             }
-        }
-        // The page has no place of its own (`PageHasNoPlace`): one a file
-        // gives it is let go of.
-        if let Some(root) = self.nodes.get_mut(&self.root) {
-            if root.transform != Transform::default() {
-                root.transform = Transform::default();
-                held += 1;
-            }
-        }
-        for node in self.nodes.values_mut() {
-            // A mask whose points or softness are past reason is let go
-            // of: there is no nearer mask it could have meant, and kept,
-            // the next change of the page carried it to infinity too.
-            if node.mask.as_ref().is_some_and(|m| !m.within_reason()) {
-                node.mask = None;
-                held += 1;
-            }
-            if node.transform.within_reason() {
-                continue;
-            }
-            let t = &mut node.transform;
-            let fallback = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-            for (v, plain) in [&mut t.a, &mut t.b, &mut t.c, &mut t.d, &mut t.e, &mut t.f]
-                .into_iter()
-                .zip(fallback)
-            {
-                *v = if v.is_finite() {
-                    v.clamp(-1e9, 1e9)
-                } else {
-                    plain
-                };
-            }
-            held += 1;
         }
         held
     }
@@ -3284,7 +3294,8 @@ mod tests {
                 transform: far,
             }],
         }];
-        assert!(doc.hold_places_in_reason() >= 3);
+        assert_eq!(doc.hold_places_in_reason(), 0, "no layer is held");
+        assert_eq!(doc.hold_numbers_in_reason(), 3);
         assert_eq!(
             doc.guides,
             vec![Guide::Vertical(1e9), Guide::Horizontal(4.0)]
@@ -3296,7 +3307,7 @@ mod tests {
         };
         assert_eq!(sigma, 1e9);
         // And held, nothing more to hold.
-        assert_eq!(doc.hold_places_in_reason(), 0);
+        assert_eq!(doc.hold_numbers_in_reason(), 0);
     }
 
     /// Two copies of each other held by nothing are a cycle as much as

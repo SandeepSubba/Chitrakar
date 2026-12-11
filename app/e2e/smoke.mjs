@@ -15110,6 +15110,27 @@ assert(
     await point("pointerup", 4, "pen", px + 100, py + 200);
     await tp.waitForTimeout(200);
     assert((await toolNow()) === was, `a palm on the rail while the pen is down takes up nothing (${was} -> ${await toolNow()})`);
+    // Nor on a ruler: its heel drew a guide out of it to where the pen
+    // lifted, and while it was held every pointer's moves carried it.
+    const ruled = await tp.locator(".ruler-left").count();
+    if (ruled > 0) {
+      const guidesBefore = await tp.locator("line.guide").count();
+      await point("pointerdown", 5, "pen", px + 100, py + 200);
+      await tp.evaluate(() => {
+        const ruler = document.querySelector(".ruler-left");
+        const r = ruler.getBoundingClientRect();
+        const at = { bubbles: true, cancelable: true, composed: true, pointerId: 42, pointerType: "touch", isPrimary: false };
+        ruler.dispatchEvent(new PointerEvent("pointerdown", { ...at, buttons: 1, clientX: r.x + 4, clientY: r.y + 200 }));
+        window.dispatchEvent(new PointerEvent("pointermove", { ...at, buttons: 1, clientX: r.x + 200, clientY: r.y + 200 }));
+        window.dispatchEvent(new PointerEvent("pointerup", { ...at, buttons: 0, clientX: r.x + 200, clientY: r.y + 200 }));
+      });
+      await point("pointerup", 5, "pen", px + 100, py + 200);
+      await tp.waitForTimeout(200);
+      assert(
+        (await tp.locator("line.guide").count()) === guidesBefore,
+        `a palm on a ruler while the pen is down draws no guide (${guidesBefore} -> ${await tp.locator("line.guide").count()})`,
+      );
+    }
     if ((await rows()) > start + 1) {
       await tp.keyboard.press("Control+z");
       await tp.waitForTimeout(150);

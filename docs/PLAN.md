@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-fourth: a live copy losing its border past its box, a
+     merge of an outlined clip base changing what rides it, pictures past
+     a new budget lost at the next save, a file of ours refused for bytes
+     in a picture, a palm on a guide or a ruler heard, a heel before the
+     nib lifting rows, crop edges and pen double taps out of a finger's
+     reach.
      The ninety-third: large text blocks drawing nothing, styles growing
      a border through stretched groups and old styles changing meaning,
      Auto colour blind to its own curve, a develop curve lost at its
@@ -13292,6 +13298,47 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-fourth audit (December 2026).** Its check of round 93: the
+  two-gigabyte picture budget left a picture out that the file holds, said
+  it was not there, and the next save lost it for good (back to three;
+  past it that is still so, a limit); a file of ours whose picture holds
+  the zip end record's four bytes two thousand times was refused (counted
+  only when the last end is not a true one, whose directory starts where
+  it says); a two-finger tap's undo left a number typed and not entered
+  to be laid on after (dropped, as Ctrl+Z drops it); guides, comps' places
+  and filters' settings held on opening were said as layers (said
+  apart, `hold_numbers_in_reason`). Limits: styles kept by the round-92
+  build were in the page's terms without a mark and are given as written;
+  a drag over two large text blocks re-rasterizes them each frame.
+  Its editing pass, photo compositing: Merge of a clip base alone that
+  wears an outline or a shadow put them into the picture, and what was
+  clipped to it then painted over them (refused, said). Limits: Group of
+  such a base alone does the same; a merged blended layer's shadow is
+  knocked out from under it; a mask made from a selection cannot be
+  brushed; a JPEG flattens see-through pixels onto white as shown.
+  Its files pass, PDF both ways: a live copy of a shape with a border was
+  cut to the shape's bare box, an outside border not drawn at all and a
+  centred one halved, on the page and in every export but the PDF (the
+  copy reaches as far as what it copies does, `copied_reach`); a PDF in a
+  face named SamsungOne or for Sanskrit was said to be left out as Korean
+  (short names read only where a word starts). Limits: hayro places a
+  stamp scaled to its box wrongly where the box does not start at nought
+  (a reader's own); pdf.js lays a clipped layer's blend as plain.
+  Its interface pass, touch and pen: a palm on a guide, a ruler, the
+  panel's edge or the toolbar's grip was heard, and while held there
+  every pointer's moves carried it, so a pen drawing elsewhere dragged a
+  guide, drew a new one, or widened the panel (refused with a pen down,
+  and each drag only its own pointer's; a pen or a second finger lets a
+  finger's guide go); a finger's tap on a guide moved it (a fingertip's
+  wobble); a heel landing off the canvas a moment before the nib lifted a
+  layer's row or slid a slider (ended and not heard once the pen lands,
+  though a slider's first jump stands); the crop frame's edges were in
+  reach within eight pixels for a finger (eighteen); a finger's double
+  tap ending a path put a stray anchor down nine pixels off (a
+  fingertip's wobble). Limits: text typed on a phone runs under the
+  keyboard as lines are added; a layer under twenty pixels across is all
+  handles under a finger; the eraser's "pick one first" comes up for a
+  stroke that becomes a pinch.
   **A ninety-third audit (December 2026).** Its check of round 92: text
   rasterized by area was aimed at the raster's limit exactly, and the
   room kept for ink past the box took a page of body text over it, which

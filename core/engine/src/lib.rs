@@ -2779,6 +2779,29 @@ impl Session {
                 ));
             }
         }
+        // One layer alone, wearing a shadow or an outline, with layers
+        // clipped to it: its effects go into the picture, and what is
+        // clipped to it is then clipped to them too — a band clipped to an
+        // outlined panel painted over the outline, unsaid.
+        if let [only] = showing[..] {
+            let at = siblings.iter().position(|s| *s == only);
+            let ridden = at.is_some_and(|at| {
+                siblings[at + 1..]
+                    .iter()
+                    .map_while(|s| self.doc.node(*s).ok().filter(|n| n.clipped))
+                    .next()
+                    .is_some()
+            });
+            let worn = self
+                .doc
+                .node(only)
+                .is_ok_and(|n| !n.clipped && n.effects.iter().any(|e| e.draws()));
+            if ridden && worn {
+                return Err(EngineError::BadCommand(
+                    "layers are clipped to that one, and merged its shadow or outline would become part of what they are clipped to: unclip them first, or merge them with it".into(),
+                ));
+            }
+        }
         if showing.len() > 1 && !all_clipped && scratch.node(showing[0]).is_ok_and(|n| n.clipped) {
             return Err(EngineError::BadCommand(
                 "the lowest of those layers is clipped to the one under it and the others are not, and one picture cannot be clipped in part: merge it with the layer it is clipped to, or unclip it first".into(),
@@ -16150,6 +16173,8 @@ impl Session {
         let held = opened.doc.hold_effects_in_range();
         // And a layer placed past reason, held to what can be placed.
         let placed = opened.doc.hold_places_in_reason();
+        // And guides, comps' places and filters' lengths, said apart.
+        let numbers = opened.doc.hold_numbers_in_reason();
         let mut session = Self::from_document(opened.doc);
         session.import_notes = renamed
             .iter()
@@ -16210,6 +16235,15 @@ impl Session {
                 "{placed} layer{} placed further out or larger than a layer can be, and {} held to what can",
                 if placed == 1 { " was" } else { "s were" },
                 if placed == 1 { "is" } else { "are" },
+            ));
+        }
+        if numbers > 0 {
+            session.import_notes.push(format!(
+                "{numbers} guide{}, comp place{} or filter setting{} past what can be held {} held to what can",
+                if numbers == 1 { "" } else { "s" },
+                if numbers == 1 { "" } else { "s" },
+                if numbers == 1 { "" } else { "s" },
+                if numbers == 1 { "is" } else { "are" },
             ));
         }
         // An opened file can already hold copies; the flag is only kept
@@ -33298,6 +33332,63 @@ mod tests {
         assert!(
             s.merge_layers(&[kids[0], kids[1], kids[2]]).is_ok(),
             "with its base it merges"
+        );
+
+        // A panel alone, outlined, with a tag clipped to it: merged, the
+        // outline went into the picture and the tag painted over it.
+        let mut s = Session::new(100, 60, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut panel = tests::rect_of(
+            "panel",
+            50.0,
+            40.0,
+            AuthoredColor::Srgb {
+                r: 0.5,
+                g: 0.5,
+                b: 0.5,
+                a: 1.0,
+            },
+        );
+        panel.transform = Transform::translation(20.0, 10.0);
+        panel.effects = vec![chitrakar_doc::Effect::Outline {
+            width: 3.0,
+            color: AuthoredColor::Srgb {
+                r: 1.0,
+                g: 1.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+        }];
+        let mut tag = tests::rect_of(
+            "tag",
+            100.0,
+            10.0,
+            AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        tag.transform = Transform::translation(0.0, 25.0);
+        tag.clipped = true;
+        for (i, n) in [panel, tag].into_iter().enumerate() {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: n,
+            })
+            .unwrap();
+        }
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        assert!(
+            s.merge_layers(&[kids[0]]).is_err(),
+            "the outlined panel alone is refused"
+        );
+        assert!(
+            s.merge_layers(&[kids[0], kids[1]]).is_ok(),
+            "with the tag it merges"
         );
     }
 

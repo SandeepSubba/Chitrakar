@@ -1161,7 +1161,7 @@ fn bounds_in_parent_space_inner(
                 // A copy of text draws its letters' ink past the box as
                 // the text does (`text::ink_overhang`): repainted over
                 // the box alone, a J's hook was cut flat on the copy.
-                let over = text_copied(doc, *of).map_or(0.0, text::ink_overhang);
+                let over = copied_reach(doc, *of);
                 transformed_local_bounds(
                     node.transform,
                     (x0 - over, y0 - over, x1 + over, y1 + over),
@@ -1291,17 +1291,28 @@ fn copy_reaches_out(doc: &Document, instance: NodeId, of: NodeId) -> bool {
             .unwrap_or(false)
 }
 
-/// The text a live copy copies, following a copy of a copy a bounded
-/// way, as a file can chain them.
-fn text_copied(doc: &Document, mut of: NodeId) -> Option<&chitrakar_doc::TextSpec> {
+/// How far what a copy copies draws past its own box, in the original's
+/// units, following a copy of a copy a bounded way, as a file can chain
+/// them: a text's letters' ink (`text::ink_overhang`), a shape's border
+/// (`stroke_pad`). Cut to the bare box, a copy of a bordered rectangle
+/// lost the whole of an outside border, and half of a centred one.
+fn copied_reach(doc: &Document, mut of: NodeId) -> f32 {
     for _ in 0..16 {
-        match &doc.node(of).ok()?.kind {
-            NodeKind::Text(spec) => return Some(spec),
+        let Ok(node) = doc.node(of) else {
+            return 0.0;
+        };
+        match &node.kind {
+            NodeKind::Text(spec) => return text::ink_overhang(spec),
+            NodeKind::Vector {
+                shape,
+                stroke: Some(stroke),
+                ..
+            } => return stroke_pad(shape, stroke),
             NodeKind::Instance { of: next, .. } => of = *next,
-            _ => return None,
+            _ => return 0.0,
         }
     }
-    None
+    0.0
 }
 
 /// Where a live copy wearing an effect (or copying one) can draw, on the
@@ -4174,7 +4185,7 @@ fn render_child(
                     // as the text does (`text::ink_overhang`): cut to the
                     // box, a descender under tight lines was cut off.
                     Some([x0, y0, x1, y1]) => {
-                        let over = text_copied(doc, *of).map_or(0.0, text::ink_overhang);
+                        let over = copied_reach(doc, *of);
                         transformed_local_bounds(t, (x0 - over, y0 - over, x1 + over, y1 + over))
                     }
                     // A copy of an adjustment or a filter reaches as far
@@ -29128,6 +29139,81 @@ mod tests {
         let at = std::time::Instant::now();
         let _ = PieceIndex::of(&pieces);
         assert!(at.elapsed().as_secs_f32() < 2.0, "{:?}", at.elapsed());
+    }
+
+    /// A live copy of a bordered shape draws the border the original
+    /// does: cut to the shape's bare box, an outside border was not drawn
+    /// on the copy at all, and a centred one lost its outer half.
+    #[test]
+    fn a_copy_draws_its_originals_border_past_the_box() {
+        for align in [
+            chitrakar_doc::StrokeAlign::Outside,
+            chitrakar_doc::StrokeAlign::Centre,
+        ] {
+            let mut doc = Document::new(200, 100, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = Node::vector(
+                "framed",
+                VectorShape::Rect {
+                    width: 40.0,
+                    height: 30.0,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = Some(RED);
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 1.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    width: 10.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: StrokeCap::Butt,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    start_marker: Marker::None,
+                    end_marker: Marker::None,
+                    align: Some(align),
+                });
+            }
+            node.transform = Transform::translation(20.0, 30.0);
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let original = doc.children_of(root).unwrap()[0];
+            let mut copy = Node::instance("copy", original);
+            // Its own place: the original's is undone, so its rectangle
+            // lands 80 across and 10 down from the original's.
+            copy.transform = Transform::translation(100.0, 40.0);
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 1,
+                node: Box::new(copy),
+            })
+            .unwrap();
+            let page = render(&doc).unwrap();
+            // Just outside the box on the left, in the border's outer part.
+            for (x, y) in [(17u32, 45u32), (40, 27)] {
+                let (o, c) = (page.get(x, y), page.get(x + 80, y + 10));
+                assert!(
+                    o.g > 0.5,
+                    "{align:?}: the original's border at {x},{y}: {o:?}"
+                );
+                assert!(
+                    (o.g - c.g).abs() < 1e-3 && (o.a - c.a).abs() < 1e-3,
+                    "{align:?}: the copy's border at {},{}: {c:?} against {o:?}",
+                    x + 80,
+                    y + 10
+                );
+            }
+        }
     }
 
     /// Black & white with red taken right down: a green patch moves a

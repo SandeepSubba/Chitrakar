@@ -162,7 +162,20 @@ fn named_cjk(name: &str) -> bool {
         "sanshk",
     ]
     .iter()
-    .any(|k| n.contains(k))
+    .any(|k| match *k {
+        // Short names read only where a word starts: "MSung" and "MHei"
+        // are faces, the same letters inside "Samsung" are not, and a
+        // SamsungOne heading was said to be left out as Korean.
+        "msung" | "mhei" => n.match_indices(k).any(|(at, _)| {
+            !n[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        }),
+        // Noto Sans KR, not Sanskrit.
+        "sanskr" => n.replace("sanskrit", "").contains(k),
+        _ => n.contains(k),
+    })
 }
 
 fn fonts_not_carried(
@@ -642,6 +655,32 @@ mod wasm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A face is called Chinese, Japanese or Korean by its name, and not
+    /// by letters inside another word: a SamsungOne heading and a font
+    /// named for Sanskrit were said to be left out as Korean.
+    #[test]
+    fn a_face_is_cjk_by_its_name_not_by_letters_inside_another() {
+        for cjk in [
+            "MSung-Light",
+            "ABCDEF+MSungStd",
+            "MHei-Medium",
+            "NotoSansKR-Bold",
+            "SimSun",
+            "STSong",
+        ] {
+            assert!(named_cjk(cjk), "{cjk}");
+        }
+        for not in [
+            "SamsungOne-400",
+            "SamsungSharpSans",
+            "SanskritText",
+            "Helvetica",
+            "Calibri",
+        ] {
+            assert!(!named_cjk(not), "{not}");
+        }
+    }
 
     /// A PDF written by hand: one page, 200 × 100 points, a red square
     /// from (20, 20) to (70, 70) in PDF's own upward coordinates, and a
