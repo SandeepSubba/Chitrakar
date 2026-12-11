@@ -5143,7 +5143,36 @@ impl Session {
     /// A channel with nothing in it, or all of one tone, is given the
     /// range back untouched rather than a stretch of nothing.
     pub fn auto_color(&self, below: Option<NodeId>) -> Result<[[f32; 2]; 3], EngineError> {
-        let bins = self.histogram(below)?;
+        let mut bins = self.histogram(below)?;
+        // A Curves layer's channel curves run after its own master curve,
+        // so they are measured on the tones that curve gives them: read
+        // off the picture under it alone, a master curve lifting the
+        // middle had a third of the picture clipped to white.
+        if let Some(Ok(chitrakar_doc::NodeKind::Adjustment(chitrakar_doc::Adjustment::Curves {
+            points,
+            ..
+        }))) = below.map(|id| self.doc.node(id).map(|n| &n.kind))
+        {
+            if points.len() >= 2 {
+                let lut = chitrakar_render::curve_lut(points);
+                let at = |x: f32| {
+                    let t = (x * 256.0).clamp(0.0, 256.0);
+                    let i = (t.floor() as usize).min(255);
+                    let f = t - i as f32;
+                    lut[i] + (lut[i + 1] - lut[i]) * f
+                };
+                let mut mapped = bins.clone();
+                for c in 0..3 {
+                    let run = &mut mapped[c * 256..(c + 1) * 256];
+                    run.fill(0);
+                    for i in 0..256 {
+                        let j = (at(i as f32 / 255.0) * 255.0).round().clamp(0.0, 255.0) as usize;
+                        run[j] += bins[c * 256 + i];
+                    }
+                }
+                bins = mapped;
+            }
+        }
         let mut out = [[0.0, 1.0]; 3];
         for (c, ends) in out.iter_mut().enumerate() {
             let run = &bins[c * 256..(c + 1) * 256];
@@ -11497,6 +11526,7 @@ impl Session {
             opacity: node.opacity,
             blend: node.blend,
             text,
+            page: true,
         }
         .carried(
             chitrakar_render::ancestor_space(&self.doc, id),
@@ -11909,10 +11939,18 @@ impl Session {
             // In the layer's own terms: a look is taken in the page's
             // (`look_of`), and a shadow taken inside a group grown four
             // times was given to a layer outside it a quarter as long.
-            let style = &page_terms.carried(
-                Transform::default(),
-                chitrakar_render::ancestor_space(&self.doc, id),
-            );
+            // A look kept before looks were taken in the page's terms is
+            // given as it was written (`Look::page`).
+            let carried;
+            let style = if page_terms.page {
+                carried = page_terms.carried(
+                    Transform::default(),
+                    chitrakar_render::ancestor_space(&self.doc, id),
+                );
+                &carried
+            } else {
+                page_terms
+            };
             let node = self.doc.node(id)?;
             match &node.kind {
                 chitrakar_doc::NodeKind::Vector { shape, .. } if paints => {
@@ -16128,7 +16166,16 @@ impl Session {
         // Text set in a face neither this machine nor the file has is drawn
         // in the bundled face; said, rather than opening as though nothing
         // had changed, its Font box showing the bundled face's name.
-        let mut absent: Vec<String> = Vec::new();
+        // The names the notes already say, quoted, gathered once: each
+        // text's face looked for in every note, a file of thousands of
+        // texts in faces it listed and did not carry held the page for a
+        // minute and more.
+        let said: std::collections::HashSet<&str> = session
+            .import_notes
+            .iter()
+            .flat_map(|n| n.split('"').skip(1).step_by(2))
+            .collect();
+        let mut absent: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (_, node) in session.doc.nodes() {
             if let NodeKind::Text(spec) = &node.kind {
                 for name in std::iter::once(&spec.font)
@@ -16136,19 +16183,16 @@ impl Session {
                 {
                     if !name.is_empty()
                         && name != chitrakar_render::text::DEFAULT_FONT
-                        && !has_font(name)
                         && !absent.contains(name)
-                        && !session
-                            .import_notes
-                            .iter()
-                            .any(|n| n.contains(&format!("\"{name}\"")))
+                        && !said.contains(name.as_str())
+                        && !has_font(name)
                     {
-                        absent.push(name.clone());
+                        absent.insert(name.clone());
                     }
                 }
             }
         }
-        absent.sort();
+        drop(said);
         for name in absent {
             session.import_notes.push(format!(
                 "its text in \"{name}\", a face this machine does not have and the file does not carry, is shown in the bundled face"
@@ -19503,6 +19547,18 @@ mod tests {
             (dx - 6.0).abs() < 1e-3 && (blur - 6.0).abs() < 1e-3,
             "{dx} {blur}"
         );
+        // A look written before looks were taken in the page's terms is
+        // given as it was written: its 24 inside the group stays 24.
+        let look = s.copy_style(outside).unwrap();
+        assert!(look.contains("\"page\":true"), "{look}");
+        let old = look.replace(",\"page\":true", "");
+        s.paste_style(&old, &[inside]).unwrap();
+        let Some(chitrakar_doc::Effect::DropShadow { dx, .. }) =
+            s.document().node(inside).unwrap().effects.first().cloned()
+        else {
+            panic!("a shadow")
+        };
+        assert!((dx - 24.0).abs() < 1e-3, "as written: {dx}");
     }
 
     #[test]
@@ -40453,6 +40509,35 @@ mod tests {
         assert!(
             ends[2][0] > ends[0][0],
             "the blue of a blue light sits above the red: {ends:?}"
+        );
+        // Over a Curves layer lifting the middle, its channel curves are
+        // read on the tones that curve gives them, not on the picture
+        // under it: read there, a third of the picture went to white.
+        let lifted = vec![[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]];
+        let lut = chitrakar_render::curve_lut(&lifted);
+        let curve = |x: f32| lut[(x * 256.0).round() as usize];
+        session
+            .apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: Box::new(Node::adjustment(
+                    "curves",
+                    chitrakar_doc::Adjustment::Curves {
+                        points: lifted.clone(),
+                        red: vec![],
+                        green: vec![],
+                        blue: vec![],
+                    },
+                )),
+            })
+            .unwrap();
+        let curves = session.document().children_of(root).unwrap()[2];
+        let lit = session.auto_color(Some(curves)).unwrap();
+        assert!(
+            near(lit[0][0], curve(0.3))
+                && near(lit[2][1], curve(0.9))
+                && lit[0][0] > ends[0][0] + 0.1,
+            "read after the master curve: {lit:?} against {ends:?}"
         );
 
         // One tone is nothing to stretch: a flat page keeps its range.

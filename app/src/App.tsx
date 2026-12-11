@@ -4119,6 +4119,7 @@ export function App() {
   const featherTyped = useRef(false);
   const featherWasTyped = useRef(0);
   const featherNow = useRef(0);
+  const featherDropped = useRef(false);
   /** The rings of a region of very many as one path, worked out once a
    * view rather than once a render. */
   // In the page's own pixels, once a region: the view moves it by a
@@ -15738,6 +15739,9 @@ export function App() {
     const placed = rest.filter(([, k]) => k && k !== "document");
     const gathering = placed.length > 1 && !placed.some(([, k]) => k === "raw" || k === "pdf");
     const gathered: string[] = [];
+    // The alert itself, not a gatherer standing in for it: a file that is
+    // no picture was counted among the pictures not placed ("3 of the 2").
+    const own: (m?: unknown) => void = (alertsGathered.length > 0 && alertsGathered.base) || window.alert;
     if (gathering) {
       const start = () => gatherAlerts(gathered);
       placing.current = placing.current.then(start, start);
@@ -15772,11 +15776,12 @@ export function App() {
       );
     }
     if (unread.length > 0)
-      alert(
+      own.call(
+        window,
         `${unread.length === 1 ? `${unread[0]} is not` : `${unread.join(", ")} are not`} a picture, a drawing or a document the editor can read.`,
       );
     if (unopened.length > 0)
-      alert(`${unopened.join(", ")} ${unopened.length > 1 ? "were" : "was"} not opened: open one document at a time.`);
+      own.call(window, `${unopened.join(", ")} ${unopened.length > 1 ? "were" : "was"} not opened: open one document at a time.`);
   };
   const onShellDropRef = useRef(onShellDrop);
   // A handle taken off the page while it was being dragged — the layer
@@ -18263,6 +18268,7 @@ export function App() {
               // showed, undone or not, and a Tab through it softened a
               // region nobody had touched.
               onValue={(v) => {
+                if (featherDropped.current) return;
                 featherTyped.current = true;
                 featherNow.current = v;
                 setSelectionFeather(v);
@@ -18276,6 +18282,13 @@ export function App() {
                   drop: () => {
                     featherTyped.current = false;
                     setSelectionFeather(featherWasTyped.current);
+                    // A press on the bar's Undo drops it, and then the box
+                    // is left, and leaving it hands back what it held: the
+                    // 12 came back, to feather the next region.
+                    featherDropped.current = true;
+                    setTimeout(() => {
+                      featherDropped.current = false;
+                    }, 0);
                   },
                   settle: () => {
                     if (!featherTyped.current) return;
@@ -22452,11 +22465,17 @@ function RawDevelopDialog({
     const up = (e: KeyboardEvent) => {
       if (e.key === "\\") setBefore(false);
     };
+    // Let go of while the window was away, the key's coming up is never
+    // heard here: the before view stayed on, and every slider moved after
+    // seemed to do nothing. Leaving the window lets it go, as Space's pan.
+    const away = () => setBefore(false);
     document.addEventListener("keydown", down);
     document.addEventListener("keyup", up);
+    window.addEventListener("blur", away);
     return () => {
       document.removeEventListener("keydown", down);
       document.removeEventListener("keyup", up);
+      window.removeEventListener("blur", away);
     };
   }, [onCancel]);
   // Developed again on every change, at most once a frame; the histogram
@@ -22983,13 +23002,20 @@ function RawDevelopDialog({
               }}
               bins={bins}
               onEdit={(c) =>
-                setS((o) => ({
+                setS((o) =>
+                  // A raw's curve holds thirty-two points: a point past
+                  // that is refused and the curve kept. Taken, it read as
+                  // no curve, and the whole curve went straight.
+                  [c.points, c.red, c.green, c.blue].some((k) => k.length > 32)
+                    ? o
+                    : {
                   ...o,
                   tone_curve: cleanCurve(c.points, true),
                   red_curve: cleanCurve(c.red, true),
                   green_curve: cleanCurve(c.green, true),
                   blue_curve: cleanCurve(c.blue, true),
-                }))
+                }
+                )
               }
               onGestureEnd={() => {}}
               onAutoColour={() => {

@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-third: large text blocks drawing nothing, styles growing
+     a border through stretched groups and old styles changing meaning,
+     Auto colour blind to its own curve, a develop curve lost at its
+     33rd point, a stuck before view, a file of five huge pictures
+     stopping the engine, a zip of endless ends, values carried past a
+     file by a page change, off-page copies of each other, raised runs'
+     strike-throughs.
      The ninety-second: a blended layer's bevel and inner shadow lost,
      a thin SVG freezing the tab, a long line of type blurred, Paste
      style's shadows the wrong size from a grown group, the wand and
@@ -13285,6 +13292,52 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-third audit (December 2026).** Its check of round 92: text
+  rasterized by area was aimed at the raster's limit exactly, and the
+  room kept for ink past the box took a page of body text over it, which
+  then drew nothing (the room counted, and aimed under); `Look::carried`
+  scaled a border by the larger side both ways, so a style kept and given
+  again in a group stretched four by one grew the border four times each
+  time (by the root of the area scale, which inverts); styles kept before
+  looks were taken in the page's terms were read as the page's (`Look::
+  page` marks the new, and the old are given as written); the bar's Undo
+  dropped the feather box's typing and the box's blur handed it back
+  (ignored there); the shell's drop counted a file that is no picture
+  among those not placed (said on its own). Limits: a blended frame
+  holding an adjustment, and a clone seen through a blended copy, are not
+  lit before the blend; a text look's size is not carried with its
+  effects; an inner shadow on a faded layer lies over the fade.
+  Its editing pass, typing on the canvas: a strike through a superscript
+  ran under it, and a subscript's underline through it (ruled from the
+  run's own baseline). Limits: typing through an input method or a dead
+  key drops the look carried from a picked stretch; a bold run is not
+  bold in the typing box; Text to shapes takes the primary layer alone;
+  Backspace over a picked word then typing gives plain letters.
+  Its files pass, the format itself: five pictures of 150 megapixels
+  opened (three gigabytes) and stopped the engine at the first frame (two
+  gigabytes of pictures at most, the rest left out and said); a zip of
+  ninety thousand end records held the page for minutes (more than 64
+  refused at once); a comp's place, a guide or a filter's length at 3e38
+  opened, a page change carried it to infinity and the file saved then
+  would not open (held to ±1e9 on opening, as layers' places are); a
+  stroked path with an end at 1e24 measured its bands as infinitely long
+  and took a million steps each (measured wide); a file of two hundred
+  thousand missing faces and three thousand texts in them held the page a
+  minute (the faces said gathered once); two copies of each other held by
+  nothing opened and Export › PSD went round them (cycles looked for from
+  every layer). Limits: a shape given children by a file keeps them
+  unseen; an encrypted file is called damaged; each spelling of one
+  picture's entry is read again.
+  Its interface pass, adjustments and the develop window: Auto colour on
+  a Curves layer read the picture under it, not what its own master curve
+  gives the channel curves (read through the curve); a 33rd point on a
+  raw's curve made it no curve (refused); the before view stayed on when
+  "\" was let go of with the window away (let go with it); a colour
+  grading zone's hue was forgotten at no saturation (kept, as the engine
+  keeps it). Limits: the channel curves' histogram is still the picture
+  under the layer; a held arrow on a curve point is a step a repeat;
+  adjustments go into a locked group; Place all of several raws is a step
+  each; a panel's channel or range stays as it was for the next layer.
   **A ninety-second audit (December 2026).** Its check of round 91:
   copies of a clip's base with what is clipped to it, and a repeat of
   some of them, went in between (above the whole run); a clipped group

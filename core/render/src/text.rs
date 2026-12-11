@@ -2301,6 +2301,10 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
             let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
             let em = em_of(&styling);
             let thickness = (em * 0.05).max(scale);
+            // Under and through the letters where they are: a raised run's
+            // strike ran under its letters, and a lowered run's underline
+            // through them, ruled from the line's own baseline.
+            let baseline = baseline - raised(spec, run, &styling, scale);
             if styling.underline {
                 let y0 = baseline + em * 0.1;
                 bands.push(([x0, y0, x1, y0 + thickness], run));
@@ -5740,6 +5744,46 @@ mod tests {
         assert!(
             (short / long - 0.5).abs() < 0.05,
             "half the letters, half the line: {short} of {long}"
+        );
+    }
+
+    /// A raised run's strike goes through its raised letters, and a
+    /// lowered run's underline under its lowered ones: ruled from the
+    /// line's own baseline, a struck superscript read as underlined.
+    #[test]
+    fn a_raised_runs_lines_go_where_its_letters_are() {
+        let plain = spec("xxxx", 40.0);
+        // A level run and a shifted one side by side, both ruled: the
+        // shifted one's band moves by its shift against the level one's.
+        let ruled = |baseline: f32, strike: bool| {
+            let mut s = plain.clone();
+            let mut runs = vec![
+                chitrakar_doc::StyleRun::over(0, 2),
+                chitrakar_doc::StyleRun::over(2, 4),
+            ];
+            runs[1].baseline = Some(baseline);
+            for run in &mut runs {
+                if strike {
+                    run.strike = Some(true);
+                } else {
+                    run.underline = Some(true);
+                }
+            }
+            s.runs = runs;
+            let bands = decoration_bands(&s, &layout(&s, 1.0), 1.0);
+            assert_eq!(bands.len(), 2, "{bands:?}");
+            (bands[0].0[1], bands[1].0[1])
+        };
+        let size = 40.0;
+        let (level, up) = ruled(0.33, true);
+        assert!(
+            (level - up - 0.33 * size).abs() < 1.0,
+            "struck: {level} {up}"
+        );
+        let (level, down) = ruled(-0.25, false);
+        assert!(
+            (down - level - 0.25 * size).abs() < 1.0,
+            "underlined: {level} {down}"
         );
     }
 

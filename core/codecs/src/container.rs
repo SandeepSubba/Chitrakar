@@ -453,6 +453,17 @@ pub fn load_chitra(bytes: &[u8]) -> Result<Document, ContainerError> {
 
 /// Load a document and the fonts it carries from `.chitra` bytes.
 pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
+    // A zip ends with one record saying where its directory is; the
+    // reader looks for a directory from every record it finds, and a
+    // file of ninety thousand of them held the page for minutes before
+    // it was called damaged. A file of ours has one, and the pictures
+    // inside it may hold the four bytes by chance a few times at most.
+    let ends = bytes.windows(4).filter(|w| *w == b"PK\x05\x06").count();
+    if ends > 64 {
+        return Err(ContainerError::Zip(zip::result::ZipError::InvalidArchive(
+            "more ends than a zip has",
+        )));
+    }
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     // Each entry's name as written and as meant: a file zipped again on
     // Windows by an older tool names its entries with backslashes, and
@@ -623,8 +634,12 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // that has been tampered with is not developed from.
         doc.restore_original_bytes(id, bytes);
     }
-    // Every picture together, no more than the engine can hold at once.
-    const PICTURES_MOST: u64 = 3 << 30;
+    // Every picture together, no more than the engine can hold at once —
+    // and still draw beside: in the browser it has four gigabytes in all,
+    // and a file of five pictures of 150 megapixels (three gigabytes)
+    // opened and stopped the engine at its first frame. Past this, a
+    // picture is left out and said, as one that is not there.
+    const PICTURES_MOST: u64 = 2 << 30;
     let mut pictures_so_far: u64 = 0;
     for (written, name) in &entries {
         let Some(id) = name
@@ -776,6 +791,22 @@ mod tests {
     use super::*;
     use chitrakar_color::ColorMode;
     use chitrakar_doc::{Command, Node, VectorShape};
+
+    /// A file of ninety thousand zip end records is refused at once: the
+    /// reader looks for a directory from each, and held the page for
+    /// minutes before calling it damaged.
+    #[test]
+    fn a_zip_of_endless_ends_is_refused_at_once() {
+        let mut bytes = b"PK\x03\x04".to_vec();
+        bytes.resize(200_000, 0);
+        for _ in 0..90_000 {
+            bytes.extend_from_slice(b"PK\x05\x06");
+            bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let at = std::time::Instant::now();
+        assert!(load_chitra(&bytes).is_err());
+        assert!(at.elapsed().as_secs_f32() < 2.0, "{:?}", at.elapsed());
+    }
 
     /// Put a layer on the page showing `picture` — developed from
     /// `original` when there is one — since a file keeps only the

@@ -97,7 +97,10 @@ export function cleanGrading(x: unknown): Grading | undefined {
   };
   // Blending and Balance set before any zone is tinted are kept too:
   // dropped with the rest, each slid back to where it began.
-  return GRADE_ZONES.some((z) => g[z][1] !== 0 || g[z][2] !== 0) || g.blending !== 50 || g.balance !== 0
+  // And a hue picked with no saturation yet, as the engine keeps one
+  // (`Grading::unset`): dropped, the saturation taken to nothing and back
+  // came up red.
+  return GRADE_ZONES.some((z) => g[z][0] !== 0 || g[z][1] !== 0 || g[z][2] !== 0) || g.blending !== 50 || g.balance !== 0
     ? g
     : undefined;
 }

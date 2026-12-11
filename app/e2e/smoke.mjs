@@ -12870,6 +12870,18 @@ assert(
   await page.keyboard.press("Control+Shift+z");
   await page.waitForTimeout(300);
   assert((await done()) === doneAt && (await soften.inputValue()) === "10", "and Redo puts the 10 back");
+  // The bar's Undo button the same: the box left as it is pressed handed
+  // the 12 back, to feather the next region.
+  await soften.fill("12");
+  await page.locator('.topbar-tools button[title^="Undo"]').click();
+  await page.waitForTimeout(300);
+  assert(
+    (await done()) === doneAt - 1 && (await soften.inputValue()) !== "12",
+    `the bar's Undo drops the 12 and undoes the 10 (${doneAt} → ${await done()}, ${await soften.inputValue()})`,
+  );
+  await page.keyboard.press("Control+Shift+z");
+  await page.waitForTimeout(300);
+  assert((await done()) === doneAt && (await soften.inputValue()) === "10", "and Redo puts it back again");
   await page.waitForTimeout(400);
 
   await pickTool("Move");
@@ -16566,6 +16578,19 @@ assert(
   await page.setInputFiles('input[accept^="image/*,"]', { name: "card.dng", mimeType: "", buffer: card });
   await win.waitFor();
   assert(await rawFetched(), "and is, once one is");
+  // "\" held shows the before; let go of while the window is away, the
+  // before goes with it rather than staying on unseen.
+  await win.locator('canvas[aria-label="Developed picture"]').waitFor();
+  await page.waitForTimeout(300);
+  await win.locator("h2").click();
+  await page.keyboard.down("Backslash");
+  await page.waitForTimeout(150);
+  const aside = win.locator(".modal-aside").first();
+  assert((await aside.textContent()).includes("— before"), "holding \\ shows the before");
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.waitForTimeout(150);
+  assert(!(await aside.textContent()).includes("— before"), "and leaving the window lets it go");
+  await page.keyboard.up("Backslash");
   await win.locator('button:text-is("Cancel")').click();
   await settle();
   assert((await layerNames()).length === 0 && (await win.count()) === 0, "a develop cancelled brings nothing in");
@@ -21483,12 +21508,14 @@ assert(
     for (const p of paths) window.__shell.fs.set(p, whole.slice(0, 60));
   }, cut);
   const erredMany = shellErrors.length;
-  await drop([...cut, "/home/ané/Posters/winter.png"]);
+  await drop([...cut, "/home/ané/Posters/winter.png", "/home/ané/Notes/list.txt"]);
   await shell.waitForTimeout(1200);
   const toldMany = shellErrors.splice(erredMany);
   assert(
-    toldMany.length === 1 && /3 of the 4 files were not placed/.test(toldMany[0]),
-    `three damaged pictures dropped together are said once (${toldMany.length}: ${toldMany.join(" | ")})`,
+    toldMany.length === 2 &&
+      toldMany.some((m) => /3 of the 4 files were not placed/.test(m)) &&
+      toldMany.some((m) => /list\.txt is not a picture/.test(m) && !/files were not placed/.test(m)),
+    `three damaged pictures dropped together are said once, and the note beside them on its own (${toldMany.length}: ${toldMany.join(" | ")})`,
   );
   await shell.keyboard.press("Control+z");
   await shell.waitForTimeout(300);

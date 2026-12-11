@@ -190,6 +190,9 @@ check(graded && graded.shadows[0] === 190 && graded.shadows[1] === 100 && graded
 check(d.cleanGrading({ balance: 40 })?.balance === 40, "balance alone is kept");
 check(d.cleanGrading({ blending: 80 })?.blending === 80, "and so is blending");
 check(d.cleanGrading({ balance: 0, blending: 50 }) === undefined, "a grading that asks for nothing is none");
+// A hue picked with no saturation yet is kept, as the engine keeps it:
+// dropped, saturation taken to nothing and back came up red.
+check(d.cleanGrading({ shadows: [230, 0, 0] })?.shadows[0] === 230, "a hue at no saturation is kept");
 check(d.cleanSettings({ grading: { highlights: [40, 30, 0] } }).grading.highlights[1] === 30, "grading kept in the settings");
 
 // A straight curve is no curve, but one being drawn with a point added on

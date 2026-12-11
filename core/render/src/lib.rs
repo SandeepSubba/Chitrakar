@@ -8612,9 +8612,15 @@ impl PieceIndex {
                 // point within the band is in a cell it is filed in.
                 StrokePiece::Band { a, b, ha, hb } => {
                     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                    let len = (dx * dx + dy * dy).sqrt();
                     let step = cell * 0.5;
-                    let n = ((len / step).ceil() as usize).clamp(1, 1 << 20);
+                    // Measured wide: an end at 1e24 squared past single
+                    // precision, the length came to infinity, and every
+                    // band took a million steps — a frame of a few-kilobyte
+                    // path held the page for half a minute. A band is no
+                    // longer than the grid's diagonal, which is fewer than
+                    // two thousand steps.
+                    let len = (dx as f64).hypot(dy as f64);
+                    let n = ((len / step as f64).ceil() as usize).clamp(1, 4096);
                     let r = ha.max(hb).max(0.0) + step * 0.5 + 1e-3;
                     for k in 0..=n {
                         let t = k as f32 / n as f32;
@@ -13058,9 +13064,14 @@ fn text_raster_scale(spec: &chitrakar_doc::TextSpec, t: Transform) -> f32 {
     // line held to eight thousand along its length was drawn small and
     // stretched, blurred at a page's own size and in a 1× export, and a
     // hundred thousand letters on one line were not drawn at all.
-    let area = (natural.0.max(1.0) * natural.1.max(1.0)).max(1.0);
-    let ceiling = (8192.0 / area.sqrt())
-        .min(65536.0 / natural.0.max(natural.1).max(1.0))
+    // Counted with the room the raster keeps round the box for ink past
+    // it, and aimed a little under the raster's own limit: aimed at it
+    // exactly, the room took a block of eighty million pixels past it, and
+    // a page of body text drew nothing at all.
+    let room = 2.0 * text::ink_overhang(spec).max(0.0);
+    let area = ((natural.0 + room).max(1.0) * (natural.1 + room).max(1.0)).max(1.0);
+    let ceiling = (8000.0 / area.sqrt())
+        .min(65536.0 / (natural.0.max(natural.1) + room).max(1.0))
         .min(64.0);
     // The ceiling has the last word, over the floor too: a block whose
     // own size is past anything a page holds — letters a billion pixels
@@ -29096,6 +29107,27 @@ mod tests {
                 "at {x},{y}"
             );
         }
+        // An end far out, past what single precision squares: indexed in
+        // reason rather than a million steps a band.
+        let far = VectorShape::Path {
+            points: (0..64)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        [0.0, i as f32]
+                    } else {
+                        [1e24, i as f32]
+                    }
+                })
+                .collect(),
+            closed: false,
+            smooth: false,
+            handles: Vec::new(),
+            subpaths: Vec::new(),
+        };
+        let pieces = stroke_pieces(&far, &stroke);
+        let at = std::time::Instant::now();
+        let _ = PieceIndex::of(&pieces);
+        assert!(at.elapsed().as_secs_f32() < 2.0, "{:?}", at.elapsed());
     }
 
     /// Black & white with red taken right down: a green patch moves a
@@ -32457,6 +32489,20 @@ mod tests {
         let longer = chitrakar_doc::TextSpec::new("word ".repeat(20000), 48.0, spec.fill.clone());
         let k = text_raster_scale(&longer, Transform::default());
         assert!(k > 0.0, "{k}");
+        // And a page of body text past eighty million pixels, or a poster
+        // past eight thousand on both sides, is drawn rather than nothing.
+        for (lines, words, size) in [(150, 400, 24.0), (40, 60, 300.0)] {
+            let page = chitrakar_doc::TextSpec::new(
+                vec!["word ".repeat(words); lines].join("\n"),
+                size,
+                spec.fill.clone(),
+            );
+            let (raster, _) = text_raster(&page, Transform::default());
+            assert!(
+                raster.width > 0 && raster.height > 0,
+                "{lines} lines of {words} at {size} drawn"
+            );
+        }
     }
 
     /// A blended layer is lit before it is blended: its bevel and its

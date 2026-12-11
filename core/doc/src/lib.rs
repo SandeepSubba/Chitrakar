@@ -502,6 +502,13 @@ pub struct Look {
     /// never kept one writes what it always wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<TextLook>,
+    /// Whether the effects and border are in the page's terms (`carried`):
+    /// every look taken now is. A look kept before there was a choice is
+    /// in the terms of the layer it was taken off, and is given as it was
+    /// written — read as the page's, a style kept inside a group grown
+    /// four times gave shadows a quarter as long.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page: bool,
 }
 
 impl Look {
@@ -525,7 +532,12 @@ impl Look {
             .iter()
             .map(|e| e.carried_between(carry, from, to))
             .collect();
-        let k = carry.max_scale();
+        // The border by the carry's own scale of areas, side for side:
+        // a border has no direction to go through a stretch by, and the
+        // larger side's scale there and back again was not one, so a
+        // style kept and given again in a group stretched four by one
+        // grew the border four times each time.
+        let k = (carry.a * carry.d - carry.b * carry.c).abs().sqrt();
         if let Some(stroke) = &mut out.stroke {
             if k.is_finite() && k > 0.0 {
                 stroke.width *= k;
@@ -703,6 +715,39 @@ impl Resource {
         }
         hash
     }
+}
+
+/// A filter with every fraction it holds within ±1e9 and none past
+/// single precision, or `None` where it already is: each of its lengths
+/// and centres, whatever kind of filter it is, read through its own
+/// written form so no kind is missed. Whole numbers (a seed, a count) are
+/// left as they are.
+fn numbers_held(filter: &Filter) -> Option<Filter> {
+    fn walk(v: &mut serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Number(n) if !(n.is_u64() || n.is_i64()) => {
+                let x = n.as_f64().unwrap_or(0.0);
+                let held = if x.is_finite() {
+                    x.clamp(-1e9, 1e9)
+                } else {
+                    0.0
+                };
+                if held != x {
+                    *v = serde_json::json!(held);
+                    return true;
+                }
+                false
+            }
+            serde_json::Value::Array(a) => a.iter_mut().fold(false, |m, x| walk(x) | m),
+            serde_json::Value::Object(o) => o.values_mut().fold(false, |m, x| walk(x) | m),
+            _ => false,
+        }
+    }
+    let mut v = serde_json::to_value(filter).ok()?;
+    if !walk(&mut v) {
+        return None;
+    }
+    serde_json::from_value(v).ok()
 }
 
 impl Document {
@@ -1073,6 +1118,44 @@ impl Document {
         let before = self.regions.len();
         self.regions.retain(|r| r.mask.within_reason());
         held += before - self.regions.len();
+        // And the places comps keep, the guides and the lengths filters
+        // reach and centres they turn round, which go with the page as
+        // the layers do: one 3e38 there opened, the page scaled twice
+        // carried it to infinity, and the file saved then would not open.
+        let near = |v: &mut f32, plain: f32| -> bool {
+            let was = *v;
+            *v = if v.is_finite() {
+                v.clamp(-1e9, 1e9)
+            } else {
+                plain
+            };
+            *v != was
+        };
+        for comp in &mut self.comps {
+            for kept in &mut comp.layers {
+                let t = &mut kept.transform;
+                let mut moved = false;
+                for (v, plain) in [&mut t.a, &mut t.b, &mut t.c, &mut t.d, &mut t.e, &mut t.f]
+                    .into_iter()
+                    .zip([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                {
+                    moved |= near(v, plain);
+                }
+                held += moved as usize;
+            }
+        }
+        for guide in &mut self.guides {
+            let (Guide::Vertical(v) | Guide::Horizontal(v)) = guide;
+            held += near(v, 0.0) as usize;
+        }
+        for node in self.nodes.values_mut() {
+            if let NodeKind::Filter(filter) = &mut node.kind {
+                if let Some(within) = numbers_held(filter) {
+                    *filter = within;
+                    held += 1;
+                }
+            }
+        }
         // The page has no place of its own (`PageHasNoPlace`): one a file
         // gives it is let go of.
         if let Some(root) = self.nodes.get_mut(&self.root) {
@@ -1664,12 +1747,6 @@ impl Document {
         }
     }
 
-    /// Whether any layer can reach itself through what it holds and what
-    /// it is a copy of.
-    fn instance_cycle(&self) -> bool {
-        self.instance_cycle_from(self.root)
-    }
-
     /// The same question asked from one layer rather than from the root:
     /// is any layer reachable from `from`, by holding it or by copying
     /// it, on a cycle?
@@ -1679,6 +1756,12 @@ impl Document {
     /// and it is asked after every command that could nest anything. It
     /// does not need to be: see the note at the call.
     fn instance_cycle_from(&self, from: NodeId) -> bool {
+        self.instance_cycle_among(&[from])
+    }
+
+    /// Whether any layer reachable from any of `from` is on a cycle, with
+    /// one walk's worth of marks shared between them.
+    fn instance_cycle_among(&self, from: &[NodeId]) -> bool {
         fn walk(doc: &Document, id: NodeId, state: &mut HashMap<NodeId, u8>) -> bool {
             match state.get(&id) {
                 // Already on the way down: this is the cycle.
@@ -1705,7 +1788,7 @@ impl Document {
             false
         }
         let mut state = HashMap::new();
-        walk(self, from, &mut state)
+        from.iter().any(|&id| walk(self, id, &mut state))
     }
 
     fn apply_inner(&mut self, cmd: Command) -> Result<Command, DocError> {
@@ -2480,7 +2563,12 @@ impl Document {
         if self.depth() > MAX_DEPTH {
             return Err(DocError::TooDeep { limit: MAX_DEPTH });
         }
-        if self.instance_cycle() {
+        // From every layer a file holds, not the page alone: two copies of
+        // each other held by nothing opened without a word, and Export ›
+        // PSD, which reads every layer's box, went round them until the
+        // engine stopped.
+        let all: Vec<NodeId> = self.nodes.keys().copied().collect();
+        if self.instance_cycle_among(&all) {
             return Err(DocError::InstanceCycle);
         }
         // And what drawing it would take, following copies to what they
@@ -3168,6 +3256,163 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guide, a comp's place and a filter's length a file puts at 3e38
+    /// are held in reason on opening, as layers' places are: kept, the
+    /// page scaled twice carried them to infinity and the file saved then
+    /// would not open.
+    #[test]
+    fn guides_comps_and_filters_are_held_in_reason() {
+        let mut doc = Document::new(64, 48, chitrakar_color::ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::filter("blur", Filter::GaussianBlur { sigma: 3e38 })),
+        })
+        .unwrap();
+        let blur = doc.children_of(root).unwrap()[0];
+        doc.guides = vec![Guide::Vertical(3e38), Guide::Horizontal(4.0)];
+        let mut far = Transform::translation(3e38, 0.0);
+        far.d = 2.0;
+        doc.comps = vec![LayerComp {
+            name: "far".into(),
+            layers: vec![CompLayer {
+                id: blur,
+                visible: true,
+                opacity: 1.0,
+                transform: far,
+            }],
+        }];
+        assert!(doc.hold_places_in_reason() >= 3);
+        assert_eq!(
+            doc.guides,
+            vec![Guide::Vertical(1e9), Guide::Horizontal(4.0)]
+        );
+        assert_eq!(doc.comps[0].layers[0].transform.e, 1e9);
+        assert_eq!(doc.comps[0].layers[0].transform.d, 2.0);
+        let NodeKind::Filter(Filter::GaussianBlur { sigma }) = doc.node(blur).unwrap().kind else {
+            panic!("a blur")
+        };
+        assert_eq!(sigma, 1e9);
+        // And held, nothing more to hold.
+        assert_eq!(doc.hold_places_in_reason(), 0);
+    }
+
+    /// Two copies of each other held by nothing are a cycle as much as
+    /// two on the page: let in, Export › PSD went round them until the
+    /// engine stopped.
+    #[test]
+    fn copies_of_each_other_off_the_page_are_refused() {
+        let mut doc = Document::new(64, 48, chitrakar_color::ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::vector(
+                "box",
+                VectorShape::Rect {
+                    width: 20.0,
+                    height: 20.0,
+                    radius: 0.0,
+                },
+            )),
+        })
+        .unwrap();
+        let mut json: serde_json::Value = serde_json::to_value(&doc).unwrap();
+        let copy = |name: &str, of: u64| {
+            let mut n = serde_json::to_value(Node::instance(name, NodeId(of))).unwrap();
+            n["name"] = name.into();
+            n
+        };
+        json["nodes"]["50"] = copy("a", 51);
+        json["nodes"]["51"] = copy("b", 50);
+        json["next_id"] = 52.into();
+        let opened: Document = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            opened.check_structure(),
+            Err(DocError::InstanceCycle)
+        ));
+    }
+
+    /// A look carried out of a stretched or slanted group and back is
+    /// the look it was: the border went by the larger side's scale both
+    /// ways, which is not one there and back, and grew four times each
+    /// time a style was kept and given again in a group four by one.
+    #[test]
+    fn a_look_carried_out_and_back_is_the_same() {
+        let look = Look {
+            fill: None,
+            stroke: Some(Stroke {
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 1.0,
+                widths: Vec::new(),
+                dash: vec![4.0, 2.0],
+                dash_offset: 0.0,
+                cap: Default::default(),
+                join: Default::default(),
+                align: None,
+                start_marker: Marker::None,
+                end_marker: Marker::None,
+            }),
+            gradient: None,
+            effects: vec![Effect::DropShadow {
+                dx: 2.0,
+                dy: 3.0,
+                blur: 1.0,
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 0.5,
+                spread: 0.0,
+            }],
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            text: None,
+            page: true,
+        };
+        for space in [
+            Transform {
+                a: 4.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 10.0,
+                f: 0.0,
+            },
+            Transform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.7,
+                d: 1.0,
+                e: 0.0,
+                f: 0.0,
+            },
+        ] {
+            let there = look.carried(space, Transform::default());
+            let back = there.carried(Transform::default(), space);
+            let (w0, w1) = (look.stroke.as_ref().unwrap(), back.stroke.as_ref().unwrap());
+            assert!(
+                (w0.width - w1.width).abs() < 1e-4,
+                "{} back as {}",
+                w0.width,
+                w1.width
+            );
+            assert!(w0
+                .dash
+                .iter()
+                .zip(&w1.dash)
+                .all(|(a, b)| (a - b).abs() < 1e-4));
+        }
+    }
 
     /// A look given to a block takes its superscripts with its size: a
     /// look twice as big made them a third of the text.
