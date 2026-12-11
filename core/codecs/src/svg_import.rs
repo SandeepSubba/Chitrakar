@@ -1038,18 +1038,60 @@ fn families_asked(data: &[u8]) -> std::collections::HashSet<String> {
             Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
             _ => rest.split([';', '"', '\'', '}', '>']).next().unwrap_or(""),
         };
-        for name in entities_read(value).split(',') {
-            let name = name.trim();
-            let bare = name
-                .strip_prefix('"')
-                .and_then(|n| n.strip_suffix('"'))
-                .or_else(|| name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')))
-                .unwrap_or(name);
-            out.insert(bare.to_string());
-            out.insert(bare.replace("\\\"", "\"").replace("\\\\", "\\"));
+        asked_in(&entities_read(value), &mut out);
+    }
+    // And the `font` shorthand, whose families follow its size: a span
+    // styled `font: 40px 'Hebrew Y'` asked for nothing by the reading
+    // above, and its line fell back whole again.
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("font") {
+        let at = from + found;
+        from = at + 4;
+        let rest = lower[from..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        // To the end of the property, or of the attribute it is written in
+        // (a quote written raw there is the attribute's own: one inside
+        // the value would be written as an entity).
+        let value = entities_read(rest.split([';', '}', '>', '"']).next().unwrap_or(""));
+        let value = value.trim();
+        // The families: what follows the first word that is a size.
+        let mut words = value.split_whitespace();
+        let mut families = None;
+        let mut taken = 0;
+        for w in words.by_ref() {
+            taken += 1;
+            if w.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                families = Some(());
+                break;
+            }
+        }
+        if families.is_some() {
+            let list = value
+                .split_whitespace()
+                .skip(taken)
+                .collect::<Vec<_>>()
+                .join(" ");
+            asked_in(&list, &mut out);
         }
     }
     out
+}
+
+/// The names in a family list, quoted or bare, into `out`: each as it is
+/// written and unescaped.
+fn asked_in(list: &str, out: &mut std::collections::HashSet<String>) {
+    for name in list.split(',') {
+        let name = name.trim();
+        let bare = name
+            .strip_prefix('"')
+            .and_then(|n| n.strip_suffix('"'))
+            .or_else(|| name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')))
+            .unwrap_or(name);
+        out.insert(bare.to_string());
+        out.insert(bare.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
 }
 
 /// The entities a style sheet in an SVG may be written with, read.
@@ -1085,6 +1127,11 @@ fn unquoted(css: &str) -> String {
 
 /// Base64 read back, ignoring the white space a long line is broken
 /// with; `None` for anything else that is not base64.
+#[cfg(test)]
+pub(crate) fn unbase64_for_tests(text: &str) -> Option<Vec<u8>> {
+    unbase64(text)
+}
+
 fn unbase64(text: &str) -> Option<Vec<u8>> {
     let value = |c: u8| -> Option<u32> {
         Some(match c {
@@ -6780,6 +6827,12 @@ mod tests {
             }
         };
         let alone = first("Wave");
+        // Asked for by the shorthand as well as by the property.
+        let shorthand = first(r#"Wave <tspan style="font: 40px 'Sans Y'">שלום</tspan>"#);
+        assert_eq!(
+            alone, shorthand,
+            "the W is the serif's W beside a shorthand"
+        );
         let beside = first(r#"Wave <tspan font-family="Sans Y">שלום</tspan>"#);
         assert_eq!(alone.len(), beside.len(), "the W is the serif's W");
         assert!(

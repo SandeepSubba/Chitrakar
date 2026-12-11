@@ -1512,6 +1512,11 @@ impl WasmSession {
             .unwrap_or_default()
     }
 
+    /// Whether a layer reaches the whole page (`Session::reaches_page`).
+    pub fn reaches_page(&self, id: f64) -> bool {
+        self.inner.reaches_page(NodeId(id as u64))
+    }
+
     /// Where the history stands (`Session::history_mark`): what a save
     /// is remembered against.
     pub fn history_mark(&self) -> f64 {

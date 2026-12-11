@@ -504,6 +504,41 @@ pub struct Look {
     pub text: Option<TextLook>,
 }
 
+impl Look {
+    /// The look as it is seen from the space `to` rather than `from` (each
+    /// a space's place on the page): its effects, which are written in the
+    /// space a layer sits in, carried as a layer's are when it moves
+    /// between groups, and its border's lengths grown or shrunk with them.
+    /// A look is kept in the page's terms, so one taken inside a group
+    /// grown four times gives a layer outside it the shadow it showed.
+    pub fn carried(&self, from: Transform, to: Transform) -> Look {
+        let Some(back) = to.inverted() else {
+            return self.clone();
+        };
+        let carry = back.compose(from);
+        if carry == Transform::default() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.effects = self
+            .effects
+            .iter()
+            .map(|e| e.carried_between(carry, from, to))
+            .collect();
+        let k = carry.max_scale();
+        if let Some(stroke) = &mut out.stroke {
+            if k.is_finite() && k > 0.0 {
+                stroke.width *= k;
+                for d in &mut stroke.dash {
+                    *d *= k;
+                }
+                stroke.dash_offset *= k;
+            }
+        }
+        out
+    }
+}
+
 /// How a block of text is set, without its words or where it stands
 /// (`Look::text`). What a style or a pasted look carries from one block
 /// of text to another: the block's own settings, not the styling of

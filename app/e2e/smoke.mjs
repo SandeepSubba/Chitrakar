@@ -12845,6 +12845,31 @@ assert(
       (await page.locator(".history li").count()) === featherSteps + 1,
     `Escape after Enter leaves the box at what was applied (${await soften.inputValue()})`,
   );
+  // Ctrl+Z with 12 typed and not entered drops the 12 and nothing else;
+  // Edit › Undo drops it and undoes the 10. The 12 was laid on as the
+  // box was left, after the Undo, and the menu's Undo undid the 12.
+  const done = () => page.locator(".history li:not(.history-start):not(.future)").count();
+  const doneAt = await done();
+  await soften.fill("12");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(200);
+  assert(
+    (await done()) === doneAt && (await soften.inputValue()) === "10",
+    `Ctrl+Z drops the 12 typed and undoes nothing (${doneAt} → ${await done()}, ${await soften.inputValue()})`,
+  );
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(200);
+  assert((await done()) === doneAt, "and leaving the box then lays nothing on");
+  await soften.fill("12");
+  await menuClick("Edit", "Undo");
+  await page.waitForTimeout(300);
+  assert(
+    (await done()) === doneAt - 1 && (await soften.inputValue()) !== "12",
+    `Edit › Undo drops the 12 and undoes the 10 (${doneAt} → ${await done()}, ${await soften.inputValue()})`,
+  );
+  await page.keyboard.press("Control+Shift+z");
+  await page.waitForTimeout(300);
+  assert((await done()) === doneAt && (await soften.inputValue()) === "10", "and Redo puts the 10 back");
   await page.waitForTimeout(400);
 
   await pickTool("Move");
@@ -21450,6 +21475,23 @@ assert(
       (await shell.locator(".panel ul li .layer-name", { hasText: "winter.png" }).count()) === 1,
     "a dropped picture is placed, under its own name",
   );
+  // Several damaged pictures dropped together are said once, as a drop on
+  // the page says them: each was a window of its own.
+  const cut = ["/home/ané/Posters/a.png", "/home/ané/Posters/b.png", "/home/ané/Posters/c.png"];
+  await shell.evaluate((paths) => {
+    const whole = window.__shell.fs.get("/home/ané/Posters/winter.png");
+    for (const p of paths) window.__shell.fs.set(p, whole.slice(0, 60));
+  }, cut);
+  const erredMany = shellErrors.length;
+  await drop([...cut, "/home/ané/Posters/winter.png"]);
+  await shell.waitForTimeout(1200);
+  const toldMany = shellErrors.splice(erredMany);
+  assert(
+    toldMany.length === 1 && /3 of the 4 files were not placed/.test(toldMany[0]),
+    `three damaged pictures dropped together are said once (${toldMany.length}: ${toldMany.join(" | ")})`,
+  );
+  await shell.keyboard.press("Control+z");
+  await shell.waitForTimeout(300);
   // A document dropped on the window opens with its file, so Save
   // writes back to where it came from.
   const autumn = "/home/ané/Drops/autumn.chitra";
@@ -24930,6 +24972,53 @@ assert(
   await p.keyboard.press("Control+Shift+z");
   await p.waitForTimeout(250);
   assert((await steps()) === before, "and Redo puts that step back");
+  // A press on a menu's title let go of away from it opens no menu: what
+  // was typed is taken as leaving the field takes it. It stayed put
+  // aside, the field showed the old number, and the next menu's Undo
+  // dropped it unseen.
+  await X.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("321");
+  const help = await p.locator('.menu-label:text-is("Help")').boundingBox();
+  await p.mouse.move(help.x + help.width / 2, help.y + help.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(help.x + help.width + 300, help.y + help.height / 2, { steps: 3 });
+  await p.mouse.up();
+  await p.waitForTimeout(300);
+  assert((await p.locator('[role="menu"]').count()) === 0, "a title pressed and let go of away opens no menu");
+  assert(
+    (await steps()) === before + 1 && (await X.inputValue()) === "321",
+    `and the 321 typed is taken there (${before} → ${await steps()}, X ${await X.inputValue()})`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  // Alt-dragging a square picked with the other and an exposure layer
+  // copies all three, as Duplicate does, and the copies stay picked.
+  // Copied from the boxed layers alone, the exposure was left behind.
+  await p.selectOption('[aria-label="Add adjustment layer"]', "exposure");
+  await p.waitForTimeout(300);
+  const rowNames = p.locator(".panel ul li .layer-name");
+  const rowsBefore = await rowNames.count();
+  await rowNames.first().click();
+  for (let i = 1; i < rowsBefore; i++) await rowNames.nth(i).click({ modifiers: ["Shift"] });
+  await p.waitForTimeout(200);
+  const pickedRows = () => p.locator(".panel ul li.selected, .panel ul li.multi").count();
+  assert((await pickedRows()) === rowsBefore, `all ${rowsBefore} layers picked (${await pickedRows()})`);
+  await p.mouse.move(r.x + 50, r.y + 45);
+  await p.keyboard.down("Alt");
+  await p.mouse.down();
+  await p.mouse.move(r.x + 90, r.y + 45, { steps: 5 });
+  await p.mouse.up();
+  await p.keyboard.up("Alt");
+  await p.waitForTimeout(300);
+  assert(
+    (await rowNames.count()) === rowsBefore * 2 && (await pickedRows()) === rowsBefore,
+    `Alt-drag copies the exposure with the squares (${rowsBefore} → ${await rowNames.count()} rows, ${await pickedRows()} picked)`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(300);
+  assert((await rowNames.count()) === rowsBefore - 1, "and two undos take the copies and the exposure away");
   // Space pans after Preferences was opened by its chord over a clicked tool.
   await p.keyboard.press("v");
   await p.locator('.toolbar button[aria-label="Move"], .tool-group > button[aria-label="Move"]').first().click();

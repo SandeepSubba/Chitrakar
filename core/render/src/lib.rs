@@ -2107,6 +2107,89 @@ impl Cover {
             y1: self.origin.1 + self.height,
         }
     }
+
+    /// The cut over a `width` × `height` surface standing at `at`, read
+    /// in that surface's own pixels.
+    fn seen_from(&self, at: (u32, u32), width: u32, height: u32) -> Cover {
+        let mut alpha = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                alpha.push(self.alpha_at(x + at.0, y + at.1));
+            }
+        }
+        Cover {
+            alpha,
+            origin: (0, 0),
+            width,
+            height,
+            base: self.base,
+        }
+    }
+}
+
+/// A blended layer with the effects that belong on top of it (an inner
+/// shadow, a bevel) drawn onto it plainly, so the layer's blend meets the
+/// page once, lit, as Photoshop lights a layer before blending it and as
+/// our own SVG and PSD draw it. Stamped onto the page with the layer's
+/// blend, a white highlight multiplied, or a black shade screened, onto a
+/// layer already blended did nothing: a Multiply layer's bevel and a
+/// Screen layer's inner shadow were not on the page at all. `None` where
+/// the layer is plain or wears nothing over it, drawn as before.
+#[allow(clippy::too_many_arguments)]
+fn lit_apart(
+    layer: &Surface,
+    origin: (u32, u32),
+    doc: &Document,
+    node: &chitrakar_doc::Node,
+    parent: Transform,
+    layer_clip: ClipRect,
+    clip: ClipRect,
+    held: Option<&Cover>,
+) -> Option<Surface> {
+    if node.blend == BlendMode::Normal || !node.effects.iter().any(|e| e.over()) {
+        return None;
+    }
+    let (w, h) = (layer.width, layer.height);
+    // The page's pixels read in the layer's own, which stands at `origin`.
+    let here = |c: ClipRect| {
+        ClipRect {
+            x0: c.x0.saturating_sub(origin.0),
+            y0: c.y0.saturating_sub(origin.1),
+            x1: c.x1.saturating_sub(origin.0),
+            y1: c.y1.saturating_sub(origin.1),
+        }
+        .intersect(ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        })
+    };
+    let shifted;
+    let held = match held {
+        Some(c) if origin != (0, 0) => {
+            shifted = c.seen_from(origin, w, h);
+            Some(&shifted)
+        }
+        other => other,
+    };
+    let mut lit = layer.clone();
+    for effect in node.effects.iter().filter(|e| e.over()) {
+        draw_effect(
+            &mut lit,
+            layer,
+            (0, 0),
+            doc,
+            effect,
+            parent,
+            here(layer_clip),
+            here(clip),
+            BlendMode::Normal,
+            node.opacity,
+            held,
+        );
+    }
+    Some(lit)
 }
 
 /// Draw one layer where its parent puts it: its own picture, its effects
@@ -2943,6 +3026,10 @@ fn lay_clone(
             node.opacity,
             cover,
         );
+    }
+    if let Some(lit) = lit_apart(&laid, (0, 0), doc, node, parent, region, clip, cover) {
+        composite_from(dst, &lit, (0, 0), 1.0, blend, clip.intersect(region));
+        return laid;
     }
     composite_from(dst, &laid, (0, 0), 1.0, blend, clip.intersect(region));
     for effect in node.effects.iter().filter(|e| e.over()) {
@@ -3967,6 +4054,18 @@ fn draw_effected(
         // opacity at all took a clone's whole lift away.
         if cover.is_none() && frame_in_place(doc, child, parent)? {
             render_child(doc, child, dst, clip, parent, node.blend, bare)?;
+        } else if let Some(lit) =
+            lit_apart(&layer, origin, doc, node, parent, layer_clip, clip, cover)
+        {
+            composite_from(
+                dst,
+                &lit,
+                origin,
+                1.0,
+                node.blend,
+                clip.intersect(layer_clip),
+            );
+            return Ok(taken);
         } else {
             composite_from(
                 dst,
@@ -12954,7 +13053,15 @@ pub fn text_raster(spec: &chitrakar_doc::TextSpec, t: Transform) -> (text::TextR
 fn text_raster_scale(spec: &chitrakar_doc::TextSpec, t: Transform) -> f32 {
     let [bx0, by0, bx1, by1] = text::bounds(spec);
     let natural = (bx1 - bx0, by1 - by0);
-    let ceiling = (8192.0 / natural.0.max(natural.1).max(1.0)).min(64.0);
+    // As many pixels as a raster eight thousand on a side, in whatever
+    // shape the block is, and no side past sixty-five thousand: a long
+    // line held to eight thousand along its length was drawn small and
+    // stretched, blurred at a page's own size and in a 1× export, and a
+    // hundred thousand letters on one line were not drawn at all.
+    let area = (natural.0.max(1.0) * natural.1.max(1.0)).max(1.0);
+    let ceiling = (8192.0 / area.sqrt())
+        .min(65536.0 / natural.0.max(natural.1).max(1.0))
+        .min(64.0);
     // The ceiling has the last word, over the floor too: a block whose
     // own size is past anything a page holds — letters a billion pixels
     // tall, or set a billion apart, which a file can say — was floored
@@ -32324,6 +32431,127 @@ mod tests {
                 opacity: 1.0,
             }]);
             assert_eq!(none.pixels, plain.pixels);
+        }
+    }
+
+    /// A long line of type is drawn at the size it is seen at: held to
+    /// eight thousand pixels along its length, two thousand letters at 48
+    /// were drawn at a fifth of their size and stretched, a smear in a 1×
+    /// export.
+    #[test]
+    fn a_long_line_is_drawn_at_the_size_it_is_seen_at() {
+        let spec = chitrakar_doc::TextSpec::new(
+            "word ".repeat(400),
+            48.0,
+            AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        let [x0, _, x1, _] = text::bounds(&spec);
+        assert!(x1 - x0 > 30000.0, "a long line: {}", x1 - x0);
+        assert_eq!(text_raster_scale(&spec, Transform::default()), 1.0);
+        // A hundred thousand letters still come to something drawn.
+        let longer = chitrakar_doc::TextSpec::new("word ".repeat(20000), 48.0, spec.fill.clone());
+        let k = text_raster_scale(&longer, Transform::default());
+        assert!(k > 0.0, "{k}");
+    }
+
+    /// A blended layer is lit before it is blended: its bevel and its
+    /// inner shadow are on the layer, and the layer, lit, meets the page
+    /// with its blend — as Photoshop does, and our SVG and PSD. Stamped
+    /// onto the page with the layer's blend, a Multiply layer's white
+    /// highlight and a Screen layer's black shade did nothing at all.
+    #[test]
+    fn a_blended_layer_is_lit_before_it_is_blended() {
+        const WHITE: AuthoredColor = AuthoredColor::Srgb {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let bevel = chitrakar_doc::Effect::Bevel {
+            size: 4.0,
+            depth: 1.0,
+            lx: -1.0,
+            ly: -1.0,
+            altitude: 30.0,
+            highlight: WHITE,
+            shadow: BLACK,
+            opacity: 1.0,
+        };
+        let inner = chitrakar_doc::Effect::InnerShadow {
+            dx: 2.0,
+            dy: 2.0,
+            blur: 2.0,
+            color: BLACK,
+            opacity: 1.0,
+            spread: 0.0,
+        };
+        // The square alone on nothing, and on a grey page with a blend.
+        let draw =
+            |effects: Vec<chitrakar_doc::Effect>, under: Option<BlendMode>, clipped: bool| {
+                let mut doc = Document::new(64, 64, ColorMode::Rgb);
+                let root = doc.root();
+                if under.is_some() {
+                    let grey = AuthoredColor::Srgb {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 0.5,
+                        a: 1.0,
+                    };
+                    doc.apply(Command::AddNode {
+                        parent: root,
+                        index: 0,
+                        node: filled_rect("grey", 64.0, 64.0, grey),
+                    })
+                    .unwrap();
+                }
+                let at = doc.children_of(root).unwrap().len();
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index: at,
+                    node: filled_rect("r", 20.0, 20.0, RED),
+                })
+                .unwrap();
+                let id = doc.children_of(root).unwrap()[at];
+                doc.apply(Command::SetTransform {
+                    id,
+                    transform: Transform::translation(20.0, 20.0),
+                })
+                .unwrap();
+                doc.apply(Command::SetEffects { id, effects }).unwrap();
+                if let Some(blend) = under {
+                    doc.apply(Command::SetBlendMode { id, blend }).unwrap();
+                }
+                if clipped {
+                    doc.apply(Command::SetClipped { id, clipped: true })
+                        .unwrap();
+                }
+                render(&doc).unwrap()
+            };
+        // Lit, the highlight lightens a Multiply layer; shaded, the shade
+        // darkens a Screen one — clipped to the page's grey or not.
+        for (effect, blend, x, y, lighter) in [
+            (bevel.clone(), BlendMode::Multiply, 21, 30, true),
+            (bevel.clone(), BlendMode::Screen, 38, 30, false),
+            (inner.clone(), BlendMode::Screen, 21, 21, false),
+        ] {
+            let plain = draw(vec![], Some(blend), false).get(x, y);
+            let shown = |p: LinearRgba| p.r + p.g + p.b;
+            let got = draw(vec![effect.clone()], Some(blend), false).get(x, y);
+            let by = shown(got) - shown(plain);
+            assert!(
+                if lighter { by > 0.05 } else { by < -0.05 },
+                "{blend:?}: the effect shows at ({x},{y}): {got:?} against {plain:?}"
+            );
+            let held = draw(vec![effect.clone()], Some(blend), true).get(x, y);
+            assert!(
+                (shown(held) - shown(got)).abs() < 1e-4,
+                "{blend:?}: clipped to the grey, the same: {held:?} against {got:?}"
+            );
         }
     }
 

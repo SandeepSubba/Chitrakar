@@ -2201,7 +2201,7 @@ fn paint_attrs(
     if let Some(g) = gradient {
         if !g.stops().is_empty() {
             let name = fresh_def_id(defs, &format!("chitrakar-grad-{}", id.0));
-            write_gradient_def(doc, g, &name, defs);
+            write_gradient_def(doc, g, &name, defs, id);
             let _ = write!(s, r##" fill="url(#{name})""##);
             alpha(&mut s, "fill", fade);
             if let Some(stroke) = stroke {
@@ -2451,15 +2451,34 @@ fn marker_path(marker: chitrakar_doc::Marker, at_start: bool) -> Option<String> 
     })
 }
 
-fn write_gradient_def(doc: &Document, g: &Gradient, name: &str, defs: &mut String) {
+fn write_gradient_def(doc: &Document, g: &Gradient, name: &str, defs: &mut String, id: NodeId) {
     // SVG has no conic gradient. In the box's own units a conic one is
     // the same picture stretched to any box, so the shape keeps its
     // outline and is filled by a pattern of that one picture, laid over
-    // its bounding box.
+    // its bounding box — drawn at the size the shape is on the page, so
+    // its edges are as sharp as the page's. At one size for every shape,
+    // 512, a pie 1500 across had stairs three pixels long at each slice's
+    // edge, and at 3000 a seam ten pixels wide.
     if let Gradient::Conic { .. } = g {
-        const SIDE: u32 = 512;
-        let rgba = chitrakar_render::gradient_rgba8(doc, g, SIDE, SIDE);
-        if let Ok(png) = crate::encode_png(SIDE, SIDE, &rgba) {
+        let (w, h) = match (
+            chitrakar_render::local_bounds_of(doc, id),
+            chitrakar_render::world_transform(doc, id),
+        ) {
+            (Ok(Some([x0, y0, x1, y1])), Ok(t)) => {
+                let k = t.max_scale();
+                ((x1 - x0).abs() * k, (y1 - y0).abs() * k)
+            }
+            _ => (512.0, 512.0),
+        };
+        // No side past four thousand, and no more than sixteen million
+        // pixels in all, which a file carries as a picture.
+        let side = |v: f32| (v.ceil() as u32).clamp(16, 4096);
+        let (mut w, mut h) = (side(w), side(h));
+        while (w as u64) * (h as u64) > 16_000_000 {
+            (w, h) = ((w / 2).max(16), (h / 2).max(16));
+        }
+        let rgba = chitrakar_render::gradient_rgba8(doc, g, w, h);
+        if let Ok(png) = crate::encode_png(w, h, &rgba) {
             let _ = writeln!(
                 defs,
                 r#"    <pattern id="{name}" patternContentUnits="objectBoundingBox" width="1" height="1"><image width="1" height="1" preserveAspectRatio="none" href="data:image/png;base64,{}"/></pattern>"#,
@@ -6355,6 +6374,16 @@ mod tests {
             svg.contains("<pattern") && svg.contains("<ellipse"),
             "{svg}"
         );
+        // Drawn at the shape's own size, 60 by 40, not one size for all.
+        let data = svg
+            .split("base64,")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let png = crate::decode(&crate::svg_import::unbase64_for_tests(data).unwrap()).unwrap();
+        assert_eq!((png.width, png.height), (60, 40));
         let theirs = resvg_pixels(&doc);
         let ours = chitrakar_render::render(&doc).unwrap();
         let w = 80usize;

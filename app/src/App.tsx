@@ -1601,18 +1601,65 @@ const settlesOnLeave = new WeakSet<HTMLInputElement>();
  * (as the bar's Undo does) — it undid the typing it had just made a step,
  * and Redo lost what it was to redo. Undo and Redo drop it; any other
  * row, or the menu let go of, takes it as leaving the field does. */
-let menuTyped: { el: HTMLInputElement; typed: string } | null = null;
+let menuTyped: { el: HTMLInputElement; typed: string; was: string; own?: OwnTyping } | null = null;
+
+/** A box that keeps what is typed into it itself (in state, applied as
+ * the box is left) rather than as its starting value: what Undo, Redo
+ * and the menus ask of it — whether anything is typed, to drop it, to
+ * settle it. The bar's Selection feather is one: Ctrl+Z undid a region
+ * and the 12 typed was then laid on the one before, and Edit › Undo
+ * undid the 12 it had just made a step. */
+type OwnTyping = { typed: () => boolean; drop: () => void; settle: () => void };
+const holdsOwnTyping = new WeakMap<HTMLInputElement, OwnTyping>();
+/** Such a box whose typing a menu's press put aside: its leaving
+ * settles nothing until the menu says what becomes of it. */
+let ownTypingAside: HTMLInputElement | null = null;
 function putTypingAside(): void {
   const el = document.activeElement;
+  const own = el instanceof HTMLInputElement ? holdsOwnTyping.get(el) : undefined;
+  if (el instanceof HTMLInputElement && own?.typed()) {
+    const kept = { el, typed: "", was: "", own };
+    menuTyped = kept;
+    ownTypingAside = el;
+    window.addEventListener(
+      "pointerup",
+      () =>
+        setTimeout(() => {
+          if (menuTyped === kept && !document.querySelector('[role="menu"]')) takeTypingPutAside();
+        }, 0),
+      { once: true, capture: true },
+    );
+    return;
+  }
   if (el instanceof HTMLInputElement && settlesOnLeave.has(el) && el.value !== el.defaultValue) {
-    menuTyped = { el, typed: el.value };
+    const kept = { el, typed: el.value, was: el.defaultValue };
+    menuTyped = kept;
     el.value = el.defaultValue;
+    // A press on the bar that opens no menu (between its titles) is let
+    // go of with nothing chosen: what it put aside is taken there, or it
+    // stayed aside for the next menu's row to settle or drop.
+    window.addEventListener(
+      "pointerup",
+      () =>
+        setTimeout(() => {
+          if (menuTyped === kept && !document.querySelector('[role="menu"]')) takeTypingPutAside();
+        }, 0),
+      { once: true, capture: true },
+    );
   }
 }
 function takeTypingPutAside(row?: string): void {
   const kept = menuTyped;
   menuTyped = null;
-  if (!kept || row === "undo" || row === "redo" || !kept.el.isConnected) return;
+  if (kept?.own) {
+    ownTypingAside = null;
+    if (row === "undo" || row === "redo") kept.own.drop();
+    else kept.own.settle();
+    return;
+  }
+  // A field shown afresh for something else meanwhile (another layer
+  // picked) is not where the typing belongs.
+  if (!kept || row === "undo" || row === "redo" || !kept.el.isConnected || kept.el.defaultValue !== kept.was) return;
   kept.el.value = kept.typed;
   kept.el.focus();
   kept.el.blur();
@@ -1620,6 +1667,12 @@ function takeTypingPutAside(row?: string): void {
 
 /** Drops what was typed into such a field and not yet settled. */
 function dropUnsettled(el: Element | null): boolean {
+  const own = el instanceof HTMLInputElement ? holdsOwnTyping.get(el) : undefined;
+  if (own) {
+    if (!own.typed()) return false;
+    own.drop();
+    return true;
+  }
   if (!(el instanceof HTMLInputElement) || !settlesOnLeave.has(el)) return false;
   if (el.value === el.defaultValue) return false;
   el.value = el.defaultValue;
@@ -2478,6 +2531,8 @@ interface Region {
   w: number;
   h: number;
   points?: number[];
+  /** Drawn as an ellipse: the drag's own tool, not the one picked since. */
+  ellipse?: boolean;
 }
 
 /** What a select drag has picked out so far, or null while it is still
@@ -2529,6 +2584,7 @@ function regionOutline(drag: ToolDrag, square: boolean): Region | null {
     y: Math.min(y, y + hh),
     w: Math.abs(ww),
     h: Math.abs(hh),
+    ellipse: drag.tool === "Select ellipse",
   };
   return box.w < 0.5 || box.h < 0.5 ? null : box;
 }
@@ -4062,6 +4118,7 @@ export function App() {
    * box said when it was entered. */
   const featherTyped = useRef(false);
   const featherWasTyped = useRef(0);
+  const featherNow = useRef(0);
   /** The rings of a region of very many as one path, worked out once a
    * view rather than once a render. */
   // In the page's own pixels, once a region: the view moves it by a
@@ -8324,24 +8381,30 @@ export function App() {
       // grabbing anything else starts a fresh single selection.
       // A locked layer among them stays where it is; the target itself is
       // never locked, since the pick fell through anything that was.
-      let together =
-        selectionSet.length > 1 && selectionSet.includes(target)
-          ? movableSelection
-          : [target];
-      if (together.length === 1) setMultiSel([]);
+      const inPicked = selectionSet.length > 1 && selectionSet.includes(target);
+      let together = inPicked ? movableSelection : [target];
+      // Grabbed with an adjustment picked beside it, the shape is dragged
+      // alone and the adjustment stays picked with it.
+      if (!inPicked) setMultiSel([]);
       // Alt drags a copy and leaves the original where it was: the copies
       // are made where they stand, and the drag carries them off. Two
       // commands, folded into one step when the drag ends, so one Undo
       // takes the copy away rather than leaving it on the original.
       if (e.altKey) {
+        // Copied, an adjustment picked with them comes too, as Duplicate
+        // takes it; only the layers with a box are carried off. Copied
+        // from the boxed ones alone, the adjustment was left behind.
+        const copyOf = inPicked
+          ? withoutNested(selectionSet).filter((id) => !heldByLock(id))
+          : together;
         try {
           const copies = Array.from(
-            session.duplicate_nodes(new Float64Array(together), false),
+            session.duplicate_nodes(new Float64Array(copyOf), false),
           );
           drag.duplicated = true;
-          drag.copiedFrom = [target, ...together.filter((id) => id !== target)];
-          target = copies[Math.max(0, together.indexOf(target))];
-          together = copies;
+          drag.copiedFrom = [target, ...copyOf.filter((id) => id !== target)];
+          target = copies[Math.max(0, copyOf.indexOf(target))];
+          together = copies.length > 1 ? boxedOnly(copies) : copies;
           setMultiSel(copies.length > 1 ? copies : []);
           refresh(session);
         } catch (err) {
@@ -8812,7 +8875,10 @@ export function App() {
         // never mind, and shift wins outright because it is asking for
         // a square — one nudged onto a line would be neither square nor
         // on it.
-        if (drag.snapX && drag.snapY && !e.shiftKey) {
+        // Shift held to add, or with Alt to keep the overlap, is not
+        // asking for a square, and the corner catches lines as before.
+        const squaring = e.shiftKey && drag.combine !== "union" && drag.combine !== "intersect";
+        if (drag.snapX && drag.snapY && !squaring) {
           [x, y] = snapPoint(
             x,
             y,
@@ -11643,10 +11709,9 @@ export function App() {
    * layer picked with two shapes made their box the page, the handles
    * stood on its corners and a drag snapped back onto its edges. */
   const boxedOnly = (ids: NodeId[]): NodeId[] => {
-    const wide = (id: NodeId) => {
-      const k = layerAt(id)?.kind;
-      return k === "adjustment" || k === "filter";
-    };
+    // The engine's word, which also knows a live copy of one and a group
+    // holding one.
+    const wide = (id: NodeId) => session?.reaches_page(id) ?? false;
     return ids.every(wide) ? ids : ids.filter((id) => !wide(id));
   };
   const movableSelection = boxedOnly(withoutNested(selectionSet).filter((id) => !heldByLock(id)));
@@ -11873,7 +11938,8 @@ export function App() {
       alert("Repeat: the layers picked are in different groups — repeated layers have to share a group.");
       return;
     }
-    setRepeatFor([...selectionSet]);
+    // A layer picked with the group it is in is repeated with the group.
+    setRepeatFor(withoutNested(selectionSet));
   };
   const repeatAs = (step: RepeatStep) => {
     if (!session || !repeatFor) return;
@@ -15666,6 +15732,16 @@ export function App() {
     }
     const unread: string[] = [];
     const unopened: string[] = [];
+    // Several placed at once say what went wrong with them once, as a
+    // drop on the page does (`takeFiles`): six damaged pictures dropped
+    // on the shell's window were six windows to dismiss.
+    const placed = rest.filter(([, k]) => k && k !== "document");
+    const gathering = placed.length > 1 && !placed.some(([, k]) => k === "raw" || k === "pdf");
+    const gathered: string[] = [];
+    if (gathering) {
+      const start = () => gatherAlerts(gathered);
+      placing.current = placing.current.then(start, start);
+    }
     for (const [path, kind] of rest) {
       if (kind === "document") {
         unopened.push(baseName(path));
@@ -15682,6 +15758,18 @@ export function App() {
       } catch (err) {
         alert(`Could not place ${baseName(path)}: ${said(err)}`);
       }
+    }
+    if (gathering) {
+      placing.current = placing.current.then(
+        () => {
+          stopGathering(gathered);
+          if (gathered.length === 1) alert(gathered[0]);
+          else if (gathered.length > 1) alert(`${gathered.length} of the ${placed.length} files were not placed:\n\n${gathered.join("\n")}`);
+        },
+        () => {
+          stopGathering(gathered);
+        },
+      );
     }
     if (unread.length > 0)
       alert(
@@ -18176,10 +18264,26 @@ export function App() {
               // region nobody had touched.
               onValue={(v) => {
                 featherTyped.current = true;
+                featherNow.current = v;
                 setSelectionFeather(v);
               }}
-              onFocus={() => {
+              onFocus={(e) => {
                 featherWasTyped.current = selectionFeather;
+                // Undo and Redo drop what is typed here, and a menu puts it
+                // aside until it is chosen from (`holdsOwnTyping`).
+                holdsOwnTyping.set(e.currentTarget, {
+                  typed: () => featherTyped.current,
+                  drop: () => {
+                    featherTyped.current = false;
+                    setSelectionFeather(featherWasTyped.current);
+                  },
+                  settle: () => {
+                    if (!featherTyped.current) return;
+                    featherTyped.current = false;
+                    featherWasTyped.current = featherNow.current;
+                    if (session?.feather_selection(featherNow.current)) refresh(session);
+                  },
+                });
               }}
               onKeyDown={(e) => {
                 // Escape takes back what was typed rather than applying it.
@@ -18195,7 +18299,9 @@ export function App() {
                 featherWasTyped.current = selectionFeather;
                 if (session?.feather_selection(selectionFeather)) refresh(session);
               }}
-              onBlur={() => {
+              onBlur={(e) => {
+                // Put aside by a menu's press: the menu settles it.
+                if (ownTypingAside === e.currentTarget) return;
                 if (!featherTyped.current) return;
                 featherTyped.current = false;
                 featherWasTyped.current = selectionFeather;
@@ -19620,7 +19726,7 @@ export function App() {
                     return out.join(" ");
                   })()}
                 />
-              ) : SELECT_TOOLS.includes(tool as never) && tool === "Select ellipse" ? (
+              ) : regionDrag.ellipse ? (
                 <ellipse
                   cx={view.x + (regionDrag.x + regionDrag.w / 2) * view.zoom}
                   cy={view.y + (regionDrag.y + regionDrag.h / 2) * view.zoom}
@@ -25018,6 +25124,17 @@ function StopList({
     // canvas leaves the list out of order, and the widest gap and the
     // colour in it were read from the list as it stood.
     const sorted = [...stops].sort((p, q) => p.offset - q.offset);
+    // A gradient a file gave one stop, or none, has no gap to put one in:
+    // the new stop goes at the other end, in the colour there is (black,
+    // where there is none). Read as a gap, Add stop threw.
+    if (sorted.length < 2) {
+      const only = sorted[0];
+      const color = only?.color ?? authored("#000000");
+      const offset = only ? (only.offset < 0.5 ? 1 : 0) : 0;
+      const more = only ? [...sorted, { offset, color }] : [{ offset: 0, color }, { offset: 1, color }];
+      onChange(more.sort((p, q) => p.offset - q.offset), false);
+      return;
+    }
     let at = 0;
     for (let i = 1; i < sorted.length; i++) {
       if (

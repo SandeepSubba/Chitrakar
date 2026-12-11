@@ -7460,7 +7460,20 @@ impl Session {
                 .iter()
                 .position(|s| *s == id)
                 .unwrap_or(0);
-            let index = self.past_clip_run(parent, pos);
+            // A clipped layer copied with the layer it is clipped to goes
+            // where that layer's copy goes, above it, so it rides the copy:
+            // just above itself, it landed under the base's copy and rode
+            // the original twice.
+            let siblings = self.doc.children_of(parent)?;
+            let base = self.doc.node(id)?.clipped.then(|| {
+                siblings[..pos]
+                    .iter()
+                    .rposition(|s| self.doc.node(*s).is_ok_and(|n| !n.clipped))
+            });
+            let index = match base.flatten() {
+                Some(b) if ids.contains(&siblings[b]) => self.past_clip_run(parent, b),
+                _ => self.past_clip_run(parent, pos),
+            };
             slots.push((at, id, parent, index, pos));
         }
         // Topmost first: an insertion shifts everything above it, so the
@@ -7609,10 +7622,23 @@ impl Session {
         let step = |k: u32| back.compose(step(k)).compose(space);
         // Above the topmost picked and anything clipped to it: between a
         // base and what is clipped to it, the copies took the clip.
+        // Past the whole run the topmost picked layer stands in: past only
+        // itself, a clipped layer picked with its base had the copies laid
+        // under the rest of the run, which then rode the copy of the base.
         let mut index = siblings
             .iter()
             .position(|s| Some(s) == ordered.last())
-            .map_or(siblings.len(), |i| self.past_clip_run(parent, i));
+            .map_or(siblings.len(), |i| {
+                let mut at = i + 1;
+                while siblings
+                    .get(at)
+                    .and_then(|id| self.doc.node(*id).ok())
+                    .is_some_and(|n| n.clipped)
+                {
+                    at += 1;
+                }
+                at
+            });
         let mut next = self.doc.peek_next_id().0;
         let mut cmds = Vec::new();
         let mut made = Vec::with_capacity(copies as usize * ordered.len());
@@ -9003,7 +9029,7 @@ impl Session {
         if !(sx >= 0.0 && sy >= 0.0 && sx < w as f32 && sy < h as f32) {
             return Err(EngineError::BadCommand("that is not on the page".into()));
         }
-        let page = self.render()?;
+        let page = self.render_shown()?;
         let shown = Self::shown;
         let seed = shown(page.get(sx as u32, sy as u32));
         let near = |p: [f32; 4]| {
@@ -9879,7 +9905,7 @@ impl Session {
     ) -> Result<(), EngineError> {
         let (w, h) = (self.doc.meta.width, self.doc.meta.height);
         let inside = self.layer_inside(id)?;
-        let page = self.render()?;
+        let page = self.render_shown()?;
         let at = |x: u32, y: u32| (y * w + x) as usize;
 
         // The box the picture occupies, so nothing below walks the whole
@@ -10205,9 +10231,12 @@ impl Session {
         // numbers between cells rather than in blocks: the line then
         // falls where the numbers cross rather than on the grid the
         // judgement was made on.
+        // A pixel is read at its middle, as `pick_matte` reads one: read at
+        // its corner, the line fell half a pixel up and to the left of
+        // the subject's own, and a square lost its first column and row.
         let sample = |x: u32, y: u32| -> f32 {
-            let fx = (x - x0) as f32 / step as f32 - 0.5;
-            let fy = (y - y0) as f32 / step as f32 - 0.5;
+            let fx = ((x - x0) as f32 + 0.5) / step as f32 - 0.5;
+            let fy = ((y - y0) as f32 + 0.5) / step as f32 - 0.5;
             let (i0, j0) = (fx.floor(), fy.floor());
             let (tx, ty) = (fx - i0, fy - j0);
             let get = |i: f32, j: f32| -> f32 {
@@ -11468,7 +11497,11 @@ impl Session {
             opacity: node.opacity,
             blend: node.blend,
             text,
-        })
+        }
+        .carried(
+            chitrakar_render::ancestor_space(&self.doc, id),
+            Transform::default(),
+        ))
     }
 
     /// The looks kept by name, as JSON: an array of `{name, look}`.
@@ -11870,8 +11903,16 @@ impl Session {
         // nothing but a stroke still clears a fill, which is the answer
         // that was asked for.
         let paints = style.fill.is_some() || style.stroke.is_some() || style.gradient.is_some();
+        let page_terms = style;
         let mut cmds = Vec::new();
         for &id in ids {
+            // In the layer's own terms: a look is taken in the page's
+            // (`look_of`), and a shadow taken inside a group grown four
+            // times was given to a layer outside it a quarter as long.
+            let style = &page_terms.carried(
+                Transform::default(),
+                chitrakar_render::ancestor_space(&self.doc, id),
+            );
             let node = self.doc.node(id)?;
             match &node.kind {
                 chitrakar_doc::NodeKind::Vector { shape, .. } if paints => {
@@ -12004,9 +12045,13 @@ impl Session {
             let turned = space.b.abs() > 1e-6 || space.c.abs() > 1e-6;
             if turned && parents.iter().all(|p| *p == Some(parent)) {
                 let mut union = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                // Each layer's own box, not what its effects or a mitred
+                // border reach (a blurred one moved the pair 30 px along
+                // the group), and a group holding an adjustment by its
+                // other layers rather than left out.
                 for (id, _) in &boxes {
                     if let Ok(Bounds::Rect(x0, y0, x1, y1)) =
-                        chitrakar_render::bounds_in_parent_space(&self.doc, *id)
+                        chitrakar_render::occupied_bounds_in_parent_space(&self.doc, *id)
                     {
                         union = [
                             union[0].min(x0),
@@ -12226,7 +12271,9 @@ impl Session {
             .map_while(|s| self.doc.node(*s).ok().filter(|n| n.clipped))
             .next()
             .is_some();
-        if rides && children.len() > 1 {
+        // Not where the group is clipped itself: what rides above it rides
+        // the layer the group is clipped to, not the group.
+        if rides && children.len() > 1 && !self.doc.node(id)?.clipped {
             return Err(EngineError::BadCommand(
                 "a layer above is clipped to this group, and ungrouped it would be clipped to its top layer alone: unclip it first, or merge the group's layers".into(),
             ));
@@ -12844,6 +12891,33 @@ impl Session {
     /// interactive path is [`render_cached`](Self::render_cached)).
     pub fn render(&self) -> Result<Surface, EngineError> {
         Ok(chitrakar_render::render(&self.doc)?)
+    }
+
+    /// The page as the view shows it: one layer on its own, or the picture
+    /// before its adjustments, where the view shows that (`color_at`
+    /// reads the same). What the wand and Subject pick by: read off the
+    /// whole page, a layer shown alone had a hole where a hidden one
+    /// covered it, and Before picked by colours not on the screen.
+    fn render_shown(&self) -> Result<Surface, EngineError> {
+        if self.showing == chitrakar_render::Showing::Everything {
+            return self.render();
+        }
+        let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+        let mut surface = Surface::new(w, h);
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        chitrakar_render::render_showing_at(
+            &self.doc,
+            &mut surface,
+            clip,
+            Transform::default(),
+            self.showing,
+        )?;
+        Ok(surface)
     }
 
     /// Export a Photoshop file with layers, for somebody who works in
@@ -14905,13 +14979,18 @@ impl Session {
                 .min(side / h)
                 .min((chitrakar_doc::MAX_CANVAS_PIXELS as f32 / (w * h)).sqrt())
                 .min(1.0);
-            while shrink > 0.0
+            // A side never goes below a pixel: 40000 by 1, taken down,
+            // floored its short side to nothing, which no page fits however
+            // small, and this ran on for good with the tab frozen.
+            let mut tries = 0;
+            while tries < 4096
                 && !chitrakar_doc::canvas_fits(
-                    (w * shrink).floor() as u32,
-                    (h * shrink).floor() as u32,
+                    ((w * shrink).floor() as u32).max(1),
+                    ((h * shrink).floor() as u32).max(1),
                 )
             {
                 shrink *= 0.99;
+                tries += 1;
             }
             // Said to as many places as a share this small needs: a
             // drawing a billion across was "taken down to 0%".
@@ -14927,8 +15006,8 @@ impl Session {
         }
         let (width, height) = if shrink < 1.0 {
             (
-                (imported.width * shrink).floor() as u32,
-                (imported.height * shrink).floor() as u32,
+                ((imported.width * shrink).floor() as u32).max(1),
+                ((imported.height * shrink).floor() as u32).max(1),
             )
         } else {
             (width, height)
@@ -15398,13 +15477,18 @@ impl Session {
     /// an exposure layer counted as a box the page's size, and aligning
     /// the shapes' left edges sent them to the page's, a flip threw them
     /// across the page.
+    /// Whether a layer reaches the whole page (an adjustment, a filter, a
+    /// live copy of one, a group holding one): what has no box of its own
+    /// for alignment and the Move tool's handles to stand on.
+    pub fn reaches_page(&self, id: NodeId) -> bool {
+        matches!(
+            chitrakar_render::node_visual_bounds(&self.doc, id),
+            Ok(Bounds::Everything)
+        )
+    }
+
     fn boxed_only(&self, ids: &[NodeId]) -> Vec<NodeId> {
-        let wide = |id: &NodeId| {
-            matches!(
-                chitrakar_render::node_visual_bounds(&self.doc, *id),
-                Ok(Bounds::Everything)
-            )
-        };
+        let wide = |id: &NodeId| self.reaches_page(*id);
         if ids.iter().all(wide) {
             return ids.to_vec();
         }
@@ -15908,10 +15992,17 @@ impl Session {
         // reads names without case) set one's text in the other's letters.
         let held_names = chitrakar_render::text::font_names();
         let differs = |name: &str, bytes: &[u8]| {
-            (has_font(name) && font_bytes(name).is_some_and(|held| held != bytes))
-                || held_names
-                    .iter()
-                    .any(|k| k != name && k.to_lowercase() == name.to_lowercase())
+            let same_here = has_font(name) && font_bytes(name).is_some_and(|held| held == bytes);
+            // Held as these very bytes, it is the same face. Otherwise it
+            // differs if held at all, or if another case is: unless this
+            // very name was held with these very bytes, a file using both
+            // "Case Brand" and "case brand" had both renamed on every
+            // opening.
+            !same_here
+                && (has_font(name)
+                    || held_names
+                        .iter()
+                        .any(|k| k != name && k.to_lowercase() == name.to_lowercase()))
         };
         // The families the document names, longest first, so a face is
         // counted under the most particular family it belongs to ("Brand
@@ -19070,10 +19161,53 @@ mod tests {
         let (mut s, base, _) = setup();
         s.make_instance(base).unwrap();
         assert!(order(&s).starts_with("base bar^ "), "{}", order(&s));
+        // A base and two clipped to it, all copied: each copy rides the
+        // base's copy; and the base with only the first, repeated, leaves
+        // the second on the original.
+        let two = || {
+            let (mut s, base, bar) = setup();
+            let bar2 = add_rect(&mut s, "bar2", 200.0, 10.0);
+            s.apply(Command::SetClipped {
+                id: bar2,
+                clipped: true,
+            })
+            .unwrap();
+            (s, base, bar, bar2)
+        };
+        let (mut s, base, bar, bar2) = two();
+        s.duplicate_nodes(&[base, bar, bar2], false).unwrap();
+        assert_eq!(order(&s), "base bar^ bar2^ base copy bar copy^ bar2 copy^");
+        let (mut s, base, bar, _) = two();
+        s.repeat_nodes(&[base, bar], 1, 100.0, 0.0, 0.0, 1.0, [0.0, 0.0])
+            .unwrap();
+        assert!(order(&s).starts_with("base bar^ bar2^ "), "{}", order(&s));
     }
 
     /// A group a layer above is clipped to is not ungrouped into pieces:
     /// the clipped layer would be held to the top one alone.
+    #[test]
+    fn a_live_copy_of_an_adjustment_reaches_the_page() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 50.0, 50.0);
+        let root = s.document().root();
+        let lift = s.document().children_of(root).unwrap().len();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: lift,
+            node: Box::new(Node::adjustment(
+                "Brighter",
+                chitrakar_doc::Adjustment::Exposure { stops: 1.0 },
+            )),
+        })
+        .unwrap();
+        let adj = s.document().children_of(root).unwrap()[lift];
+        let copy = s.make_instance(adj).unwrap();
+        assert!(!s.reaches_page(a));
+        assert!(s.reaches_page(adj));
+        assert!(s.reaches_page(copy), "a live copy of an adjustment");
+        assert_eq!(s.boxed_only(&[a, copy]), vec![a]);
+    }
+
     #[test]
     fn a_group_clipped_to_is_not_ungrouped_into_pieces() {
         let mut s = Session::new(200, 200, ColorMode::Rgb);
@@ -19092,6 +19226,20 @@ mod tests {
         })
         .unwrap();
         assert!(s.ungroup_node(group).is_err());
+        // A group clipped itself: what rides above it rides its base, and
+        // it ungroups as before.
+        s.apply(Command::SetClipped {
+            id: group,
+            clipped: true,
+        })
+        .unwrap();
+        assert!(s.ungroup_node(group).is_ok(), "a clipped group ungroups");
+        s.undo().unwrap();
+        s.apply(Command::SetClipped {
+            id: group,
+            clipped: false,
+        })
+        .unwrap();
         s.apply(Command::SetClipped {
             id: bar,
             clipped: false,
@@ -19292,6 +19440,104 @@ mod tests {
         assert!(s.set_solo(Some(rect)));
         assert_eq!(s.color_at(10.0, 10.0).unwrap(), before);
         assert_eq!(s.color_at(150.0, 150.0).unwrap()[3], 0);
+    }
+
+    /// The wand picks by what the view shows, as the eyedropper reads:
+    /// a layer shown alone has no hole where a hidden one covers it.
+    #[test]
+    fn a_style_taken_inside_a_grown_group_is_the_look_it_showed() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let inside = add_rect(&mut s, "inside", 20.0, 20.0);
+        let outside = add_rect(&mut s, "outside", 20.0, 20.0);
+        let shadow = chitrakar_doc::Effect::DropShadow {
+            dx: 6.0,
+            dy: 6.0,
+            blur: 6.0,
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 0.5,
+            spread: 0.0,
+        };
+        s.apply(Command::SetEffects {
+            id: inside,
+            effects: vec![shadow],
+        })
+        .unwrap();
+        let group = s.group_nodes(&[inside], "grown").unwrap();
+        s.apply(Command::SetTransform {
+            id: group,
+            transform: Transform {
+                a: 4.0,
+                b: 0.0,
+                c: 0.0,
+                d: 4.0,
+                e: 0.0,
+                f: 0.0,
+            },
+        })
+        .unwrap();
+        let look = s.copy_style(inside).unwrap();
+        s.paste_style(&look, &[outside]).unwrap();
+        let Some(chitrakar_doc::Effect::DropShadow { dx, dy, blur, .. }) =
+            s.document().node(outside).unwrap().effects.first().cloned()
+        else {
+            panic!("a shadow")
+        };
+        assert!(
+            (dx - 24.0).abs() < 1e-3 && (dy - 24.0).abs() < 1e-3 && (blur - 24.0).abs() < 1e-3,
+            "the shadow the page showed: {dx} {dy} {blur}"
+        );
+        // And back inside, as it was.
+        let look = s.copy_style(outside).unwrap();
+        s.paste_style(&look, &[inside]).unwrap();
+        let Some(chitrakar_doc::Effect::DropShadow { dx, blur, .. }) =
+            s.document().node(inside).unwrap().effects.first().cloned()
+        else {
+            panic!("a shadow")
+        };
+        assert!(
+            (dx - 6.0).abs() < 1e-3 && (blur - 6.0).abs() < 1e-3,
+            "{dx} {blur}"
+        );
+    }
+
+    #[test]
+    fn the_wand_picks_by_what_the_view_shows() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let under = add_rect(&mut s, "under", 100.0, 80.0);
+        let over = add_rect(&mut s, "over", 20.0, 20.0);
+        let mut kind = s.document().node(over).unwrap().kind.clone();
+        if let NodeKind::Vector { fill, .. } = &mut kind {
+            *fill = Some(AuthoredColor::Srgb {
+                r: 0.0,
+                g: 1.0,
+                b: 0.0,
+                a: 1.0,
+            });
+        }
+        s.apply(Command::SetKind {
+            id: over,
+            kind: Box::new(kind),
+        })
+        .unwrap();
+        s.apply(Command::SetTransform {
+            id: over,
+            transform: Transform::translation(40.0, 30.0),
+        })
+        .unwrap();
+        s.pick_similar(10.0, 10.0, 0.05, true, "replace").unwrap();
+        assert!(!s.selection_covers(50.0, 40.0), "the green is not picked");
+        assert!(s.set_solo(Some(under)));
+        s.pick_similar(10.0, 10.0, 0.05, true, "replace").unwrap();
+        assert!(
+            s.selection_covers(50.0, 40.0),
+            "shown alone, the red is whole"
+        );
+        assert!(!s.selection_covers(150.0, 150.0));
     }
 
     /// A face added by hand under a name another face already has goes
@@ -33789,6 +34035,57 @@ mod tests {
 
     /// The subject pick: what the edges of a photograph do not explain.
     #[test]
+    fn the_subject_s_edge_is_where_the_subject_s_is() {
+        // A hard square on a plain ground, every pixel either: the line
+        // falls on its edge, not half a pixel up and to the left of it.
+        let (iw, ih) = (300u32, 200u32);
+        let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+        for y in 0..ih {
+            for x in 0..iw {
+                let inside = (100..200).contains(&x) && (60..140).contains(&y);
+                rgba.extend_from_slice(if inside {
+                    &[240, 140, 30, 255]
+                } else {
+                    &[40, 80, 200, 255]
+                });
+            }
+        }
+        let mut session = Session::new(iw, ih, ColorMode::Rgb);
+        let resource_id = session.doc.add_resource(iw, ih, rgba);
+        let root = session.doc.root();
+        let photo = session.doc.peek_next_id();
+        session
+            .apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::raster(
+                    "photo",
+                    chitrakar_doc::RasterRef {
+                        resource_id,
+                        width: iw,
+                        height: ih,
+                        corners: None,
+                        develop: None,
+                    },
+                )),
+            })
+            .unwrap();
+        session.pick_subject(photo, 0.5, 0.0, "replace").unwrap();
+        for (x, y, inside) in [
+            (100.5, 100.0, true),
+            (99.5, 100.0, false),
+            (199.5, 100.0, true),
+            (200.5, 100.0, false),
+            (150.0, 60.5, true),
+            (150.0, 59.5, false),
+            (150.0, 139.5, true),
+            (150.0, 140.5, false),
+        ] {
+            assert_eq!(session.selection_covers(x, y), inside, "at {x},{y}");
+        }
+    }
+
+    #[test]
     fn the_subject_is_what_the_frame_s_edge_does_not_explain() {
         // A photograph placed on a larger page, so that reading the
         // *page's* edge instead of the picture's would call the whole
@@ -38580,6 +38877,22 @@ mod tests {
             "{x0}..{x1}"
         );
         assert!(session.import_notes()[0].contains("larger than a page"));
+        // A hairline that long, or longer: its short side, taken down,
+        // came to nothing, which no page fits, and the open never ended.
+        for (w, h) in [(40000u32, 1u32), (300000, 1), (3000000, 20)] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#ff0000"/></svg>"##
+            );
+            let mut session = Session::new(1280, 720, ColorMode::Rgb);
+            session.place_svg(svg.as_bytes(), "rule.svg").unwrap();
+            let meta = &session.document().meta;
+            assert!(
+                chitrakar_doc::canvas_fits(meta.width, meta.height) && meta.height >= 1,
+                "{w} × {h} opened on {} × {}",
+                meta.width,
+                meta.height
+            );
+        }
     }
 
     /// A picture inside an SVG comes in with the shapes, in its place.
@@ -41303,6 +41616,38 @@ mod tests {
         assert!(!chitrakar_render::text::font_names()
             .iter()
             .any(|n| n == "case open brand"));
+        // A file using two faces held here under those very names, told
+        // apart only by case, opens as it is: both were renamed again on
+        // every opening.
+        Session::register_font("Reopen Brand", SERIF.to_vec()).unwrap();
+        Session::register_font("reopen brand", MONO.to_vec()).unwrap();
+        let mut doc = chitrakar_doc::Document::new(64, 64, ColorMode::Rgb);
+        let root = doc.root();
+        for (i, face) in ["Reopen Brand", "reopen brand"].iter().enumerate() {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: Box::new(text_in(face)),
+            })
+            .unwrap();
+        }
+        let bytes = chitrakar_codecs::save_chitra_with_fonts(
+            &doc,
+            &[("Reopen Brand", SERIF), ("reopen brand", MONO)],
+        )
+        .unwrap();
+        let session = Session::load(&bytes).unwrap();
+        assert_eq!(
+            session.fonts_used(),
+            ["Reopen Brand", "reopen brand"],
+            "{:?}",
+            session.import_notes()
+        );
+        assert!(
+            session.import_notes().is_empty(),
+            "{:?}",
+            session.import_notes()
+        );
     }
 
     /// A family whose name begins another's is not that one's cut: a file

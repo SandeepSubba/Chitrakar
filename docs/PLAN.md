@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-second: a blended layer's bevel and inner shadow lost,
+     a thin SVG freezing the tab, a long line of type blurred, Paste
+     style's shadows the wrong size from a grown group, the wand and
+     Subject reading what the view hid, Subject half a pixel off, the
+     feather box's typing around Undo, a conic gradient's SVG stairs.
      The ninety-first: an adjustment picked with shapes as a page-sized
      box, copies landing inside a clipping run, a flip in a turned frame,
      a crossing star refused with its copy, Edit › Undo undoing typing it
@@ -13280,6 +13285,62 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-second audit (December 2026).** Its check of round 91:
+  copies of a clip's base with what is clipped to it, and a repeat of
+  some of them, went in between (above the whole run); a clipped group
+  was refused Ungroup (ungroups); faces told apart only by case were
+  renamed on every opening (not where the name is held with the same
+  bytes); our SVG's `font:` shorthand was not read as asking for a face
+  (read); a flip in a turned frame measured padded boxes and left out
+  page-wide layers (what they draw); a menu title pressed and let go of
+  away left the typing put aside (taken there, and dropped where the
+  field was shown afresh); a live copy of an adjustment counted as a box
+  (the engine says what reaches the page, `reaches_page`); Alt-drag of
+  shapes with an adjustment left the adjustment behind (copied with
+  them); Repeat took a layer and the group it is in twice (once). Limits:
+  text of another element asking for a face a file carries may still
+  show boxes; Merge's words for a hidden rider that is itself picked; the
+  no-slot alert counts slots held by open tabs.
+  Its editing pass, gradients and effects: a blended layer's bevel, inner
+  shadow and inner glow were stamped with its blend onto the layer
+  already blended, so a Multiply layer's highlight and a Screen layer's
+  shade came to nothing on the page and in the PDF (lit onto the layer
+  before the blend, `lit_apart`, as Photoshop and our SVG and PSD do; the
+  PDF draws the two in a group the blend is laid by, and the GPU hands
+  such a page back to the reference for now); a conic gradient's SVG was
+  one 512-pixel picture stretched over any shape (drawn at the shape's
+  size). Limits: a knife or boolean through a conic gradient turns it
+  more than a little in a long piece; Fill type with several shapes
+  picked changes the panel's one; the angle reads 360 on a flipped,
+  turned layer set to 0.
+  Its files pass, clipboard and drops: an SVG thousands of times longer
+  than tall froze the tab opening on an empty page (a side never below a
+  pixel, and the search bounded); a long line of type was rasterized to
+  eight thousand pixels along its length and stretched, blurred in a 1×
+  export (by area); Paste style gave a shadow taken in a grown group a
+  quarter its length (a look is taken in the page's terms and given in
+  the layer's, `Look::carried`); the shell's drop of several damaged
+  files was a window each (gathered, as the page's). Add stop on a
+  gradient a file gave one stop threw (adds one at the other end).
+  Limits: Ctrl+V mid-drag splits the drag; a zip of photos is taken as a
+  document; a second paste lands on the first; some pastes and drops of
+  nothing placeable say nothing.
+  Its interface pass, selections: the wand and Subject read the whole
+  page while the view showed one layer, or the picture before its
+  adjustments (what the view shows, as the eyedropper); Subject's colour
+  pick read pixels at their corners, half a pixel up and left (at their
+  middles); the bar's Selection feather typed and not entered was laid on
+  after Ctrl+Z, and made a step Edit › Undo then undid (the box keeps its
+  own typing, which Undo, Redo and the menus ask of it,
+  `holdsOwnTyping`); Shift to add, or Shift+Alt to intersect, stopped a
+  marquee's corner catching lines (only squaring does); the outline drawn
+  while dragging followed the tool picked since (the drag's own). Limits:
+  a tool's key mid-drag changes the tool; the Grow box's empty and
+  out-of-range Enter; the tolerance boxes show whole numbers; Fill with a
+  region up fills from a press outside it; Stroke selection on a
+  feathered region is hard; Subject always replaces; ants of thousands of
+  rings have no white under them and slow a new marquee; the wash
+  re-encodes the page on every refresh.
   **A ninety-first audit (December 2026).** Its check of round 90: a
   star crossing itself, its exact copy and a third shape were refused,
   the pair's shortcut handing the star on as an answer traced (traced

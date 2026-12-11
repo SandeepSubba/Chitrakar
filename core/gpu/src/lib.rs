@@ -3433,6 +3433,14 @@ fn gathered(
         (None, Some(k)) if node.blend == BlendMode::Normal => k.blend,
         _ => node.blend,
     };
+    // A blended layer wearing an inner shadow or a bevel is lit before it
+    // is blended on the reference (`lit_apart`): the page goes back to it
+    // rather than stamp them with the blend, which cancelled them.
+    if (lay_blend != BlendMode::Normal || node.blend != BlendMode::Normal)
+        && effects_here.iter().any(|e| e.over())
+    {
+        return none!();
+    }
     // A layer with live effects goes onto a surface of its own — the
     // effects are built from its silhouette, so there has to be one —
     // and only where its silhouette is a plain question. Its own
@@ -8596,6 +8604,22 @@ mod tests {
     }
 
     /// How far apart two renders are, per channel, over the whole page.
+    /// Whether a page holds a blended layer wearing an inner shadow or a
+    /// bevel, or a blended copy of one wearing them: what the reference
+    /// lights before blending (`lit_apart`) and this backend hands back.
+    fn lit_apart_somewhere(doc: &Document) -> bool {
+        let over = |n: &Node| n.effects.iter().any(|e| e.over());
+        doc.nodes().any(|(_, n)| {
+            let original = match &n.kind {
+                NodeKind::Instance { of, .. } => doc.node(*of).ok(),
+                _ => None,
+            };
+            let blended = n.blend != BlendMode::Normal
+                || original.is_some_and(|o| o.blend != BlendMode::Normal);
+            blended && (over(n) || original.is_some_and(over))
+        })
+    }
+
     fn difference(a: &Surface, b: &Surface) -> (f64, f64) {
         assert_eq!((a.width, a.height), (b.width, b.height));
         let (mut total, mut worst) = (0.0f64, 0.0f64);
@@ -9467,6 +9491,10 @@ mod tests {
                         "a {what} frame by {blend:?}, ground {}",
                         if ground.is_some() { "yes" } else { "no" }
                     );
+                    if lit_apart_somewhere(&doc) {
+                        assert!(!GpuRenderer::can_render(&doc), "{said}: handed back");
+                        continue;
+                    }
                     assert!(GpuRenderer::can_render(&doc), "{said}: drawn");
                     let (mine, theirs) = (
                         gpu.render(&doc).unwrap(),
@@ -9626,6 +9654,10 @@ mod tests {
                         "{what} on a {dress} frame, ground {}",
                         if ground.is_some() { "yes" } else { "no" }
                     );
+                    if lit_apart_somewhere(&doc) {
+                        assert!(!GpuRenderer::can_render(&doc), "{said}: handed back");
+                        continue;
+                    }
                     assert!(GpuRenderer::can_render(&doc), "{said}: drawn");
                     let (mine, theirs) = (
                         gpu.render(&doc).unwrap(),
@@ -10153,6 +10185,10 @@ mod tests {
                 copy.effects = effects;
             }
             add(&mut doc, Box::new(copy), Transform::translation(30.0, 20.0));
+            if lit_apart_somewhere(&doc) {
+                assert!(!GpuRenderer::can_render(&doc), "{what}: handed back");
+                continue;
+            }
             assert!(GpuRenderer::can_render(&doc), "{what}: drawn");
             let (mine, theirs) = (
                 gpu.render(&doc).unwrap(),
@@ -10382,6 +10418,10 @@ mod tests {
             copy.opacity = opacity;
             copy.effects = copy_fx;
             add(&mut doc, Box::new(copy), Transform::translation(30.0, 20.0));
+            if lit_apart_somewhere(&doc) {
+                assert!(!GpuRenderer::can_render(&doc), "{what}: handed back");
+                continue;
+            }
             assert!(GpuRenderer::can_render(&doc), "{what}: drawn");
             let (mine, theirs) = (
                 gpu.render(&doc).unwrap(),
@@ -10566,6 +10606,10 @@ mod tests {
                 });
             }
             add(&mut doc, Box::new(copy), Transform::translation(32.0, 20.0));
+            if lit_apart_somewhere(&doc) {
+                assert!(!GpuRenderer::can_render(&doc), "{what}: handed back");
+                continue;
+            }
             assert!(GpuRenderer::can_render(&doc), "{what}: drawn");
             let (mine, theirs) = (
                 gpu.render(&doc).unwrap(),
@@ -11221,11 +11265,10 @@ mod tests {
                 );
             }
         }
-        // A blended layer's bevel, lit on the settling pass rather than
-        // at the stamp, which the blend has: the same reading, and the
-        // same page, as the reference's — and not the page with the
-        // bevel left off, which a settling pass that lit nothing would
-        // draw.
+        // A blended layer's bevel is lit onto the layer before the blend
+        // on the reference (`lit_apart`), which this backend does not do
+        // yet: the page is handed back rather than drawn with the bevel
+        // blended by itself, which cancelled it.
         for (blend, opacity) in [
             (BlendMode::Multiply, 1.0f32),
             (BlendMode::Screen, 0.7),
@@ -11239,20 +11282,8 @@ mod tests {
                 blend,
             );
             assert!(
-                GpuRenderer::can_render(&doc),
-                "a {blend:?} layer's bevel is drawn"
-            );
-            let mine = gpu.render(&doc).unwrap();
-            let (mean, worst) = difference(&mine, &chitrakar_render::render(&doc).unwrap());
-            assert!(
-                mean < 0.001 && worst < 0.025,
-                "{blend:?} at {opacity}: mean {mean:.5}, worst {worst:.4}"
-            );
-            let bare = page(opacity, vec![], Transform::default(), blend);
-            let (apart, _) = difference(&mine, &chitrakar_render::render(&bare).unwrap());
-            assert!(
-                apart > 0.002,
-                "{blend:?} at {opacity}: the bevel shows ({apart:.5} from none)"
+                !GpuRenderer::can_render(&doc),
+                "a {blend:?} layer's bevel is handed back"
             );
         }
     }
@@ -11579,6 +11610,13 @@ mod tests {
                 ),
             ] {
                 let doc = page(blend, effects);
+                if lit_apart_somewhere(&doc) {
+                    assert!(
+                        !GpuRenderer::can_render(&doc),
+                        "{name} under {blend:?} is handed back"
+                    );
+                    continue;
+                }
                 assert!(
                     GpuRenderer::can_render(&doc),
                     "{name} under {blend:?} is drawn rather than handed back"
@@ -16817,6 +16855,10 @@ mod tests {
             ),
         ] {
             let doc = page(effects, blend);
+            if lit_apart_somewhere(&doc) {
+                assert!(!GpuRenderer::can_render(&doc), "{name} is handed back");
+                continue;
+            }
             assert!(GpuRenderer::can_render(&doc), "{name} is drawn here");
             let drawn = gpu.render(&doc).unwrap();
             let reference = chitrakar_render::render(&doc).unwrap();
@@ -21171,6 +21213,10 @@ mod tests {
         }
         for seed in [830, 1115, 2924, 2956, 3186, 4204] {
             let doc = chitrakar_doc::fixture::page(seed);
+            if lit_apart_somewhere(&doc) {
+                assert!(!GpuRenderer::can_render(&doc), "page {seed} is handed back");
+                continue;
+            }
             assert!(GpuRenderer::can_render(&doc), "page {seed} is drawn");
             let mine = gpu.render(&doc).unwrap();
             let reference = chitrakar_render::render(&doc).unwrap();

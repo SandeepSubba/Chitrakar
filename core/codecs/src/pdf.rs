@@ -251,6 +251,7 @@ pub fn export_pdf_document_marked(doc: &Document, marks: PrintMarks) -> Result<V
         pictures: std::collections::HashMap::new(),
         forms: Vec::new(),
         plain: None,
+        lighting: None,
         shadings: Vec::new(),
         gstates: Vec::new(),
         content: String::new(),
@@ -441,6 +442,7 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         pictures: std::collections::HashMap::new(),
         forms: Vec::new(),
         plain: None,
+        lighting: None,
         shadings: Vec::new(),
         gstates: Vec::new(),
         content: String::new(),
@@ -673,6 +675,10 @@ struct Page {
     /// the engine takes it, before its own effects, which go down beside
     /// it on the page but are no part of what holds.
     plain: Option<NodeId>,
+    /// A blended layer being drawn plainly, lit, into the group its blend
+    /// is laid down by (`draw_node_held`): what goes under it is already
+    /// down outside.
+    lighting: Option<NodeId>,
     /// Gradients, as shadings the content paints with `sh`.
     shadings: Vec<(String, usize)>,
     gstates: Vec<(String, usize)>,
@@ -1559,7 +1565,44 @@ impl Page {
         let node = self.doc.node(id)?.clone();
         // Effects the engine draws under the layer go down first, as a
         // picture — PDF has no blur — and the layer stays live over them.
-        self.effect_image(id, false, node.blend)?;
+        if self.lighting != Some(id) {
+            self.effect_image(id, false, node.blend)?;
+        }
+        // A blended layer wearing an inner shadow or a bevel is lit before
+        // it is blended, as on the page (`lit_apart`): the layer and those
+        // drawn plainly in a group of their own, and the group blended.
+        // Each blended by itself, a Multiply layer's highlight and a
+        // Screen layer's shade came to nothing.
+        if node.blend != BlendMode::Normal
+            && self.plain != Some(id)
+            && self.lighting != Some(id)
+            && node.effects.iter().any(|e| e.over() && e.draws())
+        {
+            let outer = std::mem::take(&mut self.content);
+            let was = self.lighting.replace(id);
+            self.doc.apply(Command::SetBlendMode {
+                id,
+                blend: BlendMode::Normal,
+            })?;
+            let drawn = self.draw_node_held(id, hold);
+            self.doc.apply(Command::SetBlendMode {
+                id,
+                blend: node.blend,
+            })?;
+            self.lighting = was;
+            let inner = std::mem::replace(&mut self.content, outer);
+            drawn?;
+            let obj = self.push(&[]);
+            let name = format!("Fm{}", self.forms.len());
+            self.xobjects.push((name.clone(), obj));
+            self.forms.push((obj, inner, false));
+            self.content.push_str("q\n");
+            if let Some(gs) = self.gstate(1.0, 1.0, node.blend) {
+                let _ = writeln!(self.content, "/{gs} gs");
+            }
+            let _ = writeln!(self.content, "/{name} Do\nQ");
+            return Ok(());
+        }
         self.content.push_str("q\n");
         if let Some(g) = hold {
             if let Some(gs) = self.gstate_masked(1.0, 1.0, BlendMode::Normal, Some((g, "Alpha"))) {
@@ -5468,6 +5511,84 @@ mod tests {
         }
     }
 
+    /// A blended layer's bevel is lit onto it before the blend, as on the
+    /// page: the layer and the bevel go in a group of their own, drawn
+    /// plainly, and the group is what is blended. Each blended by itself,
+    /// a Multiply layer's highlight came to nothing.
+    #[test]
+    fn a_blended_layers_bevel_is_lit_before_the_blend() {
+        let rgb = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let mut doc = Document::new(60, 40, chitrakar_color::ColorMode::Rgb);
+        let square = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        add(
+            &mut doc,
+            shape("grey", square(60.0, 40.0), Some(rgb(0.5, 0.5, 0.5))),
+            [0.0, 0.0],
+        );
+        let id = add(
+            &mut doc,
+            shape("orange", square(30.0, 20.0), Some(rgb(1.0, 0.5, 0.1))),
+            [15.0, 10.0],
+        );
+        doc.apply(Command::SetBlendMode {
+            id,
+            blend: BlendMode::Multiply,
+        })
+        .unwrap();
+        doc.apply(Command::SetEffects {
+            id,
+            effects: vec![chitrakar_doc::Effect::Bevel {
+                size: 4.0,
+                depth: 1.0,
+                lx: -1.0,
+                ly: -1.0,
+                altitude: 30.0,
+                highlight: rgb(1.0, 1.0, 1.0),
+                shadow: rgb(0.0, 0.0, 0.0),
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        let pdf = export_pdf_document(&doc).unwrap();
+        if let Ok(to) = std::env::var("CHITRAKAR_WRITE_LIT_PDF") {
+            std::fs::write(to, &pdf).unwrap();
+        }
+        let text = String::from_utf8_lossy(&pdf);
+        // Multiply is said once, for the group, and the group is isolated.
+        assert_eq!(text.matches("/BM /Multiply").count(), 1, "one Multiply");
+        assert!(text.contains("/Group << /S /Transparency /I true"));
+        let Some(drawn) = rasterized(&pdf, (60, 40)) else {
+            eprintln!("skipped: no ghostscript");
+            return;
+        };
+        // Lit edges lighter than the flat top, the shaded one darker, as
+        // on the page; how much differs where a reader mixes a half-seen
+        // shade in the file's colours rather than in light.
+        let sum = |x: usize, y: usize| -> i32 {
+            drawn.rgba8[(y * 60 + x) * 4..(y * 60 + x) * 4 + 3]
+                .iter()
+                .map(|&c| c as i32)
+                .sum()
+        };
+        let flat = sum(30, 20);
+        for (x, y) in [(16usize, 25usize), (30, 11)] {
+            assert!(
+                sum(x, y) > flat + 30,
+                "lit at {x},{y}: {} against {flat}",
+                sum(x, y)
+            );
+        }
+        assert!(
+            sum(44, 25) < flat - 30,
+            "shaded: {} against {flat}",
+            sum(44, 25)
+        );
+    }
+
     /// Hand a PDF to Ghostscript and get back what it drew, or nothing
     /// when the machine has no Ghostscript to hand it to.
     fn rasterized(pdf: &[u8], size: (u32, u32)) -> Option<crate::SourceImage> {
@@ -7131,9 +7252,15 @@ mod tests {
             4,
             "both words are type: {drawn}"
         );
-        // Three pictures — the shadow, the inner shadow, the copy's shadow
-        // — and nothing else.
-        assert_eq!(content_of(&pdf).matches("/Im").count(), 3);
+        // Two pictures on the page — the shadow and the copy's shadow —
+        // and the inner shadow inside the group the Multiply tile is lit
+        // in before its blend (`lit_apart`), and nothing else.
+        assert_eq!(content_of(&pdf).matches("/Im").count(), 2);
+        assert_eq!(
+            drawn.matches("/Im").count() - content_of(&pdf).matches("/Im").count(),
+            1,
+            "the inner shadow in the tile's group: {drawn}"
+        );
 
         // What the effects add, read against what the same page adds
         // without them: ghostscript sets type a fifth lighter at a stem's
