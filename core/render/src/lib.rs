@@ -894,6 +894,27 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
         // As `bounds_in_parent_space_inner` reads a copy: its own box, and
         // where it has none, everything if its original is still here.
         NodeKind::Instance { of, .. } => match local_bounds_of(doc, id) {
+            // A copy of a bordered shape is as large as the shape and its
+            // border, as the original is said to be: its bare box left
+            // the border out, and aligned left a copy's ink started a
+            // border's width short of the original's.
+            Ok(Some(_))
+                if doc.node(*of).is_ok_and(|m| {
+                    matches!(
+                        m.kind,
+                        NodeKind::Vector {
+                            stroke: Some(_),
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                let original = doc.node(*of)?.transform;
+                match invert(original) {
+                    Some(back) => visual_box(doc, *of, t.compose(back))?,
+                    None => Bounds::None,
+                }
+            }
             Ok(Some(b)) => boxed(b),
             // A copy of a straight line has no box of its own, but its
             // original has one with its stroke: that, carried where the
@@ -1296,23 +1317,40 @@ fn copy_reaches_out(doc: &Document, instance: NodeId, of: NodeId) -> bool {
 /// them: a text's letters' ink (`text::ink_overhang`), a shape's border
 /// (`stroke_pad`). Cut to the bare box, a copy of a bordered rectangle
 /// lost the whole of an outside border, and half of a centred one.
-fn copied_reach(doc: &Document, mut of: NodeId) -> f32 {
-    for _ in 0..16 {
-        let Ok(node) = doc.node(of) else {
-            return 0.0;
-        };
-        match &node.kind {
-            NodeKind::Text(spec) => return text::ink_overhang(spec),
-            NodeKind::Vector {
-                shape,
-                stroke: Some(stroke),
-                ..
-            } => return stroke_pad(shape, stroke),
-            NodeKind::Instance { of: next, .. } => of = *next,
-            _ => return 0.0,
-        }
+fn copied_reach(doc: &Document, of: NodeId) -> f32 {
+    copied_reach_within(doc, of, 0)
+}
+
+/// [`copied_reach`], into groups as well: the most any layer a group holds
+/// reaches past its own box, through that layer's own scale. A copy of a
+/// group of bordered shapes, or of italic text set tight, was cut at its
+/// layers' bare boxes, on the page and in a PNG or a PSD.
+fn copied_reach_within(doc: &Document, of: NodeId, depth: u32) -> f32 {
+    if depth > 16 {
+        return 0.0;
     }
-    0.0
+    let Ok(node) = doc.node(of) else {
+        return 0.0;
+    };
+    match &node.kind {
+        NodeKind::Text(spec) => text::ink_overhang(spec),
+        NodeKind::Vector {
+            shape,
+            stroke: Some(stroke),
+            ..
+        } => stroke_pad(shape, stroke),
+        NodeKind::Instance { of: next, .. } => copied_reach_within(doc, *next, depth + 1),
+        NodeKind::Group | NodeKind::Artboard { .. } => doc
+            .children_of(of)
+            .map(|kids| {
+                kids.iter()
+                    .filter_map(|k| doc.node(*k).ok().map(|n| (*k, n.transform)))
+                    .map(|(k, t)| copied_reach_within(doc, k, depth + 1) * max_scale(t))
+                    .fold(0.0, f32::max)
+            })
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
 }
 
 /// Where a live copy wearing an effect (or copying one) can draw, on the
@@ -29141,6 +29179,75 @@ mod tests {
         assert!(at.elapsed().as_secs_f32() < 2.0, "{:?}", at.elapsed());
     }
 
+    /// A live copy of a group draws what the group's layers draw past
+    /// their boxes: a bordered rectangle's outside border was cut away on
+    /// a copy of the group holding it.
+    #[test]
+    fn a_copy_of_a_group_draws_its_layers_borders() {
+        let mut doc = Document::new(200, 100, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::group("held")),
+        })
+        .unwrap();
+        let group = doc.children_of(root).unwrap()[0];
+        let mut node = Node::vector(
+            "framed",
+            VectorShape::Rect {
+                width: 40.0,
+                height: 30.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+            *fill = Some(RED);
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 1.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 10.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Miter,
+                start_marker: Marker::None,
+                end_marker: Marker::None,
+                align: Some(chitrakar_doc::StrokeAlign::Outside),
+            });
+        }
+        node.transform = Transform::translation(20.0, 30.0);
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let mut copy = Node::instance("copy", group);
+        copy.transform = Transform::translation(100.0, 0.0);
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(copy),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        for (x, y) in [(17u32, 45u32), (40, 27)] {
+            let (o, c) = (page.get(x, y), page.get(x + 100, y));
+            assert!(o.g > 0.5, "the group's border at {x},{y}: {o:?}");
+            assert!(
+                (o.g - c.g).abs() < 1e-3,
+                "the copy's at {},{y}: {c:?} against {o:?}",
+                x + 100
+            );
+        }
+    }
+
     /// A live copy of a bordered shape draws the border the original
     /// does: cut to the shape's bare box, an outside border was not drawn
     /// on the copy at all, and a centred one lost its outer half.
@@ -29198,6 +29305,17 @@ mod tests {
                 node: Box::new(copy),
             })
             .unwrap();
+            // And it is said to be as large as the original, border and all.
+            let size = |id: NodeId| match node_visual_bounds(&doc, id).unwrap() {
+                Bounds::Rect(x0, y0, x1, y1) => (x1 - x0, y1 - y0),
+                other => panic!("{other:?}"),
+            };
+            let copy = doc.children_of(root).unwrap()[1];
+            let (o, c) = (size(original), size(copy));
+            assert!(
+                (o.0 - c.0).abs() < 1e-3 && (o.1 - c.1).abs() < 1e-3,
+                "{align:?}: the copy's box {c:?} against {o:?}"
+            );
             let page = render(&doc).unwrap();
             // Just outside the box on the left, in the border's outer part.
             for (x, y) in [(17u32, 45u32), (40, 27)] {

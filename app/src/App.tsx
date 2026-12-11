@@ -14935,6 +14935,40 @@ export function App() {
     initial: RawSettings;
     layer: number | null;
   } | null>(null);
+  // The window closed, or put away for the next raw, by a press: the rest
+  // of a double-click on its button is not heard. It landed on whatever
+  // lay under the button once the window went — the panel's Graduated,
+  // which put a gradient mask on the photograph, or the next raw's Place.
+  const developingWas = useRef(developing);
+  /** Where the last press anywhere was. */
+  const lastPress = useRef<[number, number]>([-1e9, -1e9]);
+  useEffect(() => {
+    const press = (e: PointerEvent) => {
+      lastPress.current = [e.clientX, e.clientY];
+    };
+    window.addEventListener("pointerdown", press, true);
+    return () => window.removeEventListener("pointerdown", press, true);
+  }, []);
+  useEffect(() => {
+    const was = developingWas.current;
+    developingWas.current = developing;
+    if (!was || developing === was) return;
+    // Only where the press that closed it was: the next click elsewhere —
+    // a menu, a layer — is meant, however soon it comes.
+    const at = lastPress.current;
+    const swallow = (e: Event) => {
+      if (!(e instanceof MouseEvent) || Math.hypot(e.clientX - at[0], e.clientY - at[1]) > 12) return;
+      e.stopPropagation();
+      e.preventDefault();
+    };
+    const kinds = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"] as const;
+    for (const k of kinds) window.addEventListener(k, swallow, true);
+    // Let go of after a moment, whatever opens meanwhile: taken back as the
+    // next raw's window opened, the second press reached its Place.
+    setTimeout(() => {
+      for (const k of kinds) window.removeEventListener(k, swallow, true);
+    }, 450);
+  }, [developing]);
   // A photograph in the develop window is work too, though nothing of it
   // is in the document yet: a reload threw its settings away without a
   // word.

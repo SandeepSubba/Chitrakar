@@ -256,7 +256,9 @@ pub fn draft_parts(doc: &Document, kept: &mut WrittenPictures) -> Vec<String> {
     kept.by_id
         .retain(|id, _| doc.resource(id).is_some() && used.pictures.contains(id));
     doc.resources()
-        .filter(|(id, r)| !r.rgba8.is_empty() && used.pictures.contains(*id))
+        .filter(|(id, r)| {
+            (!r.rgba8.is_empty() || doc.unread(id).is_some()) && used.pictures.contains(*id)
+        })
         .map(|(id, _)| format!("resources/{id}.png"))
         .chain(
             doc.originals()
@@ -286,6 +288,9 @@ pub fn draft_part(
     else {
         return Ok(None);
     };
+    if let Some(png) = doc.unread(id) {
+        return Ok(Some(png.clone()));
+    }
     let Some(res) = doc.resource(id).filter(|r| !r.rgba8.is_empty()) else {
         return Ok(None);
     };
@@ -378,7 +383,15 @@ fn write_chitra(
     let mut written = std::collections::HashMap::new();
     let mut pictures = Vec::new();
     for (id, res) in doc.resources().filter(|_| whole) {
-        if res.rgba8.is_empty() || !used.pictures.contains(id) {
+        if !used.pictures.contains(id) {
+            continue;
+        }
+        // Too large to open beside the rest, and written back as it came.
+        if let Some(png) = doc.unread(id) {
+            pictures.push((id, png.clone()));
+            continue;
+        }
+        if res.rgba8.is_empty() {
             continue; // metadata-only entry (bytes were never restored)
         }
         let png = picture_png(kept, id, res)?;
@@ -453,6 +466,18 @@ pub fn load_chitra(bytes: &[u8]) -> Result<Document, ContainerError> {
 
 /// Load a document and the fonts it carries from `.chitra` bytes.
 pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
+    load_within(bytes, PICTURES_MOST)
+}
+
+/// Every picture together, no more than the engine can hold at once and
+/// still draw beside: at three gigabytes, five pictures of 150 megapixels
+/// opened and the first frame stopped the engine. A picture past it is
+/// kept as the file wrote it, unread and not drawn, and a save writes it
+/// back (`Document::keep_unread`) — left out, the next save lost it for
+/// good.
+const PICTURES_MOST: u64 = 2 << 30;
+
+fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerError> {
     // A zip ends with one record saying where its directory is; the
     // reader looks for a directory from every record it finds, and a
     // file of ninety thousand of them held the page for minutes before
@@ -469,7 +494,10 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         };
         let word = |i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]) as usize;
         let (size, start) = (word(12), word(16));
-        start == 0xFFFF_FFFF
+        // A zip64 end says its directory is elsewhere, in a locator just
+        // before it: taken at its word without one, a last end saying so
+        // let ninety thousand false ones be tried again.
+        (start == 0xFFFF_FFFF && at >= 20 && bytes.get(at - 20..at - 16) == Some(b"PK\x06\x07"))
             || (start.checked_add(size).is_some_and(|e| e <= at)
                 && bytes.get(start..start + 4) == Some(b"PK\x01\x02"))
     };
@@ -654,12 +682,11 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
         // that has been tampered with is not developed from.
         doc.restore_original_bytes(id, bytes);
     }
-    // Every picture together, no more than the engine can hold at once.
-    // (Held to two gigabytes, a file of four pictures of 150 megapixels,
-    // which opens and draws, lost one, and the next save lost it for
-    // good: a picture past this is gone from the file it is saved to.)
-    const PICTURES_MOST: u64 = 3 << 30;
+    // Those kept unread are held to a budget of their own; past that one,
+    // a picture is left out as before.
+    const UNREAD_MOST: u64 = 1 << 30;
     let mut pictures_so_far: u64 = 0;
+    let mut unread_so_far: u64 = 0;
     for (written, name) in &entries {
         let Some(id) = name
             .strip_prefix("resources/")
@@ -691,9 +718,7 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
             continue;
         };
         let pixels = (w as u64) * (h as u64) * 4;
-        if pictures_so_far + pixels > PICTURES_MOST {
-            continue;
-        }
+        let over = pictures_so_far + pixels > pictures_most;
         let most = pixels * 101 / 100 + (1 << 20);
         let mut png = Vec::new();
         let Ok(mut entry) = zip.by_name(written) else {
@@ -709,6 +734,13 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
             continue;
         }
         if entry.take(most + 1).read_to_end(&mut png).is_err() || png.len() as u64 > most {
+            continue;
+        }
+        if over {
+            if unread_so_far + png.len() as u64 <= UNREAD_MOST {
+                unread_so_far += png.len() as u64;
+                doc.keep_unread(&id, png);
+            }
             continue;
         }
         pictures_so_far += pixels;
@@ -811,6 +843,53 @@ mod tests {
     use chitrakar_color::ColorMode;
     use chitrakar_doc::{Command, Node, VectorShape};
 
+    /// A picture past what can be opened beside the rest is kept as the
+    /// file wrote it, not drawn, and written back by the next save: left
+    /// out, it was lost for good.
+    #[test]
+    fn a_picture_too_large_to_open_is_kept_for_the_next_save() {
+        let mut doc = Document::new(16, 16, ColorMode::Rgb);
+        let red = doc.add_resource(4, 4, [255, 0, 0, 255].repeat(16));
+        let blue = doc.add_resource(4, 4, [0, 0, 255, 255].repeat(16));
+        showing(&mut doc, &red, None);
+        showing(&mut doc, &blue, None);
+        let saved = save_chitra(&doc).unwrap();
+        // Room for one picture of the two.
+        let opened = load_within(&saved, 64 + 8).unwrap().doc;
+        let drawn = [&red, &blue]
+            .iter()
+            .filter(|id| opened.resource(id).is_some_and(|r| !r.rgba8.is_empty()))
+            .count();
+        assert_eq!(drawn, 1, "one opened");
+        let kept = [&red, &blue]
+            .iter()
+            .filter(|id| opened.unread(id).is_some())
+            .count();
+        assert_eq!(kept, 1, "and one kept unread");
+        // Saved again and opened whole, both are there.
+        let again = save_chitra(&opened).unwrap();
+        let whole = load_chitra(&again).unwrap();
+        for id in [&red, &blue] {
+            assert!(
+                whole.resource(id).is_some_and(|r| !r.rgba8.is_empty()),
+                "{id} kept"
+            );
+        }
+        // And a draft lists it and gives it back.
+        let mut written = WrittenPictures::default();
+        let parts = draft_parts(&opened, &mut written);
+        assert_eq!(
+            parts.iter().filter(|p| p.starts_with("resources/")).count(),
+            2
+        );
+        for p in &parts {
+            assert!(
+                draft_part(&opened, &mut written, p).unwrap().is_some(),
+                "{p}"
+            );
+        }
+    }
+
     /// A file of ninety thousand zip end records is refused at once: the
     /// reader looks for a directory from each, and held the page for
     /// minutes before calling it damaged.
@@ -825,6 +904,20 @@ mod tests {
         let at = std::time::Instant::now();
         assert!(load_chitra(&bytes).is_err());
         assert!(at.elapsed().as_secs_f32() < 2.0, "{:?}", at.elapsed());
+        // And with a last one saying its directory is a zip64's, with no
+        // locator to say where.
+        let mut zip64 = bytes.clone();
+        zip64.extend_from_slice(b"PK\x05\x06");
+        zip64.extend_from_slice(&[
+            0, 0, 0, 0, 1, 0, 1, 0, 46, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0,
+        ]);
+        let at = std::time::Instant::now();
+        assert!(load_chitra(&zip64).is_err());
+        assert!(
+            at.elapsed().as_secs_f32() < 2.0,
+            "zip64's word: {:?}",
+            at.elapsed()
+        );
 
         // A file whose stored entry holds the four bytes two thousand
         // times, as a picture of the colour 80,75,5,6 does, still opens:

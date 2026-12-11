@@ -327,6 +327,12 @@ pub struct Document {
     /// five seconds.
     #[serde(skip)]
     parents_read: std::sync::OnceLock<HashMap<NodeId, NodeId>>,
+    /// Pictures a file holds that were too large to open beside the rest,
+    /// kept as the file wrote them (their PNGs, by id) and not drawn, so a
+    /// save writes them back as they came: left out, the next save lost
+    /// them for good.
+    #[serde(skip)]
+    unread: HashMap<String, std::sync::Arc<Vec<u8>>>,
     #[serde(skip)]
     cmyk_profile_bytes: Option<Vec<u8>>,
     #[serde(skip)]
@@ -512,6 +518,22 @@ pub struct Look {
 }
 
 impl Look {
+    /// The look with its border's lengths grown `k` times: a border is
+    /// drawn through the layer's own transform, and a look taken off a
+    /// shape grown three times by its handles drew three times the border
+    /// it said, so the style kept from it gave the next shape a third of
+    /// what was seen.
+    pub fn bordered_by(mut self, k: f32) -> Look {
+        if let (Some(stroke), true) = (&mut self.stroke, k.is_finite() && k > 0.0 && k != 1.0) {
+            stroke.width *= k;
+            for d in &mut stroke.dash {
+                *d *= k;
+            }
+            stroke.dash_offset *= k;
+        }
+        self
+    }
+
     /// The look as it is seen from the space `to` rather than `from` (each
     /// a space's place on the page): its effects, which are written in the
     /// space a layer sits in, carried as a layer's are when it moves
@@ -775,6 +797,7 @@ impl Document {
             parents: HashMap::new(),
             parents_built: true,
             parents_read: std::sync::OnceLock::new(),
+            unread: HashMap::new(),
             cmyk_profile_bytes: None,
             cmyk_cms: None,
             guides: Vec::new(),
@@ -953,6 +976,24 @@ impl Document {
 
     /// Re-attach pixel bytes to a resource whose metadata came from a
     /// deserialized manifest (bytes are stored outside the manifest).
+    /// Keep a picture's PNG as a file wrote it, unread, where it was too
+    /// large to open beside the rest (`unread`): it is not drawn, and a
+    /// save writes it back.
+    pub fn keep_unread(&mut self, id: &str, png: Vec<u8>) {
+        if self.resources.contains_key(id) {
+            self.unread.insert(id.to_string(), std::sync::Arc::new(png));
+        }
+    }
+
+    /// A picture's PNG kept unread, if it is one (`keep_unread`) and still
+    /// has no pixels of its own.
+    pub fn unread(&self, id: &str) -> Option<&std::sync::Arc<Vec<u8>>> {
+        self.resources
+            .get(id)
+            .filter(|r| r.rgba8.is_empty())
+            .and(self.unread.get(id))
+    }
+
     pub fn restore_resource_bytes(&mut self, id: &str, rgba8: Vec<u8>) -> bool {
         match self.resources.get_mut(id) {
             // Counted in a width that holds it: the sizes come out of a
@@ -1109,15 +1150,6 @@ impl Document {
     /// carried them to infinity and the file would not open again.
     pub fn hold_places_in_reason(&mut self) -> usize {
         let mut held = 0;
-        // The selection and the regions kept by name are masks of the
-        // page's, and are held the same way.
-        if self.selection.as_ref().is_some_and(|m| !m.within_reason()) {
-            self.selection = None;
-            held += 1;
-        }
-        let before = self.regions.len();
-        self.regions.retain(|r| r.mask.within_reason());
-        held += before - self.regions.len();
         // The page has no place of its own (`PageHasNoPlace`): one a file
         // gives it is let go of.
         if let Some(root) = self.nodes.get_mut(&self.root) {
@@ -1127,13 +1159,6 @@ impl Document {
             }
         }
         for node in self.nodes.values_mut() {
-            // A mask whose points or softness are past reason is let go
-            // of: there is no nearer mask it could have meant, and kept,
-            // the next change of the page carried it to infinity too.
-            if node.mask.as_ref().is_some_and(|m| !m.within_reason()) {
-                node.mask = None;
-                held += 1;
-            }
             if node.transform.within_reason() {
                 continue;
             }
@@ -1152,6 +1177,29 @@ impl Document {
             held += 1;
         }
         held
+    }
+
+    /// Masks past reason let go of, and how many: a layer's, the
+    /// selection, a region kept by name. There is no nearer mask any of
+    /// them could have meant, and kept, the next change of the page
+    /// carried it to infinity too. Counted apart from layers held, so a
+    /// note does not call a dropped region a layer held.
+    pub fn let_go_masks_past_reason(&mut self) -> usize {
+        let mut gone = 0;
+        if self.selection.as_ref().is_some_and(|m| !m.within_reason()) {
+            self.selection = None;
+            gone += 1;
+        }
+        let before = self.regions.len();
+        self.regions.retain(|r| r.mask.within_reason());
+        gone += before - self.regions.len();
+        for node in self.nodes.values_mut() {
+            if node.mask.as_ref().is_some_and(|m| !m.within_reason()) {
+                node.mask = None;
+                gone += 1;
+            }
+        }
+        gone
     }
 
     /// The places comps keep, the guides and the lengths filters reach
@@ -1349,6 +1397,21 @@ impl Document {
     /// same file to the byte and a share of a page mirrored twice comes
     /// back a rounding off.
     fn map_page_carrying(&mut self, m: Transform, was: (u32, u32), filters: bool) {
+        // The looks kept by name are in the page's terms (`Look::page`),
+        // and go with the page as every layer's effects do: left as they
+        // were, a style kept before the page was made twice the size gave
+        // a new layer half the shadow its followers wore, and given again
+        // to a follower shrank its shadow back.
+        let linear = Transform {
+            e: 0.0,
+            f: 0.0,
+            ..m
+        };
+        for kept in &mut self.styles {
+            if kept.look.page {
+                kept.look = kept.look.carried(linear, Transform::default());
+            }
+        }
         // A vector rather than a point: how far a thing reaches, not
         // where it is, so the map's shift is no part of it.
         let along = |dx: f32, dy: f32| (m.a * dx + m.c * dy, m.b * dx + m.d * dy);
@@ -2186,6 +2249,7 @@ impl Document {
                 }
                 let prev = (self.meta.width, self.meta.height);
                 let guides_were = self.guides.clone();
+                let styles_were = self.styles.clone();
                 let placed_were: Vec<(NodeId, Transform)> = self
                     .children
                     .get(&self.root)
@@ -2248,6 +2312,9 @@ impl Document {
                     Command::Batch(cmds) => cmds,
                     one => vec![one],
                 };
+                cmds.push(Command::SetStyles {
+                    styles: styles_were,
+                });
                 cmds.push(Command::SetGuides {
                     guides: guides_were,
                 });
@@ -2340,6 +2407,7 @@ impl Document {
                     .map(|(id, n)| (*id, n.effects.clone(), n.mask.clone().map(Box::new)))
                     .collect();
                 let guides_were = self.guides.clone();
+                let styles_were = self.styles.clone();
                 // And the page's own picked region, the regions kept by
                 // name and the comps' places, the same way: carried there
                 // and back, a selection's softness grew from 5.5 to 6.5
@@ -2401,6 +2469,9 @@ impl Document {
                     regions: regions_were,
                 });
                 cmds.push(Command::SetComps { comps: comps_were });
+                cmds.push(Command::SetStyles {
+                    styles: styles_were,
+                });
                 Ok(Command::Batch(cmds))
             }
             Command::SetGuides { guides } => {

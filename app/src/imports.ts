@@ -276,6 +276,12 @@ export function said(err: unknown): string {
  * decoder's error: for HEIC, which only a system with its own decoder
  * can read, how to get it in anyway. */
 export function unreadable(name: string, bytes: Uint8Array, err: unknown, verb = "place"): string {
+  // Read, and too large to hold: said in numbers, as any picture is. Taken
+  // for a decoder that could not read it, an AVIF of 151 megapixels the
+  // browser had read was said to be damaged, or the browser too old.
+  if (/megapixel|more than the|memory|larger than/i.test(said(err))) {
+    return `Could not ${verb} ${name}: ${said(err)}`;
+  }
   if (heifBrand(bytes) === "heic") {
     return (
       `${name} is a HEIC picture, which this system has no decoder for. ` +

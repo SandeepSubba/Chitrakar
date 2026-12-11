@@ -16941,9 +16941,14 @@ assert(
   );
   await win.locator('input[aria-label="Temperature"]').fill("150");
   await settle();
-  await win.locator('button:text-is("Develop")').click();
+  // Pressed twice, as a double-click presses: the second press is not
+  // heard by what lies under the button once the window has gone (the
+  // panel's Graduated put a gradient mask on the photograph).
+  await win.locator('button:text-is("Develop")').dblclick();
   await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="Develop"]') && !document.querySelector('[aria-label="Reading"]'));
   await settle();
+  const steps = await page.locator(".history li").allTextContents();
+  assert(!steps.some((t) => /mask/i.test(t)), `a double-click on Develop changes nothing under it (${steps.slice(-3).join(" / ")})`);
   const cool = await canvasPixel(...onCard(16, 16));
   assert(cool[2] > cool[0] * 1.2, `developed again, cooler (${cool})`);
   // Developed on every core: the page is cross-origin isolated (as the

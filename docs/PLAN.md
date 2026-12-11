@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-fifth: pictures past the budget kept unread and saved
+     back, a zip64 word let pass, copies of groups cut and copies' boxes
+     short of their borders, styles blind to a shape's own scale and to
+     page changes, float and single-strip TIFFs, a monochrome raw shown
+     red, a double-click on Develop masking the photograph.
      The ninety-fourth: a live copy losing its border past its box, a
      merge of an outlined clip base changing what rides it, pictures past
      a new budget lost at the next save, a file of ours refused for bytes
@@ -13298,6 +13303,47 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-fifth audit (December 2026).** Its check of round 94: back
+  at three gigabytes, five pictures of 150 megapixels opened and the first
+  frame stopped the engine; at two, the picture left out was lost at the
+  next save. Now a picture past two gigabytes is kept as the file wrote
+  it, unread and not drawn, said on opening, and written back by Save and
+  the drafts (`Document::keep_unread`, `unread`); a last end record taking
+  a zip64 directory at its word, with no locator, let the endless ends
+  through again (a locator asked for); a copy of a group was still cut at
+  its layers' bare boxes (`copied_reach` goes into groups); a copy of a
+  bordered shape was said to be its bare box, and aligned a border's
+  width out (the original's box, border and all); Merge refused a lone
+  base wearing an inner shadow, a bevel, an overlay or a blur (only a
+  shadow or an outline, which reach past it); a dropped selection or kept
+  region was said as a layer held (`let_go_masks_past_reason`, said
+  apart); Latin faces named Sans SC (small capitals) or Fahrenheit were
+  called CJK (region letters only after Noto or Source Han, Heiti only at
+  a word's start). Limits: restoring a draft decodes a picture kept unread;
+  a copy of a group of text is said to be its letters' box.
+  Its editing pass, colour and styles: a border kept in a style from a
+  shape grown by its handles came back at its unscaled width, and given
+  to a grown shape was grown again (the layer's own scale counted,
+  `Look::bordered_by`); Resize, Turn and Straighten page left the kept
+  styles as they were, so a style given after gave the old page's shadow
+  (carried with the page, and put back by undo). Limits: a CMYK recent
+  colour comes back through the profile; Resize page's words about blurs
+  and borders; Paste style onto a tapered stroke wipes its taper.
+  Its files pass, everyday pictures: a float TIFF of seventy megapixels
+  widened to double precision whole stopped the engine (a pixel at a
+  time); a TIFF in one strip past 128 megabytes was refused (the strip
+  held to what a picture is); an AVIF too large was called damaged (said
+  in numbers). Limits: a progressive JPEG of a hundred empty scans holds
+  the page; CMYK JPEGs are slow through the profile; the Long edge box
+  stops at 16384; zstd and WebP TIFFs are refused in the decoder's words.
+  Its interface pass, the develop window: a monochrome camera's raw was
+  shown red and placed grey (one colour's sites taken as grey); a double-
+  click on Develop or Place reached the panel under the button once the
+  window went, and put a gradient mask on the photograph (the rest of a
+  double-click at that spot not heard). Limits: the block-averaged
+  preview shows false colour at edges the development does not have;
+  clipping warnings do not count Detail; the first arrow key changes the
+  light.
   **A ninety-fourth audit (December 2026).** Its check of round 93: the
   two-gigabyte picture budget left a picture out that the file holds, said
   it was not there, and the next save lost it for good (back to three;

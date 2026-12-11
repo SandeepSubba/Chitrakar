@@ -163,17 +163,28 @@ fn named_cjk(name: &str) -> bool {
     ]
     .iter()
     .any(|k| match *k {
-        // Short names read only where a word starts: "MSung" and "MHei"
-        // are faces, the same letters inside "Samsung" are not, and a
-        // SamsungOne heading was said to be left out as Korean.
-        "msung" | "mhei" => n.match_indices(k).any(|(at, _)| {
-            !n[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-        }),
-        // Noto Sans KR, not Sanskrit.
-        "sanskr" => n.replace("sanskrit", "").contains(k),
+        // Short names read only where a word starts — after anything not
+        // a letter, or a capital after a small letter ("AdobeMSung"):
+        // "MSung", "MHei" and "Heiti" are faces, the same letters inside
+        // "Samsung" and "Fahrenheit" are not, and a SamsungOne heading
+        // was said to be left out as Korean.
+        "msung" | "mhei" | "heiti" => {
+            let lower = name.to_ascii_lowercase();
+            let bytes = name.as_bytes();
+            lower.match_indices(k).any(|(at, _)| {
+                at == 0
+                    || !bytes[at - 1].is_ascii_alphabetic()
+                    || (bytes[at].is_ascii_uppercase() && bytes[at - 1].is_ascii_lowercase())
+            })
+        }
+        // A region's letters after a sans or a serif name the CJK faces
+        // only of the families that are set that way: "Noto Sans SC" is
+        // Chinese, "Alegreya Sans SC" small capitals, and "Sanskrit" no
+        // Korean at all.
+        "sansjp" | "serifjp" | "sanskr" | "serifkr" | "sanssc" | "serifsc" | "sanstc"
+        | "seriftc" | "sanshk" => ["noto", "sourcehan"]
+            .iter()
+            .any(|f| n.contains(&format!("{f}{k}"))),
         _ => n.contains(k),
     })
 }
@@ -664,8 +675,13 @@ mod tests {
         for cjk in [
             "MSung-Light",
             "ABCDEF+MSungStd",
+            "AdobeMSungStd-Light",
             "MHei-Medium",
+            "Heiti SC",
+            "STHeiti",
             "NotoSansKR-Bold",
+            "NotoSerifJP-Regular",
+            "SourceHanSansSC-Bold",
             "SimSun",
             "STSong",
         ] {
@@ -675,6 +691,9 @@ mod tests {
             "SamsungOne-400",
             "SamsungSharpSans",
             "SanskritText",
+            "AlegreyaSansSC-Regular",
+            "EncodeSansSC-Bold",
+            "Fahrenheit-Italic",
             "Helvetica",
             "Calibri",
         ] {

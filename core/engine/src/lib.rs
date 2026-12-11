@@ -298,6 +298,18 @@ pub(crate) fn rebox_gradient(
 /// path's across), and, where a rect's band reaches past its edge, round
 /// at the corners — the band is a distance from the edge, which a path
 /// draws with round joins.
+/// How much a layer's own transform grows what is drawn through it, side
+/// for side (the root of its scale of areas): a border is drawn through
+/// it, an effect is not. One where it grows nothing or is no transform.
+fn own_scale(t: Transform) -> f32 {
+    let k = (t.a * t.d - t.b * t.c).abs().sqrt();
+    if k.is_finite() && k > 1e-6 {
+        k
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn stroke_as_path(
     was: &chitrakar_doc::VectorShape,
     stroke: &chitrakar_doc::Stroke,
@@ -2795,7 +2807,20 @@ impl Session {
             let worn = self
                 .doc
                 .node(only)
-                .is_ok_and(|n| !n.clipped && n.effects.iter().any(|e| e.draws()));
+                // Only what reaches past its shape: an inner shadow, a bevel,
+                // an overlay or a blur stay within it, and merged with the
+                // same page, were refused.
+                .is_ok_and(|n| {
+                    !n.clipped
+                        && n.effects.iter().any(|e| {
+                            e.draws()
+                                && matches!(
+                                    e,
+                                    chitrakar_doc::Effect::DropShadow { .. }
+                                        | chitrakar_doc::Effect::Outline { .. }
+                                )
+                        })
+                });
             if ridden && worn {
                 return Err(EngineError::BadCommand(
                     "layers are clipped to that one, and merged its shadow or outline would become part of what they are clipped to: unclip them first, or merge them with it".into(),
@@ -11554,7 +11579,8 @@ impl Session {
         .carried(
             chitrakar_render::ancestor_space(&self.doc, id),
             Transform::default(),
-        ))
+        )
+        .bordered_by(own_scale(node.transform)))
     }
 
     /// The looks kept by name, as JSON: an array of `{name, look}`.
@@ -11966,10 +11992,19 @@ impl Session {
             // given as it was written (`Look::page`).
             let carried;
             let style = if page_terms.page {
-                carried = page_terms.carried(
-                    Transform::default(),
-                    chitrakar_render::ancestor_space(&self.doc, id),
-                );
+                // A border is drawn through the layer's own scale as well
+                // (a shape grown by its handles), and given in its terms.
+                let own = self
+                    .doc
+                    .node(id)
+                    .map(|n| own_scale(n.transform))
+                    .unwrap_or(1.0);
+                carried = page_terms
+                    .carried(
+                        Transform::default(),
+                        chitrakar_render::ancestor_space(&self.doc, id),
+                    )
+                    .bordered_by(1.0 / own);
                 &carried
             } else {
                 page_terms
@@ -15254,7 +15289,11 @@ impl Session {
         // nothing said so.
         // Which part of the layer is gone is said: a damaged mask's picture
         // said "the picture of" the layer, whose own photograph was whole.
-        let gone = |id: &str| doc.resource(id).is_none_or(|res| res.rgba8.is_empty());
+        // A picture kept unread, too large to open beside the rest, is not
+        // gone: it is in the file and goes back into it (said on opening).
+        let gone = |id: &str| {
+            doc.unread(id).is_none() && doc.resource(id).is_none_or(|res| res.rgba8.is_empty())
+        };
         let mut names: Vec<String> = doc
             .nodes()
             .filter_map(|(_, n)| {
@@ -16173,8 +16212,10 @@ impl Session {
         let held = opened.doc.hold_effects_in_range();
         // And a layer placed past reason, held to what can be placed.
         let placed = opened.doc.hold_places_in_reason();
-        // And guides, comps' places and filters' lengths, said apart.
+        // And guides, comps' places and filters' lengths, said apart; and
+        // masks, the selection and kept regions past reason let go.
         let numbers = opened.doc.hold_numbers_in_reason();
+        let let_go = opened.doc.let_go_masks_past_reason();
         let mut session = Self::from_document(opened.doc);
         session.import_notes = renamed
             .iter()
@@ -16235,6 +16276,29 @@ impl Session {
                 "{placed} layer{} placed further out or larger than a layer can be, and {} held to what can",
                 if placed == 1 { " was" } else { "s were" },
                 if placed == 1 { "is" } else { "are" },
+            ));
+        }
+        // Pictures too large to open beside the rest, kept unread.
+        let unread = session
+            .doc
+            .resources()
+            .filter(|(id, _)| session.doc.unread(id).is_some())
+            .count();
+        if unread > 0 {
+            session.import_notes.push(format!(
+                "{unread} picture{} too large to open beside the others {} not shown, and kept as {} in the file when it is saved",
+                if unread == 1 { "" } else { "s" },
+                if unread == 1 { "is" } else { "are" },
+                if unread == 1 { "it is" } else { "they are" },
+            ));
+        }
+        if let_go > 0 {
+            session.import_notes.push(format!(
+                "{let_go} mask{}, selection{} or kept region{} past what can be held {} let go of",
+                if let_go == 1 { "" } else { "s" },
+                if let_go == 1 { "" } else { "s" },
+                if let_go == 1 { "" } else { "s" },
+                if let_go == 1 { "was" } else { "were" },
             ));
         }
         if numbers > 0 {
@@ -19522,6 +19586,103 @@ mod tests {
 
     /// The wand picks by what the view shows, as the eyedropper reads:
     /// a layer shown alone has no hole where a hidden one covers it.
+    #[test]
+    fn a_style_keeps_the_border_shown_and_goes_with_the_page() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 40.0, 40.0);
+        let b = add_rect(&mut s, "b", 120.0, 120.0);
+        // A border of 4 on a shape grown three times by its handles: 12
+        // drawn, and 12 is the look kept.
+        let mut kind = s.document().node(a).unwrap().kind.clone();
+        if let NodeKind::Vector { stroke, .. } = &mut kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 4.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: Default::default(),
+                join: Default::default(),
+                align: None,
+                start_marker: chitrakar_doc::Marker::None,
+                end_marker: chitrakar_doc::Marker::None,
+            });
+        }
+        s.apply(Command::SetKind {
+            id: a,
+            kind: Box::new(kind),
+        })
+        .unwrap();
+        s.apply(Command::SetTransform {
+            id: a,
+            transform: Transform {
+                a: 3.0,
+                d: 3.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        s.apply(Command::SetEffects {
+            id: a,
+            effects: vec![chitrakar_doc::Effect::DropShadow {
+                dx: 6.0,
+                dy: 6.0,
+                blur: 6.0,
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 0.5,
+                spread: 0.0,
+            }],
+        })
+        .unwrap();
+        s.keep_style("Card", a).unwrap();
+        s.apply_style("Card", &[b]).unwrap();
+        let width = |s: &Session, id| match &s.document().node(id).unwrap().kind {
+            NodeKind::Vector {
+                stroke: Some(k), ..
+            } => k.width,
+            _ => 0.0,
+        };
+        assert!(
+            (width(&s, b) - 12.0).abs() < 1e-3,
+            "the border shown: {}",
+            width(&s, b)
+        );
+        assert!(
+            (width(&s, a) - 4.0).abs() < 1e-3,
+            "its own still its own: {}",
+            width(&s, a)
+        );
+        // The page made twice the size: the kept style's shadow with it.
+        s.apply(Command::ScaleCanvas {
+            factor: 2.0,
+            width: 800,
+            height: 600,
+        })
+        .unwrap();
+        let shadow = |look: &chitrakar_doc::Look| match look.effects.first() {
+            Some(chitrakar_doc::Effect::DropShadow { dx, .. }) => *dx,
+            _ => 0.0,
+        };
+        let kept = s.document().styles()[0].look.clone();
+        assert!(
+            (shadow(&kept) - 12.0).abs() < 1e-3,
+            "the style's shadow went with the page"
+        );
+        s.undo().unwrap();
+        let kept = s.document().styles()[0].look.clone();
+        assert!((shadow(&kept) - 6.0).abs() < 1e-3, "and came back with it");
+    }
+
     #[test]
     fn a_style_taken_inside_a_grown_group_is_the_look_it_showed() {
         let mut s = Session::new(400, 300, ColorMode::Rgb);
@@ -33386,6 +33547,30 @@ mod tests {
             s.merge_layers(&[kids[0]]).is_err(),
             "the outlined panel alone is refused"
         );
+        // An inner shadow stays within the panel: it merges alone.
+        s.apply(Command::SetEffects {
+            id: kids[0],
+            effects: vec![chitrakar_doc::Effect::InnerShadow {
+                dx: 2.0,
+                dy: 2.0,
+                blur: 2.0,
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+                spread: 0.0,
+            }],
+        })
+        .unwrap();
+        assert!(
+            s.merge_layers(&[kids[0]]).is_ok(),
+            "an inner shadow merges alone"
+        );
+        s.undo().unwrap();
+        s.undo().unwrap();
         assert!(
             s.merge_layers(&[kids[0], kids[1]]).is_ok(),
             "with the tag it merges"

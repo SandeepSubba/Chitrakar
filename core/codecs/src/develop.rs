@@ -1931,6 +1931,15 @@ impl RawPhoto {
                         }
                     }
                 }
+                // A sensor with no colour filter (a monochrome camera's)
+                // reads every site as one colour: its light is grey, as
+                // the whole development takes it. Kept to that colour, the
+                // window showed a red picture that was placed grey.
+                if n[0] > 0 && n[1] == 0 && n[2] == 0 {
+                    let v = sum[0] / n[0] as f32;
+                    cam.push([v, v, v]);
+                    continue;
+                }
                 cam.push([0, 1, 2].map(|c| if n[c] > 0 { sum[c] / n[c] as f32 } else { 0.0 }));
             }
         }
@@ -4849,6 +4858,20 @@ mod tests {
                 a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3),
                 "{a:?} against {b:?}"
             );
+        }
+    }
+
+    /// A sensor with no colour filter, a monochrome camera's, reads every
+    /// site as one colour; the window's picture is grey, as what is placed
+    /// is, not that one colour alone.
+    #[test]
+    fn a_monochrome_sensor_previews_grey() {
+        let mut photo = grey_card([1.0, 1.0, 1.0]);
+        photo.tile = [0; TILE * TILE];
+        let preview = photo.preview(16);
+        assert!(!preview.cam.is_empty());
+        for [r, g, b] in &preview.cam {
+            assert!(*r > 0.0 && r == g && g == b, "{r} {g} {b}");
         }
     }
 

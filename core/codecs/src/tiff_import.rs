@@ -44,6 +44,10 @@ fn decoder(bytes: &[u8]) -> Result<Decoder<Cursor<&[u8]>>, CodecError> {
     // Eight bytes a pixel is sixteen-bit colour with alpha, at the most
     // pixels any reader takes.
     limits.decoding_buffer_size = (crate::MAX_PICTURE_PIXELS as usize).saturating_mul(8);
+    // And a strip or a tile as large as the picture: a TIFF in one strip,
+    // as dcraw, LibRaw and tifffile write one, held to the crate's own
+    // 128 megabytes, refused a 24-megapixel 16-bit photograph.
+    limits.intermediate_buffer_size = limits.decoding_buffer_size;
     Ok(Decoder::new(Cursor::new(bytes))
         .map_err(bad)?
         .with_limits(limits))
@@ -301,13 +305,8 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         // A float TIFF is light, not code values: encoded for the screen
         // — its colour. Its transparency is coverage, and is not: put on
         // the screen's curve, half transparent came in at 188 of 255.
-        DecodingResult::F32(v) => float_samples(
-            v.into_iter().map(f64::from).collect(),
-            channels,
-            float_alpha,
-            premultiplied,
-        ),
-        DecodingResult::F64(v) => float_samples(v, channels, float_alpha, premultiplied),
+        DecodingResult::F32(v) => float_samples(&v, channels, float_alpha, premultiplied),
+        DecodingResult::F64(v) => float_samples(&v, channels, float_alpha, premultiplied),
         _ => return Err(bad("signed or 64-bit samples are not read")),
     };
     if samples.len() < pixels * channels {
@@ -629,14 +628,25 @@ fn float_to_srgb8(x: f64) -> u16 {
 /// A float file's samples, each as 0..=255: its colours on the screen's
 /// curve and its alpha as coverage. Premultiplied, the colour is taken
 /// off the alpha first, in light, where it was multiplied.
-fn float_samples(
-    mut v: Vec<f64>,
+/// Float samples as the editor's, a pixel at a time: the whole picture
+/// widened to double precision first was a copy twice its size, past what
+/// the engine can hold in one piece for a float TIFF of seventy megapixels,
+/// and the engine stopped.
+fn float_samples<T: Copy + Into<f64>>(
+    v: &[T],
     channels: usize,
     alpha: Option<usize>,
     premultiplied: bool,
 ) -> Vec<u16> {
-    if let (Some(at), true) = (alpha, premultiplied) {
-        for px in v.chunks_mut(channels) {
+    let channels = channels.max(1);
+    let mut out = Vec::with_capacity(v.len());
+    let mut px = vec![0f64; channels];
+    for chunk in v.chunks(channels) {
+        for (to, from) in px.iter_mut().zip(chunk) {
+            *to = (*from).into();
+        }
+        let px = &mut px[..chunk.len()];
+        if let (Some(at), true) = (alpha, premultiplied) {
             let a = px.get(at).copied().unwrap_or(1.0);
             if a.is_finite() && a > 0.0 && a < 1.0 {
                 for (i, c) in px.iter_mut().enumerate() {
@@ -646,11 +656,13 @@ fn float_samples(
                 }
             }
         }
+        out.extend(
+            px.iter()
+                .enumerate()
+                .map(|(i, x)| float_sample(*x, alpha == Some(i))),
+        );
     }
-    v.into_iter()
-        .enumerate()
-        .map(|(i, x)| float_sample(x, alpha == Some(i % channels)))
-        .collect()
+    out
 }
 
 fn float_sample(x: f64, coverage: bool) -> u16 {

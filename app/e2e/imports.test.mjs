@@ -111,6 +111,10 @@ check(heifBrand(bytes([0, 0, 0, 24], "ftypisom")) === null, "an MP4 is neither")
 const heic = unreadable("IMG_1.HEIC", bytes([0, 0, 0, 24], "ftypheic"), "x");
 check(heic.includes("JPEG") && heic.includes("Most Compatible"), `HEIC says how to get it in: ${heic}`);
 check(unreadable("a.png", bytes([0x89]), "broken").includes("broken"), "anything else says what went wrong");
+// An AVIF the browser read and that is too large is said in numbers, not
+// called damaged.
+const huge = unreadable("a.avif", bytes([0, 0, 0, 24], "ftypavif"), new Error("the picture is 12500 × 12100 — 152 megapixels, more than the 150 the editor can hold"));
+check(huge.includes("152 megapixels") && !huge.includes("damaged"), `too large is said as too large (${huge})`);
 
 // An engine's refusal, said in words.
 check(said(new Error("invalid command: the picture is 9 × 9")) === "the picture is 9 × 9", "the wrapping comes off a sentence");
