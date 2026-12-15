@@ -3654,6 +3654,56 @@ assert(
   await page.screenshot({ path: join(OUT, "guides.png") });
 }
 
+// 8x2b2. A guide drawn out of a ruler at Actual size lands where a shape
+// drawn to the same place does, on a whole pixel: read from the canvas's
+// box where the picture is painted from the pixel it rounds to, it went
+// down a fraction off, and a rectangle drawn to it was 99.83 wide. And
+// the zoom box takes 100 typed while the view is near it but not at it.
+{
+  await newDocument(600, 400, "rgb");
+  // The canvas's box put a fraction into a pixel, as a bar of fractional
+  // height puts it on some screens.
+  const nudge = await page.addStyleTag({
+    content: ".canvas-host { margin-top: 0.22px !important; margin-left: 0.17px !important; }",
+  });
+  await menuClick("View", "Actual size");
+  await page.waitForTimeout(250);
+  const host = await page.locator(".canvas-host").boundingBox();
+  const b = await page.locator("#engine-page").boundingBox();
+  const gx = Math.round(b.x + 250);
+  await page.mouse.move(host.x + 8, host.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(gx, Math.round(b.y + 200), { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  await pickTool("Rect");
+  await page.mouse.move(gx - 100, Math.round(b.y + 100));
+  await page.mouse.down();
+  await page.mouse.move(gx + 2.5, Math.round(b.y + 160), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const w = Number(await page.locator('input[aria-label="W size"]').inputValue());
+  await nudge.evaluate((el) => el.remove());
+  await page.waitForTimeout(150);
+  assert(
+    Math.abs(w - 100) < 1e-6,
+    `the rectangle drawn to the guide is 100 wide (${w}; the canvas box at ${host.x},${host.y})`,
+  );
+  const zoom = page.locator('input[aria-label="Zoom"]');
+  await zoom.fill("99.6");
+  await zoom.press("Enter");
+  await page.waitForTimeout(250);
+  const near = (await page.locator("#engine-page").boundingBox()).width;
+  await zoom.fill("100");
+  await zoom.press("Enter");
+  await page.waitForTimeout(250);
+  const whole = (await page.locator("#engine-page").boundingBox()).width;
+  assert(
+    Math.abs(near - 597.6) < 0.6 && Math.abs(whole - 600) < 0.01,
+    `100 typed into the box reaches 100% from 99.6% (${near} then ${whole})`,
+  );
+}
+
 // 8x2c. Bevel: the layer raised and lit. Lit from the upper left, the
 // inside of its left edge catches the light and the inside of its right
 // edge falls into shade, while the middle is the layer as it was; turn
@@ -3876,6 +3926,22 @@ assert(
   await page.keyboard.up("Alt");
   await page.waitForTimeout(150);
   assert((await overlay.count()) === 0, "let go of alt and they are gone");
+  // An adjustment picked beside the layer is not what is measured from:
+  // its box is the page, and the distances were the page's edges.
+  await menuClick("Adjust", "Exposure");
+  await page.waitForTimeout(200);
+  await page.locator('.layer-name:text-is("Rect 1")').click();
+  await page.locator('.layer-name:text-is("Exposure")').click({ modifiers: ["Shift"] });
+  await page.waitForTimeout(200);
+  await page.mouse.move(...at(250, 100), { steps: 3 });
+  await page.keyboard.down("Alt");
+  await page.waitForTimeout(150);
+  got = await labels();
+  await page.keyboard.up("Alt");
+  assert(
+    got.length === 1 && Math.abs(got[0] - 50) <= 1,
+    `an adjustment picked with it, still the gap between them (${got})`,
+  );
 }
 
 // 8x2f. Align to: with two layers picked the align bar asks what they
@@ -19395,7 +19461,6 @@ assert(
     (await page.locator(".menu-pop").count()) === 0,
     "with the whole menu closing behind it",
   );
-
   // The Layer menu's families, each behind a row of its own, and no
   // more than a screenful of rows on the menu itself — it had been
   // fourteen sentences in one run.
@@ -19549,6 +19614,33 @@ assert(
   }
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.waitForTimeout(300);
+  // Only on a frame goes inside the frame, on top: wrapped in a group, a
+  // frame was a frame no longer, and its export went without it.
+  await menuClick("View", "Fit on screen");
+  await page.waitForTimeout(200);
+  const fb = await page.locator("#engine-page").boundingBox();
+  const fat = (x, y) => [fb.x + (x / 600) * fb.width, fb.y + (y / 400) * fb.height];
+  await pickTool("Frame");
+  await page.mouse.move(...fat(350, 220));
+  await page.mouse.down();
+  await page.mouse.move(...fat(550, 380), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  await page.click('.menu-label:text-is("Adjust")');
+  await page.waitForTimeout(120);
+  await page.locator('.menu-item.has-sub:has-text("Only on")').hover();
+  await page.waitForTimeout(150);
+  await page.locator(".menu-pop.sub .menu-item", { hasText: "Exposure" }).click();
+  await page.waitForTimeout(250);
+  const framed = await names();
+  const frameName = framed.find((n) => n.startsWith("Frame"));
+  assert(
+    frameName !== undefined &&
+      !framed.some((n) => n.includes(" + Exposure")) &&
+      (await page.locator(`.panel ul li:has(.layer-name:text-is("${frameName}")) + li .layer-name`).textContent())?.trim() ===
+        "Exposure",
+    `only on a frame, the adjustment is the frame's own top layer (${framed.join(" | ")})`,
+  );
 }
 
 // 9bk. Which tools are on the rail is a preference. One put away is not

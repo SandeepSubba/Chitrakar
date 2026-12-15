@@ -2632,8 +2632,42 @@ impl Session {
     /// page pixel, wherever the layers sit, and placed back where they
     /// were. A picked layer that is hidden is not drawn and is left as it
     /// was. One step in the history; the answer is the picture.
+    /// The name of a layer under `id` (or what a copy there copies) whose
+    /// picture is kept unread, too large to open beside the rest: it has
+    /// no pixels to be drawn into anything.
+    fn unread_under(&self, id: NodeId) -> Option<String> {
+        let mut stack = vec![(id, 0u32)];
+        while let Some((at, depth)) = stack.pop() {
+            let Ok(node) = self.doc.node(at) else {
+                continue;
+            };
+            let mut unread = false;
+            node.each_resource(&mut |rid| unread |= self.doc.unread(rid).is_some());
+            if unread {
+                return Some(node.name.clone());
+            }
+            if depth > 64 {
+                continue;
+            }
+            if let NodeKind::Instance { of, .. } = &node.kind {
+                stack.push((*of, depth + 1));
+            }
+            if let Ok(kids) = self.doc.children_of(at) {
+                stack.extend(kids.iter().map(|k| (*k, depth + 1)));
+            }
+        }
+        None
+    }
+
     pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
         self.none_locked(ids, "merged")?;
+        // A picture kept unread has no pixels to merge: merged, it came out
+        // clear, and the next save lost what opening had promised to keep.
+        if let Some(name) = ids.iter().find_map(|id| self.unread_under(*id)) {
+            return Err(EngineError::BadCommand(format!(
+                "the picture of “{name}” is too large to open beside the others and is kept as it came, so it cannot be merged"
+            )));
+        }
         if ids.is_empty() {
             return Err(EngineError::BadCommand("nothing is picked".into()));
         }
@@ -4726,6 +4760,15 @@ impl Session {
             .doc
             .parent_of(id)
             .ok_or_else(|| EngineError::BadCommand("cannot adjust the root".into()))?;
+        // A frame is a surface of its own, and wrapped in a group it is a
+        // frame no longer: its export went without the adjustment. One for
+        // the whole frame goes inside it, on top.
+        if matches!(self.doc.node(id)?.kind, NodeKind::Artboard { .. }) {
+            return Err(EngineError::BadCommand(format!(
+                "“{}” is a frame: an adjustment for all of it goes inside it, on top",
+                self.doc.node(id)?.name
+            )));
+        }
         let index = self
             .doc
             .children_of(parent)?
@@ -4980,9 +5023,13 @@ impl Session {
                 let roots: Option<Vec<NodeId>> = clipped_to.or_else(|| {
                     doc.parent_of(id)
                         .filter(|p| *p != doc.root())
+                        // A frame as much as a group: it is a surface of
+                        // its own as well, and an adjustment in one was read
+                        // off the frames beside it.
                         .filter(|p| {
-                            doc.node(*p)
-                                .is_ok_and(|n| matches!(n.kind, NodeKind::Group))
+                            doc.node(*p).is_ok_and(|n| {
+                                matches!(n.kind, NodeKind::Group | NodeKind::Artboard { .. })
+                            })
                         })
                         .map(|group| vec![group])
                 });
@@ -24483,6 +24530,56 @@ mod tests {
         let bins = session.histogram(Some(adj)).unwrap();
         let counted: u32 = bins[..256].iter().sum();
         assert_eq!(counted, 400, "the layer it is clipped to, not the page");
+
+        // In a frame, the frame's layers: the frame beside it is not what
+        // it adjusts. And Only on the frame itself is refused, for wrapped
+        // in a group it would be a frame no longer.
+        let mut session = Session::new(64, 32, ColorMode::Rgb);
+        let root = session.document().root();
+        let mut frames = Vec::new();
+        for (i, name) in ["one", "two"].into_iter().enumerate() {
+            let frame = session.document().peek_next_id();
+            let mut node = Node::artboard(name, 30.0, 30.0, None);
+            node.transform = Transform::translation(32.0 * i as f32, 0.0);
+            session
+                .apply(Command::AddNode {
+                    parent: root,
+                    index: i,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            let rect = add_rect(&mut session, name, 20.0, 20.0);
+            session.reparent(rect, frame, 0).unwrap();
+            session
+                .apply(Command::SetTransform {
+                    id: rect,
+                    transform: Transform::default(),
+                })
+                .unwrap();
+            frames.push(frame);
+        }
+        let adj = session
+            .add_over_selection(
+                frames[1],
+                1,
+                Box::new(Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: -1.0 },
+                )),
+            )
+            .unwrap();
+        let bins = session.histogram(Some(adj)).unwrap();
+        let counted: u32 = bins[..256].iter().sum();
+        assert_eq!(counted, 400, "its own frame's layer, not the other frame's");
+        assert!(session
+            .adjust_node(
+                frames[0],
+                Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: -1.0 },
+                ),
+            )
+            .is_err());
     }
 
     #[test]
@@ -33449,6 +33546,43 @@ mod tests {
     /// A layer clipped to one that is not merged with it is refused
     /// rather than clipped to another: a tag clipped to its panel, merged
     /// with the layer under the panel, vanished.
+    #[test]
+    fn a_picture_kept_unread_is_not_merged() {
+        let mut doc = chitrakar_doc::Document::new(16, 16, ColorMode::Rgb);
+        let root = doc.root();
+        for (name, rgba) in [("drawn", [255u8, 0, 0, 255]), ("kept", [0, 0, 255, 255])] {
+            let resource_id = doc.add_resource(4, 4, rgba.repeat(16));
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::raster(
+                    name,
+                    chitrakar_doc::RasterRef {
+                        resource_id,
+                        width: 4,
+                        height: 4,
+                        corners: None,
+                        develop: None,
+                    },
+                )),
+            })
+            .unwrap();
+        }
+        let saved = chitrakar_codecs::save_chitra(&doc).unwrap();
+        let opened = chitrakar_codecs::load_chitra_within(&saved, 64 + 8)
+            .unwrap()
+            .doc;
+        let mut s = Session::from_document(opened);
+        let kids = s.document().children_of(root).unwrap().to_vec();
+        let unread = kids
+            .iter()
+            .copied()
+            .find(|id| s.unread_under(*id).is_some())
+            .expect("one kept unread");
+        assert!(s.merge_layers(&[unread]).is_err(), "alone");
+        assert!(s.merge_layers(&kids).is_err(), "with the other");
+    }
+
     #[test]
     fn a_clipped_layer_is_not_merged_away_from_its_base() {
         let mut s = Session::new(100, 60, ColorMode::Rgb);

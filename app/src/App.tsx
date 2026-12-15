@@ -7337,7 +7337,14 @@ export function App() {
     const positionOf = (ev: { clientX: number; clientY: number }) => {
       const v = guideNow.current.view;
       const r = host.getBoundingClientRect();
-      return vertical ? (ev.clientX - r.left - v.x) / v.zoom : (ev.clientY - r.top - v.y) / v.zoom;
+      // From the whole device pixel the picture is painted from, as
+      // `docPoint` reads: from the box's own fraction, a guide pulled to
+      // the ruler's 250 at 100% went down at 249.83, and what caught it
+      // came out 99.83 wide.
+      const dpr = window.devicePixelRatio || 1;
+      const left = Math.round(r.left * dpr) / dpr;
+      const top = Math.round(r.top * dpr) / dpr;
+      return vertical ? (ev.clientX - left - v.x) / v.zoom : (ev.clientY - top - v.y) / v.zoom;
     };
     // Dropping a guide back on a ruler is how one is thrown away, so the
     // gesture has to know where the rulers are.
@@ -8680,8 +8687,12 @@ export function App() {
   const measureAt = (x: number, y: number, alt: boolean) => {
     const clear = () => setMeasures((m) => (m ? null : m));
     if (!session || !alt || tool !== "Move" || selectionSet.length === 0) return clear();
+    // Not from an adjustment picked beside a shape, whose box is the
+    // page: the distances were the page's edges to the other layer.
     const a = union(
-      selectionSet.map((id) => boxOf(session.bounds_of(id))).filter((b): b is Box => b !== null),
+      boxedOnly(selectionSet)
+        .map((id) => boxOf(session.bounds_of(id)))
+        .filter((b): b is Box => b !== null),
     );
     if (!a) return clear();
     const hit = session.hit_test(x, y) as NodeId | undefined;
@@ -10521,7 +10532,14 @@ export function App() {
   const putAdjustment = (only: boolean, name: string, kind: NodeKind) => {
     const preset = { name, kind };
     if (!session) return;
-    if (only && selected !== null) {
+    // Only on a frame is the frame's own top: a frame is a surface of its
+    // own already, and wrapped in a group it was a frame no longer — its
+    // export went without the adjustment, and its place on the page moved.
+    const frameTop: [number, number] | null =
+      only && selected !== null && layerAt(selected)?.kind === "artboard"
+        ? [selected, session.child_count(selected)]
+        : null;
+    if (only && selected !== null && !frameTop) {
       try {
         const group = session.adjust_node(
           selected,
@@ -10562,7 +10580,7 @@ export function App() {
     // copy's own layer picked, it goes on top of the page.
     try {
       const id = session.add_over_selection(
-        ...adjustmentPlace(),
+        ...(frameTop ?? adjustmentPlace()),
         JSON.stringify(nodePayload(preset.name, preset.kind)),
       ) as number;
       setSelected(id as NodeId);
@@ -14941,10 +14959,10 @@ export function App() {
   // which put a gradient mask on the photograph, or the next raw's Place.
   const developingWas = useRef(developing);
   /** Where the last press anywhere was. */
-  const lastPress = useRef<[number, number]>([-1e9, -1e9]);
+  const lastPress = useRef<[number, number, boolean]>([-1e9, -1e9, false]);
   useEffect(() => {
     const press = (e: PointerEvent) => {
-      lastPress.current = [e.clientX, e.clientY];
+      lastPress.current = [e.clientX, e.clientY, e.pointerType === "touch"];
     };
     window.addEventListener("pointerdown", press, true);
     return () => window.removeEventListener("pointerdown", press, true);
@@ -14955,9 +14973,12 @@ export function App() {
     if (!was || developing === was) return;
     // Only where the press that closed it was: the next click elsewhere —
     // a menu, a layer — is meant, however soon it comes.
-    const at = lastPress.current;
+    // A finger's second tap lands further off its first than a mouse's
+    // click does: twelve pixels let one at fifteen reach the panel.
+    const [x, y, touch] = lastPress.current;
+    const reach = touch ? 40 : 12;
     const swallow = (e: Event) => {
-      if (!(e instanceof MouseEvent) || Math.hypot(e.clientX - at[0], e.clientY - at[1]) > 12) return;
+      if (!(e instanceof MouseEvent) || Math.hypot(e.clientX - x, e.clientY - y) > reach) return;
       e.stopPropagation();
       e.preventDefault();
     };
@@ -17506,6 +17527,9 @@ export function App() {
             // re-reads rather than leaving a stale draft in the field.
             key={Math.round(view.zoom * 1000)}
             defaultValue={Math.round(view.zoom * 100)}
+            onInput={(e) => {
+              e.currentTarget.dataset.typed = "1";
+            }}
             onKeyDown={(e) => {
               // The arrows go by fives, to the next five: the browser's own
               // went from the box's least (1) by fives, 123 to 126 to 131.
@@ -17516,14 +17540,20 @@ export function App() {
                 const at = Number.isFinite(v) && v > 0 ? v : Math.round(view.zoom * 100);
                 const next = e.key === "ArrowUp" ? Math.floor(at / 5) * 5 + 5 : Math.ceil(at / 5) * 5 - 5;
                 el.value = String(Math.min(Math.round(MAX_ZOOM * 100), Math.max(Math.round(minZoom() * 100), next)));
+                el.dataset.typed = "1";
                 return;
               }
               fieldKeys(e);
             }}
             onBlur={(e) => {
-              if (asGiven(e.currentTarget)) return;
               const el = e.currentTarget;
               const v = Number(el.value);
+              // The box shows the view to a whole percent, so a page fitted
+              // at 99.72% read 100, and typing 100 was taken as no change:
+              // nothing but Actual size reached 100%. Typed is a change even
+              // when it is what the box rounded the view to; tabbed past is not.
+              if (asGiven(el) && el.dataset.typed !== "1") return;
+              delete el.dataset.typed;
               if (el.value.trim() !== "" && Number.isFinite(v) && v > 0) zoomTo(v / 100);
               // What is not a zoom is not kept in the box — nor a number
               // held to the limit the view is already at, which changes
@@ -19781,7 +19811,7 @@ export function App() {
               {spacing.map((g, i) => {
                 const [x1, y1] = [view.x + g.from[0] * view.zoom, view.y + g.from[1] * view.zoom];
                 const [x2, y2] = [view.x + g.to[0] * view.zoom, view.y + g.to[1] * view.zoom];
-                const label = String(inUnits(g.length, units, docDpi));
+                const label = shownNumber(inUnits(g.length, units, docDpi));
                 const [mx, my] = [(x1 + x2) / 2, (y1 + y2) / 2];
                 const w = label.length * 7 + 8;
                 return (
@@ -19808,7 +19838,7 @@ export function App() {
               {measures.gaps.map((g, i) => {
                 const [x1, y1] = [view.x + g.from[0] * view.zoom, view.y + g.from[1] * view.zoom];
                 const [x2, y2] = [view.x + g.to[0] * view.zoom, view.y + g.to[1] * view.zoom];
-                const label = String(inUnits(g.length, units, docDpi));
+                const label = shownNumber(inUnits(g.length, units, docDpi));
                 const [mx, my] = [(x1 + x2) / 2, (y1 + y2) / 2];
                 const w = label.length * 7 + 8;
                 return (

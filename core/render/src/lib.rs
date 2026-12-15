@@ -633,6 +633,21 @@ pub fn node_visual_bounds_in(
     visual_box(doc, id, outer)
 }
 
+/// Whether `of`, or what it is a copy of in turn, is a shape with a
+/// border.
+fn copies_a_border(doc: &Document, mut of: NodeId) -> bool {
+    for _ in 0..64 {
+        match doc.node(of).map(|m| &m.kind) {
+            Ok(NodeKind::Vector {
+                stroke: Some(_), ..
+            }) => return true,
+            Ok(NodeKind::Instance { of: next, .. }) => of = *next,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The upright box on the page round what a layer draws, its own corners
 /// carried through the whole of `outer` (the space it is placed in) and
 /// its own transform at once, and a group's children each through theirs.
@@ -898,17 +913,9 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
             // border, as the original is said to be: its bare box left
             // the border out, and aligned left a copy's ink started a
             // border's width short of the original's.
-            Ok(Some(_))
-                if doc.node(*of).is_ok_and(|m| {
-                    matches!(
-                        m.kind,
-                        NodeKind::Vector {
-                            stroke: Some(_),
-                            ..
-                        }
-                    )
-                }) =>
-            {
+            // A copy of such a copy as well: read through the first copy,
+            // it was the bare box again.
+            Ok(Some(_)) if copies_a_border(doc, *of) => {
                 let original = doc.node(*of)?.transform;
                 match invert(original) {
                     Some(back) => visual_box(doc, *of, t.compose(back))?,
@@ -29315,6 +29322,25 @@ mod tests {
             assert!(
                 (o.0 - c.0).abs() < 1e-3 && (o.1 - c.1).abs() < 1e-3,
                 "{align:?}: the copy's box {c:?} against {o:?}"
+            );
+            // A copy of the copy as well: read through the first, it was
+            // the bare box.
+            let mut again = Node::instance("again", copy);
+            again.transform = Transform::translation(0.0, 50.0);
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: Box::new(again),
+            })
+            .unwrap();
+            let again = doc.children_of(root).unwrap()[2];
+            let a = match node_visual_bounds(&doc, again).unwrap() {
+                Bounds::Rect(x0, y0, x1, y1) => (x1 - x0, y1 - y0),
+                other => panic!("{other:?}"),
+            };
+            assert!(
+                (o.0 - a.0).abs() < 1e-3 && (o.1 - a.1).abs() < 1e-3,
+                "{align:?}: the copy's copy's box {a:?} against {o:?}"
             );
             let page = render(&doc).unwrap();
             // Just outside the box on the left, in the border's outer part.

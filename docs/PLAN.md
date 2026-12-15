@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-sixth: a draft of an unread picture stopping the
+     engine, Merge clearing one, a zip64 locator taken alone, style
+     borders running to infinity, copies of copies short of their
+     borders, adjustments in frames reading the frames beside them and
+     Only on a frame unmaking it, a finger's double tap past the develop
+     window, guides a fraction off their pixel, a zoom box that would not
+     take 100, Alt distances from an adjustment's page.
      The ninety-fifth: pictures past the budget kept unread and saved
      back, a zip64 word let pass, copies of groups cut and copies' boxes
      short of their borders, styles blind to a shape's own scale and to
@@ -13303,6 +13310,47 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-sixth audit (December 2026).** Its check of round 95: a
+  draft holding a picture kept unread decoded it on Restore and stopped
+  the engine (`restore_part` keeps it unread past the budget, as opening
+  does); Merge took an unread picture in and the merged layer came out
+  clear (refused, `unread_under`); a zip64 locator's four bytes alone let
+  the endless ends through (the locator must point at a zip64 end record
+  whose directory starts where it says); a finger's second tap fifteen
+  pixels off its first reached the panel under the develop window (forty
+  for a finger); a copy of a copy of a bordered shape was said to be its
+  bare box (the chain followed). Limits: a copy of a group holding a copy
+  leaves stale pixels where the inner copy's border was when its
+  original changes; IBM Plex Sans JP is no longer taken for CJK; a
+  Straighten kept with nothing to carry still leaves a Keep step; a
+  float TIFF past 75 megapixels is refused.
+  Its editing pass, adjustments and filters: an adjustment in a frame
+  read its graph and Auto off the whole page under it (a frame bounds it
+  as a group does); Only on a frame wrapped the frame in a group, where
+  it was a frame no longer and its export went without the adjustment
+  (it goes inside the frame, on top, and the engine refuses to wrap
+  one). Limits: a turned layer's motion blur and emboss keep the page's
+  directions; median reads values above white as white; Levels lets
+  black pass white; a threshold in a PDF is a picture.
+  Its files pass, files that hold too much: a style's border of 3e38 in a
+  file went to infinity given in a grown group (held in reason on
+  opening, `hold_numbers_in_reason`, and when grown, `border_grown`).
+  Limits: the export window does not say a picture kept unread is left
+  out; pasting a layer whose picture is unread pastes nothing to draw; a
+  `.chitra` zipped inside a folder is refused; Restore's words for an
+  unread picture are the opening's.
+  Its interface pass, the canvas's view: a guide drawn out of a ruler
+  went down a fraction off the pixel a shape drawn there takes (from the
+  whole device pixel the picture is painted from, as `docPoint` reads);
+  the zoom box showed 100 at 99.72% and took 100 typed as no change
+  (typed is a change); Alt distances with an adjustment picked beside a
+  shape were the page's edges (`boxedOnly`); distance labels wrote a
+  point where the page's language writes a comma (`shownNumber`).
+  Limits: a pan slows with every layer (the whole editor re-renders and
+  the layer list is not virtualised: 133 ms a step at 5000 layers); a
+  picture zoomed in is drawn smooth, not as squares; outlines and rulers
+  stand a fraction of a pixel off the painted picture; a line's ends
+  snap only while it is drawn; a trackpad's scroll zooms.
   **A ninety-fifth audit (December 2026).** Its check of round 94: back
   at three gigabytes, five pictures of 150 megapixels opened and the first
   frame stopped the engine; at two, the picture left out was lost at the

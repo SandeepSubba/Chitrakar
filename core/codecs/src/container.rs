@@ -326,6 +326,16 @@ pub fn restore_part(
     name: &str,
     bytes: Vec<u8>,
 ) -> bool {
+    restore_part_within(doc, kept, name, bytes, PICTURES_MOST)
+}
+
+fn restore_part_within(
+    doc: &mut Document,
+    kept: &mut WrittenPictures,
+    name: &str,
+    bytes: Vec<u8>,
+    pictures_most: u64,
+) -> bool {
     if let Some(id) = name.strip_prefix(ORIGINALS) {
         return doc.restore_original_bytes(id, bytes);
     }
@@ -335,11 +345,21 @@ pub fn restore_part(
     else {
         return false;
     };
-    if !doc
+    let Some((w, h)) = doc
         .resource(id)
-        .is_some_and(|r| crate::says_size(&bytes, r.width, r.height))
-    {
+        .filter(|r| crate::says_size(&bytes, r.width, r.height))
+        .map(|r| (r.width as u64, r.height as u64))
+    else {
         return false;
+    };
+    // Held to what opening holds pictures to: past it, kept as it came and
+    // not drawn, as the file it was a draft of kept it. Decoded whole, a
+    // draft of a document whose pictures passed the budget stopped the
+    // engine at its first frame, every time Restore was pressed.
+    let held: u64 = doc.resources().map(|(_, r)| r.rgba8.len() as u64).sum();
+    if held + w * h * 4 > pictures_most {
+        doc.keep_unread(id, bytes);
+        return true;
     }
     let Ok(img) = crate::decode(&bytes) else {
         return false;
@@ -477,6 +497,14 @@ pub fn load_chitra_with_fonts(bytes: &[u8]) -> Result<Opened, ContainerError> {
 /// good.
 const PICTURES_MOST: u64 = 2 << 30;
 
+/// [`load_chitra_with_fonts`] with another picture budget than the
+/// engine's: what a test of a picture kept unread opens with, at a size a
+/// test can make.
+#[doc(hidden)]
+pub fn load_chitra_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerError> {
+    load_within(bytes, pictures_most)
+}
+
 fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerError> {
     // A zip ends with one record saying where its directory is; the
     // reader looks for a directory from every record it finds, and a
@@ -497,7 +525,29 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
         // A zip64 end says its directory is elsewhere, in a locator just
         // before it: taken at its word without one, a last end saying so
         // let ninety thousand false ones be tried again.
-        (start == 0xFFFF_FFFF && at >= 20 && bytes.get(at - 20..at - 16) == Some(b"PK\x06\x07"))
+        // And the locator is read, not only seen: the zip64 end it points
+        // at, and the directory that names, must be there — its four bytes
+        // alone let two hundred thousand false ends hold the page a minute.
+        let long = |b: &[u8], i: usize| -> Option<usize> {
+            let w: [u8; 8] = b.get(i..i + 8)?.try_into().ok()?;
+            usize::try_from(u64::from_le_bytes(w)).ok()
+        };
+        let zip64 = || -> Option<bool> {
+            let loc = at.checked_sub(20)?;
+            if bytes.get(loc..loc + 4)? != b"PK\x06\x07" {
+                return Some(false);
+            }
+            let end64 = long(bytes, loc + 8)?;
+            if end64 >= loc || bytes.get(end64..end64 + 4)? != b"PK\x06\x06" {
+                return Some(false);
+            }
+            let (size, start) = (long(bytes, end64 + 40)?, long(bytes, end64 + 48)?);
+            Some(
+                start.checked_add(size).is_some_and(|e| e <= end64)
+                    && bytes.get(start..start + 4) == Some(b"PK\x01\x02"),
+            )
+        };
+        (start == 0xFFFF_FFFF && zip64() == Some(true))
             || (start.checked_add(size).is_some_and(|e| e <= at)
                 && bytes.get(start..start + 4) == Some(b"PK\x01\x02"))
     };
@@ -888,6 +938,30 @@ mod tests {
                 "{p}"
             );
         }
+        // Restored from the draft under the same budget: one drawn, one
+        // kept unread again, rather than both decoded whole.
+        let skeleton = save_chitra_skeleton(&opened, &[]).unwrap();
+        let mut back = load_chitra(&skeleton).unwrap();
+        let mut kept_back = WrittenPictures::default();
+        for p in &parts {
+            let bytes = draft_part(&opened, &mut written, p)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            assert!(
+                restore_part_within(&mut back, &mut kept_back, p, bytes, 64 + 8),
+                "{p}"
+            );
+        }
+        let drawn = [&red, &blue]
+            .iter()
+            .filter(|id| back.resource(id).is_some_and(|r| !r.rgba8.is_empty()))
+            .count();
+        let kept = [&red, &blue]
+            .iter()
+            .filter(|id| back.unread(id).is_some())
+            .count();
+        assert_eq!((drawn, kept), (1, 1), "restored as opened");
     }
 
     /// A file of ninety thousand zip end records is refused at once: the
@@ -916,6 +990,21 @@ mod tests {
         assert!(
             at.elapsed().as_secs_f32() < 2.0,
             "zip64's word: {:?}",
+            at.elapsed()
+        );
+        // Nor with a locator's four bytes before it that point at nothing.
+        let mut located = bytes.clone();
+        located.extend_from_slice(b"PK\x06\x07");
+        located.extend_from_slice(&[0; 16]);
+        located.extend_from_slice(b"PK\x05\x06");
+        located.extend_from_slice(&[
+            0, 0, 0, 0, 1, 0, 1, 0, 46, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0,
+        ]);
+        let at = std::time::Instant::now();
+        assert!(load_chitra(&located).is_err());
+        assert!(
+            at.elapsed().as_secs_f32() < 2.0,
+            "a locator's bytes alone: {:?}",
             at.elapsed()
         );
 

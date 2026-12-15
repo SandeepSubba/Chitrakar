@@ -525,11 +525,7 @@ impl Look {
     /// what was seen.
     pub fn bordered_by(mut self, k: f32) -> Look {
         if let (Some(stroke), true) = (&mut self.stroke, k.is_finite() && k > 0.0 && k != 1.0) {
-            stroke.width *= k;
-            for d in &mut stroke.dash {
-                *d *= k;
-            }
-            stroke.dash_offset *= k;
+            border_grown(stroke, k);
         }
         self
     }
@@ -562,15 +558,23 @@ impl Look {
         let k = (carry.a * carry.d - carry.b * carry.c).abs().sqrt();
         if let Some(stroke) = &mut out.stroke {
             if k.is_finite() && k > 0.0 {
-                stroke.width *= k;
-                for d in &mut stroke.dash {
-                    *d *= k;
-                }
-                stroke.dash_offset *= k;
+                border_grown(stroke, k);
             }
         }
         out
     }
+}
+
+/// A border's lengths grown `k` times and held to what a number can say:
+/// a style's border of 3e38 kept at the page and given in a group grown
+/// twice was infinite, and drew nothing.
+fn border_grown(stroke: &mut Stroke, k: f32) {
+    let grown = |v: f32| (v * k).clamp(-1e9, 1e9);
+    stroke.width = grown(stroke.width);
+    for d in &mut stroke.dash {
+        *d = grown(*d);
+    }
+    stroke.dash_offset = grown(stroke.dash_offset);
 }
 
 /// How a block of text is set, without its words or where it stands
@@ -1238,6 +1242,18 @@ impl Document {
         for guide in &mut self.guides {
             let (Guide::Vertical(v) | Guide::Horizontal(v)) = guide;
             held += near(v, 0.0) as usize;
+        }
+        // A style's border, which is grown by the group a layer given it
+        // sits in: one of 3e38 kept in a file went to infinity.
+        for kept in &mut self.styles {
+            if let Some(stroke) = &mut kept.look.stroke {
+                let mut moved = near(&mut stroke.width, 1.0);
+                for d in &mut stroke.dash {
+                    moved |= near(d, 0.0);
+                }
+                moved |= near(&mut stroke.dash_offset, 0.0);
+                held += moved as usize;
+            }
         }
         for node in self.nodes.values_mut() {
             if let NodeKind::Filter(filter) = &mut node.kind {
@@ -3378,6 +3394,53 @@ mod tests {
         };
         assert_eq!(sigma, 1e9);
         // And held, nothing more to hold.
+        assert_eq!(doc.hold_numbers_in_reason(), 0);
+    }
+
+    /// A style's border a file puts at 3e38 is held in reason on opening,
+    /// and grown by a group it is given in, it stays a number: it went to
+    /// infinity and drew nothing.
+    #[test]
+    fn a_style_border_is_held_in_reason() {
+        let mut doc = Document::new(64, 48, chitrakar_color::ColorMode::Rgb);
+        let stroke: Stroke = serde_json::from_value(serde_json::json!({
+            "color": chitrakar_color::AuthoredColor::Srgb { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            "width": 3e38,
+            "dash": [3e38, 2.0],
+        }))
+        .unwrap();
+        let look = Look {
+            fill: None,
+            stroke: Some(stroke),
+            gradient: None,
+            effects: Vec::new(),
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            text: None,
+            page: true,
+        };
+        let grown = look.clone().bordered_by(4.0).stroke.unwrap();
+        assert_eq!((grown.width, grown.dash[0], grown.dash[1]), (1e9, 1e9, 8.0));
+        let carried = look
+            .carried(
+                Transform {
+                    a: 4.0,
+                    d: 4.0,
+                    ..Transform::default()
+                },
+                Transform::default(),
+            )
+            .stroke
+            .unwrap();
+        assert_eq!(carried.width, 1e9);
+        doc.styles = vec![KeptStyle {
+            name: "far".into(),
+            look,
+            id: 1,
+        }];
+        assert_eq!(doc.hold_numbers_in_reason(), 1);
+        let held = doc.styles[0].look.stroke.as_ref().unwrap();
+        assert_eq!((held.width, held.dash[0], held.dash[1]), (1e9, 1e9, 2.0));
         assert_eq!(doc.hold_numbers_in_reason(), 0);
     }
 
