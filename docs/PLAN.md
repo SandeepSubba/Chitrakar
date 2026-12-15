@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-seventh: thin strokes vanishing at a fit-to-window
+     zoom, a Pen double-click starting a hidden path, a restored draft
+     silent about its unread picture, Escape in the zoom box zooming,
+     styles' effects running to infinity, frames' grounds in an
+     adjustment's Auto, Only on a copy of a frame, font bombs by points
+     and by substitution, styled runs breaking Arabic words, the bundled
+     face loaded as another, clipped layers cut to whatever landed under
+     them, Select all past a search, a History press lost to a rename.
      The ninety-sixth: a draft of an unread picture stopping the
      engine, Merge clearing one, a zip64 locator taken alone, style
      borders running to infinity, copies of copies short of their
@@ -13310,6 +13318,62 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-seventh audit (December 2026).** Its check of round 96: a
+  draft restored past the picture budget said nothing of the picture it
+  kept unread (said afresh as each part comes back, `say_unread`); Escape
+  in the zoom box left the box marked as typed, and leaving it zoomed to
+  the rounded number shown (Escape lets it go); a kept style's effects in
+  a file were held only at a layer, and carried into a grown group went
+  to infinity and were wiped to nothing (held on opening, and an
+  infinity is held at the far limit, not at nought); an adjustment
+  clipped to a layer in a grounded frame, or in a group there, read the
+  frame's ground for its Auto (grounds it does not see are let go of in
+  what it reads); Only on a live copy of a frame wrapped it in a group
+  and its export went without (refused, the adjustment going in the
+  frame it copies). Limits: which picture a restored draft keeps unread
+  follows the parts' order, not the file's; Trace, Pick from layer and
+  Pick subject call an unread picture empty; `unread_under` stops at 64
+  levels; a zip comment holding an end signature counts toward the
+  ends refused; Trim page does not see an unread picture.
+  Its editing pass, paths and the Pen: a stroke thinner than a device
+  pixel drew nothing where it fell between the sampler's probes — a
+  one-pixel line seen at a quarter, in the view and in a small export
+  alike (laid a pixel wide at its width's share of the colour,
+  `hairline`, except on a layer wearing an effect that draws, which
+  reads the silhouette; a square rectangle's band is exact already); a
+  double-click on the first anchor closed the path and its second press
+  began another there, hidden under the corner (swallowed where the path
+  closed). Limits: Stroke to shape on a layer grown many times samples
+  in its own units; Round corners says a compound path has no sharp
+  corner; Mirror page and undo drift by a hundred-thousandth; clicking
+  the first anchor with two down adds a third.
+  Its files pass, text and fonts: a composite letter of four thousand
+  copies of one glyph of 65,535 points passed as four thousand pieces and
+  stopped the engine (points counted too, at most half a million a
+  letter); a face whose substitutions turned each letter into sixteen
+  thousand glyphs held the page for seconds a frame (set a glyph a
+  character past sixteen a letter); a stretch made bold, larger or raised
+  inside an Arabic word broke its letters apart (each piece shaped with
+  the letters either side as context); the bundled face's own file,
+  loaded, became "DejaVu Sans 2" and was carried in every save (taken as
+  the bundled face). Limits: a Devanagari conjunct split by a change of
+  size still shows its halant; Bold does not pair with a loaded bold cut
+  named after its file; marks stacked past half an em are clipped in
+  pictures; U+2028 and U+2029 are neither breaks nor spaces; a letter a
+  face lacks falls back differently in an SVG; copy-out order of turned
+  text follows the reader.
+  Its interface pass, the Layers and Properties panels: a clipped layer
+  whose base moved from under it, or which was moved itself, or sent to
+  the back, kept its clip unseen, and the next layer to land under it cut
+  it to that layer (let go of in the same step, `release_stranded_clips`);
+  Select all with a search on picked every layer, and Delete took the
+  document (what the list shows); a History row pressed while a name was
+  being typed did nothing, the rename's step having scrolled the list
+  (the row the press began on); the Round by box ran past a narrow panel
+  and scrolled it sideways (held to its row). Limits: a locked group is
+  rearranged freely from the panel; a live copy's rows draw a drop line
+  for a drop that is then refused; a long layer name makes a tall History
+  row; two Exposure layers picked edit the first with nothing said.
   **A ninety-sixth audit (December 2026).** Its check of round 95: a
   draft holding a picture kept unread decoded it on Restore and stopped
   the engine (`restore_part` keeps it unread past the budget, as opening

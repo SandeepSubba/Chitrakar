@@ -3694,6 +3694,14 @@ assert(
   await zoom.press("Enter");
   await page.waitForTimeout(250);
   const near = (await page.locator("#engine-page").boundingBox()).width;
+  // Typed and taken back with Escape, it is nothing: leaving the box
+  // zoomed to the 100 it showed.
+  await zoom.fill("250");
+  await zoom.press("Escape");
+  await zoom.press("Tab");
+  await page.waitForTimeout(250);
+  const kept = (await page.locator("#engine-page").boundingBox()).width;
+  assert(Math.abs(kept - near) < 0.01, `Escape in the zoom box leaves the view as it was (${near} then ${kept})`);
   await zoom.fill("100");
   await zoom.press("Enter");
   await page.waitForTimeout(250);
@@ -7260,6 +7268,69 @@ assert(
     Math.abs(pw - 208) < 3 && ph < 12,
     `the segment went level rather than where it was clicked (${pw}x${ph})`,
   );
+}
+
+// 9j6a. A double-click on the first anchor closes the path on its first
+// press, and its second is not the start of another: it began a new path
+// there, hidden under the corner, and the next click drew a line from it.
+{
+  await newDocument(400, 300, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  const count = () => page.locator(".panel ul.layer-list li[data-id]").count();
+  await pickTool("Pen");
+  for (const [x, y] of [[100, 100], [200, 100], [150, 175]]) {
+    await page.mouse.click(...at(x, y));
+    await page.waitForTimeout(120);
+  }
+  await page.mouse.dblclick(...at(100, 100));
+  await page.waitForTimeout(250);
+  await page.mouse.click(...at(300, 250));
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+  assert((await count()) === 1, `one closed path, and no line from its corner (${await count()} layers)`);
+}
+
+// 9j6a2. With the list narrowed by a search, Select all picks what the
+// list shows: it picked every layer, and Delete took the document. And a
+// History row pressed while a name is being typed goes to that step: the
+// rename, set down as the press took the focus, scrolled the list a row
+// and the press did nothing.
+{
+  await newDocument(400, 300, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  const count = () => page.locator(".panel ul.layer-list li[data-id]").count();
+  for (const x of [40, 160, 280]) {
+    await pickTool("Rect");
+    await page.mouse.move(...at(x, 40));
+    await page.mouse.down();
+    await page.mouse.move(...at(x + 60, 100), { steps: 3 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+  }
+  await pickTool("Move");
+  const find = page.locator('input[aria-label="Find layers"]');
+  await find.fill("Rect 2");
+  await page.waitForTimeout(200);
+  await page.mouse.click(...at(390, 290));
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(250);
+  await find.fill("");
+  await page.waitForTimeout(250);
+  const names = (await page.locator(".panel ul li .layer-name").allTextContents()).map((n) => n.trim());
+  assert(
+    names.length === 2 && !names.includes("Rect 2"),
+    `Select all with a search on picked what the list showed (${names.join(", ")})`,
+  );
+  await page.locator(".panel ul li", { hasText: "Rect 1" }).locator(".layer-name").dblclick();
+  await page.locator('input[aria-label="Layer name"]').fill("Sky");
+  await page.locator(".history li:not(.history-start) button").first().click();
+  await page.waitForTimeout(300);
+  assert((await count()) === 1, `the History row pressed while renaming was gone to (${await count()} layers)`);
 }
 
 // 9j6b. The seventy-second audit's paths and windows: redo with a path

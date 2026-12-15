@@ -2837,10 +2837,14 @@ impl Effect {
     /// `Document::hold_effects_in_range`); whether any had to change.
     pub fn hold_in_range(&mut self) -> bool {
         fn hold(v: &mut f32, lo: f32, hi: f32) -> bool {
-            let to = if v.is_finite() {
-                v.clamp(lo, hi)
-            } else {
+            // An infinity is as far as can be, not nothing: a length of
+            // 3e38 carried into a group grown four times went past what a
+            // number says, and the shadow or the outline it was came out
+            // of nothing at all. What is no number at all is nothing.
+            let to = if v.is_nan() {
                 lo.max(0.0).min(hi)
+            } else {
+                v.clamp(lo, hi)
             };
             let changed = to != *v;
             *v = to;

@@ -4931,6 +4931,24 @@ fn render_child(
                         // curve: gone. Every other caller — the hit test,
                         // the PDF exporter, the GPU backend — passed the
                         // shape itself already.
+                        // A stroke under a device pixel wide is laid a pixel
+                        // wide at its width's share of the colour: the same
+                        // ink, in a band the sampler cannot step over. Laid
+                        // as it is, a one-pixel line seen at a quarter fell
+                        // between the probes of every pixel and drew
+                        // nothing, in the view and in a small export alike.
+                        // A square rectangle's band is worked out exactly
+                        // and needs none of it.
+                        // Not under effects, which read the silhouette the
+                        // layer draws: an outline round a faint band is
+                        // narrower than one round the line sampled.
+                        let thin = (!node.effects.iter().any(|e| e.draws()))
+                            .then(|| hairline(shape, stroke, t))
+                            .flatten();
+                        let (stroke, color) = match &thin {
+                            Some((wide, share)) => (wide, scale_alpha(color, *share)),
+                            None => (stroke, color),
+                        };
                         let pieces = stroke_pieces(shape, stroke);
                         let index = PieceIndex::of(&pieces);
                         paint_shape(
@@ -9099,6 +9117,29 @@ fn clear_of_corners(width: f32, height: f32, reach: f32, inv: Inverse, px: u32, 
     let (lx0, lx1) = (ax.min(bx), ax.max(bx));
     let (ly0, ly1) = (ay.min(by), ay.max(by));
     (lx0 >= reach && lx1 <= width - reach) || (ly0 >= reach && ly1 <= height - reach)
+}
+
+/// A stroke too thin to sample as it is, widened to one device pixel,
+/// with the share of the colour that keeps its ink what it was; `None`
+/// for one wide enough, or one whose band is worked out exactly (a
+/// rectangle's, undashed).
+fn hairline(
+    shape: &VectorShape,
+    stroke: &chitrakar_doc::Stroke,
+    t: Transform,
+) -> Option<(chitrakar_doc::Stroke, f32)> {
+    if matches!(shape, VectorShape::Rect { .. }) && stroke.dash.iter().all(|d| *d <= 0.0) {
+        return None;
+    }
+    let shown = stroke.width * (t.a * t.d - t.b * t.c).abs().sqrt();
+    if !(shown > 0.0 && shown < 1.0) {
+        return None;
+    }
+    let wide = chitrakar_doc::Stroke {
+        width: stroke.width / shown,
+        ..stroke.clone()
+    };
+    Some((wide, shown))
 }
 
 /// Exact coverage of an axis-aligned local-space box over one device
@@ -35373,6 +35414,105 @@ mod tests {
         assert!(
             y0 < 5.0 || y1 > 25.0,
             "spline overshoot in bounds ({y0}..{y1})"
+        );
+    }
+
+    #[test]
+    fn a_stroke_thinner_than_a_pixel_keeps_its_ink() {
+        // A level line, an upright one and a circle, each stroked one
+        // pixel wide, seen at a quarter: their ink is a quarter as wide,
+        // and was not drawn at all. And a quarter-pixel line at full size,
+        // which drew nothing where it fell between the probes.
+        let line = |points: Vec<[f32; 2]>, width: f32| {
+            let mut node = Node::vector(
+                "line",
+                VectorShape::Path {
+                    points,
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { stroke, .. } = &mut node.kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    width,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: StrokeCap::Butt,
+                    join: Default::default(),
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                    align: None,
+                });
+            }
+            node
+        };
+        let ink = |node: Node, zoom: f32| -> f32 {
+            let mut doc = Document::new(400, 400, ColorMode::Rgb);
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let side = (400.0 * zoom) as u32;
+            let mut surface = Surface::new(side, side);
+            let view = Transform {
+                a: zoom,
+                d: zoom,
+                ..Transform::default()
+            };
+            let clip = ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: side,
+                y1: side,
+            };
+            render_region_at(&doc, &mut surface, clip, view).unwrap();
+            surface.pixels.iter().map(|p| p.a).sum()
+        };
+        for zoom in [0.25f32, 0.1] {
+            for (what, points) in [
+                ("level", vec![[50.0, 101.3], [350.0, 101.3]]),
+                ("upright", vec![[101.3, 50.0], [101.3, 350.0]]),
+            ] {
+                let got = ink(line(points, 1.0), zoom);
+                let want = 300.0 * zoom * zoom;
+                assert!(
+                    (got - want).abs() < want * 0.15,
+                    "{what} at {zoom}: {got} of {want}"
+                );
+            }
+        }
+        for at in [101.0f32, 101.3, 101.5, 101.8] {
+            let got = ink(line(vec![[50.0, at], [350.0, at]], 0.25), 1.0);
+            assert!(
+                (got - 75.0).abs() < 75.0 * 0.15,
+                "a quarter pixel at {at}: {got}"
+            );
+        }
+        let mut ring = line(Vec::new(), 1.0);
+        if let NodeKind::Vector { shape, .. } = &mut ring.kind {
+            *shape = VectorShape::Ellipse {
+                rx: 100.0,
+                ry: 100.0,
+            };
+        }
+        ring.transform = Transform::translation(100.0, 100.0);
+        let got = ink(ring, 0.125);
+        let want = 2.0 * std::f32::consts::PI * 100.0 * 0.125 * 0.125;
+        assert!(
+            (got - want).abs() < want * 0.15,
+            "a ring at an eighth: {got} of {want}"
         );
     }
 

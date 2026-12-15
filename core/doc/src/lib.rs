@@ -1246,6 +1246,12 @@ impl Document {
         // A style's border, which is grown by the group a layer given it
         // sits in: one of 3e38 kept in a file went to infinity.
         for kept in &mut self.styles {
+            // And its effects, held as a layer's own are on opening: given
+            // as they came, an outline of 3e38 went to infinity in a grown
+            // group and was wiped to nothing.
+            for effect in &mut kept.look.effects {
+                held += effect.hold_in_range() as usize;
+            }
             if let Some(stroke) = &mut kept.look.stroke {
                 let mut moved = near(&mut stroke.width, 1.0);
                 for d in &mut stroke.dash {
@@ -3413,12 +3419,30 @@ mod tests {
             fill: None,
             stroke: Some(stroke),
             gradient: None,
-            effects: Vec::new(),
+            effects: vec![Effect::Outline {
+                width: 3e38,
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
             opacity: 1.0,
             blend: BlendMode::Normal,
             text: None,
             page: true,
         };
+        // An effect carried past what a number says is as far as can be,
+        // not nothing: an outline of 3e38 given in a group grown four
+        // times went to infinity, and was wiped to no outline at all.
+        let mut far = look.effects[0].clone();
+        if let Effect::Outline { width, .. } = &mut far {
+            *width = f32::INFINITY;
+        }
+        far.hold_in_range();
+        assert!(matches!(far, Effect::Outline { width, .. } if width == Effect::LONGEST));
         let grown = look.clone().bordered_by(4.0).stroke.unwrap();
         assert_eq!((grown.width, grown.dash[0], grown.dash[1]), (1e9, 1e9, 8.0));
         let carried = look
@@ -3438,9 +3462,13 @@ mod tests {
             look,
             id: 1,
         }];
-        assert_eq!(doc.hold_numbers_in_reason(), 1);
+        assert_eq!(doc.hold_numbers_in_reason(), 2);
         let held = doc.styles[0].look.stroke.as_ref().unwrap();
         assert_eq!((held.width, held.dash[0], held.dash[1]), (1e9, 1e9, 2.0));
+        assert!(matches!(
+            doc.styles[0].look.effects[0],
+            Effect::Outline { width, .. } if width == Effect::LONGEST
+        ));
         assert_eq!(doc.hold_numbers_in_reason(), 0);
     }
 

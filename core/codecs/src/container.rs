@@ -329,7 +329,10 @@ pub fn restore_part(
     restore_part_within(doc, kept, name, bytes, PICTURES_MOST)
 }
 
-fn restore_part_within(
+/// [`restore_part`] with another picture budget than the engine's: what a
+/// test of a picture kept unread restores with, at a size a test can make.
+#[doc(hidden)]
+pub fn restore_part_within(
     doc: &mut Document,
     kept: &mut WrittenPictures,
     name: &str,

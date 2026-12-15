@@ -5065,11 +5065,28 @@ export function App() {
   };
 
   const selectAll = useCallback(() => {
-    const top = layers.filter((l) => l.depth === 0).map((l) => l.id as NodeId);
+    // With the list narrowed by a search, all is what it shows: every
+    // layer otherwise, unseen, went too, and Delete took the document.
+    // A layer found inside a group found as well goes with the group.
+    const byId = new Map(layers.map((l) => [l.id as number, l]));
+    const foundAbove = (l: LayerInfo) => {
+      let up = l.parent as number | null;
+      while (up !== null && up !== undefined && byId.has(up)) {
+        if (found.has(up)) return true;
+        up = byId.get(up)!.parent as number | null;
+      }
+      return false;
+    };
+    const top = (
+      searching
+        ? layers.filter((l) => found.has(l.id as number) && !foundAbove(l))
+        : layers.filter((l) => l.depth === 0)
+    ).map((l) => l.id as NodeId);
     if (top.length === 0) return;
     setSelected(top[0]);
     setMultiSel(top);
-  }, [layers]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layers, layerQuery, layerKind]);
 
   const deselect = useCallback(() => {
     setSelected(null);
@@ -5355,6 +5372,8 @@ export function App() {
   const textFromKeys = useRef(false);
   /** When the Pen was last pressed, to know a double-click's second press. */
   const penPressAt = useRef<number | null>(null);
+  /** Where the last path was closed, for the rest of a double-click there. */
+  const penClosedAt = useRef<[number, number] | null>(null);
   /** Whether the last thing the person did was press a key rather than
    * a pointer: the menus are reached both ways, and only a block made
    * from the keyboard hands its focus to its row — made with the mouse,
@@ -8346,6 +8365,11 @@ export function App() {
         first &&
         Math.hypot(x - first[0], y - first[1]) < closeRadius
       ) {
+        // Where it closed, and when: a double-click on the first anchor
+        // closes on its first press, and its second, with no path left to
+        // be the last anchor of, began a new one there under the corner.
+        penPressAt.current = e.timeStamp;
+        penClosedAt.current = first;
         finishPath(true);
       } else {
         // Shift holds the segment to eighths of a turn, which is what
@@ -8369,7 +8393,9 @@ export function App() {
         // a tap elsewhere is let wobble: refused within four pixels, one
         // nine off put a stray anchor at the path's end before it closed.
         const twice = (e.pointerType === "touch" ? TOUCH_SLOP * 2 : 4) / view.zoom;
-        if (last && again && Math.hypot(ax - last[0], ay - last[1]) < twice) {
+        const before = last ?? penClosedAt.current;
+        penClosedAt.current = null;
+        if (before && again && Math.hypot(ax - before[0], ay - before[1]) < twice) {
           return;
         }
         // An anchor put down: what undo took back is not coming back.
@@ -13912,6 +13938,8 @@ export function App() {
   const shownSteps = historyWindow(history.past.length, history.future.length);
   const historyNow = useRef(history);
   historyNow.current = history;
+  /** The history row a press began on, for the click that ends it. */
+  const historyPressed = useRef<number | null>(null);
   /** Whether there is work here that has not been saved. */
   // Measured by which step the history stands at, not how long it is:
   // saved, undone and edited otherwise, it is as long as it was and is
@@ -17543,6 +17571,10 @@ export function App() {
                 el.dataset.typed = "1";
                 return;
               }
+              // Escape puts the box back to the view, and what was typed
+              // is no longer anything: left set, leaving the box zoomed
+              // to the rounded number shown (75 for 74.95%).
+              if (e.key === "Escape") delete e.currentTarget.dataset.typed;
               fieldKeys(e);
             }}
             onBlur={(e) => {
@@ -21661,15 +21693,27 @@ export function App() {
               aria-label="History"
               // As at the bar's Undo: typing not yet settled is dropped, not
               // made a step that takes the place of the row pressed.
-              onPointerDown={() => dropUnsettled(document.activeElement)}
+              onPointerDown={(e) => {
+                dropUnsettled(document.activeElement);
+                // The row pressed, kept: a name being typed in the panel is
+                // set down as the press takes the focus, its step scrolls
+                // the list a row, and the release landed on another row —
+                // the press did nothing, and the rename was the step.
+                const row = (e.target as Element).closest?.("button[data-step]");
+                historyPressed.current = row ? Number(row.getAttribute("data-step")) : null;
+              }}
             >
               <h2>History</h2>
               <ol
                 ref={historyListRef}
                 onClick={(e) => {
                   const row = (e.target as Element).closest?.("button[data-step]");
-                  if (!row) return;
-                  jumpHistory(Number(row.getAttribute("data-step")) + 1 - historyNow.current.past.length);
+                  // A key's click (no press) is the row the focus is on.
+                  const pressed = e.detail > 0 ? historyPressed.current : null;
+                  historyPressed.current = null;
+                  const step = pressed ?? (row ? Number(row.getAttribute("data-step")) : null);
+                  if (step === null || !Number.isFinite(step)) return;
+                  jumpHistory(step + 1 - historyNow.current.past.length);
                 }}
               >
                 {/* Where the document began, as the first row: every
@@ -27347,6 +27391,11 @@ function KindProps({
                       step={1}
                       value={roundBy}
                       onValue={setRoundBy}
+                      // Held to the row: at its own width (twenty
+                      // characters) it ran past a narrow panel's edge, and
+                      // the panel scrolled sideways, its eyes and heading
+                      // cut off.
+                      style={{ width: "5em", minWidth: 0, flex: "1 1 4em" }}
                       aria-label="Round by"
                     />
                     <button

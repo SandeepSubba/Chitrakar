@@ -170,6 +170,11 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
 /// opened out. A real face's most elaborate letter is a few dozen.
 const GLYPH_PIECES_MOST: u64 = 4096;
 
+/// The most points one glyph's outline may have, all its composites
+/// opened out: a simple glyph can say 65,535 of its own, and a real
+/// face's heaviest letter is a few thousand.
+const GLYPH_POINTS_MOST: u64 = 500_000;
+
 /// Why a face's composite glyphs are past drawing, if they are: a glyph
 /// made of another glyph twice, that one of the next twice and so on is
 /// two to the power of the chain's length in outlines — a face changed
@@ -297,9 +302,31 @@ fn face_composites_past(bytes: &[u8], dir: usize) -> Option<String> {
             "a glyph in this face is drawn from more than {GLYPH_PIECES_MOST} pieces, past what is drawn"
         ))
     };
-    // Pieces each glyph opens out to, worked out once each; `None` while
-    // a glyph is being worked out, so one reached again is a loop.
-    let mut pieces: Vec<Option<Option<u64>>> = vec![None; count];
+    // The points a simple glyph's outline has: what a piece of a
+    // composite costs to draw. Counted as one each, four thousand copies
+    // of one glyph of 65,535 points passed as four thousand pieces, and
+    // the letter they made stopped the engine at its first frame.
+    let points = |g: usize| -> u64 {
+        let Some((a, b)) = span(g) else {
+            return 1;
+        };
+        match be16(a) {
+            Some(n) if b - a >= 10 && (n as i16) > 0 => {
+                be16(a + 10 + 2 * (n as usize - 1)).map_or(1, |last| u64::from(last) + 1)
+            }
+            _ => 1,
+        }
+    };
+    let too_heavy = || {
+        Some(format!(
+            "a glyph in this face is drawn from more than {GLYPH_POINTS_MOST} points, past what is drawn"
+        ))
+    };
+    // Pieces and points each glyph opens out to, worked out once each;
+    // `None` while a glyph is being worked out, so one reached again is a
+    // loop.
+    let add = |(a, b): (u64, u64), (c, d): (u64, u64)| (a.saturating_add(c), b.saturating_add(d));
+    let mut pieces: Vec<Option<Option<(u64, u64)>>> = vec![None; count];
     for start in 0..count {
         if pieces[start].is_some() {
             continue;
@@ -307,25 +334,28 @@ fn face_composites_past(bytes: &[u8], dir: usize) -> Option<String> {
         let Some(first) = parts(start) else {
             return too_many();
         };
-        let mut stack: Vec<(usize, Vec<usize>, u64)> = vec![(start, first, 0)];
+        let mut stack: Vec<(usize, Vec<usize>, (u64, u64))> = vec![(start, first, (0, 0))];
         pieces[start] = Some(None);
         while let Some((g, mut left, sum)) = stack.pop() {
             match left.pop() {
                 None => {
-                    let total = if sum == 0 { 1 } else { sum };
-                    if total > GLYPH_PIECES_MOST {
+                    let total = if sum.0 == 0 { (1, points(g)) } else { sum };
+                    if total.0 > GLYPH_PIECES_MOST {
                         return too_many();
+                    }
+                    if total.1 > GLYPH_POINTS_MOST {
+                        return too_heavy();
                     }
                     pieces[g] = Some(Some(total));
                     if let Some(up) = stack.last_mut() {
-                        up.2 = up.2.saturating_add(total);
+                        up.2 = add(up.2, total);
                     }
                 }
                 Some(child) if child >= count => {
                     stack.push((g, left, sum));
                 }
                 Some(child) => match pieces[child] {
-                    Some(Some(n)) => stack.push((g, left, sum.saturating_add(n))),
+                    Some(Some(n)) => stack.push((g, left, add(sum, n))),
                     Some(None) => {
                         return Some("a glyph in this face is drawn from itself".to_string())
                     }
@@ -340,7 +370,7 @@ fn face_composites_past(bytes: &[u8], dir: usize) -> Option<String> {
                         };
                         stack.push((g, left, sum));
                         pieces[child] = Some(None);
-                        stack.push((child, next, 0));
+                        stack.push((child, next, (0, 0)));
                     }
                 },
             }
@@ -1193,6 +1223,12 @@ pub fn font_bytes(name: &str) -> Option<&'static [u8]> {
     registry().read().ok()?.get(name).map(|f| f.bytes)
 }
 
+/// Whether `bytes` are the bundled face's own file: loaded again, it is
+/// the face already here, not another one by its name.
+pub fn is_bundled_face(bytes: &[u8]) -> bool {
+    bytes == FONT_BYTES
+}
+
 /// Every face that can be named: the bundled one first, then the rest in
 /// the order they sort.
 pub fn font_names() -> Vec<String> {
@@ -1540,6 +1576,7 @@ fn shape_line_in(
             .collect();
         shape_piece(
             &line[lo..hi],
+            (&line[..lo], &line[hi..]),
             lo,
             &styling,
             scale,
@@ -1830,6 +1867,7 @@ fn block_pieces(spec: &TextSpec) -> std::rc::Rc<Vec<(usize, usize, Option<usize>
 #[allow(clippy::too_many_arguments)]
 fn shape_piece(
     piece: &str,
+    context: (&str, &str),
     from: usize,
     spec: &TextSpec,
     scale: f32,
@@ -1855,7 +1893,15 @@ fn shape_piece(
     // Spaced out, a line sets its letters one by one, as a browser and
     // every type tool do: a ligature tracked as one glyph left the page
     // narrower than the same text anywhere else, an SVG of it included.
-    let out = shaped(fonts, face, piece, spec.letter_spacing == 0.0, rtl, breaks);
+    let out = shaped(
+        fonts,
+        face,
+        piece,
+        context,
+        spec.letter_spacing == 0.0,
+        rtl,
+        breaks,
+    );
     glyphs.reserve(out.len());
     for (i, g) in out.iter().enumerate() {
         // Tracking, and a thickened glyph's extra width, come once a
@@ -1898,17 +1944,31 @@ fn shaped(
     fonts: &'static Fonts,
     face: &rustybuzz::Face<'static>,
     piece: &str,
+    (before, after): (&str, &str),
     ligatures: bool,
     rtl: bool,
     breaks: &[usize],
 ) -> std::sync::Arc<Vec<Placed>> {
     use std::sync::{Arc, Mutex};
-    type Kept = HashMap<(usize, String, bool, bool, Vec<usize>), Arc<Vec<Placed>>>;
+    type Kept = HashMap<(usize, String, String, bool, bool, Vec<usize>), Arc<Vec<Placed>>>;
+    // The letters either side of the piece, which the shaper reads and
+    // does not set: an Arabic letter joins to the one beside it though
+    // that one is bold, or larger, and shaped in a piece of its own. Set
+    // alone, a word with its middle made bold fell apart into its
+    // letters' final and isolated forms. A few each way are all a shaper
+    // looks at.
+    let before: String = {
+        let mut v: Vec<char> = before.chars().rev().take(5).collect();
+        v.reverse();
+        v.into_iter().collect()
+    };
+    let after: String = after.chars().take(5).collect();
     static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
     const MOST: usize = 4096;
     let key = (
         fonts as *const Fonts as usize,
         piece.to_string(),
+        format!("{before}\u{0}{after}"),
         ligatures,
         rtl,
         breaks.to_vec(),
@@ -1926,6 +1986,8 @@ fn shaped(
     // drawn as the box a missing glyph is. One byte for one, so every
     // cluster still points where it did.
     buffer.push_str(&piece.replace('\t', " "));
+    buffer.set_pre_context(&before);
+    buffer.set_post_context(&after);
     // A stretch the bidirectional algorithm reads leftward is shaped
     // that way, whatever its letters: a Latin word inside one is not cut
     // out of it, and its brackets are mirrored. And one it reads
@@ -1975,7 +2037,33 @@ fn shaped(
         buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneCharacters);
     }
     let out = rustybuzz::shape(face, &features, buffer);
-    let placed: Arc<Vec<Placed>> = Arc::new(
+    // A face whose substitutions make thousands of glyphs of one letter
+    // is set a glyph a character instead: a face of 23 KB turned each H
+    // into sixteen thousand glyphs, and a line of them held the page for
+    // seconds on every frame. A real face's most for one character is a
+    // handful.
+    let letters = piece.chars().count();
+    let placed: Arc<Vec<Placed>> = Arc::new(if out.len() > letters.saturating_mul(16) + 64 {
+        let mut plain: Vec<Placed> = piece
+            .char_indices()
+            .map(|(at, c)| {
+                let glyph = face
+                    .glyph_index(if c == '\t' { ' ' } else { c })
+                    .unwrap_or_default();
+                Placed {
+                    glyph: u32::from(glyph.0),
+                    x_offset: 0,
+                    y_offset: 0,
+                    x_advance: i32::from(face.glyph_hor_advance(glyph).unwrap_or(0)),
+                    cluster: at as u32,
+                }
+            })
+            .collect();
+        if rtl {
+            plain.reverse();
+        }
+        plain
+    } else {
         out.glyph_infos()
             .iter()
             .zip(out.glyph_positions())
@@ -1986,8 +2074,8 @@ fn shaped(
                 x_advance: pos.x_advance,
                 cluster: info.cluster,
             })
-            .collect(),
-    );
+            .collect()
+    });
     let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     let kept = kept.get_or_insert_with(HashMap::new);
     if kept.len() >= MOST {
@@ -2239,6 +2327,7 @@ fn list_marks(spec: &TextSpec, scale: f32) -> (Vec<Option<Mark>>, f32) {
             let (mut pen, mut glyphs) = (0f32, Vec::new());
             shape_piece(
                 &text,
+                ("", ""),
                 0,
                 &styling,
                 scale,
@@ -5010,7 +5099,7 @@ mod tests {
     fn arabic_indic_digits_are_set_left_to_right() {
         let fonts = bundled();
         for digits in ["١٢٣", "۱۲۳", "2026 - ٢٠٢٦"] {
-            let out = shaped(fonts, &fonts.face, digits, true, false, &[]);
+            let out = shaped(fonts, &fonts.face, digits, ("", ""), true, false, &[]);
             let clusters: Vec<u32> = out.iter().map(|g| g.cluster).collect();
             assert!(
                 clusters.windows(2).all(|w| w[0] <= w[1]),
@@ -5043,8 +5132,8 @@ mod tests {
     #[test]
     fn a_tab_is_set_as_a_space() {
         let fonts = bundled();
-        let tab = shaped(fonts, &fonts.face, "a\tb", true, false, &[]);
-        let space = shaped(fonts, &fonts.face, "a b", true, false, &[]);
+        let tab = shaped(fonts, &fonts.face, "a\tb", ("", ""), true, false, &[]);
+        let space = shaped(fonts, &fonts.face, "a b", ("", ""), true, false, &[]);
         assert!(tab.iter().all(|g| g.glyph != 0), "no missing glyph");
         assert_eq!(
             tab.iter().map(|g| (g.glyph, g.cluster)).collect::<Vec<_>>(),
@@ -5126,6 +5215,36 @@ mod tests {
     /// An italic run in an upright block is given the room an italic
     /// block is: asked of the block alone, the top of a leaning "d" at
     /// the end of the line was cut off flat.
+    /// An Arabic word with its middle set larger keeps its letters joined:
+    /// the larger stretch is shaped apart, and with nothing either side of
+    /// it the letters each side took their final and isolated forms.
+    #[test]
+    fn a_word_styled_in_its_middle_stays_joined() {
+        let word = "مرحبا";
+        let ids = |s: &TextSpec| -> Vec<u16> {
+            // The glyphs, whatever order the runs are drawn in: a letter
+            // in another form is another glyph.
+            let mut out: Vec<u16> = placed(s)
+                .runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter().map(|g| g.id))
+                .collect();
+            out.sort();
+            out
+        };
+        let plain = spec(word, 40.0);
+        let (from, to) = (
+            word.char_indices().nth(2).unwrap().0,
+            word.char_indices().nth(4).unwrap().0,
+        );
+        let mut middle = plain.clone();
+        middle.runs = vec![chitrakar_doc::StyleRun {
+            size: Some(60.0),
+            ..chitrakar_doc::StyleRun::over(from, to)
+        }];
+        assert_eq!(ids(&middle), ids(&plain), "the same joining forms");
+    }
+
     #[test]
     fn an_italic_run_has_room_for_its_lean() {
         let mut block = spec("Hold", 80.0);
@@ -6119,6 +6238,70 @@ mod composite_bombs {
     /// hold all ones — each read by the outliner one way and once read
     /// here another, and let in to hold the engine a minute. And a list
     /// whose count wrapped round on a 32-bit engine, which stopped it.
+    /// A letter made of many copies of one heavy glyph is refused: four
+    /// thousand copies of a glyph of 65,535 points passed as four thousand
+    /// pieces, and stopped the engine at its first frame. One such glyph
+    /// alone, or a few copies, is a letter.
+    #[test]
+    fn a_letter_of_too_many_points_is_refused() {
+        let face = |copies: u16| -> Vec<u8> {
+            // Glyph 0: one contour of 65,535 points (its header is all the
+            // check reads); glyph 1: `copies` references to it.
+            let mut heavy = vec![0u8; 12];
+            heavy[0..2].copy_from_slice(&1i16.to_be_bytes());
+            heavy[10..12].copy_from_slice(&65534u16.to_be_bytes());
+            let mut many = vec![0u8; 10];
+            many[0..2].copy_from_slice(&(-1i16).to_be_bytes());
+            for i in 0..copies {
+                let more: u16 = if i + 1 < copies { 0x0020 } else { 0 };
+                many.extend_from_slice(&more.to_be_bytes());
+                many.extend_from_slice(&0u16.to_be_bytes());
+                many.extend_from_slice(&[0, 0]);
+            }
+            let glyf: Vec<u8> = [heavy.clone(), many.clone()].concat();
+            let mut loca = Vec::new();
+            for at in [0u32, heavy.len() as u32, glyf.len() as u32] {
+                loca.extend_from_slice(&at.to_be_bytes());
+            }
+            let mut head = vec![0u8; 54];
+            head[50..52].copy_from_slice(&1u16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+            let tables: [(&[u8; 4], Vec<u8>); 4] = [
+                (b"glyf", glyf),
+                (b"head", head),
+                (b"loca", loca),
+                (b"maxp", maxp),
+            ];
+            let mut out = vec![0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+            let mut at = 12 + 16 * tables.len();
+            for (tag, body) in &tables {
+                out.extend_from_slice(&tag[..]);
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&(at as u32).to_be_bytes());
+                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                at += body.len();
+            }
+            for (_, body) in &tables {
+                out.extend_from_slice(body);
+            }
+            out
+        };
+        assert_eq!(
+            super::composites_past_reason(&face(1)),
+            None,
+            "one heavy glyph"
+        );
+        assert_eq!(
+            super::composites_past_reason(&face(4)),
+            None,
+            "a few copies of it"
+        );
+        let why = super::composites_past_reason(&face(256)).expect("refused");
+        assert!(why.contains("points"), "{why}");
+        assert!(super::composites_past_reason(&face(4096)).is_some());
+    }
+
     #[test]
     fn faces_read_past_their_own_framing_are_refused() {
         let decode = |s: &str| -> Vec<u8> {

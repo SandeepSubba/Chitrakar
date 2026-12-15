@@ -1718,6 +1718,88 @@ impl Session {
     /// The same, but no step when it changed nothing — its way back the
     /// very commands it was (a style given to the layers wearing it, a
     /// comp kept again over itself). Whether it changed anything.
+    /// Each clipped layer's base before `cmd`, and what `cmd` moves or
+    /// takes away; nothing for a command that moves nothing.
+    fn clips_before(&self, cmd: &Command) -> ClipsBefore {
+        let mut moved = Vec::new();
+        moved_or_removed(cmd, &mut moved);
+        let bases_were = if moved.is_empty() {
+            Vec::new()
+        } else {
+            self.doc
+                .nodes()
+                .filter(|(_, n)| n.clipped)
+                .map(|(id, _)| {
+                    let base = clip_base(&self.doc, *id);
+                    // What the base holds, should it be a group let go of:
+                    // what it held is the base then.
+                    let mut held = Vec::new();
+                    let mut stack: Vec<NodeId> = base.into_iter().collect();
+                    while let Some(n) = stack.pop() {
+                        if let Ok(kids) = self.doc.children_of(n) {
+                            held.extend_from_slice(kids);
+                            stack.extend_from_slice(kids);
+                        }
+                    }
+                    (*id, base, held)
+                })
+                .collect()
+        };
+        (moved, bases_were)
+    }
+
+    /// A clipped layer that no longer stands over the layer it was
+    /// clipped to — moved itself, or its base moved or deleted from under
+    /// it — lets go of the clip in the same step, as Photoshop lets a
+    /// layer dragged out of its clipping run go. Kept, the panel showed it
+    /// plain (nothing is clipped to nothing) and the next layer to land
+    /// under it cut it to that layer: it vanished. The step's undo, with
+    /// the letting go undone first.
+    fn release_stranded_clips(
+        &mut self,
+        (moved, bases_were): ClipsBefore,
+        inverse: Command,
+    ) -> Command {
+        let released: Vec<Command> = bases_were
+            .into_iter()
+            .filter(|(id, base, held)| {
+                let now = clip_base(&self.doc, *id);
+                // A base wrapped in a group (Group, Only on) hands the clip
+                // to the group, which holds it: that is the same base.
+                let holds_it = |b: Option<NodeId>| {
+                    let (Some(now), Some(mut up)) = (now, b) else {
+                        return false;
+                    };
+                    for _ in 0..1024 {
+                        match self.doc.parent_of(up) {
+                            Some(p) if p == now => return true,
+                            Some(p) => up = p,
+                            None => return false,
+                        }
+                    }
+                    false
+                };
+                // And a group let go of (Ungroup) hands it to what it held.
+                let held_by_it = now.is_some_and(|n| held.contains(&n));
+                self.doc.node(*id).is_ok_and(|n| n.clipped)
+                    && now != *base
+                    && !holds_it(*base)
+                    && !held_by_it
+                    && (moved.contains(id)
+                        || base.is_none_or(|b| moved.contains(&b))
+                        || now.is_none())
+            })
+            .map(|(id, _, _)| Command::SetClipped { id, clipped: false })
+            .collect();
+        if released.is_empty() {
+            return inverse;
+        }
+        match self.apply_internal(Command::Batch(released)) {
+            Ok(back) => Command::Batch(vec![back, inverse]),
+            Err(_) => inverse,
+        }
+    }
+
     fn apply_labeled_if_changed(
         &mut self,
         cmd: Command,
@@ -1725,6 +1807,7 @@ impl Session {
     ) -> Result<bool, EngineError> {
         let given = serde_json::to_value(&cmd).ok();
         self.settle_stray_preview();
+        let clips = self.clips_before(&cmd);
         let inverse = self.apply_internal(cmd)?;
         let back = match &inverse {
             Command::Batch(back) => {
@@ -1735,6 +1818,7 @@ impl Session {
         if given.is_some() && back == given {
             return Ok(false);
         }
+        let inverse = self.release_stranded_clips(clips, inverse);
         let serial = self.next_serial();
         self.undo.push(HistoryEntry {
             inverse,
@@ -2047,7 +2131,9 @@ impl Session {
         if slots_of(&cmd).is_some() {
             return self.apply_labeled_if_changed(cmd, label).map(|_| ());
         }
+        let clips = self.clips_before(&cmd);
         let inverse = self.apply_internal(cmd)?;
+        let inverse = self.release_stranded_clips(clips, inverse);
         let serial = self.next_serial();
         self.undo.push(HistoryEntry {
             inverse,
@@ -4769,6 +4855,23 @@ impl Session {
                 self.doc.node(id)?.name
             )));
         }
+        // A live copy of a frame is a frame as much, exported as one, and
+        // holds nothing an adjustment could go in beside: one for it goes
+        // inside the frame it copies.
+        let mut of = id;
+        for _ in 0..64 {
+            match &self.doc.node(of)?.kind {
+                NodeKind::Instance { of: next, .. } => of = *next,
+                NodeKind::Artboard { .. } if of != id => {
+                    return Err(EngineError::BadCommand(format!(
+                        "“{}” is a live copy of the frame “{}”: an adjustment for it goes inside that frame, on top",
+                        self.doc.node(id)?.name,
+                        self.doc.node(of)?.name
+                    )));
+                }
+                _ => break,
+            }
+        }
         let index = self
             .doc
             .children_of(parent)?
@@ -5020,6 +5123,44 @@ impl Session {
                             .find(|&j| doc.node(kids[j]).is_ok_and(|n| !n.clipped))?;
                         Some(kids[base..at].to_vec())
                     });
+                // The ground of a frame is drawn on the page under what
+                // the frame holds, so an adjustment standing in a frame
+                // sees its frame's ground; one clipped to a layer, or in a
+                // group, does not, and nor does it see a ground further
+                // out than its own frame's. Left in, a Levels clipped to a
+                // dark photograph in a white frame had its Auto reach to
+                // white.
+                let own_frame = doc
+                    .parent_of(id)
+                    .filter(|_| clipped_to.is_none())
+                    .filter(|p| {
+                        doc.node(*p)
+                            .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }))
+                    });
+                let mut up = doc.parent_of(id);
+                while let Some(a) = up {
+                    up = doc.parent_of(a);
+                    if Some(a) == own_frame {
+                        continue;
+                    }
+                    if let Ok(NodeKind::Artboard {
+                        width,
+                        height,
+                        background: Some(_),
+                        export_scale,
+                    }) = doc.node(a).map(|n| n.kind.clone())
+                    {
+                        doc.apply(Command::SetKind {
+                            id: a,
+                            kind: Box::new(NodeKind::Artboard {
+                                width,
+                                height,
+                                background: None,
+                                export_scale,
+                            }),
+                        })?;
+                    }
+                }
                 let roots: Option<Vec<NodeId>> = clipped_to.or_else(|| {
                     doc.parent_of(id)
                         .filter(|p| *p != doc.root())
@@ -15395,7 +15536,7 @@ impl Session {
     /// history, so nothing took it back — and the document saved the new
     /// face in place of its own.
     pub fn register_font_beside(name: &str, bytes: Vec<u8>) -> Result<String, EngineError> {
-        use chitrakar_render::text::{font_bytes, font_names};
+        use chitrakar_render::text::{font_bytes, font_names, is_bundled_face, DEFAULT_FONT};
         // Taken whatever its case: a style sheet matches a family without
         // regard to it, and "Brand" and "brand", two faces, were one to a
         // reader of the SVG, which set one's text in the other's letters.
@@ -15406,6 +15547,10 @@ impl Session {
             match held.iter().find(|k| k.to_lowercase() == n.to_lowercase()) {
                 None => Some(n.to_string()),
                 Some(k) if font_bytes(k).is_some_and(|b| b == &bytes[..]) => Some(k.clone()),
+                // The bundled face's own file is the face already here:
+                // taken for another, it came back "DejaVu Sans 2", said to
+                // be a different face, and was carried in every save.
+                Some(k) if k == DEFAULT_FONT && is_bundled_face(&bytes) => Some(k.clone()),
                 Some(_) => None,
             }
         };
@@ -15415,7 +15560,9 @@ impl Session {
             .ok_or_else(|| {
                 EngineError::BadCommand(format!("too many faces are called \"{name}\""))
             })?;
-        Self::register_font(&name, bytes)?;
+        if name != DEFAULT_FONT {
+            Self::register_font(&name, bytes)?;
+        }
         Ok(name)
     }
 
@@ -16073,12 +16220,45 @@ impl Session {
     /// Put a part back into a document opened from a skeleton, before it
     /// is drawn. False when the bytes are not what belongs there.
     pub fn restore_part(&mut self, name: &str, bytes: Vec<u8>) -> bool {
+        self.restored(|doc, written| chitrakar_codecs::restore_part(doc, written, name, bytes))
+    }
+
+    /// A part put back by `put`, and what follows from it.
+    fn restored(
+        &mut self,
+        put: impl FnOnce(&mut Document, &mut chitrakar_codecs::WrittenPictures) -> bool,
+    ) -> bool {
         let written = self.written.get_mut().unwrap_or_else(|e| e.into_inner());
-        let ok = chitrakar_codecs::restore_part(&mut self.doc, written, name, bytes);
+        let ok = put(&mut self.doc, written);
         if ok {
             self.cache = None;
+            // A draft's skeleton holds no pictures, so its opening had
+            // none to say were too large: restored past the budget, one
+            // was blank with not a word.
+            self.say_unread();
         }
         ok
+    }
+
+    /// The note of the pictures kept unread, too large to open beside the
+    /// rest, said afresh among the import notes: once on opening, and
+    /// again as a draft's pictures come back.
+    fn say_unread(&mut self) {
+        const SAID: &str = "too large to open beside the others";
+        self.import_notes.retain(|n| !n.contains(SAID));
+        let unread = self
+            .doc
+            .resources()
+            .filter(|(id, _)| self.doc.unread(id).is_some())
+            .count();
+        if unread > 0 {
+            self.import_notes.push(format!(
+                "{unread} picture{} {SAID} {} not shown, and kept as {} in the file when it is saved",
+                if unread == 1 { "" } else { "s" },
+                if unread == 1 { "is" } else { "are" },
+                if unread == 1 { "it is" } else { "they are" },
+            ));
+        }
     }
 
     /// The faces this document's text blocks draw with — each one named,
@@ -16326,19 +16506,7 @@ impl Session {
             ));
         }
         // Pictures too large to open beside the rest, kept unread.
-        let unread = session
-            .doc
-            .resources()
-            .filter(|(id, _)| session.doc.unread(id).is_some())
-            .count();
-        if unread > 0 {
-            session.import_notes.push(format!(
-                "{unread} picture{} too large to open beside the others {} not shown, and kept as {} in the file when it is saved",
-                if unread == 1 { "" } else { "s" },
-                if unread == 1 { "is" } else { "are" },
-                if unread == 1 { "it is" } else { "they are" },
-            ));
-        }
+        session.say_unread();
         if let_go > 0 {
             session.import_notes.push(format!(
                 "{let_go} mask{}, selection{} or kept region{} past what can be held {} let go of",
@@ -16627,6 +16795,32 @@ fn crosses_itself(rings: &[Vec<[f32; 2]>]) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// What a step moves or takes away, and each clipped layer's base before
+/// it with what that base holds (`Session::clips_before`).
+type ClipsBefore = (Vec<NodeId>, Vec<(NodeId, Option<NodeId>, Vec<NodeId>)>);
+
+/// The layer `id` is clipped to: the nearest one under it in its parent
+/// that is not clipped itself. None for a layer with nothing under it.
+fn clip_base(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let parent = doc.parent_of(id)?;
+    let kids = doc.children_of(parent).ok()?;
+    let at = kids.iter().position(|k| *k == id)?;
+    kids[..at]
+        .iter()
+        .rev()
+        .find(|k| doc.node(**k).is_ok_and(|n| !n.clipped))
+        .copied()
+}
+
+/// The layers a command moves or takes away, through its batches.
+fn moved_or_removed(cmd: &Command, out: &mut Vec<NodeId>) {
+    match cmd {
+        Command::MoveNode { id, .. } | Command::RemoveNode { id } => out.push(*id),
+        Command::Batch(cmds) => cmds.iter().for_each(|c| moved_or_removed(c, out)),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -19867,6 +20061,15 @@ mod tests {
             Session::register_font_beside(&name.to_uppercase(), SERIF.to_vec()).unwrap(),
             name
         );
+        // The bundled face's own file is the bundled face: it was another
+        // one, "DejaVu Sans 2", and a copy of it went into every save.
+        const BUNDLED: &[u8] = include_bytes!("../../render/assets/DejaVuSans.ttf");
+        let names = chitrakar_render::text::font_names();
+        assert_eq!(
+            Session::register_font_beside("DejaVu Sans", BUNDLED.to_vec()).unwrap(),
+            "DejaVu Sans"
+        );
+        assert_eq!(chitrakar_render::text::font_names(), names);
     }
 
     /// The knife across a copy's own layers: across the page with nothing
@@ -24571,6 +24774,58 @@ mod tests {
         let bins = session.histogram(Some(adj)).unwrap();
         let counted: u32 = bins[..256].iter().sum();
         assert_eq!(counted, 400, "its own frame's layer, not the other frame's");
+        // A frame with a ground: an adjustment standing in it sees the
+        // ground under its layers; one clipped to a layer in it, the layer
+        // alone, not the ground it does not touch.
+        let white = AuthoredColor::Srgb {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        session
+            .apply(Command::SetKind {
+                id: frames[1],
+                kind: Box::new(NodeKind::Artboard {
+                    width: 30.0,
+                    height: 30.0,
+                    background: Some(white),
+                    export_scale: 1.0,
+                }),
+            })
+            .unwrap();
+        let bins = session.histogram(Some(adj)).unwrap();
+        let counted: u32 = bins[..256].iter().sum();
+        assert_eq!(
+            counted, 900,
+            "standing in the frame, its ground and its layer"
+        );
+        session
+            .apply(Command::SetClipped {
+                id: adj,
+                clipped: true,
+            })
+            .unwrap();
+        let bins = session.histogram(Some(adj)).unwrap();
+        let counted: u32 = bins[..256].iter().sum();
+        assert_eq!(counted, 400, "clipped to the layer, not the frame's ground");
+        let copy = session.document().peek_next_id();
+        session
+            .apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: Box::new(Node::instance("copy", frames[0])),
+            })
+            .unwrap();
+        assert!(session
+            .adjust_node(
+                copy,
+                Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: -1.0 },
+                ),
+            )
+            .is_err());
         assert!(session
             .adjust_node(
                 frames[0],
@@ -33546,6 +33801,102 @@ mod tests {
     /// A layer clipped to one that is not merged with it is refused
     /// rather than clipped to another: a tag clipped to its panel, merged
     /// with the layer under the panel, vanished.
+    #[test]
+    fn a_draft_past_the_budget_says_so() {
+        let mut s = Session::new(16, 16, ColorMode::Rgb);
+        let root = s.document().root();
+        for (name, rgba) in [("drawn", [255u8, 0, 0, 255]), ("kept", [0, 0, 255, 255])] {
+            let resource_id = s.doc.add_resource(4, 4, rgba.repeat(16));
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::raster(
+                    name,
+                    chitrakar_doc::RasterRef {
+                        resource_id,
+                        width: 4,
+                        height: 4,
+                        corners: None,
+                        develop: None,
+                    },
+                )),
+            })
+            .unwrap();
+        }
+        let parts: Vec<(String, Vec<u8>)> = s
+            .draft_parts()
+            .into_iter()
+            .map(|name| {
+                let bytes = s.draft_part(&name).unwrap().to_vec();
+                (name, bytes)
+            })
+            .collect();
+        let mut back = Session::load(&s.save_skeleton().unwrap()).unwrap();
+        assert!(back.import_notes.is_empty(), "{:?}", back.import_notes);
+        for (name, bytes) in parts {
+            assert!(back.restored(|doc, written| {
+                chitrakar_codecs::restore_part_within(doc, written, &name, bytes, 64 + 8)
+            }));
+        }
+        let said: Vec<&String> = back
+            .import_notes
+            .iter()
+            .filter(|n| n.contains("too large"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", back.import_notes);
+        assert!(said[0].starts_with("1 picture "), "{said:?}");
+    }
+
+    #[test]
+    fn a_clipped_layer_left_without_its_base_lets_go_of_the_clip() {
+        // E, I, then H clipped to I. Each way H can lose I from under it
+        // lets the clip go in the same step: kept, the panel showed H
+        // plain, and the next layer to land under it cut H to that layer.
+        let fresh = || {
+            let mut s = Session::new(64, 64, ColorMode::Rgb);
+            let e = add_rect(&mut s, "E", 10.0, 10.0);
+            let i = add_rect(&mut s, "I", 10.0, 10.0);
+            let h = add_rect(&mut s, "H", 10.0, 10.0);
+            s.apply(Command::SetClipped {
+                id: h,
+                clipped: true,
+            })
+            .unwrap();
+            (s, e, i, h)
+        };
+        let clipped = |s: &Session, id: NodeId| s.document().node(id).unwrap().clipped;
+        let root = |s: &Session| s.document().root();
+        // The base dragged to the top.
+        let (mut s, _e, i, h) = fresh();
+        let r = root(&s);
+        s.reparent(i, r, 2).unwrap();
+        assert!(!clipped(&s, h), "its base moved from under it");
+        s.undo().unwrap();
+        assert!(clipped(&s, h), "and one undo puts both back");
+        assert_eq!(s.document().children_of(r).unwrap()[1], i);
+        // The clipped layer itself sent to the back.
+        let (mut s, _e, _i, h) = fresh();
+        let r = root(&s);
+        s.reparent(h, r, 0).unwrap();
+        assert!(!clipped(&s, h), "sent to the back");
+        // The base deleted.
+        let (mut s, _e, i, h) = fresh();
+        s.apply(Command::RemoveNode { id: i }).unwrap();
+        assert!(!clipped(&s, h), "its base deleted");
+        // Moved within its run, it stays clipped: a second layer clipped
+        // to I above H, moved under it.
+        let (mut s, _e, i, h) = fresh();
+        let r = root(&s);
+        let h2 = add_rect(&mut s, "H2", 10.0, 10.0);
+        s.apply(Command::SetClipped {
+            id: h2,
+            clipped: true,
+        })
+        .unwrap();
+        s.reparent(h2, r, 2).unwrap();
+        assert!(clipped(&s, h) && clipped(&s, h2), "still over {i:?}");
+    }
+
     #[test]
     fn a_picture_kept_unread_is_not_merged() {
         let mut doc = chitrakar_doc::Document::new(16, 16, ColorMode::Rgb);

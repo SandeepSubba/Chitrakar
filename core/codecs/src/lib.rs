@@ -27,8 +27,8 @@ pub mod tiff_import;
 
 pub use container::{
     draft_part, draft_parts, load_chitra, load_chitra_with_fonts, load_chitra_within, restore_part,
-    save_chitra, save_chitra_keeping, save_chitra_skeleton, save_chitra_with_fonts, ContainerError,
-    FontFile, Opened, WrittenPictures,
+    restore_part_within, save_chitra, save_chitra_keeping, save_chitra_skeleton,
+    save_chitra_with_fonts, ContainerError, FontFile, Opened, WrittenPictures,
 };
 pub use pdf::{
     export_pdf, export_pdf_document, export_pdf_document_marked, export_pdf_frames,
