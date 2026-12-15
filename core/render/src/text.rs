@@ -172,8 +172,11 @@ const GLYPH_PIECES_MOST: u64 = 4096;
 
 /// The most points one glyph's outline may have, all its composites
 /// opened out: a simple glyph can say 65,535 of its own, and a real
-/// face's heaviest letter is a few thousand.
-const GLYPH_POINTS_MOST: u64 = 500_000;
+/// face's heaviest letter is a few thousand. Half a million let seven
+/// copies of the heaviest glyph through, and with the substitutions a
+/// shaper allows each letter (`shaped`) twenty of them held the page for
+/// seconds a frame.
+const GLYPH_POINTS_MOST: u64 = 100_000;
 
 /// Why a face's composite glyphs are past drawing, if they are: a glyph
 /// made of another glyph twice, that one of the next twice and so on is
@@ -2041,9 +2044,10 @@ fn shaped(
     // is set a glyph a character instead: a face of 23 KB turned each H
     // into sixteen thousand glyphs, and a line of them held the page for
     // seconds on every frame. A real face's most for one character is a
-    // handful.
+    // handful: eight a letter, and eight more a piece, since a piece can
+    // be a letter alone.
     let letters = piece.chars().count();
-    let placed: Arc<Vec<Placed>> = Arc::new(if out.len() > letters.saturating_mul(16) + 64 {
+    let placed: Arc<Vec<Placed>> = Arc::new(if out.len() > letters.saturating_mul(8) + 8 {
         let mut plain: Vec<Placed> = piece
             .char_indices()
             .map(|(at, c)| {
@@ -6241,7 +6245,7 @@ mod composite_bombs {
     /// A letter made of many copies of one heavy glyph is refused: four
     /// thousand copies of a glyph of 65,535 points passed as four thousand
     /// pieces, and stopped the engine at its first frame. One such glyph
-    /// alone, or a few copies, is a letter.
+    /// alone is a letter.
     #[test]
     fn a_letter_of_too_many_points_is_refused() {
         let face = |copies: u16| -> Vec<u8> {
@@ -6292,12 +6296,9 @@ mod composite_bombs {
             None,
             "one heavy glyph"
         );
-        assert_eq!(
-            super::composites_past_reason(&face(4)),
-            None,
-            "a few copies of it"
-        );
-        let why = super::composites_past_reason(&face(256)).expect("refused");
+        // Two are past a hundred thousand points: with the substitutions a
+        // shaper allows a letter, seven held the page for seconds a frame.
+        let why = super::composites_past_reason(&face(2)).expect("refused");
         assert!(why.contains("points"), "{why}");
         assert!(super::composites_past_reason(&face(4096)).is_some());
     }

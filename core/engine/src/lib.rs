@@ -1745,7 +1745,7 @@ impl Session {
                 })
                 .collect()
         };
-        (moved, bases_were)
+        (moved, bases_were, self.doc.peek_next_id())
     }
 
     /// A clipped layer that no longer stands over the layer it was
@@ -1757,7 +1757,7 @@ impl Session {
     /// the letting go undone first.
     fn release_stranded_clips(
         &mut self,
-        (moved, bases_were): ClipsBefore,
+        (moved, bases_were, first_new): ClipsBefore,
         inverse: Command,
     ) -> Command {
         let released: Vec<Command> = bases_were
@@ -1781,10 +1781,16 @@ impl Session {
                 };
                 // And a group let go of (Ungroup) hands it to what it held.
                 let held_by_it = now.is_some_and(|n| held.contains(&n));
+                // A base taken away and made again in its place, in the
+                // same step — Text to shapes, Stroke to shape, a boolean,
+                // the knife, Merge of the base — is the same base: let go,
+                // the photograph clipped into a word flooded the page.
+                let made_now = now.is_some_and(|n| n.0 >= first_new.0);
                 self.doc.node(*id).is_ok_and(|n| n.clipped)
                     && now != *base
                     && !holds_it(*base)
                     && !held_by_it
+                    && !made_now
                     && (moved.contains(id)
                         || base.is_none_or(|b| moved.contains(&b))
                         || now.is_none())
@@ -3623,7 +3629,9 @@ impl Session {
         let tolerance = tolerance / world.max_scale().max(1e-6);
         let rings = chitrakar_render::shape_rings(shape);
         let Some(main) = rings.first() else {
-            return Err(EngineError::BadCommand("this path has no outline".into()));
+            return Err(EngineError::BadCommand(
+                "a straight line has no anchors to spare".into(),
+            ));
         };
         let (anchors, handles) = chitrakar_render::fit::fit_curves(main, *closed, tolerance);
         let holes: Vec<Vec<[f32; 2]>> = rings[1..]
@@ -3686,6 +3694,28 @@ impl Session {
         // pixels, not the one the outline is moved by in its own units:
         // 8 typed in a group three times the size read "2.666641 px".
         let asked = by;
+        // A straight line encloses nothing, so there is no outline to
+        // move whatever the distance: it was said to have been given
+        // none, or moved in too far.
+        let area: f32 = chitrakar_render::shape_rings(shape)
+            .iter()
+            .map(|ring| {
+                let n = ring.len();
+                (0..n)
+                    .map(|i| {
+                        let (p, q) = (ring[i], ring[(i + 1) % n]);
+                        p[0] * q[1] - q[0] * p[1]
+                    })
+                    .sum::<f32>()
+                    .abs()
+            })
+            .sum();
+        if area <= 1e-6 {
+            return Err(EngineError::BadCommand(
+                "a straight line has no outline to move: Stroke to shape makes its border a shape that has one"
+                    .into(),
+            ));
+        }
         let refused = || {
             EngineError::BadCommand(if asked < 0.0 {
                 "moved in that far, nothing of the shape is left".into()
@@ -15542,15 +15572,17 @@ impl Session {
         // reader of the SVG, which set one's text in the other's letters.
         // The name to register under, if `n` will do: itself where nothing
         // holds it, the name holding these very bytes where that is so.
+        // The bundled face's own file is the bundled face under whatever
+        // name it came by: loaded as "DejaVuSans", the name of its file,
+        // it became a second face carried in every save.
+        if is_bundled_face(&bytes) {
+            return Ok(DEFAULT_FONT.to_string());
+        }
         let held = font_names();
         let fits = |n: &str| -> Option<String> {
             match held.iter().find(|k| k.to_lowercase() == n.to_lowercase()) {
                 None => Some(n.to_string()),
                 Some(k) if font_bytes(k).is_some_and(|b| b == &bytes[..]) => Some(k.clone()),
-                // The bundled face's own file is the face already here:
-                // taken for another, it came back "DejaVu Sans 2", said to
-                // be a different face, and was carried in every save.
-                Some(k) if k == DEFAULT_FONT && is_bundled_face(&bytes) => Some(k.clone()),
                 Some(_) => None,
             }
         };
@@ -15560,9 +15592,7 @@ impl Session {
             .ok_or_else(|| {
                 EngineError::BadCommand(format!("too many faces are called \"{name}\""))
             })?;
-        if name != DEFAULT_FONT {
-            Self::register_font(&name, bytes)?;
-        }
+        Self::register_font(&name, bytes)?;
         Ok(name)
     }
 
@@ -16518,7 +16548,8 @@ impl Session {
         }
         if numbers > 0 {
             session.import_notes.push(format!(
-                "{numbers} guide{}, comp place{} or filter setting{} past what can be held {} held to what can",
+                "{numbers} guide{}, comp place{}, filter setting{} or kept style{} past what can be held {} held to what can",
+                if numbers == 1 { "" } else { "s" },
                 if numbers == 1 { "" } else { "s" },
                 if numbers == 1 { "" } else { "s" },
                 if numbers == 1 { "" } else { "s" },
@@ -16799,7 +16830,11 @@ fn crosses_itself(rings: &[Vec<[f32; 2]>]) -> Option<bool> {
 
 /// What a step moves or takes away, and each clipped layer's base before
 /// it with what that base holds (`Session::clips_before`).
-type ClipsBefore = (Vec<NodeId>, Vec<(NodeId, Option<NodeId>, Vec<NodeId>)>);
+type ClipsBefore = (
+    Vec<NodeId>,
+    Vec<(NodeId, Option<NodeId>, Vec<NodeId>)>,
+    NodeId,
+);
 
 /// The layer `id` is clipped to: the nearest one under it in its parent
 /// that is not clipped itself. None for a layer with nothing under it.
@@ -20065,10 +20100,12 @@ mod tests {
         // one, "DejaVu Sans 2", and a copy of it went into every save.
         const BUNDLED: &[u8] = include_bytes!("../../render/assets/DejaVuSans.ttf");
         let names = chitrakar_render::text::font_names();
-        assert_eq!(
-            Session::register_font_beside("DejaVu Sans", BUNDLED.to_vec()).unwrap(),
-            "DejaVu Sans"
-        );
+        for asked in ["DejaVu Sans", "DejaVuSans"] {
+            assert_eq!(
+                Session::register_font_beside(asked, BUNDLED.to_vec()).unwrap(),
+                "DejaVu Sans"
+            );
+        }
         assert_eq!(chitrakar_render::text::font_names(), names);
     }
 
@@ -27805,6 +27842,36 @@ mod tests {
         assert!(session.outline_stroke(root).is_err());
     }
 
+    /// A straight line of two anchors, as the Line tool draws it, has no
+    /// outline to move or to simplify, and says so: it was said to have
+    /// been given no distance.
+    #[test]
+    fn a_straight_line_has_no_outline_to_move_or_simplify() {
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let id = s.document().peek_next_id();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::vector(
+                "line",
+                VectorShape::Path {
+                    points: vec![[10.0, 10.0], [90.0, 50.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            )),
+        })
+        .unwrap();
+        let said = |e: EngineError| e.to_string();
+        let moved = said(s.offset_path(id, 8.0).unwrap_err());
+        assert!(moved.contains("straight line"), "{moved}");
+        let simpler = said(s.simplify_path(id, 0.5).unwrap_err());
+        assert!(simpler.contains("straight line"), "{simpler}");
+    }
+
     #[test]
     fn an_offset_path_is_a_copy_with_its_outline_moved() {
         let mut session = Session::new(100, 80, chitrakar_color::ColorMode::Rgb);
@@ -33895,6 +33962,27 @@ mod tests {
         .unwrap();
         s.reparent(h2, r, 2).unwrap();
         assert!(clipped(&s, h) && clipped(&s, h2), "still over {i:?}");
+        // The base taken away and made again in its place in one step,
+        // as Text to shapes or a boolean makes it: the same base.
+        let (mut s, _e, i, h) = fresh();
+        let r = root(&s);
+        s.apply(Command::Batch(vec![
+            Command::RemoveNode { id: i },
+            Command::AddNode {
+                parent: r,
+                index: 1,
+                node: Box::new(Node::vector(
+                    "I again",
+                    VectorShape::Rect {
+                        width: 10.0,
+                        height: 10.0,
+                        radius: 0.0,
+                    },
+                )),
+            },
+        ]))
+        .unwrap();
+        assert!(clipped(&s, h), "its base remade in its place");
     }
 
     #[test]

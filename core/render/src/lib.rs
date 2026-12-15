@@ -664,6 +664,10 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
         NodeKind::Adjustment(_) | NodeKind::Filter(_) => Bounds::Everything,
         NodeKind::Group => {
             let mut acc = Bounds::None;
+            // The box of the layer those above it are clipped to: a
+            // clipped layer shows only inside it, and a bar clipped to a
+            // square made its group six times as wide as what it showed.
+            let mut base: Option<Bounds> = None;
             for &child in doc.children_of(id)? {
                 // A group holding an adjustment or a filter is drawn on a
                 // surface of its own, so what they change is only what
@@ -674,7 +678,29 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                 if rewrites_what_is_under_it(doc, child) {
                     continue;
                 }
-                acc = acc.union(visual_box(doc, child, t)?);
+                let own = visual_box(doc, child, t)?;
+                // With nothing under it, a clipped layer is drawn plain.
+                let own = if let (true, Some(base)) =
+                    (doc.node(child).is_ok_and(|n| n.clipped), base)
+                {
+                    match (own, base) {
+                        (Bounds::Rect(a0, b0, a1, b1), Bounds::Rect(c0, d0, c1, d1)) => {
+                            let (x0, y0, x1, y1) = (a0.max(c0), b0.max(d0), a1.min(c1), b1.min(d1));
+                            if x0 <= x1 && y0 <= y1 {
+                                Bounds::Rect(x0, y0, x1, y1)
+                            } else {
+                                Bounds::None
+                            }
+                        }
+                        (own, Bounds::Everything) => own,
+                        (Bounds::Everything, base) => base,
+                        _ => Bounds::None,
+                    }
+                } else {
+                    base = Some(own);
+                    own
+                };
+                acc = acc.union(own);
                 if acc == Bounds::Everything {
                     break;
                 }
@@ -828,9 +854,18 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                 if let Some(Bounds::Rect(x0, y0, x1, y1)) = band {
                     bounds = Bounds::Rect(x0, y0, x1, y1);
                 } else {
-                    let pad = stroke_pad(shape, &plain) * max_scale(t);
+                    // Each way by as far as a disc the stroke's reach
+                    // goes that way through the transform: by the larger
+                    // scale both ways, a bordered shape stretched three
+                    // times across was said to be twenty taller than its
+                    // ink, and aligned ten short of its top.
+                    let pad = stroke_pad(shape, &plain);
+                    let (px, py) = (
+                        pad * (t.a * t.a + t.c * t.c).sqrt(),
+                        pad * (t.b * t.b + t.d * t.d).sqrt(),
+                    );
                     if let Bounds::Rect(x0, y0, x1, y1) = bounds {
-                        bounds = Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+                        bounds = Bounds::Rect(x0 - px, y0 - py, x1 + px, y1 + py);
                     }
                 }
                 if mitred {
@@ -865,8 +900,43 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
             bounds
         }
         NodeKind::Text(spec) => boxed(text::bounds(spec)),
+        // Turned, round the dabs themselves, each a disc carried through
+        // the transform: the box of the strokes' upright box turned was a
+        // diagonal stroke's square, 312 tall for 18 of ink.
         NodeKind::Paint { strokes } | NodeKind::Clone { strokes } => {
-            painted_bounds(strokes).map_or(Bounds::None, boxed)
+            let loose = painted_bounds(strokes).map_or(Bounds::None, boxed);
+            if t.b.abs() <= 1e-6 && t.c.abs() <= 1e-6 {
+                loose
+            } else {
+                let (sx, sy) = (
+                    (t.a * t.a + t.c * t.c).sqrt(),
+                    (t.b * t.b + t.d * t.d).sqrt(),
+                );
+                let mut dabs = Bounds::None;
+                for s in strokes.iter().filter(|s| !s.erase) {
+                    for (i, p) in s.points.iter().enumerate() {
+                        let r = s.radius(i).max(0.0);
+                        let (x, y) = (t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f);
+                        dabs = dabs.union(Bounds::Rect(
+                            x - r * sx,
+                            y - r * sy,
+                            x + r * sx,
+                            y + r * sy,
+                        ));
+                    }
+                }
+                match (loose, dabs) {
+                    (Bounds::Rect(a0, b0, a1, b1), Bounds::Rect(c0, d0, c1, d1)) => {
+                        let (x0, y0, x1, y1) = (a0.max(c0), b0.max(d0), a1.min(c1), b1.min(d1));
+                        if x0 <= x1 && y0 <= y1 {
+                            Bounds::Rect(x0, y0, x1, y1)
+                        } else {
+                            Bounds::None
+                        }
+                    }
+                    (loose, _) => loose,
+                }
+            }
         }
         // A copy of a group: the group's own layers' boxes, as the
         // group's are read above. Read through
@@ -937,7 +1007,17 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
             Ok(None) if doc.node(*of).is_ok() => Bounds::Everything,
             _ => Bounds::None,
         },
-        NodeKind::Raster(r) if r.projective().is_some() => boxed(quad_box(r.quad())),
+        // Round its four corners where they land, not round their upright
+        // box turned: a picture with a corner moved, turned 45°, was said
+        // to be 283 wide for 240 of ink.
+        NodeKind::Raster(r) if r.projective().is_some() => {
+            let mut corners = Bounds::None;
+            for [x, y] in r.quad() {
+                let (px, py) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
+                corners = corners.union(Bounds::Rect(px, py, px, py));
+            }
+            corners
+        }
         kind => {
             let (w, h) = local_size(kind).unwrap();
             transformed_bounds(t, w, h)
@@ -9131,7 +9211,19 @@ fn hairline(
     if matches!(shape, VectorShape::Rect { .. }) && stroke.dash.iter().all(|d| *d <= 0.0) {
         return None;
     }
-    let shown = stroke.width * (t.a * t.d - t.b * t.c).abs().sqrt();
+    // How thin it is drawn across the layer's thinnest scale: read by the
+    // scale of areas, a line in a layer squashed to a tenth tall and
+    // stretched ten wide counted as a pixel or more, and drew nothing.
+    // Widened to a pixel that way and given that share of the colour, its
+    // ink is right whichever way it runs: across any other direction it
+    // is drawn wider by as much as the layer is stretched there, which is
+    // as much wider as the line itself is drawn.
+    let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
+    let det = t.a * t.d - t.b * t.c;
+    let thinnest = ((squared - (squared * squared - 4.0 * det * det).max(0.0).sqrt()) / 2.0)
+        .max(0.0)
+        .sqrt();
+    let shown = stroke.width * thinnest;
     if !(shown > 0.0 && shown < 1.0) {
         return None;
     }
@@ -29300,6 +29392,169 @@ mod tests {
     /// does: cut to the shape's bare box, an outside border was not drawn
     /// on the copy at all, and a centred one lost its outer half.
     #[test]
+    fn turned_paint_and_moved_corners_are_boxed_round_what_they_draw() {
+        // A diagonal stroke turned to lie level is a level line's height,
+        // not its square's; a picture with a corner moved, turned, is boxed
+        // round its corners where they land.
+        let (s, c) = (-std::f32::consts::FRAC_PI_4).sin_cos();
+        let turn = Transform {
+            a: c,
+            b: s,
+            c: -s,
+            d: c,
+            e: 200.0,
+            f: 200.0,
+        };
+        let mut doc = Document::new(400, 400, ColorMode::Rgb);
+        let root = doc.root();
+        let mut paint = Node::paint("diagonal");
+        if let NodeKind::Paint { strokes } = &mut paint.kind {
+            strokes.push(chitrakar_doc::PaintStroke {
+                points: vec![[0.0, 0.0], [100.0, 100.0]],
+                radii: vec![5.0],
+                color: RED,
+                softness: 0.0,
+                erase: false,
+                source: [0.0, 0.0],
+                heal: false,
+                clip: None,
+            });
+        }
+        paint.transform = turn;
+        let resource_id = doc.add_resource(2, 2, vec![255; 16]);
+        let mut picture = Node::raster(
+            "moved corner",
+            chitrakar_doc::RasterRef {
+                resource_id,
+                width: 200,
+                height: 200,
+                corners: Some([[0.0, 0.0], [200.0, 60.0], [200.0, 200.0], [0.0, 200.0]]),
+                develop: None,
+            },
+        );
+        picture.transform = turn;
+        for node in [paint, picture] {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+        }
+        let kids = doc.children_of(root).unwrap().to_vec();
+        let size = |id: NodeId| match node_visual_bounds(&doc, id).unwrap() {
+            Bounds::Rect(x0, y0, x1, y1) => (x1 - x0, y1 - y0),
+            other => panic!("{other:?}"),
+        };
+        let (_, tall) = size(kids[1]);
+        assert!(tall < 12.0, "the level stroke is {tall} tall");
+        let at = |x: f32, y: f32| (c * x - s * y + 200.0, s * x + c * y + 200.0);
+        let pts = [
+            at(0.0, 0.0),
+            at(200.0, 60.0),
+            at(200.0, 200.0),
+            at(0.0, 200.0),
+        ];
+        let want = (
+            pts.iter().map(|p| p.0).fold(f32::MIN, f32::max)
+                - pts.iter().map(|p| p.0).fold(f32::MAX, f32::min),
+            pts.iter().map(|p| p.1).fold(f32::MIN, f32::max)
+                - pts.iter().map(|p| p.1).fold(f32::MAX, f32::min),
+        );
+        let got = size(kids[0]);
+        assert!(
+            (got.0 - want.0).abs() < 0.5 && (got.1 - want.1).abs() < 0.5,
+            "the picture {got:?} against {want:?}"
+        );
+    }
+
+    #[test]
+    fn a_group_is_boxed_round_what_its_clipped_layers_show() {
+        // A square, and a bar six times as wide clipped to it, in a group:
+        // the group shows the square's width, and was said to be the bar's.
+        let mut doc = Document::new(800, 400, ColorMode::Rgb);
+        let root = doc.root();
+        let group = doc.peek_next_id();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::group("held")),
+        })
+        .unwrap();
+        for (i, (w, h)) in [(100.0, 100.0), (600.0, 40.0)].into_iter().enumerate() {
+            let mut node = Node::vector(
+                "rect",
+                VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+            );
+            node.clipped = i == 1;
+            node.transform = Transform::translation(200.0, 100.0);
+            doc.apply(Command::AddNode {
+                parent: group,
+                index: i,
+                node: Box::new(node),
+            })
+            .unwrap();
+        }
+        let Bounds::Rect(x0, y0, x1, y1) = node_visual_bounds(&doc, group).unwrap() else {
+            panic!("a box")
+        };
+        assert_eq!((x0, y0, x1, y1), (200.0, 100.0, 300.0, 200.0));
+    }
+
+    #[test]
+    fn a_bordered_shape_stretched_one_way_is_boxed_round_its_ink() {
+        // 100 by 50 with a border of ten across its edge, stretched three
+        // times across: 330 by 60 of ink. Padded by the larger scale both
+        // ways it was said to be 80 tall.
+        let mut doc = Document::new(400, 200, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector(
+            "framed",
+            VectorShape::Rect {
+                width: 100.0,
+                height: 50.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { stroke, .. } = &mut node.kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: RED,
+                width: 10.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Round,
+                start_marker: Marker::None,
+                end_marker: Marker::None,
+                align: Some(chitrakar_doc::StrokeAlign::Centre),
+            });
+        }
+        node.transform = Transform {
+            a: 3.0,
+            ..Transform::translation(20.0, 50.0)
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        let Bounds::Rect(x0, y0, x1, y1) = node_visual_bounds(&doc, id).unwrap() else {
+            panic!("a box")
+        };
+        assert!((y1 - y0 - 60.0).abs() < 0.5, "tall {}", y1 - y0);
+        assert!((y0 - 45.0).abs() < 0.5, "top {y0}");
+        // Its sides' border is stretched with it, fifteen each.
+        assert!((x1 - x0 - 330.0).abs() < 0.5, "wide {}", x1 - x0);
+    }
+
+    #[test]
     fn a_copy_draws_its_originals_border_past_the_box() {
         for align in [
             chitrakar_doc::StrokeAlign::Outside,
@@ -35498,6 +35753,35 @@ mod tests {
             assert!(
                 (got - 75.0).abs() < 75.0 * 0.15,
                 "a quarter pixel at {at}: {got}"
+            );
+        }
+        // In a layer squashed to a tenth one way and stretched ten times
+        // the other, a line of two across the squash is a fifth of a
+        // pixel: it drew nothing, since the layer's area was not scaled.
+        let ink_in = |node: Node, t: Transform| -> f32 {
+            let mut doc = Document::new(400, 400, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = node;
+            node.transform = t;
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            render(&doc).unwrap().pixels.iter().map(|p| p.a).sum()
+        };
+        for at in [100.0f32, 103.3, 105.0, 107.8] {
+            let squashed = Transform {
+                a: 10.0,
+                d: 0.1,
+                ..Transform::translation(0.0, 50.0)
+            };
+            let got = ink_in(line(vec![[2.0, at], [32.0, at]], 2.0), squashed);
+            let want = 300.0 * 0.2;
+            assert!(
+                (got - want).abs() < want * 0.15,
+                "squashed, at {at}: {got} of {want}"
             );
         }
         let mut ring = line(Vec::new(), 1.0);

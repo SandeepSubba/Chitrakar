@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-eighth: a remade clipping base losing its clip, font
+     caps that multiplied, the bundled face by its file name, hairlines in
+     squashed layers, stretched borders, turned pictures and paint and
+     clipped groups boxed past their ink, arranging into a clipped run,
+     drafts swept or copied by a share and by full storage, numbers past
+     a box's most described as another, straight lines' Offset and
+     Simplify, silent Similar layers and Merge.
      The ninety-seventh: thin strokes vanishing at a fit-to-window
      zoom, a Pen double-click starting a hidden path, a restored draft
      silent about its unread picture, Escape in the zoom box zooming,
@@ -13318,6 +13325,57 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-eighth audit (December 2026).** Its check of round 97: a
+  clipping base remade in its place in one step — Text to shapes, Stroke
+  to shape, Merge of the base, a boolean, the knife — was read as deleted
+  and let its clip go, and the photograph clipped into a word flooded the
+  page (a base made in the same step is the same base); the two font
+  caps multiplied, seven copies of a 65,535-point glyph each substituted
+  sixteen times holding the page for seconds a frame (a hundred thousand
+  points a letter, eight glyphs a letter and eight a piece); the bundled
+  face's own file loaded under its file's name was a second face carried
+  in every save (the bundled face under any name, and said so); a line in
+  a layer squashed one way and stretched the other still drew nothing
+  (measured across the thinnest scale, which keeps its ink right every
+  way); a style's effect held on opening was said to be a guide, a comp
+  place or a filter (kept styles named). Limits: the GPU mirror draws no
+  hairline and a thin line there is darker; arrowheads and caps grow with
+  a widened hairline; a small inside stroke loses a little ink; a layer
+  added or pasted between a base and its clip takes the clip, grouping
+  the base with the layer under it widens the clip, and a clipped layer
+  dropped into another run is let go rather than joined; pressing the
+  current History row while renaming undoes the rename.
+  Its editing pass, arranging and transforming: a bordered shape stretched
+  one way was padded by the larger scale both ways, 80 tall for 60 of ink
+  (each way by its own); a picture with a corner moved and turned, and a
+  turned paint layer, were boxed round their upright box turned (round
+  their corners where they land, and round the dabs); a group was boxed
+  round what its clipped layers hide (each cut to its base); Bring forward
+  and Send backward stepped a layer into a clipped run, and the clipped
+  ones were held to it (past the whole run). Limits: snapping still
+  catches a clipped layer's hidden edges; a mask stays where it was when
+  its layer moves (by design, unsaid); ungrouping a skewed group moves a
+  shadow by a few levels; a text block is boxed by its layout.
+  Its files pass, drafts and tabs: a share or a launch taken before the
+  draft offer was read wrote over a closed tab's draft and swept its
+  pictures (the offer is awaited first); drafts begun together each moved
+  the offered draft, leaving copies (one move, shared); with storage full
+  each edit held one more slot until a new tab was told all eight were
+  taken (a move that fails lets its slot go). Limits: a tab closed within
+  a tenth of a second of Restore can leave the draft twice; a draft says
+  saved only a breath after Save; the offline cache is not pruned while
+  two windows stay open.
+  Its interface pass, menus and windows: a number past a box's most was
+  described as the last number that fitted while Enter took the most — a
+  width of 40000 said to print at 4000's size and made 30000 (the most is
+  handed on as it is typed); Offset path and Simplify path on the Line
+  tool's line asked their question and refused for a reason they did not
+  have (refused first, a straight line having no outline); Similar
+  layers with nothing to match, and Merge of a lone picture, did nothing
+  and said nothing (said). Limits: Offset by 0.001 is named a move of 0;
+  Find and replace with nothing leaves an empty text layer and edits
+  locked text; the phone drawer opens a submenu whose rows are all
+  greyed; Paste is live with nothing to paste.
   **A ninety-seventh audit (December 2026).** Its check of round 96: a
   draft restored past the picture budget said nothing of the picture it
   kept unread (said afresh as each part comes back, `say_unread`); Escape

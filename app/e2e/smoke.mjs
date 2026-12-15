@@ -7333,6 +7333,52 @@ assert(
   assert((await count()) === 1, `the History row pressed while renaming was gone to (${await count()} layers)`);
 }
 
+// 9j6a3. Bring forward past a layer with another clipped to it goes past
+// both: it went between them, and the clipped one was held to it.
+{
+  await newDocument(400, 300, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  for (const x of [40, 160, 180]) {
+    await pickTool("Rect");
+    await page.mouse.move(...at(x, 40));
+    await page.mouse.down();
+    await page.mouse.move(...at(x + 60, 100), { steps: 3 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+  }
+  await pickTool("Move");
+  await page.locator('.layer-name:text-is("Rect 3")').click();
+  await page.keyboard.press("Control+Alt+g");
+  await page.waitForTimeout(200);
+  await page.locator('.layer-name:text-is("Rect 1")').click();
+  await page.keyboard.press("Control+]");
+  await page.waitForTimeout(250);
+  const order = (await page.locator(".panel ul li .layer-name").allTextContents()).map((n) => n.trim());
+  assert(
+    order.join(",") === "Rect 1,Rect 3,Rect 2",
+    `brought forward past the clipped pair, not into it (${order.join(",")})`,
+  );
+}
+
+// 9j6a4. A Similar layers row with nothing to match says so: it picked
+// nothing and said nothing.
+{
+  await newDocument(400, 300, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  await pickTool("Rect");
+  await page.mouse.move(...at(40, 40));
+  await page.mouse.down();
+  await page.mouse.move(...at(120, 100), { steps: 3 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  lastDialog = "";
+  await menuClick("Select", "Same stroke colour");
+  await page.waitForTimeout(200);
+  assert(/no stroke colour/.test(lastDialog), `a shape with no stroke is told so (${lastDialog})`);
+}
+
 // 9j6b. The seventy-second audit's paths and windows: redo with a path
 // half drawn puts back the anchor undo took (it redid an older step);
 // a path half drawn goes into the document before the Export window

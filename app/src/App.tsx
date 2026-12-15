@@ -1088,12 +1088,19 @@ async function moveDraft(from: number): Promise<number | null> {
       continue;
     }
     movedSlotLocks.set(n, release);
-    const got = await draftRead<unknown>(db, keys.map((k) => slotKey(from, k)));
-    const put: [string, unknown][] = [];
-    keys.forEach((k, i) => {
-      if (got[i] !== undefined) put.push([slotKey(n, k), got[i]]);
-    });
-    await draftWrite(db, put, keys.map((k) => slotKey(from, k)));
+    try {
+      const got = await draftRead<unknown>(db, keys.map((k) => slotKey(from, k)));
+      const put: [string, unknown][] = [];
+      keys.forEach((k, i) => {
+        if (got[i] !== undefined) put.push([slotKey(n, k), got[i]]);
+      });
+      await draftWrite(db, put, keys.map((k) => slotKey(from, k)));
+    } catch (err) {
+      // Not moved, so not held: kept, every edit with storage full held
+      // one more slot, until a new tab was told all eight were taken.
+      releaseMovedSlot(n);
+      throw err;
+    }
     return n;
   }
   return null;
@@ -1785,6 +1792,19 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     again?.focus({ preventScroll: true });
     again?.select();
   });
+}
+
+/** Whether a shape is a straight line of two anchors (the Line tool's):
+ * it has no outline to move or to simplify, and asked how far first, the
+ * answer was refused for a reason it did not have. */
+function straightLine(shape: VectorShape): boolean {
+  if (!("Path" in shape)) return false;
+  const path = shape.Path;
+  return (
+    path.points.length <= 2 &&
+    (path.subpaths ?? []).length === 0 &&
+    path.handles.every((h) => h.every((v) => v === 0))
+  );
 }
 
 /** Whether a field's text is what it was given: tabbing through a field
@@ -3772,6 +3792,14 @@ export function App() {
   const restoring = useRef<unknown>(null);
   /** This tab's draft slot, once it holds one: nothing is written before. */
   const slotReady = useRef<Promise<number> | null>(null);
+  /** The draft offered as the page opens, once it has been read: a draft
+   * begun before that — a share or a launch taken at once — saw nothing
+   * offered, wrote over a closed tab's draft in this slot and swept its
+   * pictures away. */
+  const offerRead = useRef<Promise<unknown> | null>(null);
+  /** The offered draft being moved out of this tab's slot, while it is:
+   * drafts begun together each moved it again, and left copies of it. */
+  const movingDraft = useRef<Promise<void> | null>(null);
   /** Slots whose drafts were offered and answered this visit. */
   const answered = useRef(new Set<number>());
   /** Whether the document is still the empty one the visit opened with,
@@ -3797,7 +3825,15 @@ export function App() {
     });
     // Not offered where it would not have been kept.
     if (!prefs.keepDraft) return;
-    void slotReady.current.then(() => offeredDraft()).then((draft) => draft && setRecoverable(draft));
+    offerRead.current = slotReady.current
+      .then(() => offeredDraft())
+      .then((draft) => {
+        if (!draft) return;
+        // Known at once to a draft about to be written, not a render on.
+        recoverableRef.current = draft;
+        setRecoverable(draft);
+      })
+      .catch(() => {});
   }, []);
   /** A draft answered, Restore or Discard: the next one a closed tab
    * left, if there is one, is offered after it. */
@@ -3870,17 +3906,25 @@ export function App() {
       draftWaiting.current = null;
       const mine = ++draftRun.current;
       (slotReady.current ?? Promise.resolve(0))
+        .then(() => offerRead.current)
         .then(async () => {
           // The draft the bar is still offering, if it is in this tab's
           // own slot, is moved out of the way before this tab's work is
           // written there; with nowhere to move it, nothing is written
-          // over it until it is answered.
+          // over it until it is answered. Once, however many drafts are
+          // begun while it goes.
           const offered = recoverableRef.current;
           if (offered && offered.slot === draftSlot) {
-            const to = await moveDraft(draftSlot);
-            if (to === null) throw new Error("the offered draft has nowhere to go");
-            offered.slot = to;
-            setRecoverable((d) => (d === offered ? { ...offered, slot: to } : d));
+            movingDraft.current ??= moveDraft(draftSlot)
+              .then((to) => {
+                if (to === null) throw new Error("the offered draft has nowhere to go");
+                offered.slot = to;
+                setRecoverable((d) => (d === offered ? { ...offered, slot: to } : d));
+              })
+              .finally(() => {
+                movingDraft.current = null;
+              });
+            await movingDraft.current;
           }
         })
         .then(() => putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []))
@@ -4695,7 +4739,15 @@ export function App() {
     if (!session || selected === null) return;
     try {
       const found = Array.from(session.alike(selected, what)) as NodeId[];
-      if (found.length === 0) return;
+      // Nothing to match is said: the row did nothing, with no word.
+      if (found.length === 0) {
+        alert(
+          what === "kind"
+            ? "Select similar: nothing here is like the picked layer."
+            : `Select similar: the picked layer has no ${what} colour to match.`,
+        );
+        return;
+      }
       setSelected(found.includes(selected) ? selected : found[0]);
       setMultiSel(found);
     } catch (err) {
@@ -12177,6 +12229,10 @@ export function App() {
       alert("Offset path: only a shape has an outline to move.");
       return;
     }
+    if (straightLine(selectedKind.Vector.shape)) {
+      alert("Offset path: a straight line has no outline to move — Stroke to shape makes its border a shape that has one.");
+      return;
+    }
     const answer = window.prompt(
       "Move the outline out by how many pixels? (A negative number moves it in.)",
       "8",
@@ -12244,6 +12300,10 @@ export function App() {
       alert("Simplify path: only a path has anchors to spare.");
       return;
     }
+    if (straightLine(selectedKind.Vector.shape)) {
+      alert("Simplify path: a straight line has no anchors to spare.");
+      return;
+    }
     const answer = window.prompt(
       "How far may the simpler outline stray from this one, in pixels?",
       "0.5",
@@ -12288,7 +12348,13 @@ export function App() {
     if (!session || selectionSet.length === 0) return;
     if (!copiesAllow(selectionSet, "merging")) return;
     try {
+      const before = session.history_mark();
       const id = session.merge_layers(new Float64Array(selectionSet));
+      // A picture alone is pixels already: no step, and said, where the
+      // row did nothing with no word.
+      if (selectionSet.length === 1 && session.history_mark() === before) {
+        alert("Merge: a picture alone is pixels already — there is nothing to merge it with.");
+      }
       setSelected(id);
       setMultiSel([]);
       refresh(session);
@@ -14155,8 +14221,22 @@ export function App() {
       // How far the next one may go: the end of the list to begin with,
       // then wherever the one ahead of it came to rest.
       let limit = direction > 0 ? run_[0].sibling_count : -1;
+      // The layers at each place in the parent: one step past a layer
+      // with others clipped to it is past them all, not between it and
+      // them — landed there, the clipped ones were held to the layer
+      // that arrived, and vanished from the one they were clipped to.
+      const at = new Map(
+        layers.filter((l) => l.parent === parent).map((l) => [l.index, l] as const),
+      );
       for (const row of run_) {
-        const want = row.index + direction;
+        let want = row.index + direction;
+        if (!row.clipped) {
+          if (direction > 0) {
+            while (at.get(want + 1)?.clipped) want += 1;
+          } else {
+            while (want >= 0 && at.get(want)?.clipped) want -= 1;
+          }
+        }
         const to = direction > 0 ? Math.min(want, limit - 1) : Math.max(want, limit + 1);
         if (to === row.index || to < 0 || to >= row.sibling_count) {
           limit = row.index;
@@ -16227,10 +16307,15 @@ export function App() {
       }
       setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
       if (name !== asked) {
+        // The editor's own face, loaded from its file, is that face: no
+        // other face holds the name it came by.
+        const own = name === (JSON.parse(WasmSession.font_names()) as string[])[0];
         setImportNotes({
           name: file.name,
           notes: [
-            `a different face is already called \u201c${asked}\u201d, so this one is added as \u201c${name}\u201d`,
+            own
+              ? `this is the editor\u2019s own face, \u201c${name}\u201d, which is already here, so nothing is added`
+              : `a different face is already called \u201c${asked}\u201d, so this one is added as \u201c${name}\u201d`,
           ],
         });
       }

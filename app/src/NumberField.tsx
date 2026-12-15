@@ -222,6 +222,12 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
         setDraft(text);
         const v = read(text);
         if (v !== null && fits(v) && v !== value) give(v);
+        // Past the most, the most is what Enter will take, so it is what
+        // the window is told now: kept at the last number that fitted, a
+        // width of 40000 was said to print at 4000's size, and Enter made
+        // a page 30000 wide. (Below the least is a number not yet typed
+        // out — 5 on the way to 50 — and Enter does nothing with it.)
+        else if (v !== null && max !== undefined && v > max && max !== value) give(max);
         else if (text.trim() === "" && blankAs !== undefined && blankAs !== value && e.target.validity.valid) give(blankAs);
       }}
       onBlur={(e) => {
