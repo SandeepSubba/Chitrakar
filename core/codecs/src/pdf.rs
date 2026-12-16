@@ -2261,6 +2261,12 @@ impl Page {
         blend: BlendMode,
     ) -> Result<(), PdfError> {
         const SAMPLES: usize = 256;
+        // How many periods a repeating or reflected ramp is carried to,
+        // each way, before the shading's own padding takes over: at 64, a
+        // page striped every twelve pixels went flat past 868.
+        const REPEATS_MOST: f32 = 4096.0;
+        // The most samples one shading's ramp holds, every period together.
+        const RAMP_SAMPLES_MOST: usize = 262_144;
         let mut stops: Vec<(f32, chitrakar_color::LinearRgba)> = g
             .stops()
             .iter()
@@ -2329,13 +2335,13 @@ impl Page {
                 .copied()
                 .fold(0.0f32, f32::min)
                 .floor()
-                .max(-64.0);
+                .max(-REPEATS_MOST);
             let hi = reach
                 .iter()
                 .copied()
                 .fold(1.0f32, f32::max)
                 .ceil()
-                .min(64.0);
+                .min(REPEATS_MOST);
             // A ring is measured out from its centre, from nought.
             let lo = if matches!(g, chitrakar_doc::Gradient::Radial { .. }) {
                 0.0
@@ -2344,7 +2350,11 @@ impl Page {
             };
             (lo, hi)
         };
-        let samples = SAMPLES * ((t1 - t0).round().max(1.0) as usize);
+        // Each period sampled as finely as the ramp's own, down to eight
+        // where there are thousands of them, the whole held to what a
+        // shading should carry.
+        let periods = (t1 - t0).round().max(1.0) as usize;
+        let samples = periods * SAMPLES.min((RAMP_SAMPLES_MOST / periods).max(8));
         let ramp: Vec<[u8; 4]> = (0..samples)
             .map(|i| {
                 let t = t0 + (t1 - t0) * i as f32 / (samples - 1) as f32;
@@ -2536,11 +2546,24 @@ impl Page {
             .max(1.0)
     }
 
+    /// How large a unit of the space `id` sits in is on the page.
+    fn parent_scale(&self, id: NodeId) -> f32 {
+        let s = chitrakar_render::ancestor_space(&self.doc, id).max_scale();
+        if s.is_finite() && s > 0.0 {
+            s
+        } else {
+            1.0
+        }
+    }
+
     fn effect_image(&mut self, id: NodeId, over: bool, blend: BlendMode) -> Result<(), PdfError> {
         if self.plain == Some(id) {
             return Ok(());
         }
-        let scale = self.print_scale();
+        // Print's pixels to a page pixel, said per unit of the space the
+        // layer sits in: per unit of a group shrunk to a quarter, it was
+        // sixteen a page pixel, and the engine stopped.
+        let scale = self.print_scale() * self.parent_scale(id);
         let Some(px) = chitrakar_render::effect_pixels(&self.doc, id, over, scale)? else {
             return Ok(());
         };
@@ -2650,7 +2673,7 @@ impl Page {
     fn soft_mask(&mut self, id: NodeId, t: Transform) -> Result<usize, PdfError> {
         let mut content = String::new();
         // As fine as the pictures placed for print (`place_rendered`).
-        let over = self.print_scale();
+        let over = self.print_scale() * self.parent_scale(id);
         if let (Some(m), Some(back)) = (
             chitrakar_render::mask_pixels_at(&self.doc, id, over)?,
             chitrakar_render::invert(t),
@@ -7205,6 +7228,78 @@ mod tests {
     /// a shadow under the layer, an inner shadow over it, each with the
     /// layer's blend. Text with a shadow is still text. Such a layer went
     /// as a picture of the whole of itself.
+    /// A shadowed card in a group shrunk to a quarter, and one grown past
+    /// the page: their shadows are drawn at print's pixels on the page,
+    /// over what the page shows. Sized by the group's own units at print's
+    /// scale, the first asked for sixteen pixels a page pixel and stopped
+    /// the engine; the second asked for a picture past what is made, and
+    /// its shadow was left out.
+    #[test]
+    fn effects_in_shrunk_groups_and_past_the_page_are_drawn_at_print_size() {
+        let mut doc = Document::new(1500, 1000, chitrakar_color::ColorMode::Rgb);
+        let shadow = chitrakar_doc::Effect::DropShadow {
+            dx: 20.0,
+            dy: 20.0,
+            blur: 8.0,
+            color: RED,
+            opacity: 0.8,
+            spread: 0.0,
+        };
+        let group = add(&mut doc, chitrakar_doc::Node::group("shrunk"), [0.0, 0.0]);
+        doc.apply(Command::SetTransform {
+            id: group,
+            transform: Transform {
+                a: 0.25,
+                d: 0.25,
+                ..Transform::default()
+            },
+        })
+        .unwrap();
+        let mut card = shape(
+            "card",
+            VectorShape::Rect {
+                width: 3000.0,
+                height: 2000.0,
+                radius: 0.0,
+            },
+            Some(BLUE),
+        );
+        card.effects = vec![shadow.clone()];
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 0,
+            node: Box::new(card),
+        })
+        .unwrap();
+        let mut wide = shape(
+            "wide",
+            VectorShape::Rect {
+                width: 20000.0,
+                height: 100.0,
+                radius: 0.0,
+            },
+            Some(BLUE),
+        );
+        wide.effects = vec![shadow];
+        add(&mut doc, wide, [-9000.0, 800.0]);
+        let pdf = export_pdf_document(&doc).unwrap();
+        let drawn = content_of(&pdf);
+        assert_eq!(drawn.matches("/Im").count(), 2, "both shadows: {drawn}");
+        let text = String::from_utf8_lossy(&pdf);
+        let widest = text
+            .match_indices("/Width ")
+            .filter_map(|(i, _)| {
+                text[i + 7..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(widest <= 16384, "a picture {widest} wide");
+    }
+
     #[test]
     fn a_layer_with_effects_stays_live_beside_a_picture_of_them() {
         let mut doc = Document::new(64, 40, chitrakar_color::ColorMode::Rgb);
@@ -8431,6 +8526,55 @@ mod tests {
                 (0..3).map(|k| r[k].abs_diff(c[k]) as u32).sum::<u32>()
             })
             .unwrap()
+    }
+
+    /// A gradient repeated two hundred times across its shape is carried
+    /// across all of it: held to 64 periods, a page striped every twelve
+    /// pixels went flat past the 64th stripe.
+    #[test]
+    fn a_gradient_repeated_hundreds_of_times_reaches_across_its_shape() {
+        let mut doc = Document::new(1200, 100, chitrakar_color::ColorMode::Rgb);
+        let stop = |offset: f32, r: f32| chitrakar_doc::GradientStop {
+            offset,
+            color: AuthoredColor::Srgb {
+                r,
+                g: 0.2,
+                b: 0.9,
+                a: 1.0,
+            },
+        };
+        let mut node = chitrakar_doc::Node::vector(
+            "stripes",
+            VectorShape::Rect {
+                width: 1200.0,
+                height: 100.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, gradient, .. } = &mut node.kind {
+            *fill = None;
+            *gradient = Some(chitrakar_doc::Gradient::Linear {
+                from: [0.0, 0.0],
+                to: [0.005, 0.0],
+                stops: vec![stop(0.0, 0.0), stop(1.0, 1.0)],
+                spread: chitrakar_doc::Spread::Repeat,
+            });
+        }
+        add(&mut doc, node, [0.0, 0.0]);
+        let pdf = export_pdf_document(&doc).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        let at = text.find("/Coords [").expect("a shading");
+        let coords: Vec<f32> = text[at + 9..]
+            .split(']')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        assert!(
+            coords[2] - coords[0] >= 0.99,
+            "the shading reaches across: {coords:?}"
+        );
     }
 
     /// Gradients reaching past their ends are shadings stretched over the

@@ -7359,6 +7359,33 @@ assert(
     order.join(",") === "Rect 1,Rect 3,Rect 2",
     `brought forward past the clipped pair, not into it (${order.join(",")})`,
   );
+  // Two picked and brought forward together, past a base and the layer
+  // clipped to it: moved one after the other by where they had stood,
+  // the first landed in the pair and the clipped one was held to it.
+  await pickTool("Rect");
+  await page.mouse.move(...at(300, 200));
+  await page.mouse.down();
+  await page.mouse.move(...at(340, 240), { steps: 3 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await pickTool("Move");
+  // Bottom to top now: Rect 2, Rect 3 clipped, Rect 1, Rect 4. Rect 4
+  // sent to the back twice puts it under the pair: Rect 4, Rect 2, Rect 3.
+  await page.locator('.layer-name:text-is("Rect 4")').click();
+  await page.keyboard.press("Control+Shift+[");
+  await page.waitForTimeout(200);
+  await page.locator('.layer-name:text-is("Rect 1")').click();
+  await page.keyboard.press("Control+Shift+[");
+  await page.waitForTimeout(200);
+  await page.locator('.layer-name:text-is("Rect 4")').click({ modifiers: ["Shift"] });
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Control+]");
+  await page.waitForTimeout(250);
+  const both = (await page.locator(".panel ul li .layer-name").allTextContents()).map((n) => n.trim());
+  assert(
+    both.join(",") === "Rect 4,Rect 1,Rect 3,Rect 2",
+    `two picked step past the clipped pair together (${both.join(",")})`,
+  );
 }
 
 // 9j6a4. A Similar layers row with nothing to match says so: it picked

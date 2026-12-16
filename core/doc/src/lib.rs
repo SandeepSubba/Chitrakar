@@ -989,6 +989,21 @@ impl Document {
         }
     }
 
+    /// A picture kept unread brought from another document (a paste): its
+    /// entry made, with no pixels, and its PNG kept as it came. One this
+    /// document holds the pixels of already is left as it is.
+    pub fn add_unread(&mut self, id: &str, width: u32, height: u32, png: std::sync::Arc<Vec<u8>>) {
+        let held = self.resources.entry(id.to_string()).or_insert(Resource {
+            width,
+            height,
+            rgba8: std::sync::Arc::new(Vec::new()),
+            capture: None,
+        });
+        if held.rgba8.is_empty() {
+            self.unread.insert(id.to_string(), png);
+        }
+    }
+
     /// A picture's PNG kept unread, if it is one (`keep_unread`) and still
     /// has no pixels of its own.
     pub fn unread(&self, id: &str) -> Option<&std::sync::Arc<Vec<u8>>> {

@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The ninety-ninth: hairlines smearing a stroke's thick sides, open
+     zig-zags refused Offset, arranging several picked into clipped
+     runs, groups' and copies' boxes round clipped layers, a locked
+     layer said to have no colour, unread pictures and clipped layers
+     lost in a paste, shares posted from other sites, PDF effects and
+     masks sized past the page, repeated gradients flat past 64 periods,
+     faint regions unseen, fills and pastes outside the frame under them,
+     a region copied from nothing.
      The ninety-eighth: a remade clipping base losing its clip, font
      caps that multiplied, the bundled face by its file name, hairlines in
      squashed layers, stretched borders, turned pictures and paint and
@@ -13325,6 +13333,58 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A ninety-ninth audit (December 2026).** Its check of round 98: a
+  stroke thin one way and thick the other was laid as a hairline whole,
+  its thick sides smeared to a grey band that reached past the layer's
+  box and was left on the page by a move (a hairline only where a stroke
+  is thin every way, a pixel across the layer's widest scale); Offset
+  path called a zig-zag or a figure eight a straight line, its lobes'
+  areas cancelling (straight is every point on one line); several picked
+  layers brought forward or back stepped into clipped runs and scrambled
+  two of them (a base and its run step as one, worked out on the whole
+  order); a group with a layer clipped to an adjustment was boxed round
+  nothing of it, and a live copy of a group was not cut to its clipped
+  layers (one box for both, an adjustment base counting whole); Similar
+  layers said a locked or hidden layer had no colour (said why). Limits:
+  a box past its most typed in a box whose least is negative is held
+  only at the top; a base moved alone lets its run go; a dashed or
+  mitred stroke's box is generous; a group's box counts a masked base
+  unmasked; the knife started on a shape's edge does nothing; a line in
+  a layer squashed one way and stretched the other can drop out where it
+  is thin.
+  Its editing pass, gradients, fills and effects: a PDF sized a layer's
+  effects and mask as pictures from its box in its parent's units at
+  print's scale, uncut by the page — a shadow in a group shrunk to a
+  quarter stopped the engine, and a shape grown past the page lost its
+  shadow, a grouped masked layer its whole self (print's pixels a page
+  pixel, over what the page and its frames show); a repeated or reflected
+  gradient went flat in a PDF past 64 periods (four thousand, the ramp's
+  samples held). Limits: Chromium lights an SVG bevel in a scaled group
+  by the group's units, which resvg does not; Offset path stretches a
+  gradient over the larger box; switching fill kind resets its spread;
+  the stop strip shows no transparency; a merged layer's box is padded
+  every way by a shadow's reach; effects act on the first layer picked.
+  Its files pass, the clipboard and sharing: a layer whose picture was
+  kept unread, copied into another document, named a picture that was
+  not there and was lost at the next save (the clipboard carries it,
+  still unread); a clipped layer copied alone was pasted clipped to
+  whatever was on top, and showed nothing (pasted plain); any site could
+  post files to the share target and have them placed (only the
+  browser's own shares and this site's). Limits: Paste lands at the top
+  of the page; a 20,000-letter line stays blurred; declining to leave
+  unsaved work on a drop loses the pictures dropped with the document.
+  Its interface pass, selections: a soft region nowhere half covered had
+  no ants and was taken for none, while it confined every stroke and
+  Delete took the layer (traced at half its own most); Fill and Stroke
+  selection and a paste over a frame went on top of the page, out of the
+  frame's export (into the frame, as a shape drawn there); Copy or Cut
+  of a region nowhere over the layer pasted a layer that drew nothing
+  (refused); Grow on a region off the page said it had been shrunk too
+  far (said). Limits: Grow cuts a region at the page's edge; the Feather
+  window's softness is kept for later regions and not undone; commands
+  pressed while a region is carried are undone by its release; a brushed
+  or graduated region cannot be carried; a marquee at a fitted zoom lands
+  between pixels; the Brush tool is not confined by a region.
   **A ninety-eighth audit (December 2026).** Its check of round 97: a
   clipping base remade in its place in one step — Text to shapes, Stroke
   to shape, Merge of the base, a boolean, the knife — was read as deleted

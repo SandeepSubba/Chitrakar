@@ -648,6 +648,50 @@ fn copies_a_border(doc: &Document, mut of: NodeId) -> bool {
     false
 }
 
+/// The box round a group's layers, each through `t`: a clipped layer
+/// counts only where the layer it is clipped to is (a bar clipped to a
+/// square made its group six times as wide as what it showed), and one
+/// clipped to an adjustment or a filter, which has no edges, counts whole.
+/// What reads the page (an adjustment, a filter) adds nothing: the group
+/// is drawn on a surface of its own, so it changes only the group's other
+/// layers — taken as "everything", such a group was the whole page to the
+/// size fields, the handles and alignment.
+fn layers_box(doc: &Document, layers: &[NodeId], t: Transform) -> Result<Bounds, DocError> {
+    let mut acc = Bounds::None;
+    let mut base: Option<Bounds> = None;
+    for &child in layers {
+        if rewrites_what_is_under_it(doc, child) {
+            base = Some(Bounds::Everything);
+            continue;
+        }
+        let own = visual_box(doc, child, t)?;
+        // With nothing under it, a clipped layer is drawn plain.
+        let own = if let (true, Some(base)) = (doc.node(child).is_ok_and(|n| n.clipped), base) {
+            match (own, base) {
+                (Bounds::Rect(a0, b0, a1, b1), Bounds::Rect(c0, d0, c1, d1)) => {
+                    let (x0, y0, x1, y1) = (a0.max(c0), b0.max(d0), a1.min(c1), b1.min(d1));
+                    if x0 <= x1 && y0 <= y1 {
+                        Bounds::Rect(x0, y0, x1, y1)
+                    } else {
+                        Bounds::None
+                    }
+                }
+                (own, Bounds::Everything) => own,
+                (Bounds::Everything, base) => base,
+                _ => Bounds::None,
+            }
+        } else {
+            base = Some(own);
+            own
+        };
+        acc = acc.union(own);
+        if acc == Bounds::Everything {
+            break;
+        }
+    }
+    Ok(acc)
+}
+
 /// The upright box on the page round what a layer draws, its own corners
 /// carried through the whole of `outer` (the space it is placed in) and
 /// its own transform at once, and a group's children each through theirs.
@@ -662,51 +706,7 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
     let boxed = |[x0, y0, x1, y1]: [f32; 4]| transformed_local_bounds(t, (x0, y0, x1, y1));
     Ok(match &node.kind {
         NodeKind::Adjustment(_) | NodeKind::Filter(_) => Bounds::Everything,
-        NodeKind::Group => {
-            let mut acc = Bounds::None;
-            // The box of the layer those above it are clipped to: a
-            // clipped layer shows only inside it, and a bar clipped to a
-            // square made its group six times as wide as what it showed.
-            let mut base: Option<Bounds> = None;
-            for &child in doc.children_of(id)? {
-                // A group holding an adjustment or a filter is drawn on a
-                // surface of its own, so what they change is only what
-                // the group's other layers draw: they add nothing to its
-                // box. Taken as "everything", such a group was the whole
-                // page to the size fields, the handles and alignment, and
-                // could not be sized at all.
-                if rewrites_what_is_under_it(doc, child) {
-                    continue;
-                }
-                let own = visual_box(doc, child, t)?;
-                // With nothing under it, a clipped layer is drawn plain.
-                let own = if let (true, Some(base)) =
-                    (doc.node(child).is_ok_and(|n| n.clipped), base)
-                {
-                    match (own, base) {
-                        (Bounds::Rect(a0, b0, a1, b1), Bounds::Rect(c0, d0, c1, d1)) => {
-                            let (x0, y0, x1, y1) = (a0.max(c0), b0.max(d0), a1.min(c1), b1.min(d1));
-                            if x0 <= x1 && y0 <= y1 {
-                                Bounds::Rect(x0, y0, x1, y1)
-                            } else {
-                                Bounds::None
-                            }
-                        }
-                        (own, Bounds::Everything) => own,
-                        (Bounds::Everything, base) => base,
-                        _ => Bounds::None,
-                    }
-                } else {
-                    base = Some(own);
-                    own
-                };
-                acc = acc.union(own);
-                if acc == Bounds::Everything {
-                    break;
-                }
-            }
-            acc
-        }
+        NodeKind::Group => layers_box(doc, doc.children_of(id)?, t)?,
         NodeKind::Vector { shape, stroke, .. } => {
             let flat = flatten_shape(shape);
             let (x0, y0, x1, y1) = local_bounds(flat.as_ref());
@@ -960,16 +960,10 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
             } else {
                 stand_ins
             };
-            let mut acc = Bounds::None;
-            for child in parts {
-                if rewrites_what_is_under_it(doc, child) {
-                    continue;
-                }
-                acc = acc.union(visual_box(doc, child, t)?);
-                if acc == Bounds::Everything {
-                    break;
-                }
-            }
+            // Cut to what clipped layers show, as the group's own box is:
+            // a copy was boxed round all its bar while the group it copies
+            // was boxed round the square the bar shows in.
+            let acc = layers_box(doc, &parts, t)?;
             if acc == Bounds::None {
                 Bounds::Everything
             } else {
@@ -9211,19 +9205,20 @@ fn hairline(
     if matches!(shape, VectorShape::Rect { .. }) && stroke.dash.iter().all(|d| *d <= 0.0) {
         return None;
     }
-    // How thin it is drawn across the layer's thinnest scale: read by the
-    // scale of areas, a line in a layer squashed to a tenth tall and
-    // stretched ten wide counted as a pixel or more, and drew nothing.
-    // Widened to a pixel that way and given that share of the colour, its
-    // ink is right whichever way it runs: across any other direction it
-    // is drawn wider by as much as the layer is stretched there, which is
-    // as much wider as the line itself is drawn.
+    // Only a stroke thin every way it runs: one drawn thin across a
+    // squashed layer and thick across its stretch kept its thick sides
+    // crisp before, and widened by its thinnest scale they were smeared
+    // to a grey band four times their width, reaching past the layer's
+    // box where a move left it behind on the page. Widened so it is a
+    // pixel across the layer's widest scale and given that share of the
+    // colour, its ink is right whichever way it runs — a band's ink is
+    // its width — and it reaches nowhere past a pixel.
     let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
     let det = t.a * t.d - t.b * t.c;
-    let thinnest = ((squared - (squared * squared - 4.0 * det * det).max(0.0).sqrt()) / 2.0)
+    let widest = ((squared + (squared * squared - 4.0 * det * det).max(0.0).sqrt()) / 2.0)
         .max(0.0)
         .sqrt();
-    let shown = stroke.width * thinnest;
+    let shown = stroke.width * widest;
     if !(shown > 0.0 && shown < 1.0) {
         return None;
     }
@@ -14774,6 +14769,13 @@ pub fn mask_pixels_at(
         .map(|sigma| (blur::plane_reach(sigma * scale) as f32 + 1.0) / scale)
         .unwrap_or(0.0);
     let b = (b.0 - pad, b.1 - pad, b.2 + pad, b.3 + pad);
+    let b = match shown_in_parent(doc, id) {
+        Some((a, c, e, f)) => (b.0.max(a), b.1.max(c), b.2.min(e), b.3.min(f)),
+        None => b,
+    };
+    if b.2 <= b.0 || b.3 <= b.1 {
+        return Ok(None);
+    }
     let (x0, y0, x1, y1) = on_the_grid(ancestor_space(doc, id), b);
     let (w, h) = (
         ((x1 - x0) * scale).ceil().max(1.0) as u32,
@@ -15022,6 +15024,34 @@ pub fn clone_pixels_placed(
     )))
 }
 
+/// What of the space `id` sits in an exporter can show, with room round
+/// it: the page and every frame (each a page of its own in a PDF), grown
+/// by half their size for what reaches in from past their edges — a
+/// shadow cast in, a blur's spread. A picture of a layer's effects or
+/// mask cut to it costs what can be seen: worked out over the layer's
+/// whole box, a card grown past the page asked for a picture past what is
+/// made and its shadow was left out, and one in a shrunk group stopped
+/// the engine.
+fn shown_in_parent(doc: &Document, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+    let mut seen = Bounds::Rect(0.0, 0.0, doc.meta.width as f32, doc.meta.height as f32);
+    for (fid, node) in doc.nodes() {
+        if matches!(node.kind, NodeKind::Artboard { .. }) {
+            if let Ok(b) = node_visual_bounds(doc, *fid) {
+                seen = seen.union(b);
+            }
+        }
+    }
+    let Bounds::Rect(x0, y0, x1, y1) = seen else {
+        return None;
+    };
+    let (mx, my) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+    let back = invert(ancestor_space(doc, id))?;
+    match transformed_local_bounds(back, (x0 - mx, y0 - my, x1 + mx, y1 + my)) {
+        Bounds::Rect(a, b, c, d) => Some((a, b, c, d)),
+        _ => None,
+    }
+}
+
 /// A layer's effects on their own, for an exporter that draws the layer
 /// itself live and has no form for a blur: the effects that go under the
 /// layer (`over` false) or over it (`over` true), drawn from its
@@ -15054,6 +15084,13 @@ pub fn effect_pixels(
     let Bounds::Rect(x0, y0, x1, y1) = bounds else {
         return Ok(None);
     };
+    let (x0, y0, x1, y1) = match shown_in_parent(doc, id) {
+        Some((a, b, c, d)) => (x0.max(a), y0.max(b), x1.min(c), y1.min(d)),
+        None => (x0, y0, x1, y1),
+    };
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(None);
+    }
     let (x0, y0) = (x0.floor(), y0.floor());
     let (w, h) = (
         ((x1.ceil() - x0) * scale).ceil().max(1.0) as u32,
@@ -29503,6 +29540,36 @@ mod tests {
             panic!("a box")
         };
         assert_eq!((x0, y0, x1, y1), (200.0, 100.0, 300.0, 200.0));
+        // A live copy of the group is boxed as the group is: it was boxed
+        // round all of the bar.
+        let copy = doc.peek_next_id();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::instance("copy", group)),
+        })
+        .unwrap();
+        let size = |doc: &Document, id: NodeId| match node_visual_bounds(doc, id).unwrap() {
+            Bounds::Rect(x0, y0, x1, y1) => (x1 - x0, y1 - y0),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(size(&doc, copy), (100.0, 100.0), "the copy as the group");
+        // Clipped to an adjustment, which has no edges, the bar draws
+        // whole, and counts whole: it was cut to nothing past the square.
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 1,
+            node: Box::new(Node::adjustment(
+                "Exposure",
+                chitrakar_doc::Adjustment::Exposure { stops: 0.5 },
+            )),
+        })
+        .unwrap();
+        assert_eq!(
+            size(&doc, group),
+            (600.0, 100.0),
+            "the bar over the adjustment"
+        );
     }
 
     #[test]
@@ -35755,9 +35822,9 @@ mod tests {
                 "a quarter pixel at {at}: {got}"
             );
         }
-        // In a layer squashed to a tenth one way and stretched ten times
-        // the other, a line of two across the squash is a fifth of a
-        // pixel: it drew nothing, since the layer's area was not scaled.
+        // In a layer shrunk to 0.8 across and 0.4 down, a line of 1.2 is
+        // half a pixel thick when it runs level and a pixel when upright:
+        // thin every way, its ink is right however it falls.
         let ink_in = |node: Node, t: Transform| -> f32 {
             let mut doc = Document::new(400, 400, ColorMode::Rgb);
             let root = doc.root();
@@ -35773,17 +35840,40 @@ mod tests {
         };
         for at in [100.0f32, 103.3, 105.0, 107.8] {
             let squashed = Transform {
-                a: 10.0,
-                d: 0.1,
+                a: 0.8,
+                d: 0.4,
                 ..Transform::translation(0.0, 50.0)
             };
-            let got = ink_in(line(vec![[2.0, at], [32.0, at]], 2.0), squashed);
-            let want = 300.0 * 0.2;
+            let got = ink_in(line(vec![[2.0, at], [302.0, at]], 1.2), squashed);
+            let want = 300.0 * 0.8 * 1.2 * 0.4;
             assert!(
                 (got - want).abs() < want * 0.15,
                 "squashed, at {at}: {got} of {want}"
             );
         }
+        // And one thick across the layer's stretch is drawn as it is, not
+        // smeared to a grey band: an upright line of two in a layer
+        // squashed to a tenth down is two pixels wide and solid.
+        let mut doc = Document::new(400, 400, ColorMode::Rgb);
+        let root = doc.root();
+        let mut upright = line(vec![[50.3, 0.0], [50.3, 300.0]], 2.0);
+        upright.transform = Transform {
+            d: 0.1,
+            ..Transform::translation(0.0, 50.0)
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(upright),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        let solid = (0..400).filter(|x| page.get(*x, 60).a > 0.99).count();
+        let touched = (0..400).filter(|x| page.get(*x, 60).a > 0.0).count();
+        assert!(
+            solid >= 1 && touched <= 3,
+            "solid {solid}, touched {touched}"
+        );
         let mut ring = line(Vec::new(), 1.0);
         if let NodeKind::Vector { shape, .. } = &mut ring.kind {
             *shape = VectorShape::Ellipse {

@@ -4741,10 +4741,15 @@ export function App() {
       const found = Array.from(session.alike(selected, what)) as NodeId[];
       // Nothing to match is said: the row did nothing, with no word.
       if (found.length === 0) {
+        // Locked and hidden layers are not picked by it, the picked one
+        // among them: said to have no colour, a locked red one was not.
+        const layer = layerAt(selected);
         alert(
-          what === "kind"
-            ? "Select similar: nothing here is like the picked layer."
-            : `Select similar: the picked layer has no ${what} colour to match.`,
+          layer && (layer.locked || !layer.visible)
+            ? `Select similar: locked and hidden layers are not picked by it, and \u201c${layer.name}\u201d is ${layer.locked ? "locked" : "hidden"}.`
+            : what === "kind"
+              ? "Select similar: nothing here is like the picked layer."
+              : `Select similar: the picked layer has no ${what} colour to match.`,
         );
         return;
       }
@@ -4917,6 +4922,9 @@ export function App() {
     if (!session) return;
     try {
       const id = session.stroke_selection(JSON.stringify(currentInk()), width, side) as number;
+      // Into the frame it was made over, as a shape drawn there goes: left
+      // on the page above the frame, the frame's export showed it not.
+      settleIntoFrames(session, [id as NodeId]);
       setStrokeOpen(false);
       setSelected(id as NodeId);
       setMultiSel([]);
@@ -5097,6 +5105,7 @@ export function App() {
     try {
       const paint = currentInk();
       const id = session.fill_selection(JSON.stringify(paint)) as number;
+      settleIntoFrames(session, [id as NodeId]);
       setSelected(id as NodeId);
       setMultiSel([]);
       refresh(session);
@@ -7711,10 +7720,10 @@ export function App() {
    * Left in the frame it came from, which hides what is past its edge,
    * it vanished, the box of nothing left where it had been dropped. In
    * the move's own step in the history. */
-  const settleIntoFrames = (s: WasmSession) => {
+  const settleIntoFrames = (s: WasmSession, made?: NodeId[]) => {
     const all = JSON.parse(s.layers_json()) as LayerInfo[];
     const byId = new Map(all.map((l) => [l.id as NodeId, l]));
-    const moved = selectionSet.length > 0 ? selectionSet : selected !== null ? [selected] : [];
+    const moved = made ?? (selectionSet.length > 0 ? selectionSet : selected !== null ? [selected] : []);
     // No frame anywhere: nothing to go into or come out of, and nothing
     // to ask a layer at a time.
     if (!all.some((l) => l.kind === "artboard")) return;
@@ -11576,6 +11585,10 @@ export function App() {
       }
       return;
     }
+    // Put down over a frame, into it, as a shape drawn there goes: a piece
+    // cut from a picture in a frame and pasted in place covered the page
+    // and left the frame's export a hole.
+    settleIntoFrames(session, ids);
     // Everything pasted is picked, which is what makes pasting a set of
     // layers and dragging them somewhere one gesture rather than three.
     setSelected(ids[0]);
@@ -14208,42 +14221,61 @@ export function App() {
   /** One step up or down, for everything picked. A run of layers moves
    * as a run: the one nearest the end goes first, and any that are
    * already against it hold the ones behind them, so a pair at the top
-   * stays a pair at the top instead of swapping places with each other. */
+   * stays a pair at the top instead of swapping places with each other.
+   *
+   * A layer with others clipped to it moves with them, and a step past it
+   * is past them all: stepped one place at a time, a layer landed between
+   * a base and what was clipped to it, which was held to the newcomer and
+   * vanished from its own base — and two picked layers, moved one after
+   * the other by where they had stood, scrambled two such runs. A clipped
+   * layer picked without its base steps on its own. Worked out on the
+   * parent's order as a whole, then said as moves. */
   const reorderCommands = (direction: 1 | -1): Command[] => {
     const ids = selectionSet;
     if (ids.length === 0) return [];
     const cmds: Command[] = [];
     const rows = layers.filter((l) => ids.includes(l.id as NodeId));
     for (const parent of new Set(rows.map((l) => l.parent))) {
-      const run_ = rows
-        .filter((l) => l.parent === parent)
-        .sort((a, b) => (direction > 0 ? b.index - a.index : a.index - b.index));
-      // How far the next one may go: the end of the list to begin with,
-      // then wherever the one ahead of it came to rest.
-      let limit = direction > 0 ? run_[0].sibling_count : -1;
-      // The layers at each place in the parent: one step past a layer
-      // with others clipped to it is past them all, not between it and
-      // them — landed there, the clipped ones were held to the layer
-      // that arrived, and vanished from the one they were clipped to.
-      const at = new Map(
-        layers.filter((l) => l.parent === parent).map((l) => [l.index, l] as const),
-      );
-      for (const row of run_) {
-        let want = row.index + direction;
-        if (!row.clipped) {
-          if (direction > 0) {
-            while (at.get(want + 1)?.clipped) want += 1;
-          } else {
-            while (want >= 0 && at.get(want)?.clipped) want -= 1;
-          }
+      const siblings = layers.filter((l) => l.parent === parent).sort((a, b) => a.index - b.index);
+      const picked = new Set(rows.filter((l) => l.parent === parent).map((l) => l.id as number));
+      // The parent's layers as units, bottom first: a base and the layers
+      // clipped to it, or a picked clipped layer whose base is not picked.
+      const units: { ids: number[]; picked: boolean }[] = [];
+      let baseOf: number | null = null;
+      for (const l of siblings) {
+        const id = l.id as number;
+        const alone = l.clipped && picked.has(id) && (baseOf === null || !picked.has(baseOf));
+        const last = units[units.length - 1];
+        if (l.clipped && last && !alone && !(last.ids.length === 1 && last.picked && last.ids[0] !== baseOf)) {
+          last.ids.push(id);
+        } else {
+          units.push({ ids: [id], picked: picked.has(id) });
+          if (!l.clipped) baseOf = id;
         }
-        const to = direction > 0 ? Math.min(want, limit - 1) : Math.max(want, limit + 1);
-        if (to === row.index || to < 0 || to >= row.sibling_count) {
-          limit = row.index;
+      }
+      // The picked units step, the one nearest the end first; one that
+      // cannot (at the end, or behind one that could not) holds.
+      const order = units.map((_, i) => i);
+      const held = new Set<number>();
+      const sequence = direction > 0 ? [...order].reverse() : order;
+      for (const u of sequence) {
+        if (!units[u].picked) continue;
+        const at = order.indexOf(u);
+        const next = at + direction;
+        if (next < 0 || next >= order.length || held.has(order[next])) {
+          held.add(u);
           continue;
         }
-        cmds.push({ MoveNode: { id: row.id, parent: row.parent, index: to } });
-        limit = to;
+        [order[at], order[next]] = [order[next], order[at]];
+      }
+      const want = order.flatMap((u) => units[u].ids);
+      const now = siblings.map((l) => l.id as number);
+      for (let i = 0; i < want.length; i++) {
+        if (now[i] === want[i]) continue;
+        const id = want[i];
+        now.splice(now.indexOf(id), 1);
+        now.splice(i, 0, id);
+        cmds.push({ MoveNode: { id: id as NodeId, parent: parent as NodeId, index: i } });
       }
     }
     return cmds;

@@ -49,6 +49,13 @@ const SHARED = "chitrakar-shared";
 const sharing = (req) => req.method === "POST" && new URL(req.url).pathname.endsWith("/share-target");
 
 async function share(req) {
+  // Only a share the browser itself brings (the system's share sheet:
+  // "none") or one from this site: a form posted from any other site was
+  // taken as the person's own share, and its file placed in their page.
+  const from = req.headers.get("Sec-Fetch-Site");
+  if (from === "cross-site" || from === "same-site") {
+    return Response.redirect(new URL("./", self.registration.scope).href, 303);
+  }
   const form = await req.formData();
   // A file that cannot be kept — the site's storage full of drafts — is
   // named to the page rather than failing the share: the put threw, and

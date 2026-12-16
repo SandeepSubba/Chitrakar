@@ -148,6 +148,11 @@ struct Clipboard {
     roots: Vec<ClipNode>,
     /// The pictures, and what the camera said about each.
     resources: Vec<ClippedPicture>,
+    /// Pictures kept unread, too large to open (`Document::unread`), as
+    /// the file wrote them: id, size and PNG. Without them a layer of one
+    /// pasted into another document named a picture that was not there,
+    /// and it was lost for good at the next save.
+    unread: Vec<(String, u32, u32, std::sync::Arc<Vec<u8>>)>,
     /// The camera's raw files developed pictures were made from, by
     /// name: without them a picture pasted into another document could
     /// not be developed again there, nor saved with its raw file.
@@ -3696,21 +3701,29 @@ impl Session {
         let asked = by;
         // A straight line encloses nothing, so there is no outline to
         // move whatever the distance: it was said to have been given
-        // none, or moved in too far.
-        let area: f32 = chitrakar_render::shape_rings(shape)
-            .iter()
-            .map(|ring| {
-                let n = ring.len();
-                (0..n)
-                    .map(|i| {
-                        let (p, q) = (ring[i], ring[(i + 1) % n]);
-                        p[0] * q[1] - q[0] * p[1]
-                    })
-                    .sum::<f32>()
-                    .abs()
-            })
-            .sum();
-        if area <= 1e-6 {
+        // none, or moved in too far. Straight is every point on one line
+        // — not an area of nought, which the lobes of a zig-zag or a
+        // figure eight closed across themselves add up to as well.
+        let straight = chitrakar_render::shape_rings(shape).iter().all(|ring| {
+            let Some(&from) = ring.first() else {
+                return true;
+            };
+            let far = ring.iter().copied().fold(from, |best, p| {
+                let d = |q: [f32; 2]| (q[0] - from[0]).hypot(q[1] - from[1]);
+                if d(p) > d(best) {
+                    p
+                } else {
+                    best
+                }
+            });
+            let (dx, dy) = (far[0] - from[0], far[1] - from[1]);
+            let length = dx.hypot(dy);
+            length <= 1e-6
+                || ring.iter().all(|p| {
+                    ((p[0] - from[0]) * dy - (p[1] - from[1]) * dx).abs() / length <= length * 1e-5
+                })
+        });
+        if straight {
             return Err(EngineError::BadCommand(
                 "a straight line has no outline to move: Stroke to shape makes its border a shape that has one"
                     .into(),
@@ -8079,9 +8092,9 @@ impl Session {
     }
 
     fn to_clipboard_as(&self, roots: Vec<ClipNode>, region: bool) {
-        let (mut resources, mut originals) = (Vec::new(), Vec::new());
+        let (mut resources, mut originals, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for root in &roots {
-            self.collect_resources(root, &mut resources, &mut originals);
+            self.collect_resources(root, &mut resources, &mut originals, &mut unread);
         }
         let mut followed = std::collections::HashMap::new();
         for root in &roots {
@@ -8095,6 +8108,7 @@ impl Session {
             *c.borrow_mut() = Some(Clipboard {
                 roots,
                 resources,
+                unread,
                 originals,
                 from: self.origin,
                 followed,
@@ -8213,8 +8227,14 @@ impl Session {
         clip: &ClipNode,
         out: &mut Vec<ClippedPicture>,
         originals: &mut Vec<(String, std::sync::Arc<[u8]>)>,
+        unread: &mut Vec<(String, u32, u32, std::sync::Arc<Vec<u8>>)>,
     ) {
         let mut take = |rid: &str| {
+            if let (Some(r), Some(png)) = (self.doc.resource(rid), self.doc.unread(rid)) {
+                if !unread.iter().any(|u| u.0 == rid) {
+                    unread.push((rid.to_string(), r.width, r.height, png.clone()));
+                }
+            }
             if let Some(r) = self.doc.resource(rid) {
                 // Once a picture, however many layers show it.
                 if !r.rgba8.is_empty() && !out.iter().any(|p| p.id == rid) {
@@ -8237,7 +8257,7 @@ impl Session {
             }
         }
         for child in &clip.children {
-            self.collect_resources(child, out, originals);
+            self.collect_resources(child, out, originals, unread);
         }
     }
 
@@ -8273,6 +8293,11 @@ impl Session {
         }
         for (name, bytes) in &clip.originals {
             self.doc.add_original(name, bytes.to_vec());
+        }
+        // A picture kept unread comes as it was kept, unread, with the
+        // PNG the next save writes.
+        for (id, width, height, png) in &clip.unread {
+            self.doc.add_unread(id, *width, *height, png.clone());
         }
         let parent = parent.unwrap_or_else(|| self.doc.root());
         let index = self.doc.children_of(parent)?.len();
@@ -8339,6 +8364,17 @@ impl Session {
                 moved
             })
             .collect();
+        // A clipped layer whose base did not come with it is put down
+        // plain: still clipped, it was held to whatever happened to be on
+        // top of the page here, and showed nothing.
+        let mut roots: Vec<ClipNode> = roots;
+        let mut based = false;
+        for root in &mut roots {
+            if root.node.clipped && !based {
+                root.node.clipped = false;
+            }
+            based = true;
+        }
         let mut cmds = Vec::new();
         let ids: Vec<NodeId> = roots
             .iter()
@@ -9174,7 +9210,17 @@ impl Session {
                 clip,
                 (w, h),
             );
-            let inside: Vec<bool> = cover.iter().map(|c| *c >= 0.5).collect();
+            // At half its own most where it never comes to half: feathered
+            // far enough, a brushed region was nowhere half covered, had
+            // no ants and was taken for none — while it still confined
+            // every stroke brushed, and Delete took the whole layer.
+            let most = cover.iter().copied().fold(0.0f32, f32::max);
+            let line = if most >= 1.0 / 255.0 {
+                (most / 2.0).min(0.5)
+            } else {
+                0.5
+            };
+            let inside: Vec<bool> = cover.iter().map(|c| *c >= line).collect();
             return Ok(chitrakar_render::trace_pixels(&inside, w, h));
         };
         let t = *transform;
@@ -9603,9 +9649,13 @@ impl Session {
         let rings =
             chitrakar_render::trace_pixels(&chitrakar_render::grown(&inside, w, h, by), w, h);
         let Some(grown) = self.region_on_page(rings, region.feather) else {
-            return Err(EngineError::BadCommand(
-                "shrinking that far leaves nothing picked out".into(),
-            ));
+            // Grown, nothing is left only of a region with nothing of it
+            // on the page: it was told it had been shrunk too far.
+            return Err(EngineError::BadCommand(if by > 0.0 {
+                "the region picked out is off the page, where it cannot be grown".into()
+            } else {
+                "shrinking that far leaves nothing picked out".into()
+            }));
         };
         self.apply_labeled(
             Command::SetSelection {
@@ -9797,6 +9847,30 @@ impl Session {
     /// whole layer with a region picked, where only the Delete key took
     /// the region.
     pub fn copy_region(&self, id: NodeId) -> Result<(), EngineError> {
+        // A region nowhere over the layer leaves nothing of it to copy:
+        // taken, Paste put down a layer that drew nothing, unsaid, and
+        // Cut a step that hid nothing.
+        if let Some(region) = self.doc.selection().filter(|m| !m.invert) {
+            let rings = self.region_rings(region)?;
+            let mut b = chitrakar_render::Bounds::None;
+            for p in rings.iter().flatten() {
+                b = b.union(chitrakar_render::Bounds::Rect(p[0], p[1], p[0], p[1]));
+            }
+            let grow = region.feather.max(0.0) * 3.0;
+            let meets = match (b, chitrakar_render::node_visual_bounds(&self.doc, id)?) {
+                (
+                    chitrakar_render::Bounds::Rect(a0, b0, a1, b1),
+                    chitrakar_render::Bounds::Rect(c0, d0, c1, d1),
+                ) => a0 - grow < c1 && c0 < a1 + grow && b0 - grow < d1 && d0 < b1 + grow,
+                _ => true,
+            };
+            if !meets {
+                return Err(EngineError::BadCommand(format!(
+                    "the region picked out is nowhere over \u{201c}{}\u{201d}, so there is nothing of it to copy",
+                    self.doc.node(id)?.name
+                )));
+            }
+        }
         let mask = self.selection_mask(id, Holding::Inside)?;
         let mut root = self.clip_of(id)?;
         root.node.mask = Some(mask);
@@ -27868,6 +27942,25 @@ mod tests {
         let said = |e: EngineError| e.to_string();
         let moved = said(s.offset_path(id, 8.0).unwrap_err());
         assert!(moved.contains("straight line"), "{moved}");
+        // A zig-zag closed across itself encloses as much one way as the
+        // other, and is no straight line: it is offset.
+        let zig = s.document().peek_next_id();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::vector(
+                "zig",
+                VectorShape::Path {
+                    points: vec![[10.0, 10.0], [50.0, 10.0], [10.0, 50.0], [50.0, 50.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            )),
+        })
+        .unwrap();
+        assert!(s.offset_path(zig, 4.0).is_ok(), "the zig-zag is offset");
         let simpler = said(s.simplify_path(id, 0.5).unwrap_err());
         assert!(simpler.contains("straight line"), "{simpler}");
     }
@@ -34020,6 +34113,42 @@ mod tests {
             .expect("one kept unread");
         assert!(s.merge_layers(&[unread]).is_err(), "alone");
         assert!(s.merge_layers(&kids).is_err(), "with the other");
+        // A layer clipped to another, copied alone, is pasted plain.
+        let mut c = Session::new(64, 64, ColorMode::Rgb);
+        let _base = add_rect(&mut c, "base", 20.0, 20.0);
+        let held = add_rect(&mut c, "held", 20.0, 20.0);
+        c.apply(Command::SetClipped {
+            id: held,
+            clipped: true,
+        })
+        .unwrap();
+        c.copy_nodes(&[held]).unwrap();
+        let pasted = c.paste(None).unwrap();
+        assert!(
+            !c.document().node(pasted[0]).unwrap().clipped,
+            "pasted plain"
+        );
+        // Copied into another document, the picture goes with it, still
+        // unread, and that document's next save writes it: it arrived
+        // naming a picture that was not there, lost at the next save.
+        s.copy_nodes(&[unread]).unwrap();
+        let mut other = Session::new(16, 16, ColorMode::Rgb);
+        let pasted = other.paste(None).unwrap();
+        assert_eq!(pasted.len(), 1);
+        assert!(
+            other.missing_pictures().is_empty(),
+            "{:?}",
+            other.missing_pictures()
+        );
+        let saved = chitrakar_codecs::save_chitra(other.document()).unwrap();
+        let back = chitrakar_codecs::load_chitra_within(&saved, 1 << 30)
+            .unwrap()
+            .doc;
+        let held = back
+            .resources()
+            .filter(|(_, r)| !r.rgba8.is_empty())
+            .count();
+        assert_eq!(held, 1, "the picture written by the save, and read again");
     }
 
     #[test]
