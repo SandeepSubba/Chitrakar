@@ -6609,7 +6609,13 @@ export function App() {
   useEffect(() => {
     const pens = new Set<number>();
     const palms = new Set<number>();
-    const offCanvas = (t: EventTarget | null) => !(t instanceof Element && t.closest(".canvas-host"));
+    // The controls laid over the canvas — the held keys, the tool's
+    // options, the crop frame's pair — are off it too: they keep their
+    // presses from the canvas, so its own palm check never heard one, and
+    // a palm on the keys held Shift and on the options slid the softness.
+    const offCanvas = (t: EventTarget | null) =>
+      !(t instanceof Element && t.closest(".canvas-host")) ||
+      (t instanceof Element && !!t.closest(".held-keys, .tool-options, .crop-commit-float"));
     // Touches off the canvas lately put down, and where: a heel lands a
     // moment before the nib, and was never taken for a palm — it lifted
     // a layer's row and dropped it, or slid the Opacity, as the pen drew.
@@ -6931,6 +6937,10 @@ export function App() {
   const fingerPans = (e: React.PointerEvent) =>
     e.pointerType === "touch" &&
     e.button === 0 &&
+    // In the words being typed a finger places the caret and picks
+    // letters, as it does when fingers draw: taken for the page, it
+    // slid the page and the words with it, and a hold shut the words.
+    !(e.target instanceof Element && e.target.closest("textarea, input")) &&
     (prefs.finger === "pan" || (prefs.finger === "auto" && penSeenRef.current));
 
   /** Where a pointer is in the canvas's own coordinates — the space the
@@ -7734,19 +7744,18 @@ export function App() {
     // to ask a layer at a time.
     if (!all.some((l) => l.kind === "artboard")) return;
     const passing = new Float64Array(moved);
-    // Whether a box on the page lies wholly inside a frame, in the frame's
-    // own space: read against its upright box, a fill over a turned
-    // frame's corner went in and was cut away.
-    const wholeIn = (box: ArrayLike<number>, frame: NodeId): boolean => {
+    /** A frame's place on the page: the map from its own space, and its
+     * box there. */
+    const frameSpace = (frame: NodeId): { W: number[]; local: ArrayLike<number> } | null => {
       const P = s.parent_space_of(frame);
       let T: number[];
       try {
         T = Array.from(s.transform_of(frame));
       } catch {
-        return false;
+        return null;
       }
       const local = s.local_bounds_of(frame);
-      if (P.length < 6 || T.length < 6 || local.length < 4) return false;
+      if (P.length < 6 || T.length < 6 || local.length < 4) return null;
       const W = [
         P[0] * T[0] + P[2] * T[1],
         P[1] * T[0] + P[3] * T[1],
@@ -7755,6 +7764,15 @@ export function App() {
         P[0] * T[4] + P[2] * T[5] + P[4],
         P[1] * T[4] + P[3] * T[5] + P[5],
       ];
+      return { W, local };
+    };
+    // Whether a box on the page lies wholly inside a frame, in the frame's
+    // own space: read against its upright box, a fill over a turned
+    // frame's corner went in and was cut away.
+    const wholeIn = (box: ArrayLike<number>, frame: NodeId): boolean => {
+      const space = frameSpace(frame);
+      if (!space) return false;
+      const { W, local } = space;
       const det = W[0] * W[3] - W[1] * W[2];
       if (Math.abs(det) < 1e-12) return false;
       const eps = 1e-3;
@@ -7772,19 +7790,58 @@ export function App() {
       }
       return true;
     };
-    // Layers just made that hold a clipped run go into a frame together
-    // or not at all: one at a time, a pasted base went in and the layer
-    // clipped to it stayed on the page, clipped to the frame.
-    if (made && made.some((id) => byId.get(id)?.clipped)) {
-      const boxes = made.map((id) => s.bounds_of(id)).filter((b) => b && b.length >= 4);
-      if (boxes.length === 0 || made.some((id) => byId.get(id)?.parent !== s.root_id)) return;
+    // Whether any of a box on the page is over a frame, by the frame as it
+    // lies: read against its upright box, a layer dropped off a turned
+    // frame, inside that box's corner, stayed in and was cut away. Two
+    // shapes apart have a line between them across one of their sides.
+    const anyOver = (box: ArrayLike<number>, frame: NodeId): boolean => {
+      const space = frameSpace(frame);
+      if (!space) return true;
+      const { W, local } = space;
+      const corners = [
+        [local[0], local[1]],
+        [local[2], local[1]],
+        [local[2], local[3]],
+        [local[0], local[3]],
+      ].map(([u, v]) => [W[0] * u + W[2] * v + W[4], W[1] * u + W[3] * v + W[5]]);
+      const mine = [
+        [box[0], box[1]],
+        [box[0] + box[2], box[1]],
+        [box[0] + box[2], box[1] + box[3]],
+        [box[0], box[1] + box[3]],
+      ];
+      for (const [ax, ay] of [
+        [1, 0],
+        [0, 1],
+        [-W[1], W[0]],
+        [-W[3], W[2]],
+      ]) {
+        if (ax === 0 && ay === 0) continue;
+        const along = (ps: number[][]) => ps.map(([x, y]) => x * ax + y * ay);
+        const a = along(corners);
+        const b = along(mine);
+        if (Math.max(...a) <= Math.min(...b) || Math.max(...b) <= Math.min(...a)) return false;
+      }
+      return true;
+    };
+    // Layers that hold a clipped run — just made, or dragged — go into a
+    // frame together or not at all, in their order: one at a time, a
+    // pasted or dragged base went in and the layer clipped to it stayed
+    // on the page, clipped to the frame, or went in under it and let go.
+    const together = made ?? moved;
+    if (together.some((id) => byId.get(id)?.clipped) && (made || together.every((id) => byId.get(id)?.parent === s.root_id))) {
+      const boxes = together.map((id) => s.bounds_of(id)).filter((b) => b && b.length >= 4);
+      if (boxes.length === 0 || together.some((id) => byId.get(id)?.parent !== s.root_id)) return;
       const x0 = Math.min(...boxes.map((b) => b[0]));
       const y0 = Math.min(...boxes.map((b) => b[1]));
       const x1 = Math.max(...boxes.map((b) => b[0] + b[2]));
       const y1 = Math.max(...boxes.map((b) => b[1] + b[3]));
       const into = s.frame_under((x0 + x1) / 2, (y0 + y1) / 2, passing);
       if (into < 0 || !wholeIn([x0, y0, x1 - x0, y1 - y0], into as NodeId)) return;
-      for (const id of made) {
+      // Bottom first, as they lie (the list is topmost first).
+      const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
+      const upward = [...together].sort((a, b) => (at.get(b) ?? 0) - (at.get(a) ?? 0));
+      for (const id of upward) {
         try {
           s.reparent(id, into, s.child_count(into));
           s.merge_last();
@@ -7830,17 +7887,7 @@ export function App() {
       if (frame === undefined || byId.get(frame)?.kind !== "artboard") continue;
       // Only once none of it is over its frame: dragged part way out, it
       // is cut at the frame's edge, as a frame is for.
-      const own = s.bounds_of(frame);
-      if (
-        own &&
-        own.length >= 4 &&
-        box[0] < own[0] + own[2] &&
-        own[0] < box[0] + box[2] &&
-        box[1] < own[1] + own[3] &&
-        own[1] < box[1] + box[3]
-      ) {
-        continue;
-      }
+      if (anyOver(box, frame)) continue;
       const under = s.frame_under(box[0] + box[2] / 2, box[1] + box[3] / 2, passing);
       if (under === frame) continue;
       // Not into itself, nor into a frame of its own.
@@ -11250,6 +11297,11 @@ export function App() {
         railBox.top < bottom
       )
         bottom = railBox.top;
+      // And the held keys, drawn over the canvas's foot: the words came
+      // up clear of the rail and stayed under Shift, which took the taps.
+      const keys = document.querySelector(".held-keys")?.getBoundingClientRect();
+      if (keys && keys.right > box.left && keys.left < box.right && keys.top > room.top && keys.top < bottom)
+        bottom = keys.top;
       const top = room.top;
       const margin = 12;
       const by =
@@ -12072,10 +12124,20 @@ export function App() {
       // Not an adjustment or a filter: it covers the page wherever it
       // is said to be, and its mask is laid in its parent's space, so a
       // nudge moved nothing — each press a step that did nothing.
+      // Nor a live copy of one, which is the same: its kind is the copy's.
+      const copyOf = (id: NodeId): string | undefined => {
+        try {
+          const of = (JSON.parse(session.kind_json(id)) as { Instance?: { of?: number } }).Instance?.of;
+          return of === undefined ? undefined : layerAt(of as NodeId)?.kind;
+        } catch {
+          return undefined;
+        }
+      };
       const moving = movableSelection
         .filter((id) => {
           const kind = layerAt(id)?.kind;
-          return kind !== "adjustment" && kind !== "filter";
+          const shown = kind === "instance" ? copyOf(id) : kind;
+          return shown !== "adjustment" && shown !== "filter";
         })
         .map((id) => ({
           id,
@@ -14404,27 +14466,41 @@ export function App() {
     const cmds: Command[] = [];
     const rows = layers.filter((l) => ids.includes(l.id as NodeId));
     for (const parent of new Set(rows.map((l) => l.parent))) {
-      const run_ = rows
-        .filter((l) => l.parent === parent)
-        .sort((a, b) => a.index - b.index);
-      // Already sitting together at that end, in that order: nothing to
-      // record, which is what keeps pressing it twice from filling the
-      // history with moves to where things already are.
-      const top = run_[0].sibling_count - run_.length;
-      if (run_.every((row, i) => row.index === (toFront ? top + i : i))) {
-        continue;
+      const siblings = layers.filter((l) => l.parent === parent).sort((a, b) => a.index - b.index);
+      const picked = new Set(rows.filter((l) => l.parent === parent).map((l) => l.id as number));
+      // In units of a base and its run, as stepping goes: moved alone, a
+      // base went to the front and left its clipped layers clipped to
+      // whatever they now sat on. A unit goes if its base is picked, in
+      // the order its units were; a clipped layer picked without its base
+      // goes to its own run's end. Each in turn to the end came out
+      // already in order, and still does.
+      const units: { ids: number[]; picked: boolean }[] = [];
+      for (const l of siblings) {
+        const id = l.id as number;
+        const last = units[units.length - 1];
+        if (l.clipped && last) last.ids.push(id);
+        else units.push({ ids: [id], picked: picked.has(id) });
       }
-      // Each in turn to the end, so the run comes out in the order it
-      // went in: bottom-first towards the front, top-first towards the
-      // back.
-      for (const row of toFront ? run_ : [...run_].reverse()) {
-        cmds.push({
-          MoveNode: {
-            id: row.id,
-            parent: row.parent,
-            index: toFront ? Math.max(0, row.sibling_count - 1) : 0,
-          },
-        });
+      for (const unit of units) {
+        if (unit.picked) continue;
+        const [base, ...run] = unit.ids;
+        const going = run.filter((id) => picked.has(id));
+        const staying = run.filter((id) => !picked.has(id));
+        unit.ids = [base, ...(toFront ? [...staying, ...going] : [...going, ...staying])];
+      }
+      const moved = units.filter((u) => u.picked);
+      const left = units.filter((u) => !u.picked);
+      const want = (toFront ? [...left, ...moved] : [...moved, ...left]).flatMap((u) => u.ids);
+      // Already there, in that order: nothing to record, which is what
+      // keeps pressing it twice from filling the history with moves to
+      // where things already are.
+      const now = siblings.map((l) => l.id as number);
+      for (let i = 0; i < want.length; i++) {
+        if (now[i] === want[i]) continue;
+        const id = want[i];
+        now.splice(now.indexOf(id), 1);
+        now.splice(i, 0, id);
+        cmds.push({ MoveNode: { id: id as NodeId, parent: parent as NodeId, index: i } });
       }
     }
     if (cmds.length > 0) runOrSay("Move", cmds.length === 1 ? cmds[0] : { Batch: cmds });
@@ -22601,6 +22677,8 @@ function GradeWheel({
   onChange: (hue: number, saturation: number) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  /** The pointer turning the wheel; another finger on it is not heard. */
+  const turning = useRef<number | null>(null);
   const at = (e: React.PointerEvent) => {
     const r = box.current!.getBoundingClientRect();
     const [dx, dy] = [e.clientX - (r.left + r.width / 2), -(e.clientY - (r.top + r.height / 2))];
@@ -22621,11 +22699,19 @@ function GradeWheel({
         aria-valuenow={saturation}
         tabIndex={0}
         onPointerDown={(e) => {
+          if (turning.current !== null && turning.current !== e.pointerId) return;
+          turning.current = e.pointerId;
           e.currentTarget.setPointerCapture(e.pointerId);
           at(e);
         }}
         onPointerMove={(e) => {
-          if (e.buttons) at(e);
+          if (e.buttons && turning.current === e.pointerId) at(e);
+        }}
+        onPointerUp={(e) => {
+          if (turning.current === e.pointerId) turning.current = null;
+        }}
+        onPointerCancel={(e) => {
+          if (turning.current === e.pointerId) turning.current = null;
         }}
         onDoubleClick={() => onChange(hue, 0)}
         onKeyDown={(e) => {
@@ -24675,7 +24761,20 @@ function MenuButton({
  * the canvas under it, which would otherwise count the finger on a key
  * as one more on the page and begin a pinch. */
 function HeldKeys({ held, setHeld }: { held: Held; setHeld: (h: Held) => void }) {
-  const press = useRef<{ key: keyof Held; t: number; wasOn: boolean } | null>(null);
+  // Each finger's key by its pointer: two held at once (Shift and Alt
+  // for an intersecting region) shared one, so the second's press
+  // replaced the first's and a lift let go of the wrong key, leaving
+  // Shift down for every press after.
+  const presses = useRef(new Map<number, { key: keyof Held; t: number; wasOn: boolean }>());
+  // What is held now, ahead of the next render: two presses before it
+  // each laid their key on the same old state, and the second undid
+  // the first.
+  const now = useRef(held);
+  now.current = held;
+  const put = (key: keyof Held, on: boolean) => {
+    now.current = { ...now.current, [key]: on };
+    setHeld(now.current);
+  };
   const mac = onAMac();
   const keys: [keyof Held, string][] = [
     ["shift", "Shift"],
@@ -24712,21 +24811,22 @@ function HeldKeys({ held, setHeld }: { held: Held; setHeld: (h: Held) => void })
             } catch {
               // A pointer the browser no longer knows: nothing to keep.
             }
-            press.current = { key, t: performance.now(), wasOn: held[key] };
-            setHeld({ ...held, [key]: true });
+            presses.current.set(e.pointerId, { key, t: performance.now(), wasOn: now.current[key] });
+            put(key, true);
           }}
-          onPointerUp={() => {
-            const p = press.current;
-            press.current = null;
+          onPointerUp={(e) => {
+            const p = presses.current.get(e.pointerId);
+            presses.current.delete(e.pointerId);
             if (!p) return;
-            setHeld({ ...held, [p.key]: afterPress(p.wasOn, performance.now() - p.t) });
+            put(p.key, afterPress(p.wasOn, performance.now() - p.t));
           }}
-          onPointerCancel={() => {
-            press.current = null;
-            setHeld({ ...held, [key]: false });
+          onPointerCancel={(e) => {
+            const p = presses.current.get(e.pointerId);
+            presses.current.delete(e.pointerId);
+            put(p?.key ?? key, false);
           }}
           // A keyboard's Enter or space presses it too, as a toggle.
-          onClick={(e) => e.detail === 0 && setHeld({ ...held, [key]: !held[key] })}
+          onClick={(e) => e.detail === 0 && put(key, !now.current[key])}
         >
           {label}
         </button>
@@ -25244,6 +25344,9 @@ function CurveEditor({
    * move that lands before React has re-rendered the props still edits
    * the right point. */
   const dragging = useRef<{
+    /** The pointer dragging: a second finger on the editor added a
+     * point, and the first finger's moves then drove it. */
+    id: number;
     index: number;
     points: [number, number][];
     previewing: boolean;
@@ -25343,7 +25446,7 @@ function CurveEditor({
   const sorted = (pts: [number, number][]) =>
     [...pts].sort((a, b) => a[0] - b[0]);
   const onPointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || dragging.current) return;
     const p = local(e);
     let index = nearest(p);
     let next = sorted(points);
@@ -25364,6 +25467,7 @@ function CurveEditor({
       index = next.findIndex((q) => q === points[index]);
     }
     dragging.current = {
+      id: e.pointerId,
       index,
       points: next,
       previewing: moved || index < 0 || next.length > points.length,
@@ -25375,7 +25479,7 @@ function CurveEditor({
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const drag = dragging.current;
-    if (!drag) return;
+    if (!drag || drag.id !== e.pointerId) return;
     drag.previewing = true;
     const p = local(e);
     const { index: i } = drag;
@@ -25386,9 +25490,9 @@ function CurveEditor({
     drag.points = next;
     onEdit(next, true);
   };
-  const onPointerUp = () => {
+  const onPointerUp = (e: React.PointerEvent) => {
     const drag = dragging.current;
-    if (!drag) return;
+    if (!drag || drag.id !== e.pointerId) return;
     dragging.current = null;
     if (drag.previewing) onGestureEnd();
   };

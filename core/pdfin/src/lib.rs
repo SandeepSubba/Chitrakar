@@ -523,6 +523,26 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // face, as the default does — and noted: a Japanese PDF whose fonts
     // were left out came in blank, with no word.
     let missing = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    // Annotations marked not for the screen (NoView) — a stamp or a
+    // watermark for print — were drawn into the picture: the renderer
+    // passes over only the hidden ones. Where every annotation it would
+    // draw is one of those, none are drawn.
+    let for_print_only = {
+        use hayro::hayro_syntax::object::{Array, Dict};
+        let (mut shown, mut not_for_view) = (0usize, 0usize);
+        let annots = p.raw().get::<Array<'_>>(b"Annots");
+        for annot in annots.iter().flat_map(|a| a.iter::<Dict<'_>>()).take(4096) {
+            let flags = annot.get::<u32>(b"F").unwrap_or(0);
+            if flags & 2 != 0 || !annot.contains_key(b"AP") {
+                continue;
+            }
+            shown += 1;
+            if flags & 32 != 0 {
+                not_for_view += 1;
+            }
+        }
+        shown > 0 && not_for_view == shown
+    };
     let settings = {
         let plain = InterpreterSettings::default();
         let stand_in = plain.font_resolver.clone();
@@ -552,6 +572,7 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                 }
                 stand_in(query)
             }),
+            render_annotations: plain.render_annotations && !for_print_only,
             ..plain
         }
     };
@@ -740,6 +761,34 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    /// An annotation for print only (NoView) is not drawn into the
+    /// picture; one for the screen still is.
+    #[test]
+    fn annotations_for_print_only_are_left_out() {
+        let page = |flags: u32| {
+            let content = "0.9 g 0 0 100 100 re f";
+            let shown = "0 0.6 0 rg 0 0 50 50 re f";
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R] >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+                format!("<< /Type /Annot /Subtype /Square /Rect [25 25 75 75] /F {flags} /AP << /N 6 0 R >> >>"),
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Length {} >>\nstream\n{shown}\nendstream", shown.len()),
+            ];
+            let drawn = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+            let at = ((50 * drawn.width + 50) * 4) as usize;
+            drawn.rgba8[at..at + 3].to_vec()
+        };
+        let green = page(4);
+        assert!(green[1] > 140 && green[0] < 40, "for the screen: {green:?}");
+        let grey = page(32);
+        assert!(
+            grey.iter().all(|&c| (220..=240).contains(&c)),
+            "print only: {grey:?}"
+        );
     }
 
     /// A form drawing itself (a damaged file's way), with no resources of

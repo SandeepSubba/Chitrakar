@@ -5025,7 +5025,7 @@ fn render_child(
                             .then(|| hairline(shape, stroke, t))
                             .flatten();
                         let (stroke, color) = match &thin {
-                            Some((wide, share)) => (wide, scale_alpha(color, *share)),
+                            Some((wide, share, _)) => (wide, scale_alpha(color, *share)),
                             None => (stroke, color),
                         };
                         let pieces = stroke_pieces(shape, stroke);
@@ -5039,7 +5039,7 @@ fn render_child(
                             blend,
                             clip,
                             Some(&StrokeGeom {
-                                fine: thin.is_some(),
+                                fine: thin.as_ref().is_some_and(|(_, _, fine)| *fine),
                                 width: stroke.width,
                                 align: stroke_align(shape, stroke),
                                 pad: stroke_pad(shape, stroke),
@@ -9224,7 +9224,7 @@ fn hairline(
     shape: &VectorShape,
     stroke: &chitrakar_doc::Stroke,
     t: Transform,
-) -> Option<(chitrakar_doc::Stroke, f32)> {
+) -> Option<(chitrakar_doc::Stroke, f32, bool)> {
     if matches!(shape, VectorShape::Rect { .. }) && stroke.dash.iter().all(|d| *d <= 0.0) {
         return None;
     }
@@ -9233,13 +9233,16 @@ fn hairline(
     // crisp before, and widened by its thinnest scale they were smeared
     // to a grey band four times their width, reaching past the layer's
     // box where a move left it behind on the page. Widened to a pixel
-    // across the layer's thinnest scale — but to no more than two across
-    // its widest, so it reaches little past its box (sampled finely, as
-    // it then may be thinner than a pixel; `StrokeGeom::fine`) —
-    // and given the share of the colour that keeps its ink: a band's ink
-    // is its width, so that is right whichever way it runs. Widened by
-    // the widest scale alone, a line in a layer squashed to a tenth down
-    // stayed a tenth of a pixel thick there and drew nothing.
+    // across the layer's widest scale, and given the share of the colour
+    // that keeps its ink: a band's ink is its width, so that is right
+    // whichever way it runs. Where that leaves it thinner than a quarter
+    // of a pixel across the thinnest scale — a layer squashed to a tenth
+    // one way — it fell between the samples and drew nothing, so there
+    // it is widened further, to no more than two pixels across the
+    // widest scale, and sampled finely (`StrokeGeom::fine`). Done for
+    // every hairline, a crisp line in a layer squashed by half was a grey
+    // band three pixels wide, and every thin stroke on the page, sampled
+    // finely over its whole box, drew twelve times slower.
     let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
     let det = t.a * t.d - t.b * t.c;
     let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
@@ -9249,13 +9252,19 @@ fn hairline(
     if !(shown > 0.0 && shown < 1.0) {
         return None;
     }
-    let width = (1.0 / thinnest.max(1e-6)).min(2.0 / widest);
+    let crisp = 1.0 / widest;
+    let fine = crisp * thinnest < 0.25;
+    let width = if fine {
+        (1.0 / thinnest.max(1e-6)).min(2.0 / widest)
+    } else {
+        crisp
+    };
     let wide = chitrakar_doc::Stroke {
         width,
         ..stroke.clone()
     };
     let shown = stroke.width / width;
-    Some((wide, shown))
+    Some((wide, shown, fine))
 }
 
 /// Exact coverage of an axis-aligned local-space box over one device
@@ -35958,6 +35967,29 @@ mod tests {
             all += got / want;
         }
         assert!((all / 8.0 - 1.0).abs() < 0.15, "on the whole {}", all / 8.0);
+        // Squashed by half only, an upright line of 0.8 on a pixel's
+        // middle stays one crisp column: widened finely there too, it was
+        // a grey band of three at a fifth, two fifths and a fifth.
+        let mut doc = Document::new(400, 400, ColorMode::Rgb);
+        let root = doc.root();
+        let mut upright = line(vec![[50.5, 0.0], [50.5, 300.0]], 0.8);
+        upright.transform = Transform {
+            d: 0.5,
+            ..Transform::translation(0.0, 50.0)
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(upright),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        let middle = page.get(50, 100).a;
+        let beside = page.get(49, 100).a.max(page.get(51, 100).a);
+        assert!(
+            middle > 0.7 && beside < 0.1,
+            "crisp: {middle} beside {beside}"
+        );
         // And one thick across the layer's stretch is drawn as it is, not
         // smeared to a grey band: an upright line of two in a layer
         // squashed to a tenth down is two pixels wide and solid.

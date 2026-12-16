@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-first: round 100's hairlines slow and smeared,
+     clipped runs split by a drag onto a frame and by Bring to front,
+     layers kept in a turned frame they were dragged off, arrows
+     stepping live copies of adjustments, graduated masks thrown away
+     by Delete and soft regions filled hard, print-only annotations
+     drawn from PDFs, two held keys sticking, palms on the controls over
+     the canvas, Curves following the wrong finger, fingers unable to
+     edit typed words, typed words under the held keys.
      The hundredth: a share posted from another site still placed, a
      clipped layer picked alone splitting its run, pastes and fills
      settling apart from their base or over a turned frame, a clipped
@@ -13343,6 +13351,64 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-first audit (December 2026).** Its check of round
+  100: hairlines widened to two pixels and sampled finely everywhere drew
+  every thin stroke twelve times slower and smeared a crisp line in a
+  layer squashed by half to a grey band three pixels wide (widened to a
+  pixel across the widest scale, as before; further, and finely, only
+  where that leaves it under a quarter of a pixel across the thinnest);
+  a base and its clipped layer dragged onto a frame went in one at a
+  time, the clipped one left on the page clipped to the frame or put
+  under its base and let go (together, in their order, or not at all);
+  a layer dragged off a turned frame, inside its upright box, stayed in
+  and was cut away (tested by the frame as it lies); arrow keys on a
+  live copy of an adjustment were steps that moved nothing (not
+  stepped). Limits: the typing box for wrapped right-set text can keep
+  a word on a line the page breaks; a shadow cast from more than a page
+  off is drawn whole in a PDF where the canvas cuts it, and coarsely;
+  Text to shapes of words grown past sixty-four times still steps, and
+  of turned words differs at their edges; a base dragged in the Layers
+  panel lets its run go.
+  Its editing pass, masks and regions: Delete, Cut or Copy of a region
+  on a layer with a graduated or radial mask threw the mask away, and
+  its faded half came back whole, and a graduated region hidden on a
+  masked layer was cut hard at its middle (combined as two confined
+  strokes, which keep a gradient's fade); Bring to front and Send to
+  back moved a base without its run, which then clipped to whatever it
+  sat on (by units, as stepping goes, a clipped layer picked alone going
+  to its own run's end; smoke 9j6a3); Fill selection over a graduated,
+  brushed or matte region made a hard shape cut at its half-way line (a
+  page-sized fill held by the region as a mask). Limits: a faded
+  layer's shadow shows through it; a picture turned a quarter has its
+  edges sampled four to a side; a radial mask carried into a turned
+  group becomes its upright ellipse, a brushed one into a stretched
+  group keeps round dabs; a graduated region combined with a marquee or
+  grown is traced hard; a corner drag on a photograph with a default
+  ellipse mask can take the mask's knob.
+  Its files pass, PDF both ways: annotations marked not for the screen —
+  a stamp or watermark for print — were drawn into an opened page (left
+  out where every annotation drawn is one). Limits: an alpha soft mask
+  whose group names no colour space is dropped by the renderer; a
+  print-only annotation among others shown is still drawn; forms drawing
+  forms inside an annotation or a soft mask are not refused at once; a
+  dash of a hundred-thousandth exhausts memory; a crop box wholly off
+  the media box gives a blank page; UserUnit is ignored; a stream inline
+  in an array is refused; a layer set off for viewing by its usage is
+  drawn; a PDF dropped on an empty page is said to be placed.
+  Its interface pass, touch and pen: two held keys shared one press, so
+  lifting them left Shift down for every press after (each finger's key
+  kept by its pointer); a palm on the held keys, the tool's options or
+  the crop pair was heard while the pen drew (they count as off the
+  canvas for the palm filter); a second finger on the Curves editor
+  added a point that the first finger then dragged, and grade wheels
+  answered any finger (one pointer each); once a pen had been used a
+  finger in the words being typed moved the page (it places the caret);
+  words typed low on a phone came up under the held keys (kept above
+  them). Limits: a phone's held keys ignore the home bar's inset; a
+  press on a window's scrim closes it; a system cancel during a Text
+  press still places a block; a pinch begun with the Paint tool lets go
+  of the picked layer; turning the device mid-drag moves the layer by
+  the view's re-layout.
   **A hundredth audit (December 2026).** Its check of round 99: the
   share target's check read a header a service worker never sees, so
   any site's posted files were still placed (it reads the request's

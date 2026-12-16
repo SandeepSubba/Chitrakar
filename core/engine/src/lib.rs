@@ -9827,12 +9827,7 @@ impl Session {
             &picked.kind,
             chitrakar_doc::MaskKind::Painted { strokes } if strokes.iter().any(|s| s.clip.is_some())
         ) && hide
-            && self
-                .doc
-                .node(id)?
-                .mask
-                .as_ref()
-                .is_some_and(|m| !matches!(m.kind, chitrakar_doc::MaskKind::Gradient { .. }));
+            && self.doc.node(id)?.mask.is_some();
         let picked = if nested {
             self.region_as_picture(&picked).unwrap_or(picked)
         } else {
@@ -9969,12 +9964,9 @@ impl Session {
         // stays hidden, as a second Delete in any editor leaves the
         // first. Handed the region alone, the first part deleted came
         // back, and a mask brushed by hand was thrown away. Combined as
-        // regions are, so a shape stays a shape; a gradient has no edge
-        // to take a region from and is replaced as before. Keeping what
-        // is inside is the same with the overlap kept.
-        let kept = existing.filter(|m| {
-            how != Holding::Show && !matches!(m.kind, chitrakar_doc::MaskKind::Gradient { .. })
-        });
+        // regions are, so a shape stays a shape. Keeping what is inside
+        // is the same with the overlap kept.
+        let kept = existing.filter(|_| how != Holding::Show);
         if let Some(existing) = kept {
             let Some(was) = Self::carried_out(&existing, parent) else {
                 return Err(EngineError::BadCommand(
@@ -9993,9 +9985,18 @@ impl Session {
             // it doubled in time every round.
             let brushed =
                 |m: &chitrakar_doc::Mask| matches!(m.kind, chitrakar_doc::MaskKind::Painted { .. });
-            if (was.feather - selection.feather).abs() > 0.01
+            // And a gradient, on either side, which has no edge to take a
+            // region from: a graduated mask was thrown away by a Delete
+            // and its faded half came back whole, and a graduated region
+            // hidden on a masked layer was cut hard at its middle.
+            let graduated = |m: &chitrakar_doc::Mask| {
+                matches!(m.kind, chitrakar_doc::MaskKind::Gradient { .. })
+            };
+            if ((was.feather - selection.feather).abs() > 0.01
                 && !brushed(&selection)
-                && !brushed(&was)
+                && !brushed(&was))
+                || graduated(&was)
+                || graduated(&selection)
             {
                 let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
                 let covering = |confine: chitrakar_doc::Mask| chitrakar_doc::PaintStroke {
@@ -11754,14 +11755,23 @@ impl Session {
             return Err(EngineError::BadCommand("nothing is picked out".into()));
         };
         let feather = region.feather;
+        // A region soft of itself — a gradient, a brushed mask, a matte —
+        // is soft however little it is feathered: traced, it was filled
+        // as a hard shape cut at its half-way line. Its fade may reach
+        // anywhere on the page, so it is carried by the page.
+        let soft_of_itself = !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. });
         let (shape, [x0, y0, x1, y1]) = self.region_outline(&region)?;
         let mut node = Node::vector("Filled region", shape);
         node.transform = Transform::translation(x0, y0);
-        if feather > 0.0 {
+        if feather > 0.0 || soft_of_itself {
             // Three sigma out, which is where a Gaussian has nothing
             // left to say, clamped to the page: the fade has nowhere
             // else to go.
-            let pad = feather * 3.0;
+            let pad = if soft_of_itself {
+                f32::INFINITY
+            } else {
+                feather * 3.0
+            };
             let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
             let (bx0, by0) = ((x0 - pad).max(0.0), (y0 - pad).max(0.0));
             let (bx1, by1) = ((x1 + pad).min(w), (y1 + pad).min(h));
@@ -11793,7 +11803,7 @@ impl Session {
         // A hard one keeps the outline it was picked with, which is a
         // shape worth editing afterwards; a softened one's outline is
         // the mask's business and a rectangle is the honest carrier.
-        let soft = (feather > 0.0)
+        let soft = (feather > 0.0 || soft_of_itself)
             .then(|| Self::carried_into(&region, Transform::default()))
             .flatten();
         let parent = self.doc.root();
@@ -17040,6 +17050,87 @@ mod tests {
         assert!(
             mid[1] > 150 && mid[3] == 255,
             "the panorama fills the page: {mid:?}"
+        );
+    }
+
+    /// A graduated mask keeps its fade when a region is hidden on its
+    /// layer: it was thrown away, the mask became the region alone, and
+    /// the faded half came back whole. A graduated region filled comes
+    /// out graduated, not a hard shape cut at its middle.
+    #[test]
+    fn graduated_masks_and_regions_stay_graduated() {
+        let ink = chitrakar_color::AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let graduated = chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Gradient {
+                radial: false,
+                from: [50.0, 0.0],
+                to: [50.0, 100.0],
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        let root = s.doc.root();
+        let mut card = Node::vector(
+            "card",
+            VectorShape::Rect {
+                width: 100.0,
+                height: 100.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, .. } = &mut card.kind {
+            *fill = Some(ink.clone());
+        }
+        card.mask = Some(graduated.clone());
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(card),
+        })
+        .unwrap();
+        let id = s.doc.children_of(root).unwrap()[0];
+        let alpha = |s: &Session, x: f32, y: f32| s.color_at(x, y).unwrap()[3];
+        let faded = alpha(&s, 50.0, 80.0);
+        assert!(faded > 20 && faded < 90, "faded: {faded}");
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(
+                Session::region_of(
+                    vec![vec![[5.0, 5.0], [25.0, 5.0], [25.0, 25.0], [5.0, 25.0]]],
+                    0.0,
+                )
+                .unwrap(),
+            )),
+        })
+        .unwrap();
+        s.mask_from_selection(id, true).unwrap();
+        assert!(alpha(&s, 15.0, 15.0) < 5, "the box is hidden");
+        let still = alpha(&s, 50.0, 80.0);
+        assert!(
+            (still as i32 - faded as i32).abs() <= 3,
+            "still faded: {still} against {faded}"
+        );
+        assert!(alpha(&s, 70.0, 10.0) > 220, "the top still shows");
+        // Filled, a graduated region fades as it does.
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(graduated)),
+        })
+        .unwrap();
+        s.fill_selection(ink).unwrap();
+        let (top, middle, low) = (
+            alpha(&s, 50.0, 10.0),
+            alpha(&s, 50.0, 45.0),
+            alpha(&s, 50.0, 80.0),
+        );
+        assert!(
+            top > middle && middle > low && low > 10 && top > 200,
+            "a fade: {top} {middle} {low}"
         );
     }
 

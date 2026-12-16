@@ -7386,6 +7386,17 @@ assert(
     both.join(",") === "Rect 4,Rect 1,Rect 3,Rect 2",
     `two picked step past the clipped pair together (${both.join(",")})`,
   );
+  // Brought to the front, a base takes its run with it: moved alone, it
+  // went over the rest and Rect 3 was left clipped to Rect 4.
+  await page.locator('.layer-name:text-is("Rect 2")').click();
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Control+Shift+]");
+  await page.waitForTimeout(250);
+  const front = (await page.locator(".panel ul li .layer-name").allTextContents()).map((n) => n.trim());
+  assert(
+    front.join(",") === "Rect 3,Rect 2,Rect 4,Rect 1",
+    `brought to the front with its clipped layer (${front.join(",")})`,
+  );
 }
 
 // 9j6a4. A Similar layers row with nothing to match says so: it picked
