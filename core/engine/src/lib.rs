@@ -3201,7 +3201,11 @@ impl Session {
             .doc
             .parent_of(id)
             .ok_or_else(|| EngineError::BadCommand("the root is not text".into()))?;
-        let (letters, bands) = chitrakar_render::text_outlines(spec);
+        // As finely as the block is seen on the page.
+        let pixels = chitrakar_render::ancestor_space(&self.doc, id)
+            .compose(node.transform)
+            .max_scale();
+        let (letters, bands) = chitrakar_render::text_outlines(spec, pixels);
         if letters.is_empty() && bands.is_empty() {
             return Err(EngineError::BadCommand(
                 "this text has no letters to outline".into(),
@@ -4981,6 +4985,13 @@ impl Session {
                 id,
                 effects: Vec::new(),
             });
+        }
+        // And it lets go of a style it followed: its look is split between
+        // it and the wrapper now, and keeping the style again gave it a
+        // second shadow inside the adjustment, or — kept from it — a style
+        // with no effects that wiped every other follower's.
+        if held.style.is_some() {
+            cmds.push(Command::SetStyleLink { id, style: None });
         }
         cmds.push(Command::AddNode {
             parent: group_id,
@@ -8091,7 +8102,19 @@ impl Session {
         self.to_clipboard_as(roots, false)
     }
 
-    fn to_clipboard_as(&self, roots: Vec<ClipNode>, region: bool) {
+    fn to_clipboard_as(&self, mut roots: Vec<ClipNode>, region: bool) {
+        // A clipped layer whose base is not copied with it goes plain:
+        // pasted still clipped, it was held to whatever happened to land
+        // under it — the first layer pasted, or the page's top — and
+        // showed nothing of itself.
+        let copied: Vec<NodeId> = roots.iter().map(|r| r.id).collect();
+        for root in &mut roots {
+            if root.node.clipped
+                && clip_base(&self.doc, root.id).is_none_or(|b| !copied.contains(&b))
+            {
+                root.node.clipped = false;
+            }
+        }
         let (mut resources, mut originals, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for root in &roots {
             self.collect_resources(root, &mut resources, &mut originals, &mut unread);
@@ -8364,17 +8387,6 @@ impl Session {
                 moved
             })
             .collect();
-        // A clipped layer whose base did not come with it is put down
-        // plain: still clipped, it was held to whatever happened to be on
-        // top of the page here, and showed nothing.
-        let mut roots: Vec<ClipNode> = roots;
-        let mut based = false;
-        for root in &mut roots {
-            if root.node.clipped && !based {
-                root.node.clipped = false;
-            }
-            based = true;
-        }
         let mut cmds = Vec::new();
         let ids: Vec<NodeId> = roots
             .iter()
@@ -23717,6 +23729,81 @@ mod tests {
         assert_eq!(session.document().children_of(root).unwrap().len(), 3);
     }
 
+    /// Only on a layer following a style lets the style go: its look is
+    /// split between it and the wrapper, and keeping the style again gave
+    /// it a second shadow inside the adjustment.
+    #[test]
+    fn only_on_a_layer_following_a_style_lets_the_style_go() {
+        let mut session = Session::new(64, 64, ColorMode::Rgb);
+        let id = add_rect(&mut session, "a", 20.0, 20.0);
+        session
+            .apply(Command::SetStyleLink {
+                id,
+                style: Some("Style 1".into()),
+            })
+            .unwrap();
+        session
+            .adjust_node(
+                id,
+                Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: 1.0 },
+                ),
+            )
+            .unwrap();
+        assert_eq!(session.document().node(id).unwrap().style, None);
+        session.undo().unwrap();
+        assert_eq!(
+            session.document().node(id).unwrap().style.as_deref(),
+            Some("Style 1"),
+            "undo gives it back"
+        );
+    }
+
+    /// Text grown eight times by its handles comes out of Text to shapes
+    /// as it was drawn: traced to an eighth of its own unit, a made-up
+    /// bold came out in steps, its curves turned to corners.
+    #[test]
+    fn text_grown_large_is_set_as_shapes_as_drawn() {
+        let mut session = Session::new(420, 220, ColorMode::Rgb);
+        let root = session.document().root();
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "Bo",
+            24.0,
+            AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        spec.bold = true;
+        let mut node = Node::text("bold", spec);
+        node.transform = Transform {
+            a: 8.0,
+            d: 8.0,
+            ..Transform::translation(4.0, -20.0)
+        };
+        let id = session.document().peek_next_id();
+        session
+            .apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+        let before = session.render().unwrap();
+        session.text_to_outlines(id).unwrap();
+        let after = session.render().unwrap();
+        let off = before
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            .filter(|(p, q)| (p.a - q.a).abs() > 0.25)
+            .count();
+        assert!(off < 120, "{off} pixels apart");
+    }
+
     #[test]
     fn a_drop_shadow_repaints_the_ground_it_covers() {
         // The shadow reaches outside the layer, so the dirty region has to
@@ -34127,6 +34214,24 @@ mod tests {
         assert!(
             !c.document().node(pasted[0]).unwrap().clipped,
             "pasted plain"
+        );
+        // And copied beside another layer that is not its base: plain too,
+        // not held to the other layer pasted under it.
+        let other = add_rect(&mut c, "other", 10.0, 10.0);
+        let root = c.document().root();
+        c.reparent(other, root, 0).unwrap();
+        c.copy_nodes(&[other, held]).unwrap();
+        let pasted = c.paste(None).unwrap();
+        assert!(
+            !c.document().node(pasted[1]).unwrap().clipped,
+            "plain beside another"
+        );
+        // With its base, it stays clipped.
+        c.copy_nodes(&[_base, held]).unwrap();
+        let pasted = c.paste(None).unwrap();
+        assert!(
+            c.document().node(pasted[1]).unwrap().clipped,
+            "kept with its base"
         );
         // Copied into another document, the picture goes with it, still
         // unread, and that document's next save writes it: it arrived

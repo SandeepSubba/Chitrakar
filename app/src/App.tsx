@@ -4743,7 +4743,13 @@ export function App() {
       if (found.length === 0) {
         // Locked and hidden layers are not picked by it, the picked one
         // among them: said to have no colour, a locked red one was not.
-        const layer = layerAt(selected);
+        // Or in a group that is: those are passed over as well.
+        let layer = layerAt(selected);
+        for (let hops = 0; layer && layer.locked !== true && layer.visible && hops <= layers.length; hops++) {
+          const up = layerAt(layer.parent as NodeId);
+          if (!up || up.id === layer.id) break;
+          layer = up;
+        }
         alert(
           layer && (layer.locked || !layer.visible)
             ? `Select similar: locked and hidden layers are not picked by it, and \u201c${layer.name}\u201d is ${layer.locked ? "locked" : "hidden"}.`
@@ -7728,6 +7734,66 @@ export function App() {
     // to ask a layer at a time.
     if (!all.some((l) => l.kind === "artboard")) return;
     const passing = new Float64Array(moved);
+    // Whether a box on the page lies wholly inside a frame, in the frame's
+    // own space: read against its upright box, a fill over a turned
+    // frame's corner went in and was cut away.
+    const wholeIn = (box: ArrayLike<number>, frame: NodeId): boolean => {
+      const P = s.parent_space_of(frame);
+      let T: number[];
+      try {
+        T = Array.from(s.transform_of(frame));
+      } catch {
+        return false;
+      }
+      const local = s.local_bounds_of(frame);
+      if (P.length < 6 || T.length < 6 || local.length < 4) return false;
+      const W = [
+        P[0] * T[0] + P[2] * T[1],
+        P[1] * T[0] + P[3] * T[1],
+        P[0] * T[2] + P[2] * T[3],
+        P[1] * T[2] + P[3] * T[3],
+        P[0] * T[4] + P[2] * T[5] + P[4],
+        P[1] * T[4] + P[3] * T[5] + P[5],
+      ];
+      const det = W[0] * W[3] - W[1] * W[2];
+      if (Math.abs(det) < 1e-12) return false;
+      const eps = 1e-3;
+      for (const [x, y] of [
+        [box[0], box[1]],
+        [box[0] + box[2], box[1]],
+        [box[0], box[1] + box[3]],
+        [box[0] + box[2], box[1] + box[3]],
+      ]) {
+        const dx = x - W[4];
+        const dy = y - W[5];
+        const u = (W[3] * dx - W[2] * dy) / det;
+        const v = (-W[1] * dx + W[0] * dy) / det;
+        if (u < local[0] - eps || v < local[1] - eps || u > local[2] + eps || v > local[3] + eps) return false;
+      }
+      return true;
+    };
+    // Layers just made that hold a clipped run go into a frame together
+    // or not at all: one at a time, a pasted base went in and the layer
+    // clipped to it stayed on the page, clipped to the frame.
+    if (made && made.some((id) => byId.get(id)?.clipped)) {
+      const boxes = made.map((id) => s.bounds_of(id)).filter((b) => b && b.length >= 4);
+      if (boxes.length === 0 || made.some((id) => byId.get(id)?.parent !== s.root_id)) return;
+      const x0 = Math.min(...boxes.map((b) => b[0]));
+      const y0 = Math.min(...boxes.map((b) => b[1]));
+      const x1 = Math.max(...boxes.map((b) => b[0] + b[2]));
+      const y1 = Math.max(...boxes.map((b) => b[1] + b[3]));
+      const into = s.frame_under((x0 + x1) / 2, (y0 + y1) / 2, passing);
+      if (into < 0 || !wholeIn([x0, y0, x1 - x0, y1 - y0], into as NodeId)) return;
+      for (const id of made) {
+        try {
+          s.reparent(id, into, s.child_count(into));
+          s.merge_last();
+        } catch (err) {
+          console.warn("into the frame:", err);
+        }
+      }
+      return;
+    }
     for (const id of moved) {
       const parent = byId.get(id)?.parent as NodeId | undefined;
       if (parent === undefined) continue;
@@ -7743,17 +7809,7 @@ export function App() {
         // dropped on a frame found itself there and never went in.
         const into = s.frame_under(box[0] + box[2] / 2, box[1] + box[3] / 2, passing);
         if (into < 0) continue;
-        const room = s.bounds_of(into);
-        if (
-          !room ||
-          room.length < 4 ||
-          box[0] < room[0] ||
-          box[1] < room[1] ||
-          box[0] + box[2] > room[0] + room[2] ||
-          box[1] + box[3] > room[1] + room[3]
-        ) {
-          continue;
-        }
+        if (!wholeIn(box, into as NodeId)) continue;
         try {
           s.reparent(id, into, s.child_count(into));
           s.merge_last();
@@ -12013,10 +12069,18 @@ export function App() {
       if (selectionSet.length === 0) return;
       e.preventDefault();
       const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
-      const moving = movableSelection.map((id) => ({
-        id,
-        t0: toTransform(session.transform_of(id)),
-      }));
+      // Not an adjustment or a filter: it covers the page wherever it
+      // is said to be, and its mask is laid in its parent's space, so a
+      // nudge moved nothing — each press a step that did nothing.
+      const moving = movableSelection
+        .filter((id) => {
+          const kind = layerAt(id)?.kind;
+          return kind !== "adjustment" && kind !== "filter";
+        })
+        .map((id) => ({
+          id,
+          t0: toTransform(session.transform_of(id)),
+        }));
       const cmds = translateAll(moving, step[0] * k, step[1] * k);
       if (cmds.length > 0) run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
     };
@@ -14238,20 +14302,16 @@ export function App() {
     for (const parent of new Set(rows.map((l) => l.parent))) {
       const siblings = layers.filter((l) => l.parent === parent).sort((a, b) => a.index - b.index);
       const picked = new Set(rows.filter((l) => l.parent === parent).map((l) => l.id as number));
-      // The parent's layers as units, bottom first: a base and the layers
-      // clipped to it, or a picked clipped layer whose base is not picked.
+      // The parent's layers as units, bottom first: a base and every
+      // layer clipped to it. A unit steps if its base is picked; a clipped
+      // layer picked without its base steps inside its run (below): made a
+      // unit of its own, it split the run, and the rest stood baseless.
       const units: { ids: number[]; picked: boolean }[] = [];
-      let baseOf: number | null = null;
       for (const l of siblings) {
         const id = l.id as number;
-        const alone = l.clipped && picked.has(id) && (baseOf === null || !picked.has(baseOf));
         const last = units[units.length - 1];
-        if (l.clipped && last && !alone && !(last.ids.length === 1 && last.picked && last.ids[0] !== baseOf)) {
-          last.ids.push(id);
-        } else {
-          units.push({ ids: [id], picked: picked.has(id) });
-          if (!l.clipped) baseOf = id;
-        }
+        if (l.clipped && last) last.ids.push(id);
+        else units.push({ ids: [id], picked: picked.has(id) });
       }
       // The picked units step, the one nearest the end first; one that
       // cannot (at the end, or behind one that could not) holds.
@@ -14267,6 +14327,18 @@ export function App() {
           continue;
         }
         [order[at], order[next]] = [order[next], order[at]];
+      }
+      // Inside each run whose base did not step, a picked clipped layer
+      // steps past the next clipped one, and no further.
+      for (const unit of units) {
+        if (unit.picked) continue;
+        const run = unit.ids;
+        const idx = run.map((_, i) => i).slice(1);
+        for (const i of direction > 0 ? idx.reverse() : idx) {
+          const j = i + direction;
+          if (!picked.has(run[i]) || j < 1 || j >= run.length || picked.has(run[j])) continue;
+          [run[i], run[j]] = [run[j], run[i]];
+        }
       }
       const want = order.flatMap((u) => units[u].ids);
       const now = siblings.map((l) => l.id as number);
@@ -19759,6 +19831,14 @@ export function App() {
               // a box of its own that shows its words.
               const padBefore =
                 spec.align === "Center" ? spec.size / 2 : spec.align === "Right" ? spec.size : 0;
+              // The little more a wrap is given (below) lies on the side
+              // the lines grow toward, so the box is moved back by it:
+              // laid past the wrap's own end, a right-set line stood three
+              // hundredths of the wrap right of its letters, a centred one
+              // half that, and the caret a letter off.
+              const extra = spec.width > 0 ? Math.max(1, spec.width * 0.03) : 0;
+              const before =
+                padBefore + (spec.align === "Right" ? extra : spec.align === "Center" ? extra / 2 : 0);
               const mirrored =
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
@@ -19780,14 +19860,12 @@ export function App() {
                     // one a whole size, and a wrapped block wrapped a size
                     // late, a line short of the page. The box is moved back
                     // by the padding before it, in the block's own space.
-                    transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * padBefore) * z}, ${view.y + (t.f - t.b * padBefore) * z})`,
+                    transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * before) * z}, ${view.y + (t.f - t.b * before) * z})`,
                     // (A wrap given a little more: the browser sets a line
                     // a few pixels wider than the page does, and a line
                     // that just fits there broke a word early here.)
                     width:
-                      spec.width > 0
-                        ? spec.width + Math.max(1, spec.width * 0.03)
-                        : Math.max(0, selLocal[2] - selLocal[0]),
+                      spec.width > 0 ? spec.width + extra : Math.max(0, selLocal[2] - selLocal[0]),
                     paddingLeft: padBefore,
                     paddingRight: spec.size - padBefore,
                     height: selLocal[3] - selLocal[1] + spec.size,
@@ -19818,7 +19896,11 @@ export function App() {
                     fontStyle: spec.italic ? "italic" : "normal",
                     fontWeight: spec.bold ? "bold" : "normal",
                     caretColor: caret,
-                    ...(mirrored ? {} : { color: caret }),
+                    // Typed in a box of its own, the words are in their own
+                    // colour on whichever of near-black and white they read
+                    // on: on the panel's colour, black words were all but
+                    // gone on the dark theme, and white ones on the light.
+                    ...(mirrored ? {} : { color: caret, background: onColour(caret) }),
                   }}
                   onChange={(e) => {
                     typeInlineText(e.target.value, e.target.selectionEnd);
@@ -22643,7 +22725,11 @@ function RawDevelopDialog({
     to.current.push(recorded.current);
     stepping.current = true;
     lastChange.current = 0;
-    setS(back);
+    // A copy, so it is always a change the effect above hears: the very
+    // settings already shown (Reset's, which a fresh window also starts
+    // from) were no change, the step was never taken up, and the next
+    // real change was taken for it — never to be undone.
+    setS({ ...back });
   };
   const undoRef = useRef(() => step(past, future));
   undoRef.current = () => step(past, future);
@@ -22859,7 +22945,11 @@ function RawDevelopDialog({
             min={min}
             max={max}
             step={step}
-            value={Math.round(value * 100) / 100}
+            // The value itself, shown to a thousandth: given rounded, 0.125
+            // typed read 0.13 and, being other than what the box held, was
+            // handed on again as the box was left — a second step.
+            value={value}
+            show={String(Math.round(value * 1000) / 1000)}
             onValue={put}
             onDoubleClick={(e) => e.stopPropagation()}
             aria-label={`${label} value`}

@@ -2564,7 +2564,10 @@ impl Page {
         // layer sits in: per unit of a group shrunk to a quarter, it was
         // sixteen a page pixel, and the engine stopped.
         let scale = self.print_scale() * self.parent_scale(id);
-        let Some(px) = chitrakar_render::effect_pixels(&self.doc, id, over, scale)? else {
+        // At as fine a scale as the engine can hold the picture at, which
+        // it says, and which places it.
+        let Some((px, scale)) = chitrakar_render::effect_pixels_held(&self.doc, id, over, scale)?
+        else {
             return Ok(());
         };
         let name = self.image(px.width, px.height, &px.rgba8)?;
@@ -7282,9 +7285,33 @@ mod tests {
         );
         wide.effects = vec![shadow];
         add(&mut doc, wide, [-9000.0, 800.0]);
+        // And one cast in from further off the page than half of it: a
+        // card 700 above the page whose shadow falls 800 down, onto it.
+        let mut far = shape(
+            "far",
+            VectorShape::Rect {
+                width: 200.0,
+                height: 100.0,
+                radius: 0.0,
+            },
+            Some(BLUE),
+        );
+        far.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 0.0,
+            dy: 800.0,
+            blur: 4.0,
+            color: RED,
+            opacity: 0.8,
+            spread: 0.0,
+        }];
+        add(&mut doc, far, [600.0, -700.0]);
         let pdf = export_pdf_document(&doc).unwrap();
         let drawn = content_of(&pdf);
-        assert_eq!(drawn.matches("/Im").count(), 2, "both shadows: {drawn}");
+        assert_eq!(
+            drawn.matches("/Im").count(),
+            3,
+            "all three shadows: {drawn}"
+        );
         let text = String::from_utf8_lossy(&pdf);
         let widest = text
             .match_indices("/Width ")

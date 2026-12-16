@@ -661,7 +661,12 @@ fn layers_box(doc: &Document, layers: &[NodeId], t: Transform) -> Result<Bounds,
     let mut base: Option<Bounds> = None;
     for &child in layers {
         if rewrites_what_is_under_it(doc, child) {
-            base = Some(Bounds::Everything);
+            // Only one that is a base itself: clipped into a run, it
+            // leaves the run's base what it was, and a bar clipped after
+            // it was boxed whole, six times what it showed.
+            if !doc.node(child).is_ok_and(|n| n.clipped) || base.is_none() {
+                base = Some(Bounds::Everything);
+            }
             continue;
         }
         let own = visual_box(doc, child, t)?;
@@ -5034,6 +5039,7 @@ fn render_child(
                             blend,
                             clip,
                             Some(&StrokeGeom {
+                                fine: thin.is_some(),
                                 width: stroke.width,
                                 align: stroke_align(shape, stroke),
                                 pad: stroke_pad(shape, stroke),
@@ -7758,14 +7764,24 @@ pub struct OutlinedLetter {
 /// swept along the baseline, as the page draws it: copies an eighth of a
 /// pixel apart, filled by the nonzero rule on a grid and traced, within
 /// a quarter of a pixel.
+/// `pixels` is how many page pixels a unit of the block's space is: a
+/// block grown eight times by its handles is traced to an eighth of a
+/// page pixel, not of its own unit, where its made-up bold came out in
+/// steps and a letter of overlapping pieces lost its curves.
 pub fn text_outlines(
     spec: &chitrakar_doc::TextSpec,
+    pixels: f32,
 ) -> (
     Vec<OutlinedLetter>,
     Vec<([f32; 4], chitrakar_color::AuthoredColor)>,
 ) {
     use text::GlyphCurve;
     let placed = text::placed(spec);
+    let pixels = if pixels.is_finite() && pixels > 0.0 {
+        pixels.min(64.0)
+    } else {
+        1.0
+    };
     let mut letters = Vec::new();
     for run in &placed.runs {
         let k = run.em / run.face.units_per_em;
@@ -7782,7 +7798,7 @@ pub fn text_outlines(
             // Steps enough that a curve's chord strays under a twentieth
             // of a pixel at this size: the error falls as the square of
             // the steps, and a glyph's curves span at most an em.
-            let steps = ((run.em / 0.4).sqrt().ceil() as usize).clamp(4, 64);
+            let steps = ((run.em * pixels / 0.4).sqrt().ceil() as usize).clamp(4, 64);
             let mut rings: Vec<Vec<[f32; 2]>> = Vec::new();
             let mut last: Option<[f32; 2]> = None;
             for c in &curves {
@@ -7834,7 +7850,7 @@ pub fn text_outlines(
             }
             let rings = if run.thicken > 0.0 {
                 let d = [run.thicken * cos, run.thicken * sin];
-                let n = ((run.thicken * 8.0).ceil() as usize).clamp(1, 256);
+                let n = ((run.thicken * 8.0 * pixels).ceil() as usize).clamp(1, 256);
                 let copies: Vec<Vec<[f32; 2]>> = (0..=n)
                     .flat_map(|i| {
                         let t = i as f32 / n as f32;
@@ -7845,7 +7861,7 @@ pub fn text_outlines(
                         })
                     })
                     .collect();
-                match nonzero_on_grid(&copies) {
+                match nonzero_on_grid_at(&copies, pixels) {
                     Some(r) => r,
                     None => continue,
                 }
@@ -7854,7 +7870,10 @@ pub fn text_outlines(
                 // edge cannot always be traced exactly; laid on a grid
                 // and traced off it, it keeps its overlaps filled, where
                 // the pieces as they were read even-odd cut holes.
-                boolean::nonzero_as_even_odd_or(&rings, &nonzero_on_grid).unwrap_or(rings)
+                boolean::nonzero_as_even_odd_or(&rings, &|r: &[Vec<[f32; 2]>]| {
+                    nonzero_on_grid_at(r, pixels)
+                })
+                .unwrap_or(rings)
             };
             letters.push(OutlinedLetter {
                 text: g.text.clone(),
@@ -8677,6 +8696,10 @@ pub fn stroke_pad(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> f32 {
 /// and how far past the line it can reach.
 struct StrokeGeom<'a> {
     width: f32,
+    /// Laid as a hairline (`hairline`): every pixel it might touch is
+    /// sampled through, since a band a quarter of a pixel thick can fall
+    /// between the corners and the middle the sampler first looks at.
+    fine: bool,
     /// Which side of the outline the band lies on, resolved once.
     align: StrokeAlign,
     /// How far, in the shape's own space, the stroke can land beyond the
@@ -9209,23 +9232,29 @@ fn hairline(
     // squashed layer and thick across its stretch kept its thick sides
     // crisp before, and widened by its thinnest scale they were smeared
     // to a grey band four times their width, reaching past the layer's
-    // box where a move left it behind on the page. Widened so it is a
-    // pixel across the layer's widest scale and given that share of the
-    // colour, its ink is right whichever way it runs — a band's ink is
-    // its width — and it reaches nowhere past a pixel.
+    // box where a move left it behind on the page. Widened to a pixel
+    // across the layer's thinnest scale — but to no more than two across
+    // its widest, so it reaches little past its box (sampled finely, as
+    // it then may be thinner than a pixel; `StrokeGeom::fine`) —
+    // and given the share of the colour that keeps its ink: a band's ink
+    // is its width, so that is right whichever way it runs. Widened by
+    // the widest scale alone, a line in a layer squashed to a tenth down
+    // stayed a tenth of a pixel thick there and drew nothing.
     let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
     let det = t.a * t.d - t.b * t.c;
-    let widest = ((squared + (squared * squared - 4.0 * det * det).max(0.0).sqrt()) / 2.0)
-        .max(0.0)
-        .sqrt();
+    let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
+    let widest = ((squared + root) / 2.0).max(0.0).sqrt();
+    let thinnest = ((squared - root) / 2.0).max(0.0).sqrt();
     let shown = stroke.width * widest;
     if !(shown > 0.0 && shown < 1.0) {
         return None;
     }
+    let width = (1.0 / thinnest.max(1e-6)).min(2.0 / widest);
     let wide = chitrakar_doc::Stroke {
-        width: stroke.width / shown,
+        width,
         ..stroke.clone()
     };
+    let shown = stroke.width / width;
     Some((wide, shown))
 }
 
@@ -9366,8 +9395,14 @@ fn pixel_coverage(
     let uniform = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
         .into_iter()
         .all(|(dx, dy)| covers(fx + dx, fy + dy) == inside);
-    if uniform {
+    let fine = stroke.is_some_and(|s| s.fine);
+    if uniform && !fine {
         return if inside { 1.0 } else { 0.0 };
+    }
+    // A hairline sampled eight to a side: thinner than a pixel one way, a
+    // band a quarter thick fell between four rows and drew nothing.
+    if fine {
+        n = n.max(8);
     }
     let hits = (0..n * n)
         .filter(|k| {
@@ -15044,8 +15079,16 @@ fn shown_in_parent(doc: &Document, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     let Bounds::Rect(x0, y0, x1, y1) = seen else {
         return None;
     };
-    let (mx, my) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
-    let back = invert(ancestor_space(doc, id))?;
+    // And at least as far as the layer's own effects reach on the page: a
+    // shadow cast in from further off than half a page was cut away.
+    let space = ancestor_space(doc, id);
+    let reach = doc
+        .node(id)
+        .map(|n| Effect::reach_of(n.effects.iter()))
+        .unwrap_or(0.0)
+        * space.max_scale();
+    let (mx, my) = (((x1 - x0) / 2.0).max(reach), ((y1 - y0) / 2.0).max(reach));
+    let back = invert(space)?;
     match transformed_local_bounds(back, (x0 - mx, y0 - my, x1 + mx, y1 + my)) {
         Bounds::Rect(a, b, c, d) => Some((a, b, c, d)),
         _ => None,
@@ -15067,6 +15110,25 @@ pub fn effect_pixels(
     over: bool,
     scale: f32,
 ) -> Result<Option<PaintedPixels>, DocError> {
+    Ok(effect_pixels_held(doc, id, over, scale)?
+        .filter(|(_, used)| *used == scale.max(1e-3))
+        .map(|(px, _)| px))
+}
+
+/// The most pixels one picture of a layer's effects is worked out over:
+/// it and its silhouette are surfaces of four floats a pixel, and the
+/// blur takes copies, so a shadow on a shape run a quarter-page past each
+/// edge of a large page asked for gigabytes and stopped the engine.
+const EFFECT_PIXELS_MOST: f32 = 8_000_000.0;
+
+/// [`effect_pixels`], held to [`EFFECT_PIXELS_MOST`]: past it, at as fine
+/// a scale as fits, which is said with the picture.
+pub fn effect_pixels_held(
+    doc: &Document,
+    id: NodeId,
+    over: bool,
+    scale: f32,
+) -> Result<Option<(PaintedPixels, f32)>, DocError> {
     let node = doc.node(id)?;
     let effects: Vec<&Effect> = node.effects.iter().filter(|e| e.over() == over).collect();
     if effects.is_empty() {
@@ -15092,6 +15154,12 @@ pub fn effect_pixels(
         return Ok(None);
     }
     let (x0, y0) = (x0.floor(), y0.floor());
+    let area = (x1.ceil() - x0) * (y1.ceil() - y0);
+    let scale = if area * scale * scale > EFFECT_PIXELS_MOST {
+        (EFFECT_PIXELS_MOST / area).sqrt()
+    } else {
+        scale
+    };
     let (w, h) = (
         ((x1.ceil() - x0) * scale).ceil().max(1.0) as u32,
         ((y1.ceil() - y0) * scale).ceil().max(1.0) as u32,
@@ -15139,12 +15207,15 @@ pub fn effect_pixels(
     for px in &out.pixels {
         rgba8.extend_from_slice(&px.to_srgb8());
     }
-    Ok(Some(PaintedPixels {
-        width: w,
-        height: h,
-        origin: [x0, y0],
-        rgba8,
-    }))
+    Ok(Some((
+        PaintedPixels {
+            width: w,
+            height: h,
+            origin: [x0, y0],
+            rgba8,
+        },
+        scale,
+    )))
 }
 
 /// A paint layer rendered on its own at one pixel per document unit,
@@ -29570,6 +29641,19 @@ mod tests {
             (600.0, 100.0),
             "the bar over the adjustment"
         );
+        // The adjustment clipped into the square's run leaves the square
+        // the run's base: the bar is cut to it again.
+        let adjustment = doc.children_of(group).unwrap()[1];
+        doc.apply(Command::SetClipped {
+            id: adjustment,
+            clipped: true,
+        })
+        .unwrap();
+        assert_eq!(
+            size(&doc, group),
+            (100.0, 100.0),
+            "a clipped adjustment in the run"
+        );
     }
 
     #[test]
@@ -35851,6 +35935,29 @@ mod tests {
                 "squashed, at {at}: {got} of {want}"
             );
         }
+        // And squashed far one way and a little the other: a level line
+        // of one in a layer 0.9 across and 0.1 down is a tenth of a pixel
+        // thick, and drew nothing at all.
+        // Each place it falls is a little heavy or light, sampled eight to
+        // a side; together they come to its ink, and none is nothing.
+        let mut all = 0.0;
+        for at in [
+            3000.0f32, 3010.0, 3025.0, 3033.0, 3040.0, 3055.0, 3061.0, 3077.0,
+        ] {
+            let squashed = Transform {
+                a: 0.9,
+                d: 0.1,
+                ..Transform::translation(0.0, -250.0)
+            };
+            let got = ink_in(line(vec![[2.0, at], [302.0, at]], 1.0), squashed);
+            let want = 300.0 * 0.9 * 1.0 * 0.1;
+            assert!(
+                got > want * 0.4 && got < want * 1.6,
+                "squashed both ways, at {at}: {got} of {want}"
+            );
+            all += got / want;
+        }
+        assert!((all / 8.0 - 1.0).abs() < 0.15, "on the whole {}", all / 8.0);
         // And one thick across the layer's stretch is drawn as it is, not
         // smeared to a grey band: an upright line of two in a layer
         // squashed to a tenth down is two pixels wide and solid.

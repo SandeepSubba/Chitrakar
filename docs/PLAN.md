@@ -235,6 +235,16 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundredth: a share posted from another site still placed, a
+     clipped layer picked alone splitting its run, pastes and fills
+     settling apart from their base or over a turned frame, a clipped
+     adjustment unboxing its group, hairlines squashed both ways
+     dropping out, locked groups' layers said to have no colour, shadows
+     cast from far off the page lost in a PDF, words set as shapes
+     blocky when grown, the typing box shifting and unreadable, a
+     style kept on a layer put into Only on, the develop window's steps
+     and figures, arrows stepping adjustments, PDF shadows past memory,
+     manifests too big to open again.
      The ninety-ninth: hairlines smearing a stroke's thick sides, open
      zig-zags refused Offset, arranging several picked into clipped
      runs, groups' and copies' boxes round clipped layers, a locked
@@ -13333,6 +13343,59 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundredth audit (December 2026).** Its check of round 99: the
+  share target's check read a header a service worker never sees, so
+  any site's posted files were still placed (it reads the request's
+  Origin, refusing one that is another site's); a clipped layer picked
+  without its base and brought forward split its run (a base and its
+  run always move as one, a picked member stepping within the run);
+  a base and its clipped layers pasted over a frame were settled one by
+  one and parted, and a fill over a turned frame was tested against the
+  frame's upright box (settled together or not at all, tested in the
+  frame's own space); an adjustment clipped into a run reset its
+  group's box to everything (only an unclipped one does); a hairline in
+  a layer squashed both ways was sampled too coarsely and dropped out
+  (no wider than two pixels at the widest scale, sampled finely
+  wherever it is that thin); Similar layers took a layer in a locked or
+  hidden group for one that could be read (asks its groups too); a
+  clipped layer copied without its base was decided plain at paste by
+  what else was pasted (decided at copy); a shadow cast onto the page
+  from more than half a page off it was cut from the PDF (the margin is
+  the effect's reach). Limits: an inverted region's copy is not
+  checked; a graduated region off the page counts as covering; a group
+  of adjustments alone is boxed round nothing while its copy is whole;
+  a hidden base still boxes its group; a PDF's effects past 16,384
+  pixels are left out; its shadows are composited in sRGB; a page whose
+  origin is opaque can still post a share; a hairline in a layer
+  squashed far one way is a little heavy or light by where it falls.
+  Its editing pass, text: Text to shapes set a word grown eight times
+  on the grid of its own units, every curve stepped in blocks (set on
+  the pixels it is drawn at); the typing box for right or centred text
+  was wider than the line and shifted the caret off the letters (the
+  extra width laid on the side the text runs from); the as-typed box
+  wore the panel's colour under the caret's, white on white (a
+  background that contrasts with the caret). Limits: Find and replace
+  over a partly styled match styles the whole of it; Ctrl+V with text
+  from elsewhere pastes an older copied layer; typing goes into a
+  hidden layer unseen.
+  Its files pass, PDF and saving: a layer with a shadow running far off
+  the page was pictured at print's scale with no budget and stopped the
+  engine (a picture held to eight million pixels, placed at the scale
+  it was made at); a manifest written indented could pass what the
+  reader takes and make a file that would not open again (written
+  compact, and a save past it refused). Limits: a hidden root drops the
+  SVG's font; the note on a root's transform is worded loosely; a
+  manifest's duplicate keys take the last; a version-1 stand-in keeps
+  its id; a PNG's export room ignores shadows.
+  Its interface pass, layers and the develop window: Only on wrapped a
+  layer following a style and left it following (the style let go, as
+  any change to its look does); the develop window's step back to its
+  defaults did nothing, the state unchanged by reference (a copy); its
+  numbers showed every digit of a dragged value (three places); arrow
+  keys on an adjustment or filter recorded steps that moved nothing (it
+  is not stepped). Limits: Pick grey tints; a new effect lands inside
+  after Only on; a curve's end points can be removed; Light's select is
+  unnamed; the Before view keeps the base curve.
   **A ninety-ninth audit (December 2026).** Its check of round 98: a
   stroke thin one way and thick the other was laid as a hairline whole,
   its thick sides smeared to a grey band that reached past the layer's

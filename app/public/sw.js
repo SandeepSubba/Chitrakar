@@ -49,11 +49,13 @@ const SHARED = "chitrakar-shared";
 const sharing = (req) => req.method === "POST" && new URL(req.url).pathname.endsWith("/share-target");
 
 async function share(req) {
-  // Only a share the browser itself brings (the system's share sheet:
-  // "none") or one from this site: a form posted from any other site was
-  // taken as the person's own share, and its file placed in their page.
-  const from = req.headers.get("Sec-Fetch-Site");
-  if (from === "cross-site" || from === "same-site") {
+  // Only a share the browser itself brings (the system's share sheet) or
+  // one from this site: a form posted from any other site was taken as
+  // the person's own share, and its file placed in their page. Told by
+  // the post's Origin, which a worker is shown (Sec-Fetch-Site it is
+  // not): another site's names that site.
+  const from = req.headers.get("Origin");
+  if (from && from !== "null" && from !== self.location.origin) {
     return Response.redirect(new URL("./", self.registration.scope).href, 303);
   }
   const form = await req.formData();

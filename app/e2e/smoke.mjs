@@ -7406,6 +7406,22 @@ assert(
   assert(/no stroke colour/.test(lastDialog), `a shape with no stroke is told so (${lastDialog})`);
 }
 
+// 9j6a5. Arrow keys on an adjustment move nothing, so they are no steps:
+// each press was a "Transform" in the history that changed nothing seen.
+{
+  await newDocument(400, 300, "rgb");
+  await menuClick("Adjust", "Exposure");
+  await page.waitForTimeout(200);
+  const steps = () => page.locator(".history li:not(.history-start):not(.history-more) button").count();
+  const before = await steps();
+  await page.mouse.click(5, 5);
+  await page.locator('.layer-name:text-is("Exposure")').click();
+  await page.locator("#engine-canvas").hover();
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(200);
+  assert((await steps()) === before, `arrows on an adjustment are no steps (${before} -> ${await steps()})`);
+}
+
 // 9j6b. The seventy-second audit's paths and windows: redo with a path
 // half drawn puts back the anchor undo took (it redid an older step);
 // a path half drawn goes into the document before the Export window

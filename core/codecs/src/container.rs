@@ -19,6 +19,9 @@ const STAND_INS_BY_POSITION_THROUGH: u32 = 1;
 
 const MANIFEST_PATH: &str = "manifest.json";
 
+/// The most a manifest may be, written or read.
+const MANIFEST_MOST: u64 = 512 << 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ContainerError {
     #[error("zip error: {0}")]
@@ -425,7 +428,14 @@ fn write_chitra(
         .originals()
         .filter(|(id, o)| whole && !o.bytes.is_empty() && used.originals.contains(*id))
         .collect();
-    let json = doc.leaving_out_unused(|| serde_json::to_string_pretty(&manifest))?;
+    // Compact: an indented manifest is several times the size, and one
+    // past what the reader takes made a file that would not open again.
+    let json = doc.leaving_out_unused(|| serde_json::to_string(&manifest))?;
+    if json.len() as u64 > MANIFEST_MOST {
+        return Err(ContainerError::Io(std::io::Error::other(
+            "the document is past what a file can hold and open again",
+        )));
+    }
     let size = json.len()
         + fonts.iter().map(|(_, b)| b.len()).sum::<usize>()
         + pictures.iter().map(|(_, png)| png.len()).sum::<usize>()
@@ -586,7 +596,6 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
     };
     // Read no further than any document's could be: a manifest of four
     // kilobytes that inflated to gigabytes was read to its end first.
-    const MANIFEST_MOST: u64 = 512 << 20;
     let mut manifest_json = String::new();
     zip.by_name(&named(MANIFEST_PATH))?
         .take(MANIFEST_MOST + 1)
@@ -4325,8 +4334,8 @@ mod tests {
         })
         .unwrap()
         .replace(
-            &format!("\"format_version\": {FORMAT_VERSION}"),
-            "\"format_version\": 99",
+            &format!("\"format_version\":{FORMAT_VERSION}"),
+            "\"format_version\":99",
         );
         let zipped = |manifest: &str| {
             let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
@@ -4342,7 +4351,7 @@ mod tests {
         // And one carrying something this version cannot read at all —
         // a field of a type it does not expect — is still a newer
         // version's, not a damaged file.
-        let stranger = tampered.replacen("\"width\": 8", "\"width\": {\"a new\": \"shape\"}", 1);
+        let stranger = tampered.replacen("\"width\":8", "\"width\": {\"a new\": \"shape\"}", 1);
         assert_ne!(stranger, tampered, "the manifest says its width");
         assert!(matches!(
             load_chitra(&zipped(&stranger)),
