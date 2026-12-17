@@ -178,6 +178,47 @@ const GLYPH_PIECES_MOST: u64 = 4096;
 /// seconds a frame.
 const GLYPH_POINTS_MOST: u64 = 100_000;
 
+/// Why a face's substitutions open a letter out past what a letter is,
+/// if they do: what the shaper's own guard catches as text is set, said
+/// of a face that is shaped where that guard is not (an SVG's carried
+/// face, set by the SVG reader's own shaper). A face of 15 KB turned each
+/// H into sixteen thousand glyphs there, and held the page eighteen
+/// seconds a zoom.
+pub fn substitutes_past_reason(bytes: &[u8]) -> Option<String> {
+    let face = rustybuzz::Face::from_slice(bytes, 0)?;
+    // The characters it maps, a few thousand at most: each shaped alone
+    // must come out a handful of glyphs, as the shaper's own guard holds
+    // (eight a letter and eight more).
+    let mut chars = Vec::new();
+    if let Some(cmap) = face.tables().cmap {
+        for sub in cmap.subtables {
+            if !sub.is_unicode() {
+                continue;
+            }
+            sub.codepoints(|c| {
+                if chars.len() < 4096 {
+                    if let Some(c) = char::from_u32(c) {
+                        chars.push(c);
+                    }
+                }
+            });
+        }
+    }
+    chars.sort_unstable();
+    chars.dedup();
+    for c in chars {
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(&c.to_string());
+        if rustybuzz::shape(&face, &[], buffer).len() > 16 {
+            return Some(format!(
+                "its substitutions make {} into more glyphs than a letter has",
+                c.escape_unicode()
+            ));
+        }
+    }
+    None
+}
+
 /// Why a face's composite glyphs are past drawing, if they are: a glyph
 /// made of another glyph twice, that one of the next twice and so on is
 /// two to the power of the chain's length in outlines — a face changed
@@ -2810,6 +2851,25 @@ fn each_char_glyph(fonts: &Fonts, mut found: impl FnMut(u16, char)) {
 }
 
 impl FaceFile {
+    /// For a CID-keyed CFF face (a CJK .otf, often), each glyph's CID, by
+    /// glyph id: a reader finds a glyph of such a face by its CID, read
+    /// through the face's own charset, and a PDF that named glyph ids drew
+    /// other letters, or none. `None` for any other face, whose glyph ids
+    /// are what a reader goes by.
+    pub fn glyph_cids(&self) -> Option<Vec<u16>> {
+        use rustybuzz::ttf_parser::{Face, GlyphId};
+        let face = Face::parse(self.bytes, 0).ok()?;
+        let cff = face.tables().cff?;
+        let count = face.number_of_glyphs();
+        // Glyph 0 is CID 0 in any CID-keyed face; it is the rest that say.
+        cff.glyph_cid(GlyphId(0))?;
+        Some(
+            (0..count)
+                .map(|g| cff.glyph_cid(GlyphId(g)).unwrap_or(g))
+                .collect(),
+        )
+    }
+
     /// Each glyph the face's character map reaches, with the character
     /// that reaches it (the lowest, where several share a glyph): the
     /// text a glyph stands for on its own, whatever cluster it was drawn
@@ -6301,6 +6361,26 @@ mod composite_bombs {
         let why = super::composites_past_reason(&face(2)).expect("refused");
         assert!(why.contains("points"), "{why}");
         assert!(super::composites_past_reason(&face(4096)).is_some());
+    }
+
+    /// The faces the editor carries open no letter out past a handful of
+    /// glyphs, so asking an SVG's carried face what its substitutions do
+    /// leaves out none a person would give it.
+    #[test]
+    fn real_faces_substitute_a_letter_for_a_handful_of_glyphs() {
+        for (name, face) in [
+            ("regular", super::FONT_BYTES),
+            (
+                "bold",
+                &include_bytes!("../../../app/public/fonts/DejaVuSans-Bold.ttf")[..],
+            ),
+            (
+                "mono",
+                &include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf")[..],
+            ),
+        ] {
+            assert_eq!(super::substitutes_past_reason(face), None, "{name}");
+        }
     }
 
     #[test]

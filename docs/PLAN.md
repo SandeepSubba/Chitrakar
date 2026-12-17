@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fourth: round 103's hairlines losing a shape's
+     outer side, slow in squashed layers, typing at the foot of a tall
+     block out of sight, Escape after a save dropping words; right-to-
+     left clusters copied out of PDFs reversed, CID-keyed faces drawn
+     wrong in them, SVG faces whose substitutions burst; open lines
+     blended into closed shapes; rows dropped out of sight or off the
+     list, into folded groups, a drag during a rename, the Feather row
+     past a narrow panel.
      The hundred-and-third: round 102's hairlines sampled finely over
      their whole box, the view jumping under a block taller than the
      canvas, feathered fills page-wide, old styles halving text; handles
@@ -13369,6 +13377,60 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fourth audit (December 2026).** Its check of round
+  103: the neighbourhood a fine hairline is sampled in was laid as the
+  shape's own band is by default, inside a rect or an ellipse, so a
+  pixel whose middle lay outside was passed over and a dashed rect
+  squashed far lost its top side (centred, by name); squashed layers'
+  thin lines were sampled sixty-four times a pixel near the line (sixteen
+  where the band is a third of a pixel or more, which four a side cannot
+  step over: about twice round 101's time, where it was four times);
+  a block taller than the canvas was left where it was, and the line
+  typed at its foot ran off the bottom (the caret's line kept in sight);
+  words opened again after Ctrl+S were put back by Escape to what the
+  save wrote (kept, as on a block just put down). Limits: a style kept
+  by round 102's build alone, in the page's terms with nothing to say
+  so, is given doubled; a modifier pressed mid-drag in the develop
+  window ends the press; room halved for want of memory is not said; a
+  mitred spike between about 29° and 42° may reach past the
+  neighbourhood.
+  Its editing pass, paths, the Pen and booleans: Blend shapes took an
+  open line's first ring as its outline, and every step was the line
+  closed up with its chord across it (refused, as two straight lines
+  are). Limits: Offset path on a star with rounded points takes seconds,
+  growing with the distance; Split and Cut restart a dash at the cut;
+  the scissors on a closed shape centre an inside or outside border;
+  tight turns inside one curved segment take the path's join; adding an
+  anchor moves later dash ends by a pixel; anchor and handle drags snap
+  to nothing; the Line tool ignores Alt; underline on text set along a
+  path draws nothing; Offset comes back as many straight anchors.
+  Its files pass, text and fonts: a right-to-left cluster of more than
+  one character — every lam-alef, a pointed Hebrew letter — was written
+  in reading order, which a reader turned round a character at a time,
+  so "لا" copied out as "ال" (in the order it is drawn); a CID-keyed
+  CFF face, as a CJK .otf often is, was named by glyph id where a
+  reader looks for the CID, and pdf.js drew other letters or none (by
+  CID, from the face's charset); a face carried in an SVG's style sheet
+  was set by the SVG reader's own shaper, where the guard against a
+  letter's substitutions bursting never ran, and a 15 KB face held the
+  page eighteen seconds a zoom (a face that opens one character into
+  more than sixteen glyphs is left out). Limits: a reader that ignores
+  /ActualText makes symbols of Devanagari's marks; a WOFF is called no
+  font file; a face this build refuses is lost from a file saved by one
+  that took it; a style naming a missing face is not said.
+  Its interface pass, the Layers and Properties panels: a row dragged
+  past the list's foot dropped on a row out of sight, and one let go of
+  over the canvas level with the pointer (read within the list as it
+  shows; off to one side, no drop); a layer dropped into a folded group
+  had no row (the group unfolded); a row drag begun while another name
+  was being typed did nothing (only the row being renamed refuses one);
+  at its least width the panel scrolled sideways once a mask showed its
+  Feather slider (a slider in a row gives up its width). Limits: Photo
+  filter's band buttons run past the least width; keyboard steps on the
+  feather are kept only when it loses the focus; a press on an eye
+  moved vertically drags its row; Alt on a hidden layer's eye shows a
+  blank page; R and Sk read in the parent's terms; some history names
+  are odd; a name can hold a right-to-left override.
   **A hundred-and-third audit (December 2026).** Its check of round
   102: a hairline in a layer squashed below three quarters was sampled
   sixty-four times in every pixel of its whole box, and drew ten times

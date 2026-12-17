@@ -5733,7 +5733,7 @@ export function App() {
       // after Ctrl+S deleted the layer being typed into.
       setTimeout(() => {
         if (document.activeElement && document.activeElement !== document.body) return;
-        beginInlineRef.current(false, caret);
+        beginInlineRef.current(false, caret, true);
       }, 120);
     }
   };
@@ -11107,7 +11107,10 @@ export function App() {
    * next click, minutes later. */
   const layerDragDone = useRef(0);
   const onRowPointerDown = (e: React.PointerEvent, id: NodeId) => {
-    if (e.button !== 0 || renaming) return;
+    // Not from the name being typed in, which is the field's; another
+    // row is a drag as ever, and the name is taken as it loses the focus
+    // (refused while any name was open, the drag did nothing, unsaid).
+    if (e.button !== 0 || renaming?.id === id || e.target instanceof HTMLInputElement) return;
     // A finger on the list is first of all scrolling it: the rows are
     // most of the list, and a swipe on one that reordered the layers
     // left a phone with no way down to the rest. Held still a moment, the
@@ -11139,6 +11142,7 @@ export function App() {
      * the pointer was last. */
     let edge: number | null = null;
     let lastY: number | null = null;
+    let lastX: number | null = null;
     // A list scrolled under a still pointer — by its edge, or a wheel
     // turned mid-drag — moves the rows under it, and the line follows.
     const list = layerListRef.current;
@@ -11207,15 +11211,25 @@ export function App() {
         }, 40);
       }
       lastY = ev.clientY;
+      if (typeof ev.clientX === "number") lastX = ev.clientX;
       let over: NodeId | null = null;
       let where: "above" | "below" | "into" = "above";
-      for (const row of layerListRef.current?.querySelectorAll<HTMLLIElement>(
-        "li[data-id]",
-      ) ?? []) {
+      // Read within the list as it shows: past its foot or its head, the
+      // last row seen or the first — level with the pointer, the line went
+      // to a row out of sight under the settings and the release dropped
+      // the layer there. And not at all with the pointer well off to one
+      // side of it, over the canvas.
+      const shown = layerListRef.current?.getBoundingClientRect();
+      const aside =
+        !!shown && lastX !== null && (lastX < shown.left - 48 || lastX > shown.right + 48);
+      const y = shown ? Math.min(shown.bottom - 1, Math.max(shown.top, ev.clientY)) : ev.clientY;
+      for (const row of aside
+        ? []
+        : (layerListRef.current?.querySelectorAll<HTMLLIElement>("li[data-id]") ?? [])) {
         const r = row.getBoundingClientRect();
-        if (ev.clientY < r.top || ev.clientY >= r.bottom) continue;
+        if (y < r.top || y >= r.bottom) continue;
         over = Number(row.dataset.id);
-        const t = (ev.clientY - r.top) / r.height;
+        const t = (y - r.top) / r.height;
         // The middle of a group's (or a frame's) row drops into it; the
         // edges of any row drop beside it.
         where =
@@ -11332,6 +11346,15 @@ export function App() {
       // and the engine undoes that so the layer does not jump when it is
       // dropped into a group or a frame that sits away from the origin.
       session.reparent(id, parent, index);
+      // And where it went is unfolded, as a layer picked inside a folded
+      // group is: dropped into one folded, the picked layer had no row.
+      const opened: number[] = [];
+      for (let up: number | undefined = parent; up !== undefined && up !== session.root_id; ) {
+        opened.push(up);
+        const next: number | undefined = layerAt(up)?.parent;
+        up = next === up ? undefined : next;
+      }
+      setCollapsed((prev) => (prev.some((c) => opened.includes(c)) ? prev.filter((c) => !opened.includes(c)) : prev));
       refresh(session);
     } catch (err) {
       alert(`Move: ${said(err)}`);
@@ -11356,6 +11379,10 @@ export function App() {
      * block down: the typing then joins the step that added it, and
      * letting it go unwritten takes the block away again. */
     fresh?: number;
+    /** Opened again after a command that writes the file set the words
+     * down: Escape keeps them, as on a block just put down, rather than
+     * putting back what the save wrote and losing what was typed since. */
+    kept?: boolean;
   } | null>(null);
   const inlineRef = useRef<HTMLTextAreaElement>(null);
   typingRef.current = inlineText !== null;
@@ -11410,12 +11437,30 @@ export function App() {
         bottom = keys.top;
       const top = room.top;
       const margin = 12;
-      // A block taller than the room cannot be shown whole, and is left
-      // where it is: its foot brought up as it grew, the line being typed
-      // went off the top and each new line moved the page again.
+      // A block taller than the room cannot be shown whole: the line the
+      // caret is on is kept in sight instead. Its foot brought up as it
+      // grew, the line being typed at its top went off the top; left
+      // where it was, the line typed at its foot ran off the bottom.
       const fits = box.bottom - box.top <= bottom - top - 2 * margin;
+      const caretLine = (() => {
+        const el = inlineRef.current;
+        if (!el) return null;
+        const lines = el.value.split("\n");
+        const before = el.value.slice(0, el.selectionEnd).split("\n").length - 1;
+        // By the lines typed, a wrapped one counted once: near enough to
+        // keep the caret in the room.
+        const each = (box.bottom - box.top) / Math.max(1, lines.length);
+        const y0 = box.top + before * each;
+        return [y0, y0 + each] as const;
+      })();
       const by = !fits
-        ? 0
+        ? caretLine === null
+          ? 0
+          : caretLine[1] > bottom - margin
+            ? bottom - margin - caretLine[1]
+            : caretLine[0] < top + margin
+              ? top + margin - caretLine[0]
+              : 0
         : box.bottom > bottom - margin
           ? bottom - margin - box.bottom
           : box.top < top + margin
@@ -11458,7 +11503,7 @@ export function App() {
       grown?.disconnect();
     };
   }, [editing]);
-  const beginInlineText = (fresh = false, caret?: [number, number]) => {
+  const beginInlineText = (fresh = false, caret?: [number, number], kept = false) => {
     if (
       !session ||
       !selectedLayer ||
@@ -11473,6 +11518,7 @@ export function App() {
       start: selectedKind.Text.text,
       origin: selectedKind.Text.text,
       fresh: fresh ? session.history_mark() : undefined,
+      kept,
     });
     setTimeout(() => {
       inlineRef.current?.focus();
@@ -11608,7 +11654,7 @@ export function App() {
       session.take_back();
       if (selected === inlineText.id) setSelected(null);
       refresh(session);
-    } else if (keep || fresh) {
+    } else if (keep || fresh || inlineText.kept) {
       if (session.commit_preview()) {
         if (fresh) session.merge_last();
         refresh(session);

@@ -587,10 +587,27 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
 /// gives each glyph one text, the cluster's went to its first glyph, and
 /// its marks and matras had none, so a reader made characters up for
 /// them and "नमस्ते" copied out as junk.
+/// A cluster's text as a reader is given it: a right-to-left cluster of
+/// more than one character in the order it is drawn. A reader turns a
+/// right-to-left run back into reading order a character at a time, so a
+/// lam-alef written "لا" came back "ال" — "no" copied out as "the" — and
+/// a pointed Hebrew letter with its vowel first.
+fn as_drawn(text: &str) -> String {
+    let rtl = text.chars().any(|c| {
+        matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+    });
+    if rtl && text.chars().nth(1).is_some() {
+        text.chars().rev().collect()
+    } else {
+        text.to_string()
+    }
+}
+
 fn show_glyphs(
     content: &mut String,
     run: &chitrakar_render::text::PlacedRun,
     mapped: &dyn Fn(u16) -> String,
+    code: &dyn Fn(u16) -> u16,
 ) {
     let mut open = false;
     for (k, g) in run.glyphs.iter().enumerate() {
@@ -607,8 +624,9 @@ fn show_glyphs(
                 .chain(rest)
                 .map(|n| mapped(n.id))
                 .collect();
-            if copied != g.text {
-                let utf16: String = g.text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+            let text = as_drawn(&g.text);
+            if copied != text {
+                let utf16: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
                 let _ = writeln!(content, "/Span << /ActualText <FEFF{utf16}> >> BDC");
                 open = true;
             }
@@ -624,7 +642,7 @@ fn show_glyphs(
             num(lean * sin - cos),
             num(g.x),
             num(g.y),
-            g.id
+            code(g.id)
         );
     }
     if open {
@@ -700,6 +718,9 @@ struct FontUse {
     /// The character each glyph stands for on its own, from the face's
     /// character map (`FaceFile::glyph_chars`).
     chars: std::collections::HashMap<u16, char>,
+    /// Each glyph's CID where the face is CID-keyed (`glyph_cids`), which
+    /// is what the content, the widths and the ToUnicode map name it by.
+    cids: Option<Vec<u16>>,
 }
 
 /// Whether what a layer draws depends on what is already under it in a
@@ -1367,7 +1388,9 @@ impl Page {
         use chitrakar_render::text::GlyphCurve;
         let _ = writeln!(self.content, "BT\n/{font} {} Tf\n3 Tr", num(run.em));
         let mut shown = std::mem::take(&mut self.content);
-        show_glyphs(&mut shown, run, &|g| self.glyph_text(font, g));
+        show_glyphs(&mut shown, run, &|g| self.glyph_text(font, g), &|g| {
+            self.glyph_code(font, g)
+        });
         self.content = shown;
         self.content.push_str("ET\n");
 
@@ -2165,7 +2188,9 @@ impl Page {
                     // the glyph, and the lean a synthesized italic would
                     // draw with.
                     let mut shown = std::mem::take(&mut self.content);
-                    show_glyphs(&mut shown, run, &|g| self.glyph_text(&font, g));
+                    show_glyphs(&mut shown, run, &|g| self.glyph_text(&font, g), &|g| {
+                        self.glyph_code(&font, g)
+                    });
                     self.content = shown;
                     self.content.push_str("ET\n");
                 }
@@ -2725,11 +2750,13 @@ impl Page {
             Some(at) => at,
             None => {
                 let chars = face.glyph_chars();
+                let cids = face.glyph_cids();
                 self.fonts.push(FontUse {
                     resource: format!("F{}", self.fonts.len() + 1),
                     face,
                     unicode: BTreeMap::new(),
                     chars,
+                    cids,
                 });
                 self.fonts.len() - 1
             }
@@ -2755,6 +2782,17 @@ impl Page {
     /// reach (a ligature, a conjunct) the text it was first drawn for.
     /// Taken from its first cluster, an "e" drawn under an accent stood
     /// for "é" everywhere, and "naive" copied out as "naivé".
+    /// What the content names a glyph by: its CID in a CID-keyed face,
+    /// its id in any other.
+    fn glyph_code(&self, font: &str, glyph: u16) -> u16 {
+        self.fonts
+            .iter()
+            .find(|f| f.resource == font)
+            .and_then(|f| f.cids.as_ref())
+            .and_then(|c| c.get(glyph as usize).copied())
+            .unwrap_or(glyph)
+    }
+
     fn glyph_text(&self, font: &str, glyph: u16) -> String {
         let Some(f) = self.fonts.iter().find(|f| f.resource == font) else {
             return String::new();
@@ -2769,7 +2807,7 @@ impl Page {
         match f.chars.get(&glyph) {
             // "office" copied out as "oﬃce" by the ligature's own form.
             Some(&c) if chitrakar_render::text::is_presentation_form(c) => {
-                drawn.cloned().unwrap_or_else(|| c.to_string())
+                drawn.map(|t| as_drawn(t)).unwrap_or_else(|| c.to_string())
             }
             Some(c) => c.to_string(),
             None => drawn.cloned().unwrap_or_default(),
@@ -2843,7 +2881,8 @@ impl Page {
         let mut widths = String::new();
         for &g in unicode.keys() {
             if (g as usize) < count {
-                let _ = write!(widths, "{g} [{}] ", num(self.fonts[at].face.advance(g)));
+                let code = self.glyph_code(&self.fonts[at].resource, g);
+                let _ = write!(widths, "{code} [{}] ", num(self.fonts[at].face.advance(g)));
             }
         }
         let cid = self.push(
@@ -2864,7 +2903,12 @@ impl Page {
         let resource = self.fonts[at].resource.clone();
         let mapped: Vec<(u16, String)> = unicode
             .keys()
-            .map(|g| (*g, self.glyph_text(&resource, *g)))
+            .map(|g| {
+                (
+                    self.glyph_code(&resource, *g),
+                    self.glyph_text(&resource, *g),
+                )
+            })
             .filter(|(_, t)| !t.is_empty())
             .collect();
         for chunk in mapped.chunks(100) {
@@ -4330,7 +4374,7 @@ mod tests {
             chitrakar_doc::Node::text(
                 "t",
                 chitrakar_doc::TextSpec::new(
-                    "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd} e\u{301}e \u{5199}",
+                    "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd} e\u{301}e \u{5199} \u{644}\u{627}",
                     20.0,
                     BLUE,
                 ),
@@ -4344,8 +4388,11 @@ mod tests {
             let utf16: String = s.encode_utf16().map(|u| format!("{u:04X}")).collect();
             format!("/ActualText <FEFF{utf16}>")
         };
+        // Right to left, in the order it is drawn, which a reader turns
+        // back a character at a time: given in reading order, the points
+        // came out before their letter.
         assert!(
-            content.contains(&marked("\u{5e9}\u{5b8}\u{5c1}")),
+            content.contains(&marked("\u{5c1}\u{5b8}\u{5e9}")),
             "the pointed shin: {content}"
         );
         assert!(
@@ -4358,6 +4405,10 @@ mod tests {
         );
         let map = &text[text.find("beginbfchar").unwrap()..text.find("endcmap").unwrap()];
         assert!(map.contains("> <0065>\n"), "a plain e: {map}");
+        // The lam-alef, drawn as one glyph, stands for alef then lam: a
+        // reader turning the run round gives "لا" back, where it gave
+        // "ال", "no" copied out as "the".
+        assert!(map.contains("<06270644>"), "the lam-alef: {map}");
         assert!(!map.contains("<00650301>"), "an e is never an é: {map}");
         assert!(
             !map.contains("<0000> "),

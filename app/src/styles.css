@@ -1253,6 +1253,15 @@ body {
   min-width: 0;
 }
 
+/* A slider in a row takes what the name and the number leave, and gives
+   it up before it pushes past the panel: at the least width, the
+   Feather slider kept its own width, ran past the edge and scrolled the
+   panel sideways when it was tabbed to, cutting every heading short. */
+.layer-props .row > input[type="range"] {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .layer-props input[type="color"] {
   width: 2rem;
   height: 1.4rem;

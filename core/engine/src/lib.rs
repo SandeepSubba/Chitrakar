@@ -4766,6 +4766,14 @@ impl Session {
             let NodeKind::Vector { shape, .. } = &node.kind else {
                 return Err(EngineError::BadCommand("only shapes can be blended".into()));
             };
+            // An open line has no outline to go between: blended as one,
+            // each step was the line closed up, its chord drawn across it.
+            if matches!(shape, VectorShape::Path { closed: false, .. }) {
+                return Err(EngineError::BadCommand(
+                    "only closed shapes can be blended; an open line has no outline to go between"
+                        .into(),
+                ));
+            }
             let t = node.transform;
             let ring = chitrakar_render::shape_rings_at(shape, t.max_scale())
                 .into_iter()
@@ -19154,6 +19162,39 @@ mod tests {
         assert!(
             session.blend_shapes(ids[0], ids[0], 3).is_err(),
             "one shape is no blend"
+        );
+        // Two open arcs are refused: blended, each step was closed up, its
+        // chord drawn across the bottom.
+        let arc = |name: &str, x: f32| {
+            let mut n = Node::vector(
+                name,
+                VectorShape::Path {
+                    points: vec![[x, 50.0], [x + 20.0, 10.0], [x + 40.0, 50.0]],
+                    closed: false,
+                    smooth: true,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            n.transform = Transform::default();
+            n
+        };
+        for (i, n) in [arc("a", 0.0), arc("b", 100.0)].into_iter().enumerate() {
+            session
+                .apply(Command::AddNode {
+                    parent: root,
+                    index: i,
+                    node: Box::new(n),
+                })
+                .unwrap();
+        }
+        let arcs = session.document().children_of(root).unwrap().to_vec();
+        let refused = session.blend_shapes(arcs[0], arcs[1], 3);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("closed")),
+            "{refused:?}"
         );
     }
 

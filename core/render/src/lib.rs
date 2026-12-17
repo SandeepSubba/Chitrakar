@@ -5045,19 +5045,30 @@ fn render_child(
                         let pieces = stroke_pieces(shape, stroke);
                         let index = PieceIndex::of(&pieces);
                         let fine = thin.as_ref().is_some_and(|(_, _, fine)| *fine);
-                        // A device pixel either side, in the layer's units
-                        // the way they are thinnest.
-                        let around = fine.then(|| {
+                        let thinnest = {
                             let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
                             let det = t.a * t.d - t.b * t.c;
                             let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
-                            let thinnest = ((squared - root) / 2.0).max(1e-12).sqrt();
+                            ((squared - root) / 2.0).max(1e-12).sqrt()
+                        };
+                        let fine_n = if stroke.width * thinnest >= 0.35 {
+                            4
+                        } else {
+                            8
+                        };
+                        // A device pixel either side, in the layer's units
+                        // the way they are thinnest.
+                        let around = fine.then(|| {
                             // Centred and doubled, so a band laid inside
                             // or outside the outline is within it as well.
                             chitrakar_doc::Stroke {
                                 width: 2.0 * stroke.width + 2.0 / thinnest,
                                 widths: Vec::new(),
-                                align: None,
+                                // Centred by name: unsaid, a rect's or an
+                                // ellipse's band lies inside it, and a pixel
+                                // over a band laid outside was passed over —
+                                // a dashed rect squashed far lost a side.
+                                align: Some(chitrakar_doc::StrokeAlign::Centre),
                                 dash: Vec::new(),
                                 dash_offset: 0.0,
                                 cap: chitrakar_doc::StrokeCap::Square,
@@ -5077,6 +5088,7 @@ fn render_child(
                             clip,
                             Some(&StrokeGeom {
                                 fine,
+                                fine_n,
                                 width: stroke.width,
                                 align: stroke_align(shape, stroke),
                                 pad: stroke_pad(shape, stroke),
@@ -8786,6 +8798,11 @@ struct StrokeGeom<'a> {
     /// sampled through, since a band a quarter of a pixel thick can fall
     /// between the corners and the middle the sampler first looks at.
     fine: bool,
+    /// How many samples a side a fine hairline's pixel takes: eight for a
+    /// band under a third of a pixel thick, which four a side can step
+    /// over; four for one thicker, which they cannot — sixty-four a pixel
+    /// for those drew a squashed layer's thin lines four times slower.
+    fine_n: u32,
     /// Which side of the outline the band lies on, resolved once.
     align: StrokeAlign,
     /// How far, in the shape's own space, the stroke can land beyond the
@@ -9521,8 +9538,8 @@ fn pixel_coverage(
     }
     // A hairline sampled eight to a side: thinner than a pixel one way, a
     // band a quarter thick fell between four rows and drew nothing.
-    if fine {
-        n = n.max(8);
+    if let Some(s) = stroke.filter(|s| s.fine) {
+        n = n.max(s.fine_n);
     }
     let hits = (0..n * n)
         .filter(|k| {
@@ -36155,6 +36172,53 @@ mod tests {
             middle > 0.7 && beside < 0.1,
             "crisp: {middle} beside {beside}"
         );
+        // A dashed rect squashed far, its top edge low in a pixel's row:
+        // the neighbourhood the fine sampling is kept to lay inside the
+        // rect, as a rect's band does by default, and the row the band
+        // crosses — whose pixels' middles are outside — was left blank.
+        let mut doc = Document::new(300, 300, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector(
+            "box",
+            VectorShape::Rect {
+                width: 200.0,
+                height: 200.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { stroke, fill, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 0.8,
+                widths: Vec::new(),
+                dash: vec![12.0, 6.0],
+                dash_offset: 0.0,
+                cap: StrokeCap::Butt,
+                join: Default::default(),
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+                align: None,
+            });
+        }
+        node.transform = Transform {
+            d: 0.15,
+            ..Transform::translation(50.0, 100.55)
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        let row: f32 = (0..300).map(|x| page.get(x, 100).a).sum();
+        assert!(row > 10.0, "the squashed top side is drawn: {row}");
         // And one thick across the layer's stretch is drawn as it is, not
         // smeared to a grey band: an upright line of two in a layer
         // squashed to a tenth down is two pixels wide and solid.

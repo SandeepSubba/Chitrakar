@@ -468,6 +468,12 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
             if chitrakar_render::text::composites_past_reason(&face).is_some() {
                 continue;
             }
+            // Nor one whose substitutions open a letter out into
+            // thousands of glyphs: the reader shapes with its own shaper,
+            // where the editor's guard never runs.
+            if chitrakar_render::text::substitutes_past_reason(&face).is_some() {
+                continue;
+            }
             let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
             fonts.load_font_data(face);
             // Known by the name its rule gives it as well as its own: by
