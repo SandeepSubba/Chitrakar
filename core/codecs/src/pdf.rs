@@ -623,14 +623,17 @@ fn show_glyphs(
                 .chain(rest)
                 .map(|n| mapped(n.id))
                 .collect();
-            // A ligature's own entry is its text in the order drawn
-            // (`as_drawn`), which is what it copies out as; a cluster that
-            // copies out as anything else is marked with its text in
-            // reading order, which a reader that takes /ActualText keeps
-            // as it is — turned round, PDFium put a Hebrew letter's points
-            // before it.
-            if copied != as_drawn(&g.text) {
-                let utf16: String = g.text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+            // A cluster that copies out as anything but its text is marked
+            // with its text in the order it is drawn (`as_drawn`), which
+            // poppler (pdftotext, Evince, Okular) turns back a character at
+            // a time with the rest of the right-to-left line. Given in
+            // reading order for PDFium's sake, poppler put a Hebrew
+            // letter's points and Arabic's harakat before their letters —
+            // 13 pointed words of 18 copied right before, 3 after. PDFium
+            // reverses it the other way: a limit, written down.
+            let text = as_drawn(&g.text);
+            if copied != text {
+                let utf16: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
                 let _ = writeln!(content, "/Span << /ActualText <FEFF{utf16}> >> BDC");
                 open = true;
             }
@@ -4366,11 +4369,11 @@ mod tests {
             let utf16: String = s.encode_utf16().map(|u| format!("{u:04X}")).collect();
             format!("/ActualText <FEFF{utf16}>")
         };
-        // In reading order, as a reader that takes /ActualText keeps it:
-        // turned round for one that reads a character at a time, PDFium
-        // put the points before their letter.
+        // Right to left, in the order it is drawn, which poppler turns
+        // back a character at a time: given in reading order, the points
+        // came out before their letter there.
         assert!(
-            content.contains(&marked("\u{5e9}\u{5b8}\u{5c1}")),
+            content.contains(&marked("\u{5c1}\u{5b8}\u{5e9}")),
             "the pointed shin: {content}"
         );
         assert!(

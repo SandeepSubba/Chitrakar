@@ -1700,6 +1700,26 @@ function takeTypingPutAside(row?: string): void {
   kept.el.blur();
 }
 
+/** What F10 put aside, handed back to its field unsettled when the focus
+ * comes back from the bar with no menu opened (F10, then Escape): the box
+ * said 0 while the 30 typed in it waited, unseen, to be laid on the layer
+ * at the next press anywhere. Gone anywhere else, it is taken, as a
+ * press on the bar's empty part takes it. */
+function giveTypingBack(): void {
+  const kept = menuTyped;
+  if (!kept) return;
+  if (document.activeElement !== kept.el) {
+    takeTypingPutAside();
+    return;
+  }
+  menuTyped = null;
+  if (kept.own) {
+    ownTypingAside = null;
+    return;
+  }
+  if (kept.el.isConnected && kept.el.defaultValue === kept.was) kept.el.value = kept.typed;
+}
+
 /** Drops what was typed into such a field and not yet settled. */
 function dropUnsettled(el: Element | null): boolean {
   const own = el instanceof HTMLInputElement ? holdsOwnTyping.get(el) : undefined;
@@ -5282,6 +5302,9 @@ export function App() {
     gradDragRef.current !== null ||
     maskDragRef.current !== null ||
     gradMaskRef.current !== null ||
+    // And the Gradient tool's own drag: a finger's tap on a shape, as it
+    // drifts, laid a ramp a few pixels long and split the fill in two.
+    gradToolRef.current !== null ||
     warpDragRef.current !== null ||
     cropEditRef.current !== null;
   useEffect(() => {
@@ -5783,6 +5806,16 @@ export function App() {
       // puts it, not made a step by the focus leaving: it turned the layer
       // by an angle never entered, which Edit › Undo then took back.
       putTypingAside();
+      const kept = menuTyped;
+      if (kept) {
+        const watch = (ev: FocusEvent) => {
+          const t = ev.target instanceof Element ? ev.target : null;
+          if (t?.closest('.menubar, [role="menu"], .menu-sheet, .menu-sheet-toggle')) return;
+          document.removeEventListener("focusin", watch, true);
+          if (menuTyped === kept) giveTypingBack();
+        };
+        document.addEventListener("focusin", watch, true);
+      }
       bar.focus();
     };
     window.addEventListener("keydown", onF10, true);
@@ -6030,11 +6063,15 @@ export function App() {
         if (SELECT_TOOLS.includes(tool as never)) pickWholePage();
         else selectAll();
       }
-      if (!typing && fired === "pick-inverse") {
+      // Typed in a box too, which has no use for either: Ctrl+D in the
+      // bar's Grow box opened the browser's "Bookmark this page".
+      if (fired === "pick-inverse") {
         e.preventDefault();
+        if (typing) settleTyped();
         pickInverse();
       }
-      if (!typing && fired === "deselect") {
+      if (fired === "deselect") {
+        if (typing) settleTyped();
         e.preventDefault();
         deselectAll();
       }
@@ -11432,15 +11469,23 @@ export function App() {
   // top, and the view is moved instead, enough to show the block above
   // whatever now covers the bottom of the canvas.
   const editing = inlineText !== null;
+  // A shift asked for and not yet drawn: the window's resize and the
+  // visual viewport's both come for one keyboard, and each measured the
+  // block where it stood before the other's shift, so it moved twice as
+  // far — under the bar, or off the top on a turned phone. Owed until the
+  // view is next laid out, which is when the box stands where it was
+  // asked to: guessed at as two frames on, a shift drawn in the same
+  // frame was counted twice (Ctrl+End left the caret two thousand pixels
+  // down), and keys faster than a frame threw the block off the page.
+  const owedRef = useRef({ x: 0, y: 0 });
+  useLayoutEffect(() => {
+    owedRef.current = { x: 0, y: 0 };
+  }, [view]);
   useEffect(() => {
     if (!editing) return;
     const host = hostRef.current;
-    // A shift asked for and not yet drawn: the window's resize and the
-    // visual viewport's both come for one keyboard, and each measured
-    // the block where it stood before the other's shift, so it moved
-    // twice as far — under the bar, or off the top on a turned phone.
-    let owed = { x: 0, y: 0 };
     const keepInSight = () => {
+      const owed = owedRef.current;
       if (host && (host.scrollTop !== 0 || host.scrollLeft !== 0)) {
         host.scrollTop = 0;
         host.scrollLeft = 0;
@@ -11512,23 +11557,26 @@ export function App() {
         ] as const) {
           copy.style[k] = cs[k];
         }
+        // Laid where the box is, under the same matrix, so where the mark
+        // lands on screen is where the caret is, the block turned or not:
+        // read down the box's height, a block turned half round had the
+        // caret off screen after every key.
         copy.style.position = "absolute";
         copy.style.visibility = "hidden";
-        copy.style.left = "-99999px";
-        copy.style.top = "0";
+        copy.style.pointerEvents = "none";
+        copy.style.margin = "0";
+        copy.style.left = `${el.offsetLeft}px`;
+        copy.style.top = `${el.offsetTop}px`;
+        copy.style.transform = cs.transform;
+        copy.style.transformOrigin = cs.transformOrigin;
         copy.textContent = el.value.slice(0, el.selectionEnd);
         const mark = document.createElement("span");
         mark.textContent = "\u200b";
         copy.appendChild(mark);
-        document.body.appendChild(copy);
-        const at = mark.offsetTop;
-        const tall = mark.offsetHeight || parseFloat(cs.lineHeight) || 0;
+        (el.parentElement ?? document.body).appendChild(copy);
+        const r = mark.getBoundingClientRect();
         copy.remove();
-        // The box is drawn scaled by the view: its own height against the
-        // height it is shown at.
-        const k = (box.bottom - box.top) / el.offsetHeight;
-        const y0 = box.top + at * k;
-        return [y0, y0 + tall * k] as const;
+        return [r.top + owed.y, r.bottom + owed.y] as const;
       })();
       const by = !fits
         ? caretLine === null
@@ -11554,14 +11602,8 @@ export function App() {
             ? room.left + margin - box.left
             : 0;
       if (by === 0 && bx === 0) return;
-      owed = { x: owed.x + bx, y: owed.y + by };
+      owedRef.current = { x: owed.x + bx, y: owed.y + by };
       setView((v) => ({ ...v, x: v.x + bx, y: v.y + by }));
-      // Drawn by two frames on: what is owed is in the box by then.
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          owed = { x: owed.x - bx, y: owed.y - by };
-        }),
-      );
     };
     const settle = () => requestAnimationFrame(keepInSight);
     window.visualViewport?.addEventListener("resize", settle);
@@ -12852,14 +12894,20 @@ export function App() {
    * selection follows the first one's state, so a mixed selection ends up
    * agreeing rather than each flipping past the others. The bottom layer
    * of a parent has nothing under it and is left alone. */
+  /** The picked layers Clip to layer below acts on (none at the bottom
+   * of its stack, which has nothing below to clip to), and the one whose
+   * state it turns: the layer picked first, as Lock and Hide go. The
+   * menu's row reads the same one, so it says what pressing it does —
+   * with the bottom layer picked first it read that layer, said Clip, and
+   * unclipped. */
+  const clipRows = () => {
+    const rows = layers.filter((l) => pickedSet.has(l.id) && l.index > 0);
+    return { rows, primary: rows.find((l) => l.id === selected) ?? rows[0] ?? null };
+  };
   const clipSelection = () => {
     if (!session || selectionSet.length === 0) return;
-    const rows = layers.filter(
-      (l) => pickedSet.has(l.id) && l.index > 0,
-    );
-    if (rows.length === 0) return;
-    // By the layer picked first, as Lock and Hide go, and as the row says.
-    const primary = rows.find((l) => l.id === selected) ?? rows[0];
+    const { rows, primary } = clipRows();
+    if (!primary) return;
     const clipped = !primary.clipped;
     const cmds = rows.map((l) => ({
       SetClipped: { id: l.id, clipped },
@@ -15298,6 +15346,11 @@ export function App() {
   const placed = useCallback(
     (id: number, was: [number, number]) => {
       if (!session) return;
+      // Into the frame it was put down over, as a pasted layer goes: a
+      // picture pasted from another program, dropped or placed over a
+      // frame stayed on the page above it, and the frame's export left
+      // it out. (Not one being opened, which has the page to itself.)
+      if (session.width === was[0] && session.height === was[1]) settleIntoFrames(session, [id as NodeId]);
       setSelected(id);
       setMultiSel([]);
       refresh(session);
@@ -16554,8 +16607,19 @@ export function App() {
     if (isTauri() || !session || tookGiven.current) return;
     tookGiven.current = true;
     takeShared()
-      .then(({ files, lost }) => {
-        if (files.length > 0) takeFilesRef.current(files);
+      .then(({ files, lost, ask }) => {
+        // A share is asked about before it is placed: one brought by the
+        // system's share sheet cannot be told from a form another site
+        // posted, which had its picture placed in the page unasked.
+        const named = files.map((f) => f.name).join(", ");
+        if (
+          files.length > 0 &&
+          (!ask ||
+            window.confirm(
+              `${files.length > 1 ? "These files were" : "This file was"} shared with Chitrakar: ${named}. Place ${files.length > 1 ? "them" : "it"}?`,
+            ))
+        )
+          takeFilesRef.current(files);
         if (lost.length > 0) {
           alert(
             `${lost.join(", ")} ${lost.length > 1 ? "were" : "was"} shared but could not be kept: this site's storage is full. Make room (Preferences, or close other tabs' work) and share again.`,
@@ -17198,7 +17262,7 @@ export function App() {
         item(
           "clip",
           "clip",
-          selectedLayer?.clipped ? "Unclip from layer below" : "Clip to layer below",
+          clipRows().primary?.clipped ? "Unclip from layer below" : "Clip to layer below",
           clipSelection,
           hint("clip"),
         ),
@@ -21960,8 +22024,14 @@ export function App() {
                   }
                   bins={histogram}
                   dpi={docDpi}
+                  frameSeen={selected !== null && selectedLayer?.kind === "artboard" ? frameSides(selected) : undefined}
                   onFrameSize={(w, h) => {
                     if (selected === null || !selectedKind || typeof selectedKind !== "object" || !("Artboard" in selectedKind)) return;
+                    // A size on the page, as W and H are: a frame scaled
+                    // twice made a Square post 2160 across.
+                    const [sx, sy] = frameSides(selected);
+                    w /= sx;
+                    h /= sy;
                     const { width: fw, height: fh } = selectedKind.Artboard;
                     const [dx, dy] = frameShift(selected, fw, fh, w, h);
                     resizeFrame(selected, w, h, dx, dy, false);
@@ -26217,6 +26287,10 @@ interface KindPropsProps {
   /** Give a frame a size, which is not a plain kind edit: what is inside
    * it moves by how each layer is pinned. */
   onFrameSize: (width: number, height: number) => void;
+  /** How much a frame is grown on the page along its two sides
+   * (`frameSides`): its Size row says, and its presets give, the size on
+   * the page, as W and H do. */
+  frameSeen?: [number, number];
   /** How the tones under this layer are spread, for the graphs that read
    * one. Null until the document has settled long enough to count them. */
   bins: Uint32Array | null;
@@ -26256,6 +26330,7 @@ function KindProps({
   bins,
   dpi,
   onFrameSize,
+  frameSeen = [1, 1],
   onEdit,
   onGestureEnd,
   cmyk,
@@ -27506,7 +27581,7 @@ function KindProps({
             aria-label="Frame size preset"
           >
             <option value="" disabled>
-              {Math.round(f.width)} × {Math.round(f.height)}
+              {Math.round(f.width * frameSeen[0])} × {Math.round(f.height * frameSeen[1])}
             </option>
             {sizes.map(([name, w, h], i) => (
               <option key={name} value={i}>

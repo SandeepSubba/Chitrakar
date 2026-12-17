@@ -58,6 +58,13 @@ async function share(req) {
   if (from && from !== "null" && from !== self.location.origin) {
     return Response.redirect(new URL("./", self.registration.scope).href, 303);
   }
+  // A share the browser itself brings says Origin "null", or nothing —
+  // and so does a form posted from another site's sandboxed frame, which
+  // went through and had its file placed. Neither can be told from the
+  // other here, so such a share is kept marked as unvouched, and the page
+  // asks before it places it (`takeShared`). Marked on the files, not in
+  // the address the page is opened at, which a page can write.
+  const vouched = from === self.location.origin;
   const form = await req.formData();
   // A file that cannot be kept — the site's storage full of drafts — is
   // named to the page rather than failing the share: the put threw, and
@@ -79,7 +86,9 @@ async function share(req) {
       if (!cache) throw new Error("no cache");
       await cache.put(
         new URL(`./shared/${share}-${i++}`, self.registration.scope).href,
-        new Response(f, { headers: { "Content-Type": f.type, "X-Name": encodeURIComponent(f.name) } }),
+        new Response(f, {
+          headers: { "Content-Type": f.type, "X-Name": encodeURIComponent(f.name), "X-Vouched": vouched ? "1" : "0" },
+        }),
       );
     } catch {
       lost.push(f.name);

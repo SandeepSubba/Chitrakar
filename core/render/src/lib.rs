@@ -5054,16 +5054,18 @@ fn render_child(
                         // By the band at its thinnest: a tapered stroke's
                         // thin end, judged by its full width, was sampled
                         // four a side and stepped over. And four only from
-                        // half a pixel: a band a third to a half thick was
-                        // quantised to a quarter or a half, and a squashed
-                        // line moved by a tenth shimmered in weight.
+                        // three quarters of a pixel: a band a third to three
+                        // quarters thick, rounded to two or three samples of
+                        // four, shimmered in weight as a squashed line moved
+                        // by a tenth (0.79 to 1.27 of its ink from half a
+                        // pixel, where the line was drawn four a side).
                         let least = stroke
                             .widths
                             .iter()
                             .copied()
                             .fold(1.0f32, f32::min)
                             .max(0.0);
-                        let fine_n = if stroke.width * least * thinnest >= 0.5 {
+                        let fine_n = if stroke.width * least * thinnest >= 0.75 {
                             4
                         } else {
                             8
@@ -8811,8 +8813,8 @@ struct StrokeGeom<'a> {
     /// between the corners and the middle the sampler first looks at.
     fine: bool,
     /// How many samples a side a fine hairline's pixel takes: eight for a
-    /// band under half a pixel thick at its thinnest, which four a side
-    /// can step over or round to a quarter; four for one thicker —
+    /// band under three quarters of a pixel thick at its thinnest, which
+    /// four a side can step over or round to a third; four for one thicker —
     /// sixty-four a pixel for those drew a squashed layer's thin lines
     /// four times slower.
     fine_n: u32,

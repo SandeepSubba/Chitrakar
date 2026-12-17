@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-sixth: round 105's marked right-to-left text
+     copied out of order in poppler, the caret off-screen after Ctrl+End
+     and in a turned block, F10 then Escape hiding a typed number, Group
+     letting go a layer clipped elsewhere, frame presets in the frame's
+     units, thin lines shimmering, Clip's row misread; shares from a
+     sandboxed frame placed unasked, pictures over a frame left out of
+     it; a picture's soft mask hardened by Delete, region masks closed to
+     the brush, inside-out regions copied as nothing, Ctrl+D in a box
+     reaching the browser, the Gradient tool's tap spoiling a fill.
      The hundred-and-fifth: round 104's CID faces drawn wrong in
      poppler and PDFium, pointed letters reversed in PDFium, tapered and
      quarter-squashed hairlines thinned, a wrapped paragraph's caret
@@ -13386,6 +13395,73 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixth audit (December 2026).** Its check of round
+  105: a marked cluster's text in reading order was turned round again
+  by poppler (pdftotext, Evince, Okular), which put a Hebrew letter's
+  points and Arabic's harakat before their letters — 13 pointed words
+  of 18 copied right before, 3 after (in the drawn order again; PDFium
+  turns it the other way, the limit); in the typing box a shift drawn
+  in the frame it was asked for was counted twice, so Ctrl+End in a
+  tall block left the caret thousands of pixels down and keys faster
+  than a frame threw the block off the page (owed until the view is
+  next laid out), and the caret was read down the box's height, off
+  screen in a block turned half round (measured under the box's own
+  matrix); F10 then Escape left a typed number put aside, the box
+  showing the old one until a later press laid it on (given back to
+  the box); a base grouped with a layer clipped to another base let
+  that layer go across the page (refused, as Merge refuses it); a
+  scaled frame's Size row and presets were in its own units while W
+  and H were the page's (the page's); a squashed line half to three
+  quarters of a pixel thick, sampled four a side, shimmered from 0.79
+  to 1.27 of its ink as it moved (eight a side below three quarters);
+  Clip to layer below with the bottom layer picked first read that
+  layer for its words and acted on another (both read the same one).
+  Limits: PDFium copies a pointed Hebrew or Arabic word with its marks
+  first; squashed thin lines draw about twice as slowly as round 104;
+  a tapered stroke in a layer squashed below a sixth loses its end; a
+  border turned and squashed below an eighth draws heavy.
+  Its editing pass, gradients and effects: a finger's tap with the
+  Gradient tool drifted a few pixels and laid a ramp that split the
+  shape's fill in two (the tool's drag held in the wobble as the knobs
+  are). Limits: a bevelled layer in a mirrored or half-turned group
+  exports to SVG dark in Chromium, whose lighting goes black under a
+  negative scale, and the bevel's light is read in the group's own
+  space; Round corners does not refit a gradient; a style's chip shows
+  its flat fill rather than its gradient; the radial focus snaps home
+  within a fiftieth of the box; a faded layer's outline keeps its
+  strength in every export but PSD; SVG leaves out a gradient map.
+  Its files pass, the clipboard, drops and shares: a page in a
+  sandboxed frame anywhere could post files to the share target, whose
+  Origin is then "null", and they were placed in the editor unasked
+  (a share the page's own origin did not make is asked about first); a
+  picture pasted from another program, dropped or placed over a frame
+  stayed on the page above it, and the frame's export left it out (it
+  goes into the frame, as a pasted layer does). Limits: Ctrl+V within
+  a few milliseconds of Ctrl+C pastes the clipboard before; a line or
+  paragraph separator in a text block is drawn as nothing; Copy style
+  says nothing across tabs; Copy as image takes the page under the
+  layer; cutting an original breaks its live copies; pictures land at
+  the page's middle, not where they were dropped; an empty SVG or
+  .chitra says so in plain words only; the launch handler's share is
+  untested.
+  Its interface pass, selections: hiding or copying a region of a layer
+  whose mask is a picture's (a subject's matte, a PSD's or SVG's layer
+  mask) traced the mask as an outline and made its whole soft rim a
+  hard staircase (combined as brushed strokes, the picture's mask kept
+  whole inside one); a mask made from a region, an adjustment laid on a
+  region, a graduated filter's or a PSD's could not be brushed — the
+  brush said the layer already had a mask of another kind (it becomes a
+  brushed mask showing just what it showed, one step); a region turned
+  inside out with the whole layer in its hole was copied as a layer
+  drawing nothing, and Cut and the Delete key made a step that hid
+  nothing, as did Delete with a region nowhere over the layer (both
+  refused, said); Ctrl+D and Ctrl+Shift+I typed in a selection box
+  reached the browser (they fire from a box, as the file chords do).
+  Limits: Reveal and Hide selection mask the first picked layer only;
+  shrinking an inside-out region pulls it in from the page's edge; a
+  lasso crossing itself leaves an even-odd hole; Clone or Heal wholly
+  outside the region adds an empty layer; a marquee begun adding is not
+  squared mid-drag; Fill selection off the page makes an off-page layer.
   **A hundred-and-fifth audit (December 2026).** Its check of round
   104: a CID-keyed CFF face named by CID drew right in pdf.js and wrong
   in poppler and PDFium, which most people read with (named by glyph id

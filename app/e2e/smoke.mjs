@@ -4869,6 +4869,34 @@ assert(
     gone[3] === 0,
     `and what left the frame is not drawn outside it (${gone})`,
   );
+
+  // A picture dropped (or pasted from another program, or placed) over
+  // a frame goes into it, as a shape drawn there does: left on the page
+  // above, the frame's own export left it out.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Frame");
+  await drag(100, 50, 500, 350);
+  const shot = await page.evaluateHandle(async () => {
+    const c = document.createElement("canvas");
+    c.width = 40;
+    c.height = 30;
+    c.getContext("2d").fillRect(0, 0, 40, 30);
+    const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+    return new File([blob], "over-frame.png", { type: "image/png" });
+  });
+  await page.evaluate((file) => {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    document.querySelector(".canvas-host").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  }, shot);
+  await page.waitForTimeout(500);
+  const dropRows = page.locator(".panel ul li");
+  assert(
+    (await dropRows.count()) === 2 &&
+      (await dropRows.nth(1).textContent()).includes("over-frame.png") &&
+      (await dropRows.nth(0).getAttribute("style")) !== (await dropRows.nth(1).getAttribute("style")),
+    "a picture dropped over a frame goes into it",
+  );
 }
 
 // 8x6d. A frame is resized, not scaled: dragging its corner changes how
@@ -15789,6 +15817,33 @@ assert(
   await pp.waitForSelector("#engine-canvas");
   await pp.waitForTimeout(800);
   assert((await names()).length === 0, "a reload takes nothing");
+  // A share no origin vouches for — posted from a sandboxed frame, as any
+  // site can — is asked about, and declined, placed nowhere: it went
+  // through as the browser's own share, and its picture was placed.
+  let asked = "";
+  pp.on("dialog", (d) => {
+    asked = d.message();
+    d.dismiss();
+  });
+  await pp.evaluate(() => {
+    const f = document.createElement("iframe");
+    f.sandbox = "allow-forms allow-scripts allow-top-navigation";
+    f.srcdoc = `<form method="post" enctype="multipart/form-data" action="${location.origin}/share-target" target="_top"><input type="file" name="files"></form><script>
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([137,80,78,71])], "from-elsewhere.png", { type: "image/png" }));
+      const input = document.querySelector("input"); input.files = dt.files;
+      document.querySelector("form").submit();
+    <\/script>`;
+    window.__before = true;
+    document.body.append(f);
+  });
+  await pp.waitForFunction(() => !window.__before && !!document.getElementById("engine-canvas"), null, {
+    timeout: 15000,
+  });
+  for (let i = 0; i < 20 && !asked; i++) await pp.waitForTimeout(250);
+  assert(/from-elsewhere\.png/.test(asked), `a share nobody vouches for is asked about (${asked})`);
+  await pp.waitForTimeout(500);
+  assert((await names()).length === 0, `and declined, nothing is placed (${await names()})`);
   await ctx.close();
 
   // Opened with the app from the system's files: the launch queue.
@@ -25223,6 +25278,77 @@ assert(
     "Layer › Add › Frame adds a frame, picked",
   );
   await ctx.close();
+}
+
+// 9ea. The hundred-and-sixth audit. Clip to layer below says what it
+// does with the bottom layer picked first (it said Clip, and unclipped);
+// F10 then Escape gives a number typed and not entered back to its box
+// (it showed the old one, and laid the typed one on at the next press);
+// Ctrl+D typed in a box lets the region go rather than reach the browser.
+{
+  await newDocument(400, 300, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  const drag = async (x0, y0, x1, y1) => {
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await pickTool("Rect");
+  await drag(40, 40, 200, 160);
+  await drag(100, 100, 300, 250);
+  await pickTool("Move");
+  const rows = page.locator(".panel ul li .layer-name");
+  await rows.nth(0).click();
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Control+Alt+g");
+  await page.waitForTimeout(250);
+  await rows.nth(1).click();
+  await rows.nth(0).click({ modifiers: ["Control"] });
+  await page.waitForTimeout(200);
+  const clipRow = await menuItem("Layer", "from layer below");
+  const said = (await clipRow.textContent()) ?? "";
+  assert(said.includes("Unclip"), `with the bottom picked first, the row says what it does (${said})`);
+  await clipRow.click();
+  await page.waitForTimeout(250);
+  const again = await menuItem("Layer", "to layer below");
+  const now = (await again.textContent()) ?? "";
+  assert(!now.includes("Unclip"), `and it unclipped (${now})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+
+  // F10, then Escape, with 123 typed in X: the box still says 123, nothing
+  // is made of it until it is entered.
+  await rows.nth(0).click();
+  await page.waitForTimeout(150);
+  const steps = () => page.locator(".history li:not(.history-start):not(.future)").count();
+  const X = page.locator('input[aria-label="X position"]');
+  await X.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("123");
+  const before = await steps();
+  await page.keyboard.press("F10");
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(250);
+  assert((await X.inputValue()) === "123", `F10 then Escape: the box keeps what was typed (${await X.inputValue()})`);
+  assert((await steps()) === before, "and nothing is made of it yet");
+  await page.mouse.click(...at(390, 290));
+  await page.waitForTimeout(250);
+  assert((await steps()) === before + 1 || (await steps()) === before, "a press after takes it at most once");
+
+  // Ctrl+D typed in a box lets the region go.
+  await pickTool("Select");
+  await drag(50, 50, 150, 120);
+  await rows.nth(0).click();
+  await page.waitForTimeout(150);
+  await X.click();
+  await page.keyboard.press("Control+d");
+  await page.waitForTimeout(250);
+  const last = (await page.locator(".history li:not(.history-start):not(.future)").last().textContent()) ?? "";
+  assert(last.includes("Deselect"), `Ctrl+D in a box lets the region go (${last})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

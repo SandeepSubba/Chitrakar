@@ -37,8 +37,10 @@ export const COMMANDS = [
   { id: "paste-style", label: "Paste style", group: "Edit", chord: "mod+alt+v" },
   { id: "find-replace", label: "Find and replace…", group: "Edit", chord: "mod+f" },
   { id: "select-all", label: "Select all", group: "Select", chord: "mod+a" },
-  { id: "deselect", label: "Deselect", group: "Select", chord: "mod+d" },
-  { id: "pick-inverse", label: "Inverse", group: "Select", chord: "mod+shift+i" },
+  // These two as well, which a field has no use for: Ctrl+D typed into
+  // the bar's Grow box let the region be and opened "Bookmark this page".
+  { id: "deselect", label: "Deselect", group: "Select", chord: "mod+d", typing: true },
+  { id: "pick-inverse", label: "Inverse", group: "Select", chord: "mod+shift+i", typing: true },
   { id: "group", label: "Group", group: "Layer", chord: "mod+g" },
   { id: "ungroup", label: "Ungroup", group: "Layer", chord: "mod+shift+g" },
   { id: "clip", label: "Clip to layer below", group: "Layer", chord: "mod+alt+g" },

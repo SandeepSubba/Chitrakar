@@ -80,9 +80,9 @@ const SHARED = "chitrakar-shared";
  * which no page can receive — keeps the files, and opens the page with
  * `?shared`; the page takes them from there, once, and the address goes
  * back to plain so a reload does not take them twice. */
-export async function takeShared(): Promise<{ files: File[]; lost: string[] }> {
+export async function takeShared(): Promise<{ files: File[]; lost: string[]; ask: boolean }> {
   const url = new URL(location.href);
-  if (!url.searchParams.has("shared")) return { files: [], lost: [] };
+  if (!url.searchParams.has("shared")) return { files: [], lost: [], ask: false };
   // What the worker could not keep, by name (the site's storage full).
   const lost = (url.searchParams.get("lost") ?? "").split("/").filter((n) => n.length > 0);
   // Which share this page is for (an older worker said only "1").
@@ -90,7 +90,10 @@ export async function takeShared(): Promise<{ files: File[]; lost: string[] }> {
   url.searchParams.delete("shared");
   url.searchParams.delete("lost");
   history.replaceState(null, "", url.href);
-  if (!("caches" in window) || !(await caches.has(SHARED))) return { files: [], lost };
+  if (!("caches" in window) || !(await caches.has(SHARED))) return { files: [], lost, ask: false };
+  // Whether any file came in a share not vouched for as this site's own
+  // (see sw.js): those are asked about before they are placed.
+  let ask = false;
   const cache = await caches.open(SHARED);
   const files: File[] = [];
   for (const req of await cache.keys()) {
@@ -109,11 +112,12 @@ export async function takeShared(): Promise<{ files: File[]; lost: string[] }> {
     if (got) {
       const name = decodeURIComponent(got.headers.get("X-Name") ?? "shared");
       const type = got.headers.get("Content-Type") ?? "";
+      if (got.headers.get("X-Vouched") !== "1") ask = true;
       files.push(new File([await got.blob()], name, { type }));
     }
     await cache.delete(req);
   }
-  return { files, lost };
+  return { files, lost, ask };
 }
 
 /** Files the system opened with the app — a document or a picture

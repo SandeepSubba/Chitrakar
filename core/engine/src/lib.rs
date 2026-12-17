@@ -2696,17 +2696,30 @@ impl Session {
                 "the lowest of those layers is clipped to the one under it and the others are not: group them with the layer it is clipped to, or unclip it first".into(),
             ));
         }
+        let base_of = |id: NodeId| -> Option<NodeId> {
+            let at = siblings.iter().position(|s| *s == id)?;
+            siblings[..at]
+                .iter()
+                .rev()
+                .find(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
+                .copied()
+        };
+        // A layer clipped to a base that is not going in with it: the base
+        // left behind, it was let go of inside the group and spilled across
+        // the page, unsaid. (Merge refuses the same pair.)
+        if !all_clipped
+            && ordered
+                .iter()
+                .zip(&clipped)
+                .any(|(id, c)| *c && base_of(*id).is_some_and(|b| !ordered.contains(&b)))
+        {
+            return Err(EngineError::BadCommand(
+                "one of those layers is clipped to a layer not being grouped with it: group it with the layer it is clipped to, or unclip it first".into(),
+            ));
+        }
         // All clipped, but to different layers (others between them): the
         // group can be clipped to one only, as Merge says.
         if all_clipped {
-            let base_of = |id: NodeId| -> Option<NodeId> {
-                let at = siblings.iter().position(|s| *s == id)?;
-                siblings[..at]
-                    .iter()
-                    .rev()
-                    .find(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
-                    .copied()
-            };
             let first = base_of(ordered[0]);
             if ordered.iter().any(|id| base_of(*id) != first) {
                 return Err(EngineError::BadCommand(
@@ -6562,13 +6575,54 @@ impl Session {
 
     /// Give a layer a mask a brush can work on, when it has not got one.
     ///
-    /// `false` when there is already a mask of another kind there: that
-    /// one was drawn or placed deliberately, and replacing it is not
-    /// this function's decision to make.
+    /// A mask of another kind — a region hidden or revealed, a graduated
+    /// filter's, a picture's matte — becomes a brushed one showing just
+    /// what it showed: one stroke over the whole page, confined to where
+    /// the old mask hides. Refused, the brush could not refine a region
+    /// made by Delete or an adjustment laid on a region, though brushing
+    /// first and hiding after worked. Always `true`.
     pub fn ensure_painted_mask(&mut self, id: NodeId) -> Result<bool, EngineError> {
         match self.doc.node(id)?.mask.as_ref().map(|m| &m.kind) {
             Some(chitrakar_doc::MaskKind::Painted { .. }) => Ok(true),
-            Some(_) => Ok(false),
+            Some(_) => {
+                self.unlocked(id)?;
+                let Some(mut hidden) = self.doc.node(id)?.mask.clone() else {
+                    return Ok(true);
+                };
+                hidden.invert = !hidden.invert;
+                let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+                // In the space the mask is laid in, as the old one was,
+                // and as far past every corner as the dodge layer's own.
+                let stroke = chitrakar_doc::PaintStroke {
+                    points: vec![[w * 0.5, h * 0.5]],
+                    radii: vec![(w * w + h * h).sqrt().max(1_000_000.0)],
+                    color: chitrakar_color::AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    softness: 0.0,
+                    erase: true,
+                    source: [0.0, 0.0],
+                    heal: false,
+                    clip: Some(Box::new(hidden)),
+                };
+                self.apply_labeled(
+                    Command::SetMask {
+                        id,
+                        mask: Some(Box::new(chitrakar_doc::Mask {
+                            kind: chitrakar_doc::MaskKind::Painted {
+                                strokes: vec![stroke],
+                            },
+                            invert: false,
+                            feather: 0.0,
+                        })),
+                    },
+                    Some("Mask made brushable".into()),
+                )?;
+                Ok(true)
+            }
             None => {
                 // A locked layer is not given a mask here any more than by
                 // `mask_from_selection`.
@@ -9886,6 +9940,14 @@ impl Session {
         } else {
             picked
         };
+        // Hiding a region that takes in none of the layer hid nothing,
+        // and still made a step and a mask.
+        if hide && !self.region_meets(id)? {
+            return Err(EngineError::BadCommand(format!(
+                "the region picked out is nowhere over \u{201c}{}\u{201d}, so there is nothing of it to hide",
+                self.doc.node(id)?.name
+            )));
+        }
         let mask =
             self.selection_mask_of(id, if hide { Holding::Hide } else { Holding::Show }, picked)?;
         self.apply_labeled(
@@ -9910,32 +9972,89 @@ impl Session {
         // A region nowhere over the layer leaves nothing of it to copy:
         // taken, Paste put down a layer that drew nothing, unsaid, and
         // Cut a step that hid nothing.
-        if let Some(region) = self.doc.selection().filter(|m| !m.invert) {
-            let rings = self.region_rings(region)?;
-            let mut b = chitrakar_render::Bounds::None;
-            for p in rings.iter().flatten() {
-                b = b.union(chitrakar_render::Bounds::Rect(p[0], p[1], p[0], p[1]));
-            }
-            let grow = region.feather.max(0.0) * 3.0;
-            let meets = match (b, chitrakar_render::node_visual_bounds(&self.doc, id)?) {
-                (
-                    chitrakar_render::Bounds::Rect(a0, b0, a1, b1),
-                    chitrakar_render::Bounds::Rect(c0, d0, c1, d1),
-                ) => a0 - grow < c1 && c0 < a1 + grow && b0 - grow < d1 && d0 < b1 + grow,
-                _ => true,
-            };
-            if !meets {
-                return Err(EngineError::BadCommand(format!(
-                    "the region picked out is nowhere over \u{201c}{}\u{201d}, so there is nothing of it to copy",
-                    self.doc.node(id)?.name
-                )));
-            }
+        if !self.region_meets(id)? {
+            return Err(EngineError::BadCommand(format!(
+                "the region picked out is nowhere over \u{201c}{}\u{201d}, so there is nothing of it to copy",
+                self.doc.node(id)?.name
+            )));
         }
         let mask = self.selection_mask(id, Holding::Inside)?;
         let mut root = self.clip_of(id)?;
         root.node.mask = Some(mask);
         self.to_clipboard_as(vec![root], true);
         Ok(())
+    }
+
+    /// Whether the region picked out of the page takes in any of a
+    /// layer, judged by its outline against the layer's box: one nowhere
+    /// over it, or turned inside out with the layer wholly in its hole,
+    /// leaves nothing of it to copy or hide. The inside-out case was not
+    /// judged: Copy pasted a layer that drew nothing, unsaid, and Cut
+    /// and the Delete key made a step that hid nothing.
+    fn region_meets(&self, id: NodeId) -> Result<bool, EngineError> {
+        let Some(region) = self.doc.selection() else {
+            return Ok(true);
+        };
+        // An outline that cannot be had is not judged: the copy or the
+        // hiding goes ahead as it did.
+        let Ok(rings) = self.region_rings(region) else {
+            return Ok(true);
+        };
+        let grow = region.feather.max(0.0) * 3.0;
+        let chitrakar_render::Bounds::Rect(c0, d0, c1, d1) =
+            chitrakar_render::node_visual_bounds(&self.doc, id)?
+        else {
+            return Ok(true);
+        };
+        let (c0, d0, c1, d1) = (c0 - grow, d0 - grow, c1 + grow, d1 + grow);
+        if !region.invert {
+            let mut b = chitrakar_render::Bounds::None;
+            for p in rings.iter().flatten() {
+                b = b.union(chitrakar_render::Bounds::Rect(p[0], p[1], p[0], p[1]));
+            }
+            return Ok(match b {
+                chitrakar_render::Bounds::Rect(a0, b0, a1, b1) => {
+                    a0 < c1 && c0 < a1 && b0 < d1 && d0 < b1
+                }
+                _ => true,
+            });
+        }
+        // Inside out (its outlines are the page's edge and the hole, as
+        // `region_rings` gives them): the layer escapes only if its box
+        // sits wholly in the hole — no corner of an outline inside the
+        // box, no edge crossing it, and the box's middle outside what the
+        // outlines pick.
+        let inside_box = |p: [f32; 2]| p[0] > c0 && p[0] < c1 && p[1] > d0 && p[1] < d1;
+        let cross = |p: [f32; 2], q: [f32; 2], r: [f32; 2], t: [f32; 2]| {
+            let side = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            };
+            let (s1, s2) = (side(p, q, r), side(p, q, t));
+            let (s3, s4) = (side(r, t, p), side(r, t, q));
+            s1 * s2 <= 0.0 && s3 * s4 <= 0.0
+        };
+        let corners = [[c0, d0], [c1, d0], [c1, d1], [c0, d1]];
+        let middle = [(c0 + c1) * 0.5, (d0 + d1) * 0.5];
+        let mut within = false;
+        for ring in rings.iter().filter(|r| r.len() >= 3) {
+            for (i, &p) in ring.iter().enumerate() {
+                let q = ring[(i + 1) % ring.len()];
+                if inside_box(p) {
+                    return Ok(true);
+                }
+                for k in 0..4 {
+                    if cross(p, q, corners[k], corners[(k + 1) % 4]) {
+                        return Ok(true);
+                    }
+                }
+                if (p[1] > middle[1]) != (q[1] > middle[1])
+                    && middle[0] < p[0] + (middle[1] - p[1]) / (q[1] - p[1]) * (q[0] - p[0])
+                {
+                    within = !within;
+                }
+            }
+        }
+        Ok(within)
     }
 
     /// The mask a layer would wear for the region picked out of the page,
@@ -10045,11 +10164,19 @@ impl Session {
             let graduated = |m: &chitrakar_doc::Mask| {
                 matches!(m.kind, chitrakar_doc::MaskKind::Gradient { .. })
             };
+            // And a picture's mask (a subject's matte, a PSD's or SVG's
+            // layer mask), whose soft rim an outline traced at half
+            // cover cannot keep: hiding a box far from the rim made the
+            // whole rim a hard staircase of pixels, unsaid.
+            let pictured =
+                |m: &chitrakar_doc::Mask| matches!(m.kind, chitrakar_doc::MaskKind::Raster { .. });
             if ((was.feather - selection.feather).abs() > 0.01
                 && !brushed(&selection)
                 && !brushed(&was))
                 || graduated(&was)
                 || graduated(&selection)
+                || pictured(&was)
+                || pictured(&selection)
             {
                 let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
                 let covering = |confine: chitrakar_doc::Mask| chitrakar_doc::PaintStroke {
@@ -22616,6 +22743,92 @@ mod tests {
             before.pixels,
             "and nothing moved"
         );
+        // A base picked with a layer clipped to another base: that layer
+        // would go in without its base and be let go of. Refused.
+        session.ungroup_node(g).unwrap();
+        let b2 = add_rect(&mut session, "b2", 10.0, 10.0);
+        let c3 = add_rect(&mut session, "c3", 30.0, 30.0);
+        session
+            .apply(Command::SetClipped {
+                id: c3,
+                clipped: true,
+            })
+            .unwrap();
+        let _ = b2;
+        let steps = session.history_labels().0.len();
+        assert!(session.group_nodes(&[base, c3], "g").is_err());
+        assert_eq!(
+            session.history_labels().0.len(),
+            steps,
+            "and nothing was done"
+        );
+        assert!(session.document().node(c3).unwrap().clipped);
+    }
+
+    /// A region turned inside out with the layer wholly in its hole takes
+    /// in none of it, as a region nowhere over it does: Copy, Cut and the
+    /// Delete key refuse it rather than paste or make a mask that draws
+    /// or hides nothing.
+    #[test]
+    fn a_region_holding_none_of_a_layer_is_refused() {
+        let mut session = Session::new(300, 300, ColorMode::Rgb);
+        let small = add_rect(&mut session, "small", 60.0, 50.0);
+        session
+            .apply(Command::SetTransform {
+                id: small,
+                transform: Transform::translation(150.0, 120.0),
+            })
+            .unwrap();
+        let region = |x: f32, y: f32, w: f32, h: f32, invert: bool| chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+                transform: Transform::translation(x, y),
+            },
+            invert,
+            feather: 0.0,
+        };
+        let pick = |s: &mut Session, m: chitrakar_doc::Mask| {
+            s.apply(Command::SetSelection {
+                selection: Some(Box::new(m)),
+            })
+            .unwrap();
+        };
+        let steps = |s: &Session| s.history_labels().0.len();
+        for (what, m, meets) in [
+            (
+                "the hole holds it",
+                region(100.0, 80.0, 200.0, 140.0, true),
+                false,
+            ),
+            (
+                "nowhere over it",
+                region(0.0, 0.0, 40.0, 40.0, false),
+                false,
+            ),
+            (
+                "the hole holds half",
+                region(100.0, 80.0, 80.0, 140.0, true),
+                true,
+            ),
+            ("over half", region(100.0, 80.0, 80.0, 140.0, false), true),
+        ] {
+            pick(&mut session, m);
+            let before = steps(&session);
+            assert_eq!(session.copy_region(small).is_ok(), meets, "copy, {what}");
+            assert_eq!(
+                session.mask_from_selection(small, true).is_ok(),
+                meets,
+                "hide, {what}"
+            );
+            if meets {
+                session.undo().unwrap();
+            }
+            assert_eq!(steps(&session), before, "{what}");
+        }
     }
 
     /// A layer dragged into a group the comp keeps somewhere else comes
@@ -44089,7 +44302,8 @@ mod save_probe {
             "and the brush puts the piece back"
         );
 
-        // A mask that was drawn or placed deliberately is not replaced.
+        // A mask of another kind becomes a brushed one that shows just
+        // what it showed, so a brush can go on refining it.
         let mut other = Session::new(120, 120, ColorMode::Rgb);
         let root = other.document().root();
         other
@@ -44113,7 +44327,125 @@ mod save_probe {
                 })),
             })
             .unwrap();
-        assert!(!other.ensure_painted_mask(g).unwrap());
+        let before = other.document().node(g).unwrap().mask.clone().unwrap();
+        assert!(other.ensure_painted_mask(g).unwrap());
+        let after = other.document().node(g).unwrap().mask.clone().unwrap();
+        assert!(matches!(
+            after.kind,
+            chitrakar_doc::MaskKind::Painted { .. }
+        ));
+        let plane = |m: &chitrakar_doc::Mask| {
+            chitrakar_render::mask_plane_over(
+                other.document(),
+                m,
+                chitrakar_doc::Transform::default(),
+                chitrakar_render::ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 120,
+                    y1: 120,
+                },
+                (120, 120),
+            )
+        };
+        let (was, now) = (plane(&before), plane(&after));
+        assert!(was.iter().any(|&c| c > 0.5) && was.iter().any(|&c| c < 0.5));
+        for (i, (a, b)) in was.iter().zip(&now).enumerate() {
+            assert!((a - b).abs() < 0.02, "at {i}: {a} then {b}");
+        }
+        other.undo().unwrap();
+        assert_eq!(
+            other.document().node(g).unwrap().mask.as_ref(),
+            Some(&before)
+        );
+    }
+
+    /// A box hidden on a layer whose mask is a picture's (a subject's
+    /// matte, a PSD's layer mask) leaves the picture's soft rim as it
+    /// was: traced as an outline, the whole rim became a hard staircase.
+    #[test]
+    fn hiding_a_box_keeps_a_picture_masks_soft_rim() {
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(chitrakar_doc::Node::group("g")),
+        })
+        .unwrap();
+        let g = s.document().children_of(root).unwrap()[0];
+        // White, grey and black, stretched sixty pixels across: soft.
+        let mut doc = s.document().clone();
+        let ramp = doc.add_resource(
+            3,
+            1,
+            vec![255, 255, 255, 255, 128, 128, 128, 255, 0, 0, 0, 255],
+        );
+        let mut s = Session::from_document(doc);
+        let matte = chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Raster {
+                resource_id: ramp,
+                width: 3,
+                height: 1,
+                transform: Transform {
+                    a: 20.0,
+                    d: 100.0,
+                    ..Default::default()
+                },
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        s.apply(Command::SetMask {
+            id: g,
+            mask: Some(Box::new(matte.clone())),
+        })
+        .unwrap();
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 10.0,
+                        height: 10.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(80.0, 80.0),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        s.mask_from_selection(g, true).unwrap();
+        let after = s.document().node(g).unwrap().mask.clone().unwrap();
+        let plane = |m: &chitrakar_doc::Mask| {
+            chitrakar_render::mask_plane_over(
+                s.document(),
+                m,
+                Transform::default(),
+                chitrakar_render::ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 100,
+                    y1: 100,
+                },
+                (100, 100),
+            )
+        };
+        let (was, now) = (plane(&matte), plane(&after));
+        // Hidden where the box was (wherever its corner is taken from).
+        let boxed = |x: usize, y: usize| (78..92).contains(&x) && (78..92).contains(&y);
+        assert!(now[85 * 100 + 85] < 0.02, "the box is hidden");
+        let soft = (0..100).filter(|&x| was[50 * 100 + x] > 0.1 && was[50 * 100 + x] < 0.9);
+        assert!(soft.count() > 10, "the matte is soft to begin with");
+        for y in 0..100 {
+            for x in 0..100 {
+                if !boxed(x, y) {
+                    let (a, b) = (was[y * 100 + x], now[y * 100 + x]);
+                    assert!((a - b).abs() < 0.02, "at ({x}, {y}): {a} then {b}");
+                }
+            }
+        }
     }
 
     /// A paint layer inside a moved group takes the brush where the
