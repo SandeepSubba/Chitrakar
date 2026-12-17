@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-eighth: round 107's soft regions left unjudged,
+     an inside-out region round a layer off the page, styles giving
+     thousands of effects, Mask below replacing and masking locked
+     layers, a right-to-left line's caret lost; Reveal selection
+     replacing a mask unasked; PDFs placed at the wrong size past
+     1200 dpi; a pinch drawing a level line or picking a grey, finger
+     taps leaving Straighten open, a pinch with a menu open drawing.
      The hundred-and-seventh: round 106's region check missing holes
      and pieces and refusing soft edges, the caret off the side of a
      quarter-turned block; the typing box's right-click acting on the
@@ -13403,6 +13410,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighth audit (December 2026).** Its check of round
+  107: a brushed or picture region was no longer judged at all, so Copy
+  and Delete over a layer it never reached went through as nothing
+  (judged by any cover over the layer's own box, on the page or off
+  it); a region turned inside out round a layer hanging off the page
+  had the page's edge for an edge over it (judged by what of the layer
+  is on the page); a kept style gave a layer thousands of effects, and
+  the page stalled on every edit (no step gives a layer or a style
+  more than 64, and a file's styles are held as its layers are); the
+  shape panel's Mask below replaced a mask and masked a locked layer
+  unasked (asked, and refused); a right-to-left line wider than the
+  canvas kept the caret off screen (the line laid out whole round the
+  caret's mark). Limits: text set below a line height of 1 draws past
+  the box regions are judged by; a refused undo stays on top.
+  Its editing pass, photo compositing: Reveal selection put the region
+  in place of a mask already worn — a dodge layer's brushing, an
+  eraser's hole — unasked (asked, unless the region is that layer's own
+  mask taken out and handed back). Limits: Only on over a faded layer's
+  outline or bevel changes its rim; a linked duplicate shares only the
+  content; merging one photo in a turned group resamples it; Stroke
+  selection on an inside-out region strokes the page's edges.
+  Its files pass, PDF both ways: a PDF placed into a page above 1200 dpi
+  or below 18, which the window cannot draw at, or taken down past a
+  hundred megapixels, landed at the size of its pixels, a half-inch
+  logo a quarter of an inch on a 2400-dpi page (sized to the page in
+  the same step). Limits: a page past the spec's size is refused in the
+  engine's words; a degenerate page box reads as no pages; Colour
+  overlay makes text a picture; a Type 3 glyph filled and stroked draws
+  in the stroke's colour; a header past the first kilobyte is not
+  found; a blank page is placed as a layer drawing nothing.
+  Its interface pass, touch and pen: a pinch begun while Straighten's
+  level line was drawn turned the page by the stub's slant, or measured
+  a later line from before the zoom (the line let go of with the
+  gesture); a pinch or two-finger tap with Pick a grey armed set the
+  white balance from the first finger (held back, as a fill's press
+  is); a two- or three-finger tap undid under Straighten or Feather and
+  left the window open over a preview gone (let go of first, as the
+  bar's Undo does); with a menu open a pinch drew with its second
+  finger and a two-finger tap acted as one (every finger of the hand
+  that closed it held back until it lifts). Limits: a hand resting
+  still after a pen that does not hover opens the canvas's menu; a
+  pinch with Move picks what the first finger lands on; Straighten's
+  panel covers the rail on a phone; turning a phone keeps the zoom;
+  latched keys act on chips; a chord is cut off on the phone's Keys
+  page.
   **A hundred-and-seventh audit (December 2026).** Its check of round
   106: a region with a hole in it, or of two pieces with the layer
   between them, was judged by its outlines' box and taken for over a

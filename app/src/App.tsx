@@ -1597,7 +1597,45 @@ function pressOnlyCloses(e: PointerEvent) {
   if (t?.closest?.(".canvas-host, .ruler")) {
     e.stopPropagation();
     e.preventDefault();
+    // And every finger that joins it before the hand lifts: only the
+    // first was held back, so a pinch with a menu open drew with the
+    // second finger, and a two-finger tap acted as a one-finger tap.
+    if (e.pointerType === "touch") holdFingersBack(e.pointerId);
   }
+}
+
+/** The fingers still down from a touch that put a menu away, each of
+ * whose companions is kept from the page until the hand has lifted. */
+const fingersClosing = new Set<number>();
+function holdFingersBack(first: number): void {
+  const fresh = fingersClosing.size === 0;
+  fingersClosing.add(first);
+  if (!fresh) return;
+  const down = (e: PointerEvent) => {
+    if (e.pointerType !== "touch") return;
+    fingersClosing.add(e.pointerId);
+    if ((e.target as Element | null)?.closest?.(".canvas-host, .ruler")) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  };
+  const done = () => {
+    fingersClosing.clear();
+    window.clearTimeout(lost);
+    window.removeEventListener("pointerdown", down, true);
+    window.removeEventListener("pointerup", up, true);
+    window.removeEventListener("pointercancel", up, true);
+  };
+  const up = (e: PointerEvent) => {
+    if (e.pointerType !== "touch") return;
+    fingersClosing.delete(e.pointerId);
+    if (fingersClosing.size === 0) done();
+  };
+  // A lift the page never heard does not keep the fingers off it.
+  const lost = window.setTimeout(done, 8000);
+  window.addEventListener("pointerdown", down, true);
+  window.addEventListener("pointerup", up, true);
+  window.addEventListener("pointercancel", up, true);
 }
 
 /** Files that arrive while a window is up — "Open with", a share, the
@@ -5149,10 +5187,14 @@ export function App() {
    * mask is moved and resized on canvas but not reshaped there, and
    * this is what reshaping one is — take it out, add to it, soften it,
    * grow it, hand it back. */
+  /** The mask last taken out into a region, and that region as it was:
+   * Reveal selection hands it back without asking (`maskFromSelection`). */
+  const maskTakenOut = useRef<{ id: NodeId; region: string } | null>(null);
   const pickLayerMask = () => {
     if (!session || selected === null) return;
     try {
       session.pick_layer_mask(selected, "replace");
+      maskTakenOut.current = { id: selected, region: session.selection_json() };
       refresh(session);
     } catch (err) {
       alert(`Select: ${said(err)}`);
@@ -5163,6 +5205,18 @@ export function App() {
    * the layer is simply held to the part of it that was picked. */
   const maskFromSelection = (hide: boolean) => {
     if (!session || selected === null) return;
+    // Reveal puts the region in place of a mask already worn — the way a
+    // mask taken out with Select › Layer's mask goes back. Any other
+    // region is asked about first: a dodge layer's brushing was thrown
+    // away, and the rubbed-out hole of an eraser came back, unsaid.
+    const taken = maskTakenOut.current;
+    if (
+      !hide &&
+      selectedMask !== null &&
+      !(taken && taken.id === selected && taken.region === session.selection_json()) &&
+      !window.confirm(`${selectedLayer?.name ?? "The layer"} already wears a mask. Replace it with the selection?`)
+    )
+      return;
     try {
       session.mask_from_selection(selected, hide);
       refresh(session);
@@ -7219,6 +7273,12 @@ export function App() {
     marqueeRef.current = null;
     setMarquee(null);
     paintingRef.current = null;
+    // Nor Straighten's level line, begun by the first finger of a pinch:
+    // kept in the screen's terms, it turned the page by the stub's slant
+    // when that finger lifted, or measured a line drawn after the zoom
+    // from where the pinch began. Straighten still waits for a line.
+    levelRef.current = null;
+    setLevelLine(null);
     // Not the Pen's anchors: a pinch, a long press or a palm lets go of
     // what the fingers were doing, not of a path half put down.
   };
@@ -7418,13 +7478,21 @@ export function App() {
       // And a number typed in a box and not entered is dropped first, and
       // is all that is undone, as Ctrl+Z and the bar's Undo drop it: the
       // tap undid the step before and left the 12 to be laid on after.
+      // A window held open on a preview — Straighten, Feather — is let
+      // go of first, as the bar's Undo lets it go: left open, it said 10°
+      // over a page the undo had taken the preview from, and its button
+      // then did nothing.
       if (tapped === 2) {
         if (inlineText) stepInline(true);
-        else if (!dropUnsettled(document.activeElement)) undo();
+        else if (!dropUnsettled(document.activeElement)) {
+          letHeldGo();
+          undo();
+        }
       } else if (tapped === 3) {
         if (inlineText) stepInline(false);
         else {
           dropUnsettled(document.activeElement);
+          letHeldGo();
           redo();
         }
       }
@@ -8158,7 +8226,9 @@ export function App() {
       e.pointerType === "touch" &&
       !replaying.current &&
       touchesRef.current.size === 1 &&
-      ACTS_ON_PRESS.includes(tool)
+      // And a grey asked for, which a press answers: the first finger of
+      // a pinch, or of a two-finger tap, set the white balance.
+      (ACTS_ON_PRESS.includes(tool) || pickingNeutral)
     ) {
       dropHeldPress();
       heldPress.current = { e, timer: window.setTimeout(releaseHeldPress, TOUCH_SETTLE_MS) };
@@ -11582,6 +11652,11 @@ export function App() {
         const mark = document.createElement("span");
         mark.textContent = "\u200b";
         copy.appendChild(mark);
+        // And the rest after it, so the line is laid out whole as the box
+        // lays it: cut at the caret, a right-to-left line set its start at
+        // the left, and the caret was measured there wherever it stood.
+        const caretAt = el.selectionDirection === "backward" ? el.selectionStart : el.selectionEnd;
+        copy.appendChild(document.createTextNode(el.value.slice(caretAt)));
         (el.parentElement ?? document.body).appendChild(copy);
         const r = mark.getBoundingClientRect();
         copy.remove();
@@ -14466,6 +14541,13 @@ export function App() {
       alert("Masking needs a layer underneath the shape.");
       return;
     }
+    // As the mask rows go (`maskLocked`, `addMask`): Mask below put the
+    // shape over a locked layer's mask, and over one already worn, unsaid.
+    if (heldByLock(below.id)) {
+      alert(`${below.name} ${below.locked ? "is locked" : "is in a locked group"}, so its mask is left as it is.`);
+      return;
+    }
+    if (below.has_mask && !window.confirm(`${below.name} already wears a mask. Replace it with the shape?`)) return;
     // Named for what it did: "Multiple edits" said nothing.
     const masked: Command = {
       Batch: [
@@ -16175,7 +16257,35 @@ export function App() {
       await nextPaint();
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
-      placed(session.place_rgba(drawn.width, drawn.height, drawn.rgba, label), was);
+      const id = session.place_rgba(drawn.width, drawn.height, drawn.rgba, label) as number;
+      {
+        // Placed into a page of another resolution than the page was
+        // drawn at — the window draws from 18 to 1200 dpi, and a document
+        // can be 1 to 2400 — it is sized to the page, in the same step: a
+        // half-inch logo came in a quarter of an inch on a 2400-dpi page,
+        // unsaid. (Not where it opens the page, which takes its size.)
+        const pastNow = (JSON.parse(session.history_json()) as { past?: string[] }).past ?? [];
+        const opensIt = ask.opening || (pastNow.length === 1 && pastNow[0] === `Open ${label}`);
+        const pageWide = ask.sizes[page]?.[0] ?? 0;
+        const drawnDpi = pageWide > 0 ? (drawn.width * 72) / pageWide : dpi;
+        const k = docDpi / drawnDpi;
+        if (!opensIt && Number.isFinite(k) && k > 0 && Math.abs(k - 1) > 1e-3) {
+          const t = toTransform(session.transform_of(id));
+          const [cx, cy] = [drawn.width / 2, drawn.height / 2];
+          const [mx, my] = [t.a * cx + t.c * cy + t.e, t.b * cx + t.d * cy + t.f];
+          const sized = {
+            a: t.a * k,
+            b: t.b * k,
+            c: t.c * k,
+            d: t.d * k,
+            e: mx - k * (t.a * cx + t.c * cy),
+            f: my - k * (t.b * cx + t.d * cy),
+          };
+          session.apply(JSON.stringify({ SetTransform: { id, transform: sized } }));
+          session.merge_last();
+        }
+      }
+      placed(id, was);
       // What its fonts left out, said as any file's import says it.
       const fontNotes = missingFontNotes(drawn.missing);
       setImportNotes(fontNotes.length > 0 ? { name: label, notes: fontNotes } : null);

@@ -10033,18 +10033,6 @@ impl Session {
         let Some(region) = self.doc.selection() else {
             return Ok(true);
         };
-        // Only a shape is judged. A brushed region or a picture's is soft
-        // past the line it is traced at, half its own most: a layer just
-        // beyond that line was said to be "nowhere" under a region whose
-        // soft edge was over it, and would have been hidden.
-        if !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) {
-            return Ok(true);
-        }
-        // An outline that cannot be had is not judged: the copy or the
-        // hiding goes ahead as it did.
-        let Ok(rings) = self.region_rings(region) else {
-            return Ok(true);
-        };
         let grow = region.feather.max(0.0) * 3.0;
         let chitrakar_render::Bounds::Rect(c0, d0, c1, d1) =
             chitrakar_render::node_visual_bounds(&self.doc, id)?
@@ -10052,6 +10040,64 @@ impl Session {
             return Ok(true);
         };
         let (c0, d0, c1, d1) = (c0 - grow, d0 - grow, c1 + grow, d1 + grow);
+        // A brushed region or a picture's is judged by any cover at all
+        // over the layer's box on the page: by the line it is traced at,
+        // half its own most, a layer under its soft edge was "nowhere"
+        // under it; not judged, one nowhere near was copied as nothing.
+        // Read at most a million samples' worth, coarser over a big box.
+        if !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) {
+            // Over the box itself, on the page or off it, as a surface of
+            // its own: held to the page, a layer wholly off it was not
+            // judged.
+            let (bw, bh) = (c1 - c0, d1 - d0);
+            if !(bw > 0.0 && bh > 0.0) {
+                return Ok(true);
+            }
+            let k = ((bw * bh) / 1.0e6).sqrt().max(1.0);
+            let size = (
+                (bw / k).ceil().max(1.0) as u32,
+                (bh / k).ceil().max(1.0) as u32,
+            );
+            let clip = chitrakar_render::ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: size.0,
+                y1: size.1,
+            };
+            let cover = chitrakar_render::mask_plane_over(
+                &self.doc,
+                region,
+                Transform {
+                    a: 1.0 / k,
+                    d: 1.0 / k,
+                    e: -c0 / k,
+                    f: -d0 / k,
+                    ..Default::default()
+                },
+                clip,
+                size,
+            );
+            return Ok(cover.iter().any(|c| *c > 0.5 / 255.0));
+        }
+        // An outline that cannot be had is not judged: the copy or the
+        // hiding goes ahead as it did.
+        let Ok(rings) = self.region_rings(region) else {
+            return Ok(true);
+        };
+        // Inside out, a layer hanging off the page is judged by what of it
+        // is on the page: the page's own edge, one of the outlines, crossed
+        // its box, and one wholly in the hole was taken for over it.
+        let (c0, d0, c1, d1) = if region.invert {
+            let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+            let e = 1e-3;
+            let b = (c0.max(e), d0.max(e), c1.min(w - e), d1.min(h - e));
+            if !(b.0 < b.2 && b.1 < b.3) {
+                return Ok(true);
+            }
+            b
+        } else {
+            (c0, d0, c1, d1)
+        };
         // Nowhere near the box, by the outlines' own box, is nowhere.
         let mut b = chitrakar_render::Bounds::None;
         for p in rings.iter().flatten() {
@@ -22934,6 +22980,35 @@ mod tests {
                 "hide, {what}"
             );
             assert_eq!(steps(&session), before, "{what}");
+        }
+        // Inside out round a layer hanging off the page: the page's own
+        // edge is not an edge over it.
+        session
+            .apply(Command::SetTransform {
+                id: small,
+                transform: Transform::translation(-20.0, 100.0),
+            })
+            .unwrap();
+        pick(&mut session, region(-50.0, 80.0, 120.0, 90.0, true));
+        assert!(
+            session.copy_region(small).is_err(),
+            "off the page in the hole"
+        );
+        pick(&mut session, region(-50.0, 80.0, 60.0, 90.0, true));
+        assert!(session.copy_region(small).is_ok(), "half out of the hole");
+        // A picture's region (a subject's matte) is judged by any cover
+        // over the layer: none far off, some where it reaches over it.
+        for (x0, meets) in [(200u32, false), (30, true)] {
+            let mut grey = vec![0u8; 300 * 300];
+            for y in 100..150 {
+                for x in x0..x0 + 40 {
+                    grey[y * 300 + x as usize] = 255;
+                }
+            }
+            session
+                .pick_matte(&grey, 300, 300, None, 2.0, "replace")
+                .unwrap();
+            assert_eq!(session.copy_region(small).is_ok(), meets, "a matte at {x0}");
         }
     }
 

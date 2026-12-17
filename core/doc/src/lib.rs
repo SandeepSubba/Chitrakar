@@ -148,6 +148,8 @@ pub enum DocError {
     PageHasNoPlace,
     #[error("the live copies would draw more layers than the editor can draw at once")]
     TooMuchToDraw,
+    #[error("a layer wears at most {} effects", Effect::MOST_ON_A_LAYER)]
+    TooManyEffects,
 }
 
 /// How large a page may be. The renderer's surface is sixteen bytes a
@@ -1188,14 +1190,16 @@ impl Document {
         held
     }
 
-    /// Effects past [`Effect::MOST_ON_A_LAYER`] on any layer let go of,
+    /// Effects past [`Effect::MOST_ON_A_LAYER`] on any layer or kept style
+    /// (a style gave a layer thousands as it was applied) let go of,
     /// the first of them kept; how many. Not a step.
     pub fn hold_effect_counts(&mut self) -> usize {
         let mut gone = 0;
-        for node in self.nodes.values_mut() {
-            if node.effects.len() > Effect::MOST_ON_A_LAYER {
-                gone += node.effects.len() - Effect::MOST_ON_A_LAYER;
-                node.effects.truncate(Effect::MOST_ON_A_LAYER);
+        let looks = self.styles.iter_mut().map(|k| &mut k.look.effects);
+        for effects in self.nodes.values_mut().map(|n| &mut n.effects).chain(looks) {
+            if effects.len() > Effect::MOST_ON_A_LAYER {
+                gone += effects.len() - Effect::MOST_ON_A_LAYER;
+                effects.truncate(Effect::MOST_ON_A_LAYER);
             }
         }
         gone
@@ -2566,6 +2570,12 @@ impl Document {
                 Ok(Command::SetComps { comps: prev })
             }
             Command::SetStyles { styles } => {
+                if styles
+                    .iter()
+                    .any(|k| k.look.effects.len() > Effect::MOST_ON_A_LAYER)
+                {
+                    return Err(DocError::TooManyEffects);
+                }
                 let prev = std::mem::replace(&mut self.styles, styles);
                 Ok(Command::SetStyles { styles: prev })
             }
@@ -2589,6 +2599,11 @@ impl Document {
                 Ok(Command::SetSelection { selection: prev })
             }
             Command::SetEffects { id, effects } => {
+                // As many as a file is held to on opening, and no more: a
+                // kept style or a pasted look gave one layer thousands.
+                if effects.len() > Effect::MOST_ON_A_LAYER {
+                    return Err(DocError::TooManyEffects);
+                }
                 let node = self.nodes.get_mut(&id).ok_or(DocError::UnknownNode(id))?;
                 let prev = std::mem::replace(&mut node.effects, effects);
                 Ok(Command::SetEffects { id, effects: prev })
@@ -4555,10 +4570,23 @@ mod tests {
             opacity: 0.5,
             spread: 0.0,
         };
-        doc.nodes.get_mut(&id).unwrap().effects = vec![one; Effect::MOST_ON_A_LAYER + 7];
+        doc.nodes.get_mut(&id).unwrap().effects = vec![one.clone(); Effect::MOST_ON_A_LAYER + 7];
         assert_eq!(doc.hold_effect_counts(), 7);
         assert_eq!(doc.node(id).unwrap().effects.len(), Effect::MOST_ON_A_LAYER);
         assert_eq!(doc.hold_effect_counts(), 0);
+        // And no more are given by a step, nor kept in a style.
+        assert!(doc
+            .apply(Command::SetEffects {
+                id,
+                effects: vec![one.clone(); Effect::MOST_ON_A_LAYER + 1],
+            })
+            .is_err());
+        assert!(doc
+            .apply(Command::SetEffects {
+                id,
+                effects: vec![one; Effect::MOST_ON_A_LAYER],
+            })
+            .is_ok());
     }
 
     #[test]
