@@ -5051,7 +5051,19 @@ fn render_child(
                             let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
                             ((squared - root) / 2.0).max(1e-12).sqrt()
                         };
-                        let fine_n = if stroke.width * thinnest >= 0.35 {
+                        // By the band at its thinnest: a tapered stroke's
+                        // thin end, judged by its full width, was sampled
+                        // four a side and stepped over. And four only from
+                        // half a pixel: a band a third to a half thick was
+                        // quantised to a quarter or a half, and a squashed
+                        // line moved by a tenth shimmered in weight.
+                        let least = stroke
+                            .widths
+                            .iter()
+                            .copied()
+                            .fold(1.0f32, f32::min)
+                            .max(0.0);
+                        let fine_n = if stroke.width * least * thinnest >= 0.5 {
                             4
                         } else {
                             8
@@ -8799,9 +8811,10 @@ struct StrokeGeom<'a> {
     /// between the corners and the middle the sampler first looks at.
     fine: bool,
     /// How many samples a side a fine hairline's pixel takes: eight for a
-    /// band under a third of a pixel thick, which four a side can step
-    /// over; four for one thicker, which they cannot — sixty-four a pixel
-    /// for those drew a squashed layer's thin lines four times slower.
+    /// band under half a pixel thick at its thinnest, which four a side
+    /// can step over or round to a quarter; four for one thicker —
+    /// sixty-four a pixel for those drew a squashed layer's thin lines
+    /// four times slower.
     fine_n: u32,
     /// Which side of the outline the band lies on, resolved once.
     align: StrokeAlign,
@@ -9342,7 +9355,14 @@ fn hairline(
     stroke: &chitrakar_doc::Stroke,
     t: Transform,
 ) -> Option<(chitrakar_doc::Stroke, f32, bool)> {
-    if matches!(shape, VectorShape::Rect { .. }) && stroke.dash.iter().all(|d| *d <= 0.0) {
+    // A plain rect's band is worked out exactly — but only upright: a rect
+    // turned or skewed was left out too, and a thin border seen small lost
+    // most of its ink in broken dashes.
+    if matches!(shape, VectorShape::Rect { .. })
+        && stroke.dash.iter().all(|d| *d <= 0.0)
+        && t.b == 0.0
+        && t.c == 0.0
+    {
         return None;
     }
     // Only a stroke thin every way it runs: one drawn thin across a

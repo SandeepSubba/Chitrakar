@@ -112,9 +112,21 @@ pub const MOST_BLEED_MM: f32 = 25.0;
 /// leaves the mask where it was: a duplicate landed twelve pixels along
 /// wearing the original's mask, showing the wrong part of itself. Every
 /// kind of mask, not only a brushed one.
-fn nudge_mask(node: &mut Node) {
+fn nudge_mask(node: &mut Node, by: (f32, f32)) {
     if let Some(mask) = &mut node.mask {
-        *mask = mask.carried_through(Transform::translation(DUPLICATE_OFFSET, DUPLICATE_OFFSET));
+        *mask = mask.carried_through(Transform::translation(by.0, by.1));
+    }
+}
+
+/// The copy's nudge on the page, in the units of the space `id` sits in:
+/// added as it stood, a copy in a group turned half round went up and to
+/// the left, and in one shrunk to a fifth moved two pixels, all but
+/// hidden behind the original.
+fn nudge_in(doc: &chitrakar_doc::Document, id: NodeId) -> (f32, f32) {
+    let k = DUPLICATE_OFFSET;
+    match chitrakar_render::ancestor_space(doc, id).inverted() {
+        Some(back) => (back.a * k + back.c * k, back.b * k + back.d * k),
+        None => (k, k),
     }
 }
 
@@ -2628,7 +2640,7 @@ impl Session {
             .ok_or_else(|| EngineError::BadCommand("cannot group the root".into()))?;
         // All members must share the parent; order them bottom-to-top.
         let siblings = self.doc.children_of(parent)?;
-        let mut ordered: Vec<NodeId> = siblings
+        let ordered: Vec<NodeId> = siblings
             .iter()
             .copied()
             .filter(|s| ids.contains(s))
@@ -2638,6 +2650,32 @@ impl Session {
                 "grouped layers must share a parent".into(),
             ));
         }
+        // A picked base takes the layers clipped to it into the group with
+        // it, as they sit on it: left behind, the base gone from under them,
+        // they were let go of in the same step and spilled across the page
+        // with nothing said. (Merge refuses the same; a group can hold
+        // them.)
+        let mut with_runs: Vec<NodeId> = Vec::new();
+        for (at, s) in siblings.iter().enumerate() {
+            if !ordered.contains(s) {
+                continue;
+            }
+            with_runs.push(*s);
+            if self.doc.node(*s).is_ok_and(|n| n.clipped) {
+                continue;
+            }
+            for above in &siblings[at + 1..] {
+                if !self.doc.node(*above).is_ok_and(|n| n.clipped) {
+                    break;
+                }
+                if !ordered.contains(above) && !with_runs.contains(above) {
+                    with_runs.push(*above);
+                }
+            }
+        }
+        with_runs.sort_by_key(|id| siblings.iter().position(|s| s == id));
+        with_runs.dedup();
+        let mut ordered = with_runs;
         let top_index = siblings
             .iter()
             .position(|s| *s == *ordered.last().unwrap())
@@ -8073,9 +8111,10 @@ impl Session {
             // Nudge the copy so it is visible rather than hiding exactly
             // behind the original. A copy that is about to be dragged
             // wants none: it starts where the pointer took hold of it.
-            node.transform.e += DUPLICATE_OFFSET;
-            node.transform.f += DUPLICATE_OFFSET;
-            nudge_mask(&mut node);
+            let by = nudge_in(&self.doc, src);
+            node.transform.e += by.0;
+            node.transform.f += by.1;
+            nudge_mask(&mut node, by);
         }
         let new_id = NodeId(*next);
         *next += 1;
@@ -8561,7 +8600,7 @@ impl Session {
         if offset {
             node.transform.e += DUPLICATE_OFFSET;
             node.transform.f += DUPLICATE_OFFSET;
-            nudge_mask(&mut node);
+            nudge_mask(&mut node, (DUPLICATE_OFFSET, DUPLICATE_OFFSET));
         }
         // A copy of a layer that travelled with it points at the layer
         // that arrived, not the one left behind: duplicating a group
@@ -22491,6 +22530,44 @@ mod tests {
         assert_eq!(session.document().node(picture).unwrap().pinned, end);
     }
 
+    /// A duplicate lands twelve right and twelve down on the page, in a
+    /// group turned half round or shrunk as on the page itself: added in
+    /// the group's units, it went up and left in the one, and two pixels
+    /// in the other, all but hidden behind the original.
+    #[test]
+    fn a_duplicate_is_nudged_on_the_page() {
+        for group in [
+            Transform {
+                a: -1.0,
+                d: -1.0,
+                ..Transform::translation(200.0, 150.0)
+            },
+            Transform {
+                a: 0.2,
+                d: 0.2,
+                ..Transform::default()
+            },
+        ] {
+            let mut session = Session::new(300, 200, ColorMode::Rgb);
+            let x = add_rect(&mut session, "x", 20.0, 20.0);
+            let g = session.group_nodes(&[x], "g").unwrap();
+            session
+                .apply(Command::SetTransform {
+                    id: g,
+                    transform: group,
+                })
+                .unwrap();
+            let before = session.bounds_of(x).unwrap();
+            let made = session.duplicate_nodes(&[x], true).unwrap();
+            let after = session.bounds_of(made[0]).unwrap();
+            assert!(
+                (after[0] - before[0] - 12.0).abs() < 1e-3
+                    && (after[1] - before[1] - 12.0).abs() < 1e-3,
+                "{group:?}: {before:?} to {after:?}"
+            );
+        }
+    }
+
     /// A clipped layer grouped keeps its clip, through the group: left
     /// clipped inside it, it was clipped to nothing and spilled over the
     /// page. Ungrouped, it is clipped again; and a mixed run with a
@@ -22523,7 +22600,22 @@ mod tests {
         let free = add_rect(&mut session, "free", 10.0, 10.0);
         assert!(session.group_nodes(&[top, free], "g").is_err());
         assert!(session.merge_layers(&[top, free]).is_err());
-        let _ = base;
+        // The base and the layer above its run grouped: the run goes in
+        // with its base, still clipped to it. Left behind, it was let go
+        // of and spilled across the page.
+        let before = session.render().unwrap();
+        let g = session.group_nodes(&[base, free], "g").unwrap();
+        assert_eq!(
+            session.document().parent_of(top),
+            Some(g),
+            "the run went in"
+        );
+        assert!(session.document().node(top).unwrap().clipped);
+        assert_eq!(
+            session.render().unwrap().pixels,
+            before.pixels,
+            "and nothing moved"
+        );
     }
 
     /// A layer dragged into a group the comp keeps somewhere else comes

@@ -809,11 +809,32 @@ async function claimDraftSlot(): Promise<number> {
         })
         .catch(() => resolve(false));
     });
+  // The slot this tab held before a reload, which the tab keeps (as it
+  // keeps its session's storage), asked for first and a moment longer:
+  // reloaded, a tab that had slot 1 took slot 0 at once, and offered
+  // the work of a tab closed before it as "your last session", ahead of
+  // its own. A tab new to the session asks for slot 0 first, as ever.
+  const KEPT = "chitrakar:draftSlot";
+  let first = 0;
+  try {
+    const was = Number(sessionStorage.getItem(KEPT));
+    if (Number.isInteger(was) && was >= 0 && was < DRAFT_SLOTS) first = was;
+  } catch {
+    // No session storage: slot 0 first.
+  }
+  const keep = (n: number) => {
+    try {
+      sessionStorage.setItem(KEPT, String(n));
+    } catch {
+      // Not kept: a reload asks for slot 0 first.
+    }
+    return n;
+  };
   for (let tries = 0; tries < 6; tries++) {
-    if (await take(0)) return 0;
+    if (await take(first)) return keep(first);
     await new Promise((r) => setTimeout(r, 200));
   }
-  for (let n = 1; n < DRAFT_SLOTS; n++) if (await take(n)) return n;
+  for (let n = 0; n < DRAFT_SLOTS; n++) if (n !== first && (await take(n))) return keep(n);
   // Every slot held by a tab still open: this one keeps no draft rather
   // than share slot 0 with a live tab, whose work it was then offered as
   // "your last session", and whose draft its Discard deleted.
@@ -1637,7 +1658,8 @@ function putTypingAside(): void {
       "pointerup",
       () =>
         setTimeout(() => {
-          if (menuTyped === kept && !document.querySelector('[role="menu"]')) takeTypingPutAside();
+          // The phone's drawer is a menu held open too.
+          if (menuTyped === kept && !document.querySelector('[role="menu"], .menu-sheet')) takeTypingPutAside();
         }, 0),
       { once: true, capture: true },
     );
@@ -1654,7 +1676,8 @@ function putTypingAside(): void {
       "pointerup",
       () =>
         setTimeout(() => {
-          if (menuTyped === kept && !document.querySelector('[role="menu"]')) takeTypingPutAside();
+          // The phone's drawer is a menu held open too.
+          if (menuTyped === kept && !document.querySelector('[role="menu"], .menu-sheet')) takeTypingPutAside();
         }, 0),
       { once: true, capture: true },
     );
@@ -4996,6 +5019,11 @@ export function App() {
   const cancelStraighten = () => {
     setStraightenOpen(false);
     setLevelling(false);
+    // And the level line being drawn, if one is: left, its release turned
+    // and cropped the page after the window was gone, with no step, and
+    // Save wrote it down.
+    levelRef.current = null;
+    setLevelLine(null);
     previewStraighten(0);
   };
   // Straighten and Feather stand open beside the editor with their
@@ -5751,6 +5779,10 @@ export function App() {
       if (!bar) return;
       e.preventDefault();
       e.stopPropagation();
+      // What is typed and not entered is put aside as a press on the bar
+      // puts it, not made a step by the focus leaving: it turned the layer
+      // by an angle never entered, which Edit › Undo then took back.
+      putTypingAside();
       bar.focus();
     };
     window.addEventListener("keydown", onF10, true);
@@ -9670,8 +9702,13 @@ export function App() {
         if (off > 90) off -= 180;
         if (off > 45) off -= 90;
         if (off < -45) off += 90;
-        setStraightenBy(-off);
-        previewStraighten(-off);
+        // The line is drawn on the page as it is already turned, so it
+        // says how far off that is: taken as the whole angle, a line drawn
+        // after 4° was typed set the line 4° off level, and one drawn
+        // along a line already levelled threw the straightening away.
+        const by = Math.max(-45, Math.min(45, straightenBy - off));
+        setStraightenBy(by);
+        previewStraighten(by);
       }
       return;
     }
@@ -11444,14 +11481,54 @@ export function App() {
       const fits = box.bottom - box.top <= bottom - top - 2 * margin;
       const caretLine = (() => {
         const el = inlineRef.current;
-        if (!el) return null;
-        const lines = el.value.split("\n");
-        const before = el.value.slice(0, el.selectionEnd).split("\n").length - 1;
-        // By the lines typed, a wrapped one counted once: near enough to
-        // keep the caret in the room.
-        const each = (box.bottom - box.top) / Math.max(1, lines.length);
-        const y0 = box.top + before * each;
-        return [y0, y0 + each] as const;
+        if (!el || el.offsetHeight <= 0) return null;
+        // Where the caret is, laid out as the box lays it out: a copy of
+        // the box's words up to the caret, in its width and type, with a
+        // mark where the caret stands. By typed lines alone, a wrapped
+        // paragraph was one line as tall as the block, and typing at its
+        // start brought its foot up and the caret off the top.
+        const cs = getComputedStyle(el);
+        const copy = document.createElement("div");
+        for (const k of [
+          "fontFamily",
+          "fontSize",
+          "fontWeight",
+          "fontStyle",
+          "letterSpacing",
+          "lineHeight",
+          "paddingTop",
+          "paddingLeft",
+          "paddingRight",
+          "borderTopWidth",
+          "whiteSpace",
+          "wordBreak",
+          "overflowWrap",
+          "boxSizing",
+          "width",
+          "tabSize",
+          "unicodeBidi",
+          "direction",
+          "textAlign",
+        ] as const) {
+          copy.style[k] = cs[k];
+        }
+        copy.style.position = "absolute";
+        copy.style.visibility = "hidden";
+        copy.style.left = "-99999px";
+        copy.style.top = "0";
+        copy.textContent = el.value.slice(0, el.selectionEnd);
+        const mark = document.createElement("span");
+        mark.textContent = "\u200b";
+        copy.appendChild(mark);
+        document.body.appendChild(copy);
+        const at = mark.offsetTop;
+        const tall = mark.offsetHeight || parseFloat(cs.lineHeight) || 0;
+        copy.remove();
+        // The box is drawn scaled by the view: its own height against the
+        // height it is shown at.
+        const k = (box.bottom - box.top) / el.offsetHeight;
+        const y0 = box.top + at * k;
+        return [y0, y0 + tall * k] as const;
       })();
       const by = !fits
         ? caretLine === null
@@ -11495,12 +11572,18 @@ export function App() {
     const box = inlineRef.current;
     const grown = box && typeof ResizeObserver !== "undefined" ? new ResizeObserver(settle) : null;
     if (box) grown?.observe(box);
+    // And as the caret moves without the words changing — arrows, Home,
+    // End, a click — in a block taller than the room.
+    box?.addEventListener("keyup", settle);
+    box?.addEventListener("pointerup", settle);
     settle();
     return () => {
       window.visualViewport?.removeEventListener("resize", settle);
       window.removeEventListener("resize", settle);
       host?.removeEventListener("scroll", settle);
       grown?.disconnect();
+      box?.removeEventListener("keyup", settle);
+      box?.removeEventListener("pointerup", settle);
     };
   }, [editing]);
   const beginInlineText = (fresh = false, caret?: [number, number], kept = false) => {
@@ -12775,7 +12858,9 @@ export function App() {
       (l) => pickedSet.has(l.id) && l.index > 0,
     );
     if (rows.length === 0) return;
-    const clipped = !rows[0].clipped;
+    // By the layer picked first, as Lock and Hide go, and as the row says.
+    const primary = rows.find((l) => l.id === selected) ?? rows[0];
+    const clipped = !primary.clipped;
     const cmds = rows.map((l) => ({
       SetClipped: { id: l.id, clipped },
     }));
@@ -14029,11 +14114,33 @@ export function App() {
   /** A frame's own size — how many pixels it exports — which is what its
    * W and H say and what typing them sets. The box round a turned frame is
    * another number: shown, it read 367 straight after 300 was typed. */
+  /** How much a frame is grown on the page along its own two sides: a
+   * frame scaled by the handles of a box round it, or in a group grown,
+   * exports at its size times this, and its fields said the size it was
+   * drawn at — 200 for a frame showing and exporting 412. */
+  const frameSides = (id: NodeId): [number, number] => {
+    if (!session) return [1, 1];
+    try {
+      const P = Array.from(session.parent_space_of(id));
+      const T = Array.from(session.transform_of(id));
+      if (P.length < 6 || T.length < 6) return [1, 1];
+      const a = P[0] * T[0] + P[2] * T[1];
+      const b = P[1] * T[0] + P[3] * T[1];
+      const c = P[0] * T[2] + P[2] * T[3];
+      const d = P[1] * T[2] + P[3] * T[3];
+      const sx = Math.hypot(a, b);
+      const sy = Math.hypot(c, d);
+      return [sx > 1e-9 ? sx : 1, sy > 1e-9 ? sy : 1];
+    } catch {
+      return [1, 1];
+    }
+  };
   const frameOwn = ((): [number, number] | null => {
     if (!session || selected === null || selectedLayer?.kind !== "artboard") return null;
     const k = JSON.parse(session.kind_json(selected)) as NodeKind;
+    const [sx, sy] = frameSides(selected);
     return typeof k === "object" && "Artboard" in k
-      ? [k.Artboard.width, k.Artboard.height]
+      ? [k.Artboard.width * sx, k.Artboard.height * sy]
       : null;
   })();
 
@@ -14085,8 +14192,12 @@ export function App() {
       // the chain said so, and a frame kept its height.
       const { width: fw, height: fh } = kind.Artboard;
       const tied = keepRatio && fw > 0 && fh > 0;
-      const nw = field === "w" ? value : tied ? (fw * value) / fh : fw;
-      const nh = field === "h" ? value : tied ? (fh * value) / fw : fh;
+      // Typed as it shows on the page, and given in the frame's own
+      // units: as it stood, 300 typed on a frame grown twice made 600.
+      const [sx, sy] = frameSides(selected);
+      const own = value / (field === "w" ? sx : sy);
+      const nw = field === "w" ? own : tied ? (fw * own) / fh : fw;
+      const nh = field === "h" ? own : tied ? (fh * own) / fw : fh;
       // Its box stays where it is on the page, flipped or turned as well.
       const [dx, dy] = frameShift(selected, fw, fh, nw, nh);
       resizeFrame(selected, nw, nh, dx, dy, false);
@@ -17082,7 +17193,15 @@ export function App() {
               ]
             : []),
         ]),
-        item("clip", "clip", "Clip to layer below", clipSelection, hint("clip")),
+        // Said as what it will do: a row that said Clip over a clipped
+        // layer unclipped it, under the same name.
+        item(
+          "clip",
+          "clip",
+          selectedLayer?.clipped ? "Unclip from layer below" : "Clip to layer below",
+          clipSelection,
+          hint("clip"),
+        ),
         // The looks kept by name: the panel's strip has them as chips,
         // and this has them as names.
         sub("styles", "copy", "Styles", [
@@ -17522,6 +17641,10 @@ export function App() {
               // tab for the rest of the visit.
               if (restoring.current === draft) return;
               restoring.current = draft;
+              // After a move of it out of this tab's slot already under way,
+              // which says where it went: read before, it was restored and
+              // also kept where the move put it, and offered twice later.
+              await movingDraft.current?.catch(() => {});
               const parts = await getDraftParts(draft.parts);
               setRecoverable(null);
               // Said, as a big file's opening is, by the size of what
@@ -17572,9 +17695,14 @@ export function App() {
           </button>
           <button
             type="button"
-            onClick={() => {
-              const slot = recoverable.slot;
+            onClick={async () => {
+              const offered = recoverable;
               setRecoverable(null);
+              // As Restore does, after a move already under way: read
+              // before, the draft let go of was the one at the slot it had
+              // left, and it came straight back from where it went.
+              await movingDraft.current?.catch(() => {});
+              const slot = offered.slot;
               // The pictures are left for the next draft written to
               // sort out: one this tab is about to write may share them.
               // The draft let go of was this tab's own last session's, and
@@ -17612,6 +17740,11 @@ export function App() {
         {(!isTauri() || nativeMenuFailed) && compact && (
           <button
             className="chrome-button icon-only menu-sheet-toggle"
+            // As the bar's press does: a number typed and not entered is
+            // put aside for the row chosen to settle or drop. On a phone
+            // the drawer is the only Undo there is, and it undid the typed
+            // number as a step, which Redo then laid on.
+            onPointerDownCapture={putTypingAside}
             onClick={() => setMenuSheet(true)}
             title="Menus"
             aria-label="Menus"
@@ -18121,7 +18254,16 @@ export function App() {
         )}
         </div>
       </header>
-      {menuSheet && compact && <MenuSheet menus={menus} onClose={() => setMenuSheet(false)} />}
+      {menuSheet && compact && (
+        <MenuSheet
+          menus={menus}
+          onClose={() => {
+            setMenuSheet(false);
+            // Shut with nothing chosen: what was put aside is taken.
+            takeTypingPutAside();
+          }}
+        />
+      )}
       {showKeys && (
         <KeysDialog
           hint={TOOL_HINT}
@@ -25100,6 +25242,7 @@ function MenuSheet({ menus, onClose }: { menus: MenuSpec[]; onClose: () => void 
           key={e.id}
           icon={e.icon as IconName}
           onClick={() => {
+            takeTypingPutAside(e.id);
             onClose();
             e.run();
           }}

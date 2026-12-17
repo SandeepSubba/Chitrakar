@@ -2851,25 +2851,6 @@ fn each_char_glyph(fonts: &Fonts, mut found: impl FnMut(u16, char)) {
 }
 
 impl FaceFile {
-    /// For a CID-keyed CFF face (a CJK .otf, often), each glyph's CID, by
-    /// glyph id: a reader finds a glyph of such a face by its CID, read
-    /// through the face's own charset, and a PDF that named glyph ids drew
-    /// other letters, or none. `None` for any other face, whose glyph ids
-    /// are what a reader goes by.
-    pub fn glyph_cids(&self) -> Option<Vec<u16>> {
-        use rustybuzz::ttf_parser::{Face, GlyphId};
-        let face = Face::parse(self.bytes, 0).ok()?;
-        let cff = face.tables().cff?;
-        let count = face.number_of_glyphs();
-        // Glyph 0 is CID 0 in any CID-keyed face; it is the rest that say.
-        cff.glyph_cid(GlyphId(0))?;
-        Some(
-            (0..count)
-                .map(|g| cff.glyph_cid(GlyphId(g)).unwrap_or(g))
-                .collect(),
-        )
-    }
-
     /// Each glyph the face's character map reaches, with the character
     /// that reaches it (the lowest, where several share a glyph): the
     /// text a glyph stands for on its own, whatever cluster it was drawn

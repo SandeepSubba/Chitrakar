@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifth: round 104's CID faces drawn wrong in
+     poppler and PDFium, pointed letters reversed in PDFium, tapered and
+     quarter-squashed hairlines thinned, a wrapped paragraph's caret
+     off the top; turned rects' thin borders lost; clipped layers left
+     behind by Group, scaled frames saying their old size, duplicates
+     nudged in their group's units; a reloaded tab offering another's
+     work, Restore and Discard racing a move; Straighten applied after
+     Escape and levelled from the wrong angle, the phone's Undo taking
+     typing as a step, Clip unclipping under its own name.
      The hundred-and-fourth: round 103's hairlines losing a shape's
      outer side, slow in squashed layers, typing at the foot of a tall
      block out of sight, Escape after a save dropping words; right-to-
@@ -13377,6 +13386,60 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifth audit (December 2026).** Its check of round
+  104: a CID-keyed CFF face named by CID drew right in pdf.js and wrong
+  in poppler and PDFium, which most people read with (named by glyph id
+  again, as those readers take it; pdf.js is the limit); a marked
+  cluster's text turned to the drawn order put a Hebrew letter's points
+  before it in PDFium (in reading order again, the ligatures alone
+  turned, which every reader now copies right); a tapered stroke's thin
+  end, and a line in a layer squashed to about a fifth, were sampled
+  four a side and thinned or shimmered (by the band at its thinnest,
+  and four only from half a pixel); a wrapped paragraph was one line to
+  the typing box, and typing at its start brought its foot up and the
+  caret off the top (the caret's place measured as the box lays it out,
+  and followed as keys and clicks move it). And a rect turned or
+  skewed was left out of the hairline treatment as an upright one is,
+  and a thin border seen small lost most of its ink. Limits: a CID-keyed
+  face whose CIDs are not its glyph ids draws wrong in pdf.js; scripted
+  typing faster than a frame overshoots; keys within a tenth of a
+  second after Ctrl+S reach the editor; an open path ending where it
+  starts is refused by Blend; a face left out of an SVG is not said.
+  Its editing pass, arranging and transforming: a clip's base grouped
+  with a layer above its run went into the group and left the run
+  behind, let go of and spread across the page (the run goes in with
+  its base); a frame grown by the handles round it, or in a group
+  grown, said its old size in W and H, and a size typed there was the
+  frame's own units (said and set as on the page); Duplicate nudged the
+  copy in its group's units, up and left in a group turned half round,
+  two pixels in one shrunk to a fifth (twelve and twelve on the page).
+  Limits: a group's turn turns its layers' shadows; Space evenly moves a
+  wide layer; the Move tool has no Shift lock; a marquee picks top-level
+  layers by their upright boxes; X and Y typed or nudged out of a frame
+  leave the layer in it; Combine takes the lower operand's clip.
+  Its files pass, drafts, tabs and offline: a tab reloaded, or whose
+  engine stopped, took slot 0 at once and offered the work of a tab
+  closed before it as "your last session", ahead of its own (the slot
+  it held is asked for first, kept with the tab's session); Restore or
+  Discard pressed as the offered draft was moved out of the tab's slot
+  read where it had been, and the draft was kept twice or came back
+  discarded (they wait for the move). Limits: Discard during a
+  Restore's reading lets the Restore go on; a saved and closed tab's
+  draft is still offered; a discarded draft's pictures stay until the
+  next draft is written; two shares in one millisecond mix.
+  Its interface pass, menus and dialogs: Escape while drawing
+  Straighten's level line shut the window, and the release turned and
+  cropped the page anyway, with no step, which Save wrote (the line is
+  let go of with the window); the level line drawn on a page already
+  turned was taken as the whole angle (as the rest of the way); on a
+  phone Edit › Undo from the drawer, and F10 then Undo, made a number
+  typed and not entered a step and undid it, where the bar drops it
+  (put aside as the bar's press does); Clip to layer below unclipped a
+  clipped layer under the same name, deciding by the topmost picked
+  (by the first picked, and said as Unclip). Limits: Same kind of layer
+  with only itself says nothing; Simplify holds its figure to 100
+  unsaid; Stroke selection has no top width; two windows take no Enter;
+  Copy as image says the browser's own words when refused.
   **A hundred-and-fourth audit (December 2026).** Its check of round
   103: the neighbourhood a fine hairline is sampled in was laid as the
   shape's own band is by default, inside a rect or an ellipse, so a
