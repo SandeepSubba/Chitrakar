@@ -68,7 +68,7 @@ pub fn export_cmyk_tiff(
         // The page's resolution, so a layout program places the file at
         // the size the PDF of the same page is: without it, a reader
         // takes one pixel an inch, or its own guess.
-        let per_inch = (dpi.clamp(1.0, 2400.0) * 100.0).round() as u32;
+        let per_inch = (dpi.clamp(1.0, 9600.0) * 100.0).round() as u32;
         image.resolution(
             tiff::tags::ResolutionUnit::Inch,
             tiff::encoder::Rational {
@@ -99,7 +99,7 @@ pub fn export_rgb_tiff(
             tiff::encoder::compression::Lzw,
         )?;
         image.encoder().write_tag(Tag::ExtraSamples, 2u16)?;
-        let per_inch = (dpi.clamp(1.0, 2400.0) * 100.0).round() as u32;
+        let per_inch = (dpi.clamp(1.0, 9600.0) * 100.0).round() as u32;
         image.resolution(
             tiff::tags::ResolutionUnit::Inch,
             tiff::encoder::Rational {

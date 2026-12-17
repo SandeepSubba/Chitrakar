@@ -9387,8 +9387,16 @@ fn hairline(
     let widest = ((squared + root) / 2.0).max(0.0).sqrt();
     let thinnest = ((squared - root) / 2.0).max(0.0).sqrt();
     let shown = stroke.width * widest;
-    if !(shown > 0.0 && shown < 1.0) {
+    if shown.is_nan() || shown <= 0.0 {
         return None;
+    }
+    // A pixel or more across the widest scale but under three quarters
+    // of one across the thinnest — a line in a layer squashed one way,
+    // its other way left alone — is not widened, it is only sampled
+    // finely: probed at five points, a pixel's line squashed to a quarter
+    // drew in dashes with half its ink, at 100% and in every 1× export.
+    if shown >= 1.0 {
+        return (stroke.width * thinnest < 0.75).then(|| (stroke.clone(), 1.0, true));
     }
     // At least half a pixel across the thinnest scale, so long as that
     // is no more than two across the widest; and sampled finely wherever
@@ -19402,6 +19410,50 @@ mod tests {
 
     /// A frame of a size that is not whole pixels exports at its own
     /// scale: stretched into whole pixels, a hairline came out grey.
+    /// A pixel's line in a layer squashed to a quarter one way, its
+    /// other way left as it was, is unbroken and keeps its ink: probed at
+    /// five points, it drew in dashes, a third of its columns empty.
+    #[test]
+    fn a_line_squashed_one_way_is_unbroken() {
+        let mut doc = Document::new(200, 100, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector("ring", VectorShape::Ellipse { rx: 80.0, ry: 80.0 });
+        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: RED,
+                width: 1.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: StrokeCap::Butt,
+                join: Default::default(),
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+                align: None,
+            });
+        }
+        node.transform = Transform {
+            a: 1.0,
+            d: 0.25,
+            e: 20.0,
+            f: 50.0,
+            ..Default::default()
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let out = render(&doc).unwrap();
+        // Along the top of the ring, near its middle, every column has ink.
+        for x in 70u32..130 {
+            let ink: f32 = (44..58).map(|y| out.get(x, y).a).sum();
+            assert!(ink > 0.1, "column {x} drew {ink}");
+        }
+    }
+
     #[test]
     fn a_frame_of_a_fractional_size_keeps_its_hairlines_crisp() {
         let mut doc = Document::new(600, 1000, ColorMode::Rgb);

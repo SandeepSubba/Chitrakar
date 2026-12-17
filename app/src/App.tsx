@@ -5189,12 +5189,12 @@ export function App() {
    * grow it, hand it back. */
   /** The mask last taken out into a region, and that region as it was:
    * Reveal selection hands it back without asking (`maskFromSelection`). */
-  const maskTakenOut = useRef<{ id: NodeId; region: string } | null>(null);
+  const maskTakenOut = useRef<{ id: NodeId; region: string; mask: string } | null>(null);
   const pickLayerMask = () => {
     if (!session || selected === null) return;
     try {
       session.pick_layer_mask(selected, "replace");
-      maskTakenOut.current = { id: selected, region: session.selection_json() };
+      maskTakenOut.current = { id: selected, region: session.selection_json(), mask: JSON.stringify(selectedMask) };
       refresh(session);
     } catch (err) {
       alert(`Select: ${said(err)}`);
@@ -5213,7 +5213,14 @@ export function App() {
     if (
       !hide &&
       selectedMask !== null &&
-      !(taken && taken.id === selected && taken.region === session.selection_json()) &&
+      // And only while the mask worn is still the one taken out: inverted
+      // or softened since, the change was lost unasked.
+      !(
+        taken &&
+        taken.id === selected &&
+        taken.region === session.selection_json() &&
+        taken.mask === JSON.stringify(selectedMask)
+      ) &&
       !window.confirm(`${selectedLayer?.name ?? "The layer"} already wears a mask. Replace it with the selection?`)
     )
       return;
@@ -8283,7 +8290,10 @@ export function App() {
         // locked, a drag on empty page gave it a gradient.
         if (c === undefined || c === null || heldByLock(c)) continue;
         const k = JSON.parse(session.kind_json(c)) as NodeKind;
-        if (typeof k === "object" && "Vector" in k) {
+        // Not a line, nor a shape drawn as its outline only, which has no
+        // inside to lay a ramp in: given one, it was filled between the
+        // curve and its chord, the line itself unchanged.
+        if (typeof k === "object" && "Vector" in k && (k.Vector.fill || k.Vector.gradient || !k.Vector.stroke)) {
           id = c;
           vector = k.Vector;
           break;
@@ -8426,7 +8436,11 @@ export function App() {
         let next: NodeKind | null = null;
         if (typeof k === "object") {
           if ("Vector" in k) {
-            next = e.altKey
+            // A line, or a shape drawn as its outline only, is its stroke,
+            // as a palette colour takes it: poured into, it was filled
+            // between the curve and its chord, a blob, the line unchanged.
+            const line = !k.Vector.fill && !k.Vector.gradient && !!k.Vector.stroke;
+            next = e.altKey || line
               ? {
                   Vector: {
                     ...k.Vector,
@@ -15623,7 +15637,16 @@ export function App() {
               // Left as it was.
             }
           } else if (undoOpen || openedHere) {
-            const dpi = WasmSession.picture_dpi(raw);
+            let dpi = WasmSession.picture_dpi(raw);
+            // A picture larger than a page can be opens on the largest that
+            // can, taken down to fill it: its resolution taken down with
+            // it, as a PDF's is, or a 600-dpi scan printed a tenth small.
+            const top = (JSON.parse(session.layers_json()) as LayerInfo[]).find((l) => l.parent === session.root_id);
+            if (dpi > 0 && top) {
+              const t = Array.from(session.transform_of(top.id));
+              const k = t.length >= 2 ? Math.hypot(t[0], t[1]) : 1;
+              if (Number.isFinite(k) && k > 0 && k < 0.999) dpi = Math.round(dpi * k * 100) / 100;
+            }
             if (dpi > 0) {
               try {
                 session.set_dpi(dpi);
@@ -16261,14 +16284,21 @@ export function App() {
       {
         // Placed into a page of another resolution than the page was
         // drawn at — the window draws from 18 to 1200 dpi, and a document
-        // can be 1 to 2400 — it is sized to the page, in the same step: a
+        // can be 1 to 9600 — it is sized to the page, in the same step: a
         // half-inch logo came in a quarter of an inch on a 2400-dpi page,
         // unsaid. (Not where it opens the page, which takes its size.)
         const pastNow = (JSON.parse(session.history_json()) as { past?: string[] }).past ?? [];
         const opensIt = ask.opening || (pastNow.length === 1 && pastNow[0] === `Open ${label}`);
         const pageWide = ask.sizes[page]?.[0] ?? 0;
         const drawnDpi = pageWide > 0 ? (drawn.width * 72) / pageWide : dpi;
-        const k = docDpi / drawnDpi;
+        // Its own size on the page, or the page's when it is larger, as a
+        // picture is laid down: scaled from what the engine laid, which
+        // had fitted it already, a page asked for at 600 on a 300-dpi page
+        // came in half the fit, and at 1200 on a 2400-dpi page overflowed.
+        const t0 = toTransform(session.transform_of(id));
+        const laid = Math.hypot(t0.a, t0.b);
+        const want = Math.min(docDpi / drawnDpi, session.width / drawn.width, session.height / drawn.height);
+        const k = laid > 0 ? want / laid : 1;
         if (!opensIt && Number.isFinite(k) && k > 0 && Math.abs(k - 1) > 1e-3) {
           const t = toTransform(session.transform_of(id));
           const [cx, cy] = [drawn.width / 2, drawn.height / 2];
@@ -23038,7 +23068,7 @@ function NewDocDialog({
         )}
         <label className="row">
           Resolution
-          <NumberField min={1} max={2400} integer value={dpi} onValue={setDpi} aria-label="Resolution" />
+          <NumberField min={1} max={9600} integer value={dpi} onValue={setDpi} aria-label="Resolution" />
           <span className="hint unit">dpi</span>
         </label>
         {/* What the resolution means on paper, on a line of its own: beside
@@ -23732,18 +23762,27 @@ function RawDevelopDialog({
                 aria-label="Developed picture"
                 data-before={before ? "" : undefined}
               />
-              {fit && (
-                <span
-                  className="develop-spot"
-                  aria-hidden
-                  style={{
-                    left: fit.ox + spot[0] * fit.w,
-                    top: fit.oy + spot[1] * fit.h,
-                    width: Math.max(6, (square * fit.w) / info.width),
-                    height: Math.max(6, (square * fit.w) / info.width),
-                  }}
-                />
-              )}
+              {fit &&
+                (() => {
+                  // Held to the picture: on a raw smaller than the square,
+                  // or pressed near its edge, the mark ran out of the frame
+                  // and over the settings beside it.
+                  const side = Math.min(Math.max(6, (square * fit.w) / info.width), fit.w, fit.h);
+                  const within = (at: number, lo: number, span: number) =>
+                    Math.min(Math.max(at, lo + side / 2), lo + span - side / 2);
+                  return (
+                    <span
+                      className="develop-spot"
+                      aria-hidden
+                      style={{
+                        left: within(fit.ox + spot[0] * fit.w, fit.ox, fit.w),
+                        top: within(fit.oy + spot[1] * fit.h, fit.oy, fit.h),
+                        width: side,
+                        height: side,
+                      }}
+                    />
+                  );
+                })()}
             </div>
             <p className="modal-aside">
               {info.width} × {info.height} px

@@ -17,7 +17,7 @@ pub fn picture_dpi(bytes: &[u8]) -> Option<f32> {
     } else {
         None
     }?;
-    if !(dpi.is_finite() && (1.0..=2400.0).contains(&dpi)) {
+    if !(dpi.is_finite() && (1.0..=9600.0).contains(&dpi)) {
         return None;
     }
     // A metre's worth of pixels said whole is a hair off a round dpi.

@@ -711,7 +711,56 @@ fn left_out(data: &[u8]) -> Vec<String> {
                 .into(),
         );
     }
+    if modern_colours(text) {
+        notes.push(
+            "colours written in CSS Color 4's newer forms (a slash before the alpha, hsl in degrees or turns, hwb, lab, lch, color()) are not read, and come in black"
+                .into(),
+        );
+    }
     notes
+}
+
+/// Whether the file writes a colour in a form the reader takes as black:
+/// CSS Color 4's space-separated `rgb(255 136 0 / 50%)`, a percentage
+/// alpha, hues in units, and the newer functions. Said, rather than
+/// opening with a black shape where Chrome draws orange.
+fn modern_colours(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for f in ["hwb(", "lab(", "lch(", "oklab(", "oklch(", "color("] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(f) {
+            let start = from + at;
+            // A function of its own, not the end of a longer name
+            // (`-webkit-color(`, `sub-lab(`).
+            let before = lower[..start].chars().next_back();
+            if !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return true;
+            }
+            from = start + f.len();
+        }
+    }
+    for f in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(f) {
+            let open = from + at + f.len();
+            let Some(len) = lower[open..].find(')') else {
+                break;
+            };
+            let args = &lower[open..open + len];
+            let last = args.rsplit(',').next().unwrap_or("").trim();
+            let alpha_percent =
+                f.ends_with("a(") && args.matches(',').count() == 3 && last.ends_with('%');
+            let hue_unit = f.starts_with("hsl")
+                && ["deg", "turn", "rad", "grad"]
+                    .iter()
+                    .any(|u| args.contains(u));
+            if args.contains('/') || alpha_percent || hue_unit {
+                return true;
+            }
+            from = open + len;
+        }
+    }
+    false
 }
 
 fn contains_ignoring_case(hay: &[u8], needle: &[u8]) -> bool {
@@ -5339,6 +5388,37 @@ mod tests {
     }
 
     use super::*;
+
+    /// Colours in CSS Color 4's newer forms are said, the older ones not.
+    #[test]
+    fn newer_colour_forms_are_said() {
+        for css in [
+            "rgb(255 136 0 / 50%)",
+            "rgba(255,136,0,50%)",
+            "hsl(120deg 100% 25%)",
+            "oklch(0.7 0.1 30)",
+            "color(srgb 1 0.5 0)",
+        ] {
+            assert!(
+                modern_colours(&format!("<svg><rect fill=\"{css}\"/></svg>")),
+                "{css}"
+            );
+        }
+        for css in [
+            "rgb(255 136 0)",
+            "rgba(255,136,0,0.5)",
+            "#ff8800",
+            "hsl(120,100%,25%)",
+            "orange",
+        ] {
+            assert!(
+                !modern_colours(&format!(
+                    "<svg><rect fill=\"{css}\" style=\"background-color: red\"/></svg>"
+                )),
+                "{css}"
+            );
+        }
+    }
 
     #[test]
     fn a_faces_family_is_read_through_its_entities() {

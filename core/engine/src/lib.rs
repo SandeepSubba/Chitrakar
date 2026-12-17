@@ -578,6 +578,14 @@ fn blended_color(
     t: f32,
 ) -> chitrakar_color::AuthoredColor {
     use chitrakar_color::AuthoredColor as C;
+    // Both ends the same palette entry: every step between is that entry
+    // too, and follows it. Mixed flat, the steps kept the old colour when
+    // the entry was changed, the ends alone following it.
+    if let (C::Named { name: n1, .. }, C::Named { name: n2, .. }) = (a, b) {
+        if n1 == n2 && a.flat() == b.flat() {
+            return a.clone();
+        }
+    }
     let mix = |x: f32, y: f32| x + (y - x) * t;
     match (a.flat(), b.flat()) {
         (
@@ -10045,6 +10053,61 @@ impl Session {
         // half its own most, a layer under its soft edge was "nowhere"
         // under it; not judged, one nowhere near was copied as nothing.
         // Read at most a million samples' worth, coarser over a big box.
+        // A picture's region is read off its own pixels under the box,
+        // every one of them: sampled coarsely over a big layer, a stripe a
+        // few pixels wide fell between the samples and the layer it
+        // crossed was "nowhere" under it. Judged by the box the layer's
+        // box makes on the picture, which errs toward taking it.
+        if let chitrakar_doc::MaskKind::Raster {
+            resource_id,
+            transform,
+            ..
+        } = &region.kind
+        {
+            if let (Some(res), Some(inv)) = (self.doc.resource(resource_id), transform.inverted()) {
+                let (rw, rh) = (res.width as f32, res.height as f32);
+                let (mut tx0, mut ty0, mut tx1, mut ty1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y) in [(c0, d0), (c1, d0), (c1, d1), (c0, d1)] {
+                    let (u, v) = (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f);
+                    tx0 = tx0.min(u);
+                    ty0 = ty0.min(v);
+                    tx1 = tx1.max(u);
+                    ty1 = ty1.max(v);
+                }
+                let past = tx0 < 0.0 || ty0 < 0.0 || tx1 > rw || ty1 > rh;
+                // Outside the picture the region is nothing, or, turned
+                // inside out, everything.
+                if region.invert && past {
+                    return Ok(true);
+                }
+                // A texel either side, for the blend between them.
+                let i0 = (tx0.floor() - 1.0).max(0.0) as usize;
+                let j0 = (ty0.floor() - 1.0).max(0.0) as usize;
+                let i1 = ((tx1.ceil() + 1.0).min(rw)).max(0.0) as usize;
+                let j1 = ((ty1.ceil() + 1.0).min(rh)).max(0.0) as usize;
+                if res.rgba8.len() < res.width as usize * res.height as usize * 4
+                    || i0 >= i1
+                    || j0 >= j1
+                {
+                    return Ok(region.invert);
+                }
+                let lin = |v: u8| (v as f32 / 255.0).powf(2.2);
+                let w = res.width as usize;
+                for j in j0..j1 {
+                    for i in i0..i1 {
+                        let k = (j * w + i) * 4;
+                        let px = &res.rgba8[k..k + 4];
+                        let c = (0.2126 * lin(px[0]) + 0.7152 * lin(px[1]) + 0.0722 * lin(px[2]))
+                            * (px[3] as f32 / 255.0);
+                        let c = if region.invert { 1.0 - c } else { c };
+                        if c > 0.5 / 255.0 {
+                            return Ok(true);
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        }
         if !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) {
             // Over the box itself, on the page or off it, as a surface of
             // its own: held to the page, a layer wholly off it was not
@@ -16415,9 +16478,9 @@ impl Session {
     /// Set the resolution. Not a command: like the press profile, it is
     /// document setup, not an edit — nothing on the page moves.
     pub fn set_dpi(&mut self, dpi: f32) -> Result<(), EngineError> {
-        if !(dpi.is_finite() && (1.0..=2400.0).contains(&dpi)) {
+        if !(dpi.is_finite() && (1.0..=9600.0).contains(&dpi)) {
             return Err(EngineError::BadCommand(format!(
-                "resolution {dpi} is out of range (1..=2400 dpi)"
+                "resolution {dpi} is out of range (1..=9600 dpi)"
             )));
         }
         self.doc.meta.dpi = dpi;
@@ -19317,6 +19380,27 @@ mod tests {
     /// A blend lays the shapes between two: a small red square and a
     /// large blue one become squares growing from one to the other and
     /// purpling on the way, in a group between the two, as one step.
+    /// Blend steps between two shapes in the same palette colour are in
+    /// that colour by name, and follow it.
+    #[test]
+    fn a_blend_between_one_palette_colour_keeps_its_name() {
+        let red = chitrakar_color::AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let named = chitrakar_color::AuthoredColor::Named {
+            name: "Brand".into(),
+            means: Box::new(red.clone()),
+        };
+        assert_eq!(blended_color(&named, &named, 0.5), named);
+        assert!(matches!(
+            blended_color(&named, &red, 0.5),
+            chitrakar_color::AuthoredColor::Srgb { .. }
+        ));
+    }
+
     #[test]
     fn a_blend_lays_the_shapes_between_two() {
         let mut session = Session::new(120, 40, ColorMode::Rgb);
@@ -23010,6 +23094,36 @@ mod tests {
                 .unwrap();
             assert_eq!(session.copy_region(small).is_ok(), meets, "a matte at {x0}");
         }
+    }
+
+    /// A picture's region a pixel wide across a big layer is over it,
+    /// wherever it crosses: sampled coarsely, it fell between samples.
+    #[test]
+    fn a_thin_picture_region_over_a_big_layer_meets_it() {
+        let (w, h) = (1500u32, 1200u32);
+        let mut session = Session::new(w, h, ColorMode::Rgb);
+        let big = add_rect(&mut session, "big", 1400.0, 1100.0);
+        for x in [601usize, 602, 603, 777] {
+            let mut grey = vec![0u8; (w * h) as usize];
+            for y in 0..h as usize {
+                grey[y * w as usize + x] = 255;
+            }
+            session
+                .pick_matte(&grey, w, h, None, 0.0, "replace")
+                .unwrap();
+            assert!(session.copy_region(big).is_ok(), "a stripe at {x}");
+        }
+        let grey = {
+            let mut g = vec![0u8; (w * h) as usize];
+            for y in 0..h as usize {
+                g[y * w as usize + 1450] = 255;
+            }
+            g
+        };
+        session
+            .pick_matte(&grey, w, h, None, 0.0, "replace")
+            .unwrap();
+        assert!(session.copy_region(big).is_err(), "a stripe past it");
     }
 
     /// A layer dragged into a group the comp keeps somewhere else comes

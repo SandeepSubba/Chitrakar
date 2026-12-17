@@ -406,9 +406,15 @@ export function ExportDialog({
     const drawnAt =
       Math.max(scale, ...(area === "regions" ? ats.map((i) => scaleFor(i)) : [])) * most;
     if (!roomFor(largestW * most, largestH * most, drawnAt)) {
-      return `That comes to ${(largestW * most).toLocaleString()} × ${(largestH * most).toLocaleString()}, more than there is memory left to draw at once with this document open. Make it smaller (a long edge, or a lower scale)${
-        set ? ", or export one size at a time" : ""
-      }.`;
+      // Advice the window can follow: a format drawn only at its own size
+      // (TIFF) has no long edge or scale to lower, and was told to.
+      return `That comes to ${(largestW * most).toLocaleString()} × ${(largestH * most).toLocaleString()}, more than there is memory left to draw at once with this document open. ${
+        spec.scales
+          ? `Make it smaller (a long edge, or a lower scale)${set ? ", or export one size at a time" : ""}.`
+          : spec.area
+            ? "Export a smaller area (a selection or a frame), or save and reopen the document to free memory."
+            : "Save and reopen the document to free memory, or choose a format that can be made smaller (PNG, JPEG, WebP)."
+      }`;
     }
     return null;
   };

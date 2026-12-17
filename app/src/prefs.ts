@@ -416,7 +416,7 @@ export function clamp(p: Prefs): Prefs {
     nudgeBig: n(p.nudgeBig, 0.1, 1000, 10),
     newWidth: n(Math.round(p.newWidth), 1, 30000, 1024),
     newHeight: n(Math.round(p.newHeight), 1, 30000, 768),
-    newDpi: n(Math.round(p.newDpi), 1, 2400, 72),
+    newDpi: n(Math.round(p.newDpi), 1, 9600, 72),
     // Zero is not a scale but the set — 1×, 2× and 3× in one press —
     // and the window never hands it to the engine as one.
     exportScale: p.exportScale === 0 ? 0 : n(p.exportScale, 0.05, 16, 1),

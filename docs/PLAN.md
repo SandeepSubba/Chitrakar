@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-ninth: round 108's PDF placing past the page's
+     fit, thin picture regions missed over big layers, a mask changed
+     since it was taken out replaced unasked; pictures past 2400 dpi
+     opening at 72, a picture taken down keeping its dpi; the Fill and
+     Gradient tools filling a line, a line squashed one way drawn in
+     dashes, blend steps letting go of a palette colour, newer SVG
+     colours turned black unsaid; the 1:1 mark out of its picture.
      The hundred-and-eighth: round 107's soft regions left unjudged,
      an inside-out region round a layer off the page, styles giving
      thousands of effects, Mask below replacing and masking locked
@@ -13410,6 +13417,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-ninth audit (December 2026).** Its check of round
+  108: a PDF placed at another resolution than the page's was scaled
+  from the size the engine had already fitted to the page, so it came
+  in half the fit, or overflowed a 2400-dpi page twice over (its own
+  size on the page, or the page's when it is larger); a picture's region
+  a pixel or two wide across a layer of some megapixels fell between
+  the coarse samples and was "nowhere over" it (a picture's region read
+  off its own pixels under the layer's box); a mask inverted or softened
+  after Select › Layer's mask was handed back unasked by Reveal, and the
+  change lost (unasked only while the mask is the one taken out).
+  Limits: a step adding a layer is not held to 64 effects; the note
+  counts a style's effects as a layer's; a layer is judged by its
+  upright box; the PDF window says the pixels it draws, not the size it
+  lands at.
+  Its editing pass, colour, fills and styles: the Gradient tool and the
+  Fill tool filled a brushed line between its curve and its chord, the
+  line itself unchanged (the bucket colours a line's stroke, the
+  gradient passes it by); a pixel's line in a layer squashed one way,
+  its other way left alone, was not treated as a hairline and drew in
+  dashes with half its ink at 100% and in every 1× export (sampled
+  finely); blend steps between two shapes in one palette colour were
+  stored flat and stayed when the entry changed (named as their ends
+  are); an SVG's colours in CSS Color 4's newer forms came in black,
+  unsaid (said; the reader takes the older forms only). Limits: a
+  locked layer picked in the panel takes a swatch, a style or a pasted
+  style; Fill or Stroke ticked off and on comes back at the defaults; a
+  style with a fill fills a line; keeping a style again from text drops
+  its border; a CMYK palette entry drifts through the eyedropper.
+  Its files pass, everyday pictures: a picture saying more than 2400
+  dpi — a film scan, the editor's own @3x export of a 1200-dpi page —
+  opened at 72, thirty to ninety times too large to print (pages to
+  9600 dpi); a picture larger than a page can be, opened on a smaller
+  page, kept the file's resolution and printed small (taken down with
+  it); the export window told a TIFF too large for memory to lower a
+  long edge or a scale it does not have (advice it can follow).
+  Limits: a damaged AVIF branded mif1 is called a HEIC; a malformed ICC
+  profile reads otherwise than Chrome; a PSD or WebP export carries no
+  camera data.
+  Its interface pass, the develop window and batch, found nothing clear;
+  the 1:1 square's mark, on a raw smaller than the square or pressed by
+  its edge, ran over the settings (held to the picture). Limits: the
+  warm end of Temperature on a raw in a display-primaries space washes
+  to white; Dehaze at full on a linear DNG previews a few levels off;
+  a press on Place just after a box was left another way is taken by
+  the box; Presence on a big raw costs a third of a second a change.
   **A hundred-and-eighth audit (December 2026).** Its check of round
   107: a brushed or picture region was no longer judged at all, so Copy
   and Delete over a layer it never reached went through as nothing

@@ -1017,7 +1017,7 @@ export function PreferencesDialog({
                 )}
                 {num("Resolution", prefs.newDpi, (v) => setPrefs({ newDpi: v }), {
                   min: 1,
-                  max: 2400,
+                  max: 9600,
                   hint: "dpi",
                 })}
                 <p className="modal-aside">
