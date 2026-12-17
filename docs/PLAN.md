@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-third: round 102's hairlines sampled finely over
+     their whole box, the view jumping under a block taller than the
+     canvas, feathered fills page-wide, old styles halving text; handles
+     dragged past the far side mirrored, Space unheard after the zoom
+     box, Actual size blurred after a turn or a change of screen; a
+     second tab's early draft over the first's, every edit stalling a
+     brushed document, Ctrl+S closing the words being typed; twirls in
+     part of the page and past a 12-megapixel photograph, clipped
+     filters in a PSD's groups.
      The hundred-and-second: round 101's hairlines breaking up in
      layers squashed by a third, soft fills kept out of frames, held
      Shift let go as the pen landed, typed words growing under the held
@@ -13360,6 +13369,61 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-third audit (December 2026).** Its check of round
+  102: a hairline in a layer squashed below three quarters was sampled
+  sixty-four times in every pixel of its whole box, and drew ten times
+  slower (only near the line, by a band a device pixel wider each way);
+  the typing box kept in sight as it grew brought the foot of a block
+  taller than the canvas up, and the line being typed went off the top
+  (a block that cannot fit is left where it is); a feathered region's
+  fill reached the page's far edges, the blur's running sums leaving a
+  trace in every pixel after it (counted from a five-hundredth); a style
+  kept before round 102 kept the size the text was set at, and given
+  back now halved it (a look says whether its type is in the page's
+  terms, and one that does not is given as written). Limits: a stretched
+  text's look takes its size by the stretch's area; a radial region with
+  a level or upright drag covers nothing; an SVG the page's size is
+  placed, not opened; hairlines in a squashed layer draw about twice as
+  slowly as round 101's, which drew some of them broken.
+  Its editing pass, adjustments and filters on photographs: an export of
+  part of the page — What is picked, Each kept region, Copy as image —
+  gave a twirl or a pinch room only for how far its circle hung past the
+  page, so the part's own edge was twirled in (the room it reaches past
+  the part); a twirl's circle grown past about 1.4 asked a 12-megapixel
+  export for more room than eight surfaces of could be had, and it was
+  refused (the room halved until it fits); in a layered PSD a filter
+  clipped to a picture in a group, see-through where its base is solid,
+  was written clipped over the base, which showed through (kept as a
+  picture over hidden layers, as a see-through base's is). Limits: a
+  spin blur past 1024 pixels' reach differs at a window's corner; light
+  above white shows through see-through layers on the page and not in
+  a PSD; the slowest filters at their top settings take seconds in the
+  view and a minute to export; a gradient map's see-through stop gives
+  no colour; Hue +180 twice is not the picture again.
+  Its files pass, the editor's own files and drafts: a second tab left
+  in its first second wrote its draft into the first tab's slot before
+  it knew it had another, and the first tab's work was gone (no draft
+  written at once before the slot is settled); a draft's manifest was
+  deflated after every edit, and a document of much brushwork held the
+  page a second each time (stored, as its fonts are); Ctrl+S while typing
+  set the words down and left the focus on the page, so a Backspace
+  deleted the text layer (the words opened again, the caret where it
+  was); a crafted file's picture named as a path was written into the
+  saved ZIP as one (refused). Limits: a manifest of hundreds of
+  megabytes holds the page without a word; a file zipped again with
+  LZMA or BZip2 is called damaged; a face named with a path is said as
+  unreadable rather than missing.
+  Its interface pass, the view, guides and snapping: a handle dragged
+  past the opposite side sent that side the other way, mirrored away
+  from the pointer (it stops at the least size); after a zoom typed into
+  the bar's box and Enter, Space never reached the editor and the drag
+  after it moved the layer (a space in a number's field goes on); a
+  window turned, or carried to a screen of another density, left a
+  picture at Actual size between pixels, a checker flat grey (put back
+  on whole pixels). Limits: handles cover a layer under ten pixels; a
+  marquee and guides drawn at another zoom land between pixels; a frame
+  not picked has no outline; a guide within a two-hundredth of the edge
+  is shown leaving and kept.
   **A hundred-and-second audit (December 2026).** Its check of round
   101: a hairline in a layer squashed to between a quarter and a half
   was a band a third of a pixel thick probed at five points, and drew

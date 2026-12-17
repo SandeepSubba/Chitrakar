@@ -443,8 +443,39 @@ fn write_chitra(
         + doc.cmyk_profile_bytes().map_or(0, |b| b.len())
         // Each entry's headers, twice (local and central), with its name.
         + (fonts.len() + pictures.len() + originals.len() + 2) * 256;
+    // A name that would make a path of its own — a crafted file's
+    // picture kept unread is not checked against its contents — is not
+    // written out: inside the saved file it named a place outside the
+    // folder a tool unpacked it into.
+    let plain = |id: &str| {
+        !id.is_empty()
+            && !id.contains("..")
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if let Some((id, _)) = pictures.iter().find(|(id, _)| !plain(id)) {
+        return Err(ContainerError::Io(std::io::Error::other(format!(
+            "a picture is named \"{id}\", which is not a name this editor gives one"
+        ))));
+    }
+    if let Some((id, _)) = originals.iter().find(|(id, _)| !plain(id)) {
+        return Err(ContainerError::Io(std::io::Error::other(format!(
+            "an original is named \"{id}\", which is not a name this editor gives one"
+        ))));
+    }
     let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(size)));
-    zip.start_file(MANIFEST_PATH, SimpleFileOptions::default())?;
+    // A draft's manifest stored rather than deflated, as its fonts are: a
+    // document of much brushwork held the page a second after every edit
+    // while eighteen megabytes were deflated, every time.
+    zip.start_file(
+        MANIFEST_PATH,
+        if whole {
+            SimpleFileOptions::default()
+        } else {
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+        },
+    )?;
     zip.write_all(json.as_bytes())?;
     // A draft (`whole` false) is written after every edit, and its fonts
     // never change between two: deflated each time, four faces held the
@@ -1277,7 +1308,13 @@ mod tests {
         let mut kept = WrittenPictures::default();
         let skeleton = save_chitra_skeleton(&doc, &[]).unwrap();
         let whole = save_chitra(&doc).unwrap();
-        assert!(skeleton.len() < whole.len());
+        // Without the original's bytes or the picture's entry: by size it
+        // cannot be told, since its manifest is stored and the whole
+        // file's deflated.
+        let holds = |zip: &[u8], what: &[u8]| zip.windows(what.len()).any(|w| w == what);
+        assert!(!holds(&skeleton, b"a camera's raw file"));
+        assert!(holds(&whole, b"a camera's raw file"));
+        assert!(!holds(&skeleton, format!("resources/{red}.png").as_bytes()));
         let parts = draft_parts(&doc, &mut kept);
         assert_eq!(
             parts,

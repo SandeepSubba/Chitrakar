@@ -699,7 +699,10 @@ function noteRecords(notes: DraftNotes): [string, string][] {
  * and the slower way (`putDraft`) does what it can. */
 function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean, notes: DraftNotes): boolean {
   const db = draftDbOpen;
-  if (!db || draftSlot < 0 || offeredInMySlot) return false;
+  // Not before this tab has its slot: a second tab left in its first
+  // second wrote slot 0, the first tab's, before it learned it had
+  // another, and the first tab's work was gone from the next visit.
+  if (!db || !draftSlotClaimed || draftSlot < 0 || offeredInMySlot) return false;
   try {
     const names = JSON.parse(session.draft_parts()) as string[];
     if (names.some((n) => !partsOnDisk.has(n))) return false;
@@ -776,6 +779,8 @@ function draftPartsKept(db: IDBDatabase): Promise<Set<string>> {
  * every slot that needs it, and goes when none does. */
 const DRAFT_SLOTS = 8;
 let draftSlot = 0;
+/** Whether `draftSlot` has been settled by `claimDraftSlot` yet. */
+let draftSlotClaimed = false;
 const slotKey = (slot: number, key: string) => (slot === 0 ? key : `${key}#${slot}`);
 type Locks = {
   request: (name: string, opts: { ifAvailable: boolean }, cb: (lock: unknown) => Promise<void> | void) => Promise<unknown>;
@@ -1772,7 +1777,11 @@ if (typeof document !== "undefined") {
 
 function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   settlesOnLeave.add(e.currentTarget);
-  if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+  // Space in a number's field means nothing, and goes on to the editor,
+  // where held it is the hand: kept here, a zoom typed into the bar's box
+  // and Enter left Space unheard, and the drag after it moved the layer.
+  const space = e.key === " " && e.currentTarget.type === "number";
+  if (!e.ctrlKey && !e.metaKey && !space) e.stopPropagation();
   // Escape puts back what the field said, as the text box's does: what
   // was typed is not taken when the field is let go of.
   if (e.key === "Escape") {
@@ -3660,7 +3669,15 @@ export function App() {
   useEffect(() => {
     if (typeof matchMedia !== "function") return;
     const mq = matchMedia(`(resolution: ${dpr}dppx)`);
-    const moved = () => setDensity(window.devicePixelRatio || 1);
+    // And the view put on the new screen's whole pixels: a place whole
+    // at twice the density can be half a pixel at once.
+    const moved = () => {
+      setDensity(window.devicePixelRatio || 1);
+      setView((v) => {
+        const [x, y] = [onDevicePixel(v.x), onDevicePixel(v.y)];
+        return x === v.x && y === v.y ? v : { ...v, x, y };
+      });
+    };
     mq.addEventListener?.("change", moved);
     return () => mq.removeEventListener?.("change", moved);
   }, [dpr]);
@@ -3808,6 +3825,7 @@ export function App() {
   useEffect(() => {
     slotReady.current = claimDraftSlot().then((n) => {
       draftSlot = n;
+      draftSlotClaimed = true;
       if (n < 0)
         setImportNotes({
           name: "This tab",
@@ -5705,7 +5723,19 @@ export function App() {
     // And words being typed on the canvas are set down: Ctrl+S wrote the
     // words being typed to the file, and Escape after took them back out
     // of the document while the file kept them.
-    if (document.activeElement === inlineRef.current) inlineRef.current?.blur();
+    const box = inlineRef.current;
+    if (box && document.activeElement === box) {
+      const caret: [number, number] = [box.selectionStart, box.selectionEnd];
+      box.blur();
+      // And opened again once the command is done, the caret where it
+      // was, unless the command opened a window of its own: closed and
+      // left closed, the next keys were the editor's, and a Backspace
+      // after Ctrl+S deleted the layer being typed into.
+      setTimeout(() => {
+        if (document.activeElement && document.activeElement !== document.body) return;
+        beginInlineRef.current(false, caret);
+      }, 120);
+    }
   };
 
   // F10 goes to the menu bar, as it does in every desktop program: its
@@ -6014,11 +6044,15 @@ export function App() {
       // read as typing here too, Space after picking a blend mode opened
       // the list and the drag that followed moved the layer.
       const clickedSelect = e.target instanceof HTMLSelectElement && !pressing;
+      // A number's field, where a space means nothing: after a zoom typed
+      // into the bar's box and Enter, the focus stays there, and holding
+      // Space to look round moved the layer under the drag instead.
+      const numeric = e.target instanceof HTMLInputElement && e.target.type === "number";
       if (
         e.code === "Space" &&
-        (!(e.target instanceof HTMLInputElement) || toggled) &&
+        (!(e.target instanceof HTMLInputElement) || toggled || numeric) &&
         !pressing &&
-        (!typing || clickedSelect)
+        (!typing || clickedSelect || numeric)
       ) {
         spaceRef.current = true;
         e.preventDefault();
@@ -6070,8 +6104,20 @@ export function App() {
     const host = hostRef.current;
     if (!host) return;
     let was: [number, number] | null = null;
+    let density = window.devicePixelRatio || 1;
     const measure = () => {
       const now: [number, number] = [host.clientWidth, host.clientHeight];
+      // Measured at another density (a window carried to another screen,
+      // which the screen's own change does not always say): the view put
+      // on the new screen's whole pixels, as below.
+      const d = window.devicePixelRatio || 1;
+      if (d !== density) {
+        density = d;
+        setView((v) => {
+          const [x, y] = [onDevicePixel(v.x), onDevicePixel(v.y)];
+          return x === v.x && y === v.y ? v : { ...v, x, y };
+        });
+      }
       // A phone or a tablet turned on its side: what was in the middle
       // of the window stays in the middle. Kept where it was from the
       // window's corner, most of an upright page was left below the
@@ -6080,7 +6126,10 @@ export function App() {
       // does not slide the page.
       if (was && was[0] > 0 && was[1] > 0 && now[0] > 0 && now[1] > 0 && was[0] > was[1] !== now[0] > now[1]) {
         const [dx, dy] = [(now[0] - was[0]) / 2, (now[1] - was[1]) / 2];
-        setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
+        // On whole pixels of the screen, as a zoom lands: half a side's
+        // change put a picture at Actual size between pixels, and a
+        // checker of single pixels came out flat grey.
+        setView((v) => ({ ...v, x: onDevicePixel(v.x + dx), y: onDevicePixel(v.y + dy) }));
       }
       was = now;
       setViewport(([w, h]) => (w === now[0] && h === now[1] ? [w, h] : now));
@@ -6088,7 +6137,13 @@ export function App() {
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(host);
-    return () => observer.disconnect();
+    // The window's own resize too, which a change of screen sends when
+    // the canvas keeps its size.
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, []);
 
   // Turned on or off, the page is drawn again the other way: whole,
@@ -10176,10 +10231,16 @@ export function App() {
     const [fx, fy] = e.altKey
       ? [(x0 + x1) / 2, (y0 + y1) / 2]
       : [west ? x1 : x0, north ? y1 : y0];
-    const span = (a: number, b: number) => Math.max(MIN_SIZE, Math.abs(a - b));
+    // How far the dragged side is from the one holding still, on its own
+    // side of it: dragged past, it stops at the least a layer can be. By
+    // distance alone, it came back out mirrored on the far side, and the
+    // handle stood as far from the pointer as the pointer had gone.
+    const [sgnX, sgnY] = [west ? -1 : 1, north ? -1 : 1];
+    const spanX = (a: number) => Math.max(MIN_SIZE, (a - fx) * sgnX);
+    const spanY = (a: number) => Math.max(MIN_SIZE, (a - fy) * sgnY);
     // What the corner started as far from the one holding still: the
     // sides of the box being dragged, and the diagonal it runs along.
-    const [w0, h0] = [span(west ? x0 : x1, fx), span(north ? y0 : y1, fy)];
+    const [w0, h0] = [spanX(west ? x0 : x1), spanY(north ? y0 : y1)];
     /** How far along that diagonal the cursor has come.
      *
      * A dragged corner keeps the shape's proportions unless shift is
@@ -10244,7 +10305,7 @@ export function App() {
       // With neither axis caught, the diagonal decides; a caught axis is
       // exact — the corner is on that line and the other side follows
       // from the shape.
-      const along = (Math.abs(cx - fx) * w0 + Math.abs(cy - fy) * h0) / (w0 * w0 + h0 * h0);
+      const along = ((cx - fx) * sgnX * w0 + (cy - fy) * sgnY * h0) / (w0 * w0 + h0 * h0);
       return Math.max(MIN_SIZE / Math.max(w0, h0), onCaught() ?? cornerCaught(along) ?? along);
     };
     // A side moves one axis and leaves the other be, the way a side
@@ -10261,7 +10322,7 @@ export function App() {
       const s = free ? 0 : locked(lx, ly);
       const grip = e.altKey ? 2.0 : 1.0;
       let [w, h] = free
-        ? [span(lx, fx) * grip, span(ly, fy) * grip]
+        ? [spanX(lx) * grip, spanY(ly) * grip]
         : [w0 * s * grip, h0 * s * grip];
       if (along) w = x1 - x0;
       if (across) h = y1 - y0;
@@ -10301,7 +10362,7 @@ export function App() {
         const [dx, dy] = [pc[0] - pf[0], pc[1] - pf[1]];
         // Where the pointer puts the side's middle, and whether a line
         // is near it there.
-        const k0 = across ? span(lx, fx) / w0 : span(ly, fy) / h0;
+        const k0 = across ? spanX(lx) / w0 : spanY(ly) / h0;
         const m = [pf[0] + k0 * dx, pf[1] + k0 * dy];
         const tol = prefs.snap / view.zoom;
         const gx = Math.abs(dx) > 1e-6 ? snapAxis([m[0]], drag.snapX, tol) : null;
@@ -10320,8 +10381,8 @@ export function App() {
         setGuides((g) => (g.x[0] === shown.x[0] && g.y[0] === shown.y[0] ? g : shown));
         return Math.max(MIN_SIZE / Math.max(w0, h0), k);
       })();
-      const sx = along ? 1 : free ? (across ? sideOnLine : null) ?? span(lx, fx) / w0 : s;
-      const sy = across ? 1 : free ? (along ? sideOnLine : null) ?? span(ly, fy) / h0 : s;
+      const sx = along ? 1 : free ? (across ? sideOnLine : null) ?? spanX(lx) / w0 : s;
+      const sy = across ? 1 : free ? (along ? sideOnLine : null) ?? spanY(ly) / h0 : s;
       // A scale (sx, sy) about (fx, fy).
       M = { a: sx, b: 0, c: 0, d: sy, e: (1 - sx) * fx, f: (1 - sy) * fy };
     }
@@ -11349,8 +11410,13 @@ export function App() {
         bottom = keys.top;
       const top = room.top;
       const margin = 12;
-      const by =
-        box.bottom > bottom - margin
+      // A block taller than the room cannot be shown whole, and is left
+      // where it is: its foot brought up as it grew, the line being typed
+      // went off the top and each new line moved the page again.
+      const fits = box.bottom - box.top <= bottom - top - 2 * margin;
+      const by = !fits
+        ? 0
+        : box.bottom > bottom - margin
           ? bottom - margin - box.bottom
           : box.top < top + margin
             ? top + margin - box.top
@@ -11392,7 +11458,7 @@ export function App() {
       grown?.disconnect();
     };
   }, [editing]);
-  const beginInlineText = (fresh = false) => {
+  const beginInlineText = (fresh = false, caret?: [number, number]) => {
     if (
       !session ||
       !selectedLayer ||
@@ -11410,9 +11476,12 @@ export function App() {
     });
     setTimeout(() => {
       inlineRef.current?.focus();
-      inlineRef.current?.select();
+      if (caret) inlineRef.current?.setSelectionRange(caret[0], caret[1]);
+      else inlineRef.current?.select();
     }, 0);
   };
+  const beginInlineRef = useRef(beginInlineText);
+  beginInlineRef.current = beginInlineText;
   /** A block just dropped by the Text tool, to open for typing once it
    * is the picked layer (the render after it was added). */
   const typeIntoNewText = useRef(false);
@@ -22856,10 +22925,19 @@ function RawDevelopDialog({
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
+    // A list's own popup or a menu can take the release, which would
+    // leave the press held and every later typed change merged into one;
+    // a key pressed, or the window losing the pointer, ends it.
+    window.addEventListener("keydown", up, true);
+    window.addEventListener("contextmenu", up, true);
+    window.addEventListener("blur", up);
     return () => {
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointerup", up, true);
       window.removeEventListener("pointercancel", up, true);
+      window.removeEventListener("keydown", up, true);
+      window.removeEventListener("contextmenu", up, true);
+      window.removeEventListener("blur", up);
     };
   }, []);
   useEffect(() => {

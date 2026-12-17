@@ -515,6 +515,12 @@ pub struct Look {
     /// four times gave shadows a quarter as long.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page: bool,
+    /// Whether its type's size is in the page's terms too, grown and
+    /// shrunk with the layer as its border is. A look kept before kept the
+    /// size the text was set at, and is given as it was written: grown
+    /// again on the way out, a heading's own style halved it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub type_page: bool,
 }
 
 impl Look {
@@ -529,7 +535,10 @@ impl Look {
         }
         // And its type, drawn through the same transform: a heading grown
         // twice gave the block it was kept for half the size it showed.
-        if let (Some(text), true) = (&mut self.text, k.is_finite() && k > 0.0 && k != 1.0) {
+        if let (Some(text), true) = (
+            &mut self.text,
+            self.type_page && k.is_finite() && k > 0.0 && k != 1.0,
+        ) {
             type_grown(text, k);
         }
         self
@@ -567,7 +576,7 @@ impl Look {
             }
         }
         if let Some(text) = &mut out.text {
-            if k.is_finite() && k > 0.0 {
+            if self.type_page && k.is_finite() && k > 0.0 {
                 type_grown(text, k);
             }
         }
@@ -3465,6 +3474,7 @@ mod tests {
             blend: BlendMode::Normal,
             text: None,
             page: true,
+            type_page: true,
         };
         // An effect carried past what a number says is as far as can be,
         // not nothing: an outline of 3e38 given in a group grown four
@@ -3583,6 +3593,7 @@ mod tests {
             blend: BlendMode::Normal,
             text: None,
             page: true,
+            type_page: true,
         };
         for space in [
             Transform {

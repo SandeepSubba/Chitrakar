@@ -1642,6 +1642,16 @@ pub fn filter_reach(doc: &Document) -> u32 {
 /// not be exported at its own size.
 pub fn reach_past_page(doc: &Document) -> u32 {
     let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
+    reach_past_box(doc, [0.0, 0.0, w, h])
+}
+
+/// [`reach_past_page`] for any box on the page, `[x0, y0, x1, y1]`: what
+/// an export of a part of the page needs past the part's own edge. Read
+/// past the page's alone, a twirl's circle reaching well past a region
+/// inside the page was given no room there, and the region's own edge
+/// was twirled in where the page beyond it should have been.
+pub fn reach_past_box(doc: &Document, [x0, y0, x1, y1]: [f32; 4]) -> u32 {
+    let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
     doc.nodes()
         .map(|(id, node)| match &node.kind {
             NodeKind::Filter(Filter::Twirl { radius, center, .. })
@@ -1649,10 +1659,14 @@ pub fn reach_past_page(doc: &Document) -> u32 {
                 if ancestor_space(doc, *id) == Transform::default() =>
             {
                 let ([cx, cy], r) = warp_circle(*radius, *center, (w, h));
-                let over = (r - cx)
-                    .max(cx + r - w)
-                    .max(r - cy)
-                    .max(cy + r - h)
+                // A circle the box does not reach moves nothing in it.
+                if cx + r < x0 || cx - r > x1 || cy + r < y0 || cy - r > y1 {
+                    return 0;
+                }
+                let over = (x0 + r - cx)
+                    .max(cx + r - x1)
+                    .max(y0 + r - cy)
+                    .max(cy + r - y1)
                     .max(0.0);
                 // A pixel on the page reads from anywhere in the circle,
                 // and the circle's farthest past the page is this far.
@@ -5030,6 +5044,29 @@ fn render_child(
                         };
                         let pieces = stroke_pieces(shape, stroke);
                         let index = PieceIndex::of(&pieces);
+                        let fine = thin.as_ref().is_some_and(|(_, _, fine)| *fine);
+                        // A device pixel either side, in the layer's units
+                        // the way they are thinnest.
+                        let around = fine.then(|| {
+                            let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
+                            let det = t.a * t.d - t.b * t.c;
+                            let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
+                            let thinnest = ((squared - root) / 2.0).max(1e-12).sqrt();
+                            // Centred and doubled, so a band laid inside
+                            // or outside the outline is within it as well.
+                            chitrakar_doc::Stroke {
+                                width: 2.0 * stroke.width + 2.0 / thinnest,
+                                widths: Vec::new(),
+                                align: None,
+                                dash: Vec::new(),
+                                dash_offset: 0.0,
+                                cap: chitrakar_doc::StrokeCap::Square,
+                                join: chitrakar_doc::StrokeJoin::Round,
+                                ..stroke.clone()
+                            }
+                        });
+                        let around_pieces = around.as_ref().map(|a| stroke_pieces(shape, a));
+                        let around_index = around_pieces.as_ref().and_then(|p| PieceIndex::of(p));
                         paint_shape(
                             target,
                             doc,
@@ -5039,12 +5076,20 @@ fn render_child(
                             blend,
                             clip,
                             Some(&StrokeGeom {
-                                fine: thin.as_ref().is_some_and(|(_, _, fine)| *fine),
+                                fine,
                                 width: stroke.width,
                                 align: stroke_align(shape, stroke),
                                 pad: stroke_pad(shape, stroke),
                                 pieces: &pieces,
                                 index: index.as_ref(),
+                                near: around.as_ref().zip(around_pieces.as_ref()).map(|(a, p)| {
+                                    NearGeom {
+                                        width: a.width,
+                                        align: stroke_align(shape, a),
+                                        pieces: p,
+                                        index: around_index.as_ref(),
+                                    }
+                                }),
                             }),
                             mask,
                         );
@@ -8753,6 +8798,20 @@ struct StrokeGeom<'a> {
     /// sample, a line of three thousand points tested three thousand
     /// pieces a sample, and a chart took minutes to draw.
     index: Option<&'a PieceIndex>,
+    /// For a fine hairline, the band widened by a device pixel each way,
+    /// solid and square-ended: a pixel whose middle is outside it cannot
+    /// be touched, and is passed over as any other pixel is. Without it
+    /// every pixel of the stroke's whole box was sampled sixty-four times,
+    /// and a layer squashed to three quarters drew ten times slower.
+    near: Option<NearGeom<'a>>,
+}
+
+/// The neighbourhood of a fine hairline (`StrokeGeom::near`).
+struct NearGeom<'a> {
+    width: f32,
+    align: StrokeAlign,
+    pieces: &'a [StrokePiece],
+    index: Option<&'a PieceIndex>,
 }
 
 /// A stroke's pieces filed in a grid over their bounds, so a point asks
@@ -9448,8 +9507,17 @@ fn pixel_coverage(
         .into_iter()
         .all(|(dx, dy)| covers(fx + dx, fy + dy) == inside);
     let fine = stroke.is_some_and(|s| s.fine);
-    if uniform && !fine {
+    if uniform && (!fine || inside) {
         return if inside { 1.0 } else { 0.0 };
+    }
+    // A fine hairline's pixel far from it, by its neighbourhood: nothing.
+    if uniform {
+        if let Some(n) = stroke.and_then(|s| s.near.as_ref()) {
+            let (x, y) = inv.at(fx + 0.5, fy + 0.5);
+            if !stroke_covers(shape, n.width, n.align, n.pieces, n.index, x, y) {
+                return 0.0;
+            }
+        }
     }
     // A hairline sampled eight to a side: thinner than a pixel one way, a
     // band a quarter thick fell between four rows and drew nothing.

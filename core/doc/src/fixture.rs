@@ -370,6 +370,7 @@ pub fn everything() -> Fixture {
                 blend: BlendMode::Multiply,
                 text: None,
                 page: false,
+                type_page: false,
             },
         }],
     })
@@ -4772,6 +4773,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                     opacity: 1.0,
                     blend: BlendMode::Normal,
                     page: false,
+                    type_page: false,
                     // Taken from a block of text, so the style carries
                     // how it was set and the wire is asked to say so.
                     text: Some(crate::TextLook {

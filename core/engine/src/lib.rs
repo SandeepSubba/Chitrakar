@@ -11798,7 +11798,10 @@ impl Session {
                 let (mut cx0, mut cy0, mut cx1, mut cy1) = (pw, ph, 0, 0);
                 if plane.len() == (pw as usize) * (ph as usize) {
                     for (i, c) in plane.iter().enumerate() {
-                        if *c > 0.0 {
+                        // Past the blur's leftovers: a feathered region's
+                        // running sums leave a trace in every pixel after
+                        // it, and the fill reached the page's far edges.
+                        if *c > 1.0 / 512.0 {
                             let (x, y) = ((i % pw as usize) as u32, (i / pw as usize) as u32);
                             cx0 = cx0.min(x);
                             cy0 = cy0.min(y);
@@ -11927,6 +11930,7 @@ impl Session {
             blend: node.blend,
             text,
             page: true,
+            type_page: true,
         }
         .carried(
             chitrakar_render::ancestor_space(&self.doc, id),
@@ -13659,9 +13663,19 @@ impl Session {
             // Read off the picture, a faded base over a solid layer showed
             // twice, and over a clear page every clipped picture went
             // unclipped and what was clipped above it held to the picture.
+            // And a picture itself see-through where its base is solid —
+            // a blur or a twirl clipped to a picture in a group reads the
+            // group's emptiness beside it — shows the base through it,
+            // where the page shows what is under the group.
             let doubles = if clipped {
-                base.as_ref()
-                    .is_none_or(|(px, opacity, _)| *opacity < 1.0 || see_through(px))
+                base.as_ref().is_none_or(|(px, opacity, _)| {
+                    *opacity < 1.0
+                        || see_through(px)
+                        || rgba
+                            .chunks_exact(4)
+                            .zip(px.chunks_exact(4))
+                            .any(|(p, b)| b[3] == 255 && p[3] < 255)
+                })
             } else {
                 see_through(&rgba)
             };
@@ -14064,13 +14078,33 @@ impl Session {
                 .max(height as f32 / self.doc.meta.height.max(1) as f32)
         };
         chitrakar_doc::canvas_fits(width, height)
-            && Self::export_room(
+            && Self::room_past(
                 width,
                 height,
                 self.export_past(scale),
                 sharpening,
                 self.surfaces_deep() + self.part_of_page(width, height, scale),
             )
+            .is_some()
+    }
+
+    /// The most room past an export's edge there is memory for, from
+    /// `past` down by halves to none: a twirl whose circle hangs a
+    /// thousand pixels past a 12-megapixel photograph asked for room that
+    /// eight surfaces of could not be had, and the export was refused
+    /// though the picture alone fitted. Less room is less of what lies
+    /// past the edge read in; no room at all, and no export.
+    fn room_past(width: u32, height: u32, past: u32, sharpening: bool, deep: usize) -> Option<u32> {
+        let mut past = past;
+        loop {
+            if Self::export_room(width, height, past, sharpening, deep) {
+                return Some(past);
+            }
+            if past == 0 {
+                return None;
+            }
+            past /= 2;
+        }
     }
 
     /// The surfaces more an export of part of the page holds: a layer
@@ -14179,7 +14213,18 @@ impl Session {
     /// How far past its edge an export at `scale` is drawn: as far as a
     /// filter, an effect or a softened edge reads across it.
     fn export_past(&self, scale: f32) -> u32 {
-        let filters = chitrakar_render::reach_past_page(&self.doc) as f32 * scale;
+        self.export_past_at(scale, None)
+    }
+
+    /// [`Session::export_past`] for a part of the page (`[x, y, w, h]`),
+    /// as far as a twirl's circle reaches past the part rather than past
+    /// the page.
+    fn export_past_at(&self, scale: f32, region: Option<[f32; 4]>) -> u32 {
+        let reach = match region {
+            Some([x, y, w, h]) => chitrakar_render::reach_past_box(&self.doc, [x, y, x + w, y + h]),
+            None => chitrakar_render::reach_past_page(&self.doc),
+        };
+        let filters = reach as f32 * scale;
         let effects = chitrakar_render::effects_reach(&self.doc) * scale * 2.0;
         let softening = chitrakar_render::softening_reach(&self.doc) * scale;
         let most = filters.max(effects).max(softening);
@@ -14290,7 +14335,7 @@ impl Session {
         // a softened mask the border crossed came out hard all along it,
         // the file unlike the screen — a part of the page along its
         // border, and the whole page along the page's edge.
-        let past = self.export_past(scale);
+        let past = self.export_past_at(scale, region);
         let (sw, sh) = (pw.saturating_add(2 * past), ph.saturating_add(2 * past));
         let past = if chitrakar_doc::canvas_fits(sw, sh) {
             past
@@ -14301,17 +14346,17 @@ impl Session {
         // already holding twenty-six photographs, the export's surfaces
         // could not be had and the engine stopped. Asked for and let go,
         // the room is the allocator's to hand straight back.
-        if !Self::export_room(
+        let Some(past) = Self::room_past(
             pw,
             ph,
             past,
             self.output_sharpen > 0.0,
             self.surfaces_deep() + self.part_of_page(pw, ph, scale),
-        ) {
+        ) else {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory left to make a picture of {pw} × {ph}; remove some layers, or make it smaller"
             )));
-        }
+        };
         let mut surface = Surface::new(pw + 2 * past, ph + 2 * past);
         chitrakar_render::render_region_at(
             &self.doc,
@@ -17202,6 +17247,34 @@ mod tests {
         assert!(
             x >= 13.0 && y >= 13.0 && x + w <= 47.0 && y + h <= 47.0,
             "held to the disc: {:?}",
+            [x, y, w, h]
+        );
+        // Feathered too: the blur's leftovers reached the page's far edges.
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    radial: true,
+                    from: [30.0, 30.0],
+                    to: [45.0, 45.0],
+                },
+                invert: false,
+                feather: 3.0,
+            })),
+        })
+        .unwrap();
+        let id = s
+            .fill_selection(chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            })
+            .unwrap();
+        let [x, y, w, h] = s.bounds_of(id).unwrap();
+        assert!(
+            x >= 3.0 && y >= 3.0 && x + w <= 57.0 && y + h <= 57.0,
+            "feathered, still held to the disc: {:?}",
             [x, y, w, h]
         );
     }
@@ -42263,6 +42336,52 @@ mod tests {
             let shown = chitrakar_codecs::decode(&png).unwrap();
             assert_eq!((shown.width, shown.height), (400, 300));
         }
+        // A part of the page is drawn with room for as far as the circle
+        // reaches past the part: given only what it hung past the page,
+        // the part twirled its own edge in where the page went on.
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let corner = add_rect(&mut s, "Corner", 200.0, 150.0);
+        // Turned, so its edges cross the part slantwise: an edge read
+        // again past the part is not the page there.
+        let (sin, cos) = 0.5f32.sin_cos();
+        s.apply(Command::SetTransform {
+            id: corner,
+            transform: Transform {
+                a: cos,
+                b: sin,
+                c: -sin,
+                d: cos,
+                e: 120.0,
+                f: 20.0,
+            },
+        })
+        .unwrap();
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::filter(
+                "twirl",
+                Filter::Twirl {
+                    degrees: 90.0,
+                    radius: 1.0,
+                    center: [0.5, 0.5],
+                },
+            )),
+        })
+        .unwrap();
+        let page = s.render_scaled(1.0, None).unwrap();
+        let part = s
+            .render_scaled(1.0, Some([150.0, 100.0, 100.0, 100.0]))
+            .unwrap();
+        let mut worst = 0.0f32;
+        for y in 0..100 {
+            for x in 0..100 {
+                let (a, b) = (part.get(x, y), page.get(150 + x, 100 + y));
+                worst = worst.max((a.r - b.r).abs()).max((a.a - b.a).abs());
+            }
+        }
+        assert!(worst < 0.02, "the part is the page there: {worst}");
     }
 
     /// A filter goes where the page goes: a twirl's centre stays on the
