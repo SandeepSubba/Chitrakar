@@ -6064,13 +6064,17 @@ export function App() {
         else selectAll();
       }
       // Typed in a box too, which has no use for either: Ctrl+D in the
-      // bar's Grow box opened the browser's "Bookmark this page".
-      if (fired === "pick-inverse") {
+      // bar's Grow box opened the browser's "Bookmark this page". Not in
+      // the canvas's typing box, though: the step either makes set the
+      // words being typed down as a step of their own, with the box still
+      // open, and Escape no longer put the block back.
+      const inTypingBox = e.target instanceof Element && !!e.target.closest(".inline-text");
+      if (inTypingBox && (fired === "pick-inverse" || fired === "deselect")) e.preventDefault();
+      else if (fired === "pick-inverse") {
         e.preventDefault();
         if (typing) settleTyped();
         pickInverse();
-      }
-      if (fired === "deselect") {
+      } else if (fired === "deselect") {
         if (typing) settleTyped();
         e.preventDefault();
         deselectAll();
@@ -11569,14 +11573,19 @@ export function App() {
         copy.style.top = `${el.offsetTop}px`;
         copy.style.transform = cs.transform;
         copy.style.transformOrigin = cs.transformOrigin;
-        copy.textContent = el.value.slice(0, el.selectionEnd);
+        // The end the caret is at: a pick drawn upwards has it at its start,
+        // and the far end, standing still, was kept in sight instead.
+        copy.textContent = el.value.slice(
+          0,
+          el.selectionDirection === "backward" ? el.selectionStart : el.selectionEnd,
+        );
         const mark = document.createElement("span");
         mark.textContent = "\u200b";
         copy.appendChild(mark);
         (el.parentElement ?? document.body).appendChild(copy);
         const r = mark.getBoundingClientRect();
         copy.remove();
-        return [r.top + owed.y, r.bottom + owed.y] as const;
+        return [r.top + owed.y, r.bottom + owed.y, r.left + owed.x, r.right + owed.x] as const;
       })();
       const by = !fits
         ? caretLine === null
@@ -11595,8 +11604,21 @@ export function App() {
       // caret off screen. Its end is kept in sight, and its start when
       // it is wider than the canvas.
       const right = Math.min(room.right, seen ? seen.offsetLeft + seen.width : window.innerWidth);
-      const bx =
-        box.right > right - margin && box.right - box.left < right - room.left - 2 * margin
+      // A box wider than the room keeps the caret in sight, as a box
+      // taller does: a long line, or a tall block turned a quarter, kept
+      // its start in view and the caret ran off the right.
+      const fitsAcross = box.right - box.left <= right - room.left - 2 * margin;
+      const bx = !fitsAcross
+        ? caretLine === null
+          ? box.left < room.left + margin && box.right < right - margin
+            ? room.left + margin - box.left
+            : 0
+          : caretLine[3] > right - margin
+            ? right - margin - caretLine[3]
+            : caretLine[2] < room.left + margin
+              ? room.left + margin - caretLine[2]
+              : 0
+        : box.right > right - margin
           ? right - margin - box.right
           : box.left < room.left + margin
             ? room.left + margin - box.left
@@ -14331,8 +14353,28 @@ export function App() {
   };
 
   /** Attach an ellipse mask inscribed in the layer's current bounds. */
+  /** Whether the picked layer's mask is held by a lock, said when it is:
+   * the panel's and the menu's mask rows set, inverted, softened and
+   * removed a locked layer's mask, which Reveal, Hide and the brush
+   * refuse. */
+  const maskLocked = (): boolean => {
+    if (!selectedLayer || !heldByLock(selectedLayer.id)) return false;
+    alert(
+      `${selectedLayer.name} ${selectedLayer.locked ? "is locked" : "is in a locked group"}, so its mask is left as it is.`,
+    );
+    return true;
+  };
   const addMask = (kind: "ellipse" | "rect" | "linear" | "radial") => {
     if (!session || !selectedLayer) return;
+    if (maskLocked()) return;
+    // A mask already worn — a dodge layer's brushing, a region hidden —
+    // is asked about before it is replaced: Layer › Mask's rows put a new
+    // one over it without a word, and the dodging was gone.
+    if (
+      selectedMask !== null &&
+      !window.confirm(`${selectedLayer.name} already wears a mask. Replace it with the new one?`)
+    )
+      return;
     // A mask is written in the layer's parent space, so inscribe it in the
     // layer's bounds *there* — mapping its own box through its own
     // transform — rather than in document bounds, which only agree while
@@ -17251,9 +17293,9 @@ export function App() {
           ...(selectedLayer && selectedMask !== null
             ? [
                 SEP,
-                item("mask-remove", "trash", "Delete mask", () =>
-                  run({ SetMask: { id: selectedLayer.id, mask: null } }),
-                ),
+                item("mask-remove", "trash", "Delete mask", () => {
+                  if (!maskLocked()) run({ SetMask: { id: selectedLayer.id, mask: null } });
+                }),
               ]
             : []),
         ]),
@@ -20297,6 +20339,10 @@ export function App() {
                   ref={inlineRef}
                   className={mirrored ? "inline-text" : "inline-text as-typed"}
                   aria-label="Text on canvas"
+                  // The box's own menu, of the words picked in it: let on
+                  // to the canvas, its Copy, Cut and Delete took the
+                  // whole layer.
+                  onContextMenu={(e) => e.stopPropagation()}
                   value={inlineText.value}
                   spellCheck={false}
                   style={{
@@ -21129,7 +21175,7 @@ export function App() {
               <button
                 onClick={clipSelection}
                 disabled={!clippable}
-                aria-pressed={selectedLayer?.clipped ?? false}
+                aria-pressed={clipRows().primary?.clipped ?? false}
                 title={tip("Clip to layer below", "clip")}
                 aria-label="Clip to layer below"
               >
@@ -22210,11 +22256,18 @@ export function App() {
                     // An adjustment or a filter has nothing of its own to
                     // cast a shadow or wear an outline: one given it was a
                     // history step that changed nothing, as Blend was.
-                    disabled={!!selectedLayer && !blends(selectedLayer.id) && selectedEffects.length === 0}
+                    // And none past the most a layer wears, which a file is
+                    // held to as it opens (`Effect::MOST_ON_A_LAYER`).
+                    disabled={
+                      (!!selectedLayer && !blends(selectedLayer.id) && selectedEffects.length === 0) ||
+                      selectedEffects.length >= 64
+                    }
                     title={
-                      !!selectedLayer && !blends(selectedLayer.id)
-                        ? "An adjustment or a filter changes what is under it, and has nothing of its own to wear an effect"
-                        : undefined
+                      selectedEffects.length >= 64
+                        ? "A layer wears at most 64 effects"
+                        : !!selectedLayer && !blends(selectedLayer.id)
+                          ? "An adjustment or a filter changes what is under it, and has nothing of its own to wear an effect"
+                          : undefined
                     }
                     aria-label="Add effect"
                   >
@@ -22277,22 +22330,23 @@ export function App() {
                   <input
                     type="checkbox"
                     checked={selectedMask.invert}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (maskLocked()) return;
                       run({
                         SetMask: {
                           id: selectedLayer.id,
                           mask: { ...selectedMask!, invert: e.target.checked },
                         },
-                      })
-                    }
+                      });
+                    }}
                     aria-label="Invert mask"
                   />
                   Invert mask
                   <button
                     className="mask-button"
-                    onClick={() =>
-                      run({ SetMask: { id: selectedLayer.id, mask: null } })
-                    }
+                    onClick={() => {
+                      if (!maskLocked()) run({ SetMask: { id: selectedLayer.id, mask: null } });
+                    }}
                   >
                     Remove
                   </button>
@@ -22313,6 +22367,8 @@ export function App() {
                     step={0.5}
                     value={selectedMask.feather ?? 0}
                     aria-label="Mask feather"
+                    // Held by a lock, as the mask's other rows are.
+                    disabled={heldByLock(selectedLayer.id)}
                     onValue={(v) =>
                       preview({
                         SetMask: {

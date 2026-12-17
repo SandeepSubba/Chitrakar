@@ -2832,6 +2832,11 @@ impl Effect {
     pub const LONGEST: f32 = 4000.0;
     /// The farthest a shadow is set off its layer, either way.
     pub const FARTHEST: f32 = 100_000.0;
+    /// The most effects one layer wears. Each is drawn over the whole
+    /// layer, so a file of a few kilobytes giving one layer five thousand
+    /// shadows held the page for minutes; more than this are let go of as
+    /// such a file is opened, and said.
+    pub const MOST_ON_A_LAYER: usize = 64;
 
     /// Hold this effect's numbers to what can be drawn (see
     /// `Document::hold_effects_in_range`); whether any had to change.

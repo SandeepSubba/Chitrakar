@@ -1188,6 +1188,19 @@ impl Document {
         held
     }
 
+    /// Effects past [`Effect::MOST_ON_A_LAYER`] on any layer let go of,
+    /// the first of them kept; how many. Not a step.
+    pub fn hold_effect_counts(&mut self) -> usize {
+        let mut gone = 0;
+        for node in self.nodes.values_mut() {
+            if node.effects.len() > Effect::MOST_ON_A_LAYER {
+                gone += node.effects.len() - Effect::MOST_ON_A_LAYER;
+                node.effects.truncate(Effect::MOST_ON_A_LAYER);
+            }
+        }
+        gone
+    }
+
     /// Every layer placed past what a layer can be placed by — a number
     /// that is no number, or past a billion, as a hand-written file or
     /// an older build's Repeat could leave — held to what can be, and
@@ -2796,6 +2809,13 @@ impl Document {
     /// refused: a list off the tree draws nothing and holds nothing the
     /// page shows. Owed, like `settle_next_id`, by anything that reads a
     /// document in, before anything asks a layer for its parent.
+    ///
+    /// So is a list keyed by a layer that holds nothing — a rectangle
+    /// given children, or a group whose kind was made a shape with its
+    /// list left behind. Nothing drew them, but the list was kept: the
+    /// panel left them out, and deleting the layer could not be undone
+    /// (putting it back refused a layer that holds nothing holding a list)
+    /// and lost the step.
     pub fn drop_lists_off_the_tree(&mut self) {
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![self.root];
@@ -2803,12 +2823,22 @@ impl Document {
             if !seen.insert(id) {
                 continue;
             }
+            let holds =
+                id == self.root || self.nodes.get(&id).is_some_and(|n| n.kind.holds_children());
+            if !holds {
+                continue;
+            }
             if let Some(kids) = self.children.get(&id) {
                 stack.extend(kids.iter().copied());
             }
         }
         let before = self.children.len();
-        self.children.retain(|id, _| seen.contains(id));
+        let root = self.root;
+        let nodes = &self.nodes;
+        self.children.retain(|id, _| {
+            seen.contains(id)
+                && (*id == root || nodes.get(id).is_some_and(|n| n.kind.holds_children()))
+        });
         if self.children.len() != before {
             self.parents_read.take();
             self.parents_built = false;
@@ -4499,6 +4529,38 @@ mod tests {
     /// lists itself and the page's root, or one that lists a layer of the
     /// page a second time — is forgotten on the way in, so no layer is
     /// given a second parent or a loop of them.
+    /// A layer given more effects than one can wear keeps the first of
+    /// them, and says how many it let go of.
+    #[test]
+    fn effects_past_the_most_are_let_go() {
+        let mut doc = Document::new(100, 100, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: rect("many"),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        let one = Effect::DropShadow {
+            dx: 2.0,
+            dy: 2.0,
+            blur: 1.0,
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 0.5,
+            spread: 0.0,
+        };
+        doc.nodes.get_mut(&id).unwrap().effects = vec![one; Effect::MOST_ON_A_LAYER + 7];
+        assert_eq!(doc.hold_effect_counts(), 7);
+        assert_eq!(doc.node(id).unwrap().effects.len(), Effect::MOST_ON_A_LAYER);
+        assert_eq!(doc.hold_effect_counts(), 0);
+    }
+
     #[test]
     fn lists_off_the_tree_are_forgotten() {
         let mut doc = Document::new(100, 100, ColorMode::Rgb);
@@ -4519,6 +4581,20 @@ mod tests {
         assert_eq!(read.parent_of(kept), Some(root), "nor a layer a second one");
         assert_eq!(read.parent_of(NodeId(900)), None);
         assert!(read.check_structure().is_ok());
+        // A list keyed by a layer that holds nothing — even an empty one —
+        // is forgotten too, and the layer can then be removed and put back.
+        for list in [vec![], vec![NodeId(900)]] {
+            let mut read: Document = serde_json::from_str(&json).unwrap();
+            read.children.insert(kept, list);
+            read.drop_lists_off_the_tree();
+            assert!(!read.children.contains_key(&kept));
+            let mut history = History::default();
+            history
+                .apply(&mut read, Command::RemoveNode { id: kept })
+                .unwrap();
+            history.undo(&mut read).unwrap();
+            assert_eq!(read.parent_of(kept), Some(root), "put back");
+        }
     }
 
     #[test]

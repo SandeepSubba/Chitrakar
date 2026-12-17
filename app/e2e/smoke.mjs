@@ -25349,6 +25349,38 @@ assert(
   await page.waitForTimeout(250);
   const last = (await page.locator(".history li:not(.history-start):not(.future)").last().textContent()) ?? "";
   assert(last.includes("Deselect"), `Ctrl+D in a box lets the region go (${last})`);
+
+  // The hundred-and-seventh: a right-click in the typing box is the box's
+  // own (its Copy took the whole layer), and Ctrl+D there sets nothing
+  // down as a step.
+  await pickTool("Text");
+  await page.mouse.click(...at(60, 230));
+  await page.waitForTimeout(300);
+  await page.keyboard.type("Hello");
+  const box = page.locator("textarea.inline-text");
+  const typedSteps = await steps();
+  await box.click({ button: "right" });
+  await page.waitForTimeout(200);
+  assert((await page.locator(".context-menu").count()) === 0, "a right-click in the typing box opens no layer menu");
+  await page.keyboard.press("Control+d");
+  await page.waitForTimeout(250);
+  assert((await box.count()) === 1 && (await steps()) === typedSteps, "Ctrl+D in the typing box makes no step and keeps it open");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(250);
+
+  // A mask row on a layer that wears one already asks before replacing
+  // it: Layer › Mask's rows put a new one over a dodge layer's brushing.
+  await pickTool("Move");
+  await rows.nth(0).click();
+  await page.waitForTimeout(150);
+  await (await menuItem("Layer", "Add rectangle mask")).click();
+  await page.waitForTimeout(250);
+  const masked = await steps();
+  dialogAnswer = "dismiss";
+  await (await menuItem("Layer", "Add graduated mask")).click();
+  await page.waitForTimeout(250);
+  dialogAnswer = "accept";
+  assert(/already wears a mask/.test(lastDialog ?? "") && (await steps()) === masked, `a mask worn already is asked about, and kept when declined (${lastDialog})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

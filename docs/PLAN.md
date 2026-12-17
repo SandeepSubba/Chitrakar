@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-seventh: round 106's region check missing holes
+     and pieces and refusing soft edges, the caret off the side of a
+     quarter-turned block; the typing box's right-click acting on the
+     layer, a backward pick's caret lost, Ctrl+D setting typing down;
+     a layer that holds nothing given children, an undo refused and
+     lost, a brushed selection traced on every edit, thousands of
+     effects on one layer; mask rows replacing a mask unasked and
+     acting on locked layers.
      The hundred-and-sixth: round 105's marked right-to-left text
      copied out of order in poppler, the caret off-screen after Ctrl+End
      and in a turned block, F10 then Escape hiding a typed number, Group
@@ -13395,6 +13403,56 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventh audit (December 2026).** Its check of round
+  106: a region with a hole in it, or of two pieces with the layer
+  between them, was judged by its outlines' box and taken for over a
+  layer in the hole, so Delete hid nothing as a step and Paste put down
+  a layer drawing nothing (every shape region judged ring by ring); a
+  brushed region's soft edge over a layer past its half-cover line was
+  said to be "nowhere over" it and Delete refused (only shapes are
+  judged); in a tall block turned a quarter, or a line wider than the
+  canvas, the caret ran off the side, the box's start kept in sight (the
+  caret kept in sight across as down); the Layers panel's Clip button
+  read another layer than the one it acts on. Limits: brushing a mask
+  of another kind lets go of its knobs and handles, its feather moved
+  inside the stroke's confine; a share from the system's share sheet is
+  asked about, its origin unknown; a region over a layer's shadow alone
+  is "nowhere over" it.
+  Its editing pass, text on the canvas: a right-click in the typing box
+  opened the layer's menu, and its Copy, Cut and Delete took the whole
+  layer (the box's own menu); a pick drawn upwards in a tall block kept
+  its still end in sight and the caret went off the top (the end the
+  caret is at); Ctrl+D or Ctrl+Shift+I while typing set the words down
+  as a step with the box still open, and Escape no longer put the block
+  back (they do nothing there). Limits: a line wider than the canvas on
+  a desktop as on a phone is followed by its caret only; the block's
+  handles lie under the typing box; text along a shape is typed where
+  it was first put down; Ctrl+Z after Ctrl+S in the box has no steps of
+  its own; an accent typed after a larger letter keeps the smaller
+  size; a face run un-bolded stays in the file.
+  Its files pass, the .chitra format: a layer that holds nothing given
+  a list of children — even an empty one — opened with them hidden, and
+  deleting it could not be undone: putting it back was refused with
+  words about a tree, and the step was lost (such lists dropped as the
+  file opens; a refused undo or redo keeps its step); a brushed
+  selection was traced again on every refresh, seconds an edit (the
+  last trace kept); five thousand effects on one layer held the page
+  for minutes (64 a layer, more let go of as the file opens and said,
+  and Add effect stops there). Limits: a paint stroke of thousands of
+  points with a brush thousands of pixels wide, or a selection brushed
+  so, takes a minute to draw; a run's size of a million lays out
+  slowly once; a second manifest in the zip is not said; a draft's
+  `parts` record that is not JSON reads as every picture missing; a
+  font listed under two names keeps one.
+  Its interface pass, adjustments and the develop window: Layer › Mask
+  › Add rectangle, ellipse, graduated or radial mask put a new mask
+  over one already worn — a dodge layer's brushing — without a word
+  (asked first), and the panel's and the menu's mask rows set,
+  inverted, softened and removed a locked layer's mask (refused, said).
+  Limits: merging a photograph with a filter reads past the page's
+  edge; a locked adjustment's settings still change from the panel;
+  Pick a grey stays armed when another tool is taken; Warming pressed
+  again makes a step; chords pressed mid-drag on a slider act on it.
   **A hundred-and-sixth audit (December 2026).** Its check of round
   105: a marked cluster's text in reading order was turned round again
   by poppler (pdftotext, Evince, Okular), which put a Hebrew letter's

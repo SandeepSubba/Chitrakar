@@ -838,8 +838,17 @@ type RegionPicture = (
     Vec<u8>,
 );
 
+/// A region traced from its pixels, the page's width and height it was
+/// traced on, and its outlines (`Session::traced`).
+type Traced = (chitrakar_doc::Mask, u32, u32, Vec<Vec<[f32; 2]>>);
+
 pub struct Session {
     doc: Document,
+    /// The last region traced from its pixels (`region_rings`), with the
+    /// page size it was traced on: the ants read it on every refresh, and
+    /// a brushed region of a few thousand points was traced again each
+    /// time, seconds an edit.
+    traced: std::sync::Mutex<Option<Traced>>,
     /// Which document this is, for the clipboard: a layer's id means
     /// something only in the document it was made in.
     origin: u64,
@@ -1048,6 +1057,7 @@ impl Session {
             serials: 0,
             undo: Vec::new(),
             forgotten: 0,
+            traced: std::sync::Mutex::new(None),
             redo: Vec::new(),
             cleared_redo: None,
             page_kept: false,
@@ -2388,7 +2398,17 @@ impl Session {
         match self.undo.pop() {
             None => Ok(false),
             Some(entry) => {
-                let redo = self.apply_internal(entry.inverse)?;
+                // A step whose inverse is refused stays where it was: taken
+                // off first, it was lost, and the work it would have put
+                // back with it. (Commands are atomic, so nothing of it was
+                // applied.)
+                let redo = match self.apply_internal(entry.inverse.clone()) {
+                    Ok(redo) => redo,
+                    Err(e) => {
+                        self.undo.push(entry);
+                        return Err(e);
+                    }
+                };
                 self.redo.push(HistoryEntry {
                     inverse: redo,
                     label: entry.label,
@@ -2437,7 +2457,14 @@ impl Session {
         match self.redo.pop() {
             None => Ok(false),
             Some(entry) => {
-                let inverse = self.apply_internal(entry.inverse)?;
+                // Kept, as Undo keeps it, if it is refused.
+                let inverse = match self.apply_internal(entry.inverse.clone()) {
+                    Ok(inverse) => inverse,
+                    Err(e) => {
+                        self.redo.push(entry);
+                        return Err(e);
+                    }
+                };
                 self.undo.push(HistoryEntry {
                     inverse,
                     label: entry.label,
@@ -9316,6 +9343,13 @@ impl Session {
             // of picking out a layer's brushed mask before anything here
             // needed it.
             let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+            if let Ok(kept) = self.traced.lock() {
+                if let Some((m, kw, kh, rings)) = kept.as_ref() {
+                    if (*kw, *kh) == (w, h) && m == mask {
+                        return Ok(rings.clone());
+                    }
+                }
+            }
             let clip = chitrakar_render::ClipRect {
                 x0: 0,
                 y0: 0,
@@ -9340,7 +9374,11 @@ impl Session {
                 0.5
             };
             let inside: Vec<bool> = cover.iter().map(|c| *c >= line).collect();
-            return Ok(chitrakar_render::trace_pixels(&inside, w, h));
+            let rings = chitrakar_render::trace_pixels(&inside, w, h);
+            if let Ok(mut kept) = self.traced.lock() {
+                *kept = Some((mask.clone(), w, h, rings.clone()));
+            }
+            return Ok(rings);
         };
         let t = *transform;
         let mut rings: Vec<Vec<[f32; 2]>> = chitrakar_render::shape_rings(shape)
@@ -9995,6 +10033,13 @@ impl Session {
         let Some(region) = self.doc.selection() else {
             return Ok(true);
         };
+        // Only a shape is judged. A brushed region or a picture's is soft
+        // past the line it is traced at, half its own most: a layer just
+        // beyond that line was said to be "nowhere" under a region whose
+        // soft edge was over it, and would have been hidden.
+        if !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) {
+            return Ok(true);
+        }
         // An outline that cannot be had is not judged: the copy or the
         // hiding goes ahead as it did.
         let Ok(rings) = self.region_rings(region) else {
@@ -10007,23 +10052,24 @@ impl Session {
             return Ok(true);
         };
         let (c0, d0, c1, d1) = (c0 - grow, d0 - grow, c1 + grow, d1 + grow);
-        if !region.invert {
-            let mut b = chitrakar_render::Bounds::None;
-            for p in rings.iter().flatten() {
-                b = b.union(chitrakar_render::Bounds::Rect(p[0], p[1], p[0], p[1]));
-            }
-            return Ok(match b {
-                chitrakar_render::Bounds::Rect(a0, b0, a1, b1) => {
-                    a0 < c1 && c0 < a1 && b0 < d1 && d0 < b1
-                }
-                _ => true,
-            });
+        // Nowhere near the box, by the outlines' own box, is nowhere.
+        let mut b = chitrakar_render::Bounds::None;
+        for p in rings.iter().flatten() {
+            b = b.union(chitrakar_render::Bounds::Rect(p[0], p[1], p[0], p[1]));
         }
-        // Inside out (its outlines are the page's edge and the hole, as
-        // `region_rings` gives them): the layer escapes only if its box
-        // sits wholly in the hole — no corner of an outline inside the
-        // box, no edge crossing it, and the box's middle outside what the
-        // outlines pick.
+        if let chitrakar_render::Bounds::Rect(a0, b0, a1, b1) = b {
+            if !(a0 < c1 && c0 < a1 && b0 < d1 && d0 < b1) {
+                return Ok(false);
+            }
+        }
+        // Otherwise ring by ring, for a region inside out (its outlines
+        // the page's edge and the hole, as `region_rings` gives them), one
+        // with a hole cut in it, or one of pieces with the layer between
+        // them — judged by the outlines' box alone, the last two were
+        // taken for over the layer, and Delete hid nothing as a step. The
+        // layer is missed only if its box lies wholly outside what is
+        // picked: no corner of an outline inside the box, no edge
+        // crossing it, and the box's middle outside the outlines.
         let inside_box = |p: [f32; 2]| p[0] > c0 && p[0] < c1 && p[1] > d0 && p[1] < d1;
         let cross = |p: [f32; 2], q: [f32; 2], r: [f32; 2], t: [f32; 2]| {
             let side = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
@@ -16825,6 +16871,7 @@ impl Session {
         // A damaged or hand-written file's effects are held to what can
         // be drawn, rather than freezing the page drawing them.
         let held = opened.doc.hold_effects_in_range();
+        let too_many = opened.doc.hold_effect_counts();
         // And a layer placed past reason, held to what can be placed.
         let placed = opened.doc.hold_places_in_reason();
         // And guides, comps' places and filters' lengths, said apart; and
@@ -16884,6 +16931,14 @@ impl Session {
                 "{held} layer effect{} asked for more than can be drawn, and {} held to what can",
                 if held == 1 { "" } else { "s" },
                 if held == 1 { "is" } else { "are" },
+            ));
+        }
+        if too_many > 0 {
+            session.import_notes.push(format!(
+                "{too_many} layer effect{} past the {} one layer can wear {} let go of",
+                if too_many == 1 { "" } else { "s" },
+                chitrakar_doc::Effect::MOST_ON_A_LAYER,
+                if too_many == 1 { "was" } else { "were" },
             ));
         }
         if placed > 0 {
@@ -22827,6 +22882,57 @@ mod tests {
             if meets {
                 session.undo().unwrap();
             }
+            assert_eq!(steps(&session), before, "{what}");
+        }
+        // A region with a hole cut in it, the layer wholly in the hole;
+        // and two pieces with the layer between them. Taken for over it
+        // by the outlines' box alone.
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        for (what, cuts) in [
+            (
+                "in the hole",
+                vec![
+                    (
+                        rect(260.0, 220.0),
+                        Transform::translation(20.0, 40.0),
+                        "replace",
+                    ),
+                    (
+                        rect(160.0, 140.0),
+                        Transform::translation(70.0, 80.0),
+                        "subtract",
+                    ),
+                ],
+            ),
+            (
+                "between the pieces",
+                vec![
+                    (
+                        rect(40.0, 300.0),
+                        Transform::translation(40.0, 0.0),
+                        "replace",
+                    ),
+                    (
+                        rect(40.0, 300.0),
+                        Transform::translation(250.0, 0.0),
+                        "union",
+                    ),
+                ],
+            ),
+        ] {
+            for (shape, at, how) in cuts {
+                session.pick_region(shape, at, how).unwrap();
+            }
+            let before = steps(&session);
+            assert!(session.copy_region(small).is_err(), "copy, {what}");
+            assert!(
+                session.mask_from_selection(small, true).is_err(),
+                "hide, {what}"
+            );
             assert_eq!(steps(&session), before, "{what}");
         }
     }
