@@ -620,6 +620,10 @@ function pointToSegment(
 const DRAFT_DB = "chitrakar";
 const DRAFT_STORE = "drafts";
 const PART = "part:";
+/** Where a part too large for one record keeps its pieces, and how large
+ * each is (`draftWrite`). */
+const PIECE = "piece:";
+const PART_PIECE = 64 * 1024 * 1024;
 /** The drafts' database, opened once and kept open: opened afresh for
  * each draft, the one begun as a slow phone's page was left never got as
  * far as opening, and the last seconds of work went with the page. */
@@ -733,8 +737,31 @@ function draftWrite(
   return new Promise((resolve, reject) => {
     const tx = db.transaction(DRAFT_STORE, "readwrite");
     const store = tx.objectStore(DRAFT_STORE);
-    for (const [key, value] of put) store.put(value, key);
-    for (const key of remove) store.delete(key);
+    for (const [key, value] of put) {
+      // A part past what the browser keeps in one record (Chromium's is
+      // 127 MB: a 100-megapixel photograph's PNG is near twice that) is
+      // kept in pieces, and its own record says how many: refused whole,
+      // no draft was kept from the moment such a picture was placed, an
+      // older one was offered as the last session, and every edit stalled
+      // the page trying again.
+      if (key.startsWith(PART) && value instanceof Uint8Array && value.length > PART_PIECE) {
+        const name = key.slice(PART.length);
+        store.delete(IDBKeyRange.bound(`${PIECE}${name}#`, `${PIECE}${name}#\uffff`));
+        const pieces = Math.ceil(value.length / PART_PIECE);
+        for (let i = 0; i < pieces; i++)
+          store.put(value.slice(i * PART_PIECE, (i + 1) * PART_PIECE), `${PIECE}${name}#${String(i).padStart(4, "0")}`);
+        store.put({ pieces, length: value.length }, key);
+        continue;
+      }
+      store.put(value, key);
+    }
+    for (const key of remove) {
+      store.delete(key);
+      if (key.startsWith(PART)) {
+        const name = key.slice(PART.length);
+        store.delete(IDBKeyRange.bound(`${PIECE}${name}#`, `${PIECE}${name}#\uffff`));
+      }
+    }
     tx.oncomplete = () => resolve();
     tx.onerror = tx.onabort = () => reject(tx.error);
   });
@@ -1050,10 +1077,25 @@ async function getDraftParts(names: string[]): Promise<Map<string, Uint8Array>> 
   const out = new Map<string, Uint8Array>();
   if (!db) return out;
   const got = await draftRead<unknown>(db, names.map((n) => PART + n));
-  names.forEach((n, i) => {
+  for (const [i, n] of names.entries()) {
     const b = got[i];
     if (b instanceof Uint8Array) out.set(n, b);
-  });
+    else if (b && typeof b === "object" && "pieces" in b && "length" in b) {
+      // Kept in pieces: put back together, and only whole.
+      const { pieces, length } = b as { pieces: number; length: number };
+      const keys = Array.from({ length: pieces }, (_, k) => `${PIECE}${n}#${String(k).padStart(4, "0")}`);
+      const bits = await draftRead<unknown>(db, keys);
+      if (bits.every((x) => x instanceof Uint8Array)) {
+        const whole = new Uint8Array(length);
+        let at = 0;
+        for (const x of bits as Uint8Array[]) {
+          whole.set(x, at);
+          at += x.length;
+        }
+        if (at === length) out.set(n, whole);
+      }
+    }
+  }
   return out;
 }
 
@@ -2580,6 +2622,10 @@ function snapAxis(
 
 interface HandleDrag {
   corner: Handle;
+  /** From where the handle was pressed to the handle itself, on the page:
+   * the handle follows the pointer by the drag, not onto the pointer, or
+   * a press a few pixels off its middle jumped the layer by as much. */
+  grab?: [number, number];
   id: NodeId;
   t0: Transform;
   b0: [number, number, number, number];
@@ -4525,7 +4571,9 @@ export function App() {
     setView((v) => {
       const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), v.zoom * factor));
       const k = zoom / v.zoom;
-      return { zoom, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k };
+      // On whole device pixels, as zoomBy and zoomTo leave it: back at
+      // 100% by the Zoom tool, the page sat between pixels and blurred.
+      return { zoom, x: onDevicePixel(cx - (cx - v.x) * k), y: onDevicePixel(cy - (cy - v.y) * k) };
     });
   }, []);
 
@@ -6410,8 +6458,10 @@ export function App() {
         // Keep the document point under the cursor fixed.
         return {
           zoom,
-          x: cx - ((cx - v.x) / v.zoom) * zoom,
-          y: cy - ((cy - v.y) / v.zoom) * zoom,
+          // At a whole zoom, on whole device pixels, as the keys leave it:
+          // a notch in and one out ended at 100% between pixels, blurred.
+          x: Math.abs(zoom - Math.round(zoom)) < 1e-9 ? onDevicePixel(cx - ((cx - v.x) / v.zoom) * zoom) : cx - ((cx - v.x) / v.zoom) * zoom,
+          y: Math.abs(zoom - Math.round(zoom)) < 1e-9 ? onDevicePixel(cy - ((cy - v.y) / v.zoom) * zoom) : cy - ((cy - v.y) / v.zoom) * zoom,
         };
       });
     };
@@ -8290,10 +8340,15 @@ export function App() {
         // locked, a drag on empty page gave it a gradient.
         if (c === undefined || c === null || heldByLock(c)) continue;
         const k = JSON.parse(session.kind_json(c)) as NodeKind;
-        // Not a line, nor a shape drawn as its outline only, which has no
-        // inside to lay a ramp in: given one, it was filled between the
-        // curve and its chord, the line itself unchanged.
-        if (typeof k === "object" && "Vector" in k && (k.Vector.fill || k.Vector.gradient || !k.Vector.stroke)) {
+        // Not a line (an open path), which has no inside to lay a ramp
+        // in: given one, it was filled between the curve and its chord,
+        // the line itself unchanged. A closed shape drawn as its outline
+        // has an inside, and takes one.
+        if (
+          typeof k === "object" &&
+          "Vector" in k &&
+          !("Path" in k.Vector.shape && !k.Vector.shape.Path.closed && !k.Vector.fill && !k.Vector.gradient)
+        ) {
           id = c;
           vector = k.Vector;
           break;
@@ -8436,10 +8491,14 @@ export function App() {
         let next: NodeKind | null = null;
         if (typeof k === "object") {
           if ("Vector" in k) {
-            // A line, or a shape drawn as its outline only, is its stroke,
-            // as a palette colour takes it: poured into, it was filled
-            // between the curve and its chord, a blob, the line unchanged.
-            const line = !k.Vector.fill && !k.Vector.gradient && !!k.Vector.stroke;
+            // A line is its stroke, as a palette colour takes it: poured
+            // into, it was filled between the curve and its chord, a blob,
+            // the line unchanged.
+            // Only an open path: a closed shape drawn as its outline has an
+            // inside to pour into, and the bucket filled it before.
+            const sh = k.Vector.shape;
+            const line =
+              !k.Vector.fill && !k.Vector.gradient && !!k.Vector.stroke && "Path" in sh && !sh.Path.closed;
             next = e.altKey || line
               ? {
                   Vector: {
@@ -9758,15 +9817,17 @@ export function App() {
         zoomAt(zb[0], zb[1], 1.25);
         return;
       }
-      // The box, in the document's own units, filled with the window.
+      // The box, in the document's own units, filled with the window past
+      // its rulers: filled edge to edge, its left and top were under them.
       setView((v) => {
         const [x0, y0] = [(Math.min(zb[0], zb[2]) - v.x) / v.zoom, (Math.min(zb[1], zb[3]) - v.y) / v.zoom];
         const [dw, dh] = [w / v.zoom, h / v.zoom];
-        const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), Math.min(host.clientWidth / dw, host.clientHeight / dh)));
+        const [rw, rh] = [host.clientWidth - RULER, host.clientHeight - RULER];
+        const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), Math.min(rw / dw, rh / dh)));
         return {
           zoom,
-          x: host.clientWidth / 2 - (x0 + dw / 2) * zoom,
-          y: host.clientHeight / 2 - (y0 + dh / 2) * zoom,
+          x: onDevicePixel(RULER + rw / 2 - (x0 + dw / 2) * zoom),
+          y: onDevicePixel(RULER + rh / 2 - (y0 + dh / 2) * zoom),
         };
       });
       return;
@@ -10286,8 +10347,7 @@ export function App() {
         snapY,
         many,
       };
-      handleDragRef.current.start =
-        boxPoint(handleDragRef.current, e) ?? undefined;
+      grabHandle(handleDragRef.current, e);
       (e.target as Element).setPointerCapture(e.pointerId);
       return;
     }
@@ -10308,9 +10368,29 @@ export function App() {
           ? { background: kind.Artboard.background }
           : undefined,
     };
-    handleDragRef.current.start =
-      boxPoint(handleDragRef.current, e) ?? undefined;
+    grabHandle(handleDragRef.current, e);
     (e.target as Element).setPointerCapture(e.pointerId);
+  };
+
+  /** Where the pressed handle is, and how far the press was from it. */
+  const grabHandle = (drag: HandleDrag, e: React.PointerEvent) => {
+    const [x0, y0, x1, y1] = drag.b0;
+    const c = drag.corner as string;
+    const lx = c.includes("w") ? x0 : c.includes("e") ? x1 : (x0 + x1) / 2;
+    const ly = c.includes("n") ? y0 : c.includes("s") ? y1 : (y0 + y1) / 2;
+    const [px, py] = docPoint(e);
+    let at: [number, number] = [lx, ly];
+    if (!drag.many && session) {
+      const t = drag.t0;
+      const [qx, qy] = [t.a * lx + t.c * ly + t.e, t.b * lx + t.d * ly + t.f];
+      const P = toTransform(session.parent_space_of(drag.id));
+      at = [P.a * qx + P.c * qy + P.e, P.b * qx + P.d * qy + P.f];
+    }
+    const grab: [number, number] = [at[0] - px, at[1] - py];
+    // Only a press on the handle, not one that landed far from it.
+    drag.grab = Math.hypot(grab[0], grab[1]) * view.zoom < 40 ? grab : undefined;
+    const g = drag.grab ?? [0, 0];
+    drag.start = boxPoint(drag, e, [px + g[0], py + g[1]]) ?? undefined;
   };
 
   /** A pointer, in the space a handle drag's box is written in: the
@@ -10348,6 +10428,10 @@ export function App() {
     // corner — done in document space, where the lines are, and before
     // the point is carried into the layer's own space.
     let [px, py] = docPoint(e);
+    if (drag.grab) {
+      px += drag.grab[0];
+      py += drag.grab[1];
+    }
     const next: Guides = { x: [], y: [] };
     // Which axes caught a line: with the proportions locked, a caught
     // axis is the one the corner has to land exactly on, and the other
@@ -10458,7 +10542,13 @@ export function App() {
         tries.push({ d: Math.abs(sx.delta), k: (at[0] + sx.delta - pf[0]) / (pc[0] - pf[0]), g: { x: [sx.guide], y: [] } });
       if (sy.guide !== null && Math.abs(pc[1] - pf[1]) > 1e-6)
         tries.push({ d: Math.abs(sy.delta), k: (at[1] + sy.delta - pf[1]) / (pc[1] - pf[1]), g: { x: [], y: [sy.guide] } });
-      const best = tries.filter((t) => t.k > 0).sort((a, b) => a.d - b.d)[0];
+      // Only a catch that moves the corner no further than the snap's own
+      // reach: along a diagonal near level, a line a pixel off moved the
+      // corner a hundred along it, and the layer jumped and stuck.
+      const reach = Math.hypot(pc[0] - pf[0], pc[1] - pf[1]);
+      const best = tries
+        .filter((t) => t.k > 0 && Math.abs(t.k - k) * reach <= tol * 1.5)
+        .sort((a, b) => a.d - b.d)[0];
       if (!best) return null;
       setGuides((g) => (g.x[0] === best.g.x[0] && g.y[0] === best.g.y[0] ? g : best.g));
       return best.k;
@@ -10539,6 +10629,9 @@ export function App() {
             ? (m[1] + gy.delta - pf[1]) / dy
             : NaN;
         if (!(Number.isFinite(k) && k > 0)) return null;
+        // As a corner's: not one that carries the side far from the
+        // pointer, as a side running nearly along the line did.
+        if (Math.abs(k - k0) * Math.hypot(dx, dy) > tol * 1.5) return null;
         const shown: Guides = useX ? { x: [gx!.guide!], y: [] } : { x: [], y: [gy!.guide!] };
         setGuides((g) => (g.x[0] === shown.x[0] && g.y[0] === shown.y[0] ? g : shown));
         return Math.max(MIN_SIZE / Math.max(w0, h0), k);

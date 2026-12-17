@@ -10066,6 +10066,20 @@ impl Session {
         {
             if let (Some(res), Some(inv)) = (self.doc.resource(resource_id), transform.inverted()) {
                 let (rw, rh) = (res.width as f32, res.height as f32);
+                // Inside out, by what of the layer is on the page, as a
+                // shape's region is: off the page, outside the picture,
+                // counted as picked, and a layer whose part on the page
+                // lay wholly in the hole was taken for under it.
+                let (c0, d0, c1, d1) = if region.invert {
+                    let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+                    let b = (c0.max(0.0), d0.max(0.0), c1.min(w), d1.min(h));
+                    if !(b.0 < b.2 && b.1 < b.3) {
+                        return Ok(true);
+                    }
+                    b
+                } else {
+                    (c0, d0, c1, d1)
+                };
                 let (mut tx0, mut ty0, mut tx1, mut ty1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for (x, y) in [(c0, d0), (c1, d0), (c1, d1), (c0, d1)] {
                     let (u, v) = (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f);
@@ -23094,6 +23108,22 @@ mod tests {
                 .unwrap();
             assert_eq!(session.copy_region(small).is_ok(), meets, "a matte at {x0}");
         }
+        // A picture's region turned inside out round the part of the layer
+        // on the page: off the page is not over it.
+        let mut grey = vec![0u8; 300 * 300];
+        for y in 80..170 {
+            for x in 0..80 {
+                grey[y * 300 + x] = 255;
+            }
+        }
+        session
+            .pick_matte(&grey, 300, 300, None, 0.0, "replace")
+            .unwrap();
+        session.pick_inverse().unwrap();
+        assert!(
+            session.copy_region(small).is_err(),
+            "inside out, the part on the page in the hole"
+        );
     }
 
     /// A picture's region a pixel wide across a big layer is over it,

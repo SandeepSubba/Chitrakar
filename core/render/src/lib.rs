@@ -9395,8 +9395,23 @@ fn hairline(
     // its other way left alone — is not widened, it is only sampled
     // finely: probed at five points, a pixel's line squashed to a quarter
     // drew in dashes with half its ink, at 100% and in every 1× export.
+    // Only under half a pixel that way: from half to three quarters it
+    // drew near enough right before, and sampling it finely drew squashed
+    // pages two to six times slower. And at least an eighth of a pixel,
+    // widened that far and its colour shared to keep its ink: thinner, it
+    // slipped between even the fine samples, and a line squashed to a
+    // tenth vanished at some places as it moved.
     if shown >= 1.0 {
-        return (stroke.width * thinnest < 0.75).then(|| (stroke.clone(), 1.0, true));
+        let across = stroke.width * thinnest;
+        if across >= 0.5 {
+            return None;
+        }
+        let width = stroke.width.max(0.125 / thinnest.max(1e-6));
+        let wide = chitrakar_doc::Stroke {
+            width,
+            ..stroke.clone()
+        };
+        return Some((wide, stroke.width / width, true));
     }
     // At least half a pixel across the thinnest scale, so long as that
     // is no more than two across the widest; and sampled finely wherever
@@ -12942,7 +12957,12 @@ fn at_reach(
 /// An oil paint's square, in device pixels past the pixel: the radius
 /// at the view's scale, rounded, sixty-four at the most.
 pub fn oil_radius(radius: f32, scale: f32) -> usize {
-    let r = radius * scale;
+    // The window scaled, not the radius: a window of 2r+1 pixels is one
+    // of (2r+1)·scale at the scale drawn. Scaled by its radius, a median
+    // of one at 2× read five pixels where six are, and a speck of two by
+    // two the 1× export took away won the vote in the zoomed view and in
+    // every @2x export.
+    let r = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
     if r.is_finite() {
         r.round().clamp(0.0, 64.0) as usize
     } else {
@@ -13353,7 +13373,12 @@ fn halftone_ink(
 /// How many device pixels each way a median of `radius` reads, at a
 /// view of `scale`: whole pixels, and no more than 64.
 pub fn median_radius(radius: f32, scale: f32) -> usize {
-    let r = radius * scale;
+    // The window scaled, not the radius: a window of 2r+1 pixels is one
+    // of (2r+1)·scale at the scale drawn. Scaled by its radius, a median
+    // of one at 2× read five pixels where six are, and a speck of two by
+    // two the 1× export took away won the vote in the zoomed view and in
+    // every @2x export.
+    let r = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
     if r.is_finite() {
         r.round().clamp(0.0, 64.0) as usize
     } else {
@@ -13364,7 +13389,12 @@ pub fn median_radius(radius: f32, scale: f32) -> usize {
 /// How many device pixels each way a surface blur of `radius` reads, at
 /// a view of `scale`: whole pixels, and no more than [`SURFACE_MOST`].
 pub fn surface_radius(radius: f32, scale: f32) -> usize {
-    let r = radius * scale;
+    // The window scaled, not the radius: a window of 2r+1 pixels is one
+    // of (2r+1)·scale at the scale drawn. Scaled by its radius, a median
+    // of one at 2× read five pixels where six are, and a speck of two by
+    // two the 1× export took away won the vote in the zoomed view and in
+    // every @2x export.
+    let r = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
     if r.is_finite() {
         r.round().clamp(0.0, SURFACE_MOST as f32) as usize
     } else {
@@ -19415,43 +19445,67 @@ mod tests {
     /// five points, it drew in dashes, a third of its columns empty.
     #[test]
     fn a_line_squashed_one_way_is_unbroken() {
-        let mut doc = Document::new(200, 100, ColorMode::Rgb);
-        let root = doc.root();
-        let mut node = Node::vector("ring", VectorShape::Ellipse { rx: 80.0, ry: 80.0 });
-        if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
-            *fill = None;
-            *stroke = Some(chitrakar_doc::Stroke {
-                color: RED,
-                width: 1.0,
-                widths: Vec::new(),
-                dash: Vec::new(),
-                dash_offset: 0.0,
-                cap: StrokeCap::Butt,
-                join: Default::default(),
-                start_marker: Default::default(),
-                end_marker: Default::default(),
-                align: None,
-            });
+        for (d, step) in [
+            (0.25f32, 0.0f32),
+            (0.1, 0.0),
+            (0.1, 0.5),
+            (0.05, 0.0),
+            (0.05, 0.3),
+        ] {
+            let mut doc = Document::new(200, 100, ColorMode::Rgb);
+            let root = doc.root();
+            let mut node = Node::vector("ring", VectorShape::Ellipse { rx: 80.0, ry: 80.0 });
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width: 1.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: StrokeCap::Butt,
+                    join: Default::default(),
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                    align: None,
+                });
+            }
+            node.transform = Transform {
+                a: 1.0,
+                d,
+                e: 20.0,
+                f: 50.0 + step,
+                ..Default::default()
+            };
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let out = render(&doc).unwrap();
+            // Along the top of the ring, near its middle, every column has
+            // ink, about as much as the line holds.
+            for x in 70u32..130 {
+                let ink: f32 = (44..62).map(|y| out.get(x, y).a).sum();
+                assert!(
+                    ink > 0.02,
+                    "squashed to {d}, moved {step}: column {x} drew {ink}"
+                );
+            }
         }
-        node.transform = Transform {
-            a: 1.0,
-            d: 0.25,
-            e: 20.0,
-            f: 50.0,
-            ..Default::default()
-        };
-        doc.apply(Command::AddNode {
-            parent: root,
-            index: 0,
-            node: Box::new(node),
-        })
-        .unwrap();
-        let out = render(&doc).unwrap();
-        // Along the top of the ring, near its middle, every column has ink.
-        for x in 70u32..130 {
-            let ink: f32 = (44..58).map(|y| out.get(x, y).a).sum();
-            assert!(ink > 0.1, "column {x} drew {ink}");
-        }
+    }
+
+    /// A median's window scales by its side: at 2× a median of one reads
+    /// a window at least as wide as the 1× one drawn twice as large.
+    #[test]
+    fn a_medians_window_scales_by_its_side() {
+        assert_eq!(median_radius(1.0, 1.0), 1);
+        assert!(2 * median_radius(1.0, 2.0) + 1 >= 6);
+        assert_eq!(median_radius(1.0, 3.0), 4);
+        assert_eq!(median_radius(4.0, 1.0), 4);
+        assert_eq!(oil_radius(2.0, 1.0), 2);
+        assert_eq!(surface_radius(3.0, 1.0), 3);
     }
 
     #[test]

@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-tenth: round 109's squashed lines drawn slowly
+     and vanishing below a tenth, hollow shapes no longer filled, a
+     9600-dpi PNG reopening at 72, the SVG colour note raised by text,
+     an inside-out picture region round a layer off the page; handles
+     snapping far along a near-level diagonal and jumping by the press
+     offset, 100% left between pixels, the zoom box under the rulers;
+     a draft part past one record silently dropping the crash draft;
+     Reduce noise weaker zoomed in and in @2x exports.
      The hundred-and-ninth: round 108's PDF placing past the page's
      fit, thin picture regions missed over big layers, a mask changed
      since it was taken out replaced unasked; pictures past 2400 dpi
@@ -13417,6 +13425,52 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-tenth audit (December 2026).** Its check of round
+  109: a line squashed one way between half and three quarters of a
+  pixel was sampled finely, and squashed pages drew two to six times
+  slower (fine only under half a pixel), and one squashed below about a
+  tenth still vanished at some places (widened to an eighth of a pixel,
+  its colour shared); the bucket coloured the outline of a closed shape
+  drawn as its outline and the gradient passed it by, so it could no
+  longer be filled (only an open path is a line); a 9600-dpi PNG read
+  back as 9600.006 and opened at 72 (rounded before it is judged, and
+  past 9600 read as 9600); the SVG colour note was raised by text, a
+  comment or a script (read only where colours are written); a picture's
+  region turned inside out round a layer hanging off the page counted
+  the page's outside as picked (judged by what of the layer is on the
+  page). Limits: a gradient dragged from a line over a shape passes the
+  shape by; a copied region's texels are read through a plain gamma;
+  inch rulers at 9600 dpi tick sparsely; a feathered picture region
+  errs toward taking a layer.
+  Its editing pass, adjustments and filters: Reduce noise (and Oil
+  paint and Surface blur) scaled their radius rather than their window,
+  so at 2× a median of one read five pixels where six are, and specks
+  the 1× export took away stayed in the zoomed view and every @2x
+  export (the window scaled). Limits: in a layered PSD, where Reduce
+  noise takes a cut-out's pixels away entirely, the layers it was made
+  from show again; a one-dimensional .cube table is off near black;
+  Vignette, Twirl, Pinch and Radial blur centre on the page under Only
+  on; Posterize rounds its end bands half as wide as Photoshop; Levels'
+  input black can pass its white; a PDF draws adjusted areas at four
+  times.
+  Its files pass, .chitra files and drafts: a picture or an original
+  whose draft part is past what Chromium keeps in one record (127 MB —
+  a 100-megapixel photograph's PNG) was refused, no draft was kept from
+  then on, an older one was offered as the last session, and every
+  edit stalled the page trying again (kept in pieces of 64 MB, put back
+  together whole). Limits: a file carrying one cut of a family under
+  other bytes renames the whole family.
+  Its interface pass, the view, guides and snapping: a corner keeping
+  its proportions, or a side, caught a line its path ran nearly along
+  and jumped size and stuck far from the pointer (only a catch within
+  the snap's own reach); a handle pressed off its middle jumped by the
+  offset (the grab kept); the wheel and the Zoom tool back at 100% left
+  the page between pixels, blurred (on whole pixels); the Zoom tool's
+  box was filled edge to edge and its left and top lay under the
+  rulers (filled past them). Limits: View › Grid has no 64; a flipped
+  layer's rotate knob is below it; zooming to the least and back
+  drifts; guides take no typed place and no lock; numpad zoom chords
+  are untested.
   **A hundred-and-ninth audit (December 2026).** Its check of round
   108: a PDF placed at another resolution than the page's was scaled
   from the size the engine had already fitted to the page, so it came

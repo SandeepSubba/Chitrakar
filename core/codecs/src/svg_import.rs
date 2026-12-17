@@ -711,7 +711,33 @@ fn left_out(data: &[u8]) -> Vec<String> {
                 .into(),
         );
     }
-    if modern_colours(text) {
+    // Read where colours are written — the colour attributes, a style
+    // attribute, a stylesheet — not the whole file: text, a comment, a
+    // title or a script that said "color(" or "lab(" raised the note over
+    // colours that came in right.
+    let mut said = String::new();
+    for n in doc.descendants() {
+        if n.has_tag_name("style") {
+            said.push_str(n.text().unwrap_or(""));
+            said.push('\n');
+        }
+        for a in n.attributes() {
+            if matches!(
+                a.name(),
+                "fill"
+                    | "stroke"
+                    | "stop-color"
+                    | "flood-color"
+                    | "lighting-color"
+                    | "color"
+                    | "style"
+            ) {
+                said.push_str(a.value());
+                said.push('\n');
+            }
+        }
+    }
+    if modern_colours(&said) {
         notes.push(
             "colours written in CSS Color 4's newer forms (a slash before the alpha, hsl in degrees or turns, hwb, lab, lch, color()) are not read, and come in black"
                 .into(),
@@ -5418,6 +5444,16 @@ mod tests {
                 "{css}"
             );
         }
+        // Said only where colours are written.
+        let quiet = "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- lab(1 2 3) --><title>rgb(see /x)</title><text>Pick a color(s)</text><rect fill=\"#fc0\"/></svg>";
+        assert!(left_out(quiet.as_bytes())
+            .iter()
+            .all(|n| !n.contains("CSS Color 4")));
+        let loud =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"oklch(0.7 0.1 30)\"/></svg>";
+        assert!(left_out(loud.as_bytes())
+            .iter()
+            .any(|n| n.contains("CSS Color 4")));
     }
 
     #[test]

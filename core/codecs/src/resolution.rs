@@ -17,16 +17,21 @@ pub fn picture_dpi(bytes: &[u8]) -> Option<f32> {
     } else {
         None
     }?;
-    if !(dpi.is_finite() && (1.0..=9600.0).contains(&dpi)) {
+    if !dpi.is_finite() {
         return None;
     }
-    // A metre's worth of pixels said whole is a hair off a round dpi.
+    // A metre's worth of pixels said whole is a hair off a round dpi —
+    // and is rounded before it is judged: 9600 dpi written as pixels a
+    // metre read back as 9600.006, past the most, and opened at 72.
     let near = dpi.round();
-    Some(if (dpi - near).abs() < 0.05 {
+    let dpi = if (dpi - near).abs() < 0.05 {
         near
     } else {
         (dpi * 100.0).round() / 100.0
-    })
+    };
+    // Past the most a page can be (an @3x export of a 9600-dpi page), the
+    // most: the nearest the page can say, where none opened it at 72.
+    (dpi >= 1.0).then_some(dpi.min(9600.0))
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
@@ -180,6 +185,12 @@ mod tests {
         png.push(1);
         png.extend_from_slice(&[0; 4]);
         assert_eq!(picture_dpi(&png), Some(300.0));
+        // The most a page can be, written as pixels a metre (377953), a
+        // hair past it: read as the most, not as none.
+        let at = 8 + 8;
+        png[at..at + 4].copy_from_slice(&377953u32.to_be_bytes());
+        png[at + 4..at + 8].copy_from_slice(&377953u32.to_be_bytes());
+        assert_eq!(picture_dpi(&png), Some(9600.0));
     }
 
     #[test]
