@@ -4866,6 +4866,12 @@ impl Session {
                 *g = gradient;
             }
             n.opacity = from.opacity + (to.opacity - from.opacity) * t;
+            // And what hangs off the ends and how they sit on what is
+            // under them, as the nearer end has them: the steps came with
+            // no shadow and laid Normal over a band the ends multiplied.
+            let nearer = if t < 0.5 { &from } else { &to };
+            n.effects = nearer.effects.clone();
+            n.blend = nearer.blend;
             n.transform = Transform::translation(x0, y0);
             cmds.push(Command::AddNode {
                 parent: group_id,
@@ -11767,14 +11773,46 @@ impl Session {
             // Three sigma out, which is where a Gaussian has nothing
             // left to say, clamped to the page: the fade has nowhere
             // else to go.
-            let pad = if soft_of_itself {
-                f32::INFINITY
-            } else {
-                feather * 3.0
-            };
+            let pad = if soft_of_itself { 0.0 } else { feather * 3.0 };
             let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
-            let (bx0, by0) = ((x0 - pad).max(0.0), (y0 - pad).max(0.0));
-            let (bx1, by1) = ((x1 + pad).min(w), (y1 + pad).min(h));
+            let (mut bx0, mut by0) = ((x0 - pad).max(0.0), (y0 - pad).max(0.0));
+            let (mut bx1, mut by1) = ((x1 + pad).min(w), (y1 + pad).min(h));
+            // A region soft of itself is held to where it covers anything,
+            // read off the page: page-sized, a subject's fill inside a
+            // frame was never wholly in it and stayed out of its export.
+            if soft_of_itself {
+                let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
+                let whole = chitrakar_render::ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: pw,
+                    y1: ph,
+                };
+                let plane = chitrakar_render::mask_plane_over(
+                    &self.doc,
+                    &region,
+                    Transform::default(),
+                    whole,
+                    (pw, ph),
+                );
+                let (mut cx0, mut cy0, mut cx1, mut cy1) = (pw, ph, 0, 0);
+                if plane.len() == (pw as usize) * (ph as usize) {
+                    for (i, c) in plane.iter().enumerate() {
+                        if *c > 0.0 {
+                            let (x, y) = ((i % pw as usize) as u32, (i / pw as usize) as u32);
+                            cx0 = cx0.min(x);
+                            cy0 = cy0.min(y);
+                            cx1 = cx1.max(x + 1);
+                            cy1 = cy1.max(y + 1);
+                        }
+                    }
+                }
+                if cx1 > cx0 && cy1 > cy0 {
+                    (bx0, by0, bx1, by1) = (cx0 as f32, cy0 as f32, cx1 as f32, cy1 as f32);
+                } else {
+                    (bx0, by0, bx1, by1) = (0.0, 0.0, w, h);
+                }
+            }
             node.kind = NodeKind::Vector {
                 shape: VectorShape::Rect {
                     width: (bx1 - bx0).max(0.0),
@@ -15245,8 +15283,10 @@ impl Session {
         // page takes the picture's own size. Nothing is disturbed by it,
         // since there was nothing there — which is exactly the condition
         // being asked, rather than "the page looks empty".
-        let opening =
-            index == 0 && self.undo.is_empty() && !self.page_kept && (width, height) != (pw, ph);
+        // A picture the page's own size is opened too, the page left as
+        // it is: placed, the document kept no name and no resolution of
+        // the picture's, which a pixel larger had.
+        let opening = index == 0 && self.undo.is_empty() && !self.page_kept;
         // A picture larger than a page can be — a hundred-megapixel
         // camera's — opens on the largest page that can, in its own
         // proportions, taken down to fill it, and says so. It opened on
@@ -15282,23 +15322,26 @@ impl Session {
             }
         }
         if opening && chitrakar_doc::canvas_fits(width, height) {
+            let add = Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            };
+            let step = if (width, height) == (pw, ph) {
+                add
+            } else {
+                Command::Batch(vec![
+                    Command::ResizeCanvas {
+                        width,
+                        height,
+                        dx: 0.0,
+                        dy: 0.0,
+                    },
+                    add,
+                ])
+            };
             return self
-                .apply_labeled(
-                    Command::Batch(vec![
-                        Command::ResizeCanvas {
-                            width,
-                            height,
-                            dx: 0.0,
-                            dy: 0.0,
-                        },
-                        Command::AddNode {
-                            parent: root,
-                            index,
-                            node: Box::new(node),
-                        },
-                    ]),
-                    Some(format!("Open {name}")),
-                )
+                .apply_labeled(step, Some(format!("Open {name}")))
                 .map(|()| id);
         }
         // Otherwise it is being placed on a page that is already
@@ -17132,6 +17175,35 @@ mod tests {
             top > middle && middle > low && low > 10 && top > 200,
             "a fade: {top} {middle} {low}"
         );
+        // A soft region is held to where it covers, not the page, so a
+        // fill inside a frame can go into it.
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    radial: true,
+                    from: [30.0, 30.0],
+                    to: [45.0, 45.0],
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let id = s
+            .fill_selection(chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            })
+            .unwrap();
+        let [x, y, w, h] = s.bounds_of(id).unwrap();
+        assert!(
+            x >= 13.0 && y >= 13.0 && x + w <= 47.0 && y + h <= 47.0,
+            "held to the disc: {:?}",
+            [x, y, w, h]
+        );
     }
 
     /// A region that traces to nothing — a gradient lying off the page —
@@ -18938,6 +19010,16 @@ mod tests {
                 .unwrap();
         }
         let ids = session.document().children_of(root).unwrap().to_vec();
+        // Both ends multiplied: so are the steps between them, which were
+        // laid Normal over what the ends multiplied into.
+        for id in &ids {
+            session
+                .apply(Command::SetBlendMode {
+                    id: *id,
+                    blend: chitrakar_doc::BlendMode::Multiply,
+                })
+                .unwrap();
+        }
         let before = session.history_labels().0.len();
         // Asked for from the upper one: the blend still runs from the
         // lower one up.
@@ -18950,6 +19032,13 @@ mod tests {
         );
         let steps = session.document().children_of(group).unwrap().to_vec();
         assert_eq!(steps.len(), 3);
+        for step in &steps {
+            assert_eq!(
+                session.document().node(*step).unwrap().blend,
+                chitrakar_doc::BlendMode::Multiply,
+                "the steps blend as the ends do"
+            );
+        }
         // Halfway: a square of twenty, halfway along, halfway purple.
         let [x0, y0, w, h] = session.bounds_of(steps[1]).unwrap();
         assert!(
@@ -22122,6 +22211,27 @@ mod tests {
         );
     }
 
+    /// A picture the page's own size put on an empty page is opened —
+    /// named for it, one undo — as one a pixel larger is: it was placed,
+    /// and the document kept no name of the picture's.
+    #[test]
+    fn a_picture_the_pages_size_is_opened() {
+        let mut s = Session::new(8, 6, ColorMode::Rgb);
+        s.place_rendered(8, 6, vec![200; 8 * 6 * 4], "shot.png")
+            .unwrap();
+        assert_eq!(
+            s.history_labels().0.last().map(String::as_str),
+            Some("Open shot.png")
+        );
+        assert_eq!((s.document().meta.width, s.document().meta.height), (8, 6));
+        s.undo().unwrap();
+        assert!(s
+            .document()
+            .children_of(s.document().root())
+            .unwrap()
+            .is_empty());
+    }
+
     /// A comp kept before its layers were grouped: the group moved after
     /// is put back by showing the comp, as the layers' own move was.
     #[test]
@@ -24053,6 +24163,60 @@ mod tests {
         let (both, _) = session.render_cached().unwrap();
         assert_eq!(both.get(5, 5).a, 1.0, "left and then right is neither");
         assert_cache_matches_fresh(&mut session);
+    }
+
+    #[test]
+    fn a_style_kept_off_grown_text_gives_the_size_it_shows() {
+        // A heading of thirty grown twice shows sixty: kept as a style and
+        // given to another block, that block was set at thirty.
+        let mut s = Session::new(400, 200, ColorMode::Rgb);
+        let root = s.document().root();
+        let ink = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut heading = Node::text(
+            "head",
+            chitrakar_doc::TextSpec::new("HEAD", 30.0, ink.clone()),
+        );
+        heading.transform = Transform {
+            a: 2.0,
+            d: 2.0,
+            ..Transform::default()
+        };
+        let body = Node::text("body", chitrakar_doc::TextSpec::new("body", 12.0, ink));
+        for (i, n) in [heading, body].into_iter().enumerate() {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: Box::new(n),
+            })
+            .unwrap();
+        }
+        let ids = s.document().children_of(root).unwrap().to_vec();
+        s.keep_style("Heading", ids[0]).unwrap();
+        s.apply_style("Heading", &[ids[1]]).unwrap();
+        let NodeKind::Text(spec) = &s.document().node(ids[1]).unwrap().kind else {
+            panic!("text")
+        };
+        assert!((spec.size - 60.0).abs() < 0.01, "set at {}", spec.size);
+        // Given back to the heading itself, nothing changes.
+        let before = s.document().node(ids[0]).unwrap().clone();
+        s.apply_style("Heading", &[ids[0]]).ok();
+        let NodeKind::Text(again) = &s.document().node(ids[0]).unwrap().kind else {
+            panic!("text")
+        };
+        let NodeKind::Text(was) = &before.kind else {
+            panic!("text")
+        };
+        assert!(
+            (again.size - was.size).abs() < 1e-3,
+            "{} against {}",
+            again.size,
+            was.size
+        );
     }
 
     #[test]

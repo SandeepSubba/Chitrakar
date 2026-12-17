@@ -527,6 +527,11 @@ impl Look {
         if let (Some(stroke), true) = (&mut self.stroke, k.is_finite() && k > 0.0 && k != 1.0) {
             border_grown(stroke, k);
         }
+        // And its type, drawn through the same transform: a heading grown
+        // twice gave the block it was kept for half the size it showed.
+        if let (Some(text), true) = (&mut self.text, k.is_finite() && k > 0.0 && k != 1.0) {
+            type_grown(text, k);
+        }
         self
     }
 
@@ -561,8 +566,20 @@ impl Look {
                 border_grown(stroke, k);
             }
         }
+        if let Some(text) = &mut out.text {
+            if k.is_finite() && k > 0.0 {
+                type_grown(text, k);
+            }
+        }
         out
     }
+}
+
+/// A look's type grown `k` times, to a thousandth of a point and held to
+/// what a size can be. Its spacings are shares of the size, and go with
+/// it.
+fn type_grown(text: &mut TextLook, k: f32) {
+    text.size = ((text.size * k * 1000.0).round() / 1000.0).clamp(0.001, 1e6);
 }
 
 /// A border's lengths grown `k` times and held to what a number can say:

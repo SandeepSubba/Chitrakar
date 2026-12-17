@@ -6609,13 +6609,18 @@ export function App() {
   useEffect(() => {
     const pens = new Set<number>();
     const palms = new Set<number>();
-    // The controls laid over the canvas — the held keys, the tool's
-    // options, the crop frame's pair — are off it too: they keep their
-    // presses from the canvas, so its own palm check never heard one, and
-    // a palm on the keys held Shift and on the options slid the softness.
+    // The controls laid over the canvas — the tool's options, the crop
+    // frame's pair — are off it too: they keep their presses from the
+    // canvas, so its own palm check never heard one, and a palm on the
+    // options slid the softness as the pen painted.
     const offCanvas = (t: EventTarget | null) =>
       !(t instanceof Element && t.closest(".canvas-host")) ||
-      (t instanceof Element && !!t.closest(".held-keys, .tool-options, .crop-commit-float"));
+      (t instanceof Element && !!t.closest(".tool-options, .crop-commit-float"));
+    // Except the held keys, which are pressed with the pen at work: held
+    // as the pen landed, a finger on Shift was taken for a heel and let
+    // go, and pressed mid-stroke it was not heard. (A palm brushing them
+    // is heard as a press.)
+    const onKeys = (t: EventTarget | null) => t instanceof Element && !!t.closest(".held-keys");
     // Touches off the canvas lately put down, and where: a heel lands a
     // moment before the nib, and was never taken for a palm — it lifted
     // a layer's row and dropped it, or slid the Opacity, as the pen drew.
@@ -6623,6 +6628,7 @@ export function App() {
     /** The cancels this sends itself, which end nothing here. */
     const ours = new Set<number>();
     const down = (e: PointerEvent) => {
+      if (onKeys(e.target)) return;
       if (e.pointerType === "pen") {
         pens.add(e.pointerId);
         const now = performance.now();
@@ -6658,6 +6664,7 @@ export function App() {
       if (!ours.has(e.pointerId)) palms.delete(e.pointerId);
     };
     const touched = (e: TouchEvent) => {
+      if (onKeys(e.target)) return;
       if ((pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
         e.stopImmediatePropagation();
         if (e.cancelable) e.preventDefault();
@@ -7847,6 +7854,44 @@ export function App() {
           s.merge_last();
         } catch (err) {
           console.warn("into the frame:", err);
+        }
+      }
+      return;
+    }
+    // And out of a frame the same way: a base and its clipped layers
+    // dragged off the frame they sit in leave it together, in order, or
+    // not at all. One at a time, the clip was let go between the steps
+    // and the clipped layer flooded the page, or stayed behind, cut away.
+    const home = byId.get(together[0])?.parent as NodeId | undefined;
+    if (
+      !made &&
+      home !== undefined &&
+      together.some((id) => byId.get(id)?.clipped) &&
+      byId.get(home)?.kind === "artboard" &&
+      together.every((id) => byId.get(id)?.parent === home)
+    ) {
+      const boxes = together.map((id) => s.bounds_of(id)).filter((b) => b && b.length >= 4);
+      if (boxes.length === 0) return;
+      const x0 = Math.min(...boxes.map((b) => b[0]));
+      const y0 = Math.min(...boxes.map((b) => b[1]));
+      const x1 = Math.max(...boxes.map((b) => b[0] + b[2]));
+      const y1 = Math.max(...boxes.map((b) => b[1] + b[3]));
+      if (anyOver([x0, y0, x1 - x0, y1 - y0], home)) return;
+      const under = s.frame_under((x0 + x1) / 2, (y0 + y1) / 2, passing);
+      if (under === home) return;
+      const into = under >= 0 && wholeIn([x0, y0, x1 - x0, y1 - y0], under as NodeId) ? (under as NodeId) : s.root_id;
+      // Topmost first, each put in under the last: the base taken out
+      // first left the layer clipped to it alone at the frame's foot for
+      // a step, and a clip with nothing under it is let go.
+      const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
+      const downward = [...together].sort((a, b) => (at.get(a) ?? 0) - (at.get(b) ?? 0));
+      const index = s.child_count(into);
+      for (const id of downward) {
+        try {
+          s.reparent(id, into, index);
+          s.merge_last();
+        } catch (err) {
+          console.warn("out of the frame:", err);
         }
       }
       return;
@@ -11334,11 +11379,17 @@ export function App() {
     window.visualViewport?.addEventListener("resize", settle);
     window.addEventListener("resize", settle);
     host?.addEventListener("scroll", settle);
+    // And as the words grow: kept in sight only as the box opened, a
+    // third line typed low on a phone ran down under the held keys.
+    const box = inlineRef.current;
+    const grown = box && typeof ResizeObserver !== "undefined" ? new ResizeObserver(settle) : null;
+    if (box) grown?.observe(box);
     settle();
     return () => {
       window.visualViewport?.removeEventListener("resize", settle);
       window.removeEventListener("resize", settle);
       host?.removeEventListener("scroll", settle);
+      grown?.disconnect();
     };
   }, [editing]);
   const beginInlineText = (fresh = false) => {
@@ -22789,16 +22840,55 @@ function RawDevelopDialog({
   const lastChange = useRef(0);
   const stepping = useRef(false);
   const [, setSteps] = useState(0);
+  /** A press of the pointer in progress, and whether it has made a step
+   * yet: a drag is one step however long it pauses on the way (by time
+   * alone, a drag with two pauses in it was three), and the field a
+   * number is being typed into, which is one step for the number. */
+  const pressing = useRef({ down: false, stepped: false });
+  const typedIn = useRef<Element | null>(null);
+  useEffect(() => {
+    const down = () => {
+      pressing.current = { down: true, stepped: false };
+    };
+    const up = () => {
+      pressing.current = { down: false, stepped: false };
+    };
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    return () => {
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+    };
+  }, []);
   useEffect(() => {
     if (s === recorded.current) return;
     if (stepping.current) {
       stepping.current = false;
+    } else if (JSON.stringify(s) === JSON.stringify(recorded.current)) {
+      // The same settings again — Reset at the defaults, a preset
+      // already in use — are no step: each was one, lit Undo, and undid
+      // nothing.
     } else {
       const now = performance.now();
-      if (now - lastChange.current > 400) {
+      const field = document.activeElement;
+      // Typing a number goes on in its field, a few seconds at most
+      // between keys: by a breath alone, each slow digit was a step.
+      const typing =
+        field instanceof HTMLInputElement &&
+        field.type !== "range" &&
+        field === typedIn.current &&
+        now - lastChange.current <= 3000;
+      const merged = pressing.current.down
+        ? pressing.current.stepped
+        : typing || now - lastChange.current <= 400;
+      if (!merged) {
         past.current.push(recorded.current);
         if (past.current.length > 100) past.current.shift();
       }
+      if (pressing.current.down) pressing.current.stepped = true;
+      typedIn.current = field instanceof HTMLInputElement && field.type !== "range" ? field : null;
       future.current = [];
       lastChange.current = now;
     }

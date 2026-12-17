@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-second: round 101's hairlines breaking up in
+     layers squashed by a third, soft fills kept out of frames, held
+     Shift let go as the pen landed, typed words growing under the held
+     keys, clipped runs split leaving a frame, round corners drawn whole
+     past dashes' flat ends, styles giving grown text its unscaled size,
+     blend steps without the ends' shadows and blend, pictures the page's
+     size placed rather than opened, JPEG fill bytes losing camera data,
+     a failed raw read stranding the reads behind it, the develop
+     window's undo split by pauses and filled with empty steps.
      The hundred-and-first: round 100's hairlines slow and smeared,
      clipped runs split by a drag onto a frame and by Bring to front,
      layers kept in a turned frame they were dragged off, arrows
@@ -13351,6 +13360,62 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-second audit (December 2026).** Its check of round
+  101: a hairline in a layer squashed to between a quarter and a half
+  was a band a third of a pixel thick probed at five points, and drew
+  dashes or nothing (widened to at least half a pixel across the
+  thinnest scale, no more than two across the widest, and sampled
+  finely below three quarters); Fill selection over a soft region made
+  a page-sized fill that no frame could hold, so a subject's fill in a
+  frame stayed out of its export (held to where the region covers
+  anything); the palm filter took a finger holding Shift for a heel as
+  the pen landed, let it go, and did not hear it pressed mid-stroke (the
+  held keys are always heard); words typed low on a phone were kept
+  clear of the held keys only as the box opened, and ran under them as
+  lines were added (kept as the box grows); a base and its clipped layer
+  dragged together off a frame left it one at a time and came apart
+  (together, in order, the topmost first so no clip is left alone).
+  Limits: a palm brushing the held keys while the pen draws is heard; a
+  drag pressed on the base while a clipped layer is the picked one moves
+  the base alone; a soft fill carries its region as a mask that stays
+  where it is when moved; each Delete on a graduated mask adds a
+  page-wide stroke, slower to draw each time; the print-only check reads
+  the first 4,096 annotations; graduated masks in PDF and SVG blend in
+  display space; a layer clipped at the very bottom lets its run go when
+  arranged.
+  Its editing pass, colour, fills, strokes and styles: a round corner was
+  a whole disc, which reached past the flat end of a dash stopping near
+  the corner and hung below a hook's flat end (the outer wedge only, as
+  a reader draws it); a look taken off text grown by its handles or its
+  group gave other text the size it was set at, not the size it showed
+  (the type grown and shrunk with the layer, as its border is); Blend
+  shapes made steps with no shadow and Normal blend between ends that
+  had both (the nearer end's). Limits: a dash ending exactly on a round
+  corner draws no join there, where a reader draws one; Dotted is one
+  pattern, solid at wide round ends; a follower recoloured in the panel
+  still says it follows; a palette colour in a CMYK document shows no
+  ink sliders; giving a style to the layer it was kept from flattens its
+  palette colours.
+  Its files pass, everyday pictures: a picture exactly the page's size
+  dropped on a new page was placed, not opened, and the document kept
+  neither its name nor its resolution (opened, the page left as it is);
+  a fill byte before a JPEG marker, which JPEG allows, was read as a
+  marker and the camera's data and the resolution were lost (passed
+  over). Limits: an RGB picture tagged with a grey profile is read
+  through it when its pixels are all grey; pictures are placed by
+  pixel size, not by resolution; a damaged TIFF is refused in the
+  decoder's words.
+  Its interface pass, the develop window and batch: a raw read that
+  failed retired the reader with other reads still waiting on it, which
+  were never answered, and a running "Develop the other N like this"
+  hung for the rest of the visit (asked again of a fresh reader); the
+  window's undo split a slider's drag at each pause and a slowly typed
+  number at each digit, and Reset at the defaults or a preset in use
+  recorded steps that changed nothing (one step a press of the pointer
+  or a number typed; no step for the same settings). Limits: the 1:1
+  square ignores the lens's warp; Remove chromatic aberration in the
+  square takes one shift at its middle; double-clicking a grading wheel
+  keeps the hue clicked.
   **A hundred-and-first audit (December 2026).** Its check of round
   100: hairlines widened to two pixels and sampled finely everywhere drew
   every thin stroke twelve times slower and smeared a crisp line in a

@@ -8446,14 +8446,16 @@ fn join_piece(
     // beyond the point. Every dash along a curve came out with rounded,
     // swollen ends: in a file a reader drew them flat, since a curve has
     // no corners for a join to be made at.
-    if join == chitrakar_doc::StrokeJoin::Round && d1[0] * d2[0] + d1[1] * d2[1] < SLIGHT_TURN {
-        out.push(StrokePiece::Disc { at: v, r: h });
-        return;
-    }
+    let round =
+        join == chitrakar_doc::StrokeJoin::Round && d1[0] * d2[0] + d1[1] * d2[1] < SLIGHT_TURN;
     let cross = d1[0] * d2[1] - d1[1] * d2[0];
     // Straight on has no corner to fill, and a line doubling back on
-    // itself has no outside to fill it on.
+    // itself has no outside to fill it on — but round, it has its end
+    // rounded, which the disc is.
     if cross.abs() < 1e-6 {
+        if round {
+            out.push(StrokePiece::Disc { at: v, r: h });
+        }
         return;
     }
     // The outer side of the turn is the side the line turns away from.
@@ -8467,6 +8469,45 @@ fn join_piece(
     let (n1, n2) = (outward(d1), outward(d2));
     let rim = |nrm: [f32; 2]| [v[0] + nrm[0] * h, v[1] + nrm[1] * h];
     let (p1, p2) = (rim(n1), rim(n2));
+    // Round, the outer wedge only, as a fan of slivers a few degrees
+    // across: a whole disc reached out along both lines as well, past
+    // the flat end of a dash that stopped near the corner, and drew a
+    // dot where a reader drew the dash bent round it.
+    if round {
+        let (a1, a2) = (n1[1].atan2(n1[0]), n2[1].atan2(n2[0]));
+        let mut turn = a2 - a1;
+        while turn > std::f32::consts::PI {
+            turn -= std::f32::consts::TAU;
+        }
+        while turn < -std::f32::consts::PI {
+            turn += std::f32::consts::TAU;
+        }
+        let pieces = ((turn.abs() / 8f32.to_radians()).ceil() as usize).clamp(1, 32);
+        // Each sliver's chord pushed out to the arc's own reach, so the
+        // fan holds the disc's edge rather than falling short of it.
+        let out_by = 1.0 / (turn.abs() / pieces as f32 / 2.0).cos();
+        let at = |k: usize| {
+            let a = a1 + turn * k as f32 / pieces as f32;
+            [a.cos(), a.sin()]
+        };
+        for k in 0..pieces {
+            let (u, w) = (at(k), at(k + 1));
+            let mid = {
+                let a = a1 + turn * (k as f32 + 0.5) / pieces as f32;
+                [v[0] + a.cos() * h * out_by, v[1] + a.sin() * h * out_by]
+            };
+            out.push(StrokePiece::Corner(
+                [
+                    v,
+                    [v[0] + u[0] * h, v[1] + u[1] * h],
+                    mid,
+                    [v[0] + w[0] * h, v[1] + w[1] * h],
+                ],
+                4,
+            ));
+        }
+        return;
+    }
     let bevel = StrokePiece::Corner([v, p1, p2, v], 3);
     if join == chitrakar_doc::StrokeJoin::Bevel {
         out.push(bevel);
@@ -9235,14 +9276,13 @@ fn hairline(
     // box where a move left it behind on the page. Widened to a pixel
     // across the layer's widest scale, and given the share of the colour
     // that keeps its ink: a band's ink is its width, so that is right
-    // whichever way it runs. Where that leaves it thinner than a quarter
-    // of a pixel across the thinnest scale — a layer squashed to a tenth
-    // one way — it fell between the samples and drew nothing, so there
-    // it is widened further, to no more than two pixels across the
-    // widest scale, and sampled finely (`StrokeGeom::fine`). Done for
-    // every hairline, a crisp line in a layer squashed by half was a grey
-    // band three pixels wide, and every thin stroke on the page, sampled
-    // finely over its whole box, drew twelve times slower.
+    // whichever way it runs. Where that leaves it thinner than half a
+    // pixel across the thinnest scale — a layer squashed one way — it
+    // fell between the samples and drew nothing, so there it is widened
+    // further (below). Sampled finely everywhere, every thin stroke on
+    // the page drew twelve times slower; widened to two pixels across
+    // the widest scale everywhere, a crisp line in a layer squashed by
+    // half was a grey band three pixels wide.
     let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
     let det = t.a * t.d - t.b * t.c;
     let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
@@ -9252,13 +9292,16 @@ fn hairline(
     if !(shown > 0.0 && shown < 1.0) {
         return None;
     }
+    // At least half a pixel across the thinnest scale, so long as that
+    // is no more than two across the widest; and sampled finely wherever
+    // it is under three quarters of a pixel that way, which a pixel's
+    // corners and middle can step over (a band slanted across a pixel
+    // passes between them, seven tenths apart). Switched at a quarter,
+    // a line in a layer squashed by a third was a band a third of a
+    // pixel thick probed at five points, and drew dashes or nothing.
     let crisp = 1.0 / widest;
-    let fine = crisp * thinnest < 0.25;
-    let width = if fine {
-        (1.0 / thinnest.max(1e-6)).min(2.0 / widest)
-    } else {
-        crisp
-    };
+    let width = (0.5 / thinnest.max(1e-6)).max(crisp).min(2.0 / widest);
+    let fine = width * thinnest < 0.75;
     let wide = chitrakar_doc::Stroke {
         width,
         ..stroke.clone()
@@ -35830,6 +35873,60 @@ mod tests {
             y0 < 5.0 || y1 > 25.0,
             "spline overshoot in bounds ({y0}..{y1})"
         );
+    }
+
+    #[test]
+    fn a_round_corner_fills_only_its_outside() {
+        // A hook: across, then three down, sixteen wide with flat ends.
+        // Its round corner was a whole disc, which hung below the flat
+        // end; a reader fills the outside of the turn alone.
+        let mut doc = Document::new(140, 100, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector(
+            "hook",
+            VectorShape::Path {
+                points: vec![[20.0, 50.0], [100.0, 50.0], [100.0, 53.0]],
+                closed: false,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        if let NodeKind::Vector { stroke, fill, .. } = &mut node.kind {
+            *fill = None;
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                width: 16.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: StrokeCap::Butt,
+                join: chitrakar_doc::StrokeJoin::Round,
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+                align: None,
+            });
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        let below: f32 = (101..108)
+            .flat_map(|x| (54..58).map(move |y| (x, y)))
+            .map(|(x, y)| page.get(x, y).a)
+            .sum();
+        assert!(below < 0.01, "nothing below the flat end: {below}");
+        // The outside of the turn is round, inside the corner's square.
+        assert!(page.get(103, 44).a > 0.99, "round outside");
+        assert!(page.get(107, 43).a < 0.5, "and not square");
     }
 
     #[test]

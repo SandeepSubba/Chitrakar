@@ -69,6 +69,11 @@ fn jpeg(b: &[u8]) -> Option<f32> {
             break;
         }
         let marker = b[at + 1];
+        // A fill byte before a marker, passed over (as in `exif`).
+        if marker == 0xff {
+            at += 1;
+            continue;
+        }
         // Where the picture begins, nothing more is said of its size.
         if marker == 0xda || marker == 0xd9 {
             break;
@@ -213,6 +218,18 @@ mod tests {
         with_exif.splice(sos.., app1);
         with_exif.extend_from_slice(&[0xff, 0xda, 0, 2]);
         assert_eq!(picture_dpi(&with_exif), Some(300.0));
+        // A fill byte before a marker, which JPEG allows, is passed over:
+        // read as a marker it lost the density and the camera's data.
+        let mut filled = with_exif.clone();
+        filled.insert(2, 0xff);
+        assert_eq!(picture_dpi(&filled), Some(300.0));
+        let mut filled_late = with_exif.clone();
+        filled_late.insert(j.len(), 0xff);
+        assert_eq!(picture_dpi(&filled_late), Some(300.0));
+        assert!(
+            crate::exif::exif_of_jpeg(&filled_late).is_some(),
+            "its EXIF is found"
+        );
     }
 
     #[test]

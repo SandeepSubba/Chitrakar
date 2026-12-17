@@ -26,7 +26,10 @@ let worker: Worker | null = null;
 /** The reader's threads, if it has any. */
 let threads: Worker[] = [];
 let next = 0;
-const waiting = new Map<number, { done: (b: Uint8Array) => void; fail: (e: Error) => void }>();
+/** Reads asked for and not yet answered, each with the file (the
+ * caller's own bytes, not a copy) so it can be asked again of a fresh
+ * reader. */
+const waiting = new Map<number, { done: (b: Uint8Array) => void; fail: (e: Error) => void; bytes: Uint8Array }>();
 
 /** What a reader that never answered at all most likely was: one whose
  * code could not be fetched. Said as a file that "may be damaged",
@@ -71,6 +74,16 @@ function start(): Worker {
     } else {
       job.fail(new RawError(e.data.error ?? "the raw file could not be read"));
       retire(w);
+      // The reads still waiting were not this file's failing: asked
+      // again of a fresh reader. Left on the one retired, they were never
+      // answered, and a develop-like run waiting on one hung for good.
+      if (waiting.size > 0) {
+        worker ??= start();
+        for (const [id, rest] of waiting) {
+          const copy = rest.bytes.slice();
+          worker.postMessage({ id, bytes: copy }, [copy.buffer]);
+        }
+      }
     }
   };
   // A worker that dies outright (its module would not load, say) fails
@@ -100,7 +113,7 @@ export function readRaw(bytes: Uint8Array): Promise<Uint8Array> {
   const id = next++;
   const copy = bytes.slice();
   return new Promise((done, fail) => {
-    waiting.set(id, { done, fail });
+    waiting.set(id, { done, fail, bytes });
     worker!.postMessage({ id, bytes: copy }, [copy.buffer]);
   });
 }

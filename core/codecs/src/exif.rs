@@ -21,7 +21,7 @@ pub fn capture_of(file: &[u8]) -> Option<Capture> {
 
 /// The TIFF inside a JPEG's EXIF segment (APP1, `Exif\0\0`), found by
 /// walking its markers up to the picture data.
-fn exif_of_jpeg(file: &[u8]) -> Option<&[u8]> {
+pub(crate) fn exif_of_jpeg(file: &[u8]) -> Option<&[u8]> {
     if file.get(..2)? != [0xFF, 0xD8] {
         return None;
     }
@@ -30,6 +30,13 @@ fn exif_of_jpeg(file: &[u8]) -> Option<&[u8]> {
         let marker = file.get(at..at + 2)?;
         if marker[0] != 0xFF {
             return None;
+        }
+        // A fill byte — a marker may be led by any number of 0xFF — is
+        // passed over: read as a marker of its own, its length ran off
+        // and the camera's data was lost.
+        if marker[1] == 0xFF {
+            at += 1;
+            continue;
         }
         // The picture's own data begins; no EXIF before it.
         if marker[1] == 0xDA || marker[1] == 0xD9 {
