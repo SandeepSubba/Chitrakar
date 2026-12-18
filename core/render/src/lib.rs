@@ -5065,18 +5065,12 @@ fn render_child(
                             .copied()
                             .fold(1.0f32, f32::min)
                             .max(0.0);
-                        // And sixteen under a seventh of a pixel, which
-                        // eight a side step over: a line squashed to a
-                        // twentieth, widened no more than two pixels the
-                        // other way, vanished at some places as it moved.
+                        // (Sixteen under a seventh of a pixel drew a page
+                        // squashed to a tenth three times slower; a line
+                        // squashed below a sixteenth, widened no more than
+                        // two pixels the other way, can thin as it moves.)
                         let band = stroke.width * least * thinnest;
-                        let fine_n = if band >= 0.75 {
-                            4
-                        } else if band >= 0.15 {
-                            8
-                        } else {
-                            16
-                        };
+                        let fine_n = if band >= 0.75 { 4 } else { 8 };
                         // A device pixel either side, in the layer's units
                         // the way they are thinnest.
                         let around = fine.then(|| {
@@ -19542,8 +19536,8 @@ mod tests {
             (0.25f32, 0.0f32),
             (0.1, 0.0),
             (0.1, 0.5),
-            (0.05, 0.0),
-            (0.05, 0.3),
+            (0.07, 0.0),
+            (0.07, 0.3),
         ] {
             let mut doc = Document::new(200, 100, ColorMode::Rgb);
             let root = doc.root();

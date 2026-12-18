@@ -305,6 +305,46 @@ pub fn combine_or_nudge_traced(
     // seam. The slanted ways too, not only the diagonals: at 45° each
     // diagonal runs along one pair of shared edges, and every nudge left
     // them overlapping, so shapes turned so were refused.
+    // Every coordinate the two were given, so an answer worked out with
+    // one of them nudged can be put back where they were: left a
+    // five-hundredth off, the next tile snapped to the old edge met the
+    // answer across that gap, and a row of three, a grid or a frame of
+    // bars came out as rings with outlines drawn down every seam.
+    let mut xs: Vec<f32> = a.iter().chain(b.iter()).flatten().map(|p| p[0]).collect();
+    let mut ys: Vec<f32> = a.iter().chain(b.iter()).flatten().map(|p| p[1]).collect();
+    xs.sort_by(f32::total_cmp);
+    ys.sort_by(f32::total_cmp);
+    let back = |v: f32, list: &[f32]| -> f32 {
+        let at = list.partition_point(|x| *x < v);
+        let near = [at.checked_sub(1), Some(at)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| list.get(i).copied())
+            .min_by(|p, q| (p - v).abs().total_cmp(&(q - v).abs()));
+        match near {
+            Some(n) if (n - v).abs() <= 2.0 * NUDGE => n,
+            _ => v,
+        }
+    };
+    let put_back = |rings: Vec<Ring>| -> Vec<Ring> {
+        rings
+            .into_iter()
+            .map(|ring| {
+                let mut out: Ring = Vec::with_capacity(ring.len());
+                for p in ring {
+                    let q = [back(p[0], &xs), back(p[1], &ys)];
+                    if out.last() != Some(&q) {
+                        out.push(q);
+                    }
+                }
+                while out.len() > 1 && out.first() == out.last() {
+                    out.pop();
+                }
+                out
+            })
+            .filter(|r| r.len() >= 3)
+            .collect()
+    };
     let mut found: Option<Vec<Ring>> = None;
     for (dx, dy) in [
         (1.0, 1.0),
@@ -317,7 +357,7 @@ pub fn combine_or_nudge_traced(
         (-0.37, 1.0),
     ] {
         if let Some(rings) = combine_traced(a, &moved_by(dx * NUDGE, dy * NUDGE), op, a_traced) {
-            let rings = without_slivers(rings, 2.0 * NUDGE);
+            let rings = without_slivers(put_back(rings), 2.0 * NUDGE);
             // Something before nothing, then the fewest.
             let rank = |r: &Vec<Ring>| (r.is_empty(), r.len());
             let fewer = found.as_ref().is_none_or(|f| rank(&rings) < rank(f));

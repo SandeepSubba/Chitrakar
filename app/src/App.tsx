@@ -3862,6 +3862,17 @@ export function App() {
   const panDragRef = useRef<PanDrag | null>(null);
   const spaceRef = useRef(false);
   const shapeCount = useRef(0);
+  /** The next number for a new layer's name, past every number a layer
+   * already ends in: counted per visit, a document opened with Rect 1
+   * and Ellipse 2 had another Rect 1 and Ellipse 2 added, and history and
+   * the panel could not say which was which. */
+  const layersNow = useRef<LayerInfo[]>([]);
+  layersNow.current = layers;
+  const bumpShapeCount = () => {
+    const taken = new Set(layersNow.current.map((l) => /\s(\d+)$/.exec(l.name)?.[1]).filter((d) => d !== undefined));
+    do shapeCount.current += 1;
+    while (taken.has(String(shapeCount.current)));
+  };
   const frameCount = useRef(0);
   const paintCount = useRef(0);
   /** Where the last paint sample landed, for the speed the width follows. */
@@ -3980,6 +3991,24 @@ export function App() {
       })
       .catch(() => {});
   }, []);
+  /** The draft the bar is still offering, if it is in this tab's own
+   * slot, moved out of the way before this tab's work is written there;
+   * with nowhere to move it, nothing is written over it until it is
+   * answered. Once, however many drafts are begun while it goes. */
+  const moveOfferedOut = (): Promise<void> => {
+    const offered = recoverableRef.current;
+    if (!offered || offered.slot !== draftSlot) return movingDraft.current ?? Promise.resolve();
+    movingDraft.current ??= moveDraft(draftSlot)
+      .then((to) => {
+        if (to === null) throw new Error("the offered draft has nowhere to go");
+        offered.slot = to;
+        setRecoverable((d) => (d === offered ? { ...offered, slot: to } : d));
+      })
+      .finally(() => {
+        movingDraft.current = null;
+      });
+    return movingDraft.current;
+  };
   /** A draft answered, Restore or Discard: the next one a closed tab
    * left, if there is one, is offered after it. */
   const offerNextDraft = (done: number) => {
@@ -4023,6 +4052,16 @@ export function App() {
       if (session.history_mark() === 0) return;
       untouchedStart.current = false;
     }
+    // The draft the bar offers, if it is in this tab's own slot, moved out
+    // of the way at the first thing done rather than with the first
+    // draft: waiting a breath every edit put off, a tab closed or
+    // reloaded in its first ten seconds could write nothing at once
+    // (`putDraftAtOnce` will not write over it), and the page was gone
+    // before the move it began then was done.
+    void (slotReady.current ?? Promise.resolve(0))
+      .then(() => offerRead.current)
+      .then(() => moveOfferedOut())
+      .catch(() => {});
     // A breath after the last change, but never more than ten seconds
     // after the first one not yet kept: twenty nudges a second apart
     // each put the draft off again, and a reload after twenty seconds of
@@ -4058,19 +4097,7 @@ export function App() {
           // written there; with nowhere to move it, nothing is written
           // over it until it is answered. Once, however many drafts are
           // begun while it goes.
-          const offered = recoverableRef.current;
-          if (offered && offered.slot === draftSlot) {
-            movingDraft.current ??= moveDraft(draftSlot)
-              .then((to) => {
-                if (to === null) throw new Error("the offered draft has nowhere to go");
-                offered.slot = to;
-                setRecoverable((d) => (d === offered ? { ...offered, slot: to } : d));
-              })
-              .finally(() => {
-                movingDraft.current = null;
-              });
-            await movingDraft.current;
-          }
+          await moveOfferedOut();
         })
         .then(() => putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []))
         .catch((err) => {
@@ -4081,9 +4108,19 @@ export function App() {
           // tab's work went without one, unsaid, until the bar was.
           if (err instanceof Error && err.message === "the offered draft has nowhere to go" && !toldNoSlot.current) {
             toldNoSlot.current = true;
-            alert(
-              `This tab's work is not being kept as a crash draft: ${DRAFT_SLOTS} drafts from earlier visits are waiting. Restore or discard the one offered at the top, and its work is kept again.`,
-            );
+            // Said for what holds the places: the drafts waiting, and the
+            // other tabs open — told eight drafts were waiting where one
+            // was and seven tabs held the rest.
+            void slotsHeld().then((held) => {
+              let waiting = 0;
+              for (let n = 0; n < DRAFT_SLOTS; n++) if (n === draftSlot || !held.has(n) || movedSlotLocks.has(n)) waiting++;
+              const tabs = DRAFT_SLOTS - waiting;
+              const drafts = waiting === 1 ? "a draft from an earlier visit is waiting" : `${waiting} drafts from earlier visits are waiting`;
+              const open = tabs === 0 ? "" : tabs === 1 ? " and another tab holds the last place" : ` and ${tabs} other tabs hold the rest`;
+              alert(
+                `This tab's work is not being kept as a crash draft: ${drafts}${open}. Restore or discard the one offered at the top, and its work is kept again.`,
+              );
+            });
           }
         });
     };
@@ -5534,7 +5571,7 @@ export function App() {
    * "Add text" in the middle of the view. */
   const dropText = (x: number, y: number) => {
     if (!session) return;
-    shapeCount.current += 1;
+    bumpShapeCount();
     const place = placeAt(x, y);
     const before = new Set(layers.map((l) => l.id));
     try {
@@ -5712,7 +5749,7 @@ export function App() {
             },
           }
         : { fill: ink, stroke: null };
-    shapeCount.current += 1;
+    bumpShapeCount();
     const before = new Set(layers.map((l) => l.id));
     run({
       AddNode: {
@@ -5800,7 +5837,7 @@ export function App() {
         const points = drawn.map(
           (p) => [p[0] - minX, p[1] - minY] as [number, number],
         );
-        shapeCount.current += 1;
+        bumpShapeCount();
         // Picked once made, as a shape drawn is: the layer picked before
         // stayed picked, and Delete next took it instead of the path.
         const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
@@ -5929,6 +5966,21 @@ export function App() {
     };
     window.addEventListener("keydown", onF10, true);
     return () => window.removeEventListener("keydown", onF10, true);
+  }, []);
+
+  // A press on the menus keeps the caret in the canvas's typing box, so
+  // Edit's rows can act on the words picked there (`typingVerb`): the
+  // press took the focus, the box set its words down and closed, and Cut
+  // took the whole layer.
+  useEffect(() => {
+    const keep = (e: PointerEvent) => {
+      const el = document.activeElement;
+      if (!(el instanceof HTMLTextAreaElement) || !el.classList.contains("inline-text")) return;
+      const t = e.target instanceof Element ? e.target : null;
+      if (t?.closest(".menubar, .menu-pop, .menu-sheet, .menu-sheet-toggle")) e.preventDefault();
+    };
+    window.addEventListener("pointerdown", keep, true);
+    return () => window.removeEventListener("pointerdown", keep, true);
   }, []);
 
   // Keyboard: tool shortcuts, undo/redo, space-to-pan, escape-to-cancel.
@@ -8101,7 +8153,13 @@ export function App() {
       // Bottom first, as they lie (the list is topmost first).
       const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
       const upward = [...together].sort((a, b) => (at.get(b) ?? 0) - (at.get(a) ?? 0));
+      // A base takes its clipped run with it (the engine's reparent), so
+      // the run that follows it here is already in.
+      let carrying = false;
       for (const id of upward) {
+        const clipped = !!byId.get(id)?.clipped;
+        if (clipped && carrying) continue;
+        carrying = !clipped;
         try {
           s.reparent(id, into, s.child_count(into));
           s.merge_last();
@@ -10040,7 +10098,7 @@ export function App() {
       const minX = Math.min(...local.map((p) => p[0]));
       const minY = Math.min(...local.map((p) => p[1]));
       const place = placeAt(minX, minY, local[0]);
-      shapeCount.current += 1;
+      bumpShapeCount();
       // The stroke just drawn is the one picked, as a drawn shape is: the
       // layer picked before stayed picked, and Delete took that instead.
       const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
@@ -10135,7 +10193,7 @@ export function App() {
       }
       return;
     }
-    shapeCount.current += 1;
+    bumpShapeCount();
     // Drawn inside a frame, it goes into that frame — in the frame's own
     // coordinates, so it lands under the cursor rather than at the
     // frame's offset. Both corners are carried across, so a frame that
@@ -13104,6 +13162,29 @@ export function App() {
    * menu's row reads the same one, so it says what pressing it does —
    * with the bottom layer picked first it read that layer, said Clip, and
    * unclipped. */
+  /** The canvas's typing box, when it has the caret. */
+  const typingBoxFocused = (): HTMLTextAreaElement | null => {
+    const el = document.activeElement;
+    return el instanceof HTMLTextAreaElement && el.classList.contains("inline-text") ? el : null;
+  };
+  /** Cut, Copy, Paste or Delete done in the typing box, as its chords do
+   * them; false where the box has not the caret. */
+  const typingVerb = (verb: "cut" | "copy" | "paste" | "delete"): boolean => {
+    const el = typingBoxFocused();
+    if (!el) return false;
+    if (verb === "paste") {
+      void navigator.clipboard
+        ?.readText()
+        .then((text) => {
+          el.focus();
+          document.execCommand("insertText", false, text);
+        })
+        .catch(() => {});
+      return true;
+    }
+    document.execCommand(verb);
+    return true;
+  };
   const clipRows = () => {
     const rows = layers.filter((l) => pickedSet.has(l.id) && l.index > 0);
     return { rows, primary: rows.find((l) => l.id === selected) ?? rows[0] ?? null };
@@ -17439,12 +17520,15 @@ export function App() {
         item("undo", "undo", "Undo", undo, hint("undo")),
         item("redo", "redo", "Redo", redo, hint("redo")),
         SEP,
-        item("cut", "cut", "Cut", cutSelected, hint("cut")),
-        item("copy", "copy", "Copy", copySelected, hint("copy")),
+        // With words picked in the typing box, these act on the words, as
+        // their chords do: they took the whole layer, Cut and Delete
+        // deleting it.
+        item("cut", "cut", "Cut", () => typingVerb("cut") || cutSelected(), hint("cut")),
+        item("copy", "copy", "Copy", () => typingVerb("copy") || copySelected(), hint("copy")),
         ...(selectionSet.length > 0 || antRings.length > 0
           ? [item("copy-as-image", "copy", "Copy as image", copyAsImage)]
           : []),
-        item("paste", "paste", "Paste", pasteFromMenu, hint("paste")),
+        item("paste", "paste", "Paste", () => typingVerb("paste") || pasteFromMenu(), hint("paste")),
         SEP,
         item("duplicate", "duplicate", "Duplicate", duplicateSelected, hint("duplicate")),
         // Affinity's Duplicate Linked: a copy that follows the original.
@@ -17453,7 +17537,7 @@ export function App() {
           "delete",
           "trash",
           "Delete",
-          () => (aboutRegion() ? maskFromSelection(true) : deleteSelected()),
+          () => typingVerb("delete") || (aboutRegion() ? maskFromSelection(true) : deleteSelected()),
           // A Mac's key for it is ⌫ (it sends Backspace, which deletes).
           onAMac() ? "⌫" : "Del",
         ),

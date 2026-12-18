@@ -5720,6 +5720,71 @@ impl Session {
         parent: NodeId,
         index: usize,
     ) -> Result<(), EngineError> {
+        // A clip's base moved into another group or frame takes its run
+        // with it, as Group takes it: moved alone, the layers clipped to
+        // it were let go of where they stood and drawn whole, a circle
+        // appearing that the base had held.
+        let from = self.doc.parent_of(id);
+        let run: Vec<NodeId> = match from {
+            Some(old) if old != parent && !self.doc.node(id)?.clipped => {
+                let siblings = self.doc.children_of(old)?;
+                let at = siblings
+                    .iter()
+                    .position(|s| *s == id)
+                    .unwrap_or(siblings.len());
+                siblings[at + 1..]
+                    .iter()
+                    .take_while(|s| self.doc.node(**s).is_ok_and(|n| n.clipped))
+                    .copied()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        if run.is_empty() {
+            return self.reparent_one(id, parent, index);
+        }
+        let mark = self.undo.len();
+        self.reparent_one(id, parent, index)?;
+        let placed = self
+            .doc
+            .children_of(parent)?
+            .iter()
+            .position(|s| *s == id)
+            .unwrap_or(index);
+        for (k, member) in run.iter().enumerate() {
+            let step = self
+                .reparent_one(*member, parent, placed + 1 + k)
+                .and_then(|()| {
+                    if !self.doc.node(*member)?.clipped {
+                        self.apply(Command::SetClipped {
+                            id: *member,
+                            clipped: true,
+                        })?;
+                    }
+                    Ok(())
+                });
+            if let Err(e) = step {
+                // All or nothing: what was moved is put back.
+                while self.undo.len() > mark {
+                    self.undo()?;
+                    self.redo.pop();
+                }
+                return Err(e);
+            }
+            while self.undo.len() > mark + 1 {
+                self.merge_last();
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::reparent`] for one layer alone.
+    fn reparent_one(
+        &mut self,
+        id: NodeId,
+        parent: NodeId,
+        index: usize,
+    ) -> Result<(), EngineError> {
         self.refuse_moving_a_copys_own(&Command::MoveNode { id, parent, index })?;
         let label = format!("Move {}", self.doc.node(id)?.name);
         let move_it = Command::MoveNode { id, parent, index };
@@ -23175,6 +23240,45 @@ mod tests {
         assert!(session.copy_region(big).is_err(), "a stripe past it");
     }
 
+    /// A clip's base moved into a group or a frame takes its run with it,
+    /// still clipped, as one step: moved alone, the run was let go of
+    /// where it stood and drawn whole.
+    #[test]
+    fn a_base_moved_into_a_group_takes_its_run() {
+        let mut session = Session::new(200, 100, ColorMode::Rgb);
+        let root = session.document().root();
+        let base = add_rect(&mut session, "base", 40.0, 40.0);
+        let top = add_rect(&mut session, "top", 40.0, 40.0);
+        session
+            .apply(Command::SetClipped {
+                id: top,
+                clipped: true,
+            })
+            .unwrap();
+        session
+            .apply(Command::AddNode {
+                parent: root,
+                index: 2,
+                node: Box::new(Node::group("g")),
+            })
+            .unwrap();
+        let g = session.document().children_of(root).unwrap()[2];
+        let before = session.render().unwrap();
+        let steps = session.history_labels().0.len();
+        session.reparent(base, g, 0).unwrap();
+        assert_eq!(session.document().children_of(g).unwrap(), &[base, top]);
+        assert!(session.document().node(top).unwrap().clipped);
+        assert_eq!(
+            session.render().unwrap().pixels,
+            before.pixels,
+            "nothing moved"
+        );
+        assert_eq!(session.history_labels().0.len(), steps + 1, "one step");
+        session.undo().unwrap();
+        assert_eq!(session.document().parent_of(top), Some(root));
+        assert!(session.document().node(top).unwrap().clipped);
+    }
+
     /// A layer dragged into a group the comp keeps somewhere else comes
     /// back where the comp had it on the page: carried by the group as
     /// the comp places it, not as it stands now.
@@ -33563,6 +33667,40 @@ mod tests {
         assert!(turned.boolean_nodes(&[big, small], "intersect").is_ok());
         turned.undo().unwrap();
         assert!(turned.boolean_nodes(&[big, small], "union").is_ok());
+        // A row of tiles, and a grid of them, is one outline: the first
+        // pair's answer kept the nudge, and the next tile met it across a
+        // gap.
+        for (cols, rows) in [(3usize, 1usize), (3, 3)] {
+            let mut tiles = Session::new(300, 300, ColorMode::Rgb);
+            let mut ids = Vec::new();
+            for r in 0..rows {
+                for c in 0..cols {
+                    let id = add_rect(&mut tiles, "tile", 40.0, 40.0);
+                    tiles
+                        .apply(Command::SetTransform {
+                            id,
+                            transform: Transform::translation(
+                                10.0 + 40.0 * c as f32,
+                                10.0 + 40.0 * r as f32,
+                            ),
+                        })
+                        .unwrap();
+                    ids.push(id);
+                }
+            }
+            let one = tiles.boolean_nodes(&ids, "union").unwrap();
+            if let NodeKind::Vector {
+                shape: VectorShape::Path { subpaths, .. },
+                ..
+            } = &tiles.document().node(one).unwrap().kind
+            {
+                assert!(
+                    subpaths.is_empty(),
+                    "{cols}×{rows}: {} more outlines",
+                    subpaths.len()
+                );
+            }
+        }
     }
 
     /// A gradient mask: a graduated filter fades a layer from all at one

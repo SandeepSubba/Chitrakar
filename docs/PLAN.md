@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twelfth: round 111's sixteen-sample hairlines
+     three times slower, seams left in rows and grids of tiles, missing
+     fonts unsaid where a form or a comment sets text; a clip's base
+     moved alone into or out of a frame leaving its run behind; Edit's
+     Cut, Copy, Paste and Delete taking the layer while words were picked
+     in the typing box; new layers named as ones the file already had;
+     a new tab's first ten seconds lost when it was offered a draft from
+     its own slot, and a no-slot alert counting open tabs as drafts.
      The hundred-and-eleventh: round 110's median scaled on the GPU
      only and switched off zoomed out, squashed lines smeared into
      trails, absurd resolutions read as the most; Apple's shaping
@@ -13433,6 +13441,52 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twelfth audit (December 2026).** Its check of round
+  111: lines squashed below a tenth were sampled sixteen a side and drew
+  two to three times slower than round 110 (eight again; a line squashed
+  below a sixteenth can thin as it moves, the limit); round 111's seam
+  fix held for two shapes only, since its answer kept the nudge, the
+  next tile met it across that gap, and a row of three, a grid, a frame
+  of bars or a marquee grid still had outlines down every seam (the
+  answer's coordinates put back where the shapes had them); a placed
+  PDF page said no missing font where its text was set through a form,
+  a graphics state, an escaped name or after a comment (nothing ruled
+  out where the content does any of those). Limits: a window filter's
+  radius under a quarter filters from 2× though not at 1×; Reduce noise
+  at 64 drifts further from 1× at 2×; a line squashed under a
+  fourteenth draws its other sides as a three-pixel band.
+  Its editing pass, arranging and transforming: a clip's base dragged
+  alone into a frame or out of one, or dropped by its row into another
+  group, went without the layers clipped to it, which were let go of
+  where they stood and drawn whole (a base reparented takes its run,
+  still clipped, in the same step). Limits: aligning to a key layer
+  inside another picked group moves the key; undoing Page › Rotate or
+  Flip is a hundred-thousandth off; a level line refuses a typed W;
+  combining text says only that shapes combine.
+  Its files pass, drafts, tabs and offline: a tab offered a draft from
+  its own slot — the next day's new tab, offered yesterday's — lost
+  every edit of its first ten seconds when closed or reloaded, Leave
+  answered or not, since nothing is written at once over a draft being
+  offered and the move out of its way waited for the first draft's
+  breath, which each edit put off (moved at the first thing done); with
+  one draft waiting and seven tabs open, a tab without a place was told
+  eight drafts were waiting (said for what holds the places). Limits: on
+  a link slower than four seconds the kept page answers every visit and
+  the app is not updated; the full-storage note's "close other tabs'
+  work" frees nothing.
+  Its interface pass, menus and dialogs: with words picked in the
+  canvas's typing box, Edit › Cut, Copy, Paste and Delete (and the
+  phone's drawer) set the words down and took the whole layer, where
+  their chords take the words (the press keeps the box's caret, and the
+  rows act in the box); a layer added to an opened document took a
+  name the document already had — a second Rect 1 — the count kept per
+  visit (numbered past every number a layer ends in). Limits: Layer ›
+  Mask's rows and Offset path act on the first picked; the panel's
+  trash says Del though Del hides a region; undoing Group picks
+  nothing; some history names are not the rows' words; Develop merges
+  numbers typed within three seconds; Repeat at 1% makes copies of no
+  size; Resize page by a thousandth holds the page at a pixel; a chord
+  on a greyed row still runs it.
   **A hundred-and-eleventh audit (December 2026).** Its check of round
   110: the window scaling of Reduce noise, Oil paint and Surface blur
   reached the GPU's radius but not the CPU's, which still read the

@@ -118,6 +118,9 @@ fn fonts_not_carried_in(
 /// `None` where there is no stream to read.
 fn fonts_set_in(content: Option<&[u8]>) -> Option<std::collections::HashSet<Vec<u8>>> {
     let content = content?;
+    if content.contains(&b'%') {
+        return None;
+    }
     let mut used = std::collections::HashSet::new();
     let mut last_name: Option<&[u8]> = None;
     let delim = |b: u8| b.is_ascii_whitespace() || b"[]()<>{}%/".contains(&b);
@@ -135,6 +138,13 @@ fn fonts_set_in(content: Option<&[u8]>) -> Option<std::collections::HashSet<Vec<
             i += 1;
         }
         let token = &content[start..i];
+        // Where text could be set some way not read here — a form drawn
+        // (which may take the page's own fonts), a graphics state with a
+        // font, a name with an escape in it, a comment — nothing is
+        // ruled out: a font the page did set text in went unsaid.
+        if token == b"Do" || token == b"gs" || token.contains(&b'#') {
+            return None;
+        }
         if let Some(name) = token.strip_prefix(b"/") {
             last_name = Some(name);
         } else if token == b"Tf" {
@@ -966,11 +976,20 @@ mod tests {
     #[test]
     fn the_fonts_a_page_sets_text_in_are_read_off_it() {
         let used = fonts_set_in(Some(
-            b"q BT /F1 12 Tf (a) Tj ET BT/F2 9 Tf[(b)]TJ ET Q /Im0 Do",
+            b"q BT /F1 12 Tf (a) Tj ET BT/F2 9 Tf[(b)]TJ ET Q /Sh0 sh",
         ))
         .unwrap();
         assert!(used.contains(&b"F1"[..]) && used.contains(&b"F2"[..]));
-        assert!(!used.contains(&b"Im0"[..]));
+        assert!(!used.contains(&b"Sh0"[..]));
+        // Ruled out nothing where text could be set otherwise.
+        for content in [
+            &b"/Fm0 Do"[..],
+            b"/GS1 gs",
+            b"BT /F#201 9 Tf ET",
+            b"BT /F1 % x\n9 Tf ET",
+        ] {
+            assert!(fonts_set_in(Some(content)).is_none());
+        }
         assert!(fonts_set_in(Some(b"0 0 10 10 re f")).unwrap().is_empty());
         assert!(fonts_set_in(None).is_none());
     }
