@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-eleventh: round 110's median scaled on the GPU
+     only and switched off zoomed out, squashed lines smeared into
+     trails, absurd resolutions read as the most; Apple's shaping
+     tables dropped from SVG faces, unused PDF fonts said missing;
+     Unite leaving a seam, shapes at 45° refused, hundreds of shapes
+     combined slowly, a curved line combined as a lens, curve handles
+     jumping; raising a layer named after its neighbour, a picked row
+     left out of sight in a folded group.
      The hundred-and-tenth: round 109's squashed lines drawn slowly
      and vanishing below a tenth, hollow shapes no longer filled, a
      9600-dpi PNG reopening at 72, the SVG colour note raised by text,
@@ -13425,6 +13433,59 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eleventh audit (December 2026).** Its check of round
+  110: the window scaling of Reduce noise, Oil paint and Surface blur
+  reached the GPU's radius but not the CPU's, which still read the
+  radius scaled, so @2x exports kept their specks, and zoomed out the
+  new radius rounded to nothing and switched the filters off in the
+  view (both read the window's reach, never less than the radius
+  scaled); a line squashed below an eighth of a pixel was widened
+  without bound across its other way, a grey band past its box that a
+  move left behind as a trail (two pixels at most, and sampled sixteen
+  a side under a seventh of a pixel); a resolution past any made — a
+  damaged file's four billion — opened as 9600 dpi (none, past ten
+  times the most). Limits: a page squashed to a quarter still exports
+  some three times slower than round 108; the Zoom tool's box leaves
+  room for rulers a phone hides; a stylesheet opening with a comment
+  is not read for the colour note.
+  Its editing pass, paths, the Pen and booleans: two shapes sharing an
+  edge, the upper right of or below the lower, were united across a
+  gap a five-hundredth of a pixel wide, two outlines with the border
+  drawn down the seam, and a grid of tiles a staircase of rings (the
+  nudge giving the fewest outlines); shapes turned 45° that share edges
+  were refused, every diagonal nudge running along a pair of them
+  (slanted nudges too); a plate with hundreds of holes took a minute to
+  combine (rings boxed before they are asked about points, the slowest
+  part); a curved open line was combined as the lens between its curve
+  and chord (refused, as a straight one is); a curve handle pressed off
+  its middle jumped to the pointer and made a step (the grab kept).
+  Limits: hundreds of shapes still combine in seconds; a dashed border
+  shows a notch at its seam; Exclude of two touching shapes keeps two
+  outlines; the Polygon and Star tools fill the ellipse of the box.
+  Its files pass, text and fonts: a face cut down for an SVG lost
+  Apple's morx, kerx and trak, and text in many macOS faces came out in
+  other letters at other widths (kept, with feat and ankr); placing a
+  page of a PDF whose resource dictionary, shared by every page, lists
+  fonts it does not set text in said them missing on a page with no
+  text (only fonts the page sets text in). Limits: see-through text in
+  an SVG darkens where its glyphs or bands overlap; a carried face with
+  no PostScript name is not read back from an SVG; synthetic italic and
+  bold are not read back from the editor's own SVG; any adjustment
+  above text makes a PDF's text pixels; a synthetic bold mono widens
+  its advances; tracking splits words in some readers' copy.
+  Its interface pass, the Layers and Properties panels: raising a
+  layer, or bringing it forward or to the front, was named after the
+  neighbour that slid down past it, or as "Reorder 2 layers" for one
+  (named after the layers picked); a layer picked on the canvas inside
+  a folded group opened the group but left its row out of sight in a
+  long list (brought into sight once the group is open). Limits: a key
+  pressed mid-drag on a slider splits it into two steps; the panel's
+  note leaves out that colours go to every picked shape; the Angle and
+  Skew boxes take no sums; 1e9 in a length box is said not to be a
+  number; Angle 360 on an unturned layer makes a step; redo with
+  nothing to redo drops a colour just picked; a layer added while
+  another is soloed draws nothing; every effect step is named alike; a
+  History press drops a number typed and not entered.
   **A hundred-and-tenth audit (December 2026).** Its check of round
   109: a line squashed one way between half and three quarters of a
   pixel was sampled finely, and squashed pages drew two to six times

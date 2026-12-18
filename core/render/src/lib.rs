@@ -5065,10 +5065,17 @@ fn render_child(
                             .copied()
                             .fold(1.0f32, f32::min)
                             .max(0.0);
-                        let fine_n = if stroke.width * least * thinnest >= 0.75 {
+                        // And sixteen under a seventh of a pixel, which
+                        // eight a side step over: a line squashed to a
+                        // twentieth, widened no more than two pixels the
+                        // other way, vanished at some places as it moved.
+                        let band = stroke.width * least * thinnest;
+                        let fine_n = if band >= 0.75 {
                             4
-                        } else {
+                        } else if band >= 0.15 {
                             8
+                        } else {
+                            16
                         };
                         // A device pixel either side, in the layer's units
                         // the way they are thinnest.
@@ -9406,7 +9413,13 @@ fn hairline(
         if across >= 0.5 {
             return None;
         }
-        let width = stroke.width.max(0.125 / thinnest.max(1e-6));
+        // And no more than two pixels across the widest scale, as below:
+        // unbounded, a line squashed to a hundredth was a grey band twelve
+        // pixels across its sides, past the layer's box, and a move left a
+        // trail of it behind.
+        let width = stroke
+            .width
+            .max((0.125 / thinnest.max(1e-6)).min(2.0 / widest));
         let wide = chitrakar_doc::Stroke {
             width,
             ..stroke.clone()
@@ -12387,13 +12400,19 @@ fn apply_filter(
             }
         }
         Filter::Median { radius } => {
-            let want = *radius * scale;
             if median_radius(*radius, scale) == 0 {
                 return;
             }
             let original = blur::snapshot(dst, clip);
             let (w, h) = ((clip.x1 - clip.x0) as usize, (clip.y1 - clip.y0) as usize);
-            let middles = at_reach(&original, w, h, want, 64, median::median);
+            let middles = at_reach(
+                &original,
+                w,
+                h,
+                window_reach(*radius, scale),
+                64,
+                median::median,
+            );
             mix_snapshot(dst, clip, &original, |o, _, x, y| {
                 let at = (y - clip.y0) as usize * w + (x - clip.x0) as usize;
                 lerp(o, middles[at], opacity * coverage_at(doc, mask, x, y))
@@ -12411,7 +12430,7 @@ fn apply_filter(
                 &original,
                 w,
                 h,
-                *radius * scale,
+                window_reach(*radius, scale),
                 SURFACE_MOST,
                 |p, w, h, r| bilateral::surface_blur(p, w, h, r, t),
             );
@@ -12651,7 +12670,14 @@ fn apply_filter(
             }
             let original = blur::snapshot(dst, clip);
             let (w, h) = ((clip.x1 - clip.x0) as usize, (clip.y1 - clip.y0) as usize);
-            let painted = at_reach(&original, w, h, *radius * scale, 64, oil_painted);
+            let painted = at_reach(
+                &original,
+                w,
+                h,
+                window_reach(*radius, scale),
+                64,
+                oil_painted,
+            );
             mix_snapshot(dst, clip, &original, |o, _, x, y| {
                 let weight = opacity * coverage_at(doc, mask, x, y);
                 if weight <= 0.0 {
@@ -12954,15 +12980,28 @@ fn at_reach(
     out
 }
 
+/// How far each way a window filter (median, oil paint, surface blur) of
+/// `radius` reads at `scale`, before rounding: its window scaled by its
+/// side, (2r+1)·scale, not its radius, so a median of one at 2× reads at
+/// least six pixels where five let a speck of two by two the 1× export
+/// took away win the vote in the zoomed view and every @2x export — and
+/// never less than the radius scaled, which zoomed out rounded a window
+/// to nothing and switched the filter off in the view.
+pub fn window_reach(radius: f32, scale: f32) -> f32 {
+    let by_side = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
+    let by_radius = radius * scale;
+    let r = by_side.max(by_radius);
+    if r.is_finite() {
+        r.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// An oil paint's square, in device pixels past the pixel: the radius
 /// at the view's scale, rounded, sixty-four at the most.
 pub fn oil_radius(radius: f32, scale: f32) -> usize {
-    // The window scaled, not the radius: a window of 2r+1 pixels is one
-    // of (2r+1)·scale at the scale drawn. Scaled by its radius, a median
-    // of one at 2× read five pixels where six are, and a speck of two by
-    // two the 1× export took away won the vote in the zoomed view and in
-    // every @2x export.
-    let r = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
+    let r = window_reach(radius, scale);
     if r.is_finite() {
         r.round().clamp(0.0, 64.0) as usize
     } else {
@@ -13373,12 +13412,7 @@ fn halftone_ink(
 /// How many device pixels each way a median of `radius` reads, at a
 /// view of `scale`: whole pixels, and no more than 64.
 pub fn median_radius(radius: f32, scale: f32) -> usize {
-    // The window scaled, not the radius: a window of 2r+1 pixels is one
-    // of (2r+1)·scale at the scale drawn. Scaled by its radius, a median
-    // of one at 2× read five pixels where six are, and a speck of two by
-    // two the 1× export took away won the vote in the zoomed view and in
-    // every @2x export.
-    let r = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
+    let r = window_reach(radius, scale);
     if r.is_finite() {
         r.round().clamp(0.0, 64.0) as usize
     } else {
@@ -13389,12 +13423,7 @@ pub fn median_radius(radius: f32, scale: f32) -> usize {
 /// How many device pixels each way a surface blur of `radius` reads, at
 /// a view of `scale`: whole pixels, and no more than [`SURFACE_MOST`].
 pub fn surface_radius(radius: f32, scale: f32) -> usize {
-    // The window scaled, not the radius: a window of 2r+1 pixels is one
-    // of (2r+1)·scale at the scale drawn. Scaled by its radius, a median
-    // of one at 2× read five pixels where six are, and a speck of two by
-    // two the 1× export took away won the vote in the zoomed view and in
-    // every @2x export.
-    let r = ((2.0 * radius + 1.0) * scale - 1.0) / 2.0;
+    let r = window_reach(radius, scale);
     if r.is_finite() {
         r.round().clamp(0.0, SURFACE_MOST as f32) as usize
     } else {
@@ -19443,6 +19472,70 @@ mod tests {
     /// A pixel's line in a layer squashed to a quarter one way, its
     /// other way left as it was, is unbroken and keeps its ink: probed at
     /// five points, it drew in dashes, a third of its columns empty.
+    /// A speck of two by two a median of one takes away at 1× is taken
+    /// away at 2× and 3× as well, and still at half: the view and the @2x
+    /// export showed dust the 1× export did not have.
+    #[test]
+    fn a_median_takes_the_same_specks_at_every_scale() {
+        let mut doc = Document::new(40, 40, ColorMode::Rgb);
+        let root = doc.root();
+        let grey = AuthoredColor::Srgb {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        };
+        let white = AuthoredColor::Srgb {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: filled_rect("ground", 40.0, 40.0, grey),
+        })
+        .unwrap();
+        let mut speck = filled_rect("speck", 2.0, 2.0, white);
+        speck.transform = Transform::translation(20.0, 20.0);
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: speck,
+        })
+        .unwrap();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 2,
+            node: Box::new(Node::filter("quiet", Filter::Median { radius: 1.0 })),
+        })
+        .unwrap();
+        for k in [1.0f32, 2.0, 3.0] {
+            let side = (40.0 * k) as u32;
+            let mut out = Surface::new(side, side);
+            render_region_at(
+                &doc,
+                &mut out,
+                ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: side,
+                    y1: side,
+                },
+                Transform {
+                    a: k,
+                    d: k,
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+            let at = (21.0 * k) as u32;
+            let p = out.get(at, at).to_srgb8();
+            assert!(p[0] < 160, "at {k}×, the speck is still there: {p:?}");
+        }
+    }
+
     #[test]
     fn a_line_squashed_one_way_is_unbroken() {
         for (d, step) in [
@@ -19506,6 +19599,16 @@ mod tests {
         assert_eq!(median_radius(4.0, 1.0), 4);
         assert_eq!(oil_radius(2.0, 1.0), 2);
         assert_eq!(surface_radius(3.0, 1.0), 3);
+        // Never less than the radius scaled: zoomed out, a window rounded
+        // to nothing switched the filter off in the view.
+        assert_eq!(median_radius(1.0, 0.6), 1);
+        assert_eq!(oil_radius(1.0, 0.5), 1);
+        assert_eq!(surface_radius(2.0, 0.34), 1);
+        // And the CPU reads as far as the GPU's whole pixels say.
+        assert_eq!(
+            window_reach(1.0, 2.0).round() as usize,
+            median_radius(1.0, 2.0)
+        );
     }
 
     #[test]

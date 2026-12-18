@@ -13323,6 +13323,10 @@ export function App() {
     side: 0 | 2;
     vector: Extract<NodeKind, { Vector: unknown }>["Vector"];
     t0: Transform;
+    /** From the press to the handle, in the path's own space: kept, so a
+     * handle pressed off its middle follows the drag rather than jumping
+     * onto the pointer, as anchors and the box's handles do. */
+    grab?: [number, number];
   } | null>(null);
 
   const onCurveHandleDown = (
@@ -13336,12 +13340,20 @@ export function App() {
     if (handleRefuses(e)) return;
     e.stopPropagation();
     if (selectedLocked()) return;
-    curveDragRef.current = {
-      idx,
-      side,
-      vector: JSON.parse(JSON.stringify(selectedKind.Vector)),
-      t0: toTransform(session.transform_of(selected)),
-    };
+    const t0 = toTransform(session.transform_of(selected));
+    const vector = JSON.parse(JSON.stringify(selectedKind.Vector)) as typeof selectedKind.Vector;
+    let grab: [number, number] | undefined;
+    const own = inverseOf(t0);
+    if (own && "Path" in vector.shape) {
+      const path = vector.shape.Path;
+      const anchor = path.points[idx];
+      const h = withHandles(path)[idx];
+      if (anchor && h) {
+        const [px, py] = own(...layerPoint(e));
+        grab = [anchor[0] + h[side] - px, anchor[1] + h[side + 1] - py];
+      }
+    }
+    curveDragRef.current = { idx, side, vector, t0, grab };
     (e.target as Element).setPointerCapture(e.pointerId);
   };
 
@@ -13361,7 +13373,8 @@ export function App() {
     // Offsets are in the path's own space, like the anchors themselves.
     const own = inverseOf(t0);
     if (!own) return;
-    const [lx, ly] = own(dx, dy);
+    const [px, py] = own(dx, dy);
+    const [lx, ly] = drag.grab ? [px + drag.grab[0], py + drag.grab[1]] : [px, py];
     const ox = lx - anchor[0];
     const oy = ly - anchor[1];
     const handles = withHandles(path).map(
@@ -14733,10 +14746,19 @@ export function App() {
   // history keeps its step: with sixty layers, the row of one clicked on
   // the page sat far below the list's end and nothing said which it was.
   // The box that scrolls is moved, and nothing round it.
+  // And again once a folded group round it has opened: its row did not
+  // exist yet as it was picked, and it was left out of sight. Only for
+  // that row — a group folded by hand afterwards scrolls nothing.
+  const rowOwed = useRef<NodeId | null>(null);
+  const lastSought = useRef<NodeId | null>(null);
   useEffect(() => {
     const list = layerListRef.current;
+    const fresh = selected !== lastSought.current;
+    lastSought.current = selected;
+    if (!fresh && rowOwed.current !== selected) return;
     if (selected === null || !list) return;
     const row = list.querySelector<HTMLElement>(`li[data-id="${selected}"]`);
+    rowOwed.current = row ? null : selected;
     let box: HTMLElement | null = list;
     while (box && !(box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY))) {
       box = box.parentElement;
@@ -14746,7 +14768,7 @@ export function App() {
     const bottom = top + row.offsetHeight;
     if (top < box.scrollTop) box.scrollTop = top;
     else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
-  }, [selected]);
+  }, [selected, collapsed]);
 
   const setKind = (kind: NodeKind, gesture: boolean) => {
     if (!selectedLayer) return;
@@ -14974,16 +14996,24 @@ export function App() {
   /** A step the engine may refuse in words, said: thrown from `run`, the
    * refusal of a reorder among a copy's own layers was a page error, and
    * the person saw nothing happen. */
-  const runOrSay = (what: string, cmd: Command) => {
+  /** Moving picked layers up or down the stack, named for the layers
+   * picked: named from its moves, raising a layer — done by sliding its
+   * neighbour down past it — read "Move Top", the neighbour's name, or
+   * "Reorder 2 layers" for one. */
+  const moveNamed = (cmd: Command) => {
+    if (!session) return;
+    const picked = selectionSet.map((id) => layerAt(id)).filter((l) => l !== undefined);
+    const label = picked.length === 1 ? `Move ${picked[0]!.name}` : `Move ${picked.length} layers`;
     try {
-      run(cmd);
+      session.apply_as(JSON.stringify(cmd), label);
     } catch (err) {
-      alert(`${what}: ${said(err)}`);
+      alert(`Move: ${said(err)}`);
     }
+    refresh(session);
   };
   const reorderSelected = (direction: 1 | -1) => {
     const cmds = reorderCommands(direction);
-    if (cmds.length > 0) runOrSay("Move", cmds.length === 1 ? cmds[0] : { Batch: cmds });
+    if (cmds.length > 0) moveNamed(cmds.length === 1 ? cmds[0] : { Batch: cmds });
   };
 
   /** The group or frame the picked layer sits in, when it sits in one.
@@ -15059,7 +15089,7 @@ export function App() {
         cmds.push({ MoveNode: { id: id as NodeId, parent: parent as NodeId, index: i } });
       }
     }
-    if (cmds.length > 0) runOrSay("Move", cmds.length === 1 ? cmds[0] : { Batch: cmds });
+    if (cmds.length > 0) moveNamed(cmds.length === 1 ? cmds[0] : { Batch: cmds });
   };
 
   /** Opacity and blend reach every picked layer, not only the one whose

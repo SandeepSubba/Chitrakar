@@ -4101,11 +4101,30 @@ impl Session {
         let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
         for id in &ordered {
             let node = self.doc.node(*id)?;
-            let NodeKind::Vector { shape, .. } = &node.kind else {
+            let NodeKind::Vector {
+                shape,
+                fill,
+                gradient,
+                ..
+            } = &node.kind
+            else {
                 return Err(EngineError::BadCommand(
                     "only shapes can be combined".into(),
                 ));
             };
+            // A curved line too, as a straight one is, and as the bucket and
+            // the gradient take one: an open path with no fill is its
+            // stroke, and combined it was the lens between its curve and
+            // its chord, cut out where only a line was drawn.
+            if matches!(shape, VectorShape::Path { closed: false, .. })
+                && fill.is_none()
+                && gradient.is_none()
+            {
+                return Err(EngineError::BadCommand(
+                    "a line covers nothing to combine — make its stroke a shape first (Stroke to shape)"
+                        .into(),
+                ));
+            }
             let t = node.transform;
             let seen = chitrakar_render::ancestor_space(&self.doc, *id)
                 .compose(t)
@@ -33490,6 +33509,14 @@ mod tests {
                 && (b[3] - 40.0).abs() < 0.1,
             "the two are one shape across both: {b:?}"
         );
+        // As one outline, not two a hair apart with a border down the seam.
+        if let NodeKind::Vector {
+            shape: VectorShape::Path { subpaths, .. },
+            ..
+        } = &session.document().node(one).unwrap().kind
+        {
+            assert!(subpaths.is_empty(), "one outline: {} more", subpaths.len());
+        }
         // And it is filled all the way across, seam included.
         let page = session.render().unwrap();
         for x in [15, 45, 50, 55, 75] {
@@ -33509,6 +33536,33 @@ mod tests {
             (b[2] - 40.0).abs() < 0.6,
             "the left one, still its own width: {b:?}"
         );
+        // Turned a half of a right angle, sharing two edges, the overlap
+        // is kept: each nudge along a diagonal ran along a pair of them.
+        let mut turned = Session::new(400, 400, ColorMode::Rgb);
+        let big = add_rect(&mut turned, "big", 200.0, 200.0);
+        let small = add_rect(&mut turned, "small", 100.0, 100.0);
+        let (c, s45) = (
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        );
+        for id in [big, small] {
+            turned
+                .apply(Command::SetTransform {
+                    id,
+                    transform: Transform {
+                        a: c,
+                        b: s45,
+                        c: -s45,
+                        d: c,
+                        e: 200.0,
+                        f: 50.0,
+                    },
+                })
+                .unwrap();
+        }
+        assert!(turned.boolean_nodes(&[big, small], "intersect").is_ok());
+        turned.undo().unwrap();
+        assert!(turned.boolean_nodes(&[big, small], "union").is_ok());
     }
 
     /// A gradient mask: a graduated filter fades a layer from all at one

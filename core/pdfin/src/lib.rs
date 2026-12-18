@@ -111,7 +111,39 @@ fn fonts_not_carried_in(
     let fonts = res.get::<Dict<'_>>(b"Font").unwrap_or_default();
     let forms = res.get::<Dict<'_>>(b"XObject").unwrap_or_default();
     let patterns = res.get::<Dict<'_>>(b"Pattern").unwrap_or_default();
-    fonts_not_carried(&fonts, &forms, &patterns, depth, seen)
+    fonts_not_carried(&fonts, &forms, &patterns, depth, seen, None)
+}
+
+/// The font resources a content stream sets text in (`/F1 12 Tf`), or
+/// `None` where there is no stream to read.
+fn fonts_set_in(content: Option<&[u8]>) -> Option<std::collections::HashSet<Vec<u8>>> {
+    let content = content?;
+    let mut used = std::collections::HashSet::new();
+    let mut last_name: Option<&[u8]> = None;
+    let delim = |b: u8| b.is_ascii_whitespace() || b"[]()<>{}%/".contains(&b);
+    let mut i = 0;
+    while i < content.len() {
+        if content[i].is_ascii_whitespace() || (delim(content[i]) && content[i] != b'/') {
+            i += 1;
+            continue;
+        }
+        // A token: a name begins at its slash and runs to the next
+        // delimiter, so `BT/F1` is two.
+        let start = i;
+        i += 1;
+        while i < content.len() && !delim(content[i]) {
+            i += 1;
+        }
+        let token = &content[start..i];
+        if let Some(name) = token.strip_prefix(b"/") {
+            last_name = Some(name);
+        } else if token == b"Tf" {
+            if let Some(name) = last_name {
+                used.insert(name.to_vec());
+            }
+        }
+    }
+    Some(used)
 }
 
 /// Whether a font's name says it sets Chinese, Japanese or Korean: a
@@ -195,6 +227,7 @@ fn fonts_not_carried(
     patterns: &hayro::hayro_syntax::object::Dict<'_>,
     depth: usize,
     seen: &mut Seen,
+    used: Option<&std::collections::HashSet<Vec<u8>>>,
 ) -> Vec<(String, bool)> {
     use hayro::hayro_syntax::object::{Array, Dict, Name, Stream};
     let mut out = Vec::new();
@@ -206,6 +239,12 @@ fn fonts_not_carried(
         })
     };
     for key in fonts.keys().take(256) {
+        // Only a font the page sets text in: one listed in a resource
+        // dictionary shared by every page, and set in on none of this
+        // one's, was said to be missing on a page holding no text.
+        if used.is_some_and(|u| !u.contains(key.as_ref())) {
+            continue;
+        }
         // Enough said, or enough looked at.
         seen.fonts += 1;
         if seen.names.len() >= NAMES_SAID_MOST || seen.fonts > FONTS_LOOKED_MOST {
@@ -595,12 +634,14 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // name: a Japanese Noto Sans came in blank, and a Calibri in another
     // face, with nothing said. So the page's fonts are read here too.
     let mut seen = Seen::default();
+    let used = fonts_set_in(p.page_stream());
     let mut found = fonts_not_carried(
         &p.resources().fonts,
         &p.resources().x_objects,
         &p.resources().patterns,
         0,
         &mut seen,
+        used.as_ref(),
     );
     // And in what its annotations show — a form's filled-in fields —
     // which are drawn with resources of their own.
@@ -920,6 +961,20 @@ mod tests {
     /// in a filled-in field's appearance, a tiling pattern, a Type 3
     /// glyph — and one ordered by glyph number and named for Japanese is
     /// said to be left out, not drawn in a stand-in face.
+    /// The fonts a page sets text in are read off its content, so one
+    /// listed in a shared dictionary and set in on no page is not said.
+    #[test]
+    fn the_fonts_a_page_sets_text_in_are_read_off_it() {
+        let used = fonts_set_in(Some(
+            b"q BT /F1 12 Tf (a) Tj ET BT/F2 9 Tf[(b)]TJ ET Q /Im0 Do",
+        ))
+        .unwrap();
+        assert!(used.contains(&b"F1"[..]) && used.contains(&b"F2"[..]));
+        assert!(!used.contains(&b"Im0"[..]));
+        assert!(fonts_set_in(Some(b"0 0 10 10 re f")).unwrap().is_empty());
+        assert!(fonts_set_in(None).is_none());
+    }
+
     #[test]
     fn fonts_not_carried_are_said_from_annotations_patterns_and_type3() {
         let japanese = |n: usize, ordering: &str| {
@@ -940,7 +995,12 @@ mod tests {
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Annots [5 0 R] /Resources << /Pattern << /P 6 0 R >> /Font << /T3 7 0 R /N 8 0 R >> >> >>".to_string(),
-            "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+            // The page sets text in both of its own fonts (a font it
+            // lists and sets nothing in is not said).
+            {
+                let page = "BT /T3 12 Tf 10 10 Td (a) Tj ET BT /N 12 Tf 10 30 Td (a) Tj ET";
+                format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len())
+            },
             "<< /Type /Annot /Subtype /Widget /Rect [0 0 100 20] /AP << /N 10 0 R >> >>".to_string(),
             format!(
                 "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Font << /F 12 0 R >> >> /Length {} >>\nstream\n{}\nendstream",

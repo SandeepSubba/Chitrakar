@@ -31,7 +31,10 @@ pub fn picture_dpi(bytes: &[u8]) -> Option<f32> {
     };
     // Past the most a page can be (an @3x export of a 9600-dpi page), the
     // most: the nearest the page can say, where none opened it at 72.
-    (dpi >= 1.0).then_some(dpi.min(9600.0))
+    // Past ten times that, a number nothing was made at — a damaged or
+    // hand-written file's — is none, as it was: read as the most, a
+    // broken file opened as a 9600-dpi page.
+    (1.0..=96_000.0).contains(&dpi).then_some(dpi.min(9600.0))
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {

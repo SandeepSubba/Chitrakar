@@ -167,8 +167,13 @@ fn subset(font: &[u8], glyphs: &BTreeSet<u16>, web: bool) -> Option<Vec<u8>> {
         // — which a page asks the browser to do, where the PDF is handed
         // each glyph where it stands. Left behind, a line was set wider
         // than the editor sets it and right-aligned text ran past its
-        // edge. Ids stay put, so the tables hold as they are.
-        for tag in [b"GDEF", b"GPOS", b"GSUB", b"kern"] {
+        // edge. Ids stay put, so the tables hold as they are. Apple's own
+        // too — morx, kerx, trak, and the feat and ankr they read — which
+        // many macOS faces shape and kern by alone: dropped, the SVG drew
+        // other letters at other widths than the page and the PDF.
+        for tag in [
+            b"GDEF", b"GPOS", b"GSUB", b"kern", b"morx", b"kerx", b"trak", b"feat", b"ankr",
+        ] {
             if let Some(data) = table(tag) {
                 out_tables.push((*tag, data.to_vec()));
             }

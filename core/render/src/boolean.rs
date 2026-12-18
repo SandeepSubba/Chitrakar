@@ -298,11 +298,36 @@ pub fn combine_or_nudge_traced(
     // Each way round, not one: a region whose own edges came from a box
     // nudged one way lines up exactly with the next box nudged the same
     // way, and every combine after the first failed the same.
-    let mut found = None;
-    for (dx, dy) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+    // And the answer of fewest outlines among them, not the first: a
+    // shape right of or below the one it shared an edge with was pulled
+    // away by the first nudge, the union "succeeded" across a gap a
+    // five-hundredth of a pixel wide, and its border was drawn down the
+    // seam. The slanted ways too, not only the diagonals: at 45° each
+    // diagonal runs along one pair of shared edges, and every nudge left
+    // them overlapping, so shapes turned so were refused.
+    let mut found: Option<Vec<Ring>> = None;
+    for (dx, dy) in [
+        (1.0, 1.0),
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (1.0, 0.37),
+        (-1.0, -0.37),
+        (0.37, -1.0),
+        (-0.37, 1.0),
+    ] {
         if let Some(rings) = combine_traced(a, &moved_by(dx * NUDGE, dy * NUDGE), op, a_traced) {
-            found = Some(rings);
-            break;
+            let rings = without_slivers(rings, 2.0 * NUDGE);
+            // Something before nothing, then the fewest.
+            let rank = |r: &Vec<Ring>| (r.is_empty(), r.len());
+            let fewer = found.as_ref().is_none_or(|f| rank(&rings) < rank(f));
+            if fewer {
+                let one = rings.len() == 1;
+                found = Some(rings);
+                if one {
+                    break;
+                }
+            }
         }
     }
     let Some(rings) = found else {
@@ -594,6 +619,23 @@ fn oriented(rings: &[Ring]) -> Vec<Ring> {
             })
             .sum::<f32>()
     };
+    // Each ring's box, so a ring is asked whether it holds a point only
+    // when its box does: asked of every other in full, a plate with a
+    // grille of nine hundred holes took most of a minute to combine.
+    let boxes: Vec<[f32; 4]> = rings
+        .iter()
+        .map(|r| {
+            r.iter()
+                .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
+                    [
+                        b[0].min(p[0]),
+                        b[1].min(p[1]),
+                        b[2].max(p[0]),
+                        b[3].max(p[1]),
+                    ]
+                })
+        })
+        .collect();
     rings
         .iter()
         .enumerate()
@@ -604,7 +646,15 @@ fn oriented(rings: &[Ring]) -> Vec<Ring> {
             let depth = rings
                 .iter()
                 .enumerate()
-                .filter(|(j, other)| *j != i && covers(std::slice::from_ref(*other), first))
+                .filter(|(j, other)| {
+                    let b = boxes[*j];
+                    *j != i
+                        && first[0] >= b[0]
+                        && first[0] <= b[2]
+                        && first[1] >= b[1]
+                        && first[1] <= b[3]
+                        && covers(std::slice::from_ref(*other), first)
+                })
                 .count();
             let want = depth % 2 == 0;
             let mut ring = ring.clone();
