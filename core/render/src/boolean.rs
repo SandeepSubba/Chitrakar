@@ -305,45 +305,41 @@ pub fn combine_or_nudge_traced(
     // seam. The slanted ways too, not only the diagonals: at 45° each
     // diagonal runs along one pair of shared edges, and every nudge left
     // them overlapping, so shapes turned so were refused.
-    // Every coordinate the two were given, so an answer worked out with
-    // one of them nudged can be put back where they were: left a
+    // Put back where the two were given, so an answer worked out with
+    // one of them nudged lands on their own coordinates: left a
     // five-hundredth off, the next tile snapped to the old edge met the
     // answer across that gap, and a row of three, a grid or a frame of
-    // bars came out as rings with outlines drawn down every seam.
-    let mut xs: Vec<f32> = a.iter().chain(b.iter()).flatten().map(|p| p[0]).collect();
-    let mut ys: Vec<f32> = a.iter().chain(b.iter()).flatten().map(|p| p[1]).collect();
-    xs.sort_by(f32::total_cmp);
-    ys.sort_by(f32::total_cmp);
-    let back = |v: f32, list: &[f32]| -> f32 {
-        let at = list.partition_point(|x| *x < v);
-        let near = [at.checked_sub(1), Some(at)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| list.get(i).copied())
-            .min_by(|p, q| (p - v).abs().total_cmp(&(q - v).abs()));
-        match near {
-            Some(n) if (n - v).abs() <= 2.0 * NUDGE => n,
-            _ => v,
-        }
-    };
+    // bars came out as rings with outlines drawn down every seam. A point
+    // goes to a corner the two were given, or onto a level or upright
+    // edge of theirs, and only those: snapped across and down to any
+    // coordinate near, a slanted edge's points were moved off it, and
+    // tiles turned a few degrees, nearly but not quite meeting the next,
+    // were refused.
+    let snap = Snap::new(a.iter().chain(b.iter()), 2.0 * NUDGE);
+    // All of an answer or none of it: where a point lies by a slanted edge
+    // and is not one of its corners, there is nowhere exact to put it,
+    // and an answer put back around it had edges a hair off the next
+    // shape's, which no nudge could part (tiles turned 30°, refused).
     let put_back = |rings: Vec<Ring>| -> Vec<Ring> {
-        rings
-            .into_iter()
-            .map(|ring| {
-                let mut out: Ring = Vec::with_capacity(ring.len());
-                for p in ring {
-                    let q = [back(p[0], &xs), back(p[1], &ys)];
-                    if out.last() != Some(&q) {
-                        out.push(q);
-                    }
+        let mut snapped: Vec<Ring> = Vec::with_capacity(rings.len());
+        for ring in &rings {
+            let mut out: Ring = Vec::with_capacity(ring.len());
+            for &p in ring {
+                let Some(q) = snap.at(p) else {
+                    return rings;
+                };
+                if out.last() != Some(&q) {
+                    out.push(q);
                 }
-                while out.len() > 1 && out.first() == out.last() {
-                    out.pop();
-                }
-                out
-            })
-            .filter(|r| r.len() >= 3)
-            .collect()
+            }
+            while out.len() > 1 && out.first() == out.last() {
+                out.pop();
+            }
+            if out.len() >= 3 {
+                snapped.push(out);
+            }
+        }
+        unslit(snapped)
     };
     let mut found: Option<Vec<Ring>> = None;
     for (dx, dy) in [
@@ -355,6 +351,13 @@ pub fn combine_or_nudge_traced(
         (-1.0, -0.37),
         (0.37, -1.0),
         (-0.37, 1.0),
+        // Straight across and straight down: at 45° every way above runs
+        // nearly along one pair of edges, moving it less than the weld
+        // apart, and four tiles turned so were refused.
+        (1.0, 0.0),
+        (0.0, 1.0),
+        (-1.0, 0.0),
+        (0.0, -1.0),
     ] {
         if let Some(rings) = combine_traced(a, &moved_by(dx * NUDGE, dy * NUDGE), op, a_traced) {
             let rings = without_slivers(put_back(rings), 2.0 * NUDGE);
@@ -380,6 +383,204 @@ pub fn combine_or_nudge_traced(
     };
     // Thinner on average than two nudges.
     Some(without_slivers(rings, 2.0 * NUDGE))
+}
+
+/// Where an answer worked out with a shape nudged is put back: the
+/// corners the shapes were given, and their level and upright edges.
+struct Snap {
+    reach: f32,
+    corners: Vec<Point>,
+    /// Upright edges, `(x, y0, y1)`, by x.
+    upright: Vec<(f32, f32, f32)>,
+    /// Level edges, `(y, x0, x1)`, by y.
+    level: Vec<(f32, f32, f32)>,
+    /// Every other edge, by the least x it reaches.
+    slanted: Vec<(Point, Point)>,
+}
+
+impl Snap {
+    fn new<'r>(rings: impl Iterator<Item = &'r Ring>, reach: f32) -> Snap {
+        let mut corners = Vec::new();
+        let (mut upright, mut level, mut slanted) = (Vec::new(), Vec::new(), Vec::new());
+        for ring in rings {
+            for (i, &p) in ring.iter().enumerate() {
+                corners.push(p);
+                let q = ring[(i + 1) % ring.len()];
+                if p[0] == q[0] && p[1] != q[1] {
+                    upright.push((p[0], p[1].min(q[1]), p[1].max(q[1])));
+                } else if p[1] == q[1] && p[0] != q[0] {
+                    level.push((p[1], p[0].min(q[0]), p[0].max(q[0])));
+                } else if p != q {
+                    slanted.push(if p[0] <= q[0] { (p, q) } else { (q, p) });
+                }
+            }
+        }
+        corners.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        upright.sort_by(|p, q| p.0.total_cmp(&q.0));
+        level.sort_by(|p, q| p.0.total_cmp(&q.0));
+        slanted.sort_by(|p, q| p.0[0].total_cmp(&q.0[0]));
+        Snap {
+            reach,
+            corners,
+            upright,
+            level,
+            slanted,
+        }
+    }
+
+    /// Whether `p` lies within reach of a slanted edge.
+    fn by_slant(&self, p: Point) -> bool {
+        let r = self.reach;
+        let end = self.slanted.partition_point(|e| e.0[0] <= p[0] + r);
+        self.slanted[..end].iter().any(|&(a, b)| {
+            if b[0] < p[0] - r || a[1].min(b[1]) > p[1] + r || a[1].max(b[1]) < p[1] - r {
+                return false;
+            }
+            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+            let (px, py) = (f64::from(p[0] - a[0]), f64::from(p[1] - a[1]));
+            let len2 = dx * dx + dy * dy;
+            let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
+            (px - t * dx).hypot(py - t * dy) <= f64::from(r)
+        })
+    }
+
+    /// Where `p` goes back to: a corner, or onto a level or upright
+    /// edge, or where it is. `None` where it has moved and lies by a
+    /// slanted edge.
+    fn at(&self, p: Point) -> Option<Point> {
+        let r = self.reach;
+        let from = self.corners.partition_point(|c| c[0] < p[0] - r);
+        // A point where it was given stays; one moved by a slanted edge
+        // has nowhere exact to go, even to a corner: put back there, the
+        // edges either side of it lay along the next shape's slanted
+        // edges partway, which the arithmetic cannot see as overlapping,
+        // and tiles turned 45° were refused.
+        let given = self.corners[from..]
+            .iter()
+            .take_while(|c| c[0] <= p[0] + r)
+            .any(|c| *c == p);
+        if given {
+            return Some(p);
+        }
+        if self.by_slant(p) {
+            return None;
+        }
+        let corner = self.corners[from..]
+            .iter()
+            .take_while(|c| c[0] <= p[0] + r)
+            .filter(|c| (c[1] - p[1]).abs() <= r)
+            .min_by(|c, d| {
+                let e = |c: &&Point| (c[0] - p[0]).abs() + (c[1] - p[1]).abs();
+                e(c).total_cmp(&e(d))
+            });
+        if let Some(c) = corner {
+            return Some(*c);
+        }
+        // Onto an edge along one way, for the coordinate across it.
+        let onto = |edges: &[(f32, f32, f32)], at: f32, along: f32| -> f32 {
+            let from = edges.partition_point(|e| e.0 < at - r);
+            edges[from..]
+                .iter()
+                .take_while(|e| e.0 <= at + r)
+                .filter(|e| along >= e.1 - r && along <= e.2 + r)
+                .map(|e| e.0)
+                .min_by(|x, y| (x - at).abs().total_cmp(&(y - at).abs()))
+                .unwrap_or(at)
+        };
+        Some([
+            onto(&self.upright, p[0], p[1]),
+            onto(&self.level, p[1], p[0]),
+        ])
+    }
+}
+
+/// Rings put back on the coordinates they were worked out near, with
+/// what that closed up taken out: a hole a nudge had opened to the
+/// outside came back as one ring running in along a slit of no width and
+/// out the same way, and its outline was drawn across the bar; a bar
+/// taken out of a square edge to edge left the two halves one ring, a
+/// slit down the side between them. Level and upright edges that run
+/// both ways along the same stretch are cancelled, and what is left is
+/// traced again — the outline and its hole apart, the halves apart.
+/// Rings with no stretch run both ways, and none passing one point
+/// twice, are handed back as they are.
+fn unslit(rings: Vec<Ring>) -> Vec<Ring> {
+    // Every point the rings pass, by the line it lies on, so an edge is
+    // cut wherever another edge meets it.
+    let mut on_x: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
+    let mut on_y: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
+    for p in rings.iter().flatten() {
+        on_x.entry(p[0].to_bits()).or_default().push(p[1]);
+        on_y.entry(p[1].to_bits()).or_default().push(p[0]);
+    }
+    // How many times each piece of a level or upright line is run, either
+    // way: +1 one way, -1 the other.
+    let mut runs: std::collections::HashMap<(bool, u32, u32, u32), i32> =
+        std::collections::HashMap::new();
+    // Whether any stretch was run both ways — a slit — which is the only
+    // case anything is traced again.
+    let mut both_ways = false;
+    let mut others: Vec<(Point, Point)> = Vec::new();
+    for ring in &rings {
+        for (i, &p) in ring.iter().enumerate() {
+            let q = ring[(i + 1) % ring.len()];
+            let (upright, line, a, b) = if p[0] == q[0] && p[1] != q[1] {
+                (true, p[0], p[1], q[1])
+            } else if p[1] == q[1] && p[0] != q[0] {
+                (false, p[1], p[0], q[0])
+            } else {
+                others.push((p, q));
+                continue;
+            };
+            let (lo, hi, way) = if a < b { (a, b, 1) } else { (b, a, -1) };
+            let stops = if upright {
+                &on_x[&line.to_bits()]
+            } else {
+                &on_y[&line.to_bits()]
+            };
+            let mut cuts: Vec<f32> = stops
+                .iter()
+                .copied()
+                .filter(|v| *v > lo && *v < hi)
+                .collect();
+            cuts.push(lo);
+            cuts.push(hi);
+            cuts.sort_by(f32::total_cmp);
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let n = runs
+                    .entry((upright, line.to_bits(), w[0].to_bits(), w[1].to_bits()))
+                    .or_insert(0);
+                if *n != 0 && n.signum() != way {
+                    both_ways = true;
+                }
+                *n += way;
+            }
+        }
+    }
+    // And wherever a ring passes one point twice: carried on to the next
+    // shape so, a grid of tiles touching at their corners came out with
+    // an outline drawn across its middle.
+    let pinched = || {
+        rings.iter().any(|ring| {
+            let mut seen = std::collections::HashSet::with_capacity(ring.len());
+            ring.iter()
+                .any(|p| !seen.insert((p[0].to_bits(), p[1].to_bits())))
+        })
+    };
+    if !both_ways && !pinched() {
+        return rings;
+    }
+    let mut fragments = others;
+    for ((upright, line, lo, hi), n) in runs {
+        let (line, lo, hi) = (f32::from_bits(line), f32::from_bits(lo), f32::from_bits(hi));
+        let point = |v: f32| if upright { [line, v] } else { [v, line] };
+        let (from, to) = (point(lo), point(hi));
+        for _ in 0..n.unsigned_abs() {
+            fragments.push(if n > 0 { (from, to) } else { (to, from) });
+        }
+    }
+    chain(fragments).unwrap_or(rings)
 }
 
 /// `rings` without what is thinner than `thinnest` all the way along:
@@ -1217,6 +1418,40 @@ mod tests {
             None
         });
         assert!(plain.is_none() && !asked.get());
+    }
+
+    /// A bar taken out of a square from edge to edge leaves two pieces,
+    /// not one ring joined down a slit along the side; and the slit a
+    /// frame's hole was left joined to the outside by goes too.
+    #[test]
+    fn a_slit_left_by_putting_an_answer_back_is_taken_out() {
+        let rect =
+            |x0: f32, y0: f32, x1: f32, y1: f32| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let out = combine_or_nudge(
+            &[rect(0.0, 0.0, 24.0, 24.0)],
+            &[rect(0.0, 9.0, 24.0, 15.0)],
+            BoolOp::Subtract,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2, "{out:?}");
+        let want = 24.0 * 24.0 - 24.0 * 6.0;
+        assert!((covered_area(&out) - want).abs() < 2.0, "{out:?}");
+        // The ring a frame came back as: in along a slit and out again.
+        let keyhole = vec![vec![
+            [0.0, 0.0],
+            [24.0, 0.0],
+            [24.0, 24.0],
+            [16.0, 24.0],
+            [16.0, 8.0],
+            [8.0, 8.0],
+            [8.0, 16.0],
+            [16.0, 16.0],
+            [16.0, 24.0],
+            [0.0, 24.0],
+        ]];
+        let parted = unslit(keyhole.clone());
+        assert_eq!(parted.len(), 2, "{parted:?}");
+        assert!((covered_area(&parted) - covered_area(&keyhole)).abs() < 1.0);
     }
 
     /// Which way an outline was drawn round says nothing about what it

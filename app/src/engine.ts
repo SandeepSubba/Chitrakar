@@ -780,13 +780,28 @@ export function getWasmMemory(): WebAssembly.Memory {
 
 export { WasmSession };
 
+/** Half an emoji — a surrogate without its other half, as a clipboard
+ * cut mid-character can carry — made the replacement character, as
+ * UTF-8 makes it. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function wellFormed(text: string): string {
+  return text.replace(LONE_SURROGATE, "\uFFFD");
+}
+
+/** A command as the engine reads it. Its strings are made whole first:
+ * JSON writes half an emoji as an escape the engine refuses, and every
+ * edit of a text block holding one was dropped, unsaid, with the words. */
+export function commandJson(cmd: unknown): string {
+  return JSON.stringify(cmd, (_key, value: unknown) => (typeof value === "string" ? wellFormed(value) : value));
+}
+
 export function sendCommand(session: WasmSession, cmd: Command): void {
-  session.apply(JSON.stringify(cmd));
+  session.apply(commandJson(cmd));
 }
 
 /** Apply a command as part of a live drag gesture (see Session::preview). */
 export function sendPreview(session: WasmSession, cmd: Command): void {
-  session.preview(JSON.stringify(cmd));
+  session.preview(commandJson(cmd));
 }
 
 /** The Display P3 profile's own bytes, for a screen known to be P3 —

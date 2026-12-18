@@ -252,6 +252,11 @@ export function watchWindowFocus(doc: Document = document): void {
       open.set(win, returnTo);
       if (win.matches(MODAL)) win.setAttribute("aria-modal", "true");
       if (win.contains(doc.activeElement)) continue;
+      // The phone's drawer opened while the canvas's typing box has the
+      // caret leaves it there, so Edit's rows act on the words picked in
+      // it: entered, the box closed, and Cut took the whole text layer.
+      const typing = doc.activeElement;
+      if (win.matches(".menu-sheet") && typing instanceof HTMLElement && typing.classList.contains("inline-text")) continue;
       enter(win);
     }
   };

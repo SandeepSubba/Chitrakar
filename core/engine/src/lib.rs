@@ -343,6 +343,29 @@ pub(crate) fn stroke_as_path(
     s
 }
 
+/// The turn and mirror of a transform without its stretch or its place
+/// (the orthogonal factor of its polar decomposition).
+fn turn_of(t: Transform) -> Transform {
+    let det = t.a * t.d - t.b * t.c;
+    let (a, b, c, d) = if det >= 0.0 {
+        let phi = (t.b - t.c).atan2(t.a + t.d);
+        let (s, c) = phi.sin_cos();
+        (c, s, -s, c)
+    } else {
+        let phi = (t.b + t.c).atan2(t.a - t.d);
+        let (s, c) = phi.sin_cos();
+        (c, s, s, -c)
+    };
+    Transform {
+        a,
+        b,
+        c,
+        d,
+        e: 0.0,
+        f: 0.0,
+    }
+}
+
 /// A gradient `t` of the way from one to another: point by point and
 /// stop by stop where they are the same kind with as many stops, else
 /// the nearer of the two.
@@ -397,15 +420,37 @@ fn blended_gradient(
                 center: c1,
                 radius: r1,
                 stops: s1,
-                ..
+                axes: axes1,
+                spread: spread1,
+                focus: focus1,
             },
         ) if s0.len() == s1.len() => Gradient::Radial {
             center: pt(*c0, *c1),
             radius: at(*r0, *r1),
             stops: stops(s0, s1),
-            axes: *axes,
-            spread: *spread,
-            focus: *focus,
+            // The rings' axes and the focus go between the two as well:
+            // taken from the first, every step had its highlight where the
+            // first end has it, the step beside the other its mirror.
+            axes: match (axes, axes1) {
+                (None, None) => None,
+                (x, y) => {
+                    let (x, y) = (
+                        x.unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                        y.unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                    );
+                    Some([
+                        at(x[0], y[0]),
+                        at(x[1], y[1]),
+                        at(x[2], y[2]),
+                        at(x[3], y[3]),
+                    ])
+                }
+            },
+            spread: if t < 0.5 { *spread } else { *spread1 },
+            focus: match (focus, focus1) {
+                (None, None) => None,
+                (x, y) => Some(pt(x.unwrap_or(*c0), y.unwrap_or(*c1))),
+            },
         },
         _ => nearer(),
     }
@@ -4924,9 +4969,21 @@ impl Session {
         // blended as if it were not.
         let shown = |t: Transform| (t.a * t.d - t.b * t.c).abs().sqrt();
         let (scale_a, scale_b) = (shown(from.transform), shown(to.transform));
+        // Each step is laid turned and mirrored as the nearer end is, so
+        // what is written in the ends' own boxes — a gradient's ramp, its
+        // focus — reads the same way on the steps: laid upright, the steps
+        // of two ends turned a quarter ran their ramps across them, and
+        // two flipped ends' steps ran theirs the other way.
+        let (turn_a, turn_b) = (turn_of(from.transform), turn_of(to.transform));
         for k in 1..=steps {
             let t = k as f32 / (steps + 1) as f32;
+            let turn = if t < 0.5 { turn_a } else { turn_b };
             let ring = chitrakar_render::morph::between(&pa, &pb, t);
+            // Into the turn's frame: its transpose is its inverse.
+            let ring: Vec<[f32; 2]> = ring
+                .iter()
+                .map(|p| [turn.a * p[0] + turn.b * p[1], turn.c * p[0] + turn.d * p[1]])
+                .collect();
             let (anchors, handles) = chitrakar_render::fit::fit_curves(&ring, true, 0.25);
             let (mut x0, mut y0) = (f32::MAX, f32::MAX);
             for p in &anchors {
@@ -4985,7 +5042,11 @@ impl Session {
             let nearer = if t < 0.5 { &from } else { &to };
             n.effects = nearer.effects.clone();
             n.blend = nearer.blend;
-            n.transform = Transform::translation(x0, y0);
+            n.transform = Transform {
+                e: turn.a * x0 + turn.c * y0,
+                f: turn.b * x0 + turn.d * y0,
+                ..turn
+            };
             cmds.push(Command::AddNode {
                 parent: group_id,
                 index: (k - 1) as usize,
@@ -5740,7 +5801,19 @@ impl Session {
             }
             _ => Vec::new(),
         };
-        if run.is_empty() {
+        // Not into a group of its own run: that group cannot go into
+        // itself, and the base was refused with a word about a layer the
+        // person never moved. Moved alone, as before.
+        let mut up = Some(parent);
+        let mut into_run = false;
+        while let Some(at) = up {
+            if run.contains(&at) {
+                into_run = true;
+                break;
+            }
+            up = self.doc.parent_of(at);
+        }
+        if run.is_empty() || into_run {
             return self.reparent_one(id, parent, index);
         }
         let mark = self.undo.len();
@@ -8673,7 +8746,7 @@ impl Session {
     fn bring_onto_page(&mut self, ids: &[NodeId], space: Transform) {
         let mut seen = chitrakar_render::Bounds::None;
         for &id in ids {
-            match chitrakar_render::node_visual_bounds(&self.doc, id) {
+            match self.shown_bounds(id) {
                 Ok(b) => seen = seen.union(b),
                 Err(_) => return,
             }
@@ -10121,15 +10194,68 @@ impl Session {
     /// leaves nothing of it to copy or hide. The inside-out case was not
     /// judged: Copy pasted a layer that drew nothing, unsaid, and Cut
     /// and the Delete key made a step that hid nothing.
+    /// The page-space box of what a layer shows: its visual box, cut to
+    /// its own mask where that is a shape not turned inside out. A piece
+    /// pasted from a picture is the whole picture wearing the piece as a
+    /// mask, and judged by the picture's box it was "on the page" in a
+    /// smaller document where nothing of it showed, and "under" a region
+    /// over the part its mask hides.
+    fn shown_bounds(&self, id: NodeId) -> Result<chitrakar_render::Bounds, EngineError> {
+        let seen = chitrakar_render::node_visual_bounds(&self.doc, id)?;
+        let node = self.doc.node(id)?;
+        let Some(mask) = node.mask.as_ref() else {
+            return Ok(seen);
+        };
+        if mask.invert || !matches!(mask.kind, chitrakar_doc::MaskKind::Vector { .. }) {
+            return Ok(seen);
+        }
+        let (Some([x0, y0, x1, y1]), chitrakar_render::Bounds::Rect(a0, b0, a1, b1)) =
+            (self.region_bounds(mask), seen)
+        else {
+            return Ok(seen);
+        };
+        let t = chitrakar_render::ancestor_space(&self.doc, id);
+        let grow = mask.feather.max(0.0) * 3.0;
+        let (mut m0, mut n0, mut m1, mut n1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for [x, y] in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
+            let (px, py) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
+            m0 = m0.min(px);
+            n0 = n0.min(py);
+            m1 = m1.max(px);
+            n1 = n1.max(py);
+        }
+        let (c0, d0, c1, d1) = (
+            a0.max(m0 - grow),
+            b0.max(n0 - grow),
+            a1.min(m1 + grow),
+            b1.min(n1 + grow),
+        );
+        Ok(if c0 < c1 && d0 < d1 {
+            chitrakar_render::Bounds::Rect(c0, d0, c1, d1)
+        } else {
+            chitrakar_render::Bounds::None
+        })
+    }
+
     fn region_meets(&self, id: NodeId) -> Result<bool, EngineError> {
         let Some(region) = self.doc.selection() else {
             return Ok(true);
         };
         let grow = region.feather.max(0.0) * 3.0;
-        let chitrakar_render::Bounds::Rect(c0, d0, c1, d1) =
-            chitrakar_render::node_visual_bounds(&self.doc, id)?
-        else {
-            return Ok(true);
+        let (c0, d0, c1, d1) = match self.shown_bounds(id)? {
+            chitrakar_render::Bounds::Rect(c0, d0, c1, d1) => (c0, d0, c1, d1),
+            // Its own mask leaves nothing of its box showing: nothing of
+            // it is under any region. (A layer with no box of its own —
+            // a group whose mask is a picture — is judged by the rest.)
+            chitrakar_render::Bounds::None
+                if matches!(
+                    chitrakar_render::node_visual_bounds(&self.doc, id)?,
+                    chitrakar_render::Bounds::Rect(..)
+                ) =>
+            {
+                return Ok(false)
+            }
+            _ => return Ok(true),
         };
         let (c0, d0, c1, d1) = (c0 - grow, d0 - grow, c1 + grow, d1 + grow);
         // A brushed region or a picture's is judged by any cover at all
@@ -23048,6 +23174,65 @@ mod tests {
         assert!(session.document().node(c3).unwrap().clipped);
     }
 
+    /// A layer is judged by what of it shows, its own mask cutting its
+    /// box: a piece copied from a picture's corner and pasted into a
+    /// smaller page is brought onto it, and a region over only what a
+    /// layer's mask hides takes in none of it.
+    #[test]
+    fn what_a_masked_layer_shows_is_what_it_is_judged_by() {
+        let region = |x: f32, y: f32, w: f32, h: f32| chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+                transform: Transform::translation(x, y),
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        let mut big = Session::new(400, 300, ColorMode::Rgb);
+        let photo = add_rect(&mut big, "photo", 400.0, 300.0);
+        big.apply(Command::SetSelection {
+            selection: Some(Box::new(region(300.0, 200.0, 80.0, 80.0))),
+        })
+        .unwrap();
+        big.copy_region(photo).unwrap();
+        let mut small = Session::new(200, 150, ColorMode::Rgb);
+        let pasted = small.paste(None).unwrap();
+        let chitrakar_render::Bounds::Rect(x0, y0, x1, y1) = small.shown_bounds(pasted[0]).unwrap()
+        else {
+            panic!("the piece shows somewhere");
+        };
+        assert!(
+            x0 >= 0.0 && y0 >= 0.0 && x1 <= 200.0 && y1 <= 150.0,
+            "the piece is brought onto the page: {:?}",
+            (x0, y0, x1, y1)
+        );
+        // Masked to its left part, a region over its right part is over
+        // nothing it shows.
+        big.apply(Command::SetMask {
+            id: photo,
+            mask: Some(Box::new(region(40.0, 40.0, 50.0, 50.0))),
+        })
+        .unwrap();
+        big.apply(Command::SetSelection {
+            selection: Some(Box::new(region(200.0, 100.0, 50.0, 50.0))),
+        })
+        .unwrap();
+        assert!(
+            big.copy_region(photo).is_err(),
+            "nothing it shows is picked"
+        );
+        assert!(big.mask_from_selection(photo, true).is_err());
+        big.apply(Command::SetSelection {
+            selection: Some(Box::new(region(60.0, 60.0, 50.0, 50.0))),
+        })
+        .unwrap();
+        assert!(big.copy_region(photo).is_ok(), "over what it shows");
+    }
+
     /// A region turned inside out with the layer wholly in its hole takes
     /// in none of it, as a region nowhere over it does: Copy, Cut and the
     /// Delete key refuse it rather than paste or make a mask that draws
@@ -23277,6 +23462,24 @@ mod tests {
         session.undo().unwrap();
         assert_eq!(session.document().parent_of(top), Some(root));
         assert!(session.document().node(top).unwrap().clipped);
+        // Into a group that is itself clipped to it, the base goes alone:
+        // carried, the group was asked to go into itself, and the move
+        // was refused in words about a layer nobody moved.
+        session
+            .apply(Command::SetClipped {
+                id: g,
+                clipped: true,
+            })
+            .unwrap();
+        session
+            .apply(Command::MoveNode {
+                id: g,
+                parent: root,
+                index: 2,
+            })
+            .unwrap();
+        assert!(session.reparent(base, g, 0).is_ok());
+        assert_eq!(session.document().parent_of(base), Some(g));
     }
 
     /// A layer dragged into a group the comp keeps somewhere else comes
@@ -31401,6 +31604,89 @@ mod tests {
         );
     }
 
+    /// The steps of a blend lay a gradient the way the ends show it, when
+    /// the ends are turned or mirrored: laid upright, two ends turned a
+    /// quarter had their steps' ramps run across them.
+    #[test]
+    fn a_blends_steps_lay_gradients_as_turned_ends_show_them() {
+        for (turn, name) in [
+            ((0.0, 1.0, -1.0, 0.0), "turned a quarter"),
+            ((-1.0, 0.0, 0.0, 1.0), "flipped"),
+        ] {
+            let mut s = Session::new(400, 120, ColorMode::Rgb);
+            let colour = |r: f32, g: f32| chitrakar_color::AuthoredColor::Srgb {
+                r,
+                g,
+                b: 0.0,
+                a: 1.0,
+            };
+            let ramp = chitrakar_doc::Gradient::Linear {
+                from: [0.0, 0.0],
+                to: [1.0, 0.0],
+                stops: vec![
+                    chitrakar_doc::GradientStop {
+                        offset: 0.0,
+                        color: colour(1.0, 0.0),
+                    },
+                    chitrakar_doc::GradientStop {
+                        offset: 1.0,
+                        color: colour(1.0, 1.0),
+                    },
+                ],
+                spread: Default::default(),
+            };
+            let mut ends = Vec::new();
+            for x in [40.0, 300.0] {
+                let id = add_rect(&mut s, "end", 60.0, 60.0);
+                let mut kind = s.document().node(id).unwrap().kind.clone();
+                if let NodeKind::Vector { gradient, .. } = &mut kind {
+                    *gradient = Some(ramp.clone());
+                }
+                s.apply(Command::SetKind {
+                    id,
+                    kind: Box::new(kind),
+                })
+                .unwrap();
+                // Turned about the square's middle, which sits at (x+30, 60).
+                let (a, b, c, d) = turn;
+                let (mx, my) = (x + 30.0, 60.0);
+                s.apply(Command::SetTransform {
+                    id,
+                    transform: Transform {
+                        a,
+                        b,
+                        c,
+                        d,
+                        e: mx - (a * 30.0 + c * 30.0),
+                        f: my - (b * 30.0 + d * 30.0),
+                    },
+                })
+                .unwrap();
+                ends.push(id);
+            }
+            s.blend_shapes(ends[0], ends[1], 1).unwrap();
+            let page = s.render().unwrap().to_srgb8();
+            let g = |x: usize, y: usize| page[(y * 400 + x) * 4 + 1] as i32;
+            // Across and down each square, a few pixels in from its sides.
+            let looks = |x0: usize| {
+                (
+                    g(x0 + 50, 60) - g(x0 + 10, 60),
+                    g(x0 + 30, 80) - g(x0 + 30, 40),
+                )
+            };
+            let end = looks(40);
+            let step = looks(170);
+            assert!(
+                end.0.abs() + end.1.abs() > 100,
+                "{name}: the end shows a ramp {end:?}"
+            );
+            assert!(
+                (step.0 - end.0).abs() < 30 && (step.1 - end.1).abs() < 30,
+                "{name}: the step between runs its ramp as the ends do: end {end:?}, step {step:?}"
+            );
+        }
+    }
+
     /// A copy's own layer deleted lets the copy follow the original there
     /// again, and a copy of a moved copy lands where that copy is.
     #[test]
@@ -33670,11 +33956,16 @@ mod tests {
         // A row of tiles, and a grid of them, is one outline: the first
         // pair's answer kept the nudge, and the next tile met it across a
         // gap.
-        for (cols, rows) in [(3usize, 1usize), (3, 3)] {
+        // And a frame of eight round a hole is an outline and its hole,
+        // not one ring running in to the hole along a slit of no width.
+        for (cols, rows, hole) in [(3usize, 1usize, false), (3, 3, false), (3, 3, true)] {
             let mut tiles = Session::new(300, 300, ColorMode::Rgb);
             let mut ids = Vec::new();
             for r in 0..rows {
                 for c in 0..cols {
+                    if hole && (c, r) == (1, 1) {
+                        continue;
+                    }
                     let id = add_rect(&mut tiles, "tile", 40.0, 40.0);
                     tiles
                         .apply(Command::SetTransform {
@@ -33690,15 +33981,85 @@ mod tests {
             }
             let one = tiles.boolean_nodes(&ids, "union").unwrap();
             if let NodeKind::Vector {
-                shape: VectorShape::Path { subpaths, .. },
+                shape:
+                    VectorShape::Path {
+                        points, subpaths, ..
+                    },
                 ..
             } = &tiles.document().node(one).unwrap().kind
             {
-                assert!(
-                    subpaths.is_empty(),
-                    "{cols}×{rows}: {} more outlines",
+                assert_eq!(
+                    subpaths.len(),
+                    usize::from(hole),
+                    "{cols}×{rows}, hole {hole}: {} more outlines",
                     subpaths.len()
                 );
+                let mut seen = std::collections::HashSet::new();
+                assert!(
+                    points
+                        .iter()
+                        .all(|p| seen.insert((p[0].to_bits(), p[1].to_bits()))),
+                    "{cols}×{rows}, hole {hole}: the outline passes a point twice: {points:?}"
+                );
+            }
+        }
+    }
+
+    /// Tiles turned on a grid unite whatever the angle: at 45° every way
+    /// they were nudged ran nearly along one pair of their edges, and two
+    /// tiles over a bar, one lying on its half, were refused.
+    #[test]
+    fn turned_tiles_unite_at_any_angle() {
+        for deg in [0.0f32, 30.0, 45.0, 60.0] {
+            // (A tile over a bar's half beside one over its other half,
+            // without the first above it, is still refused turned: the
+            // limit every build has had.)
+            for sets in [&[0usize, 1, 2, 3][..], &[1, 2], &[2, 3]] {
+                let mut s = Session::new(400, 300, ColorMode::Rgb);
+                let (si, co) = deg.to_radians().sin_cos();
+                let tiles = [
+                    (0.0, 0.0, 40.0),
+                    (0.0, 1.0, 40.0),
+                    (0.0, 2.0, 80.0),
+                    (1.0, 2.0, 40.0),
+                ];
+                let mut ids = Vec::new();
+                for &k in sets {
+                    let (i, j, w) = tiles[k];
+                    let id = add_rect(&mut s, "t", w, 40.0);
+                    let (x, y) = (i * 40.0, j * 40.0);
+                    s.apply(Command::SetTransform {
+                        id,
+                        transform: Transform {
+                            a: co,
+                            b: si,
+                            c: -si,
+                            d: co,
+                            e: 150.0 + co * x - si * y,
+                            f: 50.0 + si * x + co * y,
+                        },
+                    })
+                    .unwrap();
+                    ids.push(id);
+                }
+                let one = s.boolean_nodes(&ids, "union");
+                assert!(one.is_ok(), "{deg}°, tiles {sets:?}: {one:?}");
+                // Upright, one outline; turned, where edges meet partway
+                // along a slant, the seams can stay (a limit).
+                if deg != 0.0 {
+                    continue;
+                }
+                if let NodeKind::Vector {
+                    shape: VectorShape::Path { subpaths, .. },
+                    ..
+                } = &s.document().node(one.unwrap()).unwrap().kind
+                {
+                    assert!(
+                        subpaths.is_empty(),
+                        "{deg}°, tiles {sets:?}: {} more outlines",
+                        subpaths.len()
+                    );
+                }
             }
         }
     }

@@ -3127,6 +3127,34 @@ assert(
 
 await page.screenshot({ path: join(OUT, "editor5.png") });
 
+// 8v3. Edit's rows act on the words picked in the canvas's typing box, as
+// their chords do: the press on Edit let the words go, Delete took the
+// letter before the caret, and on a phone Cut took the whole layer.
+{
+  const rowsBefore = await page.locator(".panel ul.layer-list li[data-id]").count();
+  const pg = await page.locator("#engine-page").boundingBox();
+  await pickTool("Text");
+  await page.mouse.click(pg.x + pg.width * 0.12, pg.y + pg.height * 0.9);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("Hello world");
+  await page.waitForTimeout(150);
+  await page.evaluate(() => document.querySelector("textarea.inline-text")?.setSelectionRange(0, 5));
+  await (await menuItem("Edit", "Delete")).click();
+  await page.waitForTimeout(200);
+  assert(
+    (await page.locator(".inline-text").count()) === 1 &&
+      (await page.locator(".inline-text").inputValue()) === " world" &&
+      (await page.locator(".panel ul.layer-list li[data-id]").count()) === rowsBefore + 1,
+    "Edit › Delete takes the words picked in the typing box, not the layer",
+  );
+  // Finished, the block keeps what was left; Delete then takes the layer.
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(200);
+  assert((await page.locator(".panel ul.layer-list li[data-id]").count()) === rowsBefore, "and, the typing finished, the layer goes on Delete");
+}
+
 // 8w. Export SVG: the download carries live vector markup.
 const svgDl = await exportAs("SVG");
 const svgPath = await svgDl.path();

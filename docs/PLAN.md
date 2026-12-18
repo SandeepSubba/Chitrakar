@@ -235,6 +235,18 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirteenth: round 112's missing-font note wrong on
+     pages with a picture or a percent in their text, its tiles turned
+     45° refused again, a frame's hole joined to the outside by a slit,
+     frames and paint layers numbered as ones the file had, a base
+     refused going into a group of its own run; Edit's typing-box rows
+     acting on the words only at a bare caret, and Cut taking the whole
+     text layer on a phone; half an emoji dropping every edit of a text
+     block; Edit › Paste taking a drawing program's picture over its
+     SVG; a blend's steps laying a turned or flipped gradient across;
+     a bevel's light near overhead losing its highlight in SVG; a piece
+     pasted into a smaller page left off it; Copy and Delete taking a
+     region over only what a layer's mask hides.
      The hundred-and-twelfth: round 111's sixteen-sample hairlines
      three times slower, seams left in rows and grids of tiles, missing
      fonts unsaid where a form or a comment sets text; a clip's base
@@ -13441,6 +13453,70 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirteenth audit (December 2026).** Its check of round
+  112: the missing-font note, made to say nothing where a page draws a
+  form, a state or an escaped name, said nothing false only by naming
+  every font the file lists wherever a page held a picture, or a
+  percent, a hash or the word Do in its text (strings, comments and a
+  picture's inline bytes stepped over, names' escapes read, and only a
+  form with no resources of its own or a state that sets a font rules
+  nothing out); the coordinates round 112 put a nudged answer back on
+  were taken across and down from any near, which moved a slanted
+  edge's points off it, and four tiles turned 45° were refused again
+  (put back onto the shapes' corners and their level and upright edges
+  only, and not at all where a moved point lies by a slanted edge; and
+  nudged straight across and down too, which parts both pairs of a 45°
+  tile's edges); a frame of tiles came back as one ring running in to
+  its hole along a slit, and a bar taken out of a square edge to edge
+  left the halves one ring (stretches run both ways cancelled and the
+  rest traced again); frames and paint layers still took numbers the
+  file had (every count past them); a clip's base dropped into a group
+  clipped to it was refused in words about the group (moved alone, as
+  before); with a picked layer beside a clipped one whose base stayed,
+  the clipped one was taken for carried into a frame (only the run the
+  engine carries); with a bare caret Edit › Delete took the letter
+  before it (the one after, as Del does). Limits: a tile over half a
+  bar beside one over its other half is refused turned, as in every
+  build; turned tiles keep their seams; about one random grid of tiles
+  in fifty keeps a seam; subtracting a notch from a notched square can
+  be refused; a line squashed below a fiftieth can still thin.
+  Its editing pass, gradients, fills and effects: Blend shapes laid its
+  steps upright, so two ends turned a quarter had steps whose ramps ran
+  across them and two flipped ends steps that ran the other way (each
+  step turned and mirrored as the nearer end), and a radial's focus and
+  axes were the first end's on every step (gone between); a bevel's
+  light within ten degrees of overhead lost its highlight in SVG, the
+  slope's share of it smaller than a reader's eight bits (held to 80°,
+  on the page too). Limits: a gradient is re-stretched when an anchor is
+  taken out or a live corner changes the box; a blend between a
+  gradient and a flat fill changes halfway; a PSD's clipped layer has
+  its bevel made from the layer alone; the Gradient tool says nothing on
+  text, a picture or a group; a focus knob dragged past the rim is drawn
+  where it was dropped.
+  Its files pass, the clipboard, drag and drop and sharing: round 112's
+  typing-box rows worked only at a bare caret — the press on Edit let
+  the picked words go, so Copy and Cut took nothing and Paste went in
+  after them — and on a phone the drawer took the caret and the box
+  closed, and Cut took the whole text layer (the words kept through the
+  press, and the drawer leaves the caret in the box); half an emoji in
+  the clipboard dropped every later edit of the text block, and of a
+  layer's name, unsaid (each command's strings made whole, the half
+  read as the replacement character); Edit › Paste placed the flat
+  picture a drawing program puts beside its SVG, where Ctrl+V placed the
+  shapes (the SVG first). Limits: an empty SVG is said to be badly
+  formed; a link dragged onto the panel is the browser's; a Paste
+  rebound to another chord pastes only the editor's own layers; with a
+  region and several layers picked, Copy takes the whole layers.
+  Its interface pass, selections: a piece of a picture copied and
+  pasted into a smaller document was left off its page, judged by the
+  whole picture it is cut from, and Copy and Delete took a region over
+  only what a layer's mask hides (both judged by what the layer shows,
+  its own mask cutting its box). Limits: a pasted piece is the picture
+  wearing it as a mask, and a mask stays where it was when its layer
+  moves, so the piece moved by hand leaves itself behind; a piece pasted
+  onto a page holding a frame it fits is left beside it; edges fall
+  between pixels at 125% and 150% screens; Ctrl+J copies the whole layer
+  past a region; Cut's refusal says Copy.
   **A hundred-and-twelfth audit (December 2026).** Its check of round
   111: lines squashed below a tenth were sampled sixteen a side and drew
   two to three times slower than round 110 (eight again; a line squashed

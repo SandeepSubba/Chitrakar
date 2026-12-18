@@ -114,42 +114,126 @@ fn fonts_not_carried_in(
     fonts_not_carried(&fonts, &forms, &patterns, depth, seen, None)
 }
 
+/// What a content stream draws by name besides fonts: a form or a
+/// picture (`Do`), or a graphics state (`gs`), either of which can set
+/// text in a font the stream itself never names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DrawnBy {
+    XObject,
+    State,
+}
+
 /// The font resources a content stream sets text in (`/F1 12 Tf`), or
-/// `None` where there is no stream to read.
-fn fonts_set_in(content: Option<&[u8]>) -> Option<std::collections::HashSet<Vec<u8>>> {
-    let content = content?;
-    if content.contains(&b'%') {
-        return None;
-    }
+/// `None` where there is no stream to read, or where something it draws
+/// may set text some other way (`may_set_text`: a form with no resources
+/// of its own takes the page's fonts; a graphics state can carry a
+/// font). Strings, comments and a picture's inline bytes are stepped
+/// over rather than read as words, and a name's escapes (`#20`) read.
+fn fonts_set_in(
+    content: Option<&[u8]>,
+    may_set_text: impl Fn(DrawnBy, &[u8]) -> bool,
+) -> Option<std::collections::HashSet<Vec<u8>>> {
+    let c = content?;
+    let n = c.len();
     let mut used = std::collections::HashSet::new();
-    let mut last_name: Option<&[u8]> = None;
+    let mut last_name: Option<Vec<u8>> = None;
     let delim = |b: u8| b.is_ascii_whitespace() || b"[]()<>{}%/".contains(&b);
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut i = 0;
-    while i < content.len() {
-        if content[i].is_ascii_whitespace() || (delim(content[i]) && content[i] != b'/') {
-            i += 1;
-            continue;
-        }
-        // A token: a name begins at its slash and runs to the next
-        // delimiter, so `BT/F1` is two.
-        let start = i;
-        i += 1;
-        while i < content.len() && !delim(content[i]) {
-            i += 1;
-        }
-        let token = &content[start..i];
-        // Where text could be set some way not read here — a form drawn
-        // (which may take the page's own fonts), a graphics state with a
-        // font, a name with an escape in it, a comment — nothing is
-        // ruled out: a font the page did set text in went unsaid.
-        if token == b"Do" || token == b"gs" || token.contains(&b'#') {
-            return None;
-        }
-        if let Some(name) = token.strip_prefix(b"/") {
-            last_name = Some(name);
-        } else if token == b"Tf" {
-            if let Some(name) = last_name {
-                used.insert(name.to_vec());
+    while i < n {
+        match c[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            // A comment, to the end of its line.
+            b'%' => {
+                while i < n && c[i] != b'\n' && c[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            // A string, its parentheses nested and its escapes stepped
+            // over: the words in "(Do it)" or "(Up 5%)" are the text's.
+            b'(' => {
+                let mut depth = 1;
+                i += 1;
+                while i < n && depth > 0 {
+                    match c[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            // A dictionary's brackets, or a string in hex.
+            b'<' if c.get(i + 1) == Some(&b'<') => i += 2,
+            b'<' => {
+                while i < n && c[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'>' | b'[' | b']' | b'{' | b'}' | b')' => i += 1,
+            _ => {
+                // A token: a name begins at its slash and runs to the
+                // next delimiter, so `BT/F1` is two.
+                let start = i;
+                i += 1;
+                while i < n && !delim(c[i]) {
+                    i += 1;
+                }
+                let token = &c[start..i];
+                if let Some(raw) = token.strip_prefix(b"/") {
+                    let mut name = Vec::with_capacity(raw.len());
+                    let mut k = 0;
+                    while k < raw.len() {
+                        match (
+                            raw[k],
+                            raw.get(k + 1).and_then(|b| hex(*b)),
+                            raw.get(k + 2).and_then(|b| hex(*b)),
+                        ) {
+                            (b'#', Some(h), Some(l)) => {
+                                name.push(h * 16 + l);
+                                k += 3;
+                            }
+                            (b, _, _) => {
+                                name.push(b);
+                                k += 1;
+                            }
+                        }
+                    }
+                    last_name = Some(name);
+                } else if token == b"Tf" {
+                    if let Some(name) = &last_name {
+                        used.insert(name.clone());
+                    }
+                } else if token == b"Do" || token == b"gs" {
+                    let by = if token == b"Do" {
+                        DrawnBy::XObject
+                    } else {
+                        DrawnBy::State
+                    };
+                    if may_set_text(by, last_name.as_deref().unwrap_or_default()) {
+                        return None;
+                    }
+                } else if token == b"ID" {
+                    // A picture's own bytes, which can hold anything, up
+                    // to the EI that ends them; with no end, nothing is
+                    // ruled out.
+                    let mut j = i + 1;
+                    loop {
+                        if j + 2 > n {
+                            return None;
+                        }
+                        if &c[j..j + 2] == b"EI"
+                            && c[j - 1].is_ascii_whitespace()
+                            && (j + 2 == n || delim(c[j + 2]))
+                        {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j + 2;
+                }
             }
         }
     }
@@ -644,7 +728,28 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // name: a Japanese Noto Sans came in blank, and a Calibri in another
     // face, with nothing said. So the page's fonts are read here too.
     let mut seen = Seen::default();
-    let used = fonts_set_in(p.page_stream());
+    // A form with no resources of its own sets its text in the page's
+    // fonts, and a graphics state can carry one; a picture cannot.
+    let res = p.resources();
+    let used = fonts_set_in(p.page_stream(), |by, name| {
+        use hayro::hayro_syntax::object::{Dict, Name, Stream};
+        match by {
+            DrawnBy::XObject => match res.x_objects.get::<Stream<'_>>(name) {
+                Some(x) => {
+                    let d = x.dict();
+                    let image = d
+                        .get::<Name<'_>>(b"Subtype")
+                        .is_some_and(|t| t.as_str() == "Image");
+                    !image && !d.contains_key(b"Resources")
+                }
+                None => false,
+            },
+            DrawnBy::State => res
+                .ext_g_states
+                .get::<Dict<'_>>(name)
+                .is_none_or(|g| g.contains_key(b"Font")),
+        }
+    });
     let mut found = fonts_not_carried(
         &p.resources().fonts,
         &p.resources().x_objects,
@@ -975,23 +1080,36 @@ mod tests {
     /// listed in a shared dictionary and set in on no page is not said.
     #[test]
     fn the_fonts_a_page_sets_text_in_are_read_off_it() {
-        let used = fonts_set_in(Some(
-            b"q BT /F1 12 Tf (a) Tj ET BT/F2 9 Tf[(b)]TJ ET Q /Sh0 sh",
-        ))
+        let plain = |_: DrawnBy, _: &[u8]| false;
+        let used = fonts_set_in(
+            Some(b"q BT /F1 12 Tf (a) Tj ET BT/F2 9 Tf[(b)]TJ ET Q /Sh0 sh"),
+            plain,
+        )
         .unwrap();
         assert!(used.contains(&b"F1"[..]) && used.contains(&b"F2"[..]));
         assert!(!used.contains(&b"Sh0"[..]));
-        // Ruled out nothing where text could be set otherwise.
-        for content in [
-            &b"/Fm0 Do"[..],
-            b"/GS1 gs",
-            b"BT /F#201 9 Tf ET",
-            b"BT /F1 % x\n9 Tf ET",
-        ] {
-            assert!(fonts_set_in(Some(content)).is_none());
-        }
-        assert!(fonts_set_in(Some(b"0 0 10 10 re f")).unwrap().is_empty());
-        assert!(fonts_set_in(None).is_none());
+        // Words in strings are the text's, a comment is passed over, a
+        // name's escape is read, and a picture drawn changes nothing.
+        let used = fonts_set_in(
+            Some(
+                b"BT /F1 9 Tf (Up 5%) Tj (Do it \\) gs) Tj <446f> Tj ET % /F9 9 Tf\n\
+                  BT /F#202 9 Tf (No. #7) Tj ET /Im0 Do BI /W 1 ID \x00Tf\xff EI",
+            ),
+            plain,
+        )
+        .unwrap();
+        let mut said: Vec<_> = used.into_iter().collect();
+        said.sort();
+        assert_eq!(said, vec![b"F 2".to_vec(), b"F1".to_vec()]);
+        // Ruled out nothing where a form or a state drawn could set text.
+        let forms = |by: DrawnBy, name: &[u8]| by == DrawnBy::XObject && name == b"Fm0";
+        assert!(fonts_set_in(Some(b"/Fm0 Do"), forms).is_none());
+        assert!(fonts_set_in(Some(b"/Im0 Do"), forms).is_some());
+        assert!(fonts_set_in(Some(b"BI ID \x00\x01"), plain).is_none());
+        assert!(fonts_set_in(Some(b"0 0 10 10 re f"), plain)
+            .unwrap()
+            .is_empty());
+        assert!(fonts_set_in(None, plain).is_none());
     }
 
     #[test]

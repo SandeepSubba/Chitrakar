@@ -157,6 +157,7 @@ import {
   initEngine,
   nodePayload,
   identity,
+  commandJson,
   sendCommand,
   sendPreview,
   type TextSpec,
@@ -1220,6 +1221,17 @@ if (typeof document !== "undefined") {
       // picked on the canvas was let go of on the way, and Bold made the
       // whole block bold.
       if (at?.closest(".layer-props, .palette, .fill-swatch, .menu-pop, .modal-scrim, .panel-toggle")) return;
+      // Nor the menus while the canvas's typing box has the caret, whose
+      // Edit rows act on the words picked there (`typingVerb`): the press
+      // on Edit let them go, and Copy copied nothing, Delete took the
+      // letter before the caret.
+      const typing = document.activeElement;
+      if (
+        typing instanceof HTMLTextAreaElement &&
+        typing.classList.contains("inline-text") &&
+        at?.closest(".menubar, .menu-sheet, .menu-sheet-toggle, .sheet-scrim")
+      )
+        return;
       // What the canvas's editor had picked as it closed goes too, here
       // rather than after a moment: scrolling a phone's sheet down to
       // Bold took longer than the moment.
@@ -2308,7 +2320,7 @@ const EFFECT_FIELDS: Record<
     ["size", "Size", 0.5, 40, 0.5],
     ["depth", "Depth", 0.1, 10, 0.1],
     ["angle", "Angle", -180, 180, 1],
-    ["altitude", "Altitude", 1, 89, 1],
+    ["altitude", "Altitude", 1, 80, 1],
     ["opacity", "Strength", 0, 1, 0.01],
   ],
   ColorOverlay: [["opacity", "Strength", 0, 1, 0.01]],
@@ -3868,11 +3880,15 @@ export function App() {
    * the panel could not say which was which. */
   const layersNow = useRef<LayerInfo[]>([]);
   layersNow.current = layers;
-  const bumpShapeCount = () => {
+  // Each count moves past every number a layer's name already ends in —
+  // frames and paint layers as well as shapes: an opened file's Frame 1
+  // and Paint 1 were met by a second of each.
+  const bumpCount = (count: { current: number }) => {
     const taken = new Set(layersNow.current.map((l) => /\s(\d+)$/.exec(l.name)?.[1]).filter((d) => d !== undefined));
-    do shapeCount.current += 1;
-    while (taken.has(String(shapeCount.current)));
+    do count.current += 1;
+    while (taken.has(String(count.current)));
   };
+  const bumpShapeCount = () => bumpCount(shapeCount);
   const frameCount = useRef(0);
   const paintCount = useRef(0);
   /** Where the last paint sample landed, for the speed the width follows. */
@@ -5262,7 +5278,7 @@ export function App() {
       mask.feather = Math.max(0, radius);
       // Held: the window stays open beside the editor, and anything else
       // done meanwhile lets this preview go (`preview_held`).
-      session.preview_held(JSON.stringify({ SetSelection: { selection: mask } }));
+      session.preview_held(commandJson({ SetSelection: { selection: mask } }));
       refresh(session);
     } catch (err) {
       console.warn("feather preview:", err);
@@ -5690,7 +5706,7 @@ export function App() {
       // without dragging.
       const seen = Math.min(r.width, r.height) / view.zoom;
       const side = Math.max(MIN_SIZE, Math.round(Math.min(seen, docSize[0], docSize[1]) / 2));
-      frameCount.current += 1;
+      bumpCount(frameCount);
       try {
         const id = session.add_artboard(
           `Frame ${frameCount.current}`,
@@ -7978,7 +7994,7 @@ export function App() {
       frameOf(picked.parent as NodeId | undefined) === here
     )
       return picked.id;
-    paintCount.current += 1;
+    bumpCount(paintCount);
     try {
       // Into the frame the stroke begins in, as a shape drawn there goes.
       const id = (
@@ -8154,12 +8170,18 @@ export function App() {
       const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
       const upward = [...together].sort((a, b) => (at.get(b) ?? 0) - (at.get(a) ?? 0));
       // A base takes its clipped run with it (the engine's reparent), so
-      // the run that follows it here is already in.
-      let carrying = false;
+      // what was in its run is already in — that run, as the page holds
+      // it, and not whatever clipped layer comes next in the list: one
+      // clipped to a base left on the page was taken for carried by a
+      // layer picked beside it, and stayed behind.
+      const onPage = all.filter((l) => l.parent === s.root_id);
+      const carried = new Set<NodeId>();
       for (const id of upward) {
-        const clipped = !!byId.get(id)?.clipped;
-        if (clipped && carrying) continue;
-        carrying = !clipped;
+        if (carried.has(id)) continue;
+        if (!byId.get(id)?.clipped) {
+          const k = onPage.findIndex((l) => l.id === id);
+          for (let j = k - 1; k >= 0 && j >= 0 && onPage[j].clipped; j--) carried.add(onPage[j].id as NodeId);
+        }
         try {
           s.reparent(id, into, s.child_count(into));
           s.merge_last();
@@ -10174,7 +10196,7 @@ export function App() {
       // A frame is put on the page whole: its size is what was dragged,
       // and it goes under everything already there so it does not cover
       // loose layers. White ground, which is what a page is.
-      frameCount.current += 1;
+      bumpCount(frameCount);
       try {
         const id = session.add_artboard(
           `Frame ${frameCount.current}`,
@@ -11274,7 +11296,7 @@ export function App() {
     if (cmds.length === 0) return total;
     try {
       session.apply_as(
-        JSON.stringify(cmds.length === 1 ? cmds[0] : { Batch: cmds }),
+        commandJson(cmds.length === 1 ? cmds[0] : { Batch: cmds }),
         `Replace “${find}” with “${replace}”`,
       );
       refresh(session);
@@ -12275,19 +12297,27 @@ export function App() {
     Promise.race([read(), late])
       .then(async (items) => {
         for (const item of items ?? []) {
-          const kind = item.types.find((t) => t.startsWith("image/"));
-          if (kind) {
-            const blob = await item.getType(kind);
-            placeImageFile(new File([blob], `image.${kind.slice(6).replace("+xml", "")}`, { type: kind }));
+          // The SVG first, as Ctrl+V takes it: as image/svg+xml, then as
+          // the plain text a drawing program's "Copy as SVG" puts beside a
+          // flat picture of itself — read after the picture, the menu
+          // placed the PNG where the chord placed the shapes.
+          if (item.types.includes("image/svg+xml")) {
+            const blob = await item.getType("image/svg+xml");
+            placeImageFile(new File([blob], "image.svg", { type: "image/svg+xml" }));
             return;
           }
-          // SVG markup as plain text, as Ctrl+V takes it.
           if (item.types.includes("text/plain")) {
             const svg = svgFile(await (await item.getType("text/plain")).text());
             if (svg) {
               placeImageFile(svg);
               return;
             }
+          }
+          const kind = item.types.find((t) => t.startsWith("image/"));
+          if (kind) {
+            const blob = await item.getType(kind);
+            placeImageFile(new File([blob], `image.${kind.slice(6).replace("+xml", "")}`, { type: kind }));
+            return;
           }
         }
         pasteClipboard();
@@ -13182,7 +13212,9 @@ export function App() {
         .catch(() => {});
       return true;
     }
-    document.execCommand(verb);
+    // Delete is the Del key's, which takes the letter after a bare
+    // caret; "delete" alone is Backspace's.
+    document.execCommand(verb === "delete" && el.selectionStart === el.selectionEnd ? "forwardDelete" : verb);
     return true;
   };
   const clipRows = () => {
@@ -14770,7 +14802,7 @@ export function App() {
       ],
     } as Command;
     try {
-      session.apply_as(JSON.stringify(masked), `Mask ${below.name} with ${selectedLayer?.name ?? "the shape"}`);
+      session.apply_as(commandJson(masked), `Mask ${below.name} with ${selectedLayer?.name ?? "the shape"}`);
     } catch (err) {
       alert(`Mask: ${said(err)}`);
     }
@@ -15086,7 +15118,7 @@ export function App() {
     const picked = selectionSet.map((id) => layerAt(id)).filter((l) => l !== undefined);
     const label = picked.length === 1 ? `Move ${picked[0]!.name}` : `Move ${picked.length} layers`;
     try {
-      session.apply_as(JSON.stringify(cmd), label);
+      session.apply_as(commandJson(cmd), label);
     } catch (err) {
       alert(`Move: ${said(err)}`);
     }
@@ -22331,7 +22363,7 @@ export function App() {
                       // one: a batch is taken to touch the whole page, and
                       // every move of the slider drew all of it again.
                       const each = selectionSet.map((id) => ({ SetOpacity: { id, opacity: v } }));
-                      session.preview(JSON.stringify(each.length === 1 ? each[0] : { Batch: each }));
+                      session.preview(commandJson(each.length === 1 ? each[0] : { Batch: each }));
                       refresh(session);
                     } catch (err) {
                       console.warn("opacity preview:", err);

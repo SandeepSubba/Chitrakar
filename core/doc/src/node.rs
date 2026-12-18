@@ -2927,6 +2927,9 @@ pub struct BevelLight {
 /// The steepest a bevel's depth is taken as.
 pub const BEVEL_DEPTH_MOST: f32 = 10.0;
 
+/// The highest a bevel's light is taken as standing, in degrees.
+pub const BEVEL_ALTITUDE_MOST: f32 = 80.0;
+
 /// How a bevel's numbers become light and heights once its size has been
 /// carried into device pixels by `scale`. `None` for a bevel asked for
 /// nothing: no size, no depth, no direction, or something that is not a
@@ -2948,9 +2951,13 @@ pub fn bevel_light(
         return None;
     }
     // Off the page altogether the flat top would be as lit as a slope
-    // can be, and straight overhead it would be lit as much as any.
+    // can be, and straight overhead it would be lit as much as any. Held
+    // to [`BEVEL_ALTITUDE_MOST`] besides: the highlight is how much more a
+    // slope is lit than the top, over how much more it could be, and with
+    // the light that high both are slivers an SVG reader's eight bits
+    // cannot tell apart — at 89 the exported highlight was gone.
     let altitude = if altitude.is_finite() {
-        altitude.clamp(1.0, 89.0)
+        altitude.clamp(1.0, BEVEL_ALTITUDE_MOST)
     } else {
         30.0
     };
