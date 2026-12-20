@@ -701,5 +701,8 @@ export function cleanWatermark(x: unknown): Watermark {
  * nothing when it is off or says nothing. */
 export function watermarkJson(w: Watermark): string {
   if (!w.on || !w.text.trim()) return "";
-  return JSON.stringify({ text: w.text, size: w.size, corner: w.corner, dark: w.dark, opacity: w.opacity });
+  // Its words made whole first: half an emoji is written as an escape
+  // the engine refuses, and the watermark was left off without a word.
+  const text = w.text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+  return JSON.stringify({ text, size: w.size, corner: w.corner, dark: w.dark, opacity: w.opacity });
 }

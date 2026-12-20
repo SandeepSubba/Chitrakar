@@ -2567,6 +2567,34 @@ pub fn stood_up(doc: &Document, copy: NodeId) -> Option<(Document, Vec<(NodeId, 
 /// frame it copies — which it draws whole, background and all, in its own
 /// place. A copy of a frame was drawn as one and never exported as one:
 /// "Each frame as a picture" and the PDF of the frames left it out.
+/// The box a filter measured on a picture — a vignette, a twirl, a
+/// pinch, a radial blur, a lens's correction — is centred in, and how
+/// that box's own space lands on the surface, for the filter `id` drawn
+/// through `parent`: the frame it is inside, or the page. Inside a frame
+/// they took the page's size in the frame's own space, and were centred
+/// a page's half from the frame's corner — off the frame, often, and a
+/// twirl at its defaults did nothing at all.
+pub fn filter_area(doc: &Document, id: NodeId, parent: Transform) -> ((f32, f32), Transform) {
+    let page = ((doc.meta.width as f32, doc.meta.height as f32), parent);
+    let mut up = doc.parent_of(id);
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        let Some(at) = up else { break };
+        let Ok(node) = doc.node(at) else { break };
+        if matches!(node.kind, NodeKind::Artboard { .. }) {
+            let Some(size) = frame_size(doc, at) else {
+                break;
+            };
+            let frame = ancestor_space(doc, at).compose(node.transform);
+            let Some(back) = invert(ancestor_space(doc, id)) else {
+                return page;
+            };
+            return (size, parent.compose(back.compose(frame)));
+        }
+        up = doc.parent_of(at);
+    }
+    page
+}
+
 pub fn frame_size(doc: &Document, id: NodeId) -> Option<(f32, f32)> {
     let mut at = id;
     for _ in 0..chitrakar_doc::MAX_DEPTH {
@@ -5250,7 +5278,18 @@ fn render_child(
                     Some(wanted) => wanted.grown(reach, dst.width, dst.height).intersect(clip),
                     None => clip,
                 };
-                apply_filter(doc, filter, node.opacity, mask, dst, clip, write, parent)
+                let area = filter_area(doc, child, parent);
+                apply_filter(
+                    doc,
+                    filter,
+                    node.opacity,
+                    mask,
+                    dst,
+                    clip,
+                    write,
+                    parent,
+                    area,
+                )
             }
             NodeKind::Text(spec) => draw_text(dst, doc, spec, t, node.opacity, blend, clip, mask),
             NodeKind::Paint { strokes } => {
@@ -12389,6 +12428,9 @@ fn apply_filter(
     // whole thing, or it would be anchored to the window and crawl under
     // a pan.
     view: Transform,
+    // The box the filters measured on a picture are centred in, and its
+    // space on the surface (`filter_area`).
+    (area, area_view): ((f32, f32), Transform),
 ) {
     let scale = max_scale(view);
     match filter {
@@ -12448,9 +12490,9 @@ fn apply_filter(
             center,
         } => {
             let original = blur::snapshot(dst, clip);
-            let page = (doc.meta.width as f32, doc.meta.height as f32);
-            let smear =
-                radially_smeared(&original, clip, write, *amount, *spin, *center, page, view);
+            let smear = radially_smeared(
+                &original, clip, write, *amount, *spin, *center, area, area_view,
+            );
             mix_within(dst, clip, write, &original, |o, _, x, y| {
                 let weight = opacity * coverage_at(doc, mask, x, y);
                 let at = (y - write.y0) as usize * (write.x1 - write.x0) as usize
@@ -12546,13 +12588,13 @@ fn apply_filter(
             softness,
         } => {
             let original = blur::snapshot(dst, clip);
-            let Some(inv) = Inverse::of(view) else {
+            let Some(inv) = Inverse::of(area_view) else {
                 return;
             };
-            // The page's own middle and its own corner: a vignette is
-            // measured on the picture, so panning slides the picture
-            // under it rather than carrying it along.
-            let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
+            // The page's own middle and its own corner (a frame's, in
+            // one): a vignette is measured on the picture, so panning
+            // slides the picture under it rather than carrying it along.
+            let (w, h) = area;
             let (cx, cy) = (w / 2.0, h / 2.0);
             let far = (cx * cx + cy * cy).sqrt().max(1e-3);
             let inner = radius.clamp(0.0, 0.999);
@@ -12642,11 +12684,10 @@ fn apply_filter(
             radius,
             center,
         } => {
-            let page = (doc.meta.width as f32, doc.meta.height as f32);
-            let (mid, reach) = warp_circle(*radius, *center, page);
+            let (mid, reach) = warp_circle(*radius, *center, area);
             let turn = twirl_turn(*degrees);
             if reach > 0.0 && turn != 0.0 {
-                warp(doc, mask, dst, clip, opacity, view, |p| {
+                warp(doc, mask, dst, clip, opacity, area_view, |p| {
                     twirl_source(p, mid, reach, turn)
                 });
             }
@@ -12656,12 +12697,11 @@ fn apply_filter(
             radius,
             center,
         } => {
-            let page = (doc.meta.width as f32, doc.meta.height as f32);
-            let (mid, reach) = warp_circle(*radius, *center, page);
+            let (mid, reach) = warp_circle(*radius, *center, area);
             let power = pinch_power(*amount);
             if reach > 0.0 && power != 1.0 {
                 let power = chitrakar_color::Exponent::new(power);
-                warp(doc, mask, dst, clip, opacity, view, |p| {
+                warp(doc, mask, dst, clip, opacity, area_view, |p| {
                     pinch_source_by(p, mid, reach, &power)
                 });
             }
@@ -12730,9 +12770,8 @@ fn apply_filter(
         Filter::LensCorrection { amount } => {
             let k = lens_k(*amount);
             if k != 0.0 {
-                let page = (doc.meta.width as f32, doc.meta.height as f32);
-                let (mid, far) = lens_middle(page);
-                warp(doc, mask, dst, clip, opacity, view, |p| {
+                let (mid, far) = lens_middle(area);
+                warp(doc, mask, dst, clip, opacity, area_view, |p| {
                     lens_source(p, mid, far, k)
                 });
             }
@@ -32253,6 +32292,75 @@ mod tests {
     /// disc centred in it a disc; it can turn the picture onto where
     /// nothing was. A pinch shrinks a centred disc and a bulge swells it.
     /// Half opacity is half way.
+    /// Inside a frame a twirl is centred on the frame, as it is on the
+    /// page outside one: the frame drew what a page of its size draws.
+    /// It took the page's size in the frame's own space and was centred
+    /// a page's half from the frame's corner, so at its defaults it did
+    /// nothing at all.
+    #[test]
+    fn a_twirl_in_a_frame_turns_about_the_frames_middle() {
+        let halves = |doc: &mut Document, parent: NodeId| {
+            for (index, (name, w, x, c)) in
+                [("black", 64.0, 0.0, BLACK), ("white", 32.0, 32.0, WHITE)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let mut n = filled_rect(name, w, 64.0, c);
+                n.transform = Transform::translation(x, 0.0);
+                doc.apply(Command::AddNode {
+                    parent,
+                    index,
+                    node: n,
+                })
+                .unwrap();
+            }
+            doc.apply(Command::AddNode {
+                parent,
+                index: 2,
+                node: Box::new(chitrakar_doc::Node::filter(
+                    "twirl",
+                    Filter::Twirl {
+                        degrees: 90.0,
+                        radius: 1.0,
+                        center: [0.5, 0.5],
+                    },
+                )),
+            })
+            .unwrap();
+        };
+        let mut alone = Document::new(64, 64, ColorMode::Rgb);
+        let root = alone.root();
+        halves(&mut alone, root);
+        let alone = render(&alone).unwrap();
+        let mut framed = Document::new(160, 64, ColorMode::Rgb);
+        let root = framed.root();
+        let mut frame = chitrakar_doc::Node::artboard("frame", 64.0, 64.0, None);
+        frame.transform = Transform::translation(80.0, 0.0);
+        framed
+            .apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(frame),
+            })
+            .unwrap();
+        let frame = framed.children_of(root).unwrap()[0];
+        halves(&mut framed, frame);
+        let framed = render(&framed).unwrap();
+        let mut differ = 0;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let (p, q) = (
+                    alone.pixels[(y * 64 + x) as usize],
+                    framed.pixels[(y * 160 + 80 + x) as usize],
+                );
+                if (p.r - q.r).abs() > 0.02 || (p.a - q.a).abs() > 0.02 {
+                    differ += 1;
+                }
+            }
+        }
+        assert!(differ < 40, "{differ} pixels differ from the page's twirl");
+    }
+
     #[test]
     fn a_twirl_turns_and_a_pinch_squeezes() {
         let page = |layers: Vec<Box<Node>>, filter: Filter, opacity: f32| {

@@ -618,11 +618,18 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
             (n.to_string(), meant.trim_start_matches("./").to_string())
         })
         .collect();
+    // Looked up, not searched for: asked once a listed face of a file
+    // holding tens of thousands of entries, the open took over a minute.
+    // The first entry of a name answers, as a search from the start did.
+    let mut by_meant: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for (written, meant) in &entries {
+        by_meant.entry(meant.as_str()).or_insert(written.as_str());
+    }
     let named = |wanted: &str| {
-        entries
-            .iter()
-            .find(|(_, meant)| meant == wanted)
-            .map(|(written, _)| written.clone())
+        by_meant
+            .get(wanted)
+            .map(|written| written.to_string())
             .unwrap_or_else(|| wanted.to_string())
     };
     // Read no further than any document's could be: a manifest of four
@@ -879,8 +886,49 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
     // memory from a 43 KB file.
     const FACES_MOST: u64 = 512 << 20;
     let mut faces_so_far: u64 = 0;
-    for font in manifest.fonts {
+    // Which faces the file's text, or a style it keeps, is set in: those
+    // are read first and only those said of. A manifest listing a hundred
+    // thousand that nothing used read every one and said of each that its
+    // text was set in the bundled face.
+    let mut used: std::collections::HashSet<String> = doc
+        .nodes()
+        .flat_map(|(_, n)| match &n.kind {
+            chitrakar_doc::NodeKind::Text(spec) => chitrakar_render::text::faces_used(spec),
+            _ => Vec::new(),
+        })
+        .collect();
+    for style in doc.styles() {
+        if let Some(look) = &style.look.text {
+            let mut spec = chitrakar_doc::TextSpec::new(
+                "",
+                look.size.max(1.0),
+                chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            );
+            look.give(&mut spec);
+            used.extend(chitrakar_render::text::faces_used(&spec));
+        }
+    }
+    // And no more faces than a type library holds, however small each.
+    const FACES_COUNT_MOST: usize = 512;
+    let mut listed = manifest.fonts;
+    listed.sort_by_key(|f| !used.contains(&f.name));
+    for font in listed {
+        let in_use = used.contains(&font.name);
         if !faces_read.insert(font.file.clone()) {
+            continue;
+        }
+        if faces_read.len() > FACES_COUNT_MOST {
+            if in_use {
+                lost.push(format!(
+                    "its font \"{}\" is left out, the file listing more than {FACES_COUNT_MOST} fonts, and its text is set in the bundled face",
+                    font.name
+                ));
+            }
             continue;
         }
         // A listed face whose file is missing is left out rather than
@@ -897,11 +945,13 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
             .by_name(&named(&font.file))
             .is_ok_and(|entry| faces_so_far + entry.size() > FACES_MOST)
         {
-            lost.push(format!(
-                "its font \"{}\" is left out, the file's fonts together being more than {} MB, and its text is set in the bundled face",
-                font.name,
-                FACES_MOST >> 20
-            ));
+            if in_use {
+                lost.push(format!(
+                    "its font \"{}\" is left out, the file's fonts together being more than {} MB, and its text is set in the bundled face",
+                    font.name,
+                    FACES_MOST >> 20
+                ));
+            }
             continue;
         }
         let read = zip.by_name(&named(&font.file)).ok().and_then(|entry| {
@@ -921,10 +971,11 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
                 faces_so_far += bytes.len() as u64;
                 fonts.push((font.name, bytes))
             }
-            None => lost.push(format!(
+            None if in_use => lost.push(format!(
                 "its font \"{}\" could not be read, and its text is set in the bundled face",
                 font.name
             )),
+            None => {}
         }
     }
     Ok(Opened { doc, fonts, lost })
@@ -1282,7 +1333,25 @@ mod tests {
     /// in; a file saved still deflates them.
     #[test]
     fn a_drafts_fonts_are_stored_and_come_back() {
-        let doc = Document::new(16, 16, ColorMode::Rgb);
+        let mut doc = Document::new(16, 16, ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "a",
+            12.0,
+            chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        spec.font = "Face".into();
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text("t", spec)),
+        })
+        .unwrap();
         // A face's worth of bytes that deflate well, as a font's tables do.
         let face: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
         let fonts = [("Face", face.as_slice())];
@@ -1294,6 +1363,19 @@ mod tests {
             let opened = load_chitra_with_fonts(bytes).unwrap();
             assert_eq!(opened.fonts, vec![("Face".to_string(), face.clone())]);
         }
+    }
+
+    /// A face the file lists that no text of it is set in is not said
+    /// of: a manifest listing a hundred thousand filled the notes with
+    /// faces nothing used.
+    #[test]
+    fn a_listed_face_no_text_uses_is_passed_over() {
+        let doc = Document::new(16, 16, ColorMode::Rgb);
+        let face = vec![1u8; 64];
+        let fonts = [("Unused", face.as_slice()), ("Unread", &[][..])];
+        let saved = save_chitra_with_fonts(&doc, &fonts).unwrap();
+        let opened = load_chitra_with_fonts(&saved).unwrap();
+        assert!(opened.lost.is_empty(), "{:?}", opened.lost);
     }
 
     /// A draft is a skeleton and its parts: the skeleton holds neither the
@@ -4156,7 +4238,26 @@ mod tests {
     /// — is not read at all, and is said.
     #[test]
     fn a_face_listed_many_times_is_read_once_and_a_bomb_not_at_all() {
-        let doc = Document::new(8, 8, ColorMode::Rgb);
+        // Text set in the noughts, which is what makes them worth saying.
+        let mut doc = Document::new(8, 8, ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "a",
+            12.0,
+            chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        spec.font = "Noughts".into();
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::text("t", spec)),
+        })
+        .unwrap();
         let face = b"not really a font".to_vec();
         let bytes = save_chitra_with_fonts(&doc, &[("Face", &face)]).unwrap();
         let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();

@@ -107,6 +107,19 @@ export function guardSession<T extends object>(session: T): T {
   });
 }
 
+/** A call into the engine that is not a session's own — opening a file
+ * — watched the same way: a stack run out opening one went unnoticed,
+ * left the engine's own stack lower each time, and the fifth try took
+ * the tab down. */
+export function guardCall<R>(call: () => R): R {
+  try {
+    return call();
+  } catch (err) {
+    if (isEngineTrap(err)) engineStopped(err);
+    throw err;
+  }
+}
+
 /** And any trap that reaches the window some other way — a frame drawn
  * from a timer, a worker's answer — is the same news. */
 export function watchForEngineTraps(): void {

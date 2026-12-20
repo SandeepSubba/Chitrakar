@@ -515,8 +515,12 @@ fn unslit(rings: Vec<Ring>) -> Vec<Ring> {
     }
     // How many times each piece of a level or upright line is run, either
     // way: +1 one way, -1 the other.
-    let mut runs: std::collections::HashMap<(bool, u32, u32, u32), i32> =
-        std::collections::HashMap::new();
+    // In an order of their own, the same every time: walked in a hash
+    // map's order, the pieces were traced differently on every ask, and
+    // a union of nine tiles came back right most times and missing most
+    // of its tiles the others.
+    let mut runs: std::collections::BTreeMap<(bool, u32, u32, u32), i32> =
+        std::collections::BTreeMap::new();
     // Whether any stretch was run both ways — a slit — which is the only
     // case anything is traced again.
     let mut both_ways = false;
@@ -580,7 +584,86 @@ fn unslit(rings: Vec<Ring>) -> Vec<Ring> {
             fragments.push(if n > 0 { (from, to) } else { (to, from) });
         }
     }
-    chain(fragments).unwrap_or(rings)
+    // Which side the rings hold what they cover on, by their area's sign:
+    // the outline the way round its holes are not.
+    let area: f64 = rings
+        .iter()
+        .map(|r| {
+            (0..r.len())
+                .map(|i| {
+                    let (p, q) = (r[i], r[(i + 1) % r.len()]);
+                    f64::from(p[0]) * f64::from(q[1]) - f64::from(q[0]) * f64::from(p[1])
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    traced_by_faces(&fragments, area > 0.0).unwrap_or(rings)
+}
+
+/// Directed edges whose ends meet exactly chained into rings, where more
+/// than one edge leaves a point taking the one that turns most toward
+/// what is covered (`left`: covered on the left of each edge). Two loops
+/// that touch at a corner are then traced as touching, never crossing:
+/// [`chain`] takes the first edge it finds, and a crossing ring, taken
+/// for an answer that crosses nothing, was misread by the next shape.
+fn traced_by_faces(edges: &[(Point, Point)], left: bool) -> Option<Vec<Ring>> {
+    let key = |p: Point| (p[0].to_bits(), p[1].to_bits());
+    let mut leaving: std::collections::HashMap<(u32, u32), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        leaving.entry(key(e.0)).or_default().push(i);
+    }
+    let dir = |e: &(Point, Point)| {
+        (
+            f64::from(e.1[0]) - f64::from(e.0[0]),
+            f64::from(e.1[1]) - f64::from(e.0[1]),
+        )
+    };
+    let mut used = vec![false; edges.len()];
+    let mut rings = Vec::new();
+    for first in 0..edges.len() {
+        if used[first] {
+            continue;
+        }
+        used[first] = true;
+        let mut ring: Ring = vec![edges[first].0];
+        let mut at = first;
+        loop {
+            let end = edges[at].1;
+            let (ix, iy) = dir(&edges[at]);
+            // Every edge leaving here not yet taken, and the first one if
+            // the ring has come back to where it began.
+            let mut best: Option<(f64, usize)> = None;
+            for &j in leaving.get(&key(end)).into_iter().flatten() {
+                if used[j] && j != first {
+                    continue;
+                }
+                if j == first && key(end) != key(edges[first].0) {
+                    continue;
+                }
+                let (ox, oy) = dir(&edges[j]);
+                let turn = (ix * oy - iy * ox).atan2(ix * ox + iy * oy);
+                let score = if left { turn } else { -turn };
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, j));
+                }
+            }
+            let (_, next) = best?;
+            if next == first {
+                break;
+            }
+            used[next] = true;
+            ring.push(end);
+            at = next;
+            if ring.len() > edges.len() + 1 {
+                return None;
+            }
+        }
+        if ring.len() >= 3 {
+            rings.push(ring);
+        }
+    }
+    Some(rings)
 }
 
 /// `rings` without what is thinner than `thinnest` all the way along:

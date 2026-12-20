@@ -235,6 +235,21 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fourteenth: round 113's slit-tracing taking pieces
+     in a hash map's order, so a union of tiles came back missing most
+     of them one ask in seven; a region over a masked layer's shadow
+     refused; the font note silent on forms inside forms and on an
+     inline picture holding "EI"; a watermark with half an emoji left
+     off; radial blends fading through no axes; the typing box held for
+     the menus deaf to them — Escape threw the typing away, the arrows
+     moved the caret, Edit › Undo undid under it, F10 › Cut took the
+     layer — and a Backspace just after Ctrl+S deleting it; a chain of
+     copies running the engine out of stack as it opened; a manifest's
+     fonts read in quadratic time and said of in hundreds of thousands;
+     a draft's parts record that was not a list leaving Restore dead;
+     Twirl, Pinch, Radial blur, Vignette and Lens correction in a frame
+     centred off it; Curves and Levels counting the histogram four times
+     a second while idle; find and replace changing locked layers.
      The hundred-and-thirteenth: round 112's missing-font note wrong on
      pages with a picture or a percent in their text, its tiles turned
      45° refused again, a frame's hole joined to the outside by a slit,
@@ -13453,6 +13468,77 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fourteenth audit (December 2026).** Its check of round
+  113: the pieces round 113 traced again after cancelling a slit were
+  walked in a hash map's order, different every time, and where two
+  loops met at a corner the walk took whichever came first, sometimes
+  crossing them; the next shape misread the crossing ring, and nine
+  tiles united came back with most of them gone one ask in seven, or
+  refused (an ordered map, and at a corner the edge that turns most
+  toward what is covered: loops that touch, never cross); a region over
+  a masked layer's shadow, or over a feathered mask's edge in a scaled
+  group, was refused as nowhere over it (a layer with effects is not
+  cut to its mask, and the feather is grown in the mask's own space);
+  the font note said nothing where a form with resources but no fonts,
+  or a form inside a form, set text in the page's font, or where an
+  inline picture's bytes held "EI" (a form not naming its own fonts or
+  drawing forms rules nothing out, and nor does an inline picture); a
+  watermark whose words held half an emoji was left off every export
+  (made whole first); two radial ends alike but for axes written turned
+  half round blended through no axes, the steps faded flat (the nearer
+  end's where the blend would shrink them past half). Limits: a turned
+  grid of tiles comes back in several rings, and more slowly; uniting
+  hundreds of snapped rectangles takes about twice as long as round
+  112; a line squashed below a sixteenth exports three to four times
+  slower; a blend between skewed ends turns its ramp by the turn alone;
+  an empty SVG beside a PNG on the clipboard is refused rather than the
+  PNG placed; the font note names every font a page lists where it
+  draws an inline picture, a form that names no fonts, or a state.
+  Its editing pass, text on the canvas: round 112 and 113 kept the
+  caret in the typing box while the menus were open, so the menus heard
+  nothing — Escape put the old words back and left the menu open, the
+  arrows moved the caret and Enter typed a line, Edit › Undo undid the
+  document's step under the box, which went on showing the words and
+  typed them back, and F10 › Cut set the words down and took the whole
+  layer (the box is held open while the focus is in the menus: Edit's
+  verbs and Undo and Redo act in it, every other row sets the words down
+  first, and a menu let go of gives the box its caret back); a Backspace
+  within a tenth of a second of Ctrl+S deleted the layer, and letters
+  typed straight on picked tools (the keys are held while the box
+  reopens and typed into it, in order); Find and replace changed
+  locked layers (passed over). Limits: Ctrl+F in the typing box is the
+  browser's find; each key in a block of tens of thousands of letters
+  takes a few hundred milliseconds.
+  Its files pass, the .chitra format: a file of a hundred thousand
+  copies, each of the one before, ran the engine out of stack as its
+  copies were checked for cycles, and the fifth try took the tab down
+  (walked with a stack of its own, refused in words saying copies of
+  copies count as nesting, and the open watched for traps like every
+  other call); a manifest's font list was searched entry by entry for
+  each face, quadratic in the file — 78 seconds for 7.8 MB — and a
+  hundred thousand listed faces nothing used were each said of (looked
+  up by name, the faces in use read first and only those said of, at
+  most 512 read); a draft whose parts record read as a number or null
+  threw on Restore, which then did nothing for the rest of the visit
+  (read as a list of names only, and a failed read lets the press go).
+  Limits: two zip entries of one name take the later; a page node
+  marked hidden drops the SVG's @font-face; a comp holding the page is
+  refused whole; a block of twenty thousand words takes seconds a
+  frame; a chain of 319 copies exports a 90 MB SVG.
+  Its interface pass, adjustments, filters and develop: Twirl, Pinch,
+  Radial blur, Vignette and Lens correction inside a frame took the
+  page's size in the frame's own space, so were centred half a page
+  from the frame's corner — a twirl at its defaults changed nothing
+  (centred on the frame, on the page and the GPU alike, `filter_area`);
+  with Curves or Levels picked the histogram was counted four times a
+  second while nothing happened, a tenth of the page's time, a third on
+  a phone (counted when what it reads changes). Limits: an as-shot light
+  outside the sliders is shown at their end; Escape mid-drag on a curve
+  point lets the drag go on; Ctrl+S while a colour well previews writes
+  the colour unstepped; a graduated or radial mask on an adjustment in
+  an off-centre frame is laid over the whole page; a develop curve
+  point dragged and double-clicked away in 400 ms is one step; a radial
+  mask's centre knob moves the centre alone.
   **A hundred-and-thirteenth audit (December 2026).** Its check of round
   112: the missing-font note, made to say nothing where a page draws a
   form, a state or an escaped name, said nothing false only by naming

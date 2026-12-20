@@ -4568,7 +4568,25 @@ fn gathered(
             }
             let area = within.unwrap_or(out.page);
             let marked = out.draws.len();
-            match filter_of(filter, parent, out.size)? {
+            // The ones measured on a picture are measured on the frame
+            // they are in, as the reference measures them
+            // (`filter_area`); the rest on the page.
+            use chitrakar_doc::Filter as Fl;
+            let centred = matches!(
+                filter,
+                Fl::RadialBlur { .. }
+                    | Fl::Vignette { .. }
+                    | Fl::Twirl { .. }
+                    | Fl::Pinch { .. }
+                    | Fl::LensCorrection { .. }
+            );
+            let (on, on_view) = if centred {
+                let ((w, h), v) = chitrakar_render::filter_area(doc, child, parent);
+                ([w, h], v)
+            } else {
+                (out.size, parent)
+            };
+            match filter_of(filter, on_view, on, out.size)? {
                 Filtering::Pointwise(params, grad, extra) => {
                     // The whole surface, as an adjustment's, unless a
                     // frame bounds it.
@@ -7028,7 +7046,12 @@ fn adjustment_of(doc: &Document, adj: &chitrakar_doc::Adjustment) -> Option<Adju
 /// pixel: they want the surface under them sampled many times over, at
 /// offsets, which is passes of its own rather than the single copy-aside
 /// everything here works from. Until that exists they are the CPU's.
-fn filter_of(filter: &chitrakar_doc::Filter, view: Transform, page: [f32; 2]) -> Option<Filtering> {
+fn filter_of(
+    filter: &chitrakar_doc::Filter,
+    view: Transform,
+    page: [f32; 2],
+    doc: [f32; 2],
+) -> Option<Filtering> {
     use chitrakar_doc::Filter as F;
     // A filter's radius is written in the space it lives in, so a group
     // that scales stretches it — and a smear, which has a direction as
@@ -7137,11 +7160,27 @@ fn filter_of(filter: &chitrakar_doc::Filter, view: Transform, page: [f32; 2]) ->
                 down: sy,
             }
         }
+        // Measured on the box it is centred in (`filter_area`: a frame's,
+        // or the page's), where the shader measures from the document's
+        // middle: the place handed over is moved by the difference of the
+        // two middles, and the corner's distance rides in the third slot.
         F::Vignette {
             amount,
             radius,
             softness,
-        } => point([14.0, *amount, *radius, *softness], 0.0),
+        } => {
+            let (dx, dy) = ((doc[0] - page[0]) * 0.5, (doc[1] - page[1]) * 0.5);
+            let moved = [
+                from[0] - (view.a * dx + view.c * dy),
+                from[1] - (view.b * dx + view.d * dy),
+            ];
+            let far = (page[0] * 0.5).hypot(page[1] * 0.5).max(1e-3);
+            Filtering::Pointwise(
+                [14.0, *amount, *radius, *softness],
+                back,
+                [moved[0], moved[1], far],
+            )
+        }
         // A function of one pixel and of one more: the pixel its cell's
         // middle falls on, read off what is under it.
         F::Halftone { size, degrees } => point(

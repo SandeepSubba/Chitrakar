@@ -1676,8 +1676,10 @@ fn filtered(kind: i32, p: vec4f, g: vec4f, e: vec3f, at: vec2f, was: vec4f, weig
         // Measured from the page's own middle in the page's own units,
         // so panning slides the picture under the darkening rather than
         // carrying the darkening along with it.
+        // The box's corner distance as handed over (a frame's, inside
+        // one, its middle moved onto the page's); the page's own before.
         let mid = page.doc * 0.5;
-        let far = max(length(mid), 1e-3);
+        let far = select(max(length(mid), 1e-3), e.z, e.z > 0.0);
         let inner = clamp(p.z, 0.0, 0.999);
         let ease = clamp(p.w, 0.0, 1.0);
         let d = length(here - mid) / far;

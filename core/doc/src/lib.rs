@@ -140,7 +140,7 @@ pub enum DocError {
     InstanceCycle,
     #[error("the layers are not a tree: {0:?} is reached more than once")]
     NotATree(NodeId),
-    #[error("layers cannot be nested more than {limit} deep")]
+    #[error("layers cannot be nested more than {limit} deep, copies of copies counted as nesting")]
     TooDeep { limit: usize },
     #[error("a layer cannot be placed that far out, or that large")]
     PlacedPastReason,
@@ -1915,33 +1915,56 @@ impl Document {
     /// Whether any layer reachable from any of `from` is on a cycle, with
     /// one walk's worth of marks shared between them.
     fn instance_cycle_among(&self, from: &[NodeId]) -> bool {
-        fn walk(doc: &Document, id: NodeId, state: &mut HashMap<NodeId, u8>) -> bool {
-            match state.get(&id) {
-                // Already on the way down: this is the cycle.
+        // Walked with a stack of its own, not by recursing: a file of a
+        // hundred thousand copies, each a copy of the one before and all
+        // flat on the page, ran the engine out of stack as it opened, and
+        // a few tries later the engine was dead. On the way down is 1,
+        // done is 2; met again on the way down is the cycle.
+        let mut state: HashMap<NodeId, u8> = HashMap::new();
+        let next_of = |id: NodeId, k: usize| -> Option<NodeId> {
+            let node = self.node(id).ok()?;
+            let of = match node.kind {
+                NodeKind::Instance { of, .. } => Some(of),
+                _ => None,
+            };
+            let children = self.children_of(id).unwrap_or(&[]);
+            match (of, k) {
+                (Some(of), 0) => Some(of),
+                (Some(_), k) => children.get(k - 1).copied(),
+                (None, k) => children.get(k).copied(),
+            }
+        };
+        for &start in from {
+            match state.get(&start) {
                 Some(1) => return true,
-                Some(_) => return false,
+                Some(_) => continue,
                 None => {}
             }
-            state.insert(id, 1);
-            if let Ok(node) = doc.node(id) {
-                if let NodeKind::Instance { of, .. } = node.kind {
-                    if walk(doc, of, state) {
-                        return true;
+            state.insert(start, 1);
+            let mut stack: Vec<(NodeId, usize)> = vec![(start, 0)];
+            while let Some(&(id, k)) = stack.last() {
+                match next_of(id, k) {
+                    Some(on) => {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 += 1;
+                        }
+                        match state.get(&on) {
+                            Some(1) => return true,
+                            Some(_) => {}
+                            None => {
+                                state.insert(on, 1);
+                                stack.push((on, 0));
+                            }
+                        }
+                    }
+                    None => {
+                        state.insert(id, 2);
+                        stack.pop();
                     }
                 }
             }
-            if let Ok(children) = doc.children_of(id) {
-                for &child in children {
-                    if walk(doc, child, state) {
-                        return true;
-                    }
-                }
-            }
-            state.insert(id, 2);
-            false
         }
-        let mut state = HashMap::new();
-        from.iter().any(|&id| walk(self, id, &mut state))
+        false
     }
 
     fn apply_inner(&mut self, cmd: Command) -> Result<Command, DocError> {
@@ -4271,6 +4294,36 @@ mod tests {
             Some(DocError::InstanceCycle)
         );
         assert_eq!(doc.node_count(), before);
+    }
+
+    /// A file of a hundred thousand copies, each of the one before and
+    /// all flat on the page, is refused in words as it is checked, not
+    /// by the engine running out of stack.
+    #[test]
+    fn a_long_chain_of_copies_is_refused_not_overflowed() {
+        let mut doc = Document::new(100, 100, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: rect("r"),
+        })
+        .unwrap();
+        let mut last = doc.children_of(root).unwrap()[0];
+        for k in 0..100_000u64 {
+            let id = NodeId(doc.next_id);
+            doc.next_id += 1;
+            doc.nodes.insert(id, Node::instance(&format!("c{k}"), last));
+            doc.children.get_mut(&root).unwrap().push(id);
+            last = id;
+        }
+        let said = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || doc.check_structure())
+            .unwrap()
+            .join()
+            .expect("checked within a small stack");
+        assert!(matches!(said, Err(DocError::TooDeep { .. })), "{said:?}");
     }
 
     /// Layers may nest to `MAX_DEPTH` and not one further, and the one

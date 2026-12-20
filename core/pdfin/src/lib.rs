@@ -216,23 +216,12 @@ fn fonts_set_in(
                         return None;
                     }
                 } else if token == b"ID" {
-                    // A picture's own bytes, which can hold anything, up
-                    // to the EI that ends them; with no end, nothing is
-                    // ruled out.
-                    let mut j = i + 1;
-                    loop {
-                        if j + 2 > n {
-                            return None;
-                        }
-                        if &c[j..j + 2] == b"EI"
-                            && c[j - 1].is_ascii_whitespace()
-                            && (j + 2 == n || delim(c[j + 2]))
-                        {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = j + 2;
+                    // A picture's own bytes, which can hold anything —
+                    // an "EI" among them, which ended the picture early
+                    // and read the rest of the page as a string. Its
+                    // length is not said without decoding it, so nothing
+                    // is ruled out.
+                    return None;
                 }
             }
         }
@@ -734,13 +723,25 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     let used = fonts_set_in(p.page_stream(), |by, name| {
         use hayro::hayro_syntax::object::{Dict, Name, Stream};
         match by {
+            // A form that does not name fonts of its own, or draws forms
+            // of its own, can set its text in the page's: a form whose
+            // resources held only a ProcSet, and a form inside a form,
+            // set text in the page's Calibri and nothing said so.
             DrawnBy::XObject => match res.x_objects.get::<Stream<'_>>(name) {
                 Some(x) => {
                     let d = x.dict();
                     let image = d
                         .get::<Name<'_>>(b"Subtype")
                         .is_some_and(|t| t.as_str() == "Image");
-                    !image && !d.contains_key(b"Resources")
+                    let own_fonts = d
+                        .get::<Dict<'_>>(b"Resources")
+                        .is_some_and(|r| r.contains_key(b"Font"));
+                    let draws_forms = || {
+                        x.decoded()
+                            .map(|c| c.windows(2).any(|w| w == b"Do"))
+                            .unwrap_or(true)
+                    };
+                    !image && (!own_fonts || draws_forms())
                 }
                 None => false,
             },
@@ -1093,7 +1094,7 @@ mod tests {
         let used = fonts_set_in(
             Some(
                 b"BT /F1 9 Tf (Up 5%) Tj (Do it \\) gs) Tj <446f> Tj ET % /F9 9 Tf\n\
-                  BT /F#202 9 Tf (No. #7) Tj ET /Im0 Do BI /W 1 ID \x00Tf\xff EI",
+                  BT /F#202 9 Tf (No. #7) Tj ET /Im0 Do",
             ),
             plain,
         )

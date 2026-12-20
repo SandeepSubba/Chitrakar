@@ -108,7 +108,7 @@ import { PreferencesDialog, type PrefGroup } from "./PreferencesDialog";
 import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
 import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
-import { draftsAreKept, engineStopped, guardSession, isEngineTrap } from "./engineGuard";
+import { draftsAreKept, engineStopped, guardCall, guardSession, isEngineTrap } from "./engineGuard";
 import { shutAway } from "./windowFocus";
 import {
   addLensFiles,
@@ -1026,7 +1026,10 @@ async function getDraft(slot: number): Promise<Draft | null> {
   if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null;
   let names: string[] = [];
   try {
-    names = typeof parts === "string" ? (JSON.parse(parts) as string[]) : [];
+    // A list of names, and only that: a record reading 5 or null threw
+    // as Restore was pressed, and Restore did nothing again that visit.
+    const read: unknown = typeof parts === "string" ? JSON.parse(parts) : [];
+    names = Array.isArray(read) ? read.filter((n): n is string => typeof n === "string") : [];
   } catch {
     names = [];
   }
@@ -1225,13 +1228,9 @@ if (typeof document !== "undefined") {
       // Edit rows act on the words picked there (`typingVerb`): the press
       // on Edit let them go, and Copy copied nothing, Delete took the
       // letter before the caret.
-      const typing = document.activeElement;
-      if (
-        typing instanceof HTMLTextAreaElement &&
-        typing.classList.contains("inline-text") &&
-        at?.closest(".menubar, .menu-sheet, .menu-sheet-toggle, .sheet-scrim")
-      )
-        return;
+      // (Held open while the focus is in the menus, too: a row pressed
+      // there let the words go.)
+      if (document.querySelector("textarea.inline-text") && at?.closest(MENU_PARTS)) return;
       // What the canvas's editor had picked as it closed goes too, here
       // rather than after a moment: scrolling a phone's sheet down to
       // Bold took longer than the moment.
@@ -1775,7 +1774,28 @@ function putTypingAside(): void {
     );
   }
 }
+/** The menus' parts: where the canvas's typing box is held open while
+ * the focus is away, so a row can act in it (`inlineMenuRow`). */
+const MENU_PARTS = ".menubar, .menu-pop, [role=menu], .menu-sheet, .menu-sheet-toggle, .sheet-scrim";
+/** When the menus were last pressed: a browser that gives a pressed
+ * button no focus (Safari) says nowhere the typing box's focus went. */
+let lastMenuPress = 0;
+if (typeof window !== "undefined") {
+  window.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (e.target instanceof Element && e.target.closest(MENU_PARTS)) lastMenuPress = Date.now();
+    },
+    true,
+  );
+}
+/** Told which row a menu ran (or none, the menu let go of) while the
+ * canvas's typing box is held open for the menus: Edit's verbs, Undo and
+ * Redo act in it, every other row sets the words down first, and a menu
+ * let go of gives the box its caret back. */
+let inlineMenuRow: ((row?: string) => void) | null = null;
 function takeTypingPutAside(row?: string): void {
+  inlineMenuRow?.(row);
   const kept = menuTyped;
   menuTyped = null;
   if (kept?.own) {
@@ -5940,13 +5960,48 @@ export function App() {
     if (box && document.activeElement === box) {
       const caret: [number, number] = [box.selectionStart, box.selectionEnd];
       box.blur();
+      // The keys pressed while it is closed are held for it rather than
+      // heard by the editor: a Backspace a tenth of a second after Ctrl+S
+      // deleted the layer, and the letters typed straight on picked
+      // tools.
+      const held: KeyboardEvent[] = [];
+      const hold = (e: KeyboardEvent) => {
+        if (aWindowIsUp() || e.isComposing) return;
+        held.push(e);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      };
+      window.addEventListener("keydown", hold, true);
       // And opened again once the command is done, the caret where it
       // was, unless the command opened a window of its own: closed and
       // left closed, the next keys were the editor's, and a Backspace
       // after Ctrl+S deleted the layer being typed into.
       setTimeout(() => {
-        if (document.activeElement && document.activeElement !== document.body) return;
+        if (document.activeElement && document.activeElement !== document.body) {
+          window.removeEventListener("keydown", hold, true);
+          return;
+        }
         beginInlineRef.current(false, caret, true);
+        // What was typed meanwhile, typed into it once it is open, and
+        // only then the keys let through: let through as it opened, the
+        // letters typed after came before the ones held.
+        const typeHeld = (tries: number) => {
+          const el = inlineRef.current;
+          if (!el || document.activeElement !== el) {
+            if (tries > 0) requestAnimationFrame(() => typeHeld(tries - 1));
+            else window.removeEventListener("keydown", hold, true);
+            return;
+          }
+          window.removeEventListener("keydown", hold, true);
+          for (const k of held) {
+            if (k.ctrlKey || k.metaKey || k.altKey) continue;
+            if (k.key === "Backspace") document.execCommand("delete");
+            else if (k.key === "Delete") document.execCommand("forwardDelete");
+            else if (k.key === "Enter") document.execCommand("insertText", false, "\n");
+            else if (k.key.length === 1 || [...k.key].length === 1) document.execCommand("insertText", false, k.key);
+          }
+        };
+        requestAnimationFrame(() => typeHeld(10));
       }, 120);
     }
   };
@@ -5982,21 +6037,6 @@ export function App() {
     };
     window.addEventListener("keydown", onF10, true);
     return () => window.removeEventListener("keydown", onF10, true);
-  }, []);
-
-  // A press on the menus keeps the caret in the canvas's typing box, so
-  // Edit's rows can act on the words picked there (`typingVerb`): the
-  // press took the focus, the box set its words down and closed, and Cut
-  // took the whole layer.
-  useEffect(() => {
-    const keep = (e: PointerEvent) => {
-      const el = document.activeElement;
-      if (!(el instanceof HTMLTextAreaElement) || !el.classList.contains("inline-text")) return;
-      const t = e.target instanceof Element ? e.target : null;
-      if (t?.closest(".menubar, .menu-pop, .menu-sheet, .menu-sheet-toggle")) e.preventDefault();
-    };
-    window.addEventListener("pointerdown", keep, true);
-    return () => window.removeEventListener("pointerdown", keep, true);
   }, []);
 
   // Keyboard: tool shortcuts, undo/redo, space-to-pan, escape-to-cancel.
@@ -11254,8 +11294,15 @@ export function App() {
   const textBlocks = (): { id: NodeId; spec: TextSpec }[] => {
     if (!session) return [];
     const out: { id: NodeId; spec: TextSpec }[] = [];
+    // Not a locked layer's, or one inside a locked group: a lock says the
+    // layer is not to be changed, and Replace all changed it.
+    const byId = new Map(layers.map((r) => [r.id, r]));
+    const lockedHere = (l: LayerInfo) => {
+      for (let at: LayerInfo | undefined = l; at; at = byId.get(at.parent as NodeId)) if (at.locked) return true;
+      return false;
+    };
     for (const l of layers) {
-      if (l.kind !== "text") continue;
+      if (l.kind !== "text" || lockedHere(l)) continue;
       try {
         const kind = JSON.parse(session.kind_json(l.id)) as NodeKind;
         if (typeof kind === "object" && "Text" in kind) out.push({ id: l.id as NodeId, spec: kind.Text });
@@ -12071,6 +12118,55 @@ export function App() {
     } else if (session.cancel_preview()) {
       refresh(session);
     }
+  };
+
+  // The canvas's typing box held open while the focus is in the menus
+  // (F10, a press on the bar or the phone's drawer), so Edit's rows act
+  // on the words picked in it: the focus going there set the words down
+  // and closed the box, and Cut took the whole layer. Kept in the box
+  // instead, the menus heard none of their keys — Escape put the old
+  // words back and left the menu open, the arrows moved the caret.
+  const menuHeld = useRef(false);
+  const closeInlineRef = useRef<(keep: boolean) => void>(() => {});
+  closeInlineRef.current = closeInlineText;
+  const inlineOpen = inlineText !== null;
+  useEffect(() => {
+    if (!inlineOpen) return;
+    const away = (e: Event) => {
+      if (!menuHeld.current) return;
+      const t = e.target instanceof Element ? e.target : null;
+      if (t === inlineRef.current) {
+        menuHeld.current = false;
+        return;
+      }
+      if (t?.closest(MENU_PARTS)) return;
+      // Anywhere else — the page, a window a row opened — the words are
+      // set down, as the focus leaving the box sets them down.
+      menuHeld.current = false;
+      closeInlineRef.current(true);
+    };
+    document.addEventListener("focusin", away, true);
+    window.addEventListener("pointerdown", away, true);
+    return () => {
+      document.removeEventListener("focusin", away, true);
+      window.removeEventListener("pointerdown", away, true);
+      menuHeld.current = false;
+    };
+  }, [inlineOpen]);
+  inlineMenuRow = (row) => {
+    const box = inlineRef.current;
+    if (!menuHeld.current || !box) return;
+    if (row && !["cut", "copy", "paste", "delete", "undo", "redo"].includes(row)) {
+      menuHeld.current = false;
+      closeInlineRef.current(true);
+      return;
+    }
+    if (row) return;
+    requestAnimationFrame(() => {
+      const at = document.activeElement;
+      if (!menuHeld.current || !box.isConnected) return;
+      if (!at || at === document.body || at.closest(MENU_PARTS)) box.focus({ preventScroll: true });
+    });
   };
 
   // Any other way the block is let go of (a row in the layers panel,
@@ -13192,10 +13288,21 @@ export function App() {
    * menu's row reads the same one, so it says what pressing it does —
    * with the bottom layer picked first it read that layer, said Clip, and
    * unclipped. */
-  /** The canvas's typing box, when it has the caret. */
+  /** The canvas's typing box, when it has the caret or is held open for
+   * the menus, given the caret back. */
   const typingBoxFocused = (): HTMLTextAreaElement | null => {
-    const el = document.activeElement;
-    return el instanceof HTMLTextAreaElement && el.classList.contains("inline-text") ? el : null;
+    const el = inlineRef.current;
+    if (!el || !(document.activeElement === el || menuHeld.current)) return null;
+    el.focus({ preventScroll: true });
+    return el;
+  };
+  /** Undo or Redo walked in the typing box's own steps, as its chords
+   * walk them: from the menus, the document's step was undone under the
+   * box, which went on showing the words and typed them back. */
+  const typingStep = (back: boolean): boolean => {
+    if (!typingBoxFocused()) return false;
+    stepInline(back);
+    return true;
   };
   /** Cut, Copy, Paste or Delete done in the typing box, as its chords do
    * them; false where the box has not the caret. */
@@ -14278,17 +14385,17 @@ export function App() {
    * layer that has such a graph is picked, and only once the document
    * has settled: it costs a render of its own, and a slider being
    * dragged would ask for one on every frame. */
+  // Asked by whether the picked layer wants one, not by its kind: read
+  // afresh every render, the kind is a new object each time, and each
+  // count drew the page again and asked again — four times a second
+  // while nothing happened.
+  const wantsHistogram =
+    selectedKind !== null &&
+    typeof selectedKind === "object" &&
+    "Adjustment" in selectedKind &&
+    ("Curves" in selectedKind.Adjustment || "Levels" in selectedKind.Adjustment);
   useEffect(() => {
-    if (!session || selected === null) {
-      setHistogram(null);
-      return;
-    }
-    const wanted =
-      selectedKind !== null &&
-      typeof selectedKind === "object" &&
-      "Adjustment" in selectedKind &&
-      ("Curves" in selectedKind.Adjustment || "Levels" in selectedKind.Adjustment);
-    if (!wanted) {
+    if (!session || selected === null || !wantsHistogram) {
       setHistogram(null);
       return;
     }
@@ -14300,7 +14407,7 @@ export function App() {
       }
     }, 250);
     return () => clearTimeout(id);
-  }, [session, selected, selectedKind, layers, saveTick]);
+  }, [session, selected, wantsHistogram, layers, saveTick]);
 
   /** The colour to draw in: what the colour well says, standing for the
    * palette entry it came out of when it came out of one. */
@@ -15501,7 +15608,7 @@ export function App() {
     parts?: Map<string, Uint8Array>,
   ): boolean => {
     try {
-      const s = guardSession(WasmSession.open(bytes));
+      const s = guardSession(guardCall(() => WasmSession.open(bytes)));
       // Opened — a file, or a draft taken back from a closed tab, whose
       // old slot lets it go — it is kept in this tab's slot straight away.
       untouchedStart.current = false;
@@ -17549,8 +17656,8 @@ export function App() {
         // application has them. What used to be here as well — arranging
         // layers, picking regions out of the page — was neither, and is
         // now in the two menus named after those things.
-        item("undo", "undo", "Undo", undo, hint("undo")),
-        item("redo", "redo", "Redo", redo, hint("redo")),
+        item("undo", "undo", "Undo", () => typingStep(true) || undo(), hint("undo")),
+        item("redo", "redo", "Redo", () => typingStep(false) || redo(), hint("redo")),
         SEP,
         // With words picked in the typing box, these act on the words, as
         // their chords do: they took the whole layer, Cut and Delete
@@ -18130,7 +18237,16 @@ export function App() {
               // which says where it went: read before, it was restored and
               // also kept where the move put it, and offered twice later.
               await movingDraft.current?.catch(() => {});
-              const parts = await getDraftParts(draft.parts);
+              // Read failing, the press is let go of: held, Restore did
+              // nothing again for the rest of the visit.
+              let parts: Map<string, Uint8Array>;
+              try {
+                parts = await getDraftParts(draft.parts);
+              } catch (err) {
+                restoring.current = null;
+                alert(`The draft could not be read: ${said(err)}`);
+                return;
+              }
               setRecoverable(null);
               // Said, as a big file's opening is, by the size of what
               // comes back with its pictures: twelve photographs held
@@ -20796,6 +20912,13 @@ export function App() {
                     inlineSel.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd];
                   }}
                   onBlur={(e) => {
+                    // Into the menus, the box is held open for their rows
+                    // (`inlineMenuRow`), its words still picked.
+                    const to = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+                    if (to?.closest(MENU_PARTS) || (!to && Date.now() - lastMenuPress < 600)) {
+                      menuHeld.current = true;
+                      return;
+                    }
                     // A press on Bold (or any of the panel's styling)
                     // takes the caret, and the editor closes before the
                     // press is heard: what was picked in it is kept a

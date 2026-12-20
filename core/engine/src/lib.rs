@@ -438,12 +438,25 @@ fn blended_gradient(
                         x.unwrap_or([1.0, 0.0, 0.0, 1.0]),
                         y.unwrap_or([1.0, 0.0, 0.0, 1.0]),
                     );
-                    Some([
+                    let m = [
                         at(x[0], y[0]),
                         at(x[1], y[1]),
                         at(x[2], y[2]),
                         at(x[3], y[3]),
-                    ])
+                    ];
+                    // Not through nothing: two ends whose rings look the
+                    // same, one's axes written turned half round, went
+                    // between by way of no axes at all, and the steps
+                    // faded flat. Where the blend shrinks the rings' area
+                    // past half of either end's, or turns it inside out,
+                    // the nearer end's axes are taken.
+                    let det = |a: [f32; 4]| a[0] * a[3] - a[1] * a[2];
+                    let (da, db, dm) = (det(x), det(y), det(m));
+                    if dm * da <= 0.0 || dm.abs() < 0.5 * da.abs().min(db.abs()) {
+                        Some(if t < 0.5 { x } else { y })
+                    } else {
+                        Some(m)
+                    }
                 }
             },
             spread: if t < 0.5 { *spread } else { *spread1 },
@@ -10206,7 +10219,13 @@ impl Session {
         let Some(mask) = node.mask.as_ref() else {
             return Ok(seen);
         };
-        if mask.invert || !matches!(mask.kind, chitrakar_doc::MaskKind::Vector { .. }) {
+        // Nor where its effects reach past it: a shadow or a glow is
+        // made from what the mask leaves and drawn beyond it, and a region
+        // over the shadow was refused as nowhere over the layer.
+        if mask.invert
+            || !matches!(mask.kind, chitrakar_doc::MaskKind::Vector { .. })
+            || !node.effects.is_empty()
+        {
             return Ok(seen);
         }
         let (Some([x0, y0, x1, y1]), chitrakar_render::Bounds::Rect(a0, b0, a1, b1)) =
@@ -10215,7 +10234,11 @@ impl Session {
             return Ok(seen);
         };
         let t = chitrakar_render::ancestor_space(&self.doc, id);
+        // Its soft edge as far as it goes in the mask's own space, carried
+        // with it: grown on the page, a feather in a group scaled four
+        // times was cut to a quarter of its reach.
         let grow = mask.feather.max(0.0) * 3.0;
+        let (x0, y0, x1, y1) = (x0 - grow, y0 - grow, x1 + grow, y1 + grow);
         let (mut m0, mut n0, mut m1, mut n1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for [x, y] in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
             let (px, py) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
@@ -10224,12 +10247,7 @@ impl Session {
             m1 = m1.max(px);
             n1 = n1.max(py);
         }
-        let (c0, d0, c1, d1) = (
-            a0.max(m0 - grow),
-            b0.max(n0 - grow),
-            a1.min(m1 + grow),
-            b1.min(n1 + grow),
-        );
+        let (c0, d0, c1, d1) = (a0.max(m0), b0.max(n0), a1.min(m1), b1.min(n1));
         Ok(if c0 < c1 && d0 < d1 {
             chitrakar_render::Bounds::Rect(c0, d0, c1, d1)
         } else {
@@ -34001,6 +34019,51 @@ mod tests {
                         .all(|p| seen.insert((p[0].to_bits(), p[1].to_bits()))),
                     "{cols}×{rows}, hole {hole}: the outline passes a point twice: {points:?}"
                 );
+            }
+        }
+    }
+
+    /// Uniting the same tiles gives the same right answer every time:
+    /// the pieces of an answer put back were traced in a hash map's
+    /// order, and one ask in seven left most of the tiles out.
+    #[test]
+    fn the_same_tiles_unite_the_same_every_time() {
+        let tiles = [
+            (1, 0, 2),
+            (2, 0, 1),
+            (0, 1, 1),
+            (1, 1, 1),
+            (3, 1, 2),
+            (0, 2, 1),
+            (2, 2, 1),
+            (3, 2, 1),
+            (2, 3, 1),
+        ];
+        for (c, o) in [(20.0f32, (100.0f32, 100.0f32)), (17.0, (101.42, 102.36))] {
+            let mut s = Session::new(300, 300, ColorMode::Rgb);
+            let ids: Vec<NodeId> = tiles
+                .iter()
+                .map(|&(i, j, w)| {
+                    let id = add_rect(&mut s, "t", c * w as f32, c);
+                    s.apply(Command::SetTransform {
+                        id,
+                        transform: Transform::translation(o.0 + i as f32 * c, o.1 + j as f32 * c),
+                    })
+                    .unwrap();
+                    id
+                })
+                .collect();
+            let ink = |s: &Session| -> f32 { s.render().unwrap().pixels.iter().map(|p| p.a).sum() };
+            // Ten cells, the first row's two overlapping.
+            let want = c * c * 10.0;
+            for k in 0..60 {
+                s.boolean_nodes(&ids, "union").unwrap();
+                let got = ink(&s);
+                assert!(
+                    (got - want).abs() < 3.0,
+                    "{c}px tiles, ask {k}: {got} drawn of {want}"
+                );
+                s.undo().unwrap();
             }
         }
     }
