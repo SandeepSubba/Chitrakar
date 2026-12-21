@@ -6,18 +6,26 @@
  * one held the editor for good; drawn here, the page stays and can stop
  * it (`drawPdfPage` in `src/pdf.ts` ends the worker). */
 
-import init, { missing_fonts, render_page } from "./wasm-pdf/chitrakar_pdf_in";
+import init, { missing_fonts, page_sizes, render_page } from "./wasm-pdf/chitrakar_pdf_in";
 
-export type PdfRequest = { bytes: Uint8Array; page: number; dpi: number };
-export type PdfAnswer = { out: Uint8Array; missing: string } | { error: string };
+/** A page to draw, or (`sizes`) only how large each page is: read on the
+ * page's own thread, a file of forty thousand pages whose index was cut
+ * off held the editor six seconds with nothing to stop it. */
+export type PdfRequest = { bytes: Uint8Array; page: number; dpi: number; sizes?: boolean };
+export type PdfAnswer = { out: Uint8Array; missing: string } | { sizes: string } | { error: string };
 
 let ready: Promise<unknown> | null = null;
 
 self.onmessage = async (e: MessageEvent<PdfRequest>) => {
-  const { bytes, page, dpi } = e.data;
+  const { bytes, page, dpi, sizes } = e.data;
   try {
     ready ??= init();
     await ready;
+    if (sizes) {
+      const answer: PdfAnswer = { sizes: page_sizes(bytes) };
+      (self as unknown as Worker).postMessage(answer);
+      return;
+    }
     const out = render_page(bytes, page, dpi);
     const answer: PdfAnswer = { out, missing: missing_fonts() };
     (self as unknown as Worker).postMessage(answer, [out.buffer]);

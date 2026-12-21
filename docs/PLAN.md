@@ -235,6 +235,17 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifteenth: round 114's mask cut lifted for any
+     effect, so an inner shadow let a region over what the mask hides be
+     copied again and a piece wearing one pasted off a smaller page;
+     Edit › Undo and Redo greyed by the document while typing; the
+     drawer shut by Escape or its scrim leaving the typing box without
+     its caret, and a Backspace deleting the layer; a finger opening the
+     menus making a step of a number typed and not entered, losing the
+     redo; a finger shutting a window letting the hand's other fingers
+     draw; a hovering pen's hand taken for an undo tap; a hidden form
+     field's font said to be stood in for, and text in a soft mask's not;
+     a damaged PDF of many pages read on the page's own thread.
      The hundred-and-fourteenth: round 113's slit-tracing taking pieces
      in a hash map's order, so a union of tiles came back missing most
      of them one ask in seven; a region over a masked layer's shadow
@@ -13468,6 +13479,62 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifteenth audit (December 2026).** Its check of round
+  114: a layer wearing any effect was no longer cut to its mask, so an
+  inner shadow, a bevel or an overlay made a region over what the mask
+  hides one Copy took and Hide stepped, and a piece wearing one pasted
+  off a smaller page (the mask's box grown by the reach of the effects
+  that draw past the layer: shadows, outlines, blurs); while typing,
+  Edit › Undo and Redo were greyed by the document's history, not the
+  box's (by the box's steps); the phone's drawer shut by Escape gave
+  its button the focus after the box had it back, which held the box
+  open with no caret, and a Backspace deleted the layer (the box gets
+  it). Limits: a shadow at no opacity still counts as reaching; find
+  and replace says nothing is found where the only matches are locked;
+  a radial blur or lens correction in a turned frame reads its upright
+  box; keys other than letters pressed within the moment after Ctrl+S
+  reopens the box are dropped.
+  Its editing pass, photo compositing: none fixed. Limits: a clipped
+  run is drawn as each clipped layer cut by its base's coverage over the
+  base, not atop it — under a half-shown, feathered or antialiased base
+  the base's colour shows through an opaque clipped layer and the run is
+  more opaque than its base, where Photoshop's clipping keeps the base's
+  alpha (and a PSD from either side differs at such edges); a clipped
+  layer's live Blur is the blur of what shows on the page and of the
+  whole layer in a PSD; merging layers not next to each other drops what
+  lay between under the merge, unsaid; a layer clipped to a masked
+  adjustment shows over the whole page; Select › Modify › Feather sets
+  the bar's feather for the regions after; an inner shadow on text in a
+  PDF at 72 dpi sits a pixel off; an outline has a hairline seam where
+  two letters abut.
+  Its files pass, PDF both ways: a form field marked hidden, or a
+  print-only annotation where annotations are left out, was said to set
+  text in a stand-in face that nothing drew (passed over), and text in a
+  graphics state's soft mask in a font not carried went unsaid (the
+  mask group's fonts read, and such a state rules nothing out); a PDF
+  of forty thousand pages whose index was cut off held the page six
+  seconds before its window, quadratically in the reader's repair
+  (the pages' sizes read in the reader's worker, with Stop). Limits:
+  text in optional content that is off is still noted; form fields
+  with NeedAppearances and no appearance draw nothing; a stroke far
+  under a pixel is nearly invisible where readers draw a hairline; a
+  page wider than 14,400 points is written without UserUnit; a content
+  stream unpacking to a gigabyte stops the reader.
+  Its interface pass, touch and pen: a finger opening the menus made a
+  step of a number typed and not entered before Edit › Redo could drop
+  it, and the redo was lost — the press's click, which opens the menu,
+  comes after a touch's mouse events, and the check ran before it (run
+  after the click); the drawer shut by its scrim gave the typing box its
+  caret back and the tap's mouse press, landing on the page, took it
+  away, and a Backspace deleted the layer (a press on a scrim reaches
+  nothing under it, by finger or mouse); a pinch or two-finger tap whose
+  first finger shut a window or the drawer drew with the second (every
+  finger that joins it held back); the side of the hand brushing the
+  glass while the pen hovered was a two-finger tap, and undid (a pen
+  near the glass spoils the tap). Limits: a Clone pinch with its second
+  finger late asks for a source first; at a phone's zoom the corner
+  handles sit over the words being typed; a long press on a layer row
+  is not tried here, the headless touches making no context menu.
   **A hundred-and-fourteenth audit (December 2026).** Its check of round
   113: the pieces round 113 traced again after cancelling a slit were
   walked in a hash map's order, different every time, and where two

@@ -745,10 +745,13 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                 }
                 None => false,
             },
+            // A state with a font, or with a soft mask, whose group can set
+            // text in a font the page never names: text in a mask drawn in a
+            // stand-in face went unsaid.
             DrawnBy::State => res
                 .ext_g_states
                 .get::<Dict<'_>>(name)
-                .is_none_or(|g| g.contains_key(b"Font")),
+                .is_none_or(|g| g.contains_key(b"Font") || g.get::<Dict<'_>>(b"SMask").is_some()),
         }
     });
     let mut found = fonts_not_carried(
@@ -759,12 +762,38 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
         &mut seen,
         used.as_ref(),
     );
+    // And in the soft masks its graphics states lay, whose groups set
+    // text with resources of their own: text in a mask drawn in a stand-in
+    // face went unsaid.
+    {
+        use hayro::hayro_syntax::object::{Dict, Stream};
+        let states = &p.resources().ext_g_states;
+        for key in states.keys().take(256) {
+            let Some(group) = states
+                .get::<Dict<'_>>(key.as_ref())
+                .and_then(|g| g.get::<Dict<'_>>(b"SMask"))
+                .and_then(|m| m.get::<Stream<'_>>(b"G"))
+            else {
+                continue;
+            };
+            if let Some(res) = group.dict().get::<Dict<'_>>(b"Resources") {
+                found.extend(fonts_not_carried_in(&res, 1, &mut seen));
+            }
+        }
+    }
     // And in what its annotations show — a form's filled-in fields —
     // which are drawn with resources of their own.
     {
         use hayro::hayro_syntax::object::{Array, Dict, Stream};
         let annots = p.raw().get::<Array<'_>>(b"Annots");
         for annot in annots.iter().flat_map(|a| a.iter::<Dict<'_>>()).take(256) {
+            // Only what is drawn: a field marked hidden, or one for print
+            // where the page's annotations are left out for it, was said to
+            // be drawn in a stand-in face where nothing was drawn.
+            let flags = annot.get::<u32>(b"F").unwrap_or(0);
+            if flags & 2 != 0 || (for_print_only && flags & 32 != 0) {
+                continue;
+            }
             let Some(ap) = annot.get::<Dict<'_>>(b"AP") else {
                 continue;
             };

@@ -16765,8 +16765,12 @@ assert(
   // size it will come to; the second page at 144 dpi is twice its points.
   // The PDF reader is a module of its own, fetched the first time a PDF
   // is opened rather than with the editor.
+  // (Or its worker, where the pages' sizes are read now, and the reader
+  // with them.)
   const pdfFetched = () =>
-    page.evaluate(() => performance.getEntriesByType("resource").some((e) => e.name.includes("chitrakar_pdf_in")));
+    page.evaluate(() =>
+      performance.getEntriesByType("resource").some((e) => e.name.includes("chitrakar_pdf_in") || e.name.includes("pdfWorker")),
+    );
   assert(!(await pdfFetched()), "the PDF reader is not loaded with the editor");
   // Opened, so the page is the PDF page's (placed on a page chosen in
   // New, it would keep that page: 8x5).

@@ -65,7 +65,7 @@ import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
 import { enginePicture } from "./picture";
-import { drawPdfPage, missingFontNotes, PDF_STOPPED, pdfReader } from "./pdf";
+import { drawPdfPage, missingFontNotes, PDF_STOPPED, readPdfPageSizes } from "./pdf";
 import { readRaw } from "./raw";
 import {
   importKind,
@@ -1738,6 +1738,26 @@ const holdsOwnTyping = new WeakMap<HTMLInputElement, OwnTyping>();
 /** Such a box whose typing a menu's press put aside: its leaving
  * settles nothing until the menu says what becomes of it. */
 let ownTypingAside: HTMLInputElement | null = null;
+/** `then`, once the press that is going on has done what it does — its
+ * click heard, which opens a menu: a finger's click comes after the
+ * mouse events a touch is followed by, and asked a turn after the lift,
+ * no menu was open yet and a number typed and not entered was made a
+ * step before Edit › Redo could drop it, losing the redo. */
+function afterThePress(then: () => void): void {
+  let done = false;
+  const go = () => {
+    if (done) return;
+    done = true;
+    window.removeEventListener("click", go, true);
+    window.setTimeout(then, 0);
+  };
+  window.addEventListener("pointerup", () => window.addEventListener("click", go, true), {
+    once: true,
+    capture: true,
+  });
+  // A press that makes no click (let go of elsewhere) is done too.
+  window.setTimeout(go, 700);
+}
 function putTypingAside(): void {
   const el = document.activeElement;
   const own = el instanceof HTMLInputElement ? holdsOwnTyping.get(el) : undefined;
@@ -1745,15 +1765,10 @@ function putTypingAside(): void {
     const kept = { el, typed: "", was: "", own };
     menuTyped = kept;
     ownTypingAside = el;
-    window.addEventListener(
-      "pointerup",
-      () =>
-        setTimeout(() => {
-          // The phone's drawer is a menu held open too.
-          if (menuTyped === kept && !document.querySelector('[role="menu"], .menu-sheet')) takeTypingPutAside();
-        }, 0),
-      { once: true, capture: true },
-    );
+    afterThePress(() => {
+      // The phone's drawer is a menu held open too.
+      if (menuTyped === kept && !document.querySelector('[role="menu"], .menu-sheet')) takeTypingPutAside();
+    });
     return;
   }
   if (el instanceof HTMLInputElement && settlesOnLeave.has(el) && el.value !== el.defaultValue) {
@@ -1763,15 +1778,10 @@ function putTypingAside(): void {
     // A press on the bar that opens no menu (between its titles) is let
     // go of with nothing chosen: what it put aside is taken there, or it
     // stayed aside for the next menu's row to settle or drop.
-    window.addEventListener(
-      "pointerup",
-      () =>
-        setTimeout(() => {
-          // The phone's drawer is a menu held open too.
-          if (menuTyped === kept && !document.querySelector('[role="menu"], .menu-sheet')) takeTypingPutAside();
-        }, 0),
-      { once: true, capture: true },
-    );
+    afterThePress(() => {
+      // The phone's drawer is a menu held open too.
+      if (menuTyped === kept && !document.querySelector('[role="menu"], .menu-sheet')) takeTypingPutAside();
+    });
   }
 }
 /** The menus' parts: where the canvas's typing box is held open while
@@ -1780,11 +1790,50 @@ const MENU_PARTS = ".menubar, .menu-pop, [role=menu], .menu-sheet, .menu-sheet-t
 /** When the menus were last pressed: a browser that gives a pressed
  * button no focus (Safari) says nowhere the typing box's focus went. */
 let lastMenuPress = 0;
+/** Whether the latest press, of any kind, was on the menus: the mouse
+ * events a touch is followed by land wherever the finger was, after the
+ * menu it closed is gone, and the typing box blurred by one was held
+ * open for the menus with nothing to give it its caret back. */
+let lastPressInMenus = false;
+/** When a window's scrim was last pressed: the mouse's own press after
+ * it lands on whatever the window was over, gone by then, and took the
+ * focus there — ending the typing the drawer had just given back. */
+let scrimPressed = 0;
 if (typeof window !== "undefined") {
+  window.addEventListener(
+    "mousedown",
+    (e) => {
+      if (Date.now() - scrimPressed < 500) e.preventDefault();
+    },
+    true,
+  );
+  for (const kind of ["pointerdown", "mousedown"] as const) {
+    window.addEventListener(
+      kind,
+      (e) => {
+        lastPressInMenus = e.target instanceof Element && e.target.closest(MENU_PARTS) !== null;
+        if (lastPressInMenus) lastMenuPress = Date.now();
+      },
+      true,
+    );
+  }
+  // And a finger that shuts a window by its scrim holds back every
+  // finger that joins it until the hand lifts: the second finger of a
+  // pinch drew on the page the window had been over, and a two-finger
+  // tap meant as Undo painted a dot.
   window.addEventListener(
     "pointerdown",
     (e) => {
-      if (e.target instanceof Element && e.target.closest(MENU_PARTS)) lastMenuPress = Date.now();
+      const t = e.target instanceof Element ? e.target : null;
+      if (t && t.matches(".modal-scrim, .sheet-scrim")) scrimPressed = Date.now();
+      if (e.pointerType === "touch" && t && t.matches(".modal-scrim, .sheet-scrim")) {
+        holdFingersBack(e.pointerId);
+        // Nor do the mouse events a touch is followed by land on the page
+        // the window was over: one blurred the canvas's typing box the
+        // drawer had given its caret back, and a Backspace after deleted
+        // the layer.
+        e.preventDefault();
+      }
     },
     true,
   );
@@ -7546,6 +7595,9 @@ export function App() {
     // its heel: its long press goes as its pan does. Left standing, the
     // canvas's menu opened under the palm and took the pen's next stroke.
     if (long && long.id !== e.pointerId && e.pointerType === "pen") clearLong();
+    // And its fingers are no tap: the side of the hand brushing the glass
+    // as the pen hovered was taken for two fingers, and undid a stroke.
+    if (e.pointerType === "pen") tapsRef.current.spoil();
     if (e.pointerType === "touch" && touchesRef.current.has(e.pointerId)) {
       tapsRef.current.move(e.pointerId, e.clientX, e.clientY);
       touchesRef.current.set(e.pointerId, canvasPoint(e));
@@ -15806,7 +15858,7 @@ export function App() {
    * to stop it. A window while it lasts, as the drawing used to hold the
    * page — and a file that asks for more than it will ever finish held
    * it for good. */
-  const [pdfDrawing, setPdfDrawing] = useState<{ name: string; stop: () => void } | null>(null);
+  const [pdfDrawing, setPdfDrawing] = useState<{ name: string; stop: () => void; reading?: boolean } | null>(null);
   /** What a file had that did not come across as itself (a Photoshop
    * file's effects, adjustments, drawn shapes), said once it is in. */
   const [importNotes, setImportNotes] = useState<{ name: string; notes: string[] } | null>(null);
@@ -15884,9 +15936,16 @@ export function App() {
           // The PDF reader is fetched the first time one is opened.
           setImporting(`Reading ${name}…`);
           try {
-            const pdf = await pdfReader();
-            const sizes = JSON.parse(pdf.page_sizes(raw)) as [number, number][];
+            // Read in the reader's worker, which can be stopped.
+            const reading = readPdfPageSizes(raw);
             setImporting(null);
+            setPdfDrawing({ name, stop: reading.stop, reading: true });
+            let sizes: [number, number][];
+            try {
+              sizes = await reading.done;
+            } finally {
+              setPdfDrawing(null);
+            }
             // Its question waits behind a window already up: asked under
             // Preferences, the first Escape cancelled it unseen.
             while (document.querySelector(".modal-scrim, .sheet-scrim")) {
@@ -15915,7 +15974,9 @@ export function App() {
               setPdfAsk({ name, bytes: raw, sizes, opening: !!undoOpen, fills: pristine });
             });
           } catch (err) {
-            alert(`Could not ${undoOpen ? "open" : "place"} ${name}: ${said(err)}`);
+            // Stopped by the person: said nothing, as a stopped drawing.
+            if (!(err instanceof Error && err.message === PDF_STOPPED))
+              alert(`Could not ${undoOpen ? "open" : "place"} ${name}: ${said(err)}`);
             undoOpen?.();
           } finally {
             setImporting(null);
@@ -18062,8 +18123,11 @@ export function App() {
   {
     const noRegion = antRings.length === 0;
     markNothingToDo(menus.flatMap((m) => m.entries), {
-      undo: history.past.length === 0 && !penMidPath,
-      redo: history.future.length === 0,
+      // While typing on the canvas, by the typing box's own steps, which
+      // are what the rows walk there: greyed by the document's, Undo was
+      // dead in a fresh file while Ctrl+Z stepped back, and Redo after it.
+      undo: inlineText ? inlineBack.current.length === 0 : history.past.length === 0 && !penMidPath,
+      redo: inlineText ? inlineOn.current.length === 0 : history.future.length === 0,
       "fill-picked": noRegion,
       "stroke-picked": noRegion,
       "crop-to-picked": noRegion,
@@ -18188,12 +18252,14 @@ export function App() {
             className="modal pdf-drawing"
             role="dialog"
             aria-modal="true"
-            aria-label={`Drawing ${pdfDrawing.name}`}
+            aria-label={`${pdfDrawing.reading ? "Reading" : "Drawing"} ${pdfDrawing.name}`}
             onKeyDown={(e) => {
               if (e.key === "Escape") pdfDrawing.stop();
             }}
           >
-            <p role="status">Drawing {pdfDrawing.name}…</p>
+            <p role="status">
+              {pdfDrawing.reading ? "Reading" : "Drawing"} {pdfDrawing.name}…
+            </p>
             <div className="modal-actions">
               <button type="button" onClick={() => pdfDrawing.stop()}>
                 Stop
@@ -20915,7 +20981,7 @@ export function App() {
                     // Into the menus, the box is held open for their rows
                     // (`inlineMenuRow`), its words still picked.
                     const to = e.relatedTarget instanceof Element ? e.relatedTarget : null;
-                    if (to?.closest(MENU_PARTS) || (!to && Date.now() - lastMenuPress < 600)) {
+                    if (to?.closest(MENU_PARTS) || (!to && lastPressInMenus && Date.now() - lastMenuPress < 600)) {
                       menuHeld.current = true;
                       return;
                     }
@@ -25845,7 +25911,15 @@ function MenuSheet({ menus, onClose }: { menus: MenuSpec[]; onClose: () => void 
         return;
       }
       onClose();
-      requestAnimationFrame(() => document.querySelector<HTMLElement>(".menu-sheet-toggle")?.focus());
+      // To the canvas's typing box, where one is held open for the
+      // menus; to the drawer's button otherwise. Given the button, the
+      // box stayed open with no caret, and a Backspace deleted its layer.
+      requestAnimationFrame(() =>
+        (
+          document.querySelector<HTMLElement>("textarea.inline-text") ??
+          document.querySelector<HTMLElement>(".menu-sheet-toggle")
+        )?.focus(),
+      );
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);

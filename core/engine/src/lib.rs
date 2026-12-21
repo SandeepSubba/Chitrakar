@@ -10222,10 +10222,7 @@ impl Session {
         // Nor where its effects reach past it: a shadow or a glow is
         // made from what the mask leaves and drawn beyond it, and a region
         // over the shadow was refused as nowhere over the layer.
-        if mask.invert
-            || !matches!(mask.kind, chitrakar_doc::MaskKind::Vector { .. })
-            || !node.effects.is_empty()
-        {
+        if mask.invert || !matches!(mask.kind, chitrakar_doc::MaskKind::Vector { .. }) {
             return Ok(seen);
         }
         let (Some([x0, y0, x1, y1]), chitrakar_render::Bounds::Rect(a0, b0, a1, b1)) =
@@ -10237,7 +10234,21 @@ impl Session {
         // Its soft edge as far as it goes in the mask's own space, carried
         // with it: grown on the page, a feather in a group scaled four
         // times was cut to a quarter of its reach.
-        let grow = mask.feather.max(0.0) * 3.0;
+        // And as far as its effects reach past it, in the same space: a
+        // shadow or a glow is made from what the mask leaves and drawn
+        // beyond it. Those that stay inside the layer — an inner shadow,
+        // a bevel, an overlay — reach nothing past it: counted as a
+        // shadow is, a layer wearing one was not cut at all, and a region
+        // over what its mask hides was taken again.
+        let outside = node.effects.iter().filter(|e| {
+            matches!(
+                e,
+                chitrakar_doc::Effect::DropShadow { .. }
+                    | chitrakar_doc::Effect::Outline { .. }
+                    | chitrakar_doc::Effect::Blur { .. }
+            )
+        });
+        let grow = mask.feather.max(0.0) * 3.0 + chitrakar_doc::Effect::reach_of(outside);
         let (x0, y0, x1, y1) = (x0 - grow, y0 - grow, x1 + grow, y1 + grow);
         let (mut m0, mut n0, mut m1, mut n1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for [x, y] in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
@@ -23244,6 +23255,28 @@ mod tests {
             "nothing it shows is picked"
         );
         assert!(big.mask_from_selection(photo, true).is_err());
+        // Nor with an inner shadow, which reaches nothing past the mask.
+        big.apply(Command::SetEffects {
+            id: photo,
+            effects: vec![chitrakar_doc::Effect::InnerShadow {
+                dx: 4.0,
+                dy: 4.0,
+                blur: 3.0,
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+                spread: 0.0,
+            }],
+        })
+        .unwrap();
+        assert!(
+            big.copy_region(photo).is_err(),
+            "an inner shadow draws nothing there"
+        );
         big.apply(Command::SetSelection {
             selection: Some(Box::new(region(60.0, 60.0, 50.0, 50.0))),
         })

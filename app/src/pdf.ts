@@ -76,6 +76,41 @@ export function drawPdfPage(
   return { done, stop };
 }
 
+/** How large each of a PDF's pages is, read in the worker as a page is
+ * drawn there, with `stop`: read here, a damaged file of many pages held
+ * the editor with nothing to stop it. */
+export function readPdfPageSizes(bytes: Uint8Array): { done: Promise<[number, number][]>; stop: () => void } {
+  const worker = new Worker(new URL("./pdfWorker.ts", import.meta.url), { type: "module" });
+  let stop = () => {};
+  const done = new Promise<[number, number][]>((resolve, reject) => {
+    stop = () => {
+      worker.terminate();
+      reject(new Error(PDF_STOPPED));
+    };
+    worker.onmessage = (e: MessageEvent<{ sizes?: string; error?: string }>) => {
+      worker.terminate();
+      const { sizes, error } = e.data;
+      if (sizes !== undefined) resolve(JSON.parse(sizes) as [number, number][]);
+      else reject(new Error(error ?? "the file could not be read"));
+    };
+    worker.onerror = (e) => {
+      e.preventDefault();
+      worker.terminate();
+      reject(
+        new Error(
+          e.message ||
+            (navigator.onLine === false
+              ? "the PDF reader could not be loaded while offline — open a PDF once while online and it is kept"
+              : "the PDF reader could not be loaded"),
+        ),
+      );
+    };
+  });
+  const copy = bytes.slice();
+  worker.postMessage({ bytes: copy, page: 0, dpi: 0, sizes: true }, [copy.buffer]);
+  return { done, stop };
+}
+
 /** What a page's drawing left to stand-in faces (`missing_fonts`), as
  * the notes a placed file's import gives: a font the file names but does
  * not carry is drawn in a stand-in, and one for Chinese, Japanese or
