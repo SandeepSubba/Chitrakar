@@ -99,14 +99,20 @@ async function share(req) {
   return Response.redirect(to.href, 303);
 }
 
+/** What is kept of a request, whatever its headers: a host that says its
+ * answers vary by them ("Vary: Origin", as many do for fonts) matched
+ * nothing kept by address alone against what the page asks for, and the
+ * editor opened blank offline with every file of it there. */
+const keptOf = (cache, req, how) => cache.match(req, { ...how, ignoreVary: true });
+
 /** The last page whose build is kept whole: what opens offline, and on a
  * stalled connection, ahead of a newer page whose files could not all
  * be kept. */
 const WHOLE = new URL("./__whole-page", self.registration.scope).href;
 const keptPage = async (cache, req) =>
-  (await cache.match(WHOLE)) ??
-  (await cache.match(pageKey(req))) ??
-  (await cache.match(new URL("./", self.location.href).href));
+  (await keptOf(cache, WHOLE)) ??
+  (await keptOf(cache, pageKey(req))) ??
+  (await keptOf(cache, new URL("./", self.location.href).href));
 
 /** Where a page is kept: under its address without a query. Kept under
  * its full address, the share's "?shared=1" was a page of its own that
@@ -147,7 +153,7 @@ async function keepIt(cache, req, res) {
 async function answer(req) {
   const cache = await caches.open(CACHE);
   if (named(req.url)) {
-    const kept = await cache.match(req);
+    const kept = await keptOf(cache, req);
     if (kept) return kept;
     const got = await fetch(req);
     if (got.ok) await keepIt(cache, req, got.clone());
@@ -164,7 +170,7 @@ async function answer(req) {
   // not fit each other.
   const page = req.mode === "navigate";
   if (page || /\/fonts\//.test(new URL(req.url).pathname)) {
-    const kept = page ? await keptPage(cache, req) : await cache.match(req);
+    const kept = page ? await keptPage(cache, req) : await keptOf(cache, req);
     if (kept) {
       const fresh = fromNetwork(cache, req);
       fresh.catch(() => {});
@@ -186,14 +192,21 @@ async function fromNetwork(cache, req) {
     // A host that has no page at an address with a query in it — the
     // share's "?shared=1" — still has the page.
     if (!got.ok && req.mode === "navigate") {
-      const page = await cache.match(new URL("./", self.location.href).href);
+      // A host that is down answers for none of its files: the page whose
+      // files are all kept, as with no network. The newest page's were
+      // asked of the host, and the editor was blank.
+      if (got.status >= 500) {
+        const whole = await keptPage(cache, req);
+        if (whole) return whole;
+      }
+      const page = await keptOf(cache, new URL("./", self.location.href).href);
       if (page) return page;
     }
     return got;
   } catch (err) {
     // A navigation to the page under any query is the page.
     const kept =
-      req.mode === "navigate" ? await keptPage(cache, req) : await cache.match(req, { ignoreSearch: true });
+      req.mode === "navigate" ? await keptPage(cache, req) : await keptOf(cache, req, { ignoreSearch: true });
     if (kept) return kept;
     throw err;
   }
@@ -231,7 +244,7 @@ self.addEventListener("message", (e) => {
         // copy replaces the last build's: kept once, offline the new page
         // drove the old build's engine. Asked "no-cache", so an unchanged
         // file costs a revalidation and not its megabytes.
-        if (!named(url) || !(await cache.match(url))) {
+        if (!named(url) || !(await keptOf(cache, url))) {
           try {
             const got = await fetch(url, { cache: "no-cache" });
             if (got.ok) await keepIt(cache, url, got);
@@ -252,7 +265,7 @@ self.addEventListener("message", (e) => {
       let whole = true;
       for (const url of new Set([...wanted, ...(build ?? [])])) {
         if (!named(url) || (!wanted.has(url) && !essential(url))) continue;
-        if (!(await cache.match(url))) {
+        if (!(await keptOf(cache, url))) {
           whole = false;
           break;
         }
@@ -262,7 +275,7 @@ self.addEventListener("message", (e) => {
       // above brought the newer build's page — marked whole against the
       // older build's files, offline it opened blank. The page's own
       // scripts are what say which build it is.
-      const page = await cache.match(new URL("./", self.registration.scope).href);
+      const page = await keptOf(cache, new URL("./", self.registration.scope).href);
       let checkedPage = false;
       if (whole && page) {
         const html = await page.clone().text();
@@ -282,7 +295,7 @@ self.addEventListener("message", (e) => {
           continue;
         }
         if (!whole || !named(req.url) || stays(req.url)) continue;
-        const kept = Number((await cache.match(req))?.headers.get("X-Kept-At") ?? 0);
+        const kept = Number((await keptOf(cache, req))?.headers.get("X-Kept-At") ?? 0);
         if (kept < since) await cache.delete(req);
       }
       e.source?.postMessage({ kept: wanted.size });

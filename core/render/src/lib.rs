@@ -1118,8 +1118,14 @@ pub fn drawn_bounds_in_parent_space(doc: &Document, id: NodeId) -> Result<Bounds
 /// other layers, and a live copy whose original wears an effect is its
 /// own box — both were "everything" here, and a frame left the copy
 /// where it was and Repeat turned it about the page's corner.
+///
+/// The box the size fields say (`visual_box`): a clipped layer counted
+/// where it shows and a turned shape by its own outline. Boxed loosely, as
+/// what is repainted for a layer is, a card with a photograph clipped to
+/// it flipped 140 pixels along its frame, and one pinned to both sides
+/// lost its margins as the frame grew.
 pub fn occupied_bounds_in_parent_space(doc: &Document, id: NodeId) -> Result<Bounds, DocError> {
-    drawn_bounds_inner(doc, id, false)
+    visual_box(doc, id, Transform::default())
 }
 
 /// As [`drawn_bounds_in_parent_space`], with or without the reach of
@@ -1529,16 +1535,8 @@ pub fn local_bounds_of(doc: &Document, id: NodeId) -> Result<Option<[f32; 4]>, D
             if stand_ins.is_empty() {
                 local_bounds_of(doc, *of).unwrap_or(None)
             } else {
-                let mut acc = Bounds::None;
-                for part in stand_ins {
-                    // As for a group below: an adjustment or a filter
-                    // among the parts changes only what the others draw.
-                    if rewrites_what_is_under_it(doc, part) {
-                        continue;
-                    }
-                    acc = acc.union(bounds_in_parent_space_inner(doc, part, false)?);
-                }
-                match acc {
+                // As for a group below.
+                match layers_box(doc, &stand_ins, Transform::default())? {
                     Bounds::Rect(x0, y0, x1, y1) => Some([x0, y0, x1, y1]),
                     _ => None,
                 }
@@ -1550,30 +1548,19 @@ pub fn local_bounds_of(doc: &Document, id: NodeId) -> Result<Option<[f32; 4]>, D
             // already expressed in its space — using node_bounds here would
             // apply the group's transform a second time.
             None if matches!(node.kind, NodeKind::Group) => {
-                let mut acc = Bounds::None;
-                for &child in doc.children_of(id)? {
-                    // The box the group occupies, so without the reach of
-                    // anything's effects: this is what gets an outline and
-                    // handles drawn round it. An adjustment or a filter in
-                    // it changes only what the group's other layers draw
-                    // (the group is drawn on its own), so it adds nothing:
-                    // taken as everything, such a group had no box, no
-                    // handles, and its width could not be typed.
-                    // A live copy of one is the same: it changes what is
-                    // under it too.
-                    if rewrites_what_is_under_it(doc, child) {
-                        continue;
-                    }
-                    // Each child's own box in the group's space, as the
-                    // panel measures it (`visual_box`): taken as what is
-                    // repainted for it — text with room for its ink, a
-                    // turned ellipse as its turned square — the group's
-                    // handles stood twenty pixels out, and typing its
-                    // width scaled it about a corner that was not its own
-                    // and moved it.
-                    acc = acc.union(visual_box(doc, child, Transform::default())?);
-                }
-                match acc {
+                // The box the group occupies, so without the reach of
+                // anything's effects: this is what gets an outline and
+                // handles drawn round it. An adjustment or a filter in it
+                // (or a live copy of one) changes only what the group's
+                // other layers draw, so it adds nothing: taken as
+                // everything, such a group had no box, no handles, and its
+                // width could not be typed.
+                // Each child's own box in the group's space, as the panel
+                // measures it (`visual_box`), and a clipped one's cut to
+                // what it is clipped to (`layers_box`): a photograph's
+                // hidden part put the handles of the card it fills three
+                // hundred pixels off it, and a turn typed moved the card.
+                match layers_box(doc, doc.children_of(id)?, Transform::default())? {
                     Bounds::Rect(x0, y0, x1, y1) => Some([x0, y0, x1, y1]),
                     _ => None,
                 }

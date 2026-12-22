@@ -603,6 +603,15 @@ fn as_drawn(text: &str) -> String {
     }
 }
 
+/// A glyph's width as the file says it, in thousandths of the em: a whole
+/// number, which is all PDFium reads of one. Said to a ten-thousandth, it
+/// dropped the rest, and a line's letters crept left by the sum of them —
+/// a pixel by the end of a long one. What is rounded off is made up in the
+/// line's own array (`show_glyphs`).
+fn declared_width(advance: f32) -> f32 {
+    advance.round()
+}
+
 fn show_glyphs(
     content: &mut String,
     run: &chitrakar_render::text::PlacedRun,
@@ -630,9 +639,8 @@ fn show_glyphs(
         line.clear();
     }
     let declared = |id: u16| {
-        // As `write_font` says it, to the figure.
         let w = if (id as usize) < run.face.glyph_count {
-            num(run.face.advance(id)).parse().unwrap_or(1000.0)
+            declared_width(run.face.advance(id))
         } else {
             1000.0
         };
@@ -2932,7 +2940,8 @@ impl Page {
         let mut widths = String::new();
         for &g in unicode.keys() {
             if (g as usize) < count {
-                let _ = write!(widths, "{g} [{}] ", num(self.fonts[at].face.advance(g)));
+                let w = declared_width(self.fonts[at].face.advance(g));
+                let _ = write!(widths, "{g} [{}] ", num(w));
             }
         }
         let cid = self.push(

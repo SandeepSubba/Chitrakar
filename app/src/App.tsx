@@ -966,9 +966,35 @@ async function putDraft(
   partsOnDisk.clear();
   for (const n of kept) partsOnDisk.add(n);
   // Said before any is written, so no other tab takes them for stale.
+  const letGoOf = async (parts: string[]) => {
+    if (parts.length === 0) return;
+    await draftWrite(db, [], parts.map((n) => PART + n));
+    for (const n of parts) {
+      kept.delete(n);
+      partsOnDisk.delete(n);
+    }
+    sayPartsGone(parts);
+  };
   if (names.some((n) => !kept.has(n))) {
     await draftWrite(db, [[slotKey(draftSlot, "pending"), JSON.stringify(names)]]);
+    // What no draft needs goes first: a discarded draft's photograph,
+    // left for the next draft to clear, took the room that draft needed,
+    // and no photograph was kept again, that visit or any after.
+    const listed = new Set([...names, ...spare, ...(await partsListed(db, -1))]);
+    await letGoOf([...kept].filter((n) => !listed.has(n)));
   }
+  /** Room made for a new part where the storage is full: this tab's last
+   * draft, of a document that is saved, whose work is in its file. */
+  const makeRoom = async (): Promise<boolean> => {
+    const [saved, parts] = await draftRead<unknown>(db, [slotKey(draftSlot, "saved"), slotKey(draftSlot, "parts")]);
+    if (saved !== "yes" || typeof parts !== "string") return false;
+    const others = new Set([...names, ...spare, ...(await partsListed(db, draftSlot))]);
+    const gone = [...kept].filter((n) => !others.has(n));
+    if (gone.length === 0) return false;
+    await draftWrite(db, [], ["current", "parts", "name", "path", "saved"].map((k) => slotKey(draftSlot, k)));
+    await letGoOf(gone);
+    return true;
+  };
   for (const name of names) {
     if (kept.has(name)) continue;
     // A picture's part is its PNG, made on this thread — seconds for a
@@ -983,7 +1009,13 @@ async function putDraft(
     // one written meanwhile by a draft begun after this one is not
     // written again.
     if (partsOnDisk.has(name)) continue;
-    await draftWrite(db, [[PART + name, session.draft_part(name)]]);
+    const part = session.draft_part(name);
+    try {
+      await draftWrite(db, [[PART + name, part]]);
+    } catch (err) {
+      if (!(await makeRoom())) throw err;
+      await draftWrite(db, [[PART + name, part]]);
+    }
     partsOnDisk.add(name);
     if (!stillLatest()) return;
   }
@@ -1946,6 +1978,7 @@ function dropUnsettled(el: Element | null): boolean {
     return true;
   }
   if (!(el instanceof HTMLInputElement) || !settlesOnLeave.has(el)) return false;
+  delete el.dataset.typed;
   if (el.value === el.defaultValue) return false;
   el.value = el.defaultValue;
   el.select();
@@ -2045,6 +2078,7 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   // Escape puts back what the field said, as the text box's does: what
   // was typed is not taken when the field is let go of.
   if (e.key === "Escape") {
+    delete e.currentTarget.dataset.typed;
     e.currentTarget.value = e.currentTarget.defaultValue;
     e.currentTarget.select();
     return;
@@ -2978,7 +3012,7 @@ const COMMAND_ROWS = new Set([
   // The rows' own ids, which are not always their commands': New and the
   // two steps of Arrange were listed again under "Everything else" with
   // no chord, and one given a chord there showed two.
-  "new", "newDoc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "undo", "redo",
+  "new", "new-doc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "undo", "redo",
   "cut", "copy", "paste", "duplicate", "copy-style", "paste-style",
   "find-replace", "select-all", "deselect", "pick-inverse", "bring-front", "send-back",
   "group", "ungroup", "clip", "zoom-in", "zoom-out", "actual-size", "fit",
@@ -3063,7 +3097,7 @@ const NEEDS_A_LAYER = new Set([
   "trace-picture", "merge-layers", "develop-again", "rename", "lock", "hide",
 ]);
 const needsALayer = (id: string) =>
-  NEEDS_A_LAYER.has(id) || id.startsWith("align-") || id.startsWith("combine-");
+  NEEDS_A_LAYER.has(id) || id.startsWith("align-") || id.startsWith("combine-") || id.startsWith("style-");
 
 /** Grey out the rows that need a picked layer, when none is. */
 function markNeedsALayer(entries: MenuEntry[], nonePicked: boolean) {
@@ -10879,6 +10913,39 @@ export function App() {
     const free = e.shiftKey || side;
     const across = c === "e" || c === "w";
     const along = c === "n" || c === "s";
+    // A side that caught a line lands its middle on it, measured on the
+    // page as a corner's is: read in a turned layer's own axes, a side
+    // dragged to a guide stopped fifty pixels short of it.
+    const sideOnLine = (() => {
+      if (skew || !side || !pageOf || !drag.snapX || !drag.snapY || e.ctrlKey || e.metaKey) return null;
+      const [mx, my] = [(x0 + x1) / 2, (y0 + y1) / 2];
+      const pf = pageOf(across ? fx : mx, across ? my : fy);
+      const pc = pageOf(across ? (west ? x0 : x1) : mx, across ? my : north ? y0 : y1);
+      const [dx, dy] = [pc[0] - pf[0], pc[1] - pf[1]];
+      // Where the pointer puts the side's middle, and whether a line
+      // is near it there.
+      const k0 = across ? spanX(lx) / w0 : spanY(ly) / h0;
+      const m = [pf[0] + k0 * dx, pf[1] + k0 * dy];
+      const tol = prefs.snap / view.zoom;
+      const gx = Math.abs(dx) > 1e-6 ? snapAxis([m[0]], drag.snapX, tol) : null;
+      const gy = Math.abs(dy) > 1e-6 ? snapAxis([m[1]], drag.snapY, tol) : null;
+      // The nearer of the two lines, if both are in reach.
+      const useX =
+        gx?.guide != null &&
+        (gy?.guide == null || Math.abs(gx.delta) <= Math.abs(gy.delta));
+      const k = useX
+        ? (m[0] + gx!.delta - pf[0]) / dx
+        : gy?.guide != null
+          ? (m[1] + gy.delta - pf[1]) / dy
+          : NaN;
+      if (!(Number.isFinite(k) && k > 0)) return null;
+      // As a corner's: not one that carries the side far from the
+      // pointer, as a side running nearly along the line did.
+      if (Math.abs(k - k0) * Math.hypot(dx, dy) > tol * 1.5) return null;
+      const shown: Guides = useX ? { x: [gx!.guide!], y: [] } : { x: [], y: [gy!.guide!] };
+      setGuides((g) => (g.x[0] === shown.x[0] && g.y[0] === shown.y[0] ? g : shown));
+      return Math.max(across ? leastX / w0 : leastY / h0, k);
+    })();
     if (drag.frame && !skew) {
       // The frame becomes the dragged rectangle instead of being scaled
       // into it, and the engine moves what is inside by how each layer is
@@ -10888,7 +10955,12 @@ export function App() {
       const s = free ? 0 : locked(lx, ly);
       const grip = e.altKey ? 2.0 : 1.0;
       let [w, h] = free
-        ? [spanX(lx) * grip, spanY(ly) * grip]
+        ? [
+            // A side caught by a line ends on it, as any layer's does: a
+            // frame's alone ran past every one.
+            ((across ? sideOnLine : null) ?? spanX(lx) / w0) * w0 * grip,
+            ((along ? sideOnLine : null) ?? spanY(ly) / h0) * h0 * grip,
+          ]
         : [w0 * s * grip, h0 * s * grip];
       if (along) w = x1 - x0;
       if (across) h = y1 - y0;
@@ -10917,39 +10989,6 @@ export function App() {
       }
     } else {
       const s = free ? 0 : locked(lx, ly);
-      // A side that caught a line lands its middle on it, measured on the
-      // page as a corner's is: read in a turned layer's own axes, a side
-      // dragged to a guide stopped fifty pixels short of it.
-      const sideOnLine = (() => {
-        if (!side || !pageOf || !drag.snapX || !drag.snapY || e.ctrlKey || e.metaKey) return null;
-        const [mx, my] = [(x0 + x1) / 2, (y0 + y1) / 2];
-        const pf = pageOf(across ? fx : mx, across ? my : fy);
-        const pc = pageOf(across ? (west ? x0 : x1) : mx, across ? my : north ? y0 : y1);
-        const [dx, dy] = [pc[0] - pf[0], pc[1] - pf[1]];
-        // Where the pointer puts the side's middle, and whether a line
-        // is near it there.
-        const k0 = across ? spanX(lx) / w0 : spanY(ly) / h0;
-        const m = [pf[0] + k0 * dx, pf[1] + k0 * dy];
-        const tol = prefs.snap / view.zoom;
-        const gx = Math.abs(dx) > 1e-6 ? snapAxis([m[0]], drag.snapX, tol) : null;
-        const gy = Math.abs(dy) > 1e-6 ? snapAxis([m[1]], drag.snapY, tol) : null;
-        // The nearer of the two lines, if both are in reach.
-        const useX =
-          gx?.guide != null &&
-          (gy?.guide == null || Math.abs(gx.delta) <= Math.abs(gy.delta));
-        const k = useX
-          ? (m[0] + gx!.delta - pf[0]) / dx
-          : gy?.guide != null
-            ? (m[1] + gy.delta - pf[1]) / dy
-            : NaN;
-        if (!(Number.isFinite(k) && k > 0)) return null;
-        // As a corner's: not one that carries the side far from the
-        // pointer, as a side running nearly along the line did.
-        if (Math.abs(k - k0) * Math.hypot(dx, dy) > tol * 1.5) return null;
-        const shown: Guides = useX ? { x: [gx!.guide!], y: [] } : { x: [], y: [gy!.guide!] };
-        setGuides((g) => (g.x[0] === shown.x[0] && g.y[0] === shown.y[0] ? g : shown));
-        return Math.max(across ? leastX / w0 : leastY / h0, k);
-      })();
       const sx = along ? 1 : free ? (across ? sideOnLine : null) ?? spanX(lx) / w0 : s;
       const sy = across ? 1 : free ? (along ? sideOnLine : null) ?? spanY(ly) / h0 : s;
       // A scale (sx, sy) about (fx, fy).
@@ -12856,6 +12895,17 @@ export function App() {
    * inside a picked group is already travelling with the group — acting
    * on it again moves it twice, which is a nudge of two pixels for every
    * one asked and a flip that flips it back. */
+  /** The frames the page draws: not a hidden one, nor one in a hidden
+   * group. */
+  const framesShown = () =>
+    layers.filter(exportsAsFrame).filter((l) => {
+      let at: LayerInfo | null | undefined = l;
+      for (let depth = 0; at && depth < 256; depth++) {
+        if (!at.visible) return false;
+        at = layerAt(at.parent as NodeId | null);
+      }
+      return true;
+    });
   /** Whether the picked layers can be grouped: they share a parent. */
   const groupable =
     new Set(withoutNested(selectionSet).map((id) => layerAt(id)?.parent)).size <= 1;
@@ -13219,7 +13269,10 @@ export function App() {
    * is picked after it. */
   const outlineStroke = () => {
     if (!session || selected === null) return;
-    if (!copiesAllow([selected], "making a shape of the stroke")) return;
+    // Asked only of what has a stroke to make one of: a frame was asked
+    // about its copies, and then refused.
+    const lined = selectedKind && typeof selectedKind === "object" && "Vector" in selectedKind && selectedKind.Vector.stroke;
+    if (lined && !copiesAllow([selected], "making a shape of the stroke")) return;
     try {
       const id = session.outline_stroke(selected);
       setSelected(id);
@@ -13342,7 +13395,7 @@ export function App() {
    * reshaped. The group is picked after it. */
   const textToShapes = () => {
     if (!session || selected === null) return;
-    if (!copiesAllow([selected], "turning the text into shapes")) return;
+    if (layerAt(selected)?.kind === "text" && !copiesAllow([selected], "turning the text into shapes")) return;
     try {
       const id = session.text_to_outlines(selected);
       setSelected(id);
@@ -13460,7 +13513,9 @@ export function App() {
       let n = layers.filter((l) => l.kind === "group").length + 1;
       while (taken.has(`Group ${n}`)) n++;
       const id = session.group_nodes(
-        new Float64Array(selectionSet),
+        // Not a layer picked along with the group it is in, which goes
+        // with it: asked of both, the row was live and then refused.
+        new Float64Array(withoutNested(selectionSet)),
         `Group ${n}`,
       );
       setSelected(id);
@@ -15134,9 +15189,15 @@ export function App() {
   // not what was saved.
   // And words typed on the canvas and not yet set down are unsaved too:
   // they are a preview until the editor closes, and showed no dot.
-  const unsaved = session
-    ? session.history_mark() !== savedAt || (inlineText !== null && inlineBack.current.length > 0)
-    : false;
+  // Asked as it is needed, not as it was last drawn: a path put down by the
+  // row pressed, or a number typed and settled by it, was a step the
+  // question did not know of, and New threw it away unasked.
+  const unsavedNow = () =>
+    session
+      ? session.history_mark() !== savedAt || (inlineText !== null && inlineBack.current.length > 0)
+      : false;
+  // And a path half drawn is work too.
+  const unsaved = unsavedNow() || (tool === "Pen" && penPoints.length >= 2);
   // The step the document is at stays in sight in the history list.
   useEffect(() => {
     // The list's own box is scrolled and nothing else: scrollIntoView
@@ -15225,13 +15286,16 @@ export function App() {
           // The colour, with each shape's own transparency: given the first
           // one's, a shape half see-through came out solid.
           // And of an ink moved, that ink alone: a touch of black given to
-          // three shapes made them all the first one's red.
+          // three shapes made them all the first one's red. Only a fill
+          // written in inks has their sliders: a colour from a well can
+          // differ from the last in one ink as well, and a black border
+          // made grey gave a green one half its black.
           const own = (next: AuthoredColor, theirs: AuthoredColor) => {
-            const before = flatColor((fill ? a.fill : a.stroke?.color)!);
-            const [now, mine] = [flatColor(next), flatColor(theirs)];
-            if (!("Named" in next) && "Cmyk" in before && "Cmyk" in now && "Cmyk" in mine) {
-              const inks = (["c", "m", "y", "k"] as const).filter((i) => before.Cmyk[i] !== now.Cmyk[i]);
-              if (inks.length === 1) return { Cmyk: { ...mine.Cmyk, [inks[0]]: now.Cmyk[inks[0]] } };
+            const before = fill ? a.fill! : null;
+            const mine = flatColor(theirs);
+            if (before && "Cmyk" in before && "Cmyk" in next && "Cmyk" in mine) {
+              const inks = (["c", "m", "y", "k"] as const).filter((i) => before.Cmyk[i] !== next.Cmyk[i]);
+              if (inks.length === 1) return { Cmyk: { ...mine.Cmyk, [inks[0]]: next.Cmyk[inks[0]] } };
             }
             return withAlphaOf(next, theirs);
           };
@@ -15716,15 +15780,7 @@ export function App() {
     // Not a hidden one, as the frames' PDF leaves it out: written, it
     // came out a picture of nothing at all. Nor one in a hidden group,
     // which the page does not draw either: it was written whole.
-    const shown = (id: NodeId | null): boolean => {
-      let at = layerAt(id);
-      for (let depth = 0; at && depth < 256; depth++) {
-        if (!at.visible) return false;
-        at = layerAt(at.parent as NodeId | null);
-      }
-      return true;
-    };
-    const boards = layers.filter(exportsAsFrame).filter((l) => shown(l.id as NodeId));
+    const boards = framesShown();
     // Every frame hidden: said, rather than a press that did nothing.
     if (boards.length === 0) {
       if (layers.some(exportsAsFrame)) alert("Every frame is hidden, or in a hidden group: show one to export it.");
@@ -15749,6 +15805,12 @@ export function App() {
    * document — a brochure laid out as artboards comes out a brochure. */
   const exportPdfFrames = () => {
     if (!session) return;
+    // Said, as the frames' pictures say it: with every one hidden it wrote
+    // the whole page instead.
+    if (layers.some(exportsAsFrame) && framesShown().length === 0) {
+      alert("Every frame is hidden, or in a hidden group: show one to export it.");
+      return;
+    }
     saveAs("PDF export", `${exportName()}-pages.pdf`, "application/pdf", () =>
       // The bleed and marks the export window was last left asking for:
       // a brochure goes to the same press as its pages.
@@ -15988,11 +16050,17 @@ export function App() {
    * kept in the browser is a net for a crash, not for this: starting
    * another document overwrites it a breath later, so this is the only
    * moment at which anything can be said. */
-  const mayDiscard = () =>
-    !unsaved ||
-    window.confirm(
-      "This document has changes that have not been saved. Opening another leaves them behind.",
+  const mayDiscard = () => {
+    // A path half drawn is put down first, whatever asks: from the bar's
+    // buttons it was gone with nothing in the history to bring it back.
+    if (tool === "Pen" && penPoints.length >= 2) finishPath(false);
+    return (
+      !unsavedNow() ||
+      window.confirm(
+        "This document has changes that have not been saved. Opening another leaves them behind.",
+      )
     );
+  };
 
   const openFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -17920,7 +17988,14 @@ export function App() {
           "delete",
           "trash",
           "Delete",
-          () => typingVerb("delete") || (aboutRegion() ? maskFromSelection(true) : deleteSelected()),
+          () => {
+            if (typingVerb("delete")) return;
+            // As the key it shows: with a path half drawn, its last anchor
+            // and never the picked layer.
+            if (tool === "Pen" && penPoints.length > 0) undo();
+            else if (aboutRegion()) maskFromSelection(true);
+            else deleteSelected();
+          },
           // A Mac's key for it is ⌫ (it sends Backspace, which deletes).
           onAMac() ? "⌫" : "Del",
         ),
@@ -18734,7 +18809,12 @@ export function App() {
           </button>
           <button
             className="chrome-button icon-only"
-            onClick={saveFile}
+            // With the path half drawn put in first, as the row and the
+            // chord have it: it was left out of the file.
+            onClick={() => {
+              penFirst.current();
+              saveFile();
+            }}
             title={tip("Save", "save")}
             aria-label="Save"
           >
@@ -18742,7 +18822,10 @@ export function App() {
           </button>
           <button
             className="chrome-button icon-only"
-            onClick={exportPng}
+            onClick={() => {
+              penFirst.current();
+              exportPng();
+            }}
             title={tip("Quick export as PNG", "export")}
             aria-label="Quick export as PNG"
           >
@@ -22645,9 +22728,15 @@ export function App() {
                       key="r"
                       shown={Math.round(selAngle() * 10) / 10}
                       onKeyDown={fieldKeys}
+                      // A number typed as it is shown is still typed: at
+                      // 0.04 the box says 0, and 0 left it leaning.
+                      onInput={(e: React.FormEvent<HTMLInputElement>) => {
+                        e.currentTarget.dataset.typed = "1";
+                      }}
                       onBlur={(e) => {
-                        if (asGiven(e.currentTarget)) return;
                         const el = e.currentTarget;
+                        if (asGiven(el) && el.dataset.typed !== "1") return;
+                        delete el.dataset.typed;
                         const text = el.value;
                         const v = Number(text);
                         if (text.trim() !== "" && Number.isFinite(v)) setAngle(v);
@@ -22675,9 +22764,15 @@ export function App() {
                       key="k"
                       shown={Math.round(selSkew() * 10) / 10}
                       onKeyDown={fieldKeys}
+                      // A number typed as it is shown is still typed: at
+                      // 0.04 the box says 0, and 0 left it leaning.
+                      onInput={(e: React.FormEvent<HTMLInputElement>) => {
+                        e.currentTarget.dataset.typed = "1";
+                      }}
                       onBlur={(e) => {
-                        if (asGiven(e.currentTarget)) return;
                         const el = e.currentTarget;
+                        if (asGiven(el) && el.dataset.typed !== "1") return;
+                        delete el.dataset.typed;
                         const text = el.value;
                         const v = Number(text);
                         if (text.trim() !== "" && Number.isFinite(v)) setSkew(v);
@@ -25551,7 +25646,11 @@ function ScalePageDialog({
   const shown = (px: number) => inUnits(px, units, dpi);
   const fromWidth = (w: number) => setFactor(w / per / width);
   const fromHeight = (h: number) => setFactor(h / per / height);
-  const [nw, nh] = [Math.max(1, Math.round(width * factor)), Math.max(1, Math.round(height * factor))];
+  // In the engine's own precision, which rounds half a pixel its own way:
+  // the window said 640 and made 641.
+  const f = Math.fround;
+  const made = (side: number) => Math.max(1, Math.round(f(f(side) * f(factor))));
+  const [nw, nh] = [made(width), made(height)];
   // Nor past what a page can be, said here with the button put out as
   // Canvas size says it: the window closed and said no after, with
   // what was typed gone.

@@ -235,6 +235,17 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-nineteenth: a photograph clipped to a card putting
+     the card's group's handles, turns, flips, copies and frame margins
+     off by its hidden part; a frame's sides passing every line; Combine
+     bringing back what a mask hid; a clipped shape cut or blended coming
+     unclipped; a PDF's letters creeping left in Chrome's viewer; a grey
+     border in CMYK giving the next shape one ink of it; the editor blank
+     offline where the host says its answers vary, and while it is down
+     after an update; a discarded draft's photograph stopping every later
+     one; New and Open taking a half-drawn path unasked, and the bar's Save
+     leaving it out; Delete in the menu taking the layer under it; hidden
+     frames' PDF writing the page.
      The hundred-and-eighteenth: what was clipped to a path let go as it
      was joined, combined, cut or blended; the Knife filling an
      exclusion's empty overlap; one self-crossing shape in ten refused;
@@ -13517,6 +13528,50 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-nineteenth audit (December 2026).** Its check of round
+  118: the Knife across a shape clipped itself, with another clipped above
+  it, put its pieces in a group clipped to nothing, and Blend between two
+  clipped to one base laid its steps unclipped among them (clipped as the
+  shapes are; a path joined to the one it was clipped to takes its place,
+  and what rode either rides the result); PDFium reads the whole part of a
+  glyph's width, and a line shown as one array crept left by the rest of
+  each, a pixel by the end of a long one (widths written whole, the array
+  making up the difference); one ink of a colour given in a well was taken
+  for an ink slider moved, and a green border beside a black one made grey
+  turned dark green (only a fill has the sliders); a face that read but was
+  no font was said to be the bundled one's where only its bold was. Limits:
+  a layer turned and wrapped can copy out of PDFium in another order;
+  "Only on" a bordered, faded shape with an outline cannot be ungrouped.
+  Its editing pass, arranging: a group's own box, a live copy's with parts
+  of its own, and what Flip, Repeat and a frame's pins measured by counted
+  a clipped layer whole and a turned shape by its turned corners
+  (`layers_box` and `visual_box`, as the size fields read); a frame's side
+  handles were caught by no line; Combine passed over masks, so the hidden
+  part came back or the lower one's mask cut the upper (a hard shape mask
+  is taken off the outline first; a soft or brushed one stays on the lower
+  shape where only part of it is left, and is refused in words elsewhere),
+  and dropped the result from every comp; an angle typed as it is shown was
+  taken for untouched. Limits: a number typed and a press on a handle takes
+  the number and moves the handle from under the press; a frame made
+  narrower than its margins loses the pinned layer's width for good.
+  Its files pass, drafts and offline: what is kept is matched by address
+  whatever a host says its answers vary by, and a host answering 5xx opens
+  the last page kept whole; parts no draft lists go before a new draft
+  writes its own, and a saved document's draft makes way where the storage
+  is full. Limits: unsaved work replaced by a raw still being developed has
+  no draft; with the storage full each edit tries the whole picture again.
+  Its interface pass, menus and windows: whether there is work to lose was
+  read as it was last drawn, so a path or a number settled by the row
+  pressed was not asked about, and the bar's New, Open, Save and Quick
+  export passed over a half-drawn path (put down first, and counted);
+  Edit > Delete took the picked layer where the key takes the last anchor;
+  Group refused a group picked with a layer in it; all hidden frames went
+  to PDF as the page; Text to shapes and Stroke to shape asked about
+  copies of what they then refused; Apply style was live with nothing
+  picked; New document was twice on the Keys page; Resize page said a side
+  a pixel off. Limits: Align's edges are live and idle on an adjustment;
+  Enter does nothing in the Export window while a format's button has the
+  focus; the canvas's menu offers Ungroup by the first layer picked.
   **A hundred-and-eighteenth audit (December 2026).** Its check of round
   117: at 125% half of all window heights had a canvas a pixel short, an
   edge said a hair under a half (its size is what the browser says it

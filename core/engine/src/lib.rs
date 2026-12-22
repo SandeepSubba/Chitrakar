@@ -4194,6 +4194,11 @@ impl Session {
         // cut off on a slant.
         let k =
             combining_scale(chitrakar_render::ancestor_space(&self.doc, ordered[0]).max_scale());
+        let part_of_the_bottom = matches!(
+            op,
+            chitrakar_render::boolean::BoolOp::Subtract
+                | chitrakar_render::boolean::BoolOp::Intersect
+        );
         let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
         for id in &ordered {
             let node = self.doc.node(*id)?;
@@ -4225,6 +4230,45 @@ impl Session {
             let seen = chitrakar_render::ancestor_space(&self.doc, *id)
                 .compose(t)
                 .max_scale();
+            // What a mask hides is no part of a shape to combine: united,
+            // the hidden half of one came back, and the other was cut by
+            // it. A hard-edged shape mask is taken off the outline; what no
+            // outline can say — a soft edge, a brushed mask — is said. But
+            // the bottom shape's stays on when only part of that shape is
+            // left: cut into or kept inside the others, what is left shows
+            // through the same mask as before.
+            let masked = match &node.mask {
+                None => None,
+                Some(mask) => match &mask.kind {
+                    chitrakar_doc::MaskKind::Vector { shape, transform } if mask.feather <= 0.0 => {
+                        let m = *transform;
+                        let parent = chitrakar_render::ancestor_space(&self.doc, *id);
+                        Some((
+                            chitrakar_render::shape_rings_at(shape, parent.compose(m).max_scale())
+                                .into_iter()
+                                .map(|ring| {
+                                    ring.into_iter()
+                                        .map(|p| {
+                                            [
+                                                (m.a * p[0] + m.c * p[1] + m.e) * k,
+                                                (m.b * p[0] + m.d * p[1] + m.f) * k,
+                                            ]
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect::<Vec<_>>(),
+                            mask.invert,
+                        ))
+                    }
+                    _ if *id == ordered[0] && part_of_the_bottom => None,
+                    _ => {
+                        return Err(EngineError::BadCommand(format!(
+                            "“{}” is masked, and no outline can say a soft or brushed edge: remove its mask first, or merge the layers instead",
+                            node.name
+                        )));
+                    }
+                },
+            };
             rings.push(
                 chitrakar_render::shape_rings_at(shape, seen)
                     .into_iter()
@@ -4240,6 +4284,41 @@ impl Session {
                     })
                     .collect(),
             );
+            if let (Some((mask, invert)), Some(outline)) = (masked, rings.last_mut()) {
+                use chitrakar_render::boolean::{combine_or_nudge, BoolOp};
+                let shown = if mask.is_empty() {
+                    // A mask of nothing hides all of it, or none of it.
+                    if invert {
+                        continue;
+                    }
+                    Some(Vec::new())
+                } else {
+                    combine_or_nudge(
+                        outline,
+                        &mask,
+                        if invert {
+                            BoolOp::Subtract
+                        } else {
+                            BoolOp::Intersect
+                        },
+                    )
+                };
+                match shown {
+                    Some(shown) if !shown.is_empty() => *outline = shown,
+                    Some(_) => {
+                        return Err(EngineError::BadCommand(format!(
+                            "“{}” shows nothing to combine: its mask hides all of it",
+                            node.name
+                        )));
+                    }
+                    None => {
+                        return Err(EngineError::BadCommand(format!(
+                            "“{}” cannot be cut to its mask to be combined: remove its mask first",
+                            node.name
+                        )));
+                    }
+                }
+            }
         }
         // A line covers nothing to combine: said so, where a straight one
         // was told the edges overlapped exactly, or that the shapes did not
@@ -4383,9 +4462,14 @@ impl Session {
         // half-transparent shape with a drop shadow does not come out of
         // a combine opaque and flat — and so whatever a `Node` is given
         // next comes along without anybody remembering to add it here.
-        // Its mask is in the parent's space and the result goes in the
-        // same parent at the same place, so the mask needs no carrying.
+        // But not a mask its outline has been cut to: worn by the result
+        // it cut the other shapes too.
         let mut node = self.doc.node(ordered[0])?.clone();
+        if node.mask.as_ref().is_some_and(|m| {
+            m.feather <= 0.0 && matches!(m.kind, chitrakar_doc::MaskKind::Vector { .. })
+        }) {
+            node.mask = None;
+        }
         node.name = format!("{} {}", node.name, label_for(op));
         let NodeKind::Vector {
             fill,
@@ -4490,13 +4574,20 @@ impl Session {
             .position(|s| *s == ordered[0])
             .unwrap_or(siblings.len());
         let new_id = self.doc.peek_next_id();
+        // The bottom shape's place in each comp is the result's: taken
+        // away with it, every comp showed the result where the last did.
+        let comps = self.comps_following(&[(ordered[0], vec![(new_id, node.transform)])]);
         let mut cmds = vec![Command::AddNode {
             parent,
             index,
             node: Box::new(node),
         }];
+        cmds.extend(comps);
         cmds.extend(ordered.iter().map(|id| Command::RemoveNode { id: *id }));
-        cmds.extend(self.clips_carried(parent, &ordered, new_id, index));
+        let bottom_rides = self.doc.node(ordered[0])?.clipped && index > 0;
+        let (carried, riders) = self.clips_carried(parent, &ordered, new_id, index, bottom_rides);
+        self.clips_kept = riders;
+        cmds.extend(carried);
         cmds.extend(self.stand_ins_let_go(&ordered));
         self.apply_labeled(
             Command::Batch(cmds),
@@ -4848,7 +4939,10 @@ impl Session {
             // pieces go in a group of the shape's name, which is one layer
             // to be held to. Loose, each piece but the top one let go of
             // what was held to it.
-            let held = {
+            // Not one clipped itself, to which nothing is: what is above it
+            // is held to the layer it is, as the pieces are. Grouped, they
+            // were clipped to nothing and covered the page.
+            let held = !(node.clipped && index > 0) && {
                 let siblings = work.children_of(parent)?;
                 siblings
                     .get(index + 1)
@@ -5024,9 +5118,16 @@ impl Session {
         let group_id = self.doc.peek_next_id();
         // Above what is clipped to the lower, which was clipped to the
         // steps instead — or, blended with one of those, under it and
-        // clipped as it is.
-        let above = self.past_clip_run(parent, at(lower));
-        let rides = above > at(upper) && to.clipped;
+        // clipped as it is. Two clipped to one base have their steps
+        // clipped to it too: laid between them unclipped, the steps
+        // covered the page and what was above was clipped to them.
+        let above = at(lower)
+            + 1
+            + siblings[at(lower) + 1..]
+                .iter()
+                .take_while(|c| self.doc.node(**c).is_ok_and(|n| n.clipped))
+                .count();
+        let rides = above > at(upper);
         let mut steps_in = Node::group(&format!("Blend {} to {}", from.name, to.name));
         steps_in.clipped = rides;
         let mut cmds = vec![Command::AddNode {
@@ -8161,12 +8262,19 @@ impl Session {
         cmds.extend(self.comps_following(&[(a, vec![(a, transform)])]));
         cmds.push(Command::RemoveNode { id: b });
         if let Some(parent) = self.doc.parent_of(a) {
-            let carried = self.clips_carried(parent, &[b], a, 0);
-            // Clipped to what the second path became.
-            if !self.doc.node(a)?.clipped {
-                self.clips_kept = self.clipped_to(parent, b);
-            }
+            // Clipped to what the second path became — or, the first
+            // clipped to the second, the joined path takes its place.
+            let base = clip_base(&self.doc, a);
+            let rides = self.doc.node(a)?.clipped && base.is_some() && base != Some(b);
+            let (carried, riders) = self.clips_carried(parent, &[b], a, 0, rides);
+            self.clips_kept = riders;
             cmds.extend(carried);
+            if base == Some(b) {
+                cmds.push(Command::SetClipped {
+                    id: a,
+                    clipped: false,
+                });
+            }
         }
         self.apply_labeled(Command::Batch(cmds), Some("Join the paths".into()))?;
         Ok(a)
@@ -16800,50 +16908,26 @@ impl Session {
         at
     }
 
-    /// The layers clipped to `base`, among `parent`'s children.
-    fn clipped_to(&self, parent: NodeId, base: NodeId) -> Vec<NodeId> {
-        let clipped = |id: NodeId| self.doc.node(id).is_ok_and(|n| n.clipped);
-        let Ok(children) = self.doc.children_of(parent) else {
-            return Vec::new();
-        };
-        match children.iter().position(|c| *c == base) {
-            Some(at) if !clipped(base) => children[at + 1..]
-                .iter()
-                .copied()
-                .take_while(|c| clipped(*c))
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
     /// The moves that keep what was clipped to layers going into one
     /// clipped to it, once `gone` have gone from `parent` and `made`
-    /// stands at `at` (among what is left): put above what is clipped to
-    /// `made` already. Left where they were, they were clipped to whatever
-    /// came to be under them, or to nothing, and covered the page. Not
-    /// where what was made is clipped itself, which nothing can be
-    /// clipped to.
+    /// stands at `at` (among what is left), and which those are: put above
+    /// what is clipped to `made` already. Left where they were, they were
+    /// clipped to whatever came to be under them, or to nothing, and
+    /// covered the page. Where what is made is clipped itself (`rides`),
+    /// they are clipped to what it is.
     fn clips_carried(
         &self,
         parent: NodeId,
         gone: &[NodeId],
         made: NodeId,
         at: usize,
-    ) -> Vec<Command> {
+        rides: bool,
+    ) -> (Vec<Command>, Vec<NodeId>) {
         let Ok(children) = self.doc.children_of(parent) else {
-            return Vec::new();
+            return Default::default();
         };
         let clipped = |id: NodeId| self.doc.node(id).is_ok_and(|n| n.clipped);
-        // What it is made of the first of, it has the clipping of.
-        let of = if gone.contains(&made) || self.doc.node(made).is_err() {
-            gone.first().copied()
-        } else {
-            Some(made)
-        };
-        if of.is_some_and(|id| clipped(id) && children.first() != Some(&id)) {
-            return Vec::new();
-        }
-        let mut riders = Vec::new();
+        let mut riders: Vec<NodeId> = Vec::new();
         for (i, id) in children.iter().enumerate() {
             if !gone.contains(id) || clipped(*id) && i > 0 {
                 continue;
@@ -16864,8 +16948,28 @@ impl Session {
         if !order.contains(&made) {
             order.insert(at.min(order.len()), made);
         }
+        // What is made takes its place at the foot of them, where it is
+        // the base itself.
         let mut cmds = Vec::new();
-        for id in riders {
+        if !rides {
+            let foot = order.iter().position(|c| *c == made);
+            let first = riders
+                .iter()
+                .filter_map(|r| order.iter().position(|c| c == r))
+                .min();
+            if let (Some(foot), Some(first)) = (foot, first) {
+                if clipped(made) && first < foot {
+                    order.remove(foot);
+                    order.insert(first, made);
+                    cmds.push(Command::MoveNode {
+                        id: made,
+                        parent,
+                        index: first,
+                    });
+                }
+            }
+        }
+        for &id in &riders {
             let Some(was) = order.iter().position(|c| *c == id) else {
                 continue;
             };
@@ -16892,7 +16996,7 @@ impl Session {
                 });
             }
         }
-        cmds
+        (cmds, riders)
     }
 
     /// `ids` without those that reach the whole page (an adjustment, a
@@ -17555,8 +17659,29 @@ impl Session {
             {
                 // Read, but not a face: said, as one that could not be
                 // read is.
+                let named = opened.doc.nodes().any(|(_, n)| match &n.kind {
+                    NodeKind::Text(spec) => {
+                        spec.font == name
+                            || spec
+                                .runs
+                                .iter()
+                                .any(|r| r.font.as_deref() == Some(name.as_str()))
+                    }
+                    _ => false,
+                });
+                let cut = opened.doc.nodes().any(|(_, n)| match &n.kind {
+                    NodeKind::Text(spec) => {
+                        chitrakar_render::text::twins_wanted(spec).contains(&name)
+                    }
+                    _ => false,
+                });
                 opened.lost.push(format!(
-                    "its font \"{name}\" could not be read, and its text is set in the bundled face"
+                    "its font \"{name}\" could not be read, and {}",
+                    if cut && !named {
+                        "its bold or italic text is drawn from another cut of the face"
+                    } else {
+                        "its text is set in the bundled face"
+                    }
                 ));
             }
         }
@@ -30812,7 +30937,7 @@ mod tests {
     /// of that layer now, which is also why the next field a `Node` is
     /// given will come along without anybody remembering this code.
     ///
-    /// The sharp end of it: the union of a shape and a shape *inside* it
+    /// The sharp end of it: what a shape shares with a shape *round* it
     /// is the first shape, so the page must not change at all. Everything
     /// the layer says about how it is drawn is in that one comparison,
     /// and nothing has to be listed for it to be checked.
@@ -30915,16 +31040,16 @@ mod tests {
         }
         let alone = session.render().unwrap();
 
-        // A smaller shape wholly inside it, so their union is its own
+        // A larger shape wholly round it, so what they share is its own
         // outline and nothing about the page should move.
         session
             .apply(Command::AddNode {
                 parent: root,
                 index: 2,
                 node: rect_of(
-                    "small",
-                    10.0,
-                    8.0,
+                    "round",
+                    70.0,
+                    55.0,
                     AuthoredColor::Srgb {
                         r: 0.1,
                         g: 0.9,
@@ -30934,14 +31059,14 @@ mod tests {
                 ),
             })
             .unwrap();
-        let small = session.document().children_of(root).unwrap()[2];
+        let round = session.document().children_of(root).unwrap()[2];
         session
             .apply(Command::SetTransform {
-                id: small,
-                transform: Transform::translation(20.0, 18.0),
+                id: round,
+                transform: Transform::translation(0.0, 0.0),
             })
             .unwrap();
-        let joined = session.boolean_nodes(&[big, small], "union").unwrap();
+        let joined = session.boolean_nodes(&[big, round], "intersect").unwrap();
         let (worst, x, y) = apart(&alone, &session.render().unwrap());
         assert!(
             worst < 2e-2,
@@ -30980,7 +31105,7 @@ mod tests {
         // One undo takes the whole combine back.
         session.undo().unwrap();
         assert!(
-            session.document().node(big).is_ok() && session.document().node(small).is_ok(),
+            session.document().node(big).is_ok() && session.document().node(round).is_ok(),
             "one undo puts both shapes back"
         );
     }
@@ -32333,6 +32458,159 @@ mod tests {
         s.ungroup_node(wrapper).unwrap();
         s.apply_comp("one").unwrap();
         assert!((covered(&s) - before).abs() < 1.0, "dissolved");
+    }
+
+    /// A clipped shape cut, or blended with another clipped to the same
+    /// base, leaves pieces and steps clipped to it, and what was above
+    /// them; a path joined to one it was clipped to takes its place.
+    #[test]
+    fn clipped_shapes_cut_and_blended_stay_clipped() {
+        let square = [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]];
+        let zig = [[0.0, 0.0], [60.0, 0.0], [60.0, 60.0]];
+        for how in ["knife", "blend", "join"] {
+            let mut s = Session::new(300, 300, ColorMode::Rgb);
+            let base = add_outline(
+                &mut s,
+                "base",
+                if how == "join" { &zig } else { &square },
+                how != "join",
+            );
+            let mut riders = Vec::new();
+            for name in ["one", "two", "three"] {
+                let id = if how == "join" && name == "two" {
+                    add_outline(&mut s, name, &zig, false)
+                } else {
+                    add_rect(&mut s, name, 300.0, 300.0)
+                };
+                s.apply(Command::SetClipped { id, clipped: true }).unwrap();
+                riders.push(id);
+            }
+            let before = covered(&s);
+            match how {
+                "knife" => {
+                    let cut = s.knife(&[riders[0]], [-10.0, 60.0], [310.0, 70.0]).unwrap();
+                    assert!(cut.len() >= 2, "cut in two");
+                }
+                "blend" => {
+                    s.blend_shapes(riders[0], riders[2], 2).unwrap();
+                }
+                _ => {
+                    s.join_paths(riders[1], base).unwrap();
+                }
+            }
+            let doc = s.document();
+            assert!(
+                doc.node(riders[2]).unwrap().clipped,
+                "{how}: what is above is still clipped"
+            );
+            if how == "join" {
+                assert_eq!(clip_base(doc, riders[2]), Some(riders[1]));
+                assert_eq!(clip_base(doc, riders[0]), Some(riders[1]));
+                assert!(!doc.node(riders[1]).unwrap().clipped);
+            } else {
+                assert_eq!(clip_base(doc, riders[2]), Some(base), "{how}");
+                assert!((covered(&s) - before).abs() < 2.0, "{how}: nothing let out");
+            }
+            s.undo().unwrap();
+            assert!((covered(&s) - before).abs() < 1.0, "{how}: undone");
+        }
+    }
+
+    /// A group holding a clipped layer is measured by what shows of it:
+    /// its own box, a flip in a turned group, a copy turned about its
+    /// middle and its margins in a frame.
+    #[test]
+    fn a_clipped_layer_counts_where_it_shows() {
+        let mut s = Session::new(800, 600, ColorMode::Rgb);
+        let card = add_rect(&mut s, "card", 100.0, 90.0);
+        let photo = add_rect(&mut s, "photo", 400.0, 300.0);
+        s.apply(Command::SetTransform {
+            id: photo,
+            transform: Transform::translation(-20.0, -40.0),
+        })
+        .unwrap();
+        s.apply(Command::SetClipped {
+            id: photo,
+            clipped: true,
+        })
+        .unwrap();
+        let group = s.group_nodes(&[card, photo], "g").unwrap();
+        let b = s.local_bounds_of(group).unwrap();
+        assert!(
+            b.iter()
+                .zip([0.0, 0.0, 100.0, 90.0])
+                .all(|(a, b)| (a - b).abs() < 0.01),
+            "{b:?}"
+        );
+        assert_eq!(
+            chitrakar_render::occupied_bounds_in_parent_space(s.document(), group).unwrap(),
+            Bounds::Rect(0.0, 0.0, 100.0, 90.0)
+        );
+    }
+
+    /// Shapes under hard masks combine by what shows of them, and a soft
+    /// mask is said rather than passed over; a comp keeps the result
+    /// where it kept the bottom shape.
+    #[test]
+    fn combining_reads_the_masks() {
+        for (masked, at_least, at_most) in [(1usize, 14_500.0, 15_500.0), (0, 14_500.0, 15_500.0)] {
+            let mut s = Session::new(300, 200, ColorMode::Rgb);
+            let a = add_rect(&mut s, "a", 100.0, 100.0);
+            let b = add_rect(&mut s, "b", 100.0, 100.0);
+            s.apply(Command::SetTransform {
+                id: b,
+                transform: Transform::translation(100.0, 0.0),
+            })
+            .unwrap();
+            let which = [a, b][masked];
+            let x = [0.0, 100.0][masked];
+            let mask = |feather: f32| {
+                Some(Box::new(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Rect {
+                            width: 50.0,
+                            height: 100.0,
+                            radius: 0.0,
+                        },
+                        transform: Transform::translation(x + 25.0, 0.0),
+                    },
+                    invert: false,
+                    feather,
+                }))
+            };
+            s.apply(Command::SetMask {
+                id: which,
+                mask: mask(6.0),
+            })
+            .unwrap();
+            assert!(s.boolean_nodes(&[a, b], "union").is_err(), "a soft edge");
+            // The lower shape's stays on where only part of it is left; the
+            // upper one's has nothing to stay on.
+            let whole = covered(&s);
+            let cut = s.boolean_nodes(&[a, b], "subtract");
+            assert_eq!(cut.is_ok(), masked == 0, "{masked}: {cut:?}");
+            if let Ok(cut) = cut {
+                assert!(s.document().node(cut).unwrap().mask.is_some());
+                assert!((covered(&s) - (whole - 10_000.0)).abs() < 60.0);
+                s.undo().unwrap();
+            }
+            s.apply(Command::SetMask {
+                id: which,
+                mask: mask(0.0),
+            })
+            .unwrap();
+            s.keep_comp("here").unwrap();
+            let r = s.boolean_nodes(&[a, b], "union").unwrap();
+            let after = covered(&s);
+            assert!(after > at_least && after < at_most, "{masked}: {after}");
+            s.apply(Command::SetTransform {
+                id: r,
+                transform: Transform::translation(150.0, 50.0),
+            })
+            .unwrap();
+            s.apply_comp("here").unwrap();
+            assert!((covered(&s) - after).abs() < 1.0, "put back by the comp");
+        }
     }
 
     /// Joined, combined, cut at an anchor or blended, a shape keeps what is

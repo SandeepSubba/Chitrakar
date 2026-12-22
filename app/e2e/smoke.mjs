@@ -25614,6 +25614,79 @@ assert(
   );
 }
 
+// 9ee. The hundred-and-nineteenth audit. A frame's side is caught by a
+// line as any layer's is; a path half drawn is put in by the bar's Save,
+// asked about by New, and Edit › Delete takes its last anchor rather than
+// the picked layer.
+{
+  await newDocument(600, 400, "rgb");
+  const at = async (x, y) => {
+    const pg = await page.locator("#engine-page").boundingBox();
+    return [pg.x + (x * pg.width) / 600, pg.y + (y * pg.height) / 400];
+  };
+  const drag = async (x0, y0, x1, y1) => {
+    await page.mouse.move(...(await at(x0, y0)));
+    await page.mouse.down();
+    await page.mouse.move(...(await at((x0 + x1) / 2, (y0 + y1) / 2)), { steps: 4 });
+    await page.mouse.move(...(await at(x1, y1)), { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  const w = page.locator('input[aria-label="W size"]');
+  await pickTool("Rect");
+  await drag(400, 250, 500, 350);
+  await pickTool("Frame");
+  await drag(60, 40, 260, 180);
+  const edge = Number(await w.inputValue()) + Number(await page.locator('input[aria-label="X position"]').inputValue());
+  await pickTool("Move");
+  await drag(edge, 110, 403, 110);
+  const right = Number(await w.inputValue()) + Number(await page.locator('input[aria-label="X position"]').inputValue());
+  assert(Math.abs(right - 400) < 0.6, `a frame's side stops on the edge beside it (${edge} to ${right})`);
+
+  // The rectangle picked, and three anchors down.
+  await page.locator(".panel ul li", { hasText: "Rect" }).first().locator(".layer-name").click();
+  await page.waitForTimeout(150);
+  const rows = page.locator(".panel ul li");
+  const had = await rows.count();
+  await pickTool("Pen");
+  for (const [x, y] of [
+    [300, 220],
+    [340, 260],
+    [300, 330],
+    [280, 300],
+  ]) {
+    await page.mouse.click(...(await at(x, y)));
+    await page.waitForTimeout(80);
+  }
+  await menuClick("Edit", "Delete");
+  await page.waitForTimeout(200);
+  assert((await rows.count()) === had, "Delete in the menu leaves the picked layer while a path is drawn");
+  const saving = page.waitForEvent("download");
+  await page.click('.chrome-button[aria-label="Save"]');
+  await saving;
+  await page.waitForTimeout(300);
+  assert((await rows.count()) === had + 1, "and the bar's Save puts the path in first");
+
+  await pickTool("Pen");
+  for (const [x, y] of [
+    [500, 60],
+    [540, 100],
+    [500, 160],
+  ]) {
+    await page.mouse.click(...(await at(x, y)));
+    await page.waitForTimeout(80);
+  }
+  lastDialog = "";
+  dialogAnswer = "dismiss";
+  await menuClick("File", "New document…");
+  await page.waitForTimeout(300);
+  dialogAnswer = "accept";
+  assert(
+    /have not been saved/.test(lastDialog) && (await page.locator('[role=dialog][aria-label="New document"]').count()) === 0,
+    `New asks about a path half drawn (${lastDialog})`,
+  );
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no
