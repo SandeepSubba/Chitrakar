@@ -49,6 +49,13 @@ ICC profile (`core/codecs`).
   filters in `fs_blur_down` and the filter arm of the shader.
 - Old `.chitra` files must keep loading: new node kinds/fields are additive
   with `#[serde(default)]`.
+- A clipped run (a base and the layers clipped to it) is Photoshop's
+  clipping group: on a surface of its own, each clipped layer laid *atop*
+  the base in its own blend, the surface brought down in the base's blend
+  (`held_as_a_group`, `draw_isolated_run` in `core/render`). The run
+  keeps the base's alpha. The GPU hands back a run whose base's cut is
+  partial anywhere; the PDF writer knocks out (or goes to pixels), the
+  SVG writer writes a picture of such a run (`run_pixels`).
 
 ## Commands
 

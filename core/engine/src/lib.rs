@@ -14239,6 +14239,18 @@ impl Session {
             // show the base twice, so there it is as any other's: over
             // what it was made from, hidden.
             let see_through = |px: &[u8]| px.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
+            // Held in a run the page draws as Photoshop draws a clipping
+            // group (`held_as_a_group`), it is applied to the run alone,
+            // laid atop it: a picture of that applied to the run made
+            // opaque, clipped to the same base, is the page in Photoshop
+            // too, over a faded or soft base as over a solid one, and
+            // hides nothing under it.
+            let atop = if applies && clipped {
+                self.psd_applied_atop(id)?
+            } else {
+                None
+            };
+            let rgba = atop.clone().unwrap_or(rgba);
             // Clipped, it is the base that says: a picture of everything
             // under it, clipped to a base with see-through pixels or a
             // fade, counts the base twice there, whatever the picture is.
@@ -14249,7 +14261,9 @@ impl Session {
             // a blur or a twirl clipped to a picture in a group reads the
             // group's emptiness beside it — shows the base through it,
             // where the page shows what is under the group.
-            let doubles = if clipped {
+            let doubles = if atop.is_some() {
+                false
+            } else if clipped {
                 base.as_ref().is_none_or(|(px, opacity, _)| {
                     *opacity < 1.0
                         || see_through(px)
@@ -14334,6 +14348,15 @@ impl Session {
             out.push(PsdOutItem::Layer(layer));
         }
         Ok(out)
+    }
+
+    /// A held adjustment's picture as it lays atop its run
+    /// (`chitrakar_render::held_applied`), drawn shown, or `None`.
+    fn psd_applied_atop(&self, id: NodeId) -> Result<Option<Vec<u8>>, EngineError> {
+        let mut scratch = self.doc.clone();
+        scratch.apply(Command::SetVisible { id, visible: true })?;
+        let size = (self.doc.meta.width, self.doc.meta.height);
+        Ok(chitrakar_render::held_applied(&scratch, id, size)?.map(|s| s.to_srgb8()))
     }
 
     /// Whether a layer rewrites what is under it rather than drawing
@@ -30146,6 +30169,59 @@ mod tests {
             "the merged picture is clipped"
         );
         assert!(near_page(&page(&s5), &before), "and the page is as it was");
+
+        // And under a soft base — half faded, its edge antialiased — on a
+        // clear page: each is laid atop the base, and (B over A) atop D
+        // is B atop (A atop D), so merged they are the page they were,
+        // where they overlap too, and only as opaque as the base.
+        let mut s6 = Session::new(160, 120, chitrakar_color::ColorMode::Rgb);
+        let mut soft = shape(
+            "soft base",
+            VectorShape::Ellipse { rx: 40.0, ry: 30.0 },
+            40.0,
+            30.0,
+            srgb(0.1, 0.1, 0.1),
+        );
+        soft.opacity = 0.5;
+        add(&mut s6, soft);
+        let mut both = Vec::new();
+        for (x, c) in [
+            (30.0, srgb(0.9, 0.9, 0.1)),
+            (
+                55.0,
+                AuthoredColor::Srgb {
+                    r: 0.9,
+                    g: 0.1,
+                    b: 0.1,
+                    a: 0.6,
+                },
+            ),
+        ] {
+            let mut n = shape("over", rect(70.0, 50.0), x, 30.0, c);
+            n.clipped = true;
+            both.push(add(&mut s6, n));
+        }
+        let before = page(&s6);
+        assert!(
+            (before.get(80, 60).a - 0.5).abs() < 1e-4,
+            "the run is as opaque as its base: {:?}",
+            before.get(80, 60)
+        );
+        s6.merge_layers(&both).unwrap();
+        let after = page(&s6);
+        let worst = before
+            .pixels
+            .iter()
+            .zip(&after.pixels)
+            .map(|(p, q)| {
+                (p.r - q.r)
+                    .abs()
+                    .max((p.g - q.g).abs())
+                    .max((p.b - q.b).abs())
+                    .max((p.a - q.a).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(worst < 0.01, "merged under a soft base, worst {worst}");
 
         // A group holding an adjustment has a box of what it draws, and
         // merges into a picture of it.

@@ -187,7 +187,17 @@ fn write_children(
     // at the same mark each time.
     let start = out.len();
     let pad = "  ".repeat(depth);
-    for &child in doc.children_of(group)? {
+    let children = doc.children_of(group)?;
+    let mut i = 0;
+    while i < children.len() {
+        let child = children[i];
+        i += 1;
+        if write_run(doc, children, i - 1, out, depth, defs, space, cut)? {
+            while i < children.len() && doc.node(children[i])?.clipped {
+                i += 1;
+            }
+            continue;
+        }
         if let Some(sigma) = softening(doc, child) {
             let name = fresh_def_id(defs, &format!("soft{}", child.0));
             // Where the filter is allowed to write. SVG's default is a
@@ -235,6 +245,100 @@ fn write_children(
         write_node(doc, child, out, depth, defs, true, cut, space)?;
     }
     Ok(())
+}
+
+/// A layer and the layers held to it, written as the page draws them
+/// where SVG's own way of holding one differs (`held_as_a_group`): the
+/// page lays each held layer *atop* the layer under it, keeping that
+/// layer's alpha, and brings the run down in that layer's blend. SVG
+/// holds a layer by a mask made of the alpha of the one under it, laid
+/// over it, which is atop only where that alpha is whole. Where it is
+/// partial anywhere — a faded base, a feathered mask, a soft brush, or
+/// only the antialiased edge of a shape or a letter — the base showed
+/// through what is held to it, a rim round every letter a photograph was
+/// clipped into, so the run goes as a picture of itself (`run_pixels`):
+/// SVG has no atop a reader of ours would bring back (a filter could say
+/// it, and the importer leaves filters it does not know out). A run in a
+/// blend with a whole cut is an isolated group in that blend, the base
+/// drawn plainly in it. `false`, writing nothing, for a layer that is no
+/// such run, or one SVG holds as the page does.
+#[allow(clippy::too_many_arguments)]
+fn write_run(
+    doc: &Document,
+    children: &[NodeId],
+    at: usize,
+    out: &mut String,
+    depth: usize,
+    defs: &mut String,
+    space: Transform,
+    cut: &str,
+) -> Result<bool, DocError> {
+    let base = children[at];
+    let mut end = at + 1;
+    while end < children.len() && doc.node(children[end])?.clipped {
+        end += 1;
+    }
+    let node = doc.node(base)?;
+    if end == at + 1
+        || node.clipped && at > 0
+        || !chitrakar_render::held_as_a_group(doc, base, &children[at + 1..end], space)?
+    {
+        return Ok(false);
+    }
+    let pad = "  ".repeat(depth);
+    let size = (doc.meta.width, doc.meta.height);
+    let partly = chitrakar_render::clip_coverage_at(doc, base, space, size)?
+        .iter()
+        .any(|c| (1e-3..=1.0 - 1e-3).contains(c));
+    if partly {
+        let Some((laid, blend)) = chitrakar_render::run_pixels(doc, base, space)? else {
+            return Ok(false);
+        };
+        let Ok(png) = crate::encode_png(laid.width, laid.height, &laid.rgba8) else {
+            return Ok(false);
+        };
+        let blend = match blend {
+            BlendMode::Normal => String::new(),
+            other => format!(r#" style="mix-blend-mode:{}""#, css_blend(other)),
+        };
+        let [x, y] = laid.origin;
+        let (w, h) = (laid.width, laid.height);
+        let image = format!(
+            r#"<image x="{x}" y="{y}" width="{w}" height="{h}"{} href="data:image/png;base64,{}"/>"#,
+            layer_id(base, &node.name),
+            base64(&png)
+        );
+        if cut.is_empty() {
+            let _ = writeln!(out, "{pad}<g{blend}>\n{pad}  {image}\n{pad}</g>");
+        } else {
+            let _ = writeln!(out, "{pad}<g{cut}{blend}>\n{pad}  {image}\n{pad}</g>");
+        }
+        return Ok(true);
+    }
+    let blend = chitrakar_render::run_blend(doc, base)?;
+    if blend == BlendMode::Normal {
+        return Ok(false);
+    }
+    let _ = writeln!(
+        out,
+        r#"{pad}<g{cut} style="isolation:isolate;mix-blend-mode:{}">"#,
+        css_blend(blend)
+    );
+    UNBLENDED.with(|u| u.borrow_mut().push(base));
+    let written = write_node(doc, base, out, depth + 1, defs, true, "", space);
+    UNBLENDED.with(|u| u.borrow_mut().pop());
+    written?;
+    for &held in &children[at + 1..end] {
+        write_node(doc, held, out, depth + 1, defs, true, "", space)?;
+    }
+    let _ = writeln!(out, "{pad}</g>");
+    Ok(true)
+}
+
+thread_local! {
+    /// The layers being written as the base of a run in a blend of its
+    /// own (`write_run`), whose blend is the run's group's instead.
+    static UNBLENDED: std::cell::RefCell<Vec<NodeId>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The box the siblings before `filter` occupy in the space they are
@@ -348,6 +452,18 @@ fn write_node(
             } else {
                 node
             };
+        // The base of a run in a blend of its own is drawn plainly in the
+        // run's group, which takes the blend (`write_run`).
+        let flat = UNBLENDED.with(|u| u.borrow().last() == Some(&child));
+        let unblended;
+        let node = if flat {
+            let mut n = node.clone();
+            n.blend = BlendMode::Normal;
+            unblended = n;
+            &unblended
+        } else {
+            node
+        };
         let pad = "  ".repeat(depth);
         // A layer's effects travel as a filter on a wrapper outside all
         // of its own: outside its transform, since an offset is written in
@@ -401,6 +517,7 @@ fn write_node(
         // takes the layer's own. Unwrapped, the copy's `<use>` is not
         // isolated and the blend inside meets the page already.
         let brought_down = if node.blend == BlendMode::Normal
+            && !flat
             && wrapped
             && chitrakar_render::copies_a_blend(doc, child)
         {
@@ -4497,6 +4614,82 @@ mod tests {
             head.contains(r#"width="80""#) && head.contains(r#"height="60""#),
             "over the box of what it is clipped to: {head}"
         );
+    }
+
+    /// A layer held to one faded to half is laid atop it, as on the page:
+    /// the run keeps the base's half alpha and is the held layer's own
+    /// colour. Held by a mask of the base laid over it, as SVG holds one,
+    /// a black base at half showed through an opaque yellow, and the run
+    /// was three quarters opaque and a darkened yellow.
+    #[test]
+    fn a_layer_held_to_a_half_faded_base_is_laid_atop_it_in_svg() {
+        let mut doc = Document::new(40, 30, ColorMode::Rgb);
+        let base = filled(&mut doc, "base", 30.0, 20.0);
+        let over = filled(&mut doc, "over", 40.0, 30.0);
+        doc.apply(Command::SetTransform {
+            id: base,
+            transform: Transform::translation(5.0, 5.0),
+        })
+        .unwrap();
+        doc.apply(Command::SetOpacity {
+            id: base,
+            opacity: 0.5,
+        })
+        .unwrap();
+        for (id, c) in [
+            (
+                base,
+                AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            ),
+            (
+                over,
+                AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            ),
+        ] {
+            let mut kind = doc.node(id).unwrap().kind.clone();
+            if let NodeKind::Vector { fill, .. } = &mut kind {
+                *fill = Some(c);
+            }
+            doc.apply(Command::SetKind {
+                id,
+                kind: Box::new(kind),
+            })
+            .unwrap();
+        }
+        doc.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        let ours = chitrakar_render::render(&doc)
+            .unwrap()
+            .get(20, 15)
+            .to_srgb8();
+        assert_eq!(ours, [255, 255, 0, 128], "the page lays it atop");
+        let theirs = resvg_pixels(&doc);
+        let k = (15 * 40 + 20) * 4;
+        // A reader's pixels are premultiplied: yellow at half is 128, 128.
+        let t = &theirs[k..k + 4];
+        assert!(
+            [128u8, 128, 0, 128]
+                .iter()
+                .zip(t)
+                .all(|(a, b)| a.abs_diff(*b) <= 2),
+            "a reader too: {t:?}"
+        );
+        // Outside the base, nothing.
+        let k = (2 * 40 + 2) * 4;
+        assert_eq!(theirs[k + 3], 0);
     }
 
     /// A mask travels as a picture of what it lets through, on a wrapper

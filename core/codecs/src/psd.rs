@@ -1013,8 +1013,27 @@ fn read_layers(
                 && records.get(i + 1).is_some_and(|r| r.clipped)
         })
         .collect();
-    for (((rec, px), group_mask), base) in
-        records.into_iter().zip(pixels).zip(group_masks).zip(bases)
+    // Whether a base's own mode, or the mode of something clipped to it,
+    // would meet what is under the base — which is what Photoshop does
+    // with a clipping group it is told not to blend as one (`clbl` off),
+    // and what the page never does: it draws every run as one group,
+    // Photoshop's default.
+    let blended_alone: Vec<bool> = (0..records.len())
+        .map(|i| {
+            let moded = |r: &Record| !matches!(&r.blend_key, b"norm" | b"pass");
+            moded(&records[i])
+                || records[i + 1..]
+                    .iter()
+                    .take_while(|r| r.clipped)
+                    .any(|r| moded(r) || r.adjustment)
+        })
+        .collect();
+    for ((((rec, px), group_mask), base), blended_alone) in records
+        .into_iter()
+        .zip(pixels)
+        .zip(group_masks)
+        .zip(bases)
+        .zip(blended_alone)
     {
         // What Photoshop does with a clipping group that this does not:
         // said, rather than drawn differently without a word.
@@ -1024,13 +1043,9 @@ fn read_layers(
                 rec.name
             ));
         }
-        if base
-            && rec.clips_as_group
-            && !matches!(&rec.blend_key, b"norm" | b"pass")
-            && matches!(rec.section, Section::Pixels)
-        {
+        if base && !rec.clips_as_group && blended_alone {
             lost.push(format!(
-                "how what is clipped to \"{}\" blends: Photoshop blends it as one in that layer's mode, and here each keeps its own",
+                "how what is clipped to \"{}\" blends: Photoshop blends each with what is under that layer, and here they blend as one with it",
                 rec.name
             ));
         }
@@ -2166,9 +2181,10 @@ mod tests {
 
     /// What Photoshop does with a clipping group and this does not is
     /// said: a base's Fill below 100%, taken as its opacity, and a base
-    /// with a mode of its own whose clipped layers Photoshop blends as one
-    /// in it. A file that says to blend them alone (`clbl` off) is drawn
-    /// here as Photoshop draws it, and says nothing.
+    /// whose clipped layers the file says to blend alone (`clbl` off),
+    /// each with what is under the base, where the page draws every run as
+    /// one group. Photoshop's default, blending them as one in the base's
+    /// mode, is drawn here as Photoshop draws it, and says nothing.
     #[test]
     fn a_clipping_groups_fill_and_blending_are_said() {
         let file = |fill: Option<u8>, clbl: Option<u8>| {
@@ -2186,13 +2202,13 @@ mod tests {
                 .unwrap()
                 .lost
         };
-        let both = file(Some(0), None);
+        let both = file(Some(0), Some(0));
         assert!(
             both.iter().any(|n| n.contains("Fill of \"Base\"")),
             "{both:?}"
         );
         assert!(
-            both.iter().any(|n| n.contains("blends it as one")),
+            both.iter().any(|n| n.contains("they blend as one with it")),
             "{both:?}"
         );
         // A layer clipped in a chain is no base: nothing is said of it.
@@ -2214,8 +2230,10 @@ mod tests {
         .unwrap()
         .lost;
         assert!(!chain.iter().any(|n| n.contains("\"Mid\"")), "{chain:?}");
-        let alone = file(None, Some(0));
-        assert!(alone.is_empty(), "{alone:?}");
+        for clbl in [None, Some(1)] {
+            let grouped = file(None, clbl);
+            assert!(grouped.is_empty(), "{clbl:?}: {grouped:?}");
+        }
     }
 
     #[test]

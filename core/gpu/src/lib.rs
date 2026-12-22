@@ -2935,6 +2935,10 @@ struct Scene {
     /// The largest texture and buffer the device drawing this has.
     max_texture: u32,
     max_buffer: u64,
+    /// Whether the cut a base gives what is held to it is whole — all of
+    /// each pixel or none of it — in a space, asked once a base
+    /// (`whole_cut`).
+    whole_cuts: Vec<(NodeId, Transform, bool)>,
 }
 
 /// A texture ready to upload: its size, how many channels each texel
@@ -2974,6 +2978,7 @@ impl Default for Scene {
             size: [0.0; 2],
             max_texture: MAX_TEXTURE,
             max_buffer: wgpu::Limits::downlevel_defaults().max_buffer_size,
+            whole_cuts: Vec::new(),
         }
     }
 }
@@ -2992,6 +2997,25 @@ impl Scene {
         } else {
             self.page
         }
+    }
+
+    /// Whether what `base` holds is cut by all of each pixel or none of
+    /// it, drawn in `parent` on this surface: the page's own cut
+    /// (`clip_coverage_at`), read once a base and a space. Within a
+    /// ten-thousandth of either end counts, which is as near as the two
+    /// renderers come anyway.
+    fn whole_cut(&mut self, doc: &Document, base: NodeId, parent: Transform) -> Option<bool> {
+        if let Some(&(_, _, whole)) = self
+            .whole_cuts
+            .iter()
+            .find(|(b, t, _)| *b == base && *t == parent)
+        {
+            return Some(whole);
+        }
+        let cut = chitrakar_render::clip_coverage_at(doc, base, parent, self.surface).ok()?;
+        let whole = cut.iter().all(|&c| !(1e-4..=1.0 - 1e-4).contains(&c));
+        self.whole_cuts.push((base, parent, whole));
+        Some(whole)
     }
 
     /// Take a run of vertices as the range it occupies.
@@ -3604,6 +3628,26 @@ fn gathered(
         // held to a frame casting a shadow is the reference's
         // picture (`a_layer_held_to_a_base_with_a_shadow_is_held_
         // to_the_base`) and so are the random pages that hold one.
+        //
+        // What it does go back for is the run. The reference draws the
+        // base and what is held to it as one group, each held layer laid
+        // *atop* the base on a surface of their own and the surface
+        // brought down in the base's blend and at its opacity
+        // (`held_as_a_group`); here a held layer goes straight onto the
+        // page, cut by the base's alpha. The two are one picture where
+        // the cut is whole and the base in Normal and the held layer
+        // reads each pixel alone (`held_alike_where_whole`). Where the
+        // cut is partial — a faded base, a feathered mask, an
+        // antialiased edge — straight lets the base show through the
+        // held layer by what it lacks, and the page goes back.
+        if let Some(b) = base {
+            if chitrakar_render::held_as_a_group(doc, b, &[child], parent).ok()?
+                && !(chitrakar_render::held_alike_where_whole(doc, b, child, parent).ok()?
+                    && out.whole_cut(doc, b, parent)?)
+            {
+                return none!();
+            }
+        }
         base
     } else {
         None
@@ -8659,6 +8703,55 @@ mod tests {
         })
     }
 
+    /// The page with what is held hidden where this backend hands a run
+    /// back: the reference lays what is held atop its base on a surface
+    /// of the run's own (`held_as_a_group`), and straight onto the page
+    /// that is one picture only where the base's cut is whole and the run
+    /// alike there (`held_alike_where_whole`, `Scene::whole_cut`). For the
+    /// tests whose subject is something else on a page that holds such a
+    /// run. Hidden rather than let go of the base: a held adjustment let
+    /// go of works on the whole page under it, which is another page.
+    fn hide_what_is_held_atop(doc: &Document) -> Document {
+        let mut out = doc.clone();
+        let size = (doc.meta.width, doc.meta.height);
+        let mut parents: Vec<NodeId> = doc.nodes().map(|(i, _)| *i).collect();
+        parents.sort_by_key(|i| i.0);
+        for parent in parents {
+            let Ok(kids) = doc.children_of(parent) else {
+                continue;
+            };
+            let mut at = 0;
+            while at < kids.len() {
+                let base = kids[at];
+                let mut end = at + 1;
+                while end < kids.len() && doc.node(kids[end]).is_ok_and(|n| n.clipped) {
+                    end += 1;
+                }
+                let held = &kids[at + 1..end];
+                at = end;
+                if held.is_empty() {
+                    continue;
+                }
+                let space = chitrakar_render::ancestor_space(doc, base);
+                if !chitrakar_render::held_as_a_group(doc, base, held, space).unwrap_or(false) {
+                    continue;
+                }
+                let whole = chitrakar_render::clip_coverage_at(doc, base, space, size)
+                    .is_ok_and(|cut| cut.iter().all(|&c| !(1e-4..=1.0 - 1e-4).contains(&c)));
+                let alike = held.iter().all(|&h| {
+                    chitrakar_render::held_alike_where_whole(doc, base, h, space).unwrap_or(false)
+                });
+                if !(whole && alike) {
+                    for &id in held {
+                        out.apply(Command::SetVisible { id, visible: false })
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn difference(a: &Surface, b: &Surface) -> (f64, f64) {
         assert_eq!((a.width, a.height), (b.width, b.height));
         let (mut total, mut worst) = (0.0f64, 0.0f64);
@@ -8703,7 +8796,9 @@ mod tests {
         let mut f = chitrakar_doc::fixture::everything();
         // As the audit below: what this backend hands a page back for is
         // taken off first, so that what is left is a page it draws. No
-        // whole layer is on that list any more — only the effects below.
+        // whole layer is on that list any more — only the effects below,
+        // and a hold the reference lays atop a soft base.
+        f.doc = hide_what_is_held_atop(&f.doc);
         let mut hung: Vec<(NodeId, Vec<chitrakar_doc::Effect>)> = f
             .doc
             .nodes()
@@ -8867,6 +8962,12 @@ mod tests {
         // The commands that put effects *on* things are still asked too,
         // each against a copy of the document and declined by name,
         // which is the audit working rather than the audit blind.
+        //
+        // And a layer held to one whose cut is partial — a soft base, an
+        // antialiased edge — is hidden: the reference lays it atop
+        // its base on a surface of the run's own, which this backend does
+        // not draw (`hide_what_is_held_atop`).
+        f.doc = hide_what_is_held_atop(&f.doc);
         let mut hung: Vec<(NodeId, Vec<chitrakar_doc::Effect>)> = f
             .doc
             .nodes()
@@ -9870,14 +9971,14 @@ mod tests {
     }
 
     /// A frame holding what works on the page and held to the layer under
-    /// it is drawn on a surface of its own, as the reference draws every
-    /// held frame — blended or wearing an effect, what it holds works on
-    /// that surface — and cut to the layer it is held to.
+    /// it goes back. The reference draws the run — the layer under it and
+    /// what is held to it — on a surface of its own (`held_as_a_group`),
+    /// and what the frame holds works on that surface, the layer under it
+    /// alone, rather than on the page this backend would give it. It was
+    /// drawn here, blended or wearing an effect, while the reference held
+    /// a frame over the page.
     #[test]
-    fn a_held_frame_working_on_the_page_is_drawn_on_a_surface_of_its_own() {
-        let Some(gpu) = gpu_or_skip() else {
-            return;
-        };
+    fn a_held_frame_working_on_the_page_goes_back() {
         let rect = |w: f32, h: f32| VectorShape::Rect {
             width: w,
             height: h,
@@ -9941,19 +10042,8 @@ mod tests {
                 .unwrap();
             }
             assert!(
-                GpuRenderer::can_render(&doc),
-                "a held {what} frame is drawn"
-            );
-            let (mine, theirs) = (
-                gpu.render(&doc).unwrap(),
-                chitrakar_render::render(&doc).unwrap(),
-            );
-            let (mean, worst) = difference(&mine, &theirs);
-            let (_, in_worst, over, at) = interiors(&mine, &theirs);
-            assert!(
-                mean < 0.003 && over == 0,
-                "a held {what} frame: mean {mean:.5}, worst {worst:.3}, {over} interior points \
-                 off, the worst by {in_worst:.3} at {at:?}"
+                !GpuRenderer::can_render(&doc),
+                "a held {what} frame goes back"
             );
         }
     }
@@ -10558,10 +10648,11 @@ mod tests {
     }
 
     /// A held copy of a blended layer wearing effects is drawn as the
-    /// reference draws it: where it stands, the copied blend meeting the
-    /// page and its effects with it, and the whole mixed back by what
-    /// holds the copy — the layer it is held to, its mask, its fade — as
-    /// the same copy faded or masked and not held is.
+    /// reference draws it: where it stands, the copied blend meeting what
+    /// is under it — the layer it is held to, which over a whole cut is
+    /// the page there — and its effects with it, and the whole mixed back
+    /// by what holds the copy — the layer it is held to, its mask, its
+    /// fade — as the same copy faded or masked and not held is.
     #[test]
     fn a_held_copy_of_a_blended_layer_with_effects_is_mixed_back() {
         let Some(gpu) = gpu_or_skip() else {
@@ -10622,13 +10713,12 @@ mod tests {
             shape.blend = BlendMode::Multiply;
             shape.effects = vec![effect];
             let shape = add(&mut doc, shape, Transform::translation(4.0, 4.0));
+            // On whole pixels: over an antialiased edge the reference lays
+            // the copy atop the base (`held_as_a_group`), and the page goes
+            // back.
             add(
                 &mut doc,
-                filled(
-                    "base",
-                    VectorShape::Ellipse { rx: 13.0, ry: 9.0 },
-                    ink(0.3, 0.8, 0.4),
-                ),
+                filled("base", rect(26.0, 18.0), ink(0.3, 0.8, 0.4)),
                 Transform::translation(34.0, 20.0),
             );
             let mut copy = Node::instance("copy", shape);
@@ -10726,7 +10816,7 @@ mod tests {
         };
         let mut doc = Document::new(60, 40, ColorMode::Rgb);
         let round = VectorShape::Ellipse { rx: 14.0, ry: 10.0 };
-        add(
+        let base = add(
             &mut doc,
             filled("base", round.clone(), RED),
             // An ellipse's own box starts at its origin, so this one
@@ -10747,6 +10837,27 @@ mod tests {
             doc.apply(Command::SetClipped { id, clipped: true })
                 .unwrap();
         }
+        // Over the ellipse's antialiased edge the reference lays the bands
+        // atop it, keeping its alpha (`held_as_a_group`), where this would
+        // lay them over it cut by that alpha: the page goes back.
+        assert!(
+            !GpuRenderer::can_render(&doc),
+            "held to an antialiased edge, it goes back"
+        );
+        // Over a base on whole pixels the two are one picture.
+        let mut kind = doc.node(base).unwrap().kind.clone();
+        if let NodeKind::Vector { shape, .. } = &mut kind {
+            *shape = VectorShape::Rect {
+                width: 28.0,
+                height: 20.0,
+                radius: 0.0,
+            };
+        }
+        doc.apply(Command::SetKind {
+            id: base,
+            kind: Box::new(kind),
+        })
+        .unwrap();
         assert!(GpuRenderer::can_render(&doc), "a run of held layers");
         let (mean, worst) = difference(
             &gpu.render(&doc).unwrap(),
@@ -10856,8 +10967,18 @@ mod tests {
             })
             .unwrap();
         let pair = inner.children_of(root).unwrap()[0];
+        // The base on whole pixels: held to an antialiased edge, the
+        // page goes back (`held_as_a_group`).
         for (i, (name, shape, at)) in [
-            ("base", round.clone(), 4.0),
+            (
+                "base",
+                VectorShape::Rect {
+                    width: 20.0,
+                    height: 16.0,
+                    radius: 0.0,
+                },
+                4.0,
+            ),
             (
                 "held",
                 VectorShape::Rect {
@@ -10944,9 +11065,19 @@ mod tests {
                 ),
                 Transform::default(),
             );
+            // On whole pixels, as what is held to an antialiased edge goes
+            // back (`held_as_a_group`).
             add(
                 &mut apart,
-                filled("base", VectorShape::Ellipse { rx: 10.0, ry: 8.0 }, RED),
+                filled(
+                    "base",
+                    VectorShape::Rect {
+                        width: 20.0,
+                        height: 16.0,
+                        radius: 0.0,
+                    },
+                    RED,
+                ),
                 Transform::translation(4.0, 4.0),
             );
             let one_held = add(
@@ -13185,19 +13316,20 @@ mod tests {
         assert!(mean < 0.002, "mean {mean:.5}, worst {worst:.3}");
     }
 
-    /// A layer wearing an effect held to a brush layer is drawn, the way
-    /// the reference draws it.
+    /// A layer held to a brush layer goes back, bare or wearing an effect.
     ///
     /// Where the cut a held layer is given is soft, the two renderers
     /// once compounded it with the effect differently, and a brushed
     /// base is soft all the way round: a rectangle with a shadow held to
     /// one drifted by twice the level the pages nobody wrote are held
     /// to, and went back. Since the reference cuts by the base's alpha
-    /// the two agree — interiors exact, and the worst pixel no worse
-    /// than the bare held layer's own soft edge — for a shadow, an
-    /// outline and an inner shadow alike.
+    /// the two agreed, and it was drawn. Now the reference lays what is
+    /// held atop its base (`held_as_a_group`), keeping the base's alpha,
+    /// which over a cut soft all the way round is not the held layer laid
+    /// over the base cut by its alpha, as this backend lays it: the page
+    /// goes back, for a shadow, an outline and an inner shadow alike.
     #[test]
-    fn an_effect_held_to_a_brush_layer_is_drawn() {
+    fn a_layer_held_to_a_brush_layer_goes_back() {
         let mut doc = Document::new(40, 30, ColorMode::Rgb);
         let mut brush = Node::paint("brushed");
         if let NodeKind::Paint { strokes } = &mut brush.kind {
@@ -13231,14 +13363,7 @@ mod tests {
             clipped: true,
         })
         .unwrap();
-        assert!(GpuRenderer::can_render(&doc), "bare, it is drawn");
-        let Some(gpu) = gpu_or_skip() else {
-            return;
-        };
-        let (_, bare_worst) = difference(
-            &gpu.render(&doc).unwrap(),
-            &chitrakar_render::render(&doc).unwrap(),
-        );
+        assert!(!GpuRenderer::can_render(&doc), "bare, it goes back");
         use chitrakar_doc::Effect as E;
         for (what, effects) in [
             (
@@ -13274,15 +13399,9 @@ mod tests {
         ] {
             doc.apply(Command::SetEffects { id: held, effects })
                 .unwrap();
-            assert!(GpuRenderer::can_render(&doc), "wearing {what}, it is drawn");
-            let mine = gpu.render(&doc).unwrap();
-            let reference = chitrakar_render::render(&doc).unwrap();
-            let (mean, worst) = difference(&mine, &reference);
-            let (in_mean, in_worst, over, spot) = interiors(&mine, &reference);
             assert!(
-                mean < 0.004 && worst < bare_worst + 0.05 && over == 0 && in_mean < 0.002,
-                "wearing {what}: mean {mean:.5} (worst {worst:.3}, bare {bare_worst:.3}), \
-                 interiors {in_mean:.5} (worst {in_worst:.3} at {spot:?}, {over} over)"
+                !GpuRenderer::can_render(&doc),
+                "wearing {what}, it goes back"
             );
         }
     }
@@ -14802,7 +14921,8 @@ mod tests {
             /// Inside a group that is masked and wears a shadow, whose
             /// mask is folded into everything drawn inside it.
             worn: bool,
-            /// Held to an ellipse under it.
+            /// Held to a rectangle under it, on whole pixels: held to an
+            /// antialiased edge the page goes back (`held_as_a_group`).
             held: bool,
         }
         let page = |c: &Case| {
@@ -14882,7 +15002,11 @@ mod tests {
                 let index = doc.children_of(holder).unwrap().len();
                 let mut base = filled(
                     "base",
-                    VectorShape::Ellipse { rx: 12.0, ry: 10.0 },
+                    VectorShape::Rect {
+                        width: 24.0,
+                        height: 20.0,
+                        radius: 0.0,
+                    },
                     rgb(0.2, 0.3, 0.9),
                 );
                 base.transform = Transform::translation(20.0, 12.0);
@@ -15039,7 +15163,7 @@ mod tests {
                 },
             ),
             (
-                "held to an ellipse",
+                "held to a rectangle",
                 Case {
                     held: true,
                     ..plain(vec![blur(2.5)])
@@ -17415,12 +17539,19 @@ mod tests {
         .unwrap();
         // The one it is held to has to be a plain drawn layer — the run
         // is held to an alpha read off the layer alone, which is only a
-        // plain question when nothing was done to it on the way down.
+        // plain question when nothing was done to it on the way down —
+        // and its edges on whole pixels of the surface: over an edge
+        // inside a pixel the reference lays what is held atop it
+        // (`held_as_a_group`), and the page goes back.
         add(
             &mut doc,
             filled(
                 "the one it is held to",
-                VectorShape::Ellipse { rx: 8.0, ry: 8.0 },
+                VectorShape::Rect {
+                    width: 16.0,
+                    height: 16.0,
+                    radius: 0.0,
+                },
                 AuthoredColor::Srgb {
                     r: 0.2,
                     g: 0.3,
@@ -17559,6 +17690,24 @@ mod tests {
                 (70, 50),
             ),
         ] {
+            // At a scale nothing lands on whole pixels at, the edge of what
+            // the layer is held to does not either, and that goes back: the
+            // rest is asked with the layer let go of it.
+            let doc = if name == "panned, at an awkward scale" {
+                assert!(
+                    !GpuRenderer::can_render_view(&doc, view, size),
+                    "{name}, held over an edge inside pixels, goes back"
+                );
+                let mut free = doc.clone();
+                free.apply(Command::SetClipped {
+                    id: held,
+                    clipped: false,
+                })
+                .unwrap();
+                free
+            } else {
+                doc.clone()
+            };
             assert!(
                 GpuRenderer::can_render_view(&doc, view, size),
                 "{name} is drawn rather than handed back"
@@ -18430,14 +18579,42 @@ mod tests {
         // The ellipse moved under the frame, so that the frame straddles
         // its edge: an ellipse's box starts at its origin, and where the
         // page puts it the two barely meet.
+        // A rectangle on whole pixels: over an antialiased edge — the
+        // ellipse, or this at an awkward zoom — the reference lays the
+        // frame atop what it is held to (`held_as_a_group`) and the page
+        // goes back.
         let mut held = page(None, BlendMode::Normal, true);
         let under = held.children_of(held.root()).unwrap()[0];
+        assert!(
+            !GpuRenderer::can_render(&held),
+            "held to an ellipse, it goes back"
+        );
+        let mut kind = held.node(under).unwrap().kind.clone();
+        if let NodeKind::Vector { shape, .. } = &mut kind {
+            *shape = VectorShape::Rect {
+                width: 40.0,
+                height: 30.0,
+                radius: 0.0,
+            };
+        }
+        held.apply(Command::SetKind {
+            id: under,
+            kind: Box::new(kind),
+        })
+        .unwrap();
         held.apply(Command::SetTransform {
             id: under,
             transform: Transform::translation(20.0, 10.0),
         })
         .unwrap();
         for (name, view, size) in views {
+            if view != Transform::default() {
+                assert!(
+                    !GpuRenderer::can_render_view(&held, view, size),
+                    "a held frame at {name} goes back"
+                );
+                continue;
+            }
             assert!(
                 GpuRenderer::can_render_view(&held, view, size),
                 "a held frame at {name} is drawn"
@@ -18453,11 +18630,11 @@ mod tests {
             );
         }
         let drawn = gpu.render(&held).unwrap();
-        assert!(drawn.get(12, 9).a < 0.01, "cut away outside the ellipse");
+        assert!(drawn.get(12, 9).a < 0.01, "cut away outside the rectangle");
         let ground = drawn.get(40, 25);
         assert!(
             ground.a > 0.99 && ground.r > 0.8 && ground.g > 0.8,
-            "the frame's ground inside it, over the ellipse ({ground:?})"
+            "the frame's ground inside it, over the rectangle ({ground:?})"
         );
     }
 
@@ -19847,8 +20024,12 @@ mod tests {
             // under it. Handing the page back for an effect that changes
             // nothing was a page declined for no reason.
             [true, true, true, true, true, true], // adjustment
-            [true, true, true, true, true, true], // filter
-            [true, true, true, true, true, true], // copy
+            // A filter held to the layer under it reads, in the
+            // reference, the run's own surface — the base and what is
+            // held to it, apart from the page (`held_as_a_group`) — and
+            // here the page, so it goes back.
+            [true, true, true, true, false, true], // filter
+            [true, true, true, true, true, true],  // copy
         ];
         let mut wrong = Vec::new();
         for (k, kind) in KINDS.iter().enumerate() {
@@ -20034,12 +20215,16 @@ mod tests {
             height: 18.0,
             radius: 0.0,
         };
+        // Drawn where the base's cut is whole. Type and a brush stroke
+        // are antialiased, and over their edges the reference lays what is
+        // held atop the base (`held_as_a_group`) where this would lay it
+        // over, cut by the base's alpha: those go back.
         for (kind, paints) in [
             ("vector", true),
             ("raster", true),
-            ("text", true),
+            ("text", false),
             ("group", true),
-            ("paint", true),
+            ("paint", false),
             ("copy", true),
             ("frame", true),
             ("adjustment", true),
@@ -20916,22 +21101,19 @@ mod tests {
         );
     }
 
-    /// A layer held to one that stands at an angle, wearing an effect,
-    /// is drawn the way the reference renderer draws it.
+    /// A layer held to one that stands at an angle goes back, wearing an
+    /// effect or not, and the reference cuts the effect by the base.
     ///
-    /// It used to go back, over what looked like a disagreement about
-    /// what a clip means: the reference renderer's outline traced the
-    /// diagonal cut two pixels wide where this backend's faded out in one.
-    /// It was not a meaning. The reference renderer cut the effect to the
-    /// *rectangle* the base was drawn in, and a turned base's rectangle is
-    /// bigger than the base — so the outline grown from the cut showed
-    /// along it. Cut by the base's alpha on both sides, the outline along
-    /// the cut is the cut's own antialiased edge, and the two agree.
+    /// It was drawn here once the two agreed about what a clip means: the
+    /// reference renderer had cut the effect to the *rectangle* the base
+    /// was drawn in, and a turned base's rectangle is bigger than the
+    /// base — so the outline grown from the cut showed along it. Cut by
+    /// the base's alpha on both sides, they agreed. But a turned base's
+    /// cut is antialiased all along its edges, and there the reference
+    /// lays what is held atop the base (`held_as_a_group`) where this
+    /// backend lays it over, cut by the base's alpha: the page goes back.
     #[test]
-    fn a_held_layer_wearing_an_effect_on_a_turned_base_is_drawn() {
-        let Some(gpu) = gpu_or_skip() else {
-            return;
-        };
+    fn a_held_layer_on_a_turned_base_goes_back() {
         use chitrakar_doc::{Command, Effect, Node, Transform, VectorShape};
         let rect = |name: &str, w: f32, h: f32, c: [f32; 3]| {
             let mut n = Node::vector(
@@ -21019,23 +21201,15 @@ mod tests {
             doc
         };
         assert!(
-            GpuRenderer::can_render(&page(false)),
-            "held, with no effect"
+            !GpuRenderer::can_render(&page(false)),
+            "held, with no effect, it goes back"
         );
         let doc = page(true);
         assert!(
-            GpuRenderer::can_render(&doc),
-            "held to a turned base, wearing an outline"
+            !GpuRenderer::can_render(&doc),
+            "held to a turned base, wearing an outline, it goes back"
         );
-        let mine = gpu.render(&doc).unwrap();
         let reference = chitrakar_render::render(&doc).unwrap();
-        let (mean, _) = difference(&mine, &reference);
-        assert!(mean < 0.002, "mean {mean:.5}");
-        let (in_mean, in_worst, over, at) = interiors(&mine, &reference);
-        assert!(
-            over == 0 && in_mean < 0.001,
-            "interiors {in_mean:.5}, worst {in_worst:.4} at {at:?}"
-        );
         // And the outline is not laid outside the base, past the cut,
         // where the base's rectangle used to let it: green there was the
         // rectangle, not the clip.
@@ -21251,7 +21425,7 @@ mod tests {
             );
         }
         for seed in [830, 1115, 2924, 2956, 3186, 4204] {
-            let doc = chitrakar_doc::fixture::page(seed);
+            let doc = hide_what_is_held_atop(&chitrakar_doc::fixture::page(seed));
             if lit_apart_somewhere(&doc) {
                 assert!(!GpuRenderer::can_render(&doc), "page {seed} is handed back");
                 continue;
@@ -22919,8 +23093,9 @@ mod tests {
                     .unwrap()
                 }),
             ),
-            // Held to an ellipse under it: cut to the ellipse as well as
-            // to its own edge.
+            // Held to a rectangle under it, on whole pixels: cut to the
+            // rectangle as well as to its own edge. (Held to an
+            // antialiased edge, the page goes back: `held_as_a_group`.)
             (
                 "held to the layer under it",
                 page(&|d, id| {
@@ -22928,13 +23103,21 @@ mod tests {
                     d.apply(Command::AddNode {
                         parent: root,
                         index: 1,
-                        node: filled("base", VectorShape::Ellipse { rx: 12.0, ry: 10.0 }, RED),
+                        node: filled(
+                            "base",
+                            VectorShape::Rect {
+                                width: 20.0,
+                                height: 16.0,
+                                radius: 0.0,
+                            },
+                            RED,
+                        ),
                     })
                     .unwrap();
                     let base = d.children_of(root).unwrap()[1];
                     d.apply(Command::SetTransform {
                         id: base,
-                        transform: Transform::translation(24.0, 18.0),
+                        transform: Transform::translation(28.0, 22.0),
                     })
                     .unwrap();
                     d.apply(Command::SetClipped { id, clipped: true }).unwrap();
@@ -23088,9 +23271,11 @@ mod tests {
 
         // A layer held to the one under it is drawn, since that layer's
         // own alpha is a coverage like a mask's — and that reading comes
-        // from the renderer being matched, so the base's own opacity,
-        // mask and blend are already in the number both sides read.
-        // Faded, masked or blended, the base is fine.
+        // from the renderer being matched. But the reference lays what is
+        // held *atop* the base, on a surface of the run's own brought down
+        // in the base's blend (`held_as_a_group`), and straight onto the
+        // page is that picture only where the cut is whole and the base in
+        // Normal: a base faded or blended goes back.
         let mut held = doc.clone();
         let over = add(
             &mut held,
@@ -23114,8 +23299,8 @@ mod tests {
             let what = format!("{dress:?}");
             dressed.apply(dress).unwrap();
             assert!(
-                GpuRenderer::can_render(&dressed),
-                "held to a base wearing {what}"
+                !GpuRenderer::can_render(&dressed),
+                "held to a base wearing {what} goes back"
             );
         }
         // An effect on the base used to go back: the coverage carried the

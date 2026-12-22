@@ -480,14 +480,13 @@ pub fn write_psd(
         extra.extend_from_slice(&0u32.to_be_bytes()); // no blending ranges
         extra.extend(pascal(&r.name));
         block(b"luni", &unicode_name(&r.name), &mut extra);
-        // A layer with a mode of its own blends alone, with what is
-        // clipped to it each blending in its own mode, as the page draws
-        // them: left to Photoshop's default, the whole clipping group
-        // took the base's mode, and a red clipped to a Multiply base came
-        // out nearly black.
-        if &r.blend != b"norm" && &r.blend != b"pass" {
-            block(b"clbl", &[0, 0, 0, 0], &mut extra);
-        }
+        // What is clipped to a layer blends as one group with it, said
+        // outright though it is Photoshop's default: the page draws a run
+        // as the base with each layer clipped to it laid atop it, blending
+        // with the base alone, and the whole brought down in the base's
+        // mode and at its opacity — Photoshop's "Blend clipped layers as
+        // group". So the two agree at a soft edge as well as inside one.
+        block(b"clbl", &[1, 0, 0, 0], &mut extra);
         if let Some((kind, key)) = r.section {
             let mut body = kind.to_be_bytes().to_vec();
             if kind == 1 {
@@ -687,6 +686,33 @@ mod tests {
             &[1, 2, 3, 255],
             "and the flattened picture"
         );
+    }
+
+    /// What is clipped to a layer is written to blend as one group with
+    /// it (`clbl` on, Photoshop's default), as the page draws a run: the
+    /// base with each clipped layer laid atop it, brought down in the
+    /// base's mode and at its opacity. Read back, nothing is said about
+    /// how the run blends, since that is how it is drawn here too.
+    #[test]
+    fn what_is_clipped_is_written_to_blend_as_one_group() {
+        let mut base = PsdOutLayer::trimmed("Base", 4, 4, &solid(4, 4, [128, 128, 128, 255]));
+        base.blend = BlendMode::Multiply;
+        base.opacity = 0.5;
+        let mut top = PsdOutLayer::trimmed("Top", 4, 4, &solid(4, 4, [40, 80, 220, 255]));
+        top.clipped = true;
+        let items = vec![PsdOutItem::Layer(base), PsdOutItem::Layer(top)];
+        let bytes = write_psd(4, 4, 72.0, &items, &solid(4, 4, [0, 0, 0, 255])).unwrap();
+        let said: Vec<&[u8]> = bytes
+            .windows(16)
+            .filter(|w| &w[..8] == b"8BIMclbl")
+            .map(|w| &w[8..16])
+            .collect();
+        assert_eq!(said.len(), 2, "one a layer");
+        for s in said {
+            assert_eq!(s, &[0, 0, 0, 4, 1, 0, 0, 0], "blended as one group");
+        }
+        let f = read_psd(&bytes).unwrap();
+        assert!(f.lost.is_empty(), "{:?}", f.lost);
     }
 
     /// A mask that hides everything still hides it: written with no

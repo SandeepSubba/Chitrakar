@@ -4692,6 +4692,26 @@ assert(
     (await canvasPixel(450, 200))[3] === 0,
     "and clipping is one undo step",
   );
+
+  // The clipped layer is laid atop the one under it, as Photoshop clips:
+  // with that one faded to half, the pair is half shown and wholly the
+  // clipped layer's colour. Laid over it, cut by its alpha, the faded
+  // layer showed through and the pair was three quarters opaque.
+  const whole = await canvasPixel(200, 200);
+  await page.locator(".panel ul li").nth(1).click();
+  await page.waitForTimeout(150);
+  await setSlider("Layer opacity", 0.5);
+  await page.waitForTimeout(300);
+  const half = await canvasPixel(200, 200);
+  assert(
+    Math.abs(half[3] - 128) <= 2,
+    `under a base at half, the clipped pair is half shown (${half})`,
+  );
+  // The canvas holds it unpremultiplied: the colour is the clipped one's.
+  assert(
+    [0, 1, 2].every((k) => Math.abs(half[k] - whole[k]) <= 3),
+    `and is the clipped layer's own colour (${half} against ${whole})`,
+  );
 }
 
 {

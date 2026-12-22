@@ -12045,7 +12045,8 @@ without reading anything else.*
   data of the document as it stands, not of what the comp shows;
   Delete with a panel control focused deletes the picked layer; under
   a soft or half-shown base, two clipped layers merged differ where
-  they overlap.
+  they overlap (since fixed: clipping as Photoshop clips, December
+  2026).
   **A twenty-third audit (November 2026).** Round 22's edges: a pen's
   hover still drove a palm's pan (a pan answers only the pointer that
   began it, and a pen hovering ends a finger's); a colour picture
@@ -13479,6 +13480,45 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **Clipping as Photoshop clips (December 2026)** ✅. A clipped run is
+  drawn as Photoshop draws a clipping group with "Blend clipped layers
+  as group": on a surface of its own (`draw_isolated_run` in
+  `core/render`), the base, then each clipped layer laid *atop* what is
+  there in its own blend (`lay_atop`: over the surface made opaque, then
+  multiplied back by its alpha, so a blend, an adjustment or an effect
+  on the clipped layer reads the base alone), and the surface brought
+  down once in the base's blend (`run_blend`, a copy's copied blend
+  included). The run keeps the base's alpha: a black base at half with
+  an opaque yellow clipped to it is yellow at 128 on a clear page, where
+  it was 213,213,0 at 191, and a photograph clipped into antialiased
+  type has no dark rim. (B over A) atop D is B atop (A atop D) now, so
+  two clipped layers merged are the two unmerged (engine
+  `layers_merged_into_a_picture_draw_the_page_they_drew`, block s6).
+  Which runs go this way is `held_as_a_group`, decided without reading
+  any blend (`a_blend_never_changes_what_a_page_covers`); a base that is
+  an adjustment, a filter or a clone, or a frame working where it
+  stands, holds as before. The GPU backend hands a page back
+  (`Scene::whole_cut`) for a run it would draw otherwise: anything held
+  to a base whose cut is partial anywhere, antialiased edges included,
+  or in a blend. A PDF lays a run atop in a knockout group where every
+  clipped layer is solid (opaque flat paint or type, unfaded, unmasked);
+  ghostscript does not read `/AIS`, so a translucent clipped layer is
+  held as before, inside a group in the base's blend, over a base whose
+  cut is whole but at its edges (`held_softly`), and as pixels over a
+  softer one. An SVG run whose base's cut is partial anywhere is a
+  picture of the run (`run_pixels`), since SVG has no atop its readers
+  bring back; one with a whole cut stays vector, in an isolated group in
+  the base's blend. A PSD writes `clbl` on for every layer, and one
+  read with it off is said to blend otherwise; a clipped adjustment goes
+  into a PSD as the picture it makes of its base, laid atop it
+  (`held_applied`), so Photoshop shows the run the editor does. In the
+  GPU audits, what is held over a partial cut is hidden
+  (`hide_what_is_held_atop`) rather than let go, since a held adjustment
+  let go of works on the whole page. Limits: the GPU draws
+  fewer pages with clipping on them; in a PDF, a translucent layer
+  clipped to an antialiased edge shows the base through by what that
+  edge's pixel lacks; in an SVG, clipping into type makes the run a
+  picture.
   **A hundred-and-fifteenth audit (December 2026).** Its check of round
   114: a layer wearing any effect was no longer cut to its mask, so an
   inner shadow, a bevel or an overlay made a region over what the mask
@@ -13499,7 +13539,8 @@ without reading anything else.*
   base, not atop it — under a half-shown, feathered or antialiased base
   the base's colour shows through an opaque clipped layer and the run is
   more opaque than its base, where Photoshop's clipping keeps the base's
-  alpha (and a PSD from either side differs at such edges); a clipped
+  alpha (and a PSD from either side differs at such edges; since fixed:
+  clipping as Photoshop clips, December 2026); a clipped
   layer's live Blur is the blur of what shows on the page and of the
   whole layer in a PSD; merging layers not next to each other drops what
   lay between under the merge, unsaid; a layer clipped to a masked
@@ -17003,7 +17044,8 @@ without reading anything else.*
   (from 1 to 56); three hundred layers' import notes made a bar taller
   than the window, with OK off screen on a phone (a few lines, and a
   scrollbar). Limits: a clipped run does not take its base's opacity
-  or blend; 16-bit TIFFs and PSDs with a profile are cut to eight bits
+  or blend (since fixed: clipping as Photoshop clips, December 2026);
+  16-bit TIFFs and PSDs with a profile are cut to eight bits
   before it is applied, so dark tones are posterized; a 0% fill on a
   clipping base hides what is clipped to it; a damaged alpha channel
   comes in as a box; some TIFF refusals are in the decoder's words; a

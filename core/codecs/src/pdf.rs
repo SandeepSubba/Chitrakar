@@ -250,6 +250,8 @@ pub fn export_pdf_document_marked(doc: &Document, marks: PrintMarks) -> Result<V
         xobjects: Vec::new(),
         pictures: std::collections::HashMap::new(),
         forms: Vec::new(),
+        knockout: Vec::new(),
+        softly: Default::default(),
         plain: None,
         lighting: None,
         shadings: Vec::new(),
@@ -441,6 +443,8 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         xobjects: Vec::new(),
         pictures: std::collections::HashMap::new(),
         forms: Vec::new(),
+        knockout: Vec::new(),
+        softly: Default::default(),
         plain: None,
         lighting: None,
         shadings: Vec::new(),
@@ -696,6 +700,13 @@ struct Page {
     /// stream shares are known.
     /// A soft mask's group is the third: grey, read for its luminosity.
     forms: Vec<(usize, String, bool)>,
+    /// Which of those groups knock out (`/K true`): a run of layers held
+    /// to the one under it (`draw_siblings`), where each held layer
+    /// replaces what is under it by how much of it there is.
+    knockout: Vec<usize>,
+    /// Which layers hold what is on them softly (`held_softly`), asked
+    /// once each.
+    softly: std::cell::RefCell<Vec<(NodeId, bool)>>,
     /// A layer being drawn as what a hold reads (`as_group`): its alpha as
     /// the engine takes it, before its own effects, which go down beside
     /// it on the page but are no part of what holds.
@@ -881,7 +892,8 @@ impl Page {
                 let mut whole = false;
                 for &c in run {
                     let n = self.doc.node(c)?;
-                    whole |= n.blend != BlendMode::Normal || works_on_what_is_under(&self.doc, c);
+                    whole |= landing_blend(&self.doc, c, n) != BlendMode::Normal
+                        || works_on_what_is_under(&self.doc, c);
                 }
                 if whole {
                     pending.clear();
@@ -953,7 +965,8 @@ impl Page {
                 let mut whole = false;
                 for &c in run {
                     let n = self.doc.node(c)?;
-                    whole |= n.blend != BlendMode::Normal || works_on_what_is_under(&self.doc, c);
+                    whole |= landing_blend(&self.doc, c, n) != BlendMode::Normal
+                        || works_on_what_is_under(&self.doc, c);
                 }
                 if whole {
                     last = Some(end);
@@ -2618,6 +2631,201 @@ impl Page {
     /// held to one that draws nothing — hidden, or faded to nothing —
     /// draws nothing, as on the page.
     fn draw_siblings(&mut self, kids: &[NodeId]) -> Result<(), PdfError> {
+        // A layer and what is held to it, drawn as the page draws them
+        // where it can: one group (`held_as_a_group`).
+        let mut i = 0;
+        while i < kids.len() {
+            let mut end = i + 1;
+            while end < kids.len() && self.doc.node(kids[end])?.clipped {
+                end += 1;
+            }
+            let run = &kids[i..end];
+            let space = chitrakar_render::ancestor_space(&self.doc, kids[i]);
+            if end > i + 1
+                && chitrakar_render::held_as_a_group(&self.doc, kids[i], &run[1..], space)?
+            {
+                self.draw_run(run)?;
+            } else {
+                self.draw_held(run)?;
+            }
+            i = end;
+        }
+        Ok(())
+    }
+
+    /// A run drawn as the page draws one (`held_as_a_group`): each held
+    /// layer laid *atop* the layer under it, the run keeping that layer's
+    /// alpha, and the whole brought down once in that layer's blend.
+    ///
+    /// PDF has atop, given a knockout group (`/K true`): the base in it,
+    /// and then each held layer painted under the base's alpha as a soft
+    /// mask. What is painted in a knockout group replaces what is under
+    /// it by its shape and is laid on nothing by its opacity — `(1 − s)·A
+    /// + s·αA·B` — which is `B atop A` where the held layer's shape is its
+    /// alpha: a solid fill, a stroke, type (`solid`). The spec says a
+    /// group's alpha can be made its shape (`/AIS true`), but ghostscript
+    /// does not take it so, and a held layer faded or masked or blended
+    /// replaced the base outright across its whole shape. So those are
+    /// held as they always were, inside a group of the run's own (the
+    /// base, each held layer cut by its alpha, the group in the base's
+    /// blend), which is the page's answer wherever the base is whole and
+    /// differs inside an antialiased edge's pixels; and where the base
+    /// is broadly soft, the run goes as pixels (`siblings_live`).
+    fn draw_run(&mut self, run: &[NodeId]) -> Result<(), PdfError> {
+        let base = run[0];
+        let b = self.doc.node(base)?.clone();
+        if !b.visible || b.opacity <= 0.0 {
+            return Ok(());
+        }
+        let blend = landing_blend(&self.doc, base, &b);
+        let knocks = self.knocks_out(run)?;
+        // What the base casts under it goes down beside the run, as it
+        // does beside any layer: in a knockout group a held layer
+        // reaching past the base would knock its shadow out.
+        self.effect_image(base, false, blend)?;
+        let outer = std::mem::take(&mut self.content);
+        let drawn = self.draw_run_inside(run, knocks);
+        let inner = std::mem::replace(&mut self.content, outer);
+        drawn?;
+        let obj = self.push(&[]);
+        let name = format!("Fm{}", self.forms.len());
+        self.xobjects.push((name.clone(), obj));
+        self.forms.push((obj, inner, false));
+        if knocks {
+            self.knockout.push(obj);
+        }
+        self.content.push_str("q\n");
+        if let Some(gs) = self.gstate(1.0, 1.0, blend) {
+            let _ = writeln!(self.content, "/{gs} gs");
+        }
+        let _ = writeln!(self.content, "/{name} Do\nQ");
+        Ok(())
+    }
+
+    /// What goes inside a run's group (`draw_run`), knocking out or not.
+    fn draw_run_inside(&mut self, run: &[NodeId], knocks: bool) -> Result<(), PdfError> {
+        let base = run[0];
+        // The base's blend is the group's, taken as the group lands. And
+        // the base is a group of its own inside: its parts — a fill and a
+        // stroke, letters that touch — would knock each other out.
+        let blend = self.doc.node(base)?.blend;
+        if blend != BlendMode::Normal {
+            self.doc.apply(Command::SetBlendMode {
+                id: base,
+                blend: BlendMode::Normal,
+            })?;
+        }
+        let outer = std::mem::take(&mut self.content);
+        // Lit, as `lighting` draws a layer: what it casts under it is
+        // down already (`draw_run`), what lies over it goes on with it.
+        let was = self.lighting.replace(base);
+        let drawn = self.draw_node(base);
+        self.lighting = was;
+        let inner = std::mem::replace(&mut self.content, outer);
+        if blend != BlendMode::Normal {
+            self.doc.apply(Command::SetBlendMode { id: base, blend })?;
+        }
+        drawn?;
+        let obj = self.push(&[]);
+        let name = format!("Fm{}", self.forms.len());
+        self.xobjects.push((name.clone(), obj));
+        self.forms.push((obj, inner, false));
+        let _ = writeln!(self.content, "/{name} Do");
+        let mut held_to: Option<usize> = None;
+        for &c in &run[1..] {
+            let node = self.doc.node(c)?;
+            if !node.visible || node.opacity <= 0.0 {
+                continue;
+            }
+            let g = match held_to {
+                Some(g) => g,
+                None => {
+                    let g = self.as_group(base)?;
+                    held_to = Some(g);
+                    g
+                }
+            };
+            if !knocks {
+                self.draw_node_held(c, Some(g))?;
+                continue;
+            }
+            // The held layer in a group of its own, so that its parts are
+            // one shape.
+            let outer = std::mem::take(&mut self.content);
+            let drawn = self.draw_node(c);
+            let inner = std::mem::replace(&mut self.content, outer);
+            drawn?;
+            let obj = self.push(&[]);
+            let name = format!("Fm{}", self.forms.len());
+            self.xobjects.push((name.clone(), obj));
+            self.forms.push((obj, inner, false));
+            self.content.push_str("q\n");
+            if let Some(gs) = self.gstate_masked(1.0, 1.0, BlendMode::Normal, Some((g, "Alpha"))) {
+                let _ = writeln!(self.content, "/{gs} gs");
+            }
+            let _ = writeln!(self.content, "/{name} Do\nQ");
+        }
+        Ok(())
+    }
+
+    /// Whether a run held as a group can be drawn atop in a knockout
+    /// group (`draw_run`): every held layer shown is `solid`.
+    fn knocks_out(&self, run: &[NodeId]) -> Result<bool, PdfError> {
+        for &c in &run[1..] {
+            let n = self.doc.node(c)?;
+            if n.visible && n.opacity > 0.0 && !self.solid(c)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a layer's alpha is its shape in PDF — what it covers, all
+    /// of it — so that a knockout group replaces what is under it by as
+    /// much of it as there is: a shape or type painted in opaque flat
+    /// colours, unfaded, unmasked, in no blend, with no effects.
+    fn solid(&self, id: NodeId) -> Result<bool, PdfError> {
+        let n = self.doc.node(id)?;
+        if n.opacity < 1.0
+            || n.mask.is_some()
+            || !n.effects.is_empty()
+            || landing_blend(&self.doc, id, n) != BlendMode::Normal
+        {
+            return Ok(false);
+        }
+        let opaque = |c: &chitrakar_color::AuthoredColor| c.alpha() >= 1.0;
+        Ok(match &n.kind {
+            NodeKind::Vector {
+                fill,
+                stroke,
+                gradient: None,
+                ..
+            } => {
+                fill.as_ref().is_none_or(opaque) && stroke.as_ref().is_none_or(|s| opaque(&s.color))
+            }
+            NodeKind::Text(t) => {
+                opaque(&t.fill) && t.runs.iter().all(|r| r.fill.as_ref().is_none_or(opaque))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the layer holds what is on it softly (`held_softly`), over
+    /// the page, asked once.
+    fn held_softly(&self, id: NodeId) -> Result<bool, PdfError> {
+        if let Some(&(_, soft)) = self.softly.borrow().iter().find(|(b, _)| *b == id) {
+            return Ok(soft);
+        }
+        let space = chitrakar_render::ancestor_space(&self.doc, id);
+        let size = (self.doc.meta.width, self.doc.meta.height);
+        let soft = chitrakar_render::held_softly(&self.doc, id, space, size)?;
+        self.softly.borrow_mut().push((id, soft));
+        Ok(soft)
+    }
+
+    /// A run drawn as before: the base as it is, each held layer laid
+    /// over it under the base's alpha.
+    fn draw_held(&mut self, kids: &[NodeId]) -> Result<(), PdfError> {
         let mut base: Option<NodeId> = None;
         let mut held_to: Option<usize> = None;
         for (k, &c) in kids.iter().enumerate() {
@@ -2681,6 +2889,28 @@ impl Page {
             // its own effects, which `as_group` draws.)
             if k > 0 && n.clipped && !n.effects.is_empty() {
                 return Ok(false);
+            }
+            // A run held as a group whose held layers cannot be knocked
+            // out atop its base (`draw_run`) is held as it always was,
+            // which is the page's answer only where the base is whole.
+            if k > 0 && n.clipped {
+                if let Some(b) = kids[..k]
+                    .iter()
+                    .rposition(|&b| self.doc.node(b).is_ok_and(|b| !b.clipped))
+                {
+                    let end = kids[k..]
+                        .iter()
+                        .position(|&h| self.doc.node(h).is_ok_and(|h| !h.clipped))
+                        .map_or(kids.len(), |e| k + e);
+                    let run = &kids[b..end];
+                    let space = chitrakar_render::ancestor_space(&self.doc, kids[b]);
+                    if chitrakar_render::held_as_a_group(&self.doc, kids[b], &run[1..], space)?
+                        && !self.knocks_out(run)?
+                        && self.held_softly(kids[b])?
+                    {
+                        return Ok(false);
+                    }
+                }
             }
             if works_on_what_is_under(&self.doc, c) || !self.is_live(c)? {
                 return Ok(false);
@@ -2965,6 +3195,8 @@ impl Page {
         for (obj, inner, luminosity) in std::mem::take(&mut self.forms) {
             let group = if luminosity {
                 "/S /Transparency /CS /DeviceGray".to_string()
+            } else if self.knockout.contains(&obj) {
+                format!("/S /Transparency /I true /K true /CS {space}")
             } else {
                 format!("/S /Transparency /I true /CS {space}")
             };
@@ -7068,7 +7300,8 @@ mod tests {
     /// read off the alpha of that layer drawn again as a group: exactly
     /// the engine's hold, so what is held shows as much as the layer under
     /// it does — faded, masked, a group — and a fill and a stroke over it
-    /// are held once. A run of held layers went into every PDF as one
+    /// are held once; laid atop it, so the run keeps the alpha of the
+    /// layer under it. A run of held layers went into every PDF as one
     /// picture.
     #[test]
     fn a_held_layer_goes_live_under_the_alpha_of_the_one_under_it() {
@@ -7169,6 +7402,9 @@ mod tests {
             "nothing went as pixels: {content}"
         );
         assert!(String::from_utf8_lossy(&pdf).contains("/S /Alpha"));
+        // Laid atop the faded oval, in a knockout group, so the run keeps
+        // the oval's alpha rather than showing it through the band.
+        assert!(String::from_utf8_lossy(&pdf).contains("/K true"));
         assert!(
             pdfish_text(&pdf).contains("Tj"),
             "the held word is still type"

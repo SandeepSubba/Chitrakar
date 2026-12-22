@@ -2184,6 +2184,13 @@ fn render_siblings(
                 .fold(0.0f32, f32::max);
             (reach * max_scale(parent)).max(soft).ceil() as u32
         });
+        if let Some(pad) = capture {
+            if held_as_a_group(doc, children[i], &children[i + 1..end], parent)? {
+                draw_isolated_run(doc, &children[i..end], dst, clip, parent, pad, bare)?;
+                i = end;
+                continue;
+            }
+        }
         let cover =
             draw_layer(doc, children[i], dst, clip, parent, None, capture, bare)?.map(|c| Cover {
                 base: Some(children[i]),
@@ -2193,6 +2200,378 @@ fn render_siblings(
             draw_layer(doc, above, dst, clip, parent, cover.as_ref(), None, bare)?;
         }
         i = end;
+    }
+    Ok(())
+}
+
+/// Whether a run of layers held to `base` is drawn as Photoshop draws a
+/// clipping group with "Blend clipped layers as group" on, its default
+/// (`draw_isolated_run`): the base on a surface of its own, each layer
+/// held to it laid *atop* it there — the run keeps the base's alpha, and
+/// is the held layer's colour wherever that is opaque — and the surface
+/// brought down once, in the base's blend and at its opacity.
+///
+/// It used to be drawn straight onto the page, each held layer cut by the
+/// base's alpha and laid over the base: under a base less than whole — a
+/// half-faded one, a feathered mask, the antialiased edge of a letter —
+/// the base showed through an opaque held layer by what it lacked, and
+/// the run was more opaque than its base (a black base at half, a yellow
+/// held to it on a clear page: alpha 191 and 213,213,0 where Photoshop
+/// shows 128 and 255,255,0; a photograph held to text had a dark rim
+/// round every letter). And two held layers merged into one came out
+/// otherwise than the same two apart, where atop does not care: (B over
+/// A) atop D is B atop (A atop D).
+///
+/// Not a base that works on what is under it — an adjustment, a filter, a
+/// copy of either — which confines nothing and has nothing of its own to
+/// isolate; nor a clone layer, a copy of one, or a frame that may be
+/// drawn where it stands for what it holds (`works_where_it_stands`), all
+/// of which want the page under them and on a surface of their own would
+/// have none. Nor a run holding a clone layer or anything that lays one:
+/// it lifts what it lays from the page under it. Those runs are drawn as
+/// before. A base hidden or at no opacity takes everything held to it
+/// away, as it always did. None of this asks a blend: a run as a group is
+/// as opaque as its base and the same run laid straight is not, and
+/// taking a blend off may not change what a page covers.
+///
+/// The GPU backend draws a held layer straight, and hands the page back
+/// where this would come out otherwise (`held_alike_where_whole`).
+pub fn held_as_a_group(
+    doc: &Document,
+    base: NodeId,
+    held: &[NodeId],
+    parent: Transform,
+) -> Result<bool, DocError> {
+    let node = doc.node(base)?;
+    if !node.visible
+        || node.opacity <= 0.0
+        || matches!(
+            node.kind,
+            NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+        )
+        || rewrites_what_is_under_it(doc, base)
+        || copies_a_clone(doc, base)
+        || copies_a_clone_within(doc, base)
+        || works_where_it_stands(doc, base, parent)?
+    {
+        return Ok(false);
+    }
+    for &h in held {
+        if lays_a_clone(doc, h, 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a frame may be drawn where it stands for something inside it
+/// that works on the page — an adjustment, a filter, a clone layer —
+/// which on a surface of its own would have nothing to work on: upright
+/// and in focus, as `frame_in_place` asks, holding such a thing. Asked
+/// without its blends, which `frame_in_place` turns on: whether a run is
+/// drawn as a group may not depend on a blend, since a run as a group is
+/// exactly as opaque as its base and the same run laid straight is not,
+/// and compositing alpha does not depend on the blend
+/// (`a_blend_never_changes_what_a_page_covers`).
+fn works_where_it_stands(doc: &Document, id: NodeId, parent: Transform) -> Result<bool, DocError> {
+    let node = doc.node(id)?;
+    if !matches!(node.kind, NodeKind::Artboard { .. }) {
+        return Ok(false);
+    }
+    let t = parent.compose(node.transform);
+    Ok(t.b.abs() < 1e-6
+        && t.c.abs() < 1e-6
+        && Effect::blur_of(&node.effects) == 0.0
+        && works_on_what_is_under(doc, id)?)
+}
+
+/// The blend a run drawn as a group comes down in: its base's own, or
+/// where that is Normal and the base is a copy carrying the blend of what
+/// it copies (`copies_a_blend`), that one — drawn on the run's surface
+/// the copied blend meets nothing and is spent, so it is taken again by
+/// the surface.
+pub fn run_blend(doc: &Document, base: NodeId) -> Result<BlendMode, DocError> {
+    let node = doc.node(base)?;
+    if node.blend == BlendMode::Normal && copies_a_blend(doc, base) {
+        if let NodeKind::Instance { of, .. } = &node.kind {
+            return Ok(doc.node(*of)?.blend);
+        }
+    }
+    Ok(node.blend)
+}
+
+/// Whether a layer is, or draws where it stands, a clone layer: one that
+/// lifts what it lays from the page under it — itself, a copy of one, or
+/// one inside a frame drawn in place or inside what a copy copies.
+fn lays_a_clone(doc: &Document, id: NodeId, depth: usize) -> bool {
+    if depth >= chitrakar_doc::MAX_DEPTH {
+        return false;
+    }
+    let Ok(node) = doc.node(id) else {
+        return false;
+    };
+    match &node.kind {
+        NodeKind::Clone { .. } => true,
+        NodeKind::Instance { .. } => copies_a_clone(doc, id) || copies_a_clone_within(doc, id),
+        NodeKind::Artboard { .. } => doc
+            .children_of(id)
+            .map(|c| c.iter().any(|&k| lays_a_clone(doc, k, depth + 1)))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether a layer held to the one under it reads the pixels around the
+/// ones it lands on, or the page it is drawn where it stands on: a
+/// filter, a copy of one, a frame drawn in place or a copy of a frame
+/// that reads what is under it. In a run drawn as a group
+/// (`draw_isolated_run`) such a layer reads the run's surface as it
+/// stands — the base and what is held below it, premultiplied — and is
+/// mixed back by the base's alpha, rather than laid atop: atop goes by
+/// way of the surface made opaque, whose colour past the base's edge is
+/// no colour at all, and a blur would read it.
+///
+/// Asked without blends, as `works_where_it_stands` is and for the same
+/// reason: which of the two roads a held layer takes decides how opaque
+/// the run is.
+fn reads_around(doc: &Document, id: NodeId, parent: Transform) -> Result<bool, DocError> {
+    if works_where_it_stands(doc, id, parent)? {
+        return Ok(true);
+    }
+    let mut at = id;
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        match doc.node(at).map(|n| &n.kind) {
+            Ok(NodeKind::Filter(_)) => return Ok(true),
+            Ok(NodeKind::Artboard { .. }) => {
+                return Ok(at != id && works_on_what_is_under(doc, at)?)
+            }
+            Ok(NodeKind::Instance { of, .. }) => at = *of,
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// For a second renderer that draws a layer held to `base` straight onto
+/// the page, cut by the base's alpha (`clip_coverage_at`): whether, where
+/// that cut is whole — nothing, or all of a pixel — the page's own
+/// drawing of the run as a group (`held_as_a_group`) comes to the same.
+/// It does for a base in Normal and a held layer that reads each pixel
+/// alone: under all of a pixel of the base the run's surface *is* what
+/// the page holds there, and atop is over; under none of it nothing
+/// shows either way. Where the cut is partial the two differ (the base
+/// shows through by what it lacks, laid straight), and where the base
+/// has a blend, or the held layer reads around it, they differ anywhere.
+pub fn held_alike_where_whole(
+    doc: &Document,
+    base: NodeId,
+    held: NodeId,
+    parent: Transform,
+) -> Result<bool, DocError> {
+    Ok(run_blend(doc, base)? == BlendMode::Normal && !reads_around(doc, held, parent)?)
+}
+
+/// A run held to its base as one group (see [`held_as_a_group`]): the
+/// base onto a transparent surface of its own, its blend spent against
+/// nothing (every blend is Normal over a transparent backdrop) and its
+/// fade kept in it; each held layer laid atop that, in its own blend
+/// (`lay_atop`), or for one that reads around it, cut by the base's alpha
+/// and mixed back; then the surface onto the page once, in the base's
+/// blend. Atop scales with what it is laid on, so the base faded on the
+/// surface and the surface laid at full strength is the base laid whole
+/// and the surface faded — the base's opacity is the run's.
+///
+/// The surface is cut to the region being drawn, grown by what reads past
+/// it — the held layers' effects and softening (`pad`), the base's own —
+/// and to the base's box grown as far, as a group's surface is.
+fn draw_isolated_run(
+    doc: &Document,
+    run: &[NodeId],
+    dst: &mut Surface,
+    clip: ClipRect,
+    parent: Transform,
+    pad: u32,
+    bare: bool,
+) -> Result<(), DocError> {
+    let base = run[0];
+    let node = doc.node(base)?;
+    let scale = max_scale(parent);
+    let room = (Effect::reach_of(&node.effects) * scale)
+        .max(feathered_reach(node, parent).unwrap_or(0.0))
+        .max(softening_within(doc, base, parent, 0))
+        .max(effects_within(doc, base, parent, 0))
+        .ceil() as u32;
+    let room = room.max(pad);
+    let extent = match bounds_in_parent_space(doc, base)? {
+        Bounds::Rect(x0, y0, x1, y1) => transformed_local_bounds(parent, (x0, y0, x1, y1)),
+        other => other,
+    };
+    let Some(boxed) = extent.to_clip(dst.width, dst.height) else {
+        return Ok(());
+    };
+    let draw_clip =
+        grow(boxed, room, dst.width, dst.height).intersect(grow(clip, room, dst.width, dst.height));
+    let lay = clip.intersect(draw_clip);
+    if lay.is_empty() || draw_clip.is_empty() {
+        return Ok(());
+    }
+    let (ox, oy) = (draw_clip.x0, draw_clip.y0);
+    let window = Transform::translation(-(ox as f32), -(oy as f32));
+    let inner = ClipRect {
+        x0: 0,
+        y0: 0,
+        x1: draw_clip.x1 - ox,
+        y1: draw_clip.y1 - oy,
+    };
+    let mut sub = Surface::new(inner.x1, inner.y1);
+    sub.wanted = dst.wanted.map(|w| {
+        let kept = grow(w, room, dst.width, dst.height).intersect(draw_clip);
+        if kept.is_empty() {
+            ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            }
+        } else {
+            shift_clip(kept, (ox, oy))
+        }
+    });
+    let space = window.compose(parent);
+    let cover = draw_layer(doc, base, &mut sub, inner, space, None, Some(pad), bare)?
+        .map(|c| Cover {
+            base: Some(base),
+            ..c
+        })
+        .unwrap_or_else(Cover::nothing);
+    for &above in &run[1..] {
+        let held = doc.node(above)?;
+        if !held.visible || held.opacity <= 0.0 {
+            continue;
+        }
+        if reads_around(doc, above, space)? {
+            draw_layer(doc, above, &mut sub, inner, space, Some(&cover), None, bare)?;
+        } else {
+            lay_atop(doc, above, &mut sub, inner, space, &cover, bare, false)?;
+        }
+    }
+    composite_from(dst, &sub, (ox, oy), 1.0, run_blend(doc, base)?, lay);
+    Ok(())
+}
+
+/// A held layer laid atop the run's surface: what the surface keeps is
+/// its own alpha, and over it the held layer's colour as far as the held
+/// layer covers, blended with the surface's colour in the held layer's
+/// own mode. Done by way of the surface made opaque — each pixel's colour
+/// at full strength — which the held layer is drawn onto by the ordinary
+/// road, in its blend and with its effects, cut by how much of the
+/// surface's alpha is the base's; then the surface's alpha is laid back
+/// on. Atop of `d`, a source `s` gives `s·αd + d·(1 − αs)`: drawn over
+/// `d` made opaque, `s + d/αd·(1 − αs)`, times `αd`. Where the surface
+/// is the base alone the cut is all of it and this is atop exactly; where
+/// it holds more than the base — a shadow the base casts — the held layer
+/// takes only the base's share of the pixel, and leaves the rest as it
+/// was, so the surface keeps its alpha all the same.
+///
+/// `opaque` leaves the surface as the held layer made it, opaque wherever
+/// the surface had anything, rather than laying the alpha back on: a
+/// picture that laid atop the run gives what this would have
+/// (`held_applied`).
+#[allow(clippy::too_many_arguments)]
+fn lay_atop(
+    doc: &Document,
+    id: NodeId,
+    sub: &mut Surface,
+    inner: ClipRect,
+    space: Transform,
+    cover: &Cover,
+    bare: bool,
+    opaque_out: bool,
+) -> Result<(), DocError> {
+    // Below this the surface's colour is too faint to divide out, and
+    // nothing laid atop it would show.
+    const FAINT: f32 = 1e-6;
+    let r = inner.intersect(cover.rect());
+    if r.is_empty() {
+        return Ok(());
+    }
+    let before = blur::snapshot(sub, r);
+    let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+    let mut share = Vec::with_capacity((w * h) as usize);
+    let mut opaque = Vec::with_capacity((w * h) as usize);
+    // Whether the share is the cut itself everywhere — the base alone on
+    // the surface, or a whole cut — in which case a layer drawn on a page
+    // widened for its effects may read the cut again past the page's edge
+    // by the base it is the cut of (`draw_with_room`).
+    let mut same = true;
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let i = (y * sub.width + x) as usize;
+            let p = sub.pixels[i];
+            let c = cover.alpha_at(x, y);
+            let (k, o) = if p.a > FAINT {
+                let a = p.a.min(1.0);
+                (
+                    (c / a).min(1.0),
+                    LinearRgba {
+                        r: p.r / a,
+                        g: p.g / a,
+                        b: p.b / a,
+                        a: 1.0,
+                    },
+                )
+            } else {
+                (
+                    0.0,
+                    LinearRgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                )
+            };
+            same &= (k - c).abs() <= 1e-6;
+            share.push(k);
+            opaque.push(o);
+            sub.pixels[i] = o;
+        }
+    }
+    let cut = Cover {
+        alpha: share,
+        origin: (r.x0, r.y0),
+        width: w,
+        height: h,
+        base: if same { cover.base } else { None },
+    };
+    draw_layer(doc, id, sub, inner, space, Some(&cut), None, bare)?;
+    let mut j = 0;
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let i = (y * sub.width + x) as usize;
+            let was = before[j];
+            let p = sub.pixels[i];
+            // Untouched, or under nothing of the base: as it was, to the
+            // bit, rather than divided and multiplied back.
+            sub.pixels[i] = if opaque_out {
+                if was.a <= FAINT {
+                    LinearRgba::TRANSPARENT
+                } else {
+                    p
+                }
+            } else if p == opaque[j] || was.a <= FAINT {
+                was
+            } else {
+                let a = was.a.min(1.0);
+                LinearRgba {
+                    r: p.r * a,
+                    g: p.g * a,
+                    b: p.b * a,
+                    a: p.a.min(1.0) * a,
+                }
+            };
+            j += 1;
+        }
     }
     Ok(())
 }
@@ -14661,6 +15040,153 @@ pub fn stand_in_clip_pixels(
     clip_pixels_over(doc, base, placed)
 }
 
+/// A held layer that rewrites what is under it — an adjustment, a copy
+/// of one — as a picture which, laid *atop* the run under it, is what the
+/// page makes of the run there: the layer applied to the run made opaque
+/// (`lay_atop`), opaque wherever the run has anything, at page size.
+/// For a format that clips as the page does (a PSD, whose clipping is
+/// Photoshop's) and has no such layer, so the picture goes clipped to the
+/// same base and nothing under it shows twice. `None` when the layer is
+/// not held in a run held as a group, reads around itself (a filter), or
+/// its base covers nothing.
+pub fn held_applied(
+    doc: &Document,
+    id: NodeId,
+    size: (u32, u32),
+) -> Result<Option<Surface>, DocError> {
+    if !doc.node(id)?.clipped {
+        return Ok(None);
+    }
+    let Some(parent) = doc.parent_of(id) else {
+        return Ok(None);
+    };
+    let siblings = doc.children_of(parent)?;
+    let Some(at) = siblings.iter().position(|&s| s == id) else {
+        return Ok(None);
+    };
+    let mut b = at;
+    while b > 0 && doc.node(siblings[b])?.clipped {
+        b -= 1;
+    }
+    if b == at {
+        return Ok(None);
+    }
+    let mut end = at + 1;
+    while end < siblings.len() && doc.node(siblings[end])?.clipped {
+        end += 1;
+    }
+    let base = siblings[b];
+    let space = ancestor_space(doc, base);
+    if !held_as_a_group(doc, base, &siblings[b + 1..end], space)? || reads_around(doc, id, space)? {
+        return Ok(None);
+    }
+    let mut sub = Surface::new(size.0, size.1);
+    let inner = sub.full_clip();
+    let Some(cover) = draw_layer(doc, base, &mut sub, inner, space, None, Some(0), false)? else {
+        return Ok(None);
+    };
+    let cover = Cover {
+        base: Some(base),
+        ..cover
+    };
+    if inner.intersect(cover.rect()).is_empty() {
+        return Ok(None);
+    }
+    for &above in &siblings[b + 1..at] {
+        let held = doc.node(above)?;
+        if !held.visible || held.opacity <= 0.0 {
+            continue;
+        }
+        if reads_around(doc, above, space)? {
+            draw_layer(
+                doc,
+                above,
+                &mut sub,
+                inner,
+                space,
+                Some(&cover),
+                None,
+                false,
+            )?;
+        } else {
+            lay_atop(doc, above, &mut sub, inner, space, &cover, false, false)?;
+        }
+    }
+    lay_atop(doc, id, &mut sub, inner, space, &cover, false, true)?;
+    // Outside what the cut reaches, nothing: the picture is clipped.
+    let r = inner.intersect(cover.rect());
+    for y in 0..sub.height {
+        for x in 0..sub.width {
+            if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
+                sub.pixels[(y * sub.width + x) as usize] = LinearRgba::TRANSPARENT;
+            }
+        }
+    }
+    Ok(Some(sub))
+}
+
+/// What a run held as a group (`held_as_a_group`) — `base` and the
+/// layers held to it — lays, as a picture over the box `base` takes in
+/// the space it sits in, with the blend the picture comes down in (the
+/// run's, `run_blend`). For an exporter that cannot lay a layer atop
+/// another (an SVG holds a layer over what it is held to, cut by its
+/// alpha), where that would show the base through across a region
+/// (`held_softly`). `None` when there is no run there, or no box to
+/// draw it in.
+pub fn run_pixels(
+    doc: &Document,
+    base: NodeId,
+    to_page: Transform,
+) -> Result<Option<(PaintedPixels, BlendMode)>, DocError> {
+    let Some(parent) = doc.parent_of(base) else {
+        return Ok(None);
+    };
+    let siblings = doc.children_of(parent)?;
+    let Some(at) = siblings.iter().position(|&s| s == base) else {
+        return Ok(None);
+    };
+    let mut end = at + 1;
+    while end < siblings.len() && doc.node(siblings[end])?.clipped {
+        end += 1;
+    }
+    let run = &siblings[at..end];
+    if run.len() < 2 || !held_as_a_group(doc, base, &run[1..], to_page)? {
+        return Ok(None);
+    }
+    let Bounds::Rect(x0, y0, x1, y1) = drawn_bounds_in_parent_space(doc, base)? else {
+        return Ok(None);
+    };
+    let (x0, y0, x1, y1) = on_the_grid(to_page, (x0, y0, x1, y1));
+    let (w, h) = (
+        (x1 - x0).ceil().max(1.0) as u32,
+        (y1 - y0).ceil().max(1.0) as u32,
+    );
+    if w > 16384 || h > 16384 {
+        return Ok(None);
+    }
+    let mut surface = Surface::new(w, h);
+    let clip = surface.full_clip();
+    // Brought down on nothing, the run's blend leaves it as it is; it is
+    // the picture's to come down in.
+    render_siblings(
+        doc,
+        run,
+        &mut surface,
+        clip,
+        Transform::translation(-x0, -y0),
+        false,
+    )?;
+    Ok(Some((
+        PaintedPixels {
+            width: w,
+            height: h,
+            origin: [x0, y0],
+            rgba8: surface.to_srgb8(),
+        },
+        run_blend(doc, base)?,
+    )))
+}
+
 /// What a layer held to `base` is let through by: [`clip_pixels`] once
 /// the base is known, with how the space the two share reaches the page.
 fn clip_pixels_over(
@@ -14912,6 +15438,38 @@ pub fn frame_cover(width: f32, height: f32, t: Transform, region: ClipRect) -> V
         }
     }
     out
+}
+
+/// Whether what is held to `id` is held by more than an antialiased edge:
+/// somewhere its cut is partial over a pixel whose four neighbours are
+/// partial too — a faded base, a feathered mask, a soft brush. An
+/// exporter whose format can lay a layer only *over* what it is held to,
+/// cut by its alpha, comes to the page's answer (laid atop it, the run
+/// keeping that alpha; `held_as_a_group`) wherever that alpha is whole,
+/// and differs within an edge's pixel; one that is broadly soft it would
+/// show through across a whole region, and is drawn as pixels instead.
+pub fn held_softly(
+    doc: &Document,
+    id: NodeId,
+    parent: Transform,
+    size: (u32, u32),
+) -> Result<bool, DocError> {
+    let cut = clip_coverage_at(doc, id, parent, size)?;
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let partial = |x: usize, y: usize| (1e-3..=1.0 - 1e-3).contains(&cut[y * w + x]);
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            if partial(x, y)
+                && partial(x - 1, y)
+                && partial(x + 1, y)
+                && partial(x, y - 1)
+                && partial(x, y + 1)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// What the layers clipped to `id` are held to, as coverage per pixel
@@ -19781,6 +20339,306 @@ mod tests {
             0.0,
             "and shows nothing at all past that layer's edge"
         );
+    }
+
+    const CLIP_BLACK: AuthoredColor = AuthoredColor::Srgb {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    const CLIP_YELLOW: AuthoredColor = AuthoredColor::Srgb {
+        r: 1.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+
+    /// A black base at half opacity, an opaque yellow held to it, on a
+    /// clear page: Photoshop's clipping keeps the base's alpha and shows
+    /// the held layer's colour wherever that is opaque — alpha 128 and
+    /// pure yellow. Cut by the base's alpha and laid over the base, as
+    /// the page used to draw it, it was alpha 191 and 213,213,0: the
+    /// black showing through by what the base lacked.
+    #[test]
+    fn a_layer_held_to_a_half_faded_base_is_laid_atop_it() {
+        let mut doc = Document::new(40, 40, ColorMode::Rgb);
+        let base = add(&mut doc, filled_rect("base", 20.0, 20.0, CLIP_BLACK));
+        doc.apply(Command::SetOpacity {
+            id: base,
+            opacity: 0.5,
+        })
+        .unwrap();
+        let over = add(&mut doc, filled_rect("over", 40.0, 40.0, CLIP_YELLOW));
+        doc.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        let s = render(&doc).unwrap();
+        assert_eq!(s.get(10, 10).to_srgb8(), [255, 255, 0, 128]);
+        assert_eq!(s.get(30, 30).a, 0.0, "nothing past the base");
+        // The same in a piece as whole.
+        let mut part = Surface::new(40, 40);
+        render_region(
+            &doc,
+            &mut part,
+            ClipRect {
+                x0: 5,
+                y0: 5,
+                x1: 25,
+                y1: 25,
+            },
+        )
+        .unwrap();
+        assert_eq!(part.get(10, 10), s.get(10, 10));
+        assert_eq!(part.get(19, 19), s.get(19, 19));
+    }
+
+    /// The same under a feathered mask on the base: at every pixel of its
+    /// soft edge the run is exactly as opaque as the base alone, and
+    /// yellow through and through — no black rim where the base fades.
+    #[test]
+    fn a_layer_held_to_a_feathered_base_keeps_the_bases_alpha() {
+        let page = |held: bool| {
+            let mut doc = Document::new(60, 40, ColorMode::Rgb);
+            let base = add(&mut doc, filled_rect("base", 60.0, 40.0, CLIP_BLACK));
+            doc.apply(Command::SetMask {
+                id: base,
+                mask: Some(Box::new(Mask {
+                    kind: MaskKind::Vector {
+                        shape: VectorShape::Rect {
+                            width: 30.0,
+                            height: 40.0,
+                            radius: 0.0,
+                        },
+                        transform: Transform::translation(15.0, 0.0),
+                    },
+                    invert: false,
+                    feather: 4.0,
+                })),
+            })
+            .unwrap();
+            if held {
+                let over = add(&mut doc, filled_rect("over", 60.0, 40.0, CLIP_YELLOW));
+                doc.apply(Command::SetClipped {
+                    id: over,
+                    clipped: true,
+                })
+                .unwrap();
+            }
+            render(&doc).unwrap()
+        };
+        let (alone, run) = (page(false), page(true));
+        let mut soft = 0;
+        for y in [5, 20, 35] {
+            for x in 0..60 {
+                let (b, r) = (alone.get(x, y), run.get(x, y));
+                assert!(
+                    (b.a - r.a).abs() < 1e-5,
+                    "({x},{y}): the run's alpha {} is the base's {}",
+                    r.a,
+                    b.a
+                );
+                if r.a > 0.02 {
+                    let c = r.to_srgb8();
+                    assert!(
+                        c[0] >= 254 && c[1] >= 254 && c[2] <= 1,
+                        "({x},{y}) at alpha {}: {c:?} is yellow",
+                        r.a
+                    );
+                }
+                soft += (b.a > 0.05 && b.a < 0.95) as u32;
+            }
+        }
+        assert!(soft > 6, "the base's edge is soft: {soft} pixels");
+    }
+
+    /// Atop does not care how what is held is grouped: (B over A) atop D
+    /// is B atop (A atop D). So two layers held to a soft base are the
+    /// same picture as the two held as one — what merging them makes —
+    /// which, laid over the base each cut by its alpha, they were not.
+    #[test]
+    fn two_layers_held_to_a_soft_base_are_the_two_held_as_one() {
+        let half_red = AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.6,
+        };
+        let build = |merged: bool| {
+            let mut doc = Document::new(40, 40, ColorMode::Rgb);
+            let base = add(&mut doc, filled_rect("base", 24.0, 24.0, CLIP_BLACK));
+            doc.apply(Command::SetOpacity {
+                id: base,
+                opacity: 0.4,
+            })
+            .unwrap();
+            let mut a = filled_rect("a", 30.0, 16.0, CLIP_YELLOW);
+            a.transform = Transform::translation(4.0, 2.0);
+            let mut b = filled_rect("b", 14.0, 30.0, half_red.clone());
+            b.transform = Transform::translation(8.0, 6.0);
+            if merged {
+                let mut g = Node::group("merged");
+                g.clipped = true;
+                let g = add(&mut doc, Box::new(g));
+                for (index, node) in [a, b].into_iter().enumerate() {
+                    doc.apply(Command::AddNode {
+                        parent: g,
+                        index,
+                        node,
+                    })
+                    .unwrap();
+                }
+            } else {
+                for mut node in [a, b] {
+                    node.clipped = true;
+                    add(&mut doc, node);
+                }
+            }
+            render(&doc).unwrap()
+        };
+        let (apart, one) = (build(false), build(true));
+        for (i, (p, q)) in apart.pixels.iter().zip(&one.pixels).enumerate() {
+            for (x, y) in [(p.r, q.r), (p.g, q.g), (p.b, q.b), (p.a, q.a)] {
+                assert!((x - y).abs() < 1e-5, "pixel {i}: {p:?} against {q:?}");
+            }
+        }
+        // And still only as opaque as the base.
+        assert!((apart.get(12, 12).a - 0.4).abs() < 1e-5);
+    }
+
+    /// Red, a grey over the left half, and a blue held to the grey: with
+    /// the grey in a blend of its own, Photoshop blends the blue onto the
+    /// grey and the two onto the red in the grey's blend ("Blend clipped
+    /// layers as group", its default, and what the layered PSD says).
+    /// Values as Photoshop shows them, 8-bit sRGB.
+    #[test]
+    fn what_is_held_to_a_blended_layer_meets_the_page_in_its_blend() {
+        let srgb = |r: u8, g: u8, b: u8| AuthoredColor::Srgb {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: 1.0,
+        };
+        let page = |blend: BlendMode, opacity: f32| {
+            let mut doc = Document::new(40, 20, ColorMode::Rgb);
+            add(&mut doc, filled_rect("red", 40.0, 20.0, srgb(223, 61, 60)));
+            let grey = add(
+                &mut doc,
+                filled_rect("grey", 20.0, 20.0, srgb(128, 128, 128)),
+            );
+            doc.apply(Command::SetBlendMode { id: grey, blend })
+                .unwrap();
+            doc.apply(Command::SetOpacity { id: grey, opacity })
+                .unwrap();
+            let blue = add(&mut doc, filled_rect("blue", 40.0, 20.0, srgb(40, 80, 220)));
+            doc.apply(Command::SetClipped {
+                id: blue,
+                clipped: true,
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        for (blend, want) in [
+            (BlendMode::Multiply, [35, 19, 52]),
+            (BlendMode::Screen, [228, 122, 228]),
+            (BlendMode::Overlay, [201, 38, 104]),
+            (BlendMode::Normal, [40, 80, 220]),
+        ] {
+            let s = page(blend, 1.0);
+            let got = s.get(10, 10).to_srgb8();
+            for c in 0..3 {
+                assert!(
+                    got[c].abs_diff(want[c]) <= 1,
+                    "{blend:?}: {got:?} over the grey, Photoshop shows {want:?}"
+                );
+            }
+            assert_eq!(
+                s.get(30, 10).to_srgb8(),
+                [223, 61, 60, 255],
+                "{blend:?}: past the grey the red is left alone"
+            );
+        }
+        // Which is the same picture as the grey and the blue grouped, the
+        // group in the grey's blend, faded or not.
+        for blend in [BlendMode::Multiply, BlendMode::Screen, BlendMode::Overlay] {
+            for opacity in [1.0, 0.5] {
+                let held = page(blend, opacity);
+                let mut doc = Document::new(40, 20, ColorMode::Rgb);
+                add(&mut doc, filled_rect("red", 40.0, 20.0, srgb(223, 61, 60)));
+                let mut g = Node::group("clipping group");
+                g.blend = blend;
+                let g = add(&mut doc, Box::new(g));
+                let mut grey = filled_rect("grey", 20.0, 20.0, srgb(128, 128, 128));
+                grey.opacity = opacity;
+                let mut blue = filled_rect("blue", 40.0, 20.0, srgb(40, 80, 220));
+                blue.clipped = true;
+                for (index, node) in [grey, blue].into_iter().enumerate() {
+                    doc.apply(Command::AddNode {
+                        parent: g,
+                        index,
+                        node,
+                    })
+                    .unwrap();
+                }
+                let want = render(&doc).unwrap();
+                for (i, (p, q)) in held.pixels.iter().zip(&want.pixels).enumerate() {
+                    for (x, y) in [(p.r, q.r), (p.g, q.g), (p.b, q.b), (p.a, q.a)] {
+                        assert!(
+                            (x - y).abs() < 1e-5,
+                            "{blend:?} at {opacity}, pixel {i}: {p:?} against {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A held layer in a blend of its own blends with the base alone, the
+    /// run kept to the base's alpha: a Multiply white over a half-faded
+    /// red base leaves the red as it was, where blended against the page
+    /// (base over a blue ground) it took the blue in.
+    #[test]
+    fn a_blended_held_layer_meets_its_base_alone() {
+        let mut doc = Document::new(20, 20, ColorMode::Rgb);
+        add(&mut doc, filled_rect("ground", 20.0, 20.0, BLUE));
+        let base = add(&mut doc, filled_rect("base", 20.0, 20.0, RED));
+        doc.apply(Command::SetOpacity {
+            id: base,
+            opacity: 0.5,
+        })
+        .unwrap();
+        let plain = render(&doc).unwrap();
+        let white = add(
+            &mut doc,
+            filled_rect(
+                "white",
+                20.0,
+                20.0,
+                AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            ),
+        );
+        doc.apply(Command::SetBlendMode {
+            id: white,
+            blend: BlendMode::Multiply,
+        })
+        .unwrap();
+        doc.apply(Command::SetClipped {
+            id: white,
+            clipped: true,
+        })
+        .unwrap();
+        let s = render(&doc).unwrap();
+        let (p, q) = (s.get(10, 10), plain.get(10, 10));
+        for (x, y) in [(p.r, q.r), (p.g, q.g), (p.b, q.b), (p.a, q.a)] {
+            assert!((x - y).abs() < 1e-5, "{p:?} against the base alone {q:?}");
+        }
     }
 
     /// It inherits the fate of the layer it rides on: hide that one and
@@ -32785,11 +33643,16 @@ mod tests {
         .unwrap();
         let red = render(&doc).unwrap();
         // Where the blurred layer is part there, so is the red, by as
-        // much: the red is laid at the blurred layer's own cover.
+        // much: the red is laid atop the blurred layer, taking its cover
+        // and none of its colour, and the white ground shows by the rest.
+        // The blur leaves even the middle a little short of whole, so the
+        // red's own colour is read out of the middle by that much.
         let (blue, ink) = (sharp.get(28, 21), red.get(28, 21));
+        let middle = (1.0 - soft.get(28, 21).r) / (1.0 - blue.r);
+        let own = (ink.g - (1.0 - middle)) / middle;
         for x in 8..48 {
             let a = (1.0 - soft.get(x, 21).r) / (1.0 - blue.r);
-            let want = ink.g * a + soft.get(x, 21).g * (1.0 - a);
+            let want = own * a + (1.0 - a);
             let p = red.get(x, 21);
             assert!(
                 (p.g - want).abs() < 1e-3,
@@ -39723,17 +40586,25 @@ mod tests {
     }
 
     /// A held copy of a blended layer wearing an effect is drawn where it
-    /// stands and mixed back by what holds it: the page without the copy,
-    /// taken toward the page with the copy unheld by the cut of the layer
-    /// it is held to, at every pixel. It went to a surface of its own,
-    /// where the blend it copies met nothing and was spent — a held copy
-    /// of a Multiply rectangle with a shadow came out in the rectangle's
-    /// own colour.
+    /// stands, its blend meeting what it is laid on: the base it is held
+    /// to, the run laid atop that and brought down by the base's cut. So
+    /// at every pixel the page is what is under the base, taken toward
+    /// the copy drawn unheld over the base's own colour by the cut of the
+    /// base. It went to a surface of its own, where the blend it copies
+    /// met nothing and was spent — a held copy of a Multiply rectangle
+    /// with a shadow came out in the rectangle's own colour.
     #[test]
-    fn a_held_copy_of_a_blended_layer_with_effects_is_mixed_back_by_its_cut() {
-        // `held`: the copy held to the ellipse; otherwise not held, and
-        // `copied` says whether it is there at all.
-        let page = |copied: bool, held: bool| {
+    fn a_held_copy_of_a_blended_layer_with_effects_is_laid_atop_its_base() {
+        let green = AuthoredColor::Srgb {
+            r: 0.3,
+            g: 0.8,
+            b: 0.4,
+            a: 1.0,
+        };
+        // `base`: the ellipse is there, and the copy held to it; `under`:
+        // a page of the ellipse's colour over the original, the copy
+        // unheld on it — what the copy makes of the base it is laid on.
+        let page = |base: bool, under: bool| {
             let mut doc = Document::new(72, 44, ColorMode::Rgb);
             add(
                 &mut doc,
@@ -39761,33 +40632,38 @@ mod tests {
             }];
             shape.transform = Transform::translation(4.0, 4.0);
             let original = add(&mut doc, shape);
-            let mut base = Node::vector("base", VectorShape::Ellipse { rx: 13.0, ry: 9.0 });
-            if let NodeKind::Vector { fill, .. } = &mut base.kind {
-                *fill = Some(AuthoredColor::Srgb {
-                    r: 0.3,
-                    g: 0.8,
-                    b: 0.4,
-                    a: 1.0,
-                });
+            let mut ellipse = Node::vector("base", VectorShape::Ellipse { rx: 13.0, ry: 9.0 });
+            if let NodeKind::Vector { fill, .. } = &mut ellipse.kind {
+                *fill = Some(green.clone());
             }
-            base.transform = Transform::translation(34.0, 20.0);
-            let base = add(&mut doc, Box::new(base));
-            if copied {
+            ellipse.transform = Transform::translation(34.0, 20.0);
+            let id = if under {
+                add(
+                    &mut doc,
+                    filled_rect("as the base", 72.0, 44.0, green.clone()),
+                )
+            } else {
+                add(&mut doc, Box::new(ellipse))
+            };
+            if base || under {
                 let mut copy = Box::new(Node::instance("copy", original));
                 copy.transform = Transform::translation(32.0, 20.0);
-                copy.clipped = held;
+                copy.clipped = base;
                 add(&mut doc, copy);
+            } else {
+                doc.apply(Command::SetVisible { id, visible: false })
+                    .unwrap();
             }
-            (doc, base)
+            (doc, id)
         };
-        let (held, base) = page(true, true);
+        let (held, base) = page(true, false);
         let drawn = render(&held).unwrap();
-        let without = render(&page(false, false).0).unwrap();
-        let unheld = render(&page(true, false).0).unwrap();
+        let beneath = render(&page(false, false).0).unwrap();
+        let on_the_base = render(&page(false, true).0).unwrap();
         let cut = clip_coverage_at(&held, base, Transform::default(), (72, 44)).unwrap();
         let mut worst = 0.0f32;
         for (i, p) in drawn.pixels.iter().enumerate() {
-            let want = lerp(without.pixels[i], unheld.pixels[i], cut[i]);
+            let want = lerp(beneath.pixels[i], on_the_base.pixels[i], cut[i]);
             let d = (p.r - want.r)
                 .abs()
                 .max((p.g - want.g).abs())
@@ -39797,7 +40673,13 @@ mod tests {
         }
         assert!(
             worst < 1e-5,
-            "the held copy is the mix by its cut, to {worst}"
+            "the held copy is laid atop its base, to {worst}"
+        );
+        // And the blend is not spent: over the base the copy multiplies.
+        let (p, q) = (drawn.get(40, 26), on_the_base.get(40, 26));
+        assert!(
+            (p.g - q.g).abs() < 1e-5 && p.g < 0.05,
+            "{p:?} against {q:?}"
         );
     }
 
