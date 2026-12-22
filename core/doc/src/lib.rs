@@ -1320,6 +1320,24 @@ impl Document {
             }
         }
         for node in self.nodes.values_mut() {
+            // A shape's size, which its outline is twice: an ellipse of
+            // 2e38 opened, and made a path its points were infinite, in a
+            // file that would not open again.
+            if let NodeKind::Vector { shape, .. } = &mut node.kind {
+                let mut moved = false;
+                match shape {
+                    VectorShape::Rect { width, height, .. } => {
+                        moved |= near(width, 0.0);
+                        moved |= near(height, 0.0);
+                    }
+                    VectorShape::Ellipse { rx, ry } | VectorShape::Polygon { rx, ry, .. } => {
+                        moved |= near(rx, 0.0);
+                        moved |= near(ry, 0.0);
+                    }
+                    VectorShape::Path { .. } => {}
+                }
+                held += moved as usize;
+            }
             if let NodeKind::Filter(filter) = &mut node.kind {
                 if let Some(within) = numbers_held(filter) {
                     *filter = within;
@@ -1472,6 +1490,20 @@ impl Document {
         self.map_page_carrying(m, was, true)
     }
 
+    /// Whether a layer is inside a frame, at any depth.
+    pub fn in_a_frame(&self, id: NodeId) -> bool {
+        let mut up = self.parent_of(id);
+        for _ in 0..MAX_DEPTH {
+            let Some(at) = up else { return false };
+            match self.nodes.get(&at) {
+                Some(n) if matches!(n.kind, NodeKind::Artboard { .. }) => return true,
+                Some(_) => up = self.parent_of(at),
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// `map_page`, with filters carried or not: a page turned or mirrored
     /// leaves them as they are, since there and back has to come to the
     /// same file to the byte and a share of a page mirrored twice comes
@@ -1504,7 +1536,21 @@ impl Document {
             (self.meta.width as f32, self.meta.height as f32),
         );
         if filters {
+            // Not one in a frame: its centre and reach are shares of the
+            // frame, which goes with the page whole, and its lengths are
+            // read through the frame. Rewritten as shares of the page, a
+            // twirl inside a frame moved off its middle as the page grew.
+            let framed: std::collections::HashSet<NodeId> = self
+                .nodes
+                .iter()
+                .filter(|(_, n)| matches!(n.kind, NodeKind::Filter(_)))
+                .map(|(id, _)| *id)
+                .filter(|id| self.in_a_frame(*id))
+                .collect();
             for (id, node) in self.nodes.iter_mut() {
+                if framed.contains(id) {
+                    continue;
+                }
                 if let NodeKind::Filter(filter) = &mut node.kind {
                     *filter = filter.carried_on_page(m, old, new, top.contains(id));
                 }
@@ -1982,6 +2028,7 @@ impl Document {
                 // null and the file would not open again.
                 if !node.transform.within_reason()
                     || node.mask.as_ref().is_some_and(|m| !m.within_reason())
+                    || !node.kind.sized_within_reason()
                 {
                     return Err(DocError::PlacedPastReason);
                 }
@@ -2192,6 +2239,9 @@ impl Document {
                 // the next layer moved into it stopped the engine for good;
                 // a frame made a filter kept children nothing drew, and its
                 // undo failed half done.
+                if !kind.sized_within_reason() {
+                    return Err(DocError::PlacedPastReason);
+                }
                 let holds = kind.holds_children();
                 let held = self
                     .nodes

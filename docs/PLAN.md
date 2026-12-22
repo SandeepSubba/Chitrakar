@@ -235,6 +235,19 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-seventeenth: blurs of whole-pixel boxes only, so a
+     blur of one read as six at a quarter of the size and half the
+     slider's steps did nothing (each box now ends in part of a pixel, on
+     both renderers); a window shut by its scrim swallowing the next
+     command by key; a number typed and lost as a finger slid off a menu;
+     words in a soft mask in the page's font unsaid; "Only on" a faded
+     layer wearing an outline changing it; a twirl in a frame moved as
+     the page was resized, and cut short in a frame larger than the page;
+     a filter ungrouped changing strength; words picked across the canvas
+     stopping every drag on it; the canvas soft at half the window sizes
+     at 150%; a rule a pixel thick not drawn zoomed in; handles stuck on
+     pictures a few pixels wide; an empty page saved with its guides
+     taking the first picture's size; Clone's source outliving Open.
      The hundred-and-sixteenth: round 115's mask box grown by any
      effect's reach, so a region over a masked layer's shadow alone was
      copied as nothing and hidden as a step of nothing; a number typed
@@ -13491,6 +13504,66 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventeenth audit (December 2026).** Its check of round
+  116: a press on a window's scrim left its flag set, the window being
+  gone by the lift and no click coming to end it, and the next click a
+  key or the editor itself made was swallowed: Ctrl+O's chooser, F10 then
+  Enter (the flag ends with its press, and only a pointer's own click is
+  swallowed); a press on a menu's title the browser took for a pan left
+  the typed number put aside until the next press, and laid it on the
+  layer that one picked (a press called off is over); a soft mask setting
+  text in the page's fonts went unsaid (its content is looked at); files
+  pasted over a window with its caret in a field were dropped (taken
+  where there are no words beside them); a blend with one stroked end and
+  an offset path kept widths written for other anchors (dropped). Limits:
+  a raw and a document pasted one after the other over the develop window
+  open the document first; a blend of borders on two sides switches at
+  its middle; a mask listed and never laid still has its fonts said.
+  Its editing pass, adjustments and filters: three boxes of whole pixels,
+  held to one at the least, spread by 1.41, 2.45, 3.46 and nothing
+  between, so a blur, a sharpen and a high pass read far too strong
+  zoomed out and in small exports and 0.5, 1 and 1.5 drew alike
+  (`blur::box_of`: whole pixels and a part of the next, spreading by the
+  sigma exactly; the GPU's `fs_box` the same, and the SVG written and
+  read as the sigma it is). "Only on" a faded layer wearing an outline or
+  a bevel drew them round the faint layer (the fade goes to the wrapper
+  with them, and back as it is dissolved). A twirl, pinch or radial blur
+  in a frame, a share of the frame since round 114, was still rewritten
+  as a share of the page by Canvas size, a crop and Resize page (left),
+  slid as its frame widened (pinned as its layers are), read its reach
+  off the page (off the frame), and an export of part of a frame at the
+  page's corner cut its circle. A filter coming out of a scaled, moved or
+  turned group kept its lengths, centre and direction as they were
+  (carried). Limits: a halftone's and a pixelate's grid, and a vignette,
+  still move as their group is dissolved; one deeper in a group in a
+  frame is not pinned; Reduce noise, Oil paint and Surface blur differ a
+  little after a pan past 64 pixels of window; blurs in files made
+  before are a little softer or sharper than they were, by up to the
+  difference between those steps.
+  Its files pass, documents and drafts: a page saved empty with its
+  guides and swatches and opened again was taken for a fresh start and
+  gave way to the first picture placed on it (a page opened or restored
+  is kept, as one chosen in the New window is); the Clone tool's source
+  outlived File > Open; a file the browser could not read was passed over
+  by Open without a word; an ellipse of 2e38 made a path was infinite in
+  a file that would not open again (held on opening, refused as it
+  arrives). Limits: the panel's filter stays on through New and Open; a
+  document zipped as a folder is refused; a straighten undone and redone
+  moves a shadow by a last digit; an undo of a page change can be refused
+  for a layer near 1e9.
+  Its interface pass, the canvas: words picked from the panel to the bar
+  run under the canvas, and every drag on it became the browser's own
+  drag of them (a press lets them go, and none starts there); at 150%
+  and other part densities the canvas's box covers a pixel more or fewer
+  than its size says, and the picture was stretched over it at half of
+  all window sizes (its pixels counted from where the box is painted);
+  less than two pixels drawn was a slip at any zoom (by the screen's, zoomed
+  in); a handle was held to two of the layer's own units, so a gradient
+  strip one pixel wide would not resize (two of the page's, and no more
+  than it began at). Limits: handles catch lines by the shape's outline
+  and Move by its border too, so a bordered shape resized to a guide
+  ends past it; a corner held at its least still shows the line near the
+  pointer.
   **A hundred-and-sixteenth audit (December 2026).** Its check of round
   115: the mask's box grown by the reach of a layer's shadows, outlines
   and blurs let a region over that halo alone, outside the mask, be

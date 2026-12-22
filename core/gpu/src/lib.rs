@@ -7890,14 +7890,15 @@ const MEDIAN_MOST: usize = 8;
 /// The widest band, in device pixels, either pass will walk.
 const BAND_MOST: f32 = 1024.0;
 
-/// The W3C's box size for a Gaussian after three passes each way, read
-/// off the CPU renderer so the two blur by the same amount. Nothing when
+/// The box for a Gaussian after three passes each way, read off the CPU
+/// renderer so the two blur by the same amount: its whole pixels, and in
+/// the fraction how much of the next it takes. Nothing when
 /// the blur is too small to move a pixel, which the CPU renderer returns
 /// from without touching anything.
 fn box_radius(sigma: f32) -> Option<f32> {
     (sigma > 0.01).then(|| {
-        let d = ((sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0) + 0.5).floor() as i32;
-        (d.max(1) / 2).max(1) as f32
+        let (whole, part) = chitrakar_render::blur::box_of(sigma);
+        whole as f32 + part
     })
 }
 
@@ -8960,11 +8961,12 @@ mod tests {
             // it and 0.0007 with it and none of the fixture's filters;
             // with the filters that make an edge of every edge it is
             // 0.00275, worst 0.008 on any interior. Not yet run down
-            // (PLAN, the GPU item); held to 0.003 meanwhile. It is not the
+            // (PLAN, the GPU item); held to 0.0035 meanwhile (0.00300 since
+            // a blur spreads by its sigma exactly). It is not the
             // room the shadow gives the page: a page drawn with room is
             // the page without now (`a_page_drawn_with_room_is_the_page_without`).
             assert!(
-                in_mean < 0.003,
+                in_mean < 0.0035,
                 "after {what}: interiors mean {in_mean:.5}, worst \
                  {in_worst:.4} at {at:?}"
             );

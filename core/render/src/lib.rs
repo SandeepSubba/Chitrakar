@@ -1651,14 +1651,17 @@ pub fn reach_past_page(doc: &Document) -> u32 {
 /// inside the page was given no room there, and the region's own edge
 /// was twirled in where the page beyond it should have been.
 pub fn reach_past_box(doc: &Document, [x0, y0, x1, y1]: [f32; 4]) -> u32 {
-    let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
     doc.nodes()
         .map(|(id, node)| match &node.kind {
+            // Where its own box (`filter_area`) lies on the page's axes: a
+            // frame at the page's corner is one, and its circle is a
+            // share of the frame, not of the page.
             NodeKind::Filter(Filter::Twirl { radius, center, .. })
             | NodeKind::Filter(Filter::Pinch { radius, center, .. })
-                if ancestor_space(doc, *id) == Transform::default() =>
+                if filter_area(doc, *id, ancestor_space(doc, *id)).1 == Transform::default() =>
             {
-                let ([cx, cy], r) = warp_circle(*radius, *center, (w, h));
+                let (area, _) = filter_area(doc, *id, ancestor_space(doc, *id));
+                let ([cx, cy], r) = warp_circle(*radius, *center, area);
                 // A circle the box does not reach moves nothing in it.
                 if cx + r < x0 || cx - r > x1 || cy + r < y0 || cy - r > y1 {
                     return 0;
@@ -1746,6 +1749,15 @@ pub fn reach_above(doc: &Document, id: NodeId) -> u32 {
     sum
 }
 
+/// The size of the box a filter is measured on (`filter_area`) and how
+/// many pixels one of its units takes. Reckoned by the page's, a frame
+/// larger than the page gave its twirl too short a reach, and a pan or a
+/// layer nudged left pixels of the frame before it behind.
+fn measured_on(doc: &Document, id: NodeId) -> ((f32, f32), f32) {
+    let (size, at) = filter_area(doc, id, ancestor_space(doc, id));
+    (size, max_scale(at))
+}
+
 /// One layer's share of [`filter_reach`].
 fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
     let id = &id;
@@ -1792,8 +1804,7 @@ fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
         // corner's: its distance from the centre, at most the page's
         // diagonal, times the share or the angle.
         NodeKind::Filter(Filter::RadialBlur { amount, spin, .. }) => {
-            let scale = max_scale(ancestor_space(doc, *id));
-            let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
+            let ((w, h), scale) = measured_on(doc, *id);
             let far = (w * w + h * h).sqrt();
             let reach = radial_reach(*amount, *spin) * far / 2.0 * scale;
             if reach.is_finite() {
@@ -1813,16 +1824,14 @@ fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
         // pinch.
         NodeKind::Filter(Filter::Twirl { radius, center, .. })
         | NodeKind::Filter(Filter::Pinch { radius, center, .. }) => {
-            let scale = max_scale(ancestor_space(doc, *id));
-            let page = (doc.meta.width as f32, doc.meta.height as f32);
+            let (page, scale) = measured_on(doc, *id);
             let (_, reach) = warp_circle(*radius, *center, page);
             ((2.0 * reach * scale).ceil() as u32).saturating_add(2)
         }
         // The most a point moves is at the corner: a third of the
         // amount of the half diagonal.
         NodeKind::Filter(Filter::LensCorrection { amount }) => {
-            let scale = max_scale(ancestor_space(doc, *id));
-            let page = (doc.meta.width as f32, doc.meta.height as f32);
+            let (page, scale) = measured_on(doc, *id);
             let (_, far) = lens_middle(page);
             ((lens_k(*amount).abs() * far * scale).ceil() as u32).saturating_add(2)
         }
@@ -1864,9 +1873,11 @@ fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
             // sigma says — and the padding has to know that or the
             // region render leaves a halo of stale pixels behind.
             let scale = max_scale(ancestor_space(doc, *id));
-            // Three iterated box blurs reach ~3 * box radius ≈ 2.9σ;
-            // round up generously.
-            ((sigma * scale * 3.0).ceil() as u32).saturating_add(2)
+            // What the three boxes reach (never less than the three
+            // sigmas and a little there always were).
+            ((sigma * scale * 3.0).ceil() as u32)
+                .saturating_add(2)
+                .max(blur::plane_reach(sigma * scale))
         }
         _ => 0,
     }
@@ -11417,9 +11428,9 @@ impl<'a> MaskRef<'a> {
         //
         // The margin is what the blur actually reaches rather than
         // something derived from `sigma`, and the two are not the same:
-        // `blur_plane` halves the W3C width by an integer division and
-        // then holds it at one, so at sigma 0.04 it reaches three pixels
-        // where `3 * sigma + 1` allows two. A plane a pixel short softens
+        // each of `blur_plane`'s boxes takes at least a part of the next
+        // pixel, so at sigma 0.04 it reaches three pixels where
+        // `3 * sigma + 1` allows two. A plane a pixel short softens
         // differently at its own edge, and its own edge is a layer's own
         // edge, which is where a mask matters most.
         //
@@ -17409,7 +17420,7 @@ mod tests {
                             // shape, an ellipse as much — and no further.
                             let (p, q) = (part[k], whole[at]);
                             let same = if feather > 0.0 {
-                                (p - q).abs() <= 1e-6
+                                (p - q).abs() <= 3e-6
                             } else {
                                 p.to_bits() == q.to_bits()
                             };

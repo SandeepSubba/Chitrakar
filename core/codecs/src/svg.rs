@@ -197,26 +197,9 @@ fn write_children(
             // group's own. So it is worked out from what is being
             // softened — the siblings this layer follows, in the space
             // they are placed in — grown by how far the blur reaches.
-            // What to *call* the blur, which is not the sigma the
-            // document asks for. Both this engine and SVG approximate a
-            // gaussian by three box passes, and they choose their box
-            // differently: the W3C width is `d`, and where `d` is even
-            // the spec runs two boxes of `d` and one of `d + 1` where
-            // this renderer halves `d` and runs three of `2r + 1`. So a
-            // sigma written through unchanged is a blur of the right
-            // name and the wrong width — at sigma 2 this renderer
-            // spreads by 2.449 and a reader by 2.121, and the two pages
-            // do not match.
-            //
-            // What travels instead is the spread this renderer actually
-            // has: three boxes of width `w` have variance `3(w² − 1)/12`,
-            // so the blur it performs is one of `√(w² − 1) / 2`. That
-            // number lands right on *both* kinds of reader — one doing
-            // the spec's box passes picks `d = w`, odd, which is three
-            // boxes of `w` and so exactly this; one doing a true
-            // gaussian does the amount of blurring this actually is.
-            let w = 2.0 * chitrakar_render::blur::plane_radius(sigma) as f32 + 1.0;
-            let spread = ((w * w - 1.0).max(0.0)).sqrt() / 2.0;
+            // This renderer's three boxes spread by the sigma asked for
+            // (`blur::box_of`), so that is what a reader is told.
+            let spread = sigma;
             let reach = 3.0 * spread + 1.0;
             let (x, y, w, h) = softened_box(doc, group, child, reach).unwrap_or((
                 0.0,
@@ -1620,9 +1603,8 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
             (-big, -big, 2.0 * big, 2.0 * big)
         }
     };
-    // A blur is taken on the page, in device pixels, at the spread this
-    // renderer actually has (see the blur filter above), and written back
-    // in the units of the space the layer sits in.
+    // A blur is taken on the page, in device pixels, and written back in
+    // the units of the space the layer sits in.
     let scale = chitrakar_render::ancestor_space(doc, id)
         .max_scale()
         .max(1e-6);
@@ -1631,8 +1613,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
         if sigma <= 0.01 {
             return 0.0;
         }
-        let w = 2.0 * chitrakar_render::blur::plane_radius(sigma) as f32 + 1.0;
-        ((w * w - 1.0).max(0.0)).sqrt() / 2.0 / scale
+        sigma / scale
     };
     let tint = |color: &AuthoredColor, opacity: f32| {
         format!(
@@ -5141,11 +5122,8 @@ mod tests {
         let inside = &comment[comment.find("<!--").unwrap() + 4..comment.rfind("-->").unwrap()];
         assert!(!inside.contains("--"), "{comment}");
         // A blur is the one of them that does have an equivalent, and it
-        // is written rather than omitted. Its `stdDeviation` is not the
-        // sigma the document asks for but the spread this renderer's
-        // three box passes actually have — for sigma 2 that is √24 / 2 —
-        // which is the number that lands right on a reader doing the
-        // spec's box passes and on one doing a true gaussian alike.
+        // is written rather than omitted, as the sigma it is: this
+        // renderer's three box passes spread by exactly that.
         let mut soft = doc.clone();
         soft.apply(Command::AddNode {
             parent: root,
@@ -5162,7 +5140,7 @@ mod tests {
             "a blur is not omitted: {blurred}"
         );
         assert!(
-            blurred.contains(r#"<feGaussianBlur stdDeviation="2.4494898"/>"#),
+            blurred.contains(r#"<feGaussianBlur stdDeviation="2"/>"#),
             "the spread it actually has: {blurred}"
         );
         assert!(
@@ -6848,8 +6826,31 @@ mod tests {
             }
             let outline =
                 |e: &chitrakar_doc::Effect| matches!(e, chitrakar_doc::Effect::Outline { .. });
-            if n.effects.iter().any(outline) {
-                let effects = n.effects.iter().filter(|e| !outline(e)).cloned().collect();
+            // And a blur is at least the 1.41 pixels one always was here
+            // before a blur spread by its sigma: resvg moves a shadow by
+            // whole pixels, and blurs by less than two with a recursive
+            // filter that is rough under one, and a sharp shadow showed
+            // both. (A browser draws those as the page does.)
+            let scale = chitrakar_render::ancestor_space(&page, *id)
+                .max_scale()
+                .max(1e-6);
+            let least = std::f32::consts::SQRT_2 / scale;
+            let effects: Vec<_> = n
+                .effects
+                .iter()
+                .filter(|e| !outline(e))
+                .cloned()
+                .map(|mut e| {
+                    if let chitrakar_doc::Effect::DropShadow { blur, .. }
+                    | chitrakar_doc::Effect::InnerShadow { blur, .. }
+                    | chitrakar_doc::Effect::Blur { sigma: blur } = &mut e
+                    {
+                        *blur = blur.max(least);
+                    }
+                    e
+                })
+                .collect();
+            if effects != n.effects {
                 doc.apply(Command::SetEffects { id: *id, effects }).unwrap();
             }
         }

@@ -123,6 +123,38 @@ enum DrawnBy {
     State,
 }
 
+/// Whether a form sets text in the fonts of what draws it, having none
+/// of its own to set it in — itself, or by a form it draws.
+fn sets_text_in_anothers(form: &hayro::hayro_syntax::object::Stream<'_>, depth: usize) -> bool {
+    use hayro::hayro_syntax::object::{Dict, Name, Stream};
+    let res = form.dict().get::<Dict<'_>>(b"Resources");
+    if res.as_ref().is_some_and(|r| r.contains_key(b"Font")) {
+        return false;
+    }
+    // Too deep to follow, or not to be read: said rather than not.
+    if depth > 2 {
+        return true;
+    }
+    let Ok(content) = form.decoded() else {
+        return true;
+    };
+    if content.windows(2).any(|w| w == b"Tf") {
+        return true;
+    }
+    let Some(forms) = res.and_then(|r| r.get::<Dict<'_>>(b"XObject")) else {
+        return false;
+    };
+    let any = forms.keys().take(16).any(|k| {
+        forms.get::<Stream<'_>>(k.as_ref()).is_some_and(|x| {
+            x.dict()
+                .get::<Name<'_>>(b"Subtype")
+                .is_some_and(|t| t.as_str() == "Form")
+                && sets_text_in_anothers(&x, depth + 1)
+        })
+    });
+    any
+}
+
 /// The font resources a content stream sets text in (`/F1 12 Tf`), or
 /// `None` where there is no stream to read, or where something it draws
 /// may set text some other way (`may_set_text`: a form with no resources
@@ -745,14 +777,17 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                 }
                 None => false,
             },
-            // A state with a font. (One with a soft mask has its group's
-            // fonts read below, where they are its own; counted as setting
-            // text, every page with any transparency named every font it
-            // lists.)
-            DrawnBy::State => res
-                .ext_g_states
-                .get::<Dict<'_>>(name)
-                .is_none_or(|g| g.contains_key(b"Font")),
+            // A state with a font, or one whose soft mask sets text in
+            // the page's. (A mask's own fonts are read below; counting
+            // every mask as setting text, every page with any
+            // transparency named every font it lists, and counting none,
+            // words in a mask in the page's Calibri went unsaid.)
+            DrawnBy::State => res.ext_g_states.get::<Dict<'_>>(name).is_none_or(|g| {
+                g.contains_key(b"Font")
+                    || g.get::<Dict<'_>>(b"SMask")
+                        .and_then(|m| m.get::<Stream<'_>>(b"G"))
+                        .is_some_and(|group| sets_text_in_anothers(&group, 0))
+            }),
         }
     });
     let mut found = fonts_not_carried(
@@ -948,6 +983,36 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    /// Words in a soft mask with no fonts of its own are set in the
+    /// page's, and said; a mask that sets none leaves the page's unused
+    /// fonts unsaid.
+    #[test]
+    fn a_soft_masks_words_in_the_pages_font_are_said() {
+        let page = |mask: &str| {
+            let content = "/G gs 0 0 200 100 re f";
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /ExtGState << /G << /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >> >> >> >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Calibri >>".to_string(),
+                format!("<< /Type /XObject /Subtype /Form /Group << /S /Transparency /CS /DeviceGray >> /BBox [0 0 200 100] /Length {} >>\nstream\n{mask}\nendstream", mask.len()),
+            ])
+        };
+        let said = |mask: &str| {
+            render_pdf_page(&page(mask), 0, 72.0)
+                .unwrap()
+                .missing_fonts
+                .iter()
+                .any(|(n, _)| n.contains("Calibri"))
+        };
+        assert!(
+            said("1 g BT /F1 24 Tf 20 40 Td (Hi) Tj ET"),
+            "drawn, and said"
+        );
+        assert!(!said("1 g 0 0 100 100 re f"), "no words, nothing to say");
     }
 
     /// An annotation for print only (NoView) is not drawn into the

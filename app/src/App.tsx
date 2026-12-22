@@ -1748,9 +1748,18 @@ function afterThePress(then: () => void): void {
   // Only a press that is going on: F10 puts the typing aside with no
   // press at all, and a timer started then settled the number and took
   // the focus off the bar, and the arrows moved the layer.
-  window.addEventListener(
-    "pointerup",
-    () => {
+  const lifted = (e: PointerEvent) => {
+    window.removeEventListener("pointerup", lifted, true);
+    window.removeEventListener("pointercancel", lifted, true);
+    // A press the browser takes for itself — a finger sliding off a
+    // menu's title, read as a pan — ends with no lift and no click: left
+    // waiting, the number put aside was gone from its box until the next
+    // press anywhere, and went to the layer that one picked.
+    if (e.type === "pointercancel") {
+      window.setTimeout(then, 0);
+      return;
+    }
+    {
       let done = false;
       const go = () => {
         if (done) return;
@@ -1762,9 +1771,10 @@ function afterThePress(then: () => void): void {
       window.addEventListener("click", go, true);
       // A press that makes no click (let go of elsewhere) is done too.
       const late = window.setTimeout(go, 400);
-    },
-    { once: true, capture: true },
-  );
+    }
+  };
+  window.addEventListener("pointerup", lifted, true);
+  window.addEventListener("pointercancel", lifted, true);
 }
 function putTypingAside(): void {
   const el = document.activeElement;
@@ -1809,8 +1819,12 @@ let lastPressInMenus = false;
  * mouse's press took the focus there, ending the typing the drawer had
  * just given back, and a finger's tap pressed the button under the
  * scrim: the layer's eye, Undo. Only that press: a click made a moment
- * later is a press of its own, and was swallowed. */
+ * later is a press of its own, and was swallowed. Nor does it outlast
+ * the press: the window gone by the mouse's lift, no click came to end
+ * it, and the next one made by a key or by the editor itself — Enter on
+ * a button, Ctrl+O's file chooser — was swallowed in its place. */
 let scrimPress = false;
+let scrimPresses = 0;
 if (typeof window !== "undefined") {
   window.addEventListener(
     "mousedown",
@@ -1822,13 +1836,32 @@ if (typeof window !== "undefined") {
   window.addEventListener(
     "click",
     (e) => {
-      if (!scrimPress) return;
+      // A key's click, or one the editor makes, is no press.
+      if (!scrimPress || !e.isTrusted || e.detail === 0) return;
       scrimPress = false;
       e.preventDefault();
       e.stopPropagation();
     },
     true,
   );
+  for (const kind of ["pointerup", "pointercancel"] as const) {
+    window.addEventListener(
+      kind,
+      (e) => {
+        if (!scrimPress) return;
+        // A mouse's click follows its lift at once; a finger's after the
+        // mouse events its touch is followed by.
+        const which = scrimPresses;
+        window.setTimeout(
+          () => {
+            if (scrimPresses === which) scrimPress = false;
+          },
+          kind === "pointercancel" || e.pointerType === "mouse" ? 0 : 400,
+        );
+      },
+      true,
+    );
+  }
   for (const kind of ["pointerdown", "mousedown"] as const) {
     window.addEventListener(
       kind,
@@ -1847,6 +1880,7 @@ if (typeof window !== "undefined") {
     "pointerdown",
     (e) => {
       const t = e.target instanceof Element ? e.target : null;
+      scrimPresses += 1;
       scrimPress = !!t && t.matches(".modal-scrim, .sheet-scrim");
       if (e.pointerType === "touch" && t && t.matches(".modal-scrim, .sheet-scrim")) {
         holdFingersBack(e.pointerId);
@@ -2282,11 +2316,10 @@ const SETTLE_MS = 160;
 function engineOrigin(
   last: { scale: number; w: number; h: number; rawX: number; rawY: number; x: number; y: number },
   view: View,
-  viewport: [number, number],
+  [w, h]: [number, number],
   dpr: number,
 ): { x: number; y: number; panned: boolean } {
   const scale = Math.min(64, Math.max(0.01, view.zoom * dpr));
-  const [w, h] = [Math.round(viewport[0] * dpr), Math.round(viewport[1] * dpr)];
   const [rawX, rawY] = [view.x * dpr, view.y * dpr];
   const same = last.scale === scale && last.w === w && last.h === h;
   if (same && last.rawX === rawX && last.rawY === rawY) {
@@ -2296,6 +2329,17 @@ function engineOrigin(
   return { x: rawX, y: rawY, panned: false };
 }
 const MIN_SIZE = 2; // doc pixels, resize clamp
+
+/** How many of the screen's pixels the canvas covers: from the whole
+ * pixel its box starts nearest to the one it ends nearest, which is where
+ * the browser paints it. By its size alone, a box starting part way into
+ * a pixel (`at`) could be one more or one fewer, and the picture was
+ * stretched over that pixel: at 150% every other width of window drew the
+ * whole canvas a little soft. */
+function backingOf(viewport: [number, number], at: [number, number], dpr: number): [number, number] {
+  const along = (i: 0 | 1) => Math.max(0, Math.round((at[i] + viewport[i]) * dpr) - Math.round(at[i] * dpr));
+  return [along(0), along(1)];
+}
 
 /** A place on the canvas moved to the nearest whole pixel of the screen. */
 function onDevicePixel(v: number): number {
@@ -3891,6 +3935,8 @@ export function App() {
    * engine composites only what fits — so a print-sized page costs a
    * screenful of pixels to show, not nine megapixels. */
   const [viewport, setViewport] = useState<[number, number]>([1, 1]);
+  // Where the canvas's box starts in the window, for `backingOf`.
+  const [canvasAt, setCanvasAt] = useState<[number, number]>([0, 0]);
   const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
   // A window carried to a screen of another density keeps its size, so
   // nothing else redraws it: the canvas stayed at the old resolution,
@@ -6494,10 +6540,19 @@ export function App() {
       }
       was = now;
       setViewport(([w, h]) => (w === now[0] && h === now[1] ? [w, h] : now));
+      const box = host.getBoundingClientRect();
+      setCanvasAt((at) => (at[0] === box.left && at[1] === box.top ? at : [box.left, box.top]));
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(host);
+    // And when it covers other pixels of the screen at the same size: the
+    // rail moved to the other side, a bar grown by part of a pixel.
+    try {
+      if (canvasRef.current) observer.observe(canvasRef.current, { box: "device-pixel-content-box" });
+    } catch {
+      // A browser that does not measure in them (Safari).
+    }
     // The window's own resize too, which a change of screen sends when
     // the canvas keeps its size.
     window.addEventListener("resize", measure);
@@ -6530,13 +6585,14 @@ export function App() {
   // drafts and a heavy one only while it moves.
   useEffect(() => {
     if (!session) return;
-    const { x: ox, y: oy, panned } = engineOrigin(engineViewRef.current, view, viewport, dpr);
+    const backing = backingOf(viewport, canvasAt, dpr);
+    const { x: ox, y: oy, panned } = engineOrigin(engineViewRef.current, view, backing, dpr);
     const full = (): [number, number, number, number, number] => [
       view.zoom * dpr,
       ox,
       oy,
-      Math.round(viewport[0] * dpr),
-      Math.round(viewport[1] * dpr),
+      backing[0],
+      backing[1],
     ];
     const threshold =
       (window as unknown as { __chitrakarDraftMs?: number }).__chitrakarDraftMs ?? DRAFT_MS;
@@ -6567,8 +6623,8 @@ export function App() {
     };
     engineViewRef.current = {
       scale: Math.min(64, Math.max(0.01, view.zoom * dpr)),
-      w: Math.round(viewport[0] * dpr),
-      h: Math.round(viewport[1] * dpr),
+      w: backing[0],
+      h: backing[1],
       rawX: view.x * dpr,
       rawY: view.y * dpr,
       x: ox,
@@ -6579,7 +6635,7 @@ export function App() {
     // view only panned, when the engine presents the whole frame anyway.
     if (!panned) session.invalidate();
     present(session);
-  }, [session, view, viewport, dpr, docSize, present]);
+  }, [session, view, viewport, canvasAt, dpr, docSize, present]);
 
   // Ctrl+wheel, and a trackpad's pinch (which the browser sends as one),
   // over the panel, the rail or the bar zoomed the browser's page — the
@@ -10293,10 +10349,12 @@ export function App() {
     // A box needs both its sides; a line only needs its length. A
     // horizontal line's box is a side high, so asking every shape for
     // both sides would throw the line away as it was drawn.
+    // Less than two pixels is a slip of the hand — of the screen's,
+    // zoomed in: a rule one pixel thick drawn at 800%, eight of the
+    // screen's, was thrown away without a word.
+    const least = MIN_SIZE / Math.max(1, view.zoom);
     const enough =
-      drag.tool === "Line"
-        ? Math.hypot(w, h) >= MIN_SIZE
-        : w >= MIN_SIZE && h >= MIN_SIZE;
+      drag.tool === "Line" ? Math.hypot(w, h) >= least : w >= least && h >= least;
     if (drag.tool === "Crop") {
       // The frame is kept, not taken: it can be moved and resized, and
       // Enter, a double-click in it or the bar's Crop takes it. A press
@@ -10316,8 +10374,8 @@ export function App() {
           `Frame ${frameCount.current}`,
           Math.round(x0),
           Math.round(y0),
-          Math.round(w),
-          Math.round(h),
+          Math.max(1, Math.round(w)),
+          Math.max(1, Math.round(h)),
           JSON.stringify(hexColor("#ffffff")),
         );
         setSelected(id);
@@ -10676,20 +10734,6 @@ export function App() {
     // distance alone, it came back out mirrored on the far side, and the
     // handle stood as far from the pointer as the pointer had gone.
     const [sgnX, sgnY] = [west ? -1 : 1, north ? -1 : 1];
-    const spanX = (a: number) => Math.max(MIN_SIZE, (a - fx) * sgnX);
-    const spanY = (a: number) => Math.max(MIN_SIZE, (a - fy) * sgnY);
-    // What the corner started as far from the one holding still: the
-    // sides of the box being dragged, and the diagonal it runs along.
-    const [w0, h0] = [spanX(west ? x0 : x1), spanY(north ? y0 : y1)];
-    /** How far along that diagonal the cursor has come.
-     *
-     * A dragged corner keeps the shape's proportions unless shift is
-     * held, which is the way round that suits a picture: letting go of a
-     * photograph a little squashed is a mistake nobody notices until it
-     * is printed, and stretching one on purpose is the rarer ask. The
-     * corner follows the point on the diagonal nearest the cursor rather
-     * than either axis alone, so it tracks the line the shape's own
-     * proportions describe. */
     // Where a point of the box is on the page: the other way from
     // `boxPoint`, read off where three points of the page land.
     const pageOf = (() => {
@@ -10705,6 +10749,34 @@ export function App() {
         return [(d * u - c * v) / det, (a * v - b * u) / det];
       };
     })();
+    // What the corner started as far from the one holding still: the
+    // sides of the box being dragged, and the diagonal it runs along.
+    const [w0, h0] = [
+      Math.max(1e-6, ((west ? x0 : x1) - fx) * sgnX),
+      Math.max(1e-6, ((north ? y0 : y1) - fy) * sgnY),
+    ];
+    // That least is on the page, and never more than it started as: in
+    // the layer's own units, a strip one pixel wide drawn two hundred
+    // across would not move, and an icon of sixteen could not be made
+    // smaller than an eighth of itself.
+    const [unitX, unitY] = (() => {
+      if (!pageOf) return [1, 1];
+      const [o, a, b] = [pageOf(0, 0), pageOf(1, 0), pageOf(0, 1)];
+      return [Math.hypot(a[0] - o[0], a[1] - o[1]) || 1, Math.hypot(b[0] - o[0], b[1] - o[1]) || 1];
+    })();
+    const [leastX, leastY] = [Math.min(MIN_SIZE / unitX, w0), Math.min(MIN_SIZE / unitY, h0)];
+    const leastK = Math.min(1, MIN_SIZE / Math.max(w0 * unitX, h0 * unitY));
+    const spanX = (a: number) => Math.max(leastX, (a - fx) * sgnX);
+    const spanY = (a: number) => Math.max(leastY, (a - fy) * sgnY);
+    /** How far along that diagonal the cursor has come.
+     *
+     * A dragged corner keeps the shape's proportions unless shift is
+     * held, which is the way round that suits a picture: letting go of a
+     * photograph a little squashed is a mistake nobody notices until it
+     * is printed, and stretching one on purpose is the rarer ask. The
+     * corner follows the point on the diagonal nearest the cursor rather
+     * than either axis alone, so it tracks the line the shape's own
+     * proportions describe. */
     /** How far along its line from the point held still the corner has to
      * go to land on the line it caught, measured on the page — where the
      * line is. Read in the box's own axes, which a turned layer's are
@@ -10752,7 +10824,7 @@ export function App() {
       // exact — the corner is on that line and the other side follows
       // from the shape.
       const along = ((cx - fx) * sgnX * w0 + (cy - fy) * sgnY * h0) / (w0 * w0 + h0 * h0);
-      return Math.max(MIN_SIZE / Math.max(w0, h0), onCaught() ?? cornerCaught(along) ?? along);
+      return Math.max(leastK, onCaught() ?? cornerCaught(along) ?? along);
     };
     // A side moves one axis and leaves the other be, the way a side
     // handle does everywhere; only a corner keeps the proportions.
@@ -10828,7 +10900,7 @@ export function App() {
         if (Math.abs(k - k0) * Math.hypot(dx, dy) > tol * 1.5) return null;
         const shown: Guides = useX ? { x: [gx!.guide!], y: [] } : { x: [], y: [gy!.guide!] };
         setGuides((g) => (g.x[0] === shown.x[0] && g.y[0] === shown.y[0] ? g : shown));
-        return Math.max(MIN_SIZE / Math.max(w0, h0), k);
+        return Math.max(across ? leastX / w0 : leastY / h0, k);
       })();
       const sx = along ? 1 : free ? (across ? sideOnLine : null) ?? spanX(lx) / w0 : s;
       const sy = across ? 1 : free ? (along ? sideOnLine : null) ?? spanY(ly) / h0 : s;
@@ -15683,6 +15755,10 @@ export function App() {
   ): boolean => {
     try {
       const s = guardSession(guardCall(() => WasmSession.open(bytes)));
+      // Its page is one somebody made, as one chosen in the New window is:
+      // an empty poster saved with its guides and opened again took the
+      // size of the first picture placed on it, guides left off the page.
+      s.keep_page();
       // Opened — a file, or a draft taken back from a closed tab, whose
       // old slot lets it go — it is kept in this tab's slot straight away.
       untouchedStart.current = false;
@@ -15709,6 +15785,8 @@ export function App() {
       // Nor an anchor pressed there: Delete took the same-numbered
       // anchor off the new document's layer of the same id.
       pickedAnchorRef.current = null;
+      // Nor the place the last one was to be cloned from.
+      setCloneFrom(null);
       setCmyk(s.cmyk);
       // Nothing of the last document stays picked or half renamed: kept,
       // its other picks lit the new document's layers of the same ids,
@@ -15868,6 +15946,10 @@ export function App() {
       } else {
         openForeign(file);
       }
+    }).catch((err) => {
+      // A file the browser cannot read — moved since, on a disk gone, held
+      // by another program — was passed over without a word.
+      alert(`Could not read ${file.name}: ${said(err)}`);
     });
   };
 
@@ -17335,7 +17417,12 @@ export function App() {
   // arriving; not acting on an empty one does.
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      if (isTextEntry(e.target)) return;
+      const files = Array.from(e.clipboardData?.files ?? []);
+      const asFiles = files.length > 0 && !(files.length === 1 && files[0].type.startsWith("image/"));
+      // A box takes words; files with none beside them it does nothing
+      // with, and pasted over a window that opens with its caret in one
+      // (New document) they were dropped without a word.
+      if (isTextEntry(e.target) && !(asFiles && !e.clipboardData?.getData("text/plain"))) return;
       // Not into the document behind a window: Ctrl+V over Preferences or
       // Export placed the clipboard's picture under it, and the Export
       // window's picture changed beneath the person. Marked seen, so the
@@ -17343,8 +17430,6 @@ export function App() {
       // Files copied in the system's file manager go the way a drop goes:
       // a PDF or a document, or a picture whose type was not said, was
       // passed over and the last layers copied were pasted instead.
-      const files = Array.from(e.clipboardData?.files ?? []);
-      const asFiles = files.length > 0 && !(files.length === 1 && files[0].type.startsWith("image/"));
       if (aWindowIsUp()) {
         pasteSeen.current = true;
         e.preventDefault();
@@ -20195,10 +20280,19 @@ export function App() {
           // A number typed into the panel is taken before the press does
           // anything: the press picks another layer, the field is drawn
           // afresh for it, and the typing went with the old one, unsaid.
-          onPointerDownCapture={() => {
+          onPointerDownCapture={(e) => {
             const typed = document.activeElement;
             if (typed instanceof HTMLInputElement && settlesOnLeave.has(typed) && typed.value !== typed.defaultValue)
               typed.blur();
+            // Words picked in the panel or the bar go, as they do for a
+            // press anywhere else: picked from one to the other they run
+            // under the canvas, and every drag on it was the browser's
+            // own, of the words — no layer moved, no brush painted.
+            const picked = window.getSelection();
+            if (picked && !picked.isCollapsed && !isTextEntry(e.target)) picked.removeAllRanges();
+          }}
+          onDragStart={(e) => {
+            if (!isTextEntry(e.target)) e.preventDefault();
           }}
           onPointerDown={onHostPointerDown}
           onPointerMove={onHostPointerMove}
@@ -20572,13 +20666,13 @@ export function App() {
             // only word of what is on it.
             role="img"
             aria-label={`The page${docName ? `, ${docName}` : ""}: ${docSize[0]} by ${docSize[1]} pixels, ${layers.length === 1 ? "one layer" : `${layers.length} layers`} (listed in the Layers panel)`}
-            width={Math.round(viewport[0] * dpr)}
-            height={Math.round(viewport[1] * dpr)}
+            width={backingOf(viewport, canvasAt, dpr)[0]}
+            height={backingOf(viewport, canvasAt, dpr)[1]}
             /* Where the document's origin sits in the backing store, and
                how many of its pixels one document pixel takes — published
                so anything reading it can convert into it. */
-            data-origin-x={engineOrigin(engineViewRef.current, view, viewport, dpr).x}
-            data-origin-y={engineOrigin(engineViewRef.current, view, viewport, dpr).y}
+            data-origin-x={engineOrigin(engineViewRef.current, view, backingOf(viewport, canvasAt, dpr), dpr).x}
+            data-origin-y={engineOrigin(engineViewRef.current, view, backingOf(viewport, canvasAt, dpr), dpr).y}
             data-frame-scale={view.zoom * dpr}
             style={{ width: viewport[0], height: viewport[1] }}
             onDoubleClick={onCanvasDoubleClick}

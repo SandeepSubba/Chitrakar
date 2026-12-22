@@ -3949,6 +3949,9 @@ impl Session {
             // was the offset outline came out a border's width larger.
             if let Some(line) = stroke.as_mut() {
                 *line = stroke_as_path(shape, line);
+                // Its widths are the old outline's anchors': the new one
+                // has others, and its corners came out thinned anywhere.
+                line.widths.clear();
             }
             *shape = chitrakar_doc::VectorShape::Path {
                 points: shift(&rings[0]),
@@ -5024,6 +5027,10 @@ impl Session {
                 let mut s = stroke_as_path(shape, line);
                 s.dash = s.dash.iter().map(|d| d * scale).collect();
                 s.dash_offset *= scale;
+                // An end's widths are its own anchors', and a step has
+                // others: kept where only one end has a line, they fell
+                // anywhere along it.
+                s.widths.clear();
                 s
             };
             let stroke = match (stroke_a, stroke_b) {
@@ -5035,7 +5042,6 @@ impl Session {
                     let mut s = if t < 0.5 { x.clone() } else { y.clone() };
                     s.color = blended_color(&x.color, &y.color, t);
                     s.width = x.width * scale_a + (y.width * scale_b - x.width * scale_a) * t;
-                    s.widths.clear();
                     Some(s)
                 }
                 (Some(x), None) if t < 0.5 => {
@@ -5167,6 +5173,11 @@ impl Session {
         // Opacity stays where it is. Source-over with a weight is
         // associative, so it comes out the same either way — and leaving
         // it means the adjustment reads the layer as the page shows it.
+        // Except under an outline or a bevel, which are drawn round where
+        // the layer is solid: on the wrapper they would find a faint
+        // layer in it, and a photograph at 45% with an outline changed
+        // before the adjustment was set to anything. There the fade goes
+        // with them.
         //
         // So do its effects. Left on the layer inside, a shadow and an
         // outline were part of what the adjustment read — Invert turned a
@@ -5185,6 +5196,10 @@ impl Session {
         // frame grew, whatever it had been pinned to.
         wrapper.pinned = held.pinned;
         let had_effects = !held.effects.is_empty();
+        let fade_goes = held.opacity < 1.0 && held.effects.iter().any(edged_effect);
+        if fade_goes {
+            wrapper.opacity = held.opacity;
+        }
         let mut cmds = vec![
             Command::AddNode {
                 parent,
@@ -5205,6 +5220,9 @@ impl Session {
         }
         if held.clipped {
             cmds.push(Command::SetClipped { id, clipped: false });
+        }
+        if fade_goes {
+            cmds.push(Command::SetOpacity { id, opacity: 1.0 });
         }
         if had_effects {
             cmds.push(Command::SetEffects {
@@ -6454,8 +6472,36 @@ impl Session {
             };
             let Bounds::Rect(x0, y0, x1, y1) = said else {
                 // An adjustment or a filter fills whatever it is in and
-                // has no box to pin by; it needs no moving either. Its
-                // mask does — a graduated filter's fade is somewhere on
+                // has no box to pin by. A twirl's, a pinch's and a radial
+                // blur's centre is a share of the frame, and is pinned by
+                // the frame's own box: left as it was, widening the frame
+                // slid the twirl off what it was turning.
+                if let NodeKind::Filter(filter) = &kid.kind {
+                    let (sx, tx) = Self::axis(kid.pinned.x, 0.0, *w0, dw);
+                    let (sy, ty) = Self::axis(kid.pinned.y, 0.0, *h0, dh);
+                    let mut out = filter.clone();
+                    if let chitrakar_doc::Filter::Twirl { center, .. }
+                    | chitrakar_doc::Filter::Pinch { center, .. }
+                    | chitrakar_doc::Filter::RadialBlur { center, .. } = &mut out
+                    {
+                        *center = [
+                            (sx * center[0] * w0 + tx) / width,
+                            (sy * center[1] * h0 + ty) / height,
+                        ];
+                    }
+                    if let chitrakar_doc::Filter::Twirl { radius, .. }
+                    | chitrakar_doc::Filter::Pinch { radius, .. } = &mut out
+                    {
+                        *radius *= sx.min(sy) * w0.min(*h0) / width.min(height);
+                    }
+                    if out != *filter {
+                        cmds.push(Command::SetKind {
+                            id: child,
+                            kind: Box::new(NodeKind::Filter(out)),
+                        });
+                    }
+                }
+                // Its mask does — a graduated filter's fade is somewhere on
                 // the page, and the panel offers it pins — so the mask is
                 // pinned by the frame's own box and moved as a layer
                 // there would be.
@@ -13346,12 +13392,7 @@ impl Session {
         // so they are not the same round a faded layer as round the group
         // that holds it whole: given to a layer at 40%, an outline drew
         // round the faint layer, and a bevel lit it, otherwise.
-        let edged = effects.iter().any(|e| {
-            matches!(
-                e,
-                chitrakar_doc::Effect::Outline { .. } | chitrakar_doc::Effect::Bevel { .. }
-            )
-        });
+        let edged = effects.iter().any(edged_effect);
         let hand_effects = !effects.is_empty()
             && children.len() == 1
             && self.doc.node(children[0]).is_ok_and(|c| {
@@ -13363,12 +13404,22 @@ impl Session {
                     && (c.opacity >= 1.0 || !edged)
                     && !matches!(c.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
             });
+        // Its fade the same: one layer inside, blended plainly and wearing
+        // nothing of its own, is as faint either way. A faded layer's "Only
+        // on" wrapper carries its fade, and could not be dissolved.
+        let hand_fade = self.doc.node(id)?.opacity < 1.0
+            && children.len() == 1
+            && self.doc.node(children[0]).is_ok_and(|c| {
+                c.effects.is_empty()
+                    && c.blend == chitrakar_doc::BlendMode::Normal
+                    && !matches!(c.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
+            });
         {
             // What this group says about itself as a whole, and so has
             // nobody inside to say it instead.
             let g = self.doc.node(id)?;
             let mut whole: Vec<&str> = Vec::new();
-            if g.opacity < 1.0 {
+            if g.opacity < 1.0 && !hand_fade {
                 whole.push("an opacity of its own");
             }
             if g.blend != chitrakar_doc::BlendMode::Normal {
@@ -13440,6 +13491,13 @@ impl Session {
                 effects: self.doc.node(id)?.effects.clone(),
             });
         }
+        if hand_fade {
+            cmds.push(Command::SetOpacity {
+                id: children[0],
+                opacity: self.doc.node(id)?.opacity * self.doc.node(children[0])?.opacity,
+            });
+        }
+        let page = (self.doc.meta.width as f32, self.doc.meta.height as f32);
         for (i, child) in children.iter().enumerate() {
             let marked = self.doc.node(*child)?.clipped;
             if pinned != chitrakar_doc::Pinning::default()
@@ -13460,6 +13518,29 @@ impl Session {
             }
             if group_t != Transform::default() {
                 let kid = self.doc.node(*child)?;
+                // A filter's lengths and direction are read through the
+                // group, and its centre in it: out of a group at half its
+                // size a blur came out twice as strong, and a twirl
+                // elsewhere. (In a frame its centre is the frame's.)
+                if let NodeKind::Filter(filter) = &kid.kind {
+                    let mut out = filter.carried_on_page(group_t, page, page, true);
+                    if self.doc.in_a_frame(id)
+                        && matches!(
+                            filter,
+                            chitrakar_doc::Filter::Twirl { .. }
+                                | chitrakar_doc::Filter::Pinch { .. }
+                                | chitrakar_doc::Filter::RadialBlur { .. }
+                        )
+                    {
+                        out = filter.clone();
+                    }
+                    if out != *filter {
+                        cmds.push(Command::SetKind {
+                            id: *child,
+                            kind: Box::new(NodeKind::Filter(out)),
+                        });
+                    }
+                }
                 cmds.push(Command::SetTransform {
                     id: *child,
                     transform: group_t.compose(kid.transform),
@@ -17395,6 +17476,15 @@ pub(crate) fn past_f32(value: &serde_json::Value) -> bool {
         }
     }
     false
+}
+
+/// An effect drawn round where its layer is solid, which finds a faded
+/// layer otherwise than a whole one: an outline, a bevel.
+fn edged_effect(e: &chitrakar_doc::Effect) -> bool {
+    matches!(
+        e,
+        chitrakar_doc::Effect::Outline { .. } | chitrakar_doc::Effect::Bevel { .. }
+    )
 }
 
 /// A path with an anchor put on its outline, as `Session::anchored`
@@ -31812,6 +31902,153 @@ mod tests {
             (step_w - end_w).abs() < 3.0,
             "the step is as wide as the ends: {step_w} against {end_w}"
         );
+    }
+
+    /// An outline is drawn round where a layer is solid, so "Only on" a
+    /// faded layer wearing one takes the fade with it: an adjustment that
+    /// does nothing changes nothing, and the wrapper dissolves again.
+    #[test]
+    fn only_on_a_faded_outlined_layer_changes_nothing() {
+        let mut s = Session::new(120, 120, ColorMode::Rgb);
+        let id = add_rect(&mut s, "sq", 60.0, 60.0);
+        s.apply(Command::SetTransform {
+            id,
+            transform: Transform::translation(30.0, 30.0),
+        })
+        .unwrap();
+        s.apply(Command::SetOpacity { id, opacity: 0.45 }).unwrap();
+        s.apply(Command::SetEffects {
+            id,
+            effects: vec![chitrakar_doc::Effect::Outline {
+                width: 8.0,
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        let before = chitrakar_render::render(s.document()).unwrap();
+        let same = |s: &Session, when: &str| {
+            let now = chitrakar_render::render(s.document()).unwrap();
+            for (i, (p, q)) in before.pixels.iter().zip(&now.pixels).enumerate() {
+                assert!(
+                    (p.r - q.r).abs() < 2e-3 && (p.a - q.a).abs() < 2e-3,
+                    "{when}: pixel {i} was {p:?} and is {q:?}"
+                );
+            }
+        };
+        let adj = s
+            .adjust_node(
+                id,
+                Node::adjustment(
+                    "Exposure",
+                    chitrakar_doc::Adjustment::Exposure { stops: 0.0 },
+                ),
+            )
+            .unwrap();
+        same(&s, "wrapped");
+        let wrapper = s.document().parent_of(id).unwrap();
+        for &kid in s.document().children_of(wrapper).unwrap().to_vec().iter() {
+            if kid != id {
+                s.apply(Command::RemoveNode { id: kid }).unwrap();
+            }
+        }
+        let _ = adj;
+        s.ungroup_node(wrapper).unwrap();
+        same(&s, "dissolved");
+        assert_eq!(s.document().node(id).unwrap().opacity, 0.45);
+    }
+
+    /// A filter let out of a group at half its size keeps the strength and
+    /// the place it had there.
+    #[test]
+    fn a_filter_ungrouped_keeps_its_strength() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let sq = add_rect(&mut s, "sq", 200.0, 200.0);
+        let group = s.group_nodes(&[sq], "g").unwrap();
+        for filter in [
+            chitrakar_doc::Filter::GaussianBlur { sigma: 12.0 },
+            chitrakar_doc::Filter::Twirl {
+                degrees: 90.0,
+                radius: 0.5,
+                center: [0.25, 0.25],
+            },
+        ] {
+            let id = s.document().peek_next_id();
+            s.apply(Command::AddNode {
+                parent: group,
+                index: s.document().children_of(group).unwrap().len(),
+                node: Box::new(Node::filter("f", filter)),
+            })
+            .unwrap();
+            assert!(s.document().node(id).is_ok());
+        }
+        s.apply(Command::SetTransform {
+            id: group,
+            transform: Transform {
+                a: 0.5,
+                b: 0.0,
+                c: 0.0,
+                d: 0.5,
+                e: 40.0,
+                f: 20.0,
+            },
+        })
+        .unwrap();
+        let before = chitrakar_render::render(s.document()).unwrap();
+        s.ungroup_node(group).unwrap();
+        let after = chitrakar_render::render(s.document()).unwrap();
+        for (i, (p, q)) in before.pixels.iter().zip(&after.pixels).enumerate() {
+            assert!((p.a - q.a).abs() < 0.02, "pixel {i} was {p:?} and is {q:?}");
+        }
+    }
+
+    /// A twirl inside a frame turns about a place in the frame: the page
+    /// made wider leaves it, and the frame made wider leaves it over what
+    /// it was turning.
+    #[test]
+    fn a_twirl_in_a_frame_stays_where_it_is_in_it() {
+        let mut s = Session::new(800, 600, ColorMode::Rgb);
+        let white = chitrakar_color::AuthoredColor::Srgb {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let frame = s
+            .add_artboard("Frame", 100.0, 100.0, 400.0, 300.0, Some(white))
+            .unwrap();
+        let id = s.document().peek_next_id();
+        let twirl = chitrakar_doc::Filter::Twirl {
+            degrees: 90.0,
+            radius: 0.5,
+            center: [0.25, 0.5],
+        };
+        s.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: Box::new(Node::filter("t", twirl.clone())),
+        })
+        .unwrap();
+        s.resize_canvas(1600, 900, 0.0, 0.0).unwrap();
+        assert_eq!(s.document().node(id).unwrap().kind, NodeKind::Filter(twirl));
+        for cmd in s
+            .artboard_resize_cmds(frame, 800.0, 300.0, 0.0, 0.0)
+            .unwrap()
+        {
+            s.apply(cmd).unwrap();
+        }
+        let NodeKind::Filter(chitrakar_doc::Filter::Twirl { center, radius, .. }) =
+            &s.document().node(id).unwrap().kind
+        else {
+            panic!("still a twirl");
+        };
+        assert!((center[0] - 0.125).abs() < 1e-6 && (center[1] - 0.5).abs() < 1e-6);
+        assert!((radius - 0.5).abs() < 1e-6, "{radius}");
     }
 
     /// A copy's own layer deleted lets the copy follow the original there

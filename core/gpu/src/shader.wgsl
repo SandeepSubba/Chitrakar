@@ -1775,7 +1775,8 @@ fn speck(cell: vec2i, seed: u32) -> f32 {
 }
 
 // One box-blur pass along an axis: the average of the 2r+1 texels
-// centred on this one, taken from the texture bound as an image.
+// centred on this one, and the part of the next each way that the
+// radius's fraction says, taken from the texture bound as an image.
 //
 // Three of these each way approximate a Gaussian, which is the CPU
 // renderer's blur and so is this one's — same radius, same passes, same
@@ -1784,7 +1785,9 @@ fn speck(cell: vec2i, seed: u32) -> f32 {
 // running window does when it runs off the end of a lane.
 @fragment
 fn fs_box(in: ImageOut) -> @location(0) vec4f {
-    let radius = i32(in.params.x);
+    let radius = i32(floor(in.params.x));
+    let part = in.params.x - floor(in.params.x);
+    let ends = select(0, 1, part > 0.0);
     let vertical = in.params.y != 0.0;
     // What the window finds when it runs off the end of the line.
     // Repeating the edge is right for a blur *filter*, which reads what
@@ -1809,22 +1812,23 @@ fn fs_box(in: ImageOut) -> @location(0) vec4f {
     }
     let here = vec2i(floor(in.uv * page.size));
     var sum = vec4f(0.0, 0.0, 0.0, 0.0);
-    for (var i = -radius; i <= radius; i = i + 1) {
+    for (var i = -radius - ends; i <= radius + ends; i = i + 1) {
         var p = here;
         if vertical {
             p.y = p.y + i;
         } else {
             p.x = p.x + i;
         }
+        let much = select(1.0, part, abs(i) > radius);
         if nothing {
             if p.x >= first.x && p.y >= first.y && p.x <= last.x && p.y <= last.y {
-                sum = sum + textureLoad(image, p, 0);
+                sum = sum + textureLoad(image, p, 0) * much;
             }
         } else {
-            sum = sum + textureLoad(image, clamp(p, lo, hi), 0);
+            sum = sum + textureLoad(image, clamp(p, lo, hi), 0) * much;
         }
     }
-    return sum / f32(2 * radius + 1);
+    return sum / (f32(2 * radius + 1) + 2.0 * part);
 }
 
 // A smear along a line: the average of `params.x` taps, `params.yz`

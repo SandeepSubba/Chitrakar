@@ -549,6 +549,25 @@ fn whole() -> f32 {
 pub const POLYGON_MOST: u32 = 100;
 pub const POLYGON_FEWEST: u32 = 3;
 
+impl NodeKind {
+    /// Whether a drawn shape's size is one a layer can be placed at
+    /// (`Transform::within_reason`): its outline is twice an ellipse's
+    /// radius, and one of 2e38 made a path was infinite.
+    pub fn sized_within_reason(&self) -> bool {
+        let near = |v: f32| v.is_finite() && v.abs() <= 1e9;
+        match self {
+            NodeKind::Vector { shape, .. } => match shape {
+                VectorShape::Rect { width, height, .. } => near(*width) && near(*height),
+                VectorShape::Ellipse { rx, ry } | VectorShape::Polygon { rx, ry, .. } => {
+                    near(*rx) && near(*ry)
+                }
+                VectorShape::Path { .. } => true,
+            },
+            _ => true,
+        }
+    }
+}
+
 impl VectorShape {
     /// A polygon's corners, in order round it from the top, in its box:
     /// `points` of them, or twice that for a star. Numbers that are no numbers are

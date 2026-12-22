@@ -13144,6 +13144,9 @@ assert(
   const done = () => page.locator(".history li:not(.history-start):not(.future)").count();
   const doneAt = await done();
   await soften.fill("12");
+  // Drawn before the key, as it is for a hand: both in one frame, on a
+  // busy machine, and the box never saw itself change back.
+  await page.waitForTimeout(100);
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(200);
   assert(
@@ -25413,6 +25416,141 @@ assert(
   await page.waitForTimeout(250);
   dialogAnswer = "accept";
   assert(/already wears a mask/.test(lastDialog ?? "") && (await steps()) === masked, `a mask worn already is asked about, and kept when declined (${lastDialog})`);
+}
+
+// 9eb. The hundred-and-seventeenth audit. A window shut by its scrim takes
+// that press and nothing after it: the next command by key was swallowed.
+// A number typed and a press the browser takes for itself (a finger
+// sliding off a menu's title) is settled on its layer then. Files pasted
+// over a window with its caret in a field wait for the window.
+{
+  await newDocument(400, 300, "rgb");
+  await page.keyboard.press("Control+Comma");
+  await page.waitForSelector('[role=dialog][aria-label="Preferences"]');
+  await page.mouse.move(5, 400);
+  await page.mouse.down();
+  await page.waitForTimeout(80);
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  assert((await page.locator(".modal-scrim").count()) === 0, "a press on the scrim shuts Preferences");
+  const asked = page.waitForEvent("filechooser", { timeout: 3000 }).catch(() => null);
+  await page.keyboard.press("Control+o");
+  assert((await asked) !== null, "and Ctrl+O just after opens the file chooser");
+
+  await pickTool("Rect");
+  const pg = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [pg.x + (x * pg.width) / 400, pg.y + (y * pg.height) / 300];
+  await page.mouse.move(...at(50, 50));
+  await page.mouse.down();
+  await page.mouse.move(...at(150, 120), { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const x = page.locator('input[aria-label="X position"]');
+  await x.focus();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("120");
+  await page.evaluate(() => {
+    const title = document.querySelector(".menubar .menu-label");
+    const send = (type) =>
+      title.dispatchEvent(
+        new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: "touch" }),
+      );
+    send("pointerdown");
+    send("pointercancel");
+  });
+  await page.waitForTimeout(300);
+  assert((await x.inputValue()) === "120", `a number typed is settled as the press is called off (${await x.inputValue()})`);
+
+  await page.keyboard.press("Control+n");
+  await page.waitForSelector('[role=dialog][aria-label="New document"]');
+  await page.locator('input[aria-label="Width"]').focus();
+  const rows = await page.locator(".panel ul li").count();
+  await page.evaluate(() => {
+    const svg = (c) => `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="${c}"/></svg>`;
+    const dt = new DataTransfer();
+    dt.items.add(new File([svg("red")], "a.svg", { type: "image/svg+xml" }));
+    dt.items.add(new File([svg("blue")], "b.svg", { type: "image/svg+xml" }));
+    document.activeElement.dispatchEvent(
+      new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }),
+    );
+  });
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(1200);
+  assert(
+    (await page.locator(".panel ul li").count()) > rows,
+    "files pasted over New document, its caret in a field, are placed once it closes",
+  );
+}
+
+// 9ec. The hundred-and-seventeenth audit's canvas. Words picked from the
+// panel to the bar run under the canvas, and every drag on it was the
+// browser's own, of the words. A rule one pixel thick is drawn zoomed in.
+// The canvas holds as many pixels as the screen paints it over.
+{
+  await newDocument(400, 300, "rgb");
+  await pickTool("Rect");
+  const at = async (x, y) => {
+    const pg = await page.locator("#engine-page").boundingBox();
+    return [pg.x + (x * pg.width) / 400, pg.y + (y * pg.height) / 300];
+  };
+  await page.mouse.move(...(await at(50, 50)));
+  await page.mouse.down();
+  await page.mouse.move(...(await at(150, 120)), { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await pickTool("Move");
+  const picked = await page.evaluate(() => {
+    const [from, to] = [document.querySelector(".topbar, .menubar"), document.querySelector(".panel")];
+    const range = document.createRange();
+    range.setStart(from, 0);
+    range.setEnd(to, to.childNodes.length);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return !sel.isCollapsed;
+  });
+  assert(picked, "words are picked from the bar to the panel");
+  const x = page.locator('input[aria-label="X position"]');
+  const was = Number(await x.inputValue());
+  await page.mouse.move(...(await at(100, 85)));
+  await page.mouse.down();
+  await page.mouse.move(...(await at(160, 125)), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const now = Number(await x.inputValue());
+  assert(now > was + 30, `a layer still drags under them (${was} to ${now})`);
+
+  // A rule less than two pixels thick, at 800%.
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(200);
+  for (let i = 0; i < 14; i++) await page.keyboard.press("Control+Equal");
+  await page.waitForTimeout(300);
+  await pickTool("Rect");
+  const zoom = Number(await page.getAttribute("#engine-canvas", "data-frame-scale"));
+  const c = await page.locator("#engine-canvas").boundingBox();
+  const [cx, cy] = [c.x + c.width / 2, c.y + c.height / 2];
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 20 * zoom, cy + 1.2 * zoom, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  assert(
+    zoom >= 4 && (await page.locator(".panel ul li .layer-name").count()) === 1,
+    `a rule a pixel thick is drawn at ${zoom * 100}%`,
+  );
+  const backing = await page.evaluate(() => {
+    const c = document.getElementById("engine-canvas");
+    const r = c.getBoundingClientRect();
+    const d = window.devicePixelRatio;
+    return [
+      c.width - (Math.round(r.right * d) - Math.round(r.left * d)),
+      c.height - (Math.round(r.bottom * d) - Math.round(r.top * d)),
+    ];
+  });
+  assert(backing[0] === 0 && backing[1] === 0, `the canvas is as many pixels as it is painted over (${backing})`);
+  await page.keyboard.press("Control+0");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

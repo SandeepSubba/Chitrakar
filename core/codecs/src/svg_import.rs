@@ -2656,10 +2656,10 @@ impl Page {
     }
 
     /// The engine's blur for a reader's standard deviation in the
-    /// filter's space: the one whose spread — what the exporter writes
-    /// for it (`svg::effect_filter`) — is nearest, so an effect that went
-    /// out comes back as itself. The engine blurs by three boxes of one
-    /// radius, `r`, and spreads by `√(r(r+1))`.
+    /// filter's space: the same one, since the engine's blur spreads by
+    /// what it is asked for, and what the exporter writes
+    /// (`svg::effect_filter`), so an effect that went out comes back as
+    /// itself.
     ///
     /// In the page's units, as an offset is (`offset`): a layer brought
     /// in stands on the page. This was in the filter's own units, so a
@@ -2676,20 +2676,7 @@ impl Page {
         if s.is_nan() || s <= 0.01 {
             return 0.0;
         }
-        let spread = |r: f32| (r * (r + 1.0)).sqrt();
-        // `√(r(r+1))` is within a sixteenth of `r + ½` from one up, so
-        // the nearest radius is there or beside it. Counted up from one,
-        // a blur a file said was a billion wide was a billion steps.
-        let guess = (s - 0.5).round().max(1.0);
-        let r = [guess - 1.0, guess, guess + 1.0]
-            .into_iter()
-            .filter(|r| *r >= 1.0)
-            .min_by(|a, b| (spread(*a) - s).abs().total_cmp(&(spread(*b) - s).abs()))
-            .unwrap_or(1.0);
-        // The sigma the engine turns into that radius: its box width is
-        // the W3C's, `⌊σ·3√(2π)/4 + ½⌋`, halved; `2r` halves to `r`.
-        let k = 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0;
-        2.0 * r / k
+        s
     }
 
     /// One effect from the primitive that makes it, coloured: a flood
@@ -9774,13 +9761,10 @@ mod tests {
         );
     }
 
-    /// Every blur the engine has comes back at its own radius: what the
-    /// exporter writes for it (`√(r(r+1))` at the engine's radius `r`)
-    /// is read back to a blur of that radius on the page, from a filter
-    /// in the page's units and from one in a space scaled by two.
+    /// Every blur comes back as it went out: from a filter in the page's
+    /// units and from one in a space scaled by two.
     #[test]
-    fn a_blur_exported_comes_back_at_its_radius() {
-        use chitrakar_render::blur::plane_radius;
+    fn a_blur_exported_comes_back_as_it_went() {
         for scale in [1.0f32, 2.0] {
             let page = Page {
                 at: usvg::Transform::from_scale(scale, scale),
@@ -9789,13 +9773,10 @@ mod tests {
             };
             for k in 2..240 {
                 let blur = k as f32 * 0.05;
-                let r = plane_radius(blur * scale) as f32;
-                let written = (r * (r + 1.0)).sqrt() / scale;
-                let back = page.blur(written);
-                assert_eq!(
-                    plane_radius(back),
-                    plane_radius(blur * scale),
-                    "a blur of {blur} at scale {scale} wrote {written} and read {back}"
+                let back = page.blur(blur);
+                assert!(
+                    (back - blur * scale).abs() < 1e-3,
+                    "a blur of {blur} at scale {scale} came back {back}"
                 );
             }
         }
