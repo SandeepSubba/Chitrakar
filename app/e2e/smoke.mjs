@@ -21863,6 +21863,17 @@ assert(
     );
   const before = await layerCount();
   const erred = shellErrors.length;
+  // One that is not there is said to be that, not a file of no kind.
+  await drop(["/home/ané/Notes/gone.chitra"]);
+  await shell.waitForTimeout(300);
+  const lost = shellErrors.splice(erred);
+  assert(
+    lost.length === 1 && /Could not read gone\.chitra: .*No such file/.test(lost[0]),
+    `a dropped file that cannot be read is said to be that (${lost.join(" | ")})`,
+  );
+  await shell.evaluate(() =>
+    window.__shell.fs.set("/home/ané/Notes/list.txt", new TextEncoder().encode("eggs, flour, milk")),
+  );
   await drop(["/home/ané/Notes/list.txt"]);
   await shell.waitForTimeout(300);
   assert((await layerCount()) === before, "a dropped file that is not a picture is passed over");
@@ -25685,6 +25696,82 @@ assert(
     /have not been saved/.test(lastDialog) && (await page.locator('[role=dialog][aria-label="New document"]').count()) === 0,
     `New asks about a path half drawn (${lastDialog})`,
   );
+}
+
+// 9ef. The hundred-and-twentieth audit. A path half drawn is put in once
+// by New from the menu, which asks after it; a word processor's soft line
+// break is a line break; and a file the system opens the app with that has
+// gone is said, and does not take the others with it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 }, serviceWorkers: "block" });
+  await ctx.addInitScript(() => {
+    Object.defineProperty(window, "launchQueue", {
+      configurable: true,
+      value: { setConsumer: (fn) => (window.__launched = fn) },
+    });
+  });
+  const p = await ctx.newPage();
+  const told = [];
+  p.on("dialog", (d) => {
+    told.push(d.message());
+    return d.type() === "confirm" ? d.dismiss() : d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const pg = await p.locator("#engine-page").boundingBox();
+  const rows = p.locator(".panel ul li");
+  await p.locator("#engine-canvas").hover();
+  await p.keyboard.press("p");
+  for (const [x, y] of [
+    [60, 60],
+    [120, 90],
+    [70, 150],
+  ]) {
+    await p.mouse.click(pg.x + x, pg.y + y);
+    await p.waitForTimeout(120);
+  }
+  await p.click('.menu-label:text-is("File")');
+  await p.locator(".menu-pop:not(.sub) > .menu-item", { hasText: "New document" }).first().click();
+  await p.waitForTimeout(400);
+  assert(told.some((t) => /have not been saved/.test(t)), `New asks about a path half drawn (${told})`);
+  assert((await rows.count()) === 1, `and has put it in once (${await rows.count()} layers)`);
+
+  await p.keyboard.press("t");
+  await p.mouse.click(pg.x + 200, pg.y + 200);
+  await p.waitForSelector("textarea.inline-text");
+  await p.keyboard.press("Control+a");
+  await p.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "Line one\vLine two");
+    document.activeElement.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+  });
+  await p.waitForTimeout(200);
+  const words = await p.locator("textarea.inline-text").inputValue();
+  assert(words === "Line one\nLine two", `a soft break pasted breaks the line (${JSON.stringify(words)})`);
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+
+  const before = await rows.count();
+  told.length = 0;
+  await p.evaluate(async () => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 20;
+    c.getContext("2d").fillRect(0, 0, 20, 20);
+    const png = await new Promise((r) => c.toBlob(r));
+    window.__launched({
+      files: [
+        { name: "gone.png", getFile: async () => Promise.reject(new DOMException("gone", "NotFoundError")) },
+        { name: "here.png", getFile: async () => new File([png], "here.png", { type: "image/png" }) },
+      ],
+    });
+  });
+  await p.waitForTimeout(1200);
+  assert((await rows.count()) === before + 1, `the file that is there is placed (${before} to ${await rows.count()})`);
+  assert(told.length === 1 && /Could not read gone\.png/.test(told[0]), `and the one that has gone is said (${told})`);
+  await ctx.close();
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

@@ -890,6 +890,9 @@ fn inflate_capped(data: &[u8]) -> Result<Vec<u8>, String> {
 /// is asked about here, before the reader is handed the file.
 const SVG_NUMBER_MOST: f64 = 1e9;
 
+/// The most path data an SVG may hold, in bytes.
+const SVG_OUTLINES_MOST: usize = 96_000_000;
+
 /// How lopsided a picture's box may be before the reader cannot place it:
 /// one about a billion times wider than tall stopped it outright.
 const IMAGE_SHAPE_MOST: f64 = 1e6;
@@ -1819,6 +1822,22 @@ fn past_reason(data: &[u8]) -> Option<String> {
         "font-family",
         "version",
     ];
+    // Outlines are the one thing a file holds that the page keeps whole, and
+    // several times over while it is read: a quarter of a megabyte that
+    // unpacked to a single path of a hundred and forty stopped the engine.
+    let outlines: usize = doc
+        .descendants()
+        .filter(|n| n.is_element())
+        .flat_map(|n| n.attributes())
+        .filter(|a| matches!(a.name(), "d" | "points"))
+        .map(|a| a.value().len())
+        .sum();
+    if outlines > SVG_OUTLINES_MOST {
+        return Some(format!(
+            "this file holds {} MB of outlines, more than the editor brings in",
+            outlines / 1_000_000
+        ));
+    }
     for node in doc.descendants().filter(|n| n.is_element()) {
         for a in node.attributes() {
             let name = a.name();
@@ -3159,7 +3178,16 @@ fn draws_more_than_one(group: &usvg::Group) -> bool {
             }
             match child {
                 usvg::Node::Group(g) => count(g, n),
-                usvg::Node::Path(p) if p.is_visible() => *n += 1,
+                // Filled or lined with a pattern beside a plain paint, a
+                // path comes in as a picture and a shape.
+                usvg::Node::Path(p) if p.is_visible() => {
+                    let pattern = |paint: &usvg::Paint| matches!(paint, usvg::Paint::Pattern(_));
+                    let split = match (p.fill(), p.stroke()) {
+                        (Some(f), Some(s)) => pattern(f.paint()) || pattern(s.paint()),
+                        _ => false,
+                    };
+                    *n += 1 + usize::from(split);
+                }
                 usvg::Node::Image(i) if i.is_visible() => *n += 1,
                 // A block of text comes in as an outline a glyph, so it
                 // is more than one layer whatever it says: faded, or
@@ -3254,7 +3282,11 @@ fn walk(
     // A fade on a group with one layer under it is that layer's own, and
     // goes into its colours as it always has; on more than one it is the
     // group's (`ImportedGroup`), and what is under it starts unfaded.
-    let faded = group.opacity().get() < 1.0 && draws_more_than_one(group);
+    // Nor is it the layer's where a filter stands between the two: folded
+    // into the paint it was under the filter, whose outline came in at full
+    // strength round a faded shape, and whose shadow showed through it.
+    let faded =
+        group.opacity().get() < 1.0 && (draws_more_than_one(group) || holds_a_filter(group));
     // A blend is the same: on one layer it is that layer's, and on more
     // than one it is how what they make together comes down. (`mix-blend-
     // mode`, which this editor's own exporter writes, came back Normal.)
@@ -3340,7 +3372,10 @@ fn walk(
     }
     // A group kept for its effects, with an outline among them saying what
     // fade its layer had.
-    let lifted = if effected { fade } else { None };
+    // Or one made for a mask between an outline and its layer, which takes
+    // the outline with what was carried down for it: without the fade, a
+    // masked layer's outline was measured from paint too thin to have one.
+    let lifted = if fx.is_some() { fade } else { place.fade };
     let (clip, within, opacity) =
         if soft_here.is_some() || faded || blended || isolating || effected {
             let at = truth.unwrap_or_else(|| group.abs_transform());

@@ -235,6 +235,18 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twentieth: a second soft Delete fading the whole
+     border of a photograph, and a picked sky or subject softened along
+     the page's edge; a brushed region hidden on a masked layer in stairs;
+     Crop a row too tall; a circle drawn with the Pen masking as a
+     diamond; a cut shape's border run round its mask; New from the menu
+     putting a half-drawn path down twice; retouching pasted into another
+     copy of a photograph twelve pixels off; a soft line break pasted as
+     an empty box; one missing file losing every other the app was opened
+     with; a file that cannot be read called no document; a small .svgz
+     stopping the engine; a group's outline wrong in a PSD past the page's
+     edge; a faded shape's outline holed by Stroke to shape, and lost or
+     full strength on the way back from SVG.
      The hundred-and-nineteenth: a photograph clipped to a card putting
      the card's group's handles, turns, flips, copies and frame margins
      off by its hidden part; a frame's sides passing every line; Combine
@@ -13528,6 +13540,50 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twentieth audit (December 2026).** Its check of round
+  119: a path drawn in curves masked by its anchors alone, in every build
+  so far (`path_plane` flattens it as the layer is); New and Open from the
+  menu put a half-drawn path down twice, once for the row and once for the
+  question (`putDown`); a bordered shape cut under a hard mask had its
+  border run round the mask's edge (the lower shape's mask, of any kind,
+  stays on for Subtract and Intersect); a live copy's own part clipped
+  left what rode it stale (`held_bounds`). Limits: Combine passes over
+  clipping, so a shape united with one clipped to it brings its hidden
+  part back; Combine may ask about copies and then refuse a mask; the R
+  box reads no sums; Ctrl on a frame's side does not lean it.
+  Its editing pass, gradients and effects: a PSD's layers were drawn on a
+  surface ending at the page, where a group's outline took a shadow
+  falling in for ending (`alone_with_room`); Stroke to shape on a shape
+  half faded or more and wearing an outline keeps the fade on the group,
+  the outline being measured from what is solid; an SVG's fade round a filter is the
+  group's (`faded`), a masked layer's outline keeps the fade it came with
+  (`lifted`), and a pattern beside a border is two layers under one
+  filter. Limits: that group fades as one picture where the line runs over
+  its fill; a faded shape's bevel is a little weaker made a shape so; "Only on" a faded, bordered shape with an outline or a bevel
+  changes along the border; a clipped layer's inner shadow, grouped, is
+  made from the whole layer; sharp bends of long curves show their facets
+  at 400%; the Gradient tool pressed on text turns the picked shape's.
+  Its files pass, the clipboard, drops and shares: a paste is nudged only
+  over its own original (`clip.from`); vertical tabs, form feeds and the
+  Unicode line ends pasted into a text box are line breaks (`plainLines`);
+  what a drop, the shell or a launch cannot read is said to be that, each
+  on its own, and past 2 GB said as too large; a run of doctypes pasted is
+  told at once; an SVG holding more than 96 MB of outlines, or half a
+  gigabyte in all, is refused; the layers-in-another-tab alert says a way
+  that works. Limits: an address with `?lost=` can make the page say a
+  file was not kept; an SVG whose prefix or entity is undeclared is called
+  mismatched; a picture pasted into a text box, or a data address, does
+  nothing and says nothing.
+  Its interface pass, selections: a soft region ending where the page does
+  is carried past it wherever it is used (`past_the_page`, and a matte
+  stored with room round it), and one inside out is combined in a frame
+  clear of the page (`rings_to_combine`), so neither fades there; a
+  brushed region is hidden as a stroke of its own, not traced; a corner a
+  combination leaves a hair off its pixel takes no pixel more. Limits: the
+  page's own rectangle softened is still a soft rim; a feather raised past
+  thirty after a subject is picked can fade at the edge; the bucket
+  outside a region fills it; Stroke selection inside pinches at a sharp
+  notch; Deselect is live with nothing picked.
   **A hundred-and-nineteenth audit (December 2026).** Its check of round
   118: the Knife across a shape clipped itself, with another clipped above
   it, put its pieces in a group clipped to nothing, and Blend between two
@@ -15549,7 +15605,7 @@ without reading anything else.*
   its own); the wash over what is not picked was worked out over the
   page alone, and near its edges said wholly picked where the mask and
   the export said three quarters (worked out with room past the edges).
-  Limits: Grow on a soft region traced at the page's edge fades there;
+  Limits (one, Grow fading at the page's edge, lifted in round 120):
   the bar's feather box shows the next region's softness, not the
   region's; a row clicked before Delete deletes the layer, not the
   region; arrows move the layer, not the outline; combining with a

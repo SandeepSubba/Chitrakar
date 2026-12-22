@@ -9675,6 +9675,9 @@ const PATH_PLANE_EDGES: usize = 3;
 /// `None` where it does not apply: a shape that is not a path, or one
 /// with no inside.
 fn path_plane(shape: &VectorShape, t: Transform, inv: Inverse, clip: ClipRect) -> Option<Vec<f32>> {
+    // Its curves as the layer of the same shape draws them: read by its
+    // anchors alone, a circle drawn with the pen masked as a diamond.
+    let shape = &*flatten_shape(shape);
     let VectorShape::Path {
         points, subpaths, ..
     } = shape

@@ -1350,6 +1350,14 @@ impl Session {
         let Some(at) = siblings.iter().position(|s| *s == id) else {
             return Bounds::None;
         };
+        // One of a live copy's own parts holds the original's layers as
+        // well as its own, which are nowhere among its siblings.
+        if matches!(
+            self.doc.node(parent).map(|n| &n.kind),
+            Ok(NodeKind::Instance { .. })
+        ) {
+            return chitrakar_render::node_bounds(&self.doc, parent).unwrap_or(Bounds::None);
+        }
         siblings[at + 1..]
             .iter()
             .take_while(|s| self.doc.node(**s).is_ok_and(|n| n.clipped))
@@ -4023,8 +4031,9 @@ impl Session {
     /// what the layer said about itself (blend, mask, effects, place)
     /// and each of the two its fade, so a faded shape with a shadow
     /// still looks and casts as it did. Where a line runs over its fill
-    /// under a blend other than normal, the group blends the two as one
-    /// picture where the layer blended each in turn; that overlap is the
+    /// under a blend other than normal, or the shape is faded by half and
+    /// wears an outline, the group blends or fades the two as one
+    /// picture where the layer did each in turn; that overlap is the
     /// one place the page can differ. One step in the history; the
     /// answer is the layer that took its place.
     pub fn outline_stroke(&mut self, id: NodeId) -> Result<NodeId, EngineError> {
@@ -4106,17 +4115,34 @@ impl Session {
             // fades what it holds once, as one picture, and none would.
             // So each of the two fades as the layer did, and the group
             // casts its shadow from the same picture the layer did.
+            //
+            // But not under an outline round a shape half faded or more: it
+            // is drawn round where a layer is solid, which is half of what
+            // the group holds at most, and two pieces thinner than that
+            // left a hole of it in the middle of the shape. Then the group
+            // keeps the fade, and only the strip where the line runs over
+            // its fill can differ.
+            let measured = node.opacity <= 0.5
+                && node
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, chitrakar_doc::Effect::Outline { .. }));
             let mut group = node.clone();
             group.kind = NodeKind::Group;
-            group.opacity = 1.0;
-            placed_fade = 1.0;
+            if !measured {
+                group.opacity = 1.0;
+                placed_fade = 1.0;
+            }
             // With the fade on the two inside it, the group is not the
             // style's look either: following it, the style kept again put
             // its fade on the group as well, and the art went to a quarter.
-            if node.opacity < 1.0 {
+            if node.opacity < 1.0 && !measured {
                 group.style = None;
             }
             let mut plain = node.clone();
+            if measured {
+                plain.opacity = 1.0;
+            }
             plain.transform = Transform::default();
             plain.blend = Default::default();
             plain.mask = None;
@@ -4234,11 +4260,14 @@ impl Session {
             // the hidden half of one came back, and the other was cut by
             // it. A hard-edged shape mask is taken off the outline; what no
             // outline can say — a soft edge, a brushed mask — is said. But
-            // the bottom shape's stays on when only part of that shape is
-            // left: cut into or kept inside the others, what is left shows
+            // the bottom shape's, of any kind, stays on when only part of
+            // that shape is left: cut into or kept inside the others, what is left shows
             // through the same mask as before.
             let masked = match &node.mask {
                 None => None,
+                // A hard one too: taken off the outline, a bordered shape's
+                // border ran round the mask's edge.
+                Some(_) if *id == ordered[0] && part_of_the_bottom => None,
                 Some(mask) => match &mask.kind {
                     chitrakar_doc::MaskKind::Vector { shape, transform } if mask.feather <= 0.0 => {
                         let m = *transform;
@@ -4260,7 +4289,6 @@ impl Session {
                             mask.invert,
                         ))
                     }
-                    _ if *id == ordered[0] && part_of_the_bottom => None,
                     _ => {
                         return Err(EngineError::BadCommand(format!(
                             "“{}” is masked, and no outline can say a soft or brushed edge: remove its mask first, or merge the layers instead",
@@ -4465,9 +4493,7 @@ impl Session {
         // But not a mask its outline has been cut to: worn by the result
         // it cut the other shapes too.
         let mut node = self.doc.node(ordered[0])?.clone();
-        if node.mask.as_ref().is_some_and(|m| {
-            m.feather <= 0.0 && matches!(m.kind, chitrakar_doc::MaskKind::Vector { .. })
-        }) {
+        if !part_of_the_bottom {
             node.mask = None;
         }
         node.name = format!("{} {}", node.name, label_for(op));
@@ -8968,7 +8994,11 @@ impl Session {
         // from, where it still stands. Into another document, or after
         // the original was cut or moved, it lands where it was copied
         // from, as Figma and Illustrator paste.
+        // Another document's layer of the same number and name is not the
+        // original: retouching carried between two versions of a photograph
+        // landed twelve pixels off.
         let over_original = !clip.region
+            && clip.from == self.origin
             && clip.roots.iter().any(|r| {
                 self.doc.node(r.id).is_ok_and(|n| {
                     n.transform == r.node.transform
@@ -9703,8 +9733,7 @@ impl Session {
                 _ => Ok(()),
             };
         };
-        let want = self.region_rings(&current)?;
-        let have = self.region_rings(&fresh)?;
+        let (want, have) = self.rings_to_combine(&current, &fresh)?;
         // A box dragged to take a bite out of a selection shares an edge
         // with it whenever the drag starts on the same snap line, which
         // is most of the time — see `combine_or_nudge`, which is what
@@ -9879,6 +9908,138 @@ impl Session {
             rings.insert(0, vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]);
         }
         Ok(rings)
+    }
+
+    /// The outlines of two regions about to be combined. As
+    /// [`region_rings`](Self::region_rings) gives them, but for a region
+    /// inside out the frame round its hole stands clear of the page and of
+    /// anything either region reaches: with the page's own rectangle for a
+    /// frame, a hole running off the page left an island outside it, one
+    /// opening on its edge was a notch, and the region came back an outline
+    /// ending at the page, which faded there when it was soft.
+    fn rings_to_combine(
+        &self,
+        a: &chitrakar_doc::Mask,
+        b: &chitrakar_doc::Mask,
+    ) -> Result<(Rings, Rings), EngineError> {
+        let (mut ra, mut rb) = (self.region_rings(a)?, self.region_rings(b)?);
+        let framed = |m: &chitrakar_doc::Mask| {
+            m.invert && matches!(m.kind, chitrakar_doc::MaskKind::Vector { .. })
+        };
+        if !framed(a) && !framed(b) {
+            return Ok((ra, rb));
+        }
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let past = ra.iter().chain(&rb).flatten().fold(0.0f32, |m, p| {
+            m.max(-p[0]).max(-p[1]).max(p[0] - w).max(p[1] - h)
+        });
+        let out = past.ceil() + 64.0 + (4.0 * a.feather.max(b.feather)).ceil();
+        for (m, rings) in [(a, &mut ra), (b, &mut rb)] {
+            if framed(m) {
+                rings[0] = vec![
+                    [-out, -out],
+                    [w + out, -out],
+                    [w + out, h + out],
+                    [-out, h + out],
+                ];
+            }
+        }
+        Ok((ra, rb))
+    }
+
+    /// A soft region as it covers the page: where its outline runs along
+    /// the page's edge because the page ends there — a wand's sky, a
+    /// subject cut off by the frame, a combination traced from pixels —
+    /// carried past the edge as far as its softness reaches, so that it
+    /// fades where it ends and not where the page does. A box or an ellipse
+    /// drawn is as it was drawn, and the page's own rectangle alone is the
+    /// soft rim it was asked for.
+    fn past_the_page(&self, mask: &chitrakar_doc::Mask) -> chitrakar_doc::Mask {
+        let chitrakar_doc::MaskKind::Vector {
+            shape:
+                shape @ VectorShape::Path {
+                    closed: true,
+                    smooth: false,
+                    handles,
+                    ..
+                },
+            transform: t,
+        } = &mask.kind
+        else {
+            return mask.clone();
+        };
+        if mask.feather <= 0.0 || !handles.is_empty() {
+            return mask.clone();
+        }
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        // Two edges met by a combination are nudged a hair apart.
+        const NEAR: f32 = 0.05;
+        let sides = |p: [f32; 2]| -> u8 {
+            u8::from(p[0].abs() <= NEAR)
+                | u8::from(p[1].abs() <= NEAR) << 1
+                | u8::from((p[0] - w).abs() <= NEAR) << 2
+                | u8::from((p[1] - h).abs() <= NEAR) << 3
+        };
+        let rings: Rings = chitrakar_render::shape_rings(shape)
+            .into_iter()
+            .map(|ring| {
+                ring.into_iter()
+                    .map(|p| [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f])
+                    .collect()
+            })
+            .collect();
+        let the_page = |ring: &Vec<[f32; 2]>| {
+            ring.iter().all(|p| sides(*p) != 0)
+                && [3u8, 6, 12, 9]
+                    .iter()
+                    .all(|corner| ring.iter().any(|p| sides(*p) & corner == *corner))
+        };
+        if rings.len() == 1 && the_page(&rings[0]) {
+            return mask.clone();
+        }
+        let out = 4.0 * mask.feather + 2.0;
+        let carried = |p: [f32; 2], side: u8| -> [f32; 2] {
+            match side.trailing_zeros() {
+                0 => [p[0] - out, p[1]],
+                1 => [p[0], p[1] - out],
+                2 => [p[0] + out, p[1]],
+                3 => [p[0], p[1] + out],
+                _ => p,
+            }
+        };
+        let mut moved = false;
+        let rings: Rings = rings
+            .into_iter()
+            .map(|ring| {
+                let n = ring.len();
+                let mut over = Vec::with_capacity(n);
+                for i in 0..n {
+                    let p = ring[i];
+                    let at = sides(p);
+                    let before = at & sides(ring[(i + n - 1) % n]);
+                    let after = at & sides(ring[(i + 1) % n]);
+                    moved |= before != 0 || after != 0;
+                    match (before != 0, after != 0) {
+                        (false, false) => over.push(p),
+                        (false, true) => over.extend([p, carried(p, after)]),
+                        (true, false) => over.extend([carried(p, before), p]),
+                        (true, true) if before == after => over.push(carried(p, before)),
+                        (true, true) => over.push(carried(carried(p, before), after)),
+                    }
+                }
+                over
+            })
+            .collect();
+        if !moved {
+            return mask.clone();
+        }
+        match Self::region_of(rings, mask.feather) {
+            Some(mut over) => {
+                over.invert = mask.invert;
+                over
+            }
+            None => mask.clone(),
+        }
     }
 
     /// Outlines in page coordinates back into a region, or `None` where
@@ -10166,7 +10327,7 @@ impl Session {
         // A mask is written in the space its layer is placed in, which
         // for a layer not yet added is its parent's own.
         let space = chitrakar_render::world_transform(&self.doc, parent)?;
-        let Some(mask) = Self::carried_into(&region, space) else {
+        let Some(mask) = Self::carried_into(&self.past_the_page(&region), space) else {
             self.apply_labeled(add, Some(label))?;
             return Ok(id);
         };
@@ -10440,29 +10601,7 @@ impl Session {
         // A locked layer is not given a mask any more than it is brushed:
         // Delete hid part of one without a word.
         self.unlocked(id)?;
-        // A region that is a brushed mask with regions of its own on its
-        // strokes (a layer's mask picked out) goes in as the picture of
-        // what it covers, as a brush takes one (`region_in`): put whole
-        // into the next mask, each round of hiding held the last inside
-        // it, and drawing it doubled in time each round.
-        let picked = self
-            .doc
-            .selection()
-            .cloned()
-            .ok_or_else(|| EngineError::BadCommand("nothing is picked out".into()))?;
-        // Only where it would go inside a stroke's confine — hidden on a
-        // layer with a mask already — so a mask handed straight over as a
-        // layer's own stays exactly what it was.
-        let nested = matches!(
-            &picked.kind,
-            chitrakar_doc::MaskKind::Painted { strokes } if strokes.iter().any(|s| s.clip.is_some())
-        ) && hide
-            && self.doc.node(id)?.mask.is_some();
-        let picked = if nested {
-            self.region_as_picture(&picked).unwrap_or(picked)
-        } else {
-            picked
-        };
+        let picked = self.picked_whole(id, hide)?;
         // Hiding a region that takes in none of the layer hid nothing,
         // and still made a step and a mask.
         if hide && !self.region_meets(id)? {
@@ -10486,12 +10625,44 @@ impl Session {
         )
     }
 
+    /// What is picked out, ready to be laid on a layer.
+    ///
+    /// A region that is a brushed mask with regions of its own on its
+    /// strokes (a layer's mask picked out) goes in as the picture of
+    /// what it covers, as a brush takes one (`region_in`): put whole
+    /// into the next mask, each round of hiding held the last inside
+    /// it, and drawing it doubled in time each round.
+    fn picked_whole(
+        &mut self,
+        id: NodeId,
+        combined: bool,
+    ) -> Result<chitrakar_doc::Mask, EngineError> {
+        let picked = self
+            .doc
+            .selection()
+            .cloned()
+            .ok_or_else(|| EngineError::BadCommand("nothing is picked out".into()))?;
+        // Only where it would go inside a stroke's confine — combined on a
+        // layer with a mask already — so a mask handed straight over as a
+        // layer's own stays exactly what it was.
+        let nested = matches!(
+            &picked.kind,
+            chitrakar_doc::MaskKind::Painted { strokes } if strokes.iter().any(|s| s.clip.is_some())
+        ) && combined
+            && self.doc.node(id)?.mask.is_some();
+        Ok(if nested {
+            self.region_as_picture(&picked).unwrap_or(picked)
+        } else {
+            picked
+        })
+    }
+
     /// Copy what of a layer is inside the region picked out of the page:
     /// the layer whole, wearing a mask that shows the region and no more
     /// of it than it showed already. Cut, Copy and Edit › Delete took the
     /// whole layer with a region picked, where only the Delete key took
     /// the region.
-    pub fn copy_region(&self, id: NodeId) -> Result<(), EngineError> {
+    pub fn copy_region(&mut self, id: NodeId) -> Result<(), EngineError> {
         // A region nowhere over the layer leaves nothing of it to copy:
         // taken, Paste put down a layer that drew nothing, unsaid, and
         // Cut a step that hid nothing.
@@ -10501,7 +10672,8 @@ impl Session {
                 self.doc.node(id)?.name
             )));
         }
-        let mask = self.selection_mask(id, Holding::Inside)?;
+        let picked = self.picked_whole(id, true)?;
+        let mask = self.selection_mask_of(id, Holding::Inside, picked)?;
         let mut root = self.clip_of(id)?;
         root.node.mask = Some(mask);
         self.to_clipboard_as(vec![root], true);
@@ -10764,23 +10936,15 @@ impl Session {
         Ok(within)
     }
 
-    /// The mask a layer would wear for the region picked out of the page,
-    /// held the way `how` says, without giving it.
-    fn selection_mask(&self, id: NodeId, how: Holding) -> Result<chitrakar_doc::Mask, EngineError> {
-        let Some(selection) = self.doc.selection().cloned() else {
-            return Err(EngineError::BadCommand("nothing is picked out".into()));
-        };
-        self.selection_mask_of(id, how, selection)
-    }
-
-    /// [`Self::selection_mask`] for a region given rather than the one
-    /// picked.
+    /// The mask a layer would wear for a region of the page, held the way
+    /// `how` says, without giving it.
     fn selection_mask_of(
         &self,
         id: NodeId,
         how: Holding,
-        mut selection: chitrakar_doc::Mask,
+        selection: chitrakar_doc::Mask,
     ) -> Result<chitrakar_doc::Mask, EngineError> {
+        let mut selection = self.past_the_page(&selection);
         let parent = chitrakar_render::ancestor_space(&self.doc, id);
         let existing = self.doc.node(id)?.mask.clone();
         // A mask brushed by hand keeps every stroke it has, and the region
@@ -10858,10 +11022,13 @@ impl Session {
             // and what is picked (or, keeping only what is inside, all but
             // it). Given the softer of the two, a box hidden fifteen soft
             // pixels softened every hard edge of the mask round it.
-            // Not for a region that is itself a brushed mask (a layer's
-            // mask taken back out): put inside a stroke's confine, each
-            // round of hiding nested the last inside the next, and drawing
-            // it doubled in time every round.
+            // A region that is itself a brushed mask (a layer's mask taken
+            // back out) too: traced, its soft strokes were a hard
+            // staircase, and a feather of its own went on the old mask's
+            // sharp edge. One whose strokes are confined themselves comes
+            // here as the picture of what it covers (`picked_whole`): put
+            // inside a stroke's confine, each round of hiding nested the
+            // last inside the next, and drawing it doubled in time.
             let brushed =
                 |m: &chitrakar_doc::Mask| matches!(m.kind, chitrakar_doc::MaskKind::Painted { .. });
             // And a gradient, on either side, which has no edge to take a
@@ -10877,9 +11044,9 @@ impl Session {
             // whole rim a hard staircase of pixels, unsaid.
             let pictured =
                 |m: &chitrakar_doc::Mask| matches!(m.kind, chitrakar_doc::MaskKind::Raster { .. });
-            if ((was.feather - selection.feather).abs() > 0.01
-                && !brushed(&selection)
-                && !brushed(&was))
+            if (was.feather - selection.feather).abs() > 0.01
+                || brushed(&was)
+                || brushed(&selection)
                 || graduated(&was)
                 || graduated(&selection)
                 || pictured(&was)
@@ -10923,14 +11090,14 @@ impl Session {
             } else {
                 chitrakar_render::boolean::BoolOp::Intersect
             };
-            let (want, have) = (self.region_rings(&was)?, self.region_rings(&selection)?);
+            let (want, have) = self.rings_to_combine(&was, &selection)?;
             let rings = chitrakar_render::boolean::combine_or_nudge(&want, &have, op)
                 .filter(|rings| chitrakar_render::boolean::agrees(&want, &have, rings, op))
                 .unwrap_or_else(|| self.combined_by_pixels(&was, &selection, op));
             // One softness for the two: the softer of them, so a region
             // feathered fifteen pixels is not taken hard.
             selection = match self.region_on_page(rings, was.feather.max(selection.feather)) {
-                Some(left) => left,
+                Some(left) => self.past_the_page(&left),
                 // Nothing left showing: everything hidden, which is the
                 // page itself turned inside out.
                 None => {
@@ -11746,7 +11913,38 @@ impl Session {
                 "that matte picks out nothing on the page".into(),
             ));
         }
-        let (mw, mh) = (tw, th);
+        // What the page's edge cuts off goes on past it, as far as a feather
+        // reaches: softened, a subject standing on the bottom of the frame
+        // faded out along it.
+        let (sx, sy) = (w as f32 / tw as f32, h as f32 / th as f32);
+        let reach = (4.0 * feather.max(0.0)).clamp(128.0, 1024.0);
+        let cut = {
+            let on = |x: u32, y: u32| rgba[((y * tw + x) * 4) as usize] > 0;
+            (0..tw).any(|x| on(x, 0) || on(x, th - 1)) || (0..th).any(|y| on(0, y) || on(tw - 1, y))
+        };
+        let (px, py) = if cut {
+            ((reach / sx).ceil() as u32, (reach / sy).ceil() as u32)
+        } else {
+            (0, 0)
+        };
+        let (mw, mh) = (tw + 2 * px, th + 2 * py);
+        let rgba = if cut {
+            let mut wide = Vec::with_capacity(mw as usize * mh as usize * 4);
+            for y in 0..mh {
+                let row = (y.saturating_sub(py).min(th - 1) * tw * 4) as usize;
+                let row = &rgba[row..row + tw as usize * 4];
+                for _ in 0..px {
+                    wide.extend_from_slice(&row[..4]);
+                }
+                wide.extend_from_slice(row);
+                for _ in 0..px {
+                    wide.extend_from_slice(&row[row.len() - 4..]);
+                }
+            }
+            wide
+        } else {
+            rgba
+        };
         let resource_id = self.doc.add_resource(mw, mh, rgba);
         let mask = chitrakar_doc::Mask {
             kind: chitrakar_doc::MaskKind::Raster {
@@ -11754,12 +11952,12 @@ impl Session {
                 width: mw,
                 height: mh,
                 transform: Transform {
-                    a: w as f32 / mw as f32,
+                    a: sx,
                     b: 0.0,
                     c: 0.0,
-                    d: h as f32 / mh as f32,
-                    e: 0.0,
-                    f: 0.0,
+                    d: sy,
+                    e: -(px as f32) * sx,
+                    f: -(py as f32) * sy,
                 },
             },
             invert: false,
@@ -11875,7 +12073,7 @@ impl Session {
         let region = if nested {
             self.region_as_picture(&picked).unwrap_or(picked)
         } else {
-            picked
+            self.past_the_page(&picked)
         };
         Self::carried_into(&region, space).map(Box::new)
     }
@@ -11971,6 +12169,7 @@ impl Session {
         let Some(mask) = self.doc.selection() else {
             return false;
         };
+        let mask = &self.past_the_page(mask);
         let (px, py) = (x.floor(), y.floor());
         if px < 0.0 || py < 0.0 {
             return false;
@@ -12030,8 +12229,13 @@ impl Session {
             return Err(EngineError::BadCommand("nothing is picked out".into()));
         };
         let page = (self.doc.meta.width as f32, self.doc.meta.height as f32);
-        let (x0, y0) = (x0.max(0.0).floor(), y0.max(0.0).floor());
-        let (x1, y1) = (x1.min(page.0).ceil(), y1.min(page.1).ceil());
+        // A combination leaves a whole-pixel corner a hair off its pixel,
+        // which is not a pixel more.
+        let (x0, y0) = ((x0 + HAIR).max(0.0).floor(), (y0 + HAIR).max(0.0).floor());
+        let (x1, y1) = (
+            (x1 - HAIR).min(page.0).ceil(),
+            (y1 - HAIR).min(page.1).ceil(),
+        );
         let (w, h) = ((x1 - x0) as i64, (y1 - y0) as i64);
         if w < 1 || h < 1 {
             return Err(EngineError::BadCommand(
@@ -12168,6 +12372,7 @@ impl Session {
         let Some(region) = self.doc.selection() else {
             return Err(EngineError::BadCommand("nothing is picked out".into()));
         };
+        let region = &self.past_the_page(region);
         let (w, h) = (self.doc.meta.width, self.doc.meta.height);
         // Not at the page's own size. A wash is remade every time what
         // is picked changes — which, while a marquee is being dragged,
@@ -12314,10 +12519,10 @@ impl Session {
             };
         }
         let mut clip = chitrakar_render::ClipRect {
-            x0: (x0 - pad).max(0.0).floor() as u32,
-            y0: (y0 - pad).max(0.0).floor() as u32,
-            x1: ((x1 + pad).min(pw as f32).ceil() as u32).min(pw),
-            y1: ((y1 + pad).min(ph as f32).ceil() as u32).min(ph),
+            x0: (x0 - pad + HAIR).max(0.0).floor() as u32,
+            y0: (y0 - pad + HAIR).max(0.0).floor() as u32,
+            x1: ((x1 + pad - HAIR).min(pw as f32).ceil() as u32).min(pw),
+            y1: ((y1 + pad - HAIR).min(ph as f32).ceil() as u32).min(ph),
         };
         // A region whose softness is in its pixels — brushed, a matte, a
         // gradient — fades past the line its half-covered trace is drawn
@@ -12392,6 +12597,7 @@ impl Session {
         kind: Raster,
     ) -> Result<Vec<u8>, EngineError> {
         let clip = self.region_clip(region, [x0, y0, x1, y1]);
+        let region = &self.past_the_page(region);
         if clip.is_empty() {
             return Err(EngineError::BadCommand(
                 "what is picked out is not on the page".into(),
@@ -12726,7 +12932,7 @@ impl Session {
         // shape worth editing afterwards; a softened one's outline is
         // the mask's business and a rectangle is the honest carrier.
         let soft = (feather > 0.0 || soft_of_itself)
-            .then(|| Self::carried_into(&region, Transform::default()))
+            .then(|| Self::carried_into(&self.past_the_page(&region), Transform::default()))
             .flatten();
         let parent = self.doc.root();
         let index = self.doc.children_of(parent)?.len();
@@ -14717,13 +14923,41 @@ impl Session {
             },
             Command::SetClipped { id, clipped: false },
         ]))?;
-        let mut surface = Surface::new(self.doc.meta.width, self.doc.meta.height);
-        chitrakar_render::draw_alone(
-            &scratch,
-            id,
-            &mut surface,
-            chitrakar_render::ancestor_space(&scratch, id),
-        )?;
+        self.alone_with_room(&scratch, Some(id))
+    }
+
+    /// A layer of `scratch`, or all of it, drawn over the page with room past
+    /// each side for what is read across it, cut back to the page: drawn on
+    /// a surface that ended where the page does, a group's outline took a
+    /// shadow falling in from off the page for ending there.
+    fn alone_with_room(
+        &self,
+        scratch: &chitrakar_doc::Document,
+        id: Option<NodeId>,
+    ) -> Result<Vec<u8>, EngineError> {
+        let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
+        let past = self.export_past_at(1.0, None);
+        let past = if chitrakar_doc::canvas_fits(pw + 2 * past, ph + 2 * past) {
+            past
+        } else {
+            0
+        };
+        let past = Self::room_past(pw, ph, past, false, self.surfaces_deep()).unwrap_or(0);
+        let mut surface = Surface::new(pw + 2 * past, ph + 2 * past);
+        let at = Transform::translation(past as f32, past as f32);
+        match id {
+            Some(id) => chitrakar_render::draw_alone(
+                scratch,
+                id,
+                &mut surface,
+                at.compose(chitrakar_render::ancestor_space(scratch, id)),
+            )?,
+            None => {
+                let whole = surface.full_clip();
+                chitrakar_render::render_region_at(scratch, &mut surface, whole, at)?;
+            }
+        }
+        cut_back(&mut surface, past, pw, ph);
         Ok(surface.to_srgb8())
     }
 
@@ -14781,7 +15015,7 @@ impl Session {
         hide.push(Command::SetVisible { id, visible: true });
         if parent == scratch.root() {
             scratch.apply(Command::Batch(hide))?;
-            return Ok(chitrakar_render::render(&scratch)?.to_srgb8());
+            return self.alone_with_room(&scratch, None);
         }
         hide.extend([
             Command::SetVisible {
@@ -14805,14 +15039,7 @@ impl Session {
             },
         ]);
         scratch.apply(Command::Batch(hide))?;
-        let mut surface = Surface::new(self.doc.meta.width, self.doc.meta.height);
-        chitrakar_render::draw_alone(
-            &scratch,
-            parent,
-            &mut surface,
-            chitrakar_render::ancestor_space(&scratch, parent),
-        )?;
-        Ok(surface.to_srgb8())
+        self.alone_with_room(&scratch, Some(parent))
     }
 
     /// Export the composite as a CMYK TIFF separated through — and with —
@@ -15307,21 +15534,7 @@ impl Session {
                 ..Default::default()
             },
         )?;
-        if past > 0 {
-            // Cut back where it lies: each row moves only towards the
-            // start, so the drawn surface is its own cut, without a
-            // second one the export's size beside it.
-            for row in 0..ph {
-                let from = ((row + past) * surface.width + past) as usize;
-                let to = (row * pw) as usize;
-                surface.pixels.copy_within(from..from + pw as usize, to);
-            }
-            surface.pixels.truncate((pw * ph) as usize);
-            surface.pixels.shrink_to_fit();
-            surface.width = pw;
-            surface.height = ph;
-            surface.wanted = None;
-        }
+        cut_back(&mut surface, past, pw, ph);
         Ok(surface)
     }
 
@@ -18042,6 +18255,33 @@ pub fn shift_rows<T: Copy>(buf: &mut [T], w: usize, h: usize, dx: i64, dy: i64, 
         }
     }
 }
+
+/// A surface drawn with `past` pixels of room round it cut back to the
+/// `pw` by `ph` it was drawn for.
+fn cut_back(surface: &mut Surface, past: u32, pw: u32, ph: u32) {
+    if past == 0 {
+        return;
+    }
+    // Cut back where it lies: each row moves only towards the start, so
+    // the drawn surface is its own cut, without a second one the export's
+    // size beside it.
+    for row in 0..ph {
+        let from = ((row + past) * surface.width + past) as usize;
+        let to = (row * pw) as usize;
+        surface.pixels.copy_within(from..from + pw as usize, to);
+    }
+    surface.pixels.truncate((pw * ph) as usize);
+    surface.pixels.shrink_to_fit();
+    surface.width = pw;
+    surface.height = ph;
+    surface.wanted = None;
+}
+
+/// A region's outlines: closed rings of page points.
+type Rings = Vec<Vec<[f32; 2]>>;
+
+/// What a combination of outlines may leave a corner off its whole pixel by.
+const HAIR: f32 = 1e-3;
 
 /// How a layer is held to the region picked out of the page.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32613,6 +32853,486 @@ mod tests {
         }
     }
 
+    fn alphas(s: &Session) -> Vec<f32> {
+        let page = chitrakar_render::render(s.document()).unwrap();
+        page.pixels.iter().map(|p| p.a).collect()
+    }
+
+    /// A soft region that ends where the page does is whole up to the
+    /// page's edge, however it was come by: two Deletes at the edge and in
+    /// the middle, a colour picked out, a matte cut off by the frame.
+    #[test]
+    fn a_soft_region_does_not_fade_at_the_pages_edge() {
+        let (w, h) = (200u32, 150u32);
+        let at = |x: usize, y: usize| y * w as usize + x;
+        let box_at = |s: &mut Session, x: f32, y: f32, bw: f32, bh: f32| {
+            let shape = VectorShape::Rect {
+                width: bw,
+                height: bh,
+                radius: 0.0,
+            };
+            s.pick_region(shape, Transform::translation(x, y), "replace")
+                .unwrap();
+        };
+        for middle_first in [false, true] {
+            let mut s = Session::new(w, h, ColorMode::Rgb);
+            let photo = add_rect(&mut s, "photo", 200.0, 150.0);
+            let mut holes = [(-40.0, 40.0, 60.0, 60.0), (100.0, 50.0, 40.0, 40.0)];
+            if middle_first {
+                holes.reverse();
+            }
+            for (x, y, bw, bh) in holes {
+                box_at(&mut s, x, y, bw, bh);
+                s.feather_selection(6.0).unwrap();
+                s.mask_from_selection(photo, true).unwrap();
+            }
+            let a = alphas(&s);
+            for p in [at(199, 5), at(199, 149), at(100, 0), at(0, 0), at(0, 149)] {
+                assert!(a[p] > 0.99, "{middle_first}: the border stays: {}", a[p]);
+            }
+            for p in [at(0, 70), at(2, 70), at(120, 70)] {
+                assert!(a[p] < 0.02, "{middle_first}: the holes stay: {}", a[p]);
+            }
+        }
+        // A colour picked out along the top, softened and filled.
+        let mut s = Session::new(w, h, ColorMode::Rgb);
+        let sky = add_rect(&mut s, "sky", 200.0, 60.0);
+        s.pick_similar(100.0, 10.0, 0.05, true, "replace").unwrap();
+        s.feather_selection(6.0).unwrap();
+        s.mask_from_selection(sky, false).unwrap();
+        let a = alphas(&s);
+        for p in [at(0, 0), at(100, 0), at(199, 30)] {
+            assert!(a[p] > 0.99, "a picked sky: {}", a[p]);
+        }
+        assert!((a[at(100, 59)] - 0.5).abs() < 0.1, "and is soft below");
+        // A matte cut off by the bottom of the frame.
+        let mut s = Session::new(w, h, ColorMode::Rgb);
+        let photo = add_rect(&mut s, "photo", 200.0, 150.0);
+        let matte: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| u8::from(y > 60 && (60..140).contains(&x)) * 255))
+            .collect();
+        s.pick_matte(&matte, w, h, None, 6.0, "replace").unwrap();
+        s.mask_from_selection(photo, false).unwrap();
+        let a = alphas(&s);
+        assert!(a[at(100, 149)] > 0.99, "a matte: {}", a[at(100, 149)]);
+        assert!(a[at(100, 30)] < 0.01);
+        // The whole page softened is the soft rim it was asked for.
+        let mut s = Session::new(w, h, ColorMode::Rgb);
+        let photo = add_rect(&mut s, "photo", 200.0, 150.0);
+        s.pick_all().unwrap();
+        s.feather_selection(6.0).unwrap();
+        s.mask_from_selection(photo, false).unwrap();
+        assert!(alphas(&s)[at(0, 70)] < 0.6);
+    }
+
+    /// A softly brushed region hidden on a layer with a shape mask hides
+    /// softly, as it does on a layer with none.
+    #[test]
+    fn a_brushed_region_hides_softly_under_a_shape_mask() {
+        let run = |masked: bool| {
+            let mut s = Session::new(200, 150, ColorMode::Rgb);
+            let photo = add_rect(&mut s, "photo", 200.0, 150.0);
+            if masked {
+                s.apply(Command::SetMask {
+                    id: photo,
+                    mask: Some(Box::new(chitrakar_doc::Mask {
+                        kind: chitrakar_doc::MaskKind::Vector {
+                            shape: VectorShape::Rect {
+                                width: 160.0,
+                                height: 150.0,
+                                radius: 0.0,
+                            },
+                            transform: Transform::default(),
+                        },
+                        invert: false,
+                        feather: 0.0,
+                    })),
+                })
+                .unwrap();
+            }
+            let brushed = chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Painted {
+                    strokes: vec![chitrakar_doc::PaintStroke {
+                        points: vec![[60.0, 75.0], [110.0, 75.0]],
+                        radii: vec![25.0, 25.0],
+                        color: chitrakar_color::AuthoredColor::Srgb {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                        softness: 1.0,
+                        erase: true,
+                        source: [0.0, 0.0],
+                        heal: false,
+                        clip: None,
+                    }],
+                },
+                invert: true,
+                feather: 0.0,
+            };
+            s.pick_mask(brushed, "replace").unwrap();
+            s.mask_from_selection(photo, true).unwrap();
+            alphas(&s)
+        };
+        let (plain, masked) = (run(false), run(true));
+        assert!(plain.iter().any(|a| *a > 0.2 && *a < 0.8), "soft at all");
+        for (i, (p, m)) in plain.iter().zip(&masked).enumerate() {
+            let want = if i % 200 < 160 { *p } else { 0.0 };
+            assert!((want - m).abs() < 0.02, "pixel {i}: {want} and {m}");
+        }
+    }
+
+    fn srgb(r: f32, g: f32, b: f32) -> AuthoredColor {
+        AuthoredColor::Srgb { r, g, b, a: 1.0 }
+    }
+
+    fn shown_page(s: &Session) -> Vec<[u8; 4]> {
+        let page = chitrakar_render::render(s.document()).unwrap();
+        page.pixels.iter().map(|p| p.to_srgb8()).collect()
+    }
+
+    /// The furthest any channel of any pixel is from the other page's.
+    fn furthest(a: &[[u8; 4]], b: &[[u8; 4]]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        let far = |(p, q): (&[u8; 4], &[u8; 4])| (0..4).map(|i| p[i].abs_diff(q[i])).max();
+        a.iter().zip(b).filter_map(far).max().unwrap()
+    }
+
+    fn outlined(width: f32) -> chitrakar_doc::Effect {
+        chitrakar_doc::Effect::Outline {
+            width,
+            color: srgb(0.0, 0.0, 1.0),
+            opacity: 1.0,
+        }
+    }
+
+    /// A shape drawn in curves masks as it draws: a circle made with the
+    /// pen showed what was under it through a diamond.
+    #[test]
+    fn a_curved_path_masks_in_its_curves() {
+        let r = 40.0f32;
+        let h = r * 0.5523;
+        let circle = VectorShape::Path {
+            points: vec![[r, 0.0], [2.0 * r, r], [r, 2.0 * r], [0.0, r]],
+            closed: true,
+            smooth: false,
+            handles: vec![
+                [-h, 0.0, h, 0.0],
+                [0.0, -h, 0.0, h],
+                [h, 0.0, -h, 0.0],
+                [0.0, h, 0.0, -h],
+            ],
+            subpaths: Vec::new(),
+        };
+        let mut s = Session::new(120, 120, ColorMode::Rgb);
+        let sq = add_rect(&mut s, "sq", 120.0, 120.0);
+        for feather in [0.0, 3.0] {
+            s.apply(Command::SetMask {
+                id: sq,
+                mask: Some(Box::new(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: circle.clone(),
+                        transform: Transform::translation(20.0, 20.0),
+                    },
+                    invert: false,
+                    feather,
+                })),
+            })
+            .unwrap();
+            let shown: f32 = alphas(&s).iter().sum();
+            let want = std::f32::consts::PI * r * r;
+            assert!((shown - want).abs() < want * 0.01, "{shown} of {want}");
+        }
+    }
+
+    /// Cut into, a bordered shape under a hard mask keeps the mask: taken
+    /// off its outline, the border ran round the mask's edge.
+    #[test]
+    fn a_cut_shape_keeps_its_mask_and_its_border() {
+        let mut s = Session::new(200, 150, ColorMode::Rgb);
+        let mut node = rect_of("sq", 160.0, 110.0, srgb(1.0, 0.0, 0.0));
+        if let NodeKind::Vector { stroke, .. } = &mut node.kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: srgb(0.0, 0.0, 1.0),
+                width: 10.0,
+                ..serde_json::from_str(r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":1}"#)
+                    .unwrap()
+            });
+        }
+        node.transform = Transform::translation(20.0, 20.0);
+        node.mask = Some(chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Ellipse { rx: 45.0, ry: 35.0 },
+                transform: Transform::translation(55.0, 40.0),
+            },
+            invert: false,
+            feather: 0.0,
+        });
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node,
+        })
+        .unwrap();
+        let sq = s.document().children_of(root).unwrap()[0];
+        let before = shown_page(&s);
+        let bite = add_rect(&mut s, "bite", 15.0, 15.0);
+        s.apply(Command::SetTransform {
+            id: bite,
+            transform: Transform::translation(30.0, 30.0),
+        })
+        .unwrap();
+        s.boolean_nodes(&[sq, bite], "subtract").unwrap();
+        let far = furthest(&before, &shown_page(&s));
+        assert!(far <= 2, "nothing that shows was cut: {far}");
+    }
+
+    /// A live copy's own part holds the original's layers clipped to it:
+    /// clipped in its turn, what they showed is drawn again.
+    #[test]
+    fn clipping_a_copys_part_repaints_what_rides_it() {
+        let mut s = Session::new(500, 300, ColorMode::Rgb);
+        let mut parts = Vec::new();
+        for (name, side, at) in [("a", 150.0, 20.0), ("b", 40.0, 40.0), ("c", 120.0, 45.0)] {
+            let id = add_rect(&mut s, name, side, side);
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(at, at),
+            })
+            .unwrap();
+            parts.push(id);
+        }
+        s.apply(Command::SetClipped {
+            id: parts[2],
+            clipped: true,
+        })
+        .unwrap();
+        let g = s.group_nodes(&parts, "g").unwrap();
+        let copy = s.make_instance(g).unwrap();
+        s.apply(Command::SetTransform {
+            id: copy,
+            transform: Transform::translation(230.0, 20.0),
+        })
+        .unwrap();
+        s.override_child(copy, 0).unwrap();
+        let b = s.override_child(copy, 1).unwrap();
+        s.render_cached().unwrap();
+        s.apply(Command::SetClipped {
+            id: b,
+            clipped: true,
+        })
+        .unwrap();
+        let part = s.render_cached().unwrap().0.clone();
+        let whole = chitrakar_render::render(s.document()).unwrap();
+        let off = part
+            .pixels
+            .iter()
+            .zip(&whole.pixels)
+            .filter(|(p, q)| (p.a - q.a).abs() > 0.01 || (p.r - q.r).abs() > 0.01)
+            .count();
+        assert_eq!(off, 0, "pixels left as they were");
+    }
+
+    /// A faded, bordered shape with an outline keeps it when its line is
+    /// made a shape: no hole opens in the middle.
+    #[test]
+    fn a_faded_shapes_outline_survives_stroke_to_shape() {
+        for fade in [1.0f32, 0.6, 0.4, 0.25] {
+            let mut s = Session::new(200, 150, ColorMode::Rgb);
+            let mut node = rect_of("sq", 100.0, 80.0, srgb(1.0, 0.0, 0.0));
+            if let NodeKind::Vector { stroke, .. } = &mut node.kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: srgb(0.0, 0.6, 0.0),
+                    width: 12.0,
+                    ..serde_json::from_str(
+                        r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":1}"#,
+                    )
+                    .unwrap()
+                });
+            }
+            node.transform = Transform::translation(50.0, 35.0);
+            node.opacity = fade;
+            node.effects = vec![outlined(8.0)];
+            let root = s.document().root();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node,
+            })
+            .unwrap();
+            let sq = s.document().children_of(root).unwrap()[0];
+            let before = shown_page(&s);
+            s.outline_stroke(sq).unwrap();
+            let after = shown_page(&s);
+            for (x, y, what) in [(100, 75, "middle"), (100, 25, "outline"), (100, 5, "clear")] {
+                let i = y * 200 + x;
+                let far = furthest(&before[i..=i], &after[i..=i]);
+                assert!(far <= 2, "{fade}, {what}: {:?} {:?}", before[i], after[i]);
+            }
+        }
+    }
+
+    /// A shadow falling onto the page from a layer off it is in the PSD of
+    /// a group that wears an outline, as it is on the page.
+    #[test]
+    fn a_groups_outline_in_a_psd_reads_past_the_page() {
+        let mut s = Session::new(160, 120, ColorMode::Rgb);
+        let sq = add_rect(&mut s, "sq", 80.0, 60.0);
+        s.apply(Command::SetTransform {
+            id: sq,
+            transform: Transform::translation(40.0, -62.0),
+        })
+        .unwrap();
+        s.apply(Command::SetEffects {
+            id: sq,
+            effects: vec![chitrakar_doc::Effect::DropShadow {
+                dx: 0.0,
+                dy: 30.0,
+                blur: 3.0,
+                color: srgb(0.0, 0.0, 0.0),
+                opacity: 1.0,
+                spread: 0.0,
+            }],
+        })
+        .unwrap();
+        let g = s.group_nodes(&[sq], "g").unwrap();
+        s.apply(Command::SetEffects {
+            id: g,
+            effects: vec![outlined(4.0)],
+        })
+        .unwrap();
+        let mut back = Session::new(160, 120, ColorMode::Rgb);
+        back.place_psd(&s.export_psd().unwrap().0, "x").unwrap();
+        // As the page is exported and shown, with room past its edge.
+        let page = s.drawn_with_room(1.0, None).unwrap();
+        let page: Vec<_> = page.pixels.iter().map(|p| p.to_srgb8()).collect();
+        let far = furthest(&page, &shown_page(&back));
+        assert!(far <= 3, "{far}");
+    }
+
+    /// Our own SVG placed back keeps a fade and an outline apart: faded,
+    /// masked, and with an angular fill beside a border.
+    #[test]
+    fn an_outline_comes_back_from_svg_beside_a_fade() {
+        for (fade, masked, conic) in [
+            (0.25, false, false),
+            (0.25, true, false),
+            (0.4, true, false),
+            (1.0, false, true),
+        ] {
+            let mut s = Session::new(180, 140, ColorMode::Rgb);
+            let mut node = rect_of("sq", 80.0, 60.0, srgb(1.0, 0.0, 0.0));
+            node.transform = Transform::translation(60.0, 40.0);
+            node.opacity = fade;
+            node.effects = vec![outlined(10.0)];
+            if masked {
+                node.mask = Some(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Ellipse { rx: 45.0, ry: 45.0 },
+                        transform: Transform::translation(45.0, 25.0),
+                    },
+                    invert: false,
+                    feather: 0.0,
+                });
+            }
+            if let (
+                true,
+                NodeKind::Vector {
+                    gradient, stroke, ..
+                },
+            ) = (conic, &mut node.kind)
+            {
+                *gradient = Some(chitrakar_doc::Gradient::Conic {
+                    center: [0.5, 0.5],
+                    angle: 30.0,
+                    stops: vec![
+                        chitrakar_doc::GradientStop {
+                            offset: 0.0,
+                            color: srgb(1.0, 0.6, 0.0),
+                        },
+                        chitrakar_doc::GradientStop {
+                            offset: 1.0,
+                            color: srgb(1.0, 1.0, 0.0),
+                        },
+                    ],
+                });
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: srgb(0.0, 0.5, 0.0),
+                    width: 8.0,
+                    ..serde_json::from_str(
+                        r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":1}"#,
+                    )
+                    .unwrap()
+                });
+            }
+            let root = s.document().root();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node,
+            })
+            .unwrap();
+            let mut back = Session::new(180, 140, ColorMode::Rgb);
+            back.place_svg(s.export_svg().unwrap().as_bytes(), "x")
+                .unwrap();
+            let (page, came) = (shown_page(&s), shown_page(&back));
+            // The middle, inside the border, on the outline and past it.
+            for (x, y) in [(100, 70), (70, 50), (100, 33), (100, 15)] {
+                let i = y * 180 + x;
+                let far = furthest(&page[i..=i], &came[i..=i]);
+                assert!(
+                    far <= 6,
+                    "{fade} {masked} {conic} at {x},{y}: {:?} came back {:?}",
+                    page[i],
+                    came[i]
+                );
+            }
+        }
+    }
+
+    /// A fade round a filtered shape is the picture's, not its paint's.
+    #[test]
+    fn a_faded_group_round_an_outlined_shape_fades_the_outline() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="180" height="140"><defs><filter id="o" x="-50%" y="-50%" width="200%" height="200%"><feMorphology in="SourceAlpha" operator="dilate" radius="8" result="g"/><feFlood flood-color="#00f"/><feComposite in2="g" operator="in" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><g opacity="0.4"><g filter="url(#o)"><rect x="40" y="30" width="80" height="60" fill="#f00"/></g></g></svg>"##;
+        let mut s = Session::new(180, 140, ColorMode::Rgb);
+        s.place_svg(svg, "x").unwrap();
+        let a = alphas(&s);
+        assert!(
+            (a[60 * 180 + 34] - 0.4).abs() < 0.02,
+            "{}",
+            a[60 * 180 + 34]
+        );
+        assert!(
+            (a[60 * 180 + 80] - 0.4).abs() < 0.02,
+            "{}",
+            a[60 * 180 + 80]
+        );
+    }
+
+    /// Two whole-pixel boxes combined crop to whole pixels, though the
+    /// combination leaves a corner a hair off one.
+    #[test]
+    fn a_crop_to_combined_boxes_takes_no_pixel_more() {
+        let mut s = Session::new(800, 600, ColorMode::Rgb);
+        for (x, y, w, h, how) in [
+            (486.0, 15.0, 127.0, 107.0, "replace"),
+            (403.0, 0.0, 179.0, 198.0, "intersect"),
+        ] {
+            let shape = VectorShape::Rect {
+                width: w,
+                height: h,
+                radius: 0.0,
+            };
+            s.pick_region(shape, Transform::translation(x, y), how)
+                .unwrap();
+        }
+        s.crop_to_selection().unwrap();
+        let meta = &s.document().meta;
+        assert_eq!((meta.width, meta.height), (96, 107));
+    }
+
     /// Joined, combined, cut at an anchor or blended, a shape keeps what is
     /// clipped to it clipped to what it became.
     #[test]
@@ -32923,6 +33643,12 @@ mod tests {
             (0.0, 0.0),
             "into another document, where it was"
         );
+        // And over one of its own of the same number and name, there too.
+        let mut twin = Session::new(100, 80, ColorMode::Rgb);
+        add_rect(&mut twin, "box", 10.0, 10.0);
+        let there = twin.paste(None).unwrap()[0];
+        let t = twin.document().node(there).unwrap().transform;
+        assert_eq!((t.e, t.f), (0.0, 0.0), "that document's own box or not");
     }
 
     /// An SVG sent out and brought back keeps its layers' names: each is
@@ -37808,15 +38534,17 @@ mod tests {
         let chitrakar_doc::MaskKind::Raster {
             resource_id,
             width,
-            height,
+            transform: t,
             ..
         } = sel.kind
         else {
             panic!("a raster mask")
         };
-        assert_eq!((width, height), (400, 300), "at the page's own size");
+        // With room round it for what the page's edge cuts off.
+        assert_eq!((t.a, t.d), (1.0, 1.0), "at the page's own size");
+        let (left, top) = (-t.e as u32, -t.f as u32);
         let res = session.document().resource(&resource_id).unwrap();
-        let grey = |x: u32| res.rgba8[((150 * width + x) * 4) as usize];
+        let grey = |x: u32| res.rgba8[(((150 + top) * width + left + x) * 4) as usize];
         let middle = chitrakar_color::srgb_to_linear(grey(200) as f32 / 255.0);
         assert!(
             (middle - 128.0 / 255.0).abs() < 0.02,

@@ -16,7 +16,7 @@ await build({
   outfile: tmp,
   logLevel: "silent",
 });
-const { importKind, heifBrand, unreadable, said, startsAsSvg, PLACE_ACCEPT, RAW_EXTENSIONS } = await import("file://" + tmp);
+const { importKind, heifBrand, unreadable, said, startsAsSvg, plainLines, unread, PLACE_ACCEPT, RAW_EXTENSIONS } = await import("file://" + tmp);
 unlinkSync(tmp);
 
 let ran = 0;
@@ -180,6 +180,15 @@ check(!startsAsSvg("hello"), "not words");
   check(!startsAsSvg(bait), "a run of comments ending in nothing is not an svg");
   check(performance.now() - t0 < 50, "and is told at once");
 }
+{
+  const bait = "<!doctype>".repeat(50000);
+  const t0 = performance.now();
+  check(!startsAsSvg(bait), "a run of doctypes is not an svg");
+  check(performance.now() - t0 < 200, "and is told at once too");
+}
+check(plainLines("one\vtwo\fthree\r\nfour\u2028five\rsix") === "one\ntwo\nthree\nfour\nfive\nsix", "every line break is one");
+check(unread({ size: 3e9 }, new Error("permission problems")).includes("2 GB"), "too large is said as too large");
+check(unread({ size: 30 }, new Error("gone")) === "gone", "and anything else as it is");
 
 if (fails.length) {
   console.error(`${fails.length} of ${ran} failed:\n  ` + fails.join("\n  "));

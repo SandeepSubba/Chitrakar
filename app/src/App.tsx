@@ -72,9 +72,11 @@ import {
   OPEN_ACCEPT,
   PLACE_ACCEPT,
   PLACE_EXTENSIONS,
+  plainLines,
   RAW_EXTENSIONS,
   said,
   startsAsSvg,
+  unread as whyUnread,
   unreadable,
 } from "./imports";
 import {
@@ -6025,6 +6027,8 @@ export function App() {
     };
   };
 
+  /** The anchors last put into the document as a path. */
+  const putDown = useRef<[number, number][] | null>(null);
   const finishPath = useCallback(
     (
       closed: boolean,
@@ -6032,6 +6036,10 @@ export function App() {
       given?: { pts: [number, number][]; hs: [number, number, number, number][] },
     ) => {
       if (!session) return;
+      // Once for what is down: a chord or a menu row puts the path in, and
+      // the question New asks after it, in the same event, read the same
+      // anchors and put it in again on top.
+      if (!given && penPoints.length > 0 && putDown.current === penPoints) return;
       // Read from what is drawn rather than inside a state updater: an
       // updater may be run twice, and this one adds a layer.
       const from = given?.pts ?? penPoints;
@@ -6040,6 +6048,7 @@ export function App() {
       const hs = drawn.map((_, i) => fromHandles[i] ?? ([0, 0, 0, 0] as [number, number, number, number]));
       {
         if (drawn.length < (closed ? 3 : 2)) return;
+        if (!given) putDown.current = penPoints;
         // Written on the page as drawn, handles and all, then carried
         // into the frame it was drawn in by the frame's whole space.
         const minX = Math.min(...drawn.map((p) => p[0]));
@@ -12573,7 +12582,7 @@ export function App() {
     // nothing to say: the mark outlives the tab that left it.
     if (copiedHere && copiedIn !== null && copiedIn !== THIS_TAB) {
       alert(
-        "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document and place it here, or copy in this tab.",
+        "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document, open it in this tab and copy them here, then open this one again and paste.",
       );
       return;
     }
@@ -12592,7 +12601,7 @@ export function App() {
       // own this tab said nothing at all.
       if (copiedIn !== null && copiedIn !== THIS_TAB) {
         alert(
-          "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document and place it here, or copy in this tab.",
+          "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document, open it in this tab and copy them here, then open this one again and paste.",
         );
       }
       return;
@@ -13563,7 +13572,7 @@ export function App() {
         ?.readText()
         .then((text) => {
           el.focus();
-          document.execCommand("insertText", false, text);
+          document.execCommand("insertText", false, plainLines(text));
         })
         .catch(() => {});
       return true;
@@ -16241,6 +16250,8 @@ export function App() {
         try {
           const was: [number, number] = [session.width, session.height];
           let id: number;
+          // Half a gigabyte of markup is past what there is memory to read.
+          if (kind === "svg" && raw.length > 512 << 20) throw new Error("the drawing is larger than the editor can read");
           if (kind === "svg") id = session.place_svg(raw, file.name || "Pasted drawing");
           else if (kind === "psd") id = session.place_psd(raw, name);
           else {
@@ -16308,7 +16319,7 @@ export function App() {
           if (slow) setImporting(null);
         }
       }).catch((err) => {
-        alert(`Could not read ${name}: ${said(err)}`);
+        alert(`Could not read ${name}: ${whyUnread(file, err)}`);
         undoOpen?.();
       });
     },
@@ -17131,8 +17142,16 @@ export function App() {
       // is placed as though it had come alone if none opens.
       while (at >= 0 && !opened) {
         const doc = files[at];
-        const bytes = new Uint8Array(await doc.arrayBuffer());
-        opened = await saidOpening(doc.name, bytes.length, () => openDocumentBytes(bytes, doc.name));
+        // One that goes, or is past what a browser reads, between its first
+        // byte and its last is said, and what came with it is still taken.
+        let bytes: Uint8Array | null = null;
+        try {
+          bytes = new Uint8Array(await doc.arrayBuffer());
+        } catch (err) {
+          alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
+        }
+        const all = bytes;
+        opened = all !== null && (await saidOpening(doc.name, all.length, () => openDocumentBytes(all, doc.name)));
         if (!opened) {
           files = files.filter((_, i) => i !== at);
           kinds.splice(at, 1);
@@ -17254,16 +17273,24 @@ export function App() {
     // Every file is read, as a drop on the page is: it is read to be
     // placed anyway, and a document saved as "card.png" was placed as a
     // picture by its name.
-    const kindOf = async (path: string) => {
-      try {
-        const bytes = await readPath(path);
-        return importKind(baseName(path), bytes);
-      } catch {
-        return null;
-      }
-    };
+    // One that cannot be read is said to be that, with why: a document on
+    // a disk since unplugged was "not a document the editor can read".
     const kinds: (string | null)[] = [];
-    for (const path of paths) kinds.push(await kindOf(path));
+    const lost: string[] = [];
+    for (const path of paths) {
+      try {
+        kinds.push(importKind(baseName(path), await readPath(path)));
+      } catch (err) {
+        lost.push(`Could not read ${baseName(path)}: ${said(err)}`);
+        kinds.push("lost");
+      }
+    }
+    if (lost.length > 0) {
+      alert(lost.join("\n"));
+      paths = paths.filter((_, i) => kinds[i] !== "lost");
+      for (let i = kinds.length - 1; i >= 0; i--) if (kinds[i] === "lost") kinds.splice(i, 1);
+      if (paths.length === 0) return;
+    }
     let rest = paths.map((p, i) => [p, kinds[i]] as const);
     // A lens profile is kept, as one dropped on the page is: dropped on
     // the shell's window or opened with it, it was "not a picture".
@@ -17297,7 +17324,8 @@ export function App() {
       if (opened) {
         if (rest.length > 0) {
           const docs = rest.filter(([, k]) => k === "document").map(([p]) => baseName(p));
-          const others = rest.filter(([, k]) => k !== "document").map(([p]) => baseName(p));
+          const others = rest.filter(([, k]) => k && k !== "document").map(([p]) => baseName(p));
+          const strange = rest.filter(([, k]) => !k).map(([p]) => baseName(p));
           const told: string[] = [];
           if (others.length > 0)
             told.push(
@@ -17305,6 +17333,8 @@ export function App() {
             );
           if (docs.length > 0)
             told.push(`${docs.join(", ")} ${docs.length > 1 ? "were" : "was"} not opened: open one document at a time.`);
+          if (strange.length > 0)
+            told.push(`${strange.join(", ")} ${strange.length > 1 ? "are" : "is"} not something the editor can read.`);
           alert(`Opened ${baseName(at)}. ${told.join(" ")}`);
         }
         return;
@@ -17456,7 +17486,10 @@ export function App() {
         }
       })
       .catch((err) => console.warn("shared files:", err));
-    onLaunch((files) => takeFilesRef.current(files));
+    onLaunch(
+      (files) => takeFilesRef.current(files),
+      (names) => alert(`Could not read ${names.join(", ")}: ${names.length > 1 ? "they have" : "it has"} been moved, or may not be opened.`),
+    );
   }, [session]);
   onShellDropRef.current = onShellDrop;
   /** Whether there is work nobody has written down, for a question asked
@@ -17551,7 +17584,14 @@ export function App() {
       // A box takes words; files with none beside them it does nothing
       // with, and pasted over a window that opens with its caret in one
       // (New document) they were dropped without a word.
-      if (isTextEntry(e.target) && !(asFiles && !e.clipboardData?.getData("text/plain"))) return;
+      if (isTextEntry(e.target) && !(asFiles && !e.clipboardData?.getData("text/plain"))) {
+        const text = e.target instanceof HTMLTextAreaElement ? (e.clipboardData?.getData("text/plain") ?? "") : "";
+        if (/[\v\f\u0085\u2028\u2029]/.test(text)) {
+          e.preventDefault();
+          document.execCommand("insertText", false, plainLines(text));
+        }
+        return;
+      }
       // Not into the document behind a window: Ctrl+V over Preferences or
       // Export placed the clipboard's picture under it, and the Export
       // window's picture changed beneath the person. Marked seen, so the
@@ -20011,7 +20051,7 @@ export function App() {
                 <button
                   key={i}
                   className="kept"
-                  title={macWords(`${name} — shift adds it, alt takes it away, ctrl-click (or Delete) forgets it`)}
+                  title={macWords(`${name} — shift adds it, alt takes it away, ctrl-click (or Delete, reached with Tab) forgets it`)}
                   aria-label={`Kept region ${name}`}
                   onKeyDown={chipKeys(() => forgetRegion(i))}
                   onClick={(e) => {
@@ -22063,7 +22103,7 @@ export function App() {
                 dir="auto"
                 aria-pressed={c.showing}
                 aria-label={`Comp ${c.name}`}
-                title={macWords(`${c.name} — shift-click keeps the page as it is now under this name, double-click (or F2) renames, ctrl-click (or Delete) forgets`)}
+                title={macWords(`${c.name} — shift-click keeps the page as it is now under this name, double-click (or F2) renames, ctrl-click (or Delete, reached with Tab) forgets`)}
                 onKeyDown={chipKeys(
                   () => {
                     if (!session) return;

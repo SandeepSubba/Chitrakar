@@ -123,14 +123,25 @@ export async function takeShared(): Promise<{ files: File[]; lost: string[]; ask
 /** Files the system opened with the app — a document or a picture
  * chosen in a phone's or a desktop's files, with the app installed and
  * named as one that opens them (`file_handlers` in the manifest). */
-export function onLaunch(take: (files: File[]) => void) {
+export function onLaunch(take: (files: File[]) => void, lost: (names: string[]) => void) {
   const queue = (window as unknown as { launchQueue?: LaunchQueue }).launchQueue;
   queue?.setConsumer(async (params) => {
-    const files = await Promise.all((params.files ?? []).map((h) => h.getFile()));
+    // Each on its own: one that has gone, or may not be read, took every
+    // other opened with it, and nothing was said.
+    const files: File[] = [];
+    const gone: string[] = [];
+    for (const h of params.files ?? []) {
+      try {
+        files.push(await h.getFile());
+      } catch {
+        gone.push(h.name || "a file");
+      }
+    }
     if (files.length > 0) take(files);
+    if (gone.length > 0) lost(gone);
   });
 }
 
 type LaunchQueue = {
-  setConsumer(consumer: (params: { files?: { getFile(): Promise<File> }[] }) => void): void;
+  setConsumer(consumer: (params: { files?: { name?: string; getFile(): Promise<File> }[] }) => void): void;
 };

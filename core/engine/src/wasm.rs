@@ -1318,7 +1318,7 @@ impl WasmSession {
 
     /// Put what of a layer is inside the region picked out of the page on
     /// the clipboard: the layer, wearing the region as its mask.
-    pub fn copy_region(&self, id: f64) -> Result<(), JsError> {
+    pub fn copy_region(&mut self, id: f64) -> Result<(), JsError> {
         self.inner.copy_region(NodeId(id as u64)).map_err(to_js)
     }
 

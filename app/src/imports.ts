@@ -168,6 +168,19 @@ export function importKind(name: string, bytes?: Uint8Array, type = ""): ImportK
   return null;
 }
 
+/** Why a file could not be read. Past two gigabytes a browser reads none
+ * of it, and says so as a question of permissions, which it is not. */
+export function unread(file: { size: number }, err: unknown): string {
+  return file.size >= 2 ** 31 - 1 ? "it is larger than 2 GB, more than the browser can read of one file" : said(err);
+}
+
+/** Words pasted into a text box, each of their line breaks one the page
+ * breaks a line at: a word processor's soft break comes as a vertical tab,
+ * a page break as a form feed, and both drew as an empty box. */
+export function plainLines(text: string): string {
+  return text.replace(/\r\n?|[\v\f\u0085\u2028\u2029]/g, "\n");
+}
+
 /** What an engine's refusal says, in words a person reads: without the
  * "Error: invalid command:" every refusal came wrapped in, and with a
  * decoder's own words (a CRC in hex, a serde field and column, "out of
@@ -325,11 +338,13 @@ export function startsAsSvg(text: string): boolean {
       at = end + 3;
     } else if (opens("<!doctype")) {
       // To its closing '>', past a bracketed internal subset.
-      const bracket = text.indexOf("[", at);
       const close = text.indexOf(">", at);
       if (close < 0) return false;
-      if (bracket >= 0 && bracket < close) {
-        const shut = text.indexOf("]", bracket);
+      // Looked for no further than that: through the whole text for every
+      // doctype of thousands, a paste held the page for a minute.
+      const inside = text.slice(at, close).indexOf("[");
+      if (inside >= 0) {
+        const shut = text.indexOf("]", at + inside);
         if (shut < 0) return false;
         const after = text.indexOf(">", shut);
         if (after < 0) return false;
