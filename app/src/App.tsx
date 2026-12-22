@@ -2330,16 +2330,40 @@ function engineOrigin(
 }
 const MIN_SIZE = 2; // doc pixels, resize clamp
 
+/** The screen's whole pixel an edge at `v` is painted from. The browser
+ * lays out in sixty-fourths of a pixel, and what it says of an edge comes
+ * back a hair off: 999.49999 for 999.5, which it paints from 1000 and this
+ * took for 999 — at 125% half of all window heights were a pixel short. */
+function wholePixel(v: number, dpr: number): number {
+  return Math.round(Math.round(v * dpr * 64) / 64);
+}
+
 /** How many of the screen's pixels the canvas covers: from the whole
  * pixel its box starts nearest to the one it ends nearest, which is where
  * the browser paints it. By its size alone, a box starting part way into
  * a pixel (`at`) could be one more or one fewer, and the picture was
  * stretched over that pixel: at 150% every other width of window drew the
  * whole canvas a little soft. */
-function backingOf(viewport: [number, number], at: [number, number], dpr: number): [number, number] {
-  const along = (i: 0 | 1) => Math.max(0, Math.round((at[i] + viewport[i]) * dpr) - Math.round(at[i] * dpr));
+function backingOf(viewport: [number, number], at: CanvasAt, dpr: number): [number, number] {
+  const along = (i: 0 | 1) => {
+    const reckoned = Math.max(0, wholePixel(at.at[i] + viewport[i], dpr) - wholePixel(at.at[i], dpr));
+    // What the browser says it paints, where it said so of this size at
+    // this density: the sum is a pixel out at a few sizes, where an edge
+    // falls on half a pixel. Only a pixel's worth: a browser told to
+    // stand for a denser screen than it is on says it in the page's own.
+    const said = at.said;
+    return said && said.dpr === dpr && Math.abs(said.of[i] - viewport[i]) < 0.5 && Math.abs(said.px[i] - reckoned) <= 1
+      ? said.px[i]
+      : reckoned;
+  };
   return [along(0), along(1)];
 }
+/** Where the canvas's box starts in the window, and the pixels the browser
+ * last said it covers, of which size and at what density. */
+type CanvasAt = {
+  at: [number, number];
+  said: { px: [number, number]; of: [number, number]; dpr: number } | null;
+};
 
 /** A place on the canvas moved to the nearest whole pixel of the screen. */
 function onDevicePixel(v: number): number {
@@ -3936,7 +3960,7 @@ export function App() {
    * screenful of pixels to show, not nine megapixels. */
   const [viewport, setViewport] = useState<[number, number]>([1, 1]);
   // Where the canvas's box starts in the window, for `backingOf`.
-  const [canvasAt, setCanvasAt] = useState<[number, number]>([0, 0]);
+  const [canvasAt, setCanvasAt] = useState<CanvasAt>({ at: [0, 0], said: null });
   const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
   // A window carried to a screen of another density keeps its size, so
   // nothing else redraws it: the canvas stayed at the old resolution,
@@ -6512,7 +6536,7 @@ export function App() {
     if (!host) return;
     let was: [number, number] | null = null;
     let density = window.devicePixelRatio || 1;
-    const measure = () => {
+    const measure = (entries?: unknown) => {
       const now: [number, number] = [host.clientWidth, host.clientHeight];
       // Measured at another density (a window carried to another screen,
       // which the screen's own change does not always say): the view put
@@ -6541,7 +6565,22 @@ export function App() {
       was = now;
       setViewport(([w, h]) => (w === now[0] && h === now[1] ? [w, h] : now));
       const box = host.getBoundingClientRect();
-      setCanvasAt((at) => (at[0] === box.left && at[1] === box.top ? at : [box.left, box.top]));
+      const canvas = canvasRef.current;
+      const told = Array.isArray(entries)
+        ? (entries as ResizeObserverEntry[]).find((e) => e.target === canvas && e.devicePixelContentBoxSize?.length)
+        : undefined;
+      const said = told
+        ? {
+            px: [told.devicePixelContentBoxSize[0].inlineSize, told.devicePixelContentBoxSize[0].blockSize] as [number, number],
+            of: [told.contentRect.width, told.contentRect.height] as [number, number],
+            dpr: d,
+          }
+        : null;
+      setCanvasAt((was) => {
+        const next = said ?? was.said;
+        const same = was.at[0] === box.left && was.at[1] === box.top && JSON.stringify(next) === JSON.stringify(was.said);
+        return same ? was : { at: [box.left, box.top], said: next };
+      });
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -6718,8 +6757,8 @@ export function App() {
     // of a pixel off what is shown, and a marquee round a square at
     // 100% took a line beside it.
     const dpr = window.devicePixelRatio || 1;
-    const left = Math.round(rect.left * dpr) / dpr;
-    const top = Math.round(rect.top * dpr) / dpr;
+    const left = wholePixel(rect.left, dpr) / dpr;
+    const top = wholePixel(rect.top, dpr) / dpr;
     return [
       (e.clientX - left - view.x) / view.zoom,
       (e.clientY - top - view.y) / view.zoom,
@@ -7846,6 +7885,9 @@ export function App() {
       if (kept.session !== session) {
         kept.session = session;
         kept.byKey.clear();
+        // Nothing of the last document's stays on a row of the same id: a
+        // new page's first adjustment wore the old page's picture.
+        kept.drawn = false;
       }
       const same = (a: Uint8Array, b: Uint8Array) => {
         if (a.length !== b.length) return false;
@@ -7936,8 +7978,8 @@ export function App() {
       // the ruler's 250 at 100% went down at 249.83, and what caught it
       // came out 99.83 wide.
       const dpr = window.devicePixelRatio || 1;
-      const left = Math.round(r.left * dpr) / dpr;
-      const top = Math.round(r.top * dpr) / dpr;
+      const left = wholePixel(r.left, dpr) / dpr;
+      const top = wholePixel(r.top, dpr) / dpr;
       return vertical ? (ev.clientX - left - v.x) / v.zoom : (ev.clientY - top - v.y) / v.zoom;
     };
     // Dropping a guide back on a ruler is how one is thrown away, so the
@@ -10352,9 +10394,15 @@ export function App() {
     // Less than two pixels is a slip of the hand — of the screen's,
     // zoomed in: a rule one pixel thick drawn at 800%, eight of the
     // screen's, was thrown away without a word.
+    // And long enough one way to have been meant: two of the page's
+    // pixels, or eight of the screen's. A slip of three pixels at 800%
+    // left a speck of a layer.
     const least = MIN_SIZE / Math.max(1, view.zoom);
+    const meant = Math.min(MIN_SIZE, 8 / view.zoom);
     const enough =
-      drag.tool === "Line" ? Math.hypot(w, h) >= least : w >= least && h >= least;
+      drag.tool === "Line"
+        ? Math.hypot(w, h) >= meant
+        : w >= least && h >= least && Math.max(w, h) >= meant;
     if (drag.tool === "Crop") {
       // The frame is kept, not taken: it can be moved and resized, and
       // Enter, a double-click in it or the bar's Crop takes it. A press
@@ -15155,7 +15203,10 @@ export function App() {
     ) {
       const [a, b] = [was.Vector, kind.Vector];
       const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
-      const fill = !!b.fill && !same(a.fill, b.fill) && same({ ...a, fill: null }, { ...b, fill: null });
+      // A colour given another, not a fill put back: Fill unticked and
+      // ticked again on one shape painted every other picked shape the
+      // blue it came back in.
+      const fill = !!a.fill && !!b.fill && !same(a.fill, b.fill) && same({ ...a, fill: null }, { ...b, fill: null });
       const line =
         !!a.stroke &&
         !!b.stroke &&
@@ -15173,7 +15224,17 @@ export function App() {
           const v = k.Vector;
           // The colour, with each shape's own transparency: given the first
           // one's, a shape half see-through came out solid.
-          const own = withAlphaOf;
+          // And of an ink moved, that ink alone: a touch of black given to
+          // three shapes made them all the first one's red.
+          const own = (next: AuthoredColor, theirs: AuthoredColor) => {
+            const before = flatColor((fill ? a.fill : a.stroke?.color)!);
+            const [now, mine] = [flatColor(next), flatColor(theirs)];
+            if (!("Named" in next) && "Cmyk" in before && "Cmyk" in now && "Cmyk" in mine) {
+              const inks = (["c", "m", "y", "k"] as const).filter((i) => before.Cmyk[i] !== now.Cmyk[i]);
+              if (inks.length === 1) return { Cmyk: { ...mine.Cmyk, [inks[0]]: now.Cmyk[inks[0]] } };
+            }
+            return withAlphaOf(next, theirs);
+          };
           if (fill) return v.fill && !v.gradient ? [{ SetKind: { id, kind: { Vector: { ...v, fill: own(b.fill!, v.fill) } } } }] : [];
           return v.stroke
             ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]
@@ -22772,6 +22833,9 @@ export function App() {
                   frameSeen={selected !== null && selectedLayer?.kind === "artboard" ? frameSides(selected) : undefined}
                   onFrameSize={(w, h) => {
                     if (selected === null || !selectedKind || typeof selectedKind !== "object" || !("Artboard" in selectedKind)) return;
+                    // Nor a locked one, as W and H beside it: a preset made
+                    // it larger and moved what is pinned in it.
+                    if (selectedLocked()) return;
                     // A size on the page, as W and H are: a frame scaled
                     // twice made a Square post 2160 across.
                     const [sx, sy] = frameSides(selected);

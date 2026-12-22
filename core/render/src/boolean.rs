@@ -922,6 +922,45 @@ fn combine_as_given(a: &[Ring], b: &[Ring], op: BoolOp) -> Option<Vec<Ring>> {
     chain(fragments)
 }
 
+/// A point a hair inside a ring, by the middle of its longest edge: where
+/// to ask whether the ring lies in another. Its first point can be one
+/// the two share — the crossing both lobes of a bow tie meet at, the
+/// corner two holes touch at — and asked there the answer was a toss.
+pub fn point_inside(ring: &[Point]) -> Option<Point> {
+    let n = ring.len();
+    if n < 3 {
+        return ring.first().copied();
+    }
+    let long = |i: usize| {
+        let (p, q) = (ring[i], ring[(i + 1) % n]);
+        (q[0] - p[0]).hypot(q[1] - p[1])
+    };
+    let i = (0..n).max_by(|&i, &j| long(i).total_cmp(&long(j)))?;
+    let len = long(i);
+    if len.is_nan() || len <= 0.0 {
+        return ring.first().copied();
+    }
+    // From the ring's own corner, so the sums keep their digits.
+    let o = ring[0];
+    let area2: f32 = (0..n)
+        .map(|i| {
+            let (p, q) = (ring[i], ring[(i + 1) % n]);
+            (p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1])
+        })
+        .sum();
+    let (p, q) = (ring[i], ring[(i + 1) % n]);
+    let m = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+    // Far enough to be off the edge at these coordinates, and no more.
+    let step = (len * 0.01)
+        .min(0.01)
+        .max(m[0].abs().max(m[1].abs()) * 1e-6)
+        * area2.signum();
+    Some([
+        m[0] - (q[1] - p[1]) / len * step,
+        m[1] + (q[0] - p[0]) / len * step,
+    ])
+}
+
 /// The rings turned so that what they cover is on the same side of
 /// every one of them: an outline the way a rectangle's runs, a hole in
 /// it the other way, and an island in the hole the first way again —
@@ -964,7 +1003,7 @@ fn oriented(rings: &[Ring]) -> Vec<Ring> {
         .iter()
         .enumerate()
         .map(|(i, ring)| {
-            let Some(&first) = ring.first() else {
+            let Some(first) = point_inside(ring) else {
                 return ring.clone();
             };
             let depth = rings
@@ -1435,6 +1474,48 @@ pub fn uncrossed(rings: &[Ring]) -> Option<Vec<Ring>> {
             })
             .collect(),
     )
+}
+
+/// Rings that cross one another said again as rings that do not, covering
+/// what they cover even-odd: [`uncrossed`], and where that cannot trace
+/// them — a corner of one lying on another's edge — one ring at a time,
+/// nudged as shapes combined are. As they were where neither can.
+pub fn told_apart(rings: &[Ring]) -> Vec<Ring> {
+    if let Some(out) = uncrossed(rings) {
+        return out;
+    }
+    let edges = rings.iter().map(Vec::len).sum::<usize>();
+    let cross = |r: &Ring, q: &Ring| {
+        (0..r.len()).any(|i| {
+            (0..q.len())
+                .any(|j| crossing(r[i], r[(i + 1) % r.len()], q[j], q[(j + 1) % q.len()]).is_some())
+        })
+    };
+    if edges > 2000 || !(1..rings.len()).any(|i| rings[..i].iter().any(|r| cross(r, &rings[i]))) {
+        return rings.to_vec();
+    }
+    let mut out: Vec<Ring> = Vec::new();
+    for ring in rings {
+        let one = std::slice::from_ref(ring);
+        if out.is_empty() {
+            out = one.to_vec();
+            continue;
+        }
+        // Either and not both.
+        let apart = (|| {
+            let either = combine_or_nudge(&out, one, BoolOp::Union)?;
+            let both = combine_or_nudge(&out, one, BoolOp::Intersect)?;
+            if both.is_empty() {
+                return Some(either);
+            }
+            combine_or_nudge(&either, &both, BoolOp::Subtract)
+        })();
+        match apart {
+            Some(apart) => out = apart,
+            None => return rings.to_vec(),
+        }
+    }
+    out
 }
 
 fn split_ring_all(rings: &[Ring], other: &[Ring]) -> Vec<(Point, Point)> {
@@ -1958,5 +2039,29 @@ mod tests {
         assert!(!covers(&out, [12.0, 12.0]), "and nothing between them");
         // Intersecting them covers nothing, which is not a shape.
         assert!(combine(&a, &b, BoolOp::Intersect).is_none());
+    }
+
+    /// Two outlines crossing, a corner of one on the other's edge, are
+    /// told apart all the same.
+    #[test]
+    fn rings_crossing_at_a_corner_are_told_apart() {
+        let a: Ring = vec![[0.0, 0.0], [93.0, 0.0], [93.0, 180.0], [0.0, 180.0]];
+        let b: Ring = vec![[106.0, 189.0], [7.0, 180.0], [16.0, 81.0], [115.0, 90.0]];
+        let rings = [a, b];
+        assert!(uncrossed(&rings).is_none(), "the case this is for");
+        let out = told_apart(&rings);
+        for (i, r) in out.iter().enumerate() {
+            for q in &out[i + 1..] {
+                for k in 0..r.len() {
+                    for l in 0..q.len() {
+                        let (e, f) = ((r[k], r[(k + 1) % r.len()]), (q[l], q[(l + 1) % q.len()]));
+                        assert!(crossing(e.0, e.1, f.0, f.1).is_none(), "{e:?} {f:?}");
+                    }
+                }
+            }
+        }
+        for p in [[10.0, 10.0], [50.0, 130.0], [100.0, 130.0], [120.0, 10.0]] {
+            assert_eq!(covers(&rings, p), covers(&out, p), "{p:?}");
+        }
     }
 }

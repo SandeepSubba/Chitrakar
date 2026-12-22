@@ -368,6 +368,7 @@ dependencies = [
  "chitrakar-doc",
  "rustybuzz",
  "unicode-bidi",
+ "unicode-script",
 ]
 
 [[package]]

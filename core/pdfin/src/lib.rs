@@ -125,16 +125,22 @@ enum DrawnBy {
 
 /// Whether a form sets text in the fonts of what draws it, having none
 /// of its own to set it in — itself, or by a form it draws.
-fn sets_text_in_anothers(form: &hayro::hayro_syntax::object::Stream<'_>, depth: usize) -> bool {
+/// `budget` is how many more forms may be opened to find out.
+fn sets_text_in_anothers(
+    form: &hayro::hayro_syntax::object::Stream<'_>,
+    depth: usize,
+    budget: &std::cell::Cell<u32>,
+) -> bool {
     use hayro::hayro_syntax::object::{Dict, Name, Stream};
     let res = form.dict().get::<Dict<'_>>(b"Resources");
     if res.as_ref().is_some_and(|r| r.contains_key(b"Font")) {
         return false;
     }
     // Too deep to follow, or not to be read: said rather than not.
-    if depth > 2 {
+    if depth > 2 || budget.get() == 0 {
         return true;
     }
+    budget.set(budget.get() - 1);
     let Ok(content) = form.decoded() else {
         return true;
     };
@@ -149,7 +155,7 @@ fn sets_text_in_anothers(form: &hayro::hayro_syntax::object::Stream<'_>, depth: 
             x.dict()
                 .get::<Name<'_>>(b"Subtype")
                 .is_some_and(|t| t.as_str() == "Form")
-                && sets_text_in_anothers(&x, depth + 1)
+                && sets_text_in_anothers(&x, depth + 1, budget)
         })
     });
     any
@@ -752,7 +758,13 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
     // A form with no resources of its own sets its text in the page's
     // fonts, and a graphics state can carry one; a picture cannot.
     let res = p.resources();
-    let used = fonts_set_in(p.page_stream(), |by, name| {
+    // Each asked about once, however often it is drawn, and no more forms
+    // opened than a page has any call for: seventeen kilobytes laying one
+    // mask of nested forms over and over took most of a minute.
+    let asked: std::cell::RefCell<std::collections::HashMap<(bool, Vec<u8>), bool>> =
+        Default::default();
+    let budget = std::cell::Cell::new(64u32);
+    let sets_text = |by: DrawnBy, name: &[u8]| {
         use hayro::hayro_syntax::object::{Dict, Name, Stream};
         match by {
             // A form that does not name fonts of its own, or draws forms
@@ -769,6 +781,10 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                         .get::<Dict<'_>>(b"Resources")
                         .is_some_and(|r| r.contains_key(b"Font"));
                     let draws_forms = || {
+                        if budget.get() == 0 {
+                            return true;
+                        }
+                        budget.set(budget.get() - 1);
                         x.decoded()
                             .map(|c| c.windows(2).any(|w| w == b"Do"))
                             .unwrap_or(true)
@@ -786,9 +802,18 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                 g.contains_key(b"Font")
                     || g.get::<Dict<'_>>(b"SMask")
                         .and_then(|m| m.get::<Stream<'_>>(b"G"))
-                        .is_some_and(|group| sets_text_in_anothers(&group, 0))
+                        .is_some_and(|group| sets_text_in_anothers(&group, 0, &budget))
             }),
         }
+    };
+    let used = fonts_set_in(p.page_stream(), |by, name| {
+        let key = (by == DrawnBy::State, name.to_vec());
+        if let Some(known) = asked.borrow().get(&key) {
+            return *known;
+        }
+        let answer = sets_text(by, name);
+        asked.borrow_mut().insert(key, answer);
+        answer
     });
     let mut found = fonts_not_carried(
         &p.resources().fonts,

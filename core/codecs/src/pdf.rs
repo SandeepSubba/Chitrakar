@@ -609,8 +609,49 @@ fn show_glyphs(
     mapped: &dyn Fn(u16) -> String,
 ) {
     let mut open = false;
+    // The glyphs being shown together: along one baseline, each placed by
+    // what the file says the last one's width is and how far off that the
+    // next one is. Shown one at a time, each on a matrix of its own, lines
+    // of a fixed-width face with their letters one over another were read
+    // by PDFium as columns, and copied out a letter a line.
+    let mut line = String::new();
+    // Where that line began, where the file's widths put the pen, and how
+    // many it holds.
+    let mut at: Option<(&chitrakar_render::text::PlacedGlyph, f32, usize)> = None;
+    fn put(content: &mut String, line: &mut String, count: usize) {
+        if count == 1 {
+            let _ = writeln!(content, "{line} Tj");
+        } else if count > 1 {
+            // The matrix, and then the glyphs as one array.
+            let split = line.find('<').unwrap_or(0);
+            let (matrix, glyphs) = line.split_at(split);
+            let _ = writeln!(content, "{matrix}[{glyphs}] TJ");
+        }
+        line.clear();
+    }
+    let declared = |id: u16| {
+        // As `write_font` says it, to the figure.
+        let w = if (id as usize) < run.face.glyph_count {
+            num(run.face.advance(id)).parse().unwrap_or(1000.0)
+        } else {
+            1000.0
+        };
+        w * run.em / 1000.0
+    };
     for (k, g) in run.glyphs.iter().enumerate() {
         if !g.text.is_empty() {
+            let starts_marked = {
+                let rest = run.glyphs[k + 1..].iter().take_while(|n| n.text.is_empty());
+                let copied: String = std::iter::once(g)
+                    .chain(rest)
+                    .map(|n| mapped(n.id))
+                    .collect();
+                copied != as_drawn(&g.text)
+            };
+            if open || starts_marked {
+                put(content, &mut line, at.map_or(0, |a| a.2));
+                at = None;
+            }
             if open {
                 content.push_str("EMC\n");
                 open = false;
@@ -640,9 +681,31 @@ fn show_glyphs(
         }
         let (sin, cos) = g.angle.sin_cos();
         let lean = run.lean;
-        let _ = writeln!(
-            content,
-            "{} {} {} {} {} {} Tm <{:04X}> Tj",
+        if let Some((first, pen, count)) = at {
+            let (dx, dy) = (g.x - first.x, g.y - first.y);
+            let along = dx * cos + dy * sin;
+            let off = (dy * cos - dx * sin).abs();
+            let back = pen - along;
+            if g.angle == first.angle
+                && off < run.em * 1e-4
+                && run.em > 0.0
+                && back.abs() < run.em * 4.0
+                && count < 512
+            {
+                let by = num(back * 1000.0 / run.em);
+                if by != "0" {
+                    let _ = write!(line, " {by} ");
+                }
+                let _ = write!(line, "<{:04X}>", g.id);
+                at = Some((first, along + declared(g.id), count + 1));
+                continue;
+            }
+        }
+        put(content, &mut line, at.map_or(0, |a| a.2));
+        at = Some((g, declared(g.id), 1));
+        let _ = write!(
+            line,
+            "{} {} {} {} {} {} Tm <{:04X}>",
             num(cos),
             num(sin),
             num(lean * cos + sin),
@@ -652,6 +715,7 @@ fn show_glyphs(
             g.id
         );
     }
+    put(content, &mut line, at.map_or(0, |a| a.2));
     if open {
         content.push_str("EMC\n");
     }
@@ -4319,13 +4383,9 @@ mod tests {
         assert!(content.contains("2 0 0 -1 0 1 cm\n/Im1 Do"), "{content}");
         assert!(text.contains("/SMask"));
         assert!(text.contains("/Width 2 /Height 1"));
-        // The text: live, in the embedded face, glyph by glyph.
+        // The text: live, in the embedded face, as one line.
         assert!(content.contains("BT\n/F1 "), "{content}");
-        assert_eq!(
-            content.matches(" Tm <").count(),
-            2,
-            "two glyphs of 'Hi': {content}"
-        );
+        assert_eq!(letters_shown(&content), 2, "two glyphs of 'Hi': {content}");
         assert!(
             content.contains("1 0 0 -1 0 "),
             "upright, from the block's own origin: {content}"
@@ -6084,6 +6144,30 @@ mod tests {
     }
 
     /// A reader can find the words: Ghostscript's text extractor reads
+    /// How many glyphs a page's content shows: those of each line's array
+    /// (`[<0041> -12 <0042>] TJ`) and those shown alone (`<0041> Tj`).
+    fn letters_shown(content: &str) -> usize {
+        content
+            .lines()
+            .filter(|l| l.ends_with(" TJ") || l.ends_with(" Tj"))
+            .map(|l| l.matches('<').count())
+            .sum()
+    }
+
+    /// A line is shown as one array, each letter where it was set to
+    /// within what a reader rounds: the pen the file's widths leave,
+    /// moved by what the array says.
+    #[test]
+    fn a_line_is_shown_as_one_array() {
+        let mut doc = Document::new(300, 80, chitrakar_color::ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new("AVATAR to\nyou", 20.0, BLUE);
+        spec.letter_spacing = 0.4;
+        add(&mut doc, chitrakar_doc::Node::text("t", spec), [4.0, 4.0]);
+        let content = content_of(&export_pdf_document(&doc).unwrap());
+        assert_eq!(content.matches("] TJ").count(), 2, "one a line: {content}");
+        assert_eq!(letters_shown(&content), 12, "{content}");
+    }
+
     /// A block with style runs reaches the page as one text object per
     /// stretch, each choosing its own colour and face — still text, not
     /// a picture of it, so a reader can still select and search it.
@@ -6106,7 +6190,7 @@ mod tests {
             "each in its own colour: {content}"
         );
         // Seven letters shown across the two, none twice.
-        assert_eq!(content.matches("> Tj").count(), 7, "{content}");
+        assert_eq!(letters_shown(&content), 7, "{content}");
     }
 
     /// A bold no face can supply is drawn on the page the way the raster
@@ -6213,7 +6297,7 @@ mod tests {
         assert!(!content.contains("/Im"), "and no picture: {content}");
         // Still text, not a picture of text: the glyphs are shown.
         assert!(
-            content.contains(" Tm <") && content.contains("> Tj"),
+            content.contains(" Tm [<") && letters_shown(&content) > 0,
             "{content}"
         );
 
@@ -7040,7 +7124,7 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&pdf).contains("/S /Luminosity"));
         assert!(
-            pdfish_text(&pdf).contains("Tj"),
+            letters_shown(&pdfish_text(&pdf)) > 0,
             "the masked word is still type"
         );
 
@@ -7170,7 +7254,7 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&pdf).contains("/S /Alpha"));
         assert!(
-            pdfish_text(&pdf).contains("Tj"),
+            letters_shown(&pdfish_text(&pdf)) > 0,
             "the held word is still type"
         );
 
@@ -7401,11 +7485,7 @@ mod tests {
 
         let pdf = export_pdf_document(&doc).unwrap();
         let drawn = pdfish_text(&pdf);
-        assert_eq!(
-            drawn.matches("Tj").count(),
-            4,
-            "both words are type: {drawn}"
-        );
+        assert_eq!(letters_shown(&drawn), 4, "both words are type: {drawn}");
         // Two pictures on the page — the shadow and the copy's shadow —
         // and the inner shadow inside the group the Multiply tile is lit
         // in before its blend (`lit_apart`), and nothing else.

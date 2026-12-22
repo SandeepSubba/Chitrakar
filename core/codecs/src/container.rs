@@ -913,20 +913,40 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
             used.extend(chitrakar_render::text::faces_used(&spec));
         }
     }
+    // And the bold and italic faces such text asks for by name, which only
+    // a face already loaded is known to have: one of those that could not
+    // be read was left out without a word, its bold drawn by thickening,
+    // and the next save went without it.
+    let mut twins: std::collections::HashSet<String> = doc
+        .nodes()
+        .flat_map(|(_, n)| match &n.kind {
+            chitrakar_doc::NodeKind::Text(spec) => chitrakar_render::text::twins_wanted(spec),
+            _ => Vec::new(),
+        })
+        .collect();
+    twins.retain(|t| !used.contains(t));
+    let instead = |name: &str| {
+        if twins.contains(name) {
+            "its bold or italic text is drawn from another cut of the face"
+        } else {
+            "its text is set in the bundled face"
+        }
+    };
     // And no more faces than a type library holds, however small each.
     const FACES_COUNT_MOST: usize = 512;
     let mut listed = manifest.fonts;
-    listed.sort_by_key(|f| !used.contains(&f.name));
+    listed.sort_by_key(|f| !(used.contains(&f.name) || twins.contains(&f.name)));
     for font in listed {
-        let in_use = used.contains(&font.name);
+        let in_use = used.contains(&font.name) || twins.contains(&font.name);
         if !faces_read.insert(font.file.clone()) {
             continue;
         }
         if faces_read.len() > FACES_COUNT_MOST {
             if in_use {
                 lost.push(format!(
-                    "its font \"{}\" is left out, the file listing more than {FACES_COUNT_MOST} fonts, and its text is set in the bundled face",
-                    font.name
+                    "its font \"{}\" is left out, the file listing more than {FACES_COUNT_MOST} fonts, and {}",
+                    font.name,
+                    instead(&font.name)
                 ));
             }
             continue;
@@ -947,9 +967,10 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
         {
             if in_use {
                 lost.push(format!(
-                    "its font \"{}\" is left out, the file's fonts together being more than {} MB, and its text is set in the bundled face",
+                    "its font \"{}\" is left out, the file's fonts together being more than {} MB, and {}",
                     font.name,
-                    FACES_MOST >> 20
+                    FACES_MOST >> 20,
+                    instead(&font.name)
                 ));
             }
             continue;
@@ -972,8 +993,9 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
                 fonts.push((font.name, bytes))
             }
             None if in_use => lost.push(format!(
-                "its font \"{}\" could not be read, and its text is set in the bundled face",
-                font.name
+                "its font \"{}\" could not be read, and {}",
+                font.name,
+                instead(&font.name)
             )),
             None => {}
         }

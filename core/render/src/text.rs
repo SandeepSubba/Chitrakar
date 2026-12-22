@@ -67,12 +67,49 @@ pub fn glyphs_a_reader_may_ask(face_bytes: &[u8], text: &str) -> std::collection
         if line.is_empty() {
             continue;
         }
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(&line.replace('\t', " "));
-        let shaped = rustybuzz::shape(&face, &[], buffer);
-        out.extend(shaped.glyph_infos().iter().map(|g| g.glyph_id as u16));
+        // Whole, and each script of it apart, as a browser shapes them: of
+        // a line that began in Cyrillic, the English word's ligatures were
+        // never found, and it was drawn without them.
+        let line = line.replace('\t', " ");
+        let scripts = script_runs(&line);
+        let whole = (scripts.len() > 1).then_some((0, line.len()));
+        for (from, to) in scripts.iter().copied().chain(whole) {
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(&line[from..to]);
+            let shaped = rustybuzz::shape(&face, &[], buffer);
+            out.extend(shaped.glyph_infos().iter().map(|g| g.glyph_id as u16));
+        }
     }
     out
+}
+
+/// The stretches of a string each in one script, in order, as byte
+/// ranges: what a shaper is to be asked of one at a time, since a face's
+/// rules are kept by script and it takes them for one. What belongs to no
+/// script of its own — a space, a digit, a mark — goes with the letters
+/// before it, or at the start with those after. Chinese and the Japanese
+/// kana, written together, are one.
+fn script_runs(text: &str) -> Vec<(usize, usize)> {
+    use unicode_script::{Script, UnicodeScript};
+    if text.is_ascii() {
+        return vec![(0, text.len())];
+    }
+    let mut runs = Vec::new();
+    let (mut from, mut now) = (0usize, None);
+    for (at, c) in text.char_indices() {
+        let script = match c.script() {
+            Script::Common | Script::Inherited | Script::Unknown => continue,
+            Script::Hiragana | Script::Katakana | Script::Bopomofo => Script::Han,
+            other => other,
+        };
+        if now.is_some_and(|n| n != script) {
+            runs.push((from, at));
+            from = at;
+        }
+        now = Some(script);
+    }
+    runs.push((from, text.len()));
+    runs
 }
 
 /// Make a face available under `name` for the rest of the process. The
@@ -136,6 +173,9 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
              so its letters cannot be sized by it"
         ));
     }
+    if let Some(why) = rules_past_reason(&bytes) {
+        return Err(why);
+    }
     rustybuzz::Face::from_slice(&bytes, 0).ok_or("not a font the shaper can read")?;
     if let Some(why) = composites_past_reason(&bytes) {
         return Err(why);
@@ -185,6 +225,9 @@ const GLYPH_POINTS_MOST: u64 = 100_000;
 /// H into sixteen thousand glyphs there, and held the page eighteen
 /// seconds a zoom.
 pub fn substitutes_past_reason(bytes: &[u8]) -> Option<String> {
+    if let Some(why) = rules_past_reason(bytes) {
+        return Some(why);
+    }
     let face = rustybuzz::Face::from_slice(bytes, 0)?;
     // The characters it maps, a few thousand at most: each shaped alone
     // must come out a handful of glyphs, as the shaper's own guard holds
@@ -214,6 +257,76 @@ pub fn substitutes_past_reason(bytes: &[u8]) -> Option<String> {
                 "its substitutions make {} into more glyphs than a letter has",
                 c.escape_unicode()
             ));
+        }
+    }
+    None
+}
+
+/// Why a face's substitution or placing rules are past reading, if they
+/// are. The shaper reads every table of every rule as the face is opened,
+/// and a face can list one table under many: 75 KB of ten thousand rules
+/// sharing ten thousand tables ran the engine out of memory before
+/// anything had been asked of it. A real face's come to a few thousand.
+pub fn rules_past_reason(bytes: &[u8]) -> Option<String> {
+    const RULES_MOST: usize = 5_000_000;
+    let be16 = |at: usize| -> Option<usize> {
+        bytes
+            .get(at..at.checked_add(2)?)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    let be32 = |at: usize| -> Option<usize> { Some(be16(at)? << 16 | be16(at + 2)?) };
+    // What reading one table costs: itself, and the glyphs its coverage
+    // lists.
+    let cost = |at: usize| -> usize {
+        let covered = || {
+            let coverage = at.checked_add(be16(at + 2)?)?;
+            matches!(be16(coverage)?, 1 | 2).then(|| be16(coverage + 2))?
+        };
+        1 + covered().unwrap_or(0)
+    };
+    let dir = if bytes.starts_with(b"ttcf") {
+        be32(12)?
+    } else {
+        0
+    };
+    for i in 0..be16(dir.checked_add(4)?)? {
+        let record = dir + 12 + i * 16;
+        let extension = match bytes.get(record..record + 4)? {
+            b"GSUB" => 7,
+            b"GPOS" => 9,
+            _ => continue,
+        };
+        let mut read = 0usize;
+        let mut table = || -> Option<()> {
+            let at = be32(record + 8)?;
+            let rules = at.checked_add(be16(at + 8)?)?;
+            for r in 0..be16(rules)? {
+                let Some(rule) = be16(rules + 2 + r * 2).map(|o| rules + o) else {
+                    break;
+                };
+                let (Some(kind), Some(tables)) = (be16(rule), be16(rule + 4)) else {
+                    continue;
+                };
+                for t in 0..tables {
+                    let Some(mut sub) = be16(rule + 6 + t * 2).map(|o| rule + o) else {
+                        break;
+                    };
+                    if kind == extension {
+                        if let Some(far) = be32(sub + 4) {
+                            sub = sub.saturating_add(far);
+                        }
+                    }
+                    read += if sub < bytes.len() { cost(sub) } else { 1 };
+                    if read > RULES_MOST {
+                        return None;
+                    }
+                }
+            }
+            Some(())
+        };
+        table();
+        if read > RULES_MOST {
+            return Some("this face has more rules for its letters than can be read".to_string());
         }
     }
     None
@@ -1390,6 +1503,35 @@ fn upright_for(spec: &TextSpec) -> &'static Fonts {
         .unwrap_or_else(bundled)
 }
 
+/// The names a block's bold and italic faces go by where a file carries
+/// them, whether or not they are loaded: what a reader is told is missing
+/// when one of them cannot be read. (`faces_used` knows a twin only once
+/// it is loaded.)
+pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
+    let mut names = Vec::new();
+    for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
+        let styling = spec.styling_under(run);
+        let base = if styling.font.is_empty() {
+            DEFAULT_FONT
+        } else {
+            styling.font.as_str()
+        };
+        let cuts: &[&str] = match (styling.bold, styling.italic) {
+            (true, true) => &["Bold Italic", "Bold Oblique", "Italic", "Oblique", "Bold"],
+            (true, false) => &["Bold"],
+            (false, true) => &["Italic", "Oblique"],
+            (false, false) => &[],
+        };
+        for cut in cuts {
+            let name = format!("{base} {cut}");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// The registered names a block draws with: the face it names, and the
 /// oblique twin an italic block is set in when one is registered — what
 /// a file has to carry for the block to read the same elsewhere.
@@ -2024,6 +2166,52 @@ fn shaped(
         .and_then(|k| k.get(&key).cloned())
     {
         return found;
+    }
+    // A stretch of more than one script is set a script at a time, as a
+    // browser sets it: shaped as one, the face's rules for the first were
+    // used for all, and the Arabic after a Hebrew word came out in
+    // unjoined letters, a Hindi one after an English word broken apart.
+    let scripts = script_runs(piece);
+    if scripts.len() > 1 {
+        let mut placed = Vec::new();
+        let mut set = |(lo, hi): (usize, usize)| {
+            // The letters either side, from the stretch or past it.
+            let (left, right) = (
+                format!("{before}{}", &piece[..lo]),
+                format!("{}{after}", &piece[hi..]),
+            );
+            let within: Vec<usize> = breaks
+                .iter()
+                .filter(|b| **b > lo && **b < hi)
+                .map(|b| b - lo)
+                .collect();
+            let part = shaped(
+                fonts,
+                face,
+                &piece[lo..hi],
+                (&left, &right),
+                ligatures,
+                rtl,
+                &within,
+            );
+            placed.extend(part.iter().map(|g| Placed {
+                cluster: g.cluster + lo as u32,
+                ..*g
+            }));
+        };
+        if rtl {
+            scripts.iter().rev().for_each(|r| set(*r));
+        } else {
+            scripts.iter().for_each(|r| set(*r));
+        }
+        let placed = Arc::new(placed);
+        let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = kept.get_or_insert_with(HashMap::new);
+        if kept.len() >= MOST {
+            kept.clear();
+        }
+        kept.insert(key, Arc::clone(&placed));
+        return placed;
     }
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     // A tab is set as a space: the face has no glyph for it, and it was
@@ -6003,6 +6191,67 @@ mod tests {
         assert!(register_font(DEFAULT_FONT, FONT_BYTES.to_vec()).is_err());
         assert!(register_font("  ", FONT_BYTES.to_vec()).is_err());
         assert_eq!(font_names(), before, "and the list is not doubled");
+    }
+
+    /// A stretch of two scripts is set a script at a time: each is shaped
+    /// as it is alone, whichever comes first.
+    #[test]
+    fn a_line_of_two_scripts_is_shaped_a_script_at_a_time() {
+        assert_eq!(script_runs("plain"), vec![(0, 5)]);
+        let mixed = "Привет office 12, да";
+        let runs: Vec<&str> = script_runs(mixed)
+            .into_iter()
+            .map(|(a, b)| &mixed[a..b])
+            .collect();
+        assert_eq!(runs, ["Привет ", "office 12, ", "да"]);
+        assert_eq!(script_runs("漢字かなカナ").len(), 1, "written together");
+        let fonts = bundled();
+        let glyphs = |s: &str, rtl: bool| -> Vec<u32> {
+            shaped(fonts, &fonts.face, s, ("", ""), true, rtl, &[])
+                .iter()
+                .map(|g| g.glyph)
+                .collect()
+        };
+        // Arabic after Hebrew joins as it does alone (read leftward, it is
+        // drawn first).
+        let alone = glyphs("السلام", true);
+        let after = glyphs("שלום السلام", true);
+        assert_eq!(after[..alone.len()], alone[..]);
+        // And English after Cyrillic makes the ligatures it makes alone,
+        // which an SVG's face is cut to hold.
+        let alone = glyphs("office", false);
+        let after = glyphs("Привет office", false);
+        assert!(after.ends_with(&alone), "{after:?} does not end {alone:?}");
+        let asked = glyphs_a_reader_may_ask(FONT_BYTES, "Привет office");
+        assert!(alone.iter().all(|g| asked.contains(&(*g as u16))));
+    }
+
+    /// A face whose rules list one table over and over is refused before
+    /// the shaper reads it, which took all the engine's memory.
+    #[test]
+    fn a_face_of_rules_past_reading_is_refused() {
+        assert!(rules_past_reason(FONT_BYTES).is_none(), "a real one is not");
+        let n = 3000u16;
+        // GSUB: header, no scripts or features, `n` rules all at one
+        // place, that rule's `n` tables all at one place.
+        let mut gsub = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 10];
+        gsub.extend(n.to_be_bytes());
+        for _ in 0..n {
+            gsub.extend((2 + 2 * n).to_be_bytes());
+        }
+        gsub.extend([0, 1, 0, 0]);
+        gsub.extend(n.to_be_bytes());
+        for _ in 0..n {
+            gsub.extend((6 + 2 * n).to_be_bytes());
+        }
+        gsub.extend([0, 1, 0, 6, 0, 0, 0, 1, 0, 1, 0, 36]);
+        let mut face = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        face.extend(b"GSUB");
+        face.extend([0; 4]);
+        face.extend(28u32.to_be_bytes());
+        face.extend((gsub.len() as u32).to_be_bytes());
+        face.extend(gsub);
+        assert!(rules_past_reason(&face).is_some());
     }
 
     #[test]

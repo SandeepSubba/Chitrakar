@@ -25553,6 +25553,67 @@ assert(
   await page.keyboard.press("Control+0");
 }
 
+// 9ed. The hundred-and-eighteenth audit's panels. Fill put back on one
+// shape leaves the others picked with it their colours; a locked frame's
+// size preset does nothing; a new document's adjustment wears no picture
+// of the last one's; a combined shape keeps what is clipped to it.
+{
+  await newDocument(500, 400, "rgb");
+  const at = async (x, y) => {
+    const pg = await page.locator("#engine-page").boundingBox();
+    return [pg.x + (x * pg.width) / 500, pg.y + (y * pg.height) / 400];
+  };
+  const drag = async (tool, x0, y0, x1, y1) => {
+    await pickTool(tool);
+    await page.mouse.move(...(await at(x0, y0)));
+    await page.mouse.down();
+    await page.mouse.move(...(await at(x1, y1)), { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+  };
+  await drag("Rect", 40, 40, 140, 140);
+  await setColor("Fill color", "#d02020");
+  await page.waitForTimeout(200);
+  await drag("Rect", 200, 40, 300, 140);
+  await setColor("Fill color", "#20a020");
+  await page.waitForTimeout(200);
+  const rows = page.locator(".panel ul li");
+  // The green one first, and the red with it.
+  await rows.nth(0).locator(".layer-name").click();
+  await rows.nth(1).locator(".layer-name").click({ modifiers: [MOD] });
+  await page.waitForTimeout(200);
+  const red = await canvasPixel(90, 90);
+  assert(red[0] > 180 && red[2] < 80, `one is red (${red})`);
+  await page.click('input[aria-label="Fill enabled"]');
+  await page.waitForTimeout(200);
+  await page.click('input[aria-label="Fill enabled"]');
+  await page.waitForTimeout(300);
+  const after = await canvasPixel(90, 90);
+  assert(
+    red.every((v, i) => Math.abs(v - after[i]) < 3),
+    `Fill off and on for one shape leaves the other its colour (${red} to ${after})`,
+  );
+
+  await drag("Frame", 320, 200, 460, 340);
+  await page.waitForTimeout(200);
+  const w = page.locator('input[aria-label="W size"]');
+  const was = await w.inputValue();
+  await page.locator(".panel ul li.selected .lock-toggle").click();
+  await page.waitForTimeout(200);
+  await page.selectOption('select[aria-label="Frame size preset"]', { index: 2 }).catch(() => {});
+  await page.waitForTimeout(300);
+  assert((await w.inputValue()) === was, `a locked frame keeps its size (${was}, ${await w.inputValue()})`);
+
+  await page.waitForTimeout(500);
+  await newDocument(300, 200, "rgb");
+  await menuClick("Adjust", "Exposure");
+  await page.waitForTimeout(700);
+  assert(
+    (await page.locator(".panel ul li").count()) === 1 && (await page.locator(".panel ul li img").count()) === 0,
+    "a new document's adjustment wears no picture of the last one's",
+  );
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

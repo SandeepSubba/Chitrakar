@@ -3344,6 +3344,18 @@ body {
   justify-content: space-between;
   gap: 6px;
 }
+/* A long name is cut, as it is in the layer's row: a camera's file name
+   pushed the button beside it off the panel. */
+.overrides .row > span,
+.copy-of > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.copy-of > button {
+  flex: none;
+}
 .overrides button {
   border: 1px solid var(--border);
   border-radius: 5px;

@@ -937,6 +937,9 @@ pub struct Session {
     /// the first picture placed on it is placed, not opened in its place
     /// at its own size, as it is on the page the editor starts with.
     page_kept: bool,
+    /// Layers the step being applied carries onto what their base became
+    /// (Join), which are not let go of though their base is taken away.
+    clips_kept: Vec<NodeId>,
     /// How many styles this session has kept, which a new style's
     /// identity is worked out from (`KeptStyle::id`).
     styles_kept: u64,
@@ -1127,6 +1130,7 @@ impl Session {
             redo: Vec::new(),
             cleared_redo: None,
             page_kept: false,
+            clips_kept: Vec::new(),
             styles_kept: 0,
             cache: None,
             scratch: None,
@@ -1853,9 +1857,13 @@ impl Session {
         (moved, bases_were, first_new): ClipsBefore,
         inverse: Command,
     ) -> Command {
+        let kept = std::mem::take(&mut self.clips_kept);
         let released: Vec<Command> = bases_were
             .into_iter()
             .filter(|(id, base, held)| {
+                if kept.contains(id) {
+                    return false;
+                }
                 let now = clip_base(&self.doc, *id);
                 // A base wrapped in a group (Group, Only on) hands the clip
                 // to the group, which holds it: that is the same base.
@@ -2702,18 +2710,26 @@ impl Session {
         Ok(blend)
     }
 
-    fn comps_with_group(&self, group: NodeId, members: &[NodeId]) -> Option<Command> {
+    /// `fades` where the group takes its one member's fade with it
+    /// (`adjust_node`): so it does in each comp, which put the member's 45%
+    /// back on it and the group at 100%.
+    fn comps_with_group(&self, group: NodeId, members: &[NodeId], fades: bool) -> Option<Command> {
         let comps: Vec<chitrakar_doc::LayerComp> = self
             .doc
             .comps()
             .iter()
             .map(|comp| {
                 let mut out = comp.clone();
-                if out.layers.iter().any(|k| members.contains(&k.id)) {
+                if let Some(at) = out.layers.iter().position(|k| members.contains(&k.id)) {
+                    let opacity = if fades {
+                        std::mem::replace(&mut out.layers[at].opacity, 1.0)
+                    } else {
+                        1.0
+                    };
                     out.layers.push(chitrakar_doc::CompLayer {
                         id: group,
                         visible: true,
-                        opacity: 1.0,
+                        opacity,
                         transform: Transform::default(),
                     });
                 }
@@ -2821,7 +2837,7 @@ impl Session {
             }
         }
         let group_id = self.doc.peek_next_id();
-        let carried = self.comps_with_group(group_id, &ordered);
+        let carried = self.comps_with_group(group_id, &ordered, false);
         let mut group = Node::group(name);
         group.clipped = all_clipped;
         // The group answers a frame's resize as its layers did, when they
@@ -3894,7 +3910,14 @@ impl Session {
         let (g, h) = ((seen.b + seen.c) / 2.0, (seen.c - seen.b) / 2.0);
         let (q, r) = (e.hypot(h), f.hypot(g));
         let (most, least) = (q + r, (q - r).abs());
-        let uneven = most.is_finite() && least > 1e-6 && (most - least) > most * 1e-4;
+        // Nor is a path's outline fine enough at its own size: traced
+        // there, one drawn twenty times it came back in stairs four pixels
+        // deep.
+        let drawn_as = matches!(
+            shape,
+            VectorShape::Path { .. } | VectorShape::Polygon { .. }
+        ) && (scale - 1.0).abs() > 1e-3;
+        let uneven = most.is_finite() && least > 1e-6 && (drawn_as || (most - least) > most * 1e-4);
         let rings = if uneven {
             let det = seen.a * seen.d - seen.b * seen.c;
             let there =
@@ -4164,7 +4187,13 @@ impl Session {
                 "combined layers must share a parent".into(),
             ));
         }
-        // Every operand's outline, carried into the space they all share.
+        // Every operand's outline, carried into the space they all share —
+        // at about the size it is seen. What counts as the same point there
+        // is written for pixels: in a group twenty times its own size, a
+        // notch ten pixels wide was half a unit across, and its corner was
+        // cut off on a slant.
+        let k =
+            combining_scale(chitrakar_render::ancestor_space(&self.doc, ordered[0]).max_scale());
         let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
         for id in &ordered {
             let node = self.doc.node(*id)?;
@@ -4201,7 +4230,12 @@ impl Session {
                     .into_iter()
                     .map(|ring| {
                         ring.into_iter()
-                            .map(|p| [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f])
+                            .map(|p| {
+                                [
+                                    (t.a * p[0] + t.c * p[1] + t.e) * k,
+                                    (t.b * p[0] + t.d * p[1] + t.f) * k,
+                                ]
+                            })
                             .collect()
                     })
                     .collect(),
@@ -4299,6 +4333,9 @@ impl Session {
                 }
                 .into(),
             ));
+        }
+        for p in acc.iter_mut().flatten() {
+            *p = [p[0] / k, p[1] / k];
         }
         // Written in the bottom shape's own space, which the result keeps:
         // its stroke's width and its gradient are measured there, so a
@@ -4459,6 +4496,7 @@ impl Session {
             node: Box::new(node),
         }];
         cmds.extend(ordered.iter().map(|id| Command::RemoveNode { id: *id }));
+        cmds.extend(self.clips_carried(parent, &ordered, new_id, index));
         cmds.extend(self.stand_ins_let_go(&ordered));
         self.apply_labeled(
             Command::Batch(cmds),
@@ -4637,14 +4675,19 @@ impl Session {
         // others is an outline, and a ring inside an odd number is a hole
         // in the smallest outline round it.
         let pieces = |rings: Vec<Ring>| -> Vec<Vec<Ring>> {
-            let depth: Vec<usize> = rings
+            // Asked at a point inside each, not at its first: two rings
+            // can touch there, and an exclusion's empty overlap came out
+            // of the cut filled in.
+            let at: Vec<[f32; 2]> = rings
                 .iter()
-                .enumerate()
-                .map(|(i, r)| {
+                .map(|r| chitrakar_render::boolean::point_inside(r).unwrap_or(r[0]))
+                .collect();
+            let depth: Vec<usize> = (0..rings.len())
+                .map(|i| {
                     rings
                         .iter()
                         .enumerate()
-                        .filter(|(j, o)| *j != i && within(o, r[0]))
+                        .filter(|(j, o)| *j != i && within(o, at[i]))
                         .count()
                 })
                 .collect();
@@ -4659,7 +4702,7 @@ impl Session {
                 let home = outers
                     .iter()
                     .enumerate()
-                    .filter(|(_, o)| within(&rings[**o], ring[0]))
+                    .filter(|(_, o)| within(&rings[**o], at[i]))
                     .min_by(|x, y| area(&rings[*x.1]).total_cmp(&area(&rings[*y.1])))
                     .map(|(k, _)| k);
                 if let Some(k) = home {
@@ -4772,10 +4815,25 @@ impl Session {
                     [p0[0] + nrm[0] * far * s, p0[1] + nrm[1] * far * s],
                 ]
             };
+            // At about the size it is seen, as shapes are combined.
+            let k = combining_scale(back_scale * t.max_scale());
+            let sized = |rings: &[Ring], k: f32| -> Vec<Ring> {
+                rings
+                    .iter()
+                    .map(|r| r.iter().map(|p| [p[0] * k, p[1] * k]).collect())
+                    .collect()
+            };
+            // An exclusion keeps its two outlines whole, crossing one
+            // another, and a half could come back so: told apart as outlines
+            // and holes, neither was inside the other, and the empty
+            // overlap was filled in.
+            let grown = chitrakar_render::boolean::told_apart(&sized(&rings, k));
             let halves: Vec<Vec<Ring>> = [1.0, -1.0]
                 .iter()
                 .map(|s| {
-                    combine_or_nudge(&rings, &[side(*s)], BoolOp::Intersect).unwrap_or_default()
+                    combine_or_nudge(&grown, &sized(&[side(*s)], k), BoolOp::Intersect)
+                        .map(|half| sized(&half, 1.0 / k))
+                        .unwrap_or_default()
                 })
                 .collect();
             if halves.iter().any(|h| h.is_empty()) {
@@ -4964,10 +5022,17 @@ impl Session {
         })?;
         let steps = steps.clamp(1, 100);
         let group_id = self.doc.peek_next_id();
+        // Above what is clipped to the lower, which was clipped to the
+        // steps instead — or, blended with one of those, under it and
+        // clipped as it is.
+        let above = self.past_clip_run(parent, at(lower));
+        let rides = above > at(upper) && to.clipped;
+        let mut steps_in = Node::group(&format!("Blend {} to {}", from.name, to.name));
+        steps_in.clipped = rides;
         let mut cmds = vec![Command::AddNode {
             parent,
-            index: at(lower) + 1,
-            node: Box::new(Node::group(&format!("Blend {} to {}", from.name, to.name))),
+            index: if rides { at(lower) + 1 } else { above },
+            node: Box::new(steps_in),
         }];
         let (
             NodeKind::Vector {
@@ -5196,7 +5261,16 @@ impl Session {
         // frame grew, whatever it had been pinned to.
         wrapper.pinned = held.pinned;
         let had_effects = !held.effects.is_empty();
-        let fade_goes = held.opacity < 1.0 && held.effects.iter().any(edged_effect);
+        // (Not a bordered shape's under a bevel: its fill and its border
+        // fade each on their own, and on the wrapper as one, which moved
+        // the picture more than the bevel's faint edge did.)
+        let fade_goes = held.opacity < 1.0
+            && held.effects.iter().any(edged_effect)
+            && (!fades_in_parts(held)
+                || held
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, chitrakar_doc::Effect::Outline { .. })));
         if fade_goes {
             wrapper.opacity = held.opacity;
         }
@@ -5243,7 +5317,7 @@ impl Session {
             node: Box::new(node),
         });
         // The comps keep the wrapper, as they keep a group made by Group.
-        cmds.extend(self.comps_with_group(group_id, &[id]));
+        cmds.extend(self.comps_with_group(group_id, &[id], fade_goes));
         self.apply_labeled(Command::Batch(cmds), Some(label))?;
         Ok(group_id)
     }
@@ -6492,7 +6566,10 @@ impl Session {
                     if let chitrakar_doc::Filter::Twirl { radius, .. }
                     | chitrakar_doc::Filter::Pinch { radius, .. } = &mut out
                     {
-                        *radius *= sx.min(sy) * w0.min(*h0) / width.min(height);
+                        // By the area it is stretched over, which comes back
+                        // as the frame does: by the lesser way, a frame
+                        // widened and put back shrank it each time.
+                        *radius *= (sx * sy).abs().sqrt() * w0.min(*h0) / width.min(height);
                     }
                     if out != *filter {
                         cmds.push(Command::SetKind {
@@ -7121,6 +7198,14 @@ impl Session {
         } else {
             points.len() - 1
         };
+        // How far a point of the layer is from the press, on the page: in
+        // the layer's own units, a path drawn ten times its size took a
+        // press seventy pixels off it, and one at a tenth none at all.
+        let seen = chitrakar_render::ancestor_space(&self.doc, id).compose(node.transform);
+        let off_press = |p: [f32; 2]| {
+            let (dx, dy) = (p[0] - lx, p[1] - ly);
+            (seen.a * dx + seen.c * dy).powi(2) + (seen.b * dx + seen.d * dy).powi(2)
+        };
         // The closest point on the path, found by walking each segment.
         const STEPS: usize = 24;
         let (mut best, mut at, mut best_t) = (f32::MAX, 0usize, 0.0f32);
@@ -7128,8 +7213,7 @@ impl Session {
             let j = (i + 1) % points.len();
             for k in 0..=STEPS {
                 let t = k as f32 / STEPS as f32;
-                let p = cubic_at(points[i], hs[i], points[j], hs[j], t);
-                let d = (p[0] - lx).powi(2) + (p[1] - ly).powi(2);
+                let d = off_press(cubic_at(points[i], hs[i], points[j], hs[j], t));
                 if d < best {
                     (best, at, best_t) = (d, i, t);
                 }
@@ -7141,10 +7225,7 @@ impl Session {
         // pixels along from it.
         {
             let j = (at + 1) % points.len();
-            let dist = |t: f32| {
-                let p = cubic_at(points[at], hs[at], points[j], hs[j], t);
-                (p[0] - lx).powi(2) + (p[1] - ly).powi(2)
-            };
+            let dist = |t: f32| off_press(cubic_at(points[at], hs[at], points[j], hs[j], t));
             let mut step = 1.0 / STEPS as f32;
             for _ in 0..24 {
                 step *= 0.5;
@@ -7838,19 +7919,41 @@ impl Session {
         second.name = format!("{} 2", second.name);
         second.kind = second_kind;
         second.transform = second_transform;
-        let new_id = self.doc.peek_next_id();
+        // Layers clipped to the path are clipped to both pieces: the two go
+        // in a group of its name, as the Knife's do. Loose, the second came
+        // between the first and what was clipped to it, and the first let
+        // its half of them go.
+        let held = !self.doc.node(id)?.clipped && self.past_clip_run(parent, at) > at + 1;
+        let next = self.doc.peek_next_id();
+        let (new_id, into, index) = if held {
+            (NodeId(next.0 + 1), next, 1)
+        } else {
+            (next, parent, at + 1)
+        };
         let mut cmds = vec![
             Command::SetKind {
                 id,
                 kind: Box::new(kind),
             },
             Command::SetTransform { id, transform },
-            Command::AddNode {
-                parent,
-                index: at + 1,
-                node: Box::new(second),
-            },
         ];
+        if held {
+            cmds.push(Command::AddNode {
+                parent,
+                index: at,
+                node: Box::new(Node::group(&self.doc.node(id)?.name)),
+            });
+            cmds.push(Command::MoveNode {
+                id,
+                parent: into,
+                index: 0,
+            });
+        }
+        cmds.push(Command::AddNode {
+            parent: into,
+            index,
+            node: Box::new(second),
+        });
         // Both pieces where a comp had the path: the second was in none.
         cmds.extend(
             self.comps_following(&[(id, vec![(id, transform), (new_id, second_transform)])]),
@@ -7866,8 +7969,17 @@ impl Session {
     /// joined path's layer.
     pub fn join_paths(&mut self, a: NodeId, b: NodeId) -> Result<NodeId, EngineError> {
         self.none_locked(&[a, b], "joined")?;
-        /// Within this, two ends are the same place.
-        const MEET: f32 = 0.5;
+        // Within half a pixel of the page, two ends are the same place: in
+        // the path's own units, the ends of one drawn twenty times its size
+        // met from ten pixels apart, and an anchor went.
+        let seen = chitrakar_render::ancestor_space(&self.doc, a)
+            .compose(self.doc.node(a)?.transform)
+            .max_scale();
+        let meet = if seen.is_finite() && seen > 1e-6 {
+            0.5 / seen
+        } else {
+            0.5
+        };
         let (pa, mut ha, closed_a, smooth, wa) = self.open_path_parts(a)?;
         if closed_a {
             return Err(EngineError::BadCommand(
@@ -7887,7 +7999,7 @@ impl Session {
         if a == b {
             let n = pa.len();
             let (mut pts, mut hs, mut ws) = (pa, ha, wa);
-            if n > 2 && near(pts[0], pts[n - 1]) <= MEET {
+            if n > 2 && near(pts[0], pts[n - 1]) <= meet {
                 // The last anchor is the first again: its way in is the
                 // first's way in.
                 let last_in = [hs[n - 1][0], hs[n - 1][1]];
@@ -7993,7 +8105,7 @@ impl Session {
         };
         let (mut pts, mut hs) = (pa, ha);
         let mut ws = widths.as_ref().map(|(w, _)| w.clone());
-        let skip = if gap <= MEET {
+        let skip = if gap <= meet {
             // One anchor where the two met: the first's way in, the
             // second's way on.
             let end = hs.len() - 1;
@@ -8048,6 +8160,14 @@ impl Session {
         ];
         cmds.extend(self.comps_following(&[(a, vec![(a, transform)])]));
         cmds.push(Command::RemoveNode { id: b });
+        if let Some(parent) = self.doc.parent_of(a) {
+            let carried = self.clips_carried(parent, &[b], a, 0);
+            // Clipped to what the second path became.
+            if !self.doc.node(a)?.clipped {
+                self.clips_kept = self.clipped_to(parent, b);
+            }
+            cmds.extend(carried);
+        }
         self.apply_labeled(Command::Batch(cmds), Some("Join the paths".into()))?;
         Ok(a)
     }
@@ -13412,6 +13532,7 @@ impl Session {
             && self.doc.node(children[0]).is_ok_and(|c| {
                 c.effects.is_empty()
                     && c.blend == chitrakar_doc::BlendMode::Normal
+                    && !fades_in_parts(c)
                     && !matches!(c.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
             });
         {
@@ -13473,6 +13594,7 @@ impl Session {
         // picture changing behind the user's back.
         let hidden = !self.doc.node(id)?.visible;
         let locked = self.doc.node(id)?.locked;
+        let group_fade = self.doc.node(id)?.opacity;
         // The group's clip goes to every child; and a lowest child marked
         // clipped, which inside the group had nothing to be clipped to
         // and was drawn whole, comes out unclipped — left marked, it was
@@ -13607,8 +13729,18 @@ impl Session {
                 Some(group) => {
                     kept.transform = group.transform.compose(kept.transform);
                     kept.visible &= group.visible;
+                    // And the fade it had there, where the group's is handed
+                    // on: applied, the layer came back whole.
+                    if group.opacity < 1.0 && hand_fade {
+                        kept.opacity *= group.opacity;
+                    }
                 }
-                None => kept.transform = group_t.compose(kept.transform),
+                None => {
+                    kept.transform = group_t.compose(kept.transform);
+                    if hand_fade {
+                        kept.opacity *= group_fade;
+                    }
+                }
             }
         }));
         cmds.push(Command::RemoveNode { id });
@@ -16668,6 +16800,101 @@ impl Session {
         at
     }
 
+    /// The layers clipped to `base`, among `parent`'s children.
+    fn clipped_to(&self, parent: NodeId, base: NodeId) -> Vec<NodeId> {
+        let clipped = |id: NodeId| self.doc.node(id).is_ok_and(|n| n.clipped);
+        let Ok(children) = self.doc.children_of(parent) else {
+            return Vec::new();
+        };
+        match children.iter().position(|c| *c == base) {
+            Some(at) if !clipped(base) => children[at + 1..]
+                .iter()
+                .copied()
+                .take_while(|c| clipped(*c))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The moves that keep what was clipped to layers going into one
+    /// clipped to it, once `gone` have gone from `parent` and `made`
+    /// stands at `at` (among what is left): put above what is clipped to
+    /// `made` already. Left where they were, they were clipped to whatever
+    /// came to be under them, or to nothing, and covered the page. Not
+    /// where what was made is clipped itself, which nothing can be
+    /// clipped to.
+    fn clips_carried(
+        &self,
+        parent: NodeId,
+        gone: &[NodeId],
+        made: NodeId,
+        at: usize,
+    ) -> Vec<Command> {
+        let Ok(children) = self.doc.children_of(parent) else {
+            return Vec::new();
+        };
+        let clipped = |id: NodeId| self.doc.node(id).is_ok_and(|n| n.clipped);
+        // What it is made of the first of, it has the clipping of.
+        let of = if gone.contains(&made) || self.doc.node(made).is_err() {
+            gone.first().copied()
+        } else {
+            Some(made)
+        };
+        if of.is_some_and(|id| clipped(id) && children.first() != Some(&id)) {
+            return Vec::new();
+        }
+        let mut riders = Vec::new();
+        for (i, id) in children.iter().enumerate() {
+            if !gone.contains(id) || clipped(*id) && i > 0 {
+                continue;
+            }
+            riders.extend(
+                children[i + 1..]
+                    .iter()
+                    .take_while(|c| clipped(**c))
+                    .filter(|c| !gone.contains(c) && **c != made),
+            );
+        }
+        // The order once the others have gone.
+        let mut order: Vec<NodeId> = children
+            .iter()
+            .copied()
+            .filter(|c| !gone.contains(c))
+            .collect();
+        if !order.contains(&made) {
+            order.insert(at.min(order.len()), made);
+        }
+        let mut cmds = Vec::new();
+        for id in riders {
+            let Some(was) = order.iter().position(|c| *c == id) else {
+                continue;
+            };
+            order.remove(was);
+            let Some(base) = order.iter().position(|c| *c == made) else {
+                break;
+            };
+            let run = order[base + 1..]
+                .iter()
+                .take_while(|c| clipped(**c))
+                .count();
+            // Already in the run, in its own place among them.
+            let to = if was > base && was <= base + 1 + run {
+                was
+            } else {
+                base + 1 + run
+            };
+            order.insert(to, id);
+            if to != was {
+                cmds.push(Command::MoveNode {
+                    id,
+                    parent,
+                    index: to,
+                });
+            }
+        }
+        cmds
+    }
+
     /// `ids` without those that reach the whole page (an adjustment, a
     /// filter) where others have boxes of their own: picked with shapes,
     /// an exposure layer counted as a box the page's size, and aligning
@@ -17476,6 +17703,28 @@ pub(crate) fn past_f32(value: &serde_json::Value) -> bool {
         }
     }
     false
+}
+
+/// How many times its own size a shape is taken at to be combined or cut,
+/// where it is seen `scale` times it: a power of two, so every number
+/// comes back as it went, and never under its own size.
+fn combining_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 1.0 {
+        scale.min(65536.0).log2().round().exp2()
+    } else {
+        1.0
+    }
+}
+
+/// Whether a layer's fade is laid on it in parts: a shape with a border and
+/// something inside it fades each, and the inside shows through the border
+/// — a group of it, faded, does not.
+fn fades_in_parts(n: &Node) -> bool {
+    matches!(
+        &n.kind,
+        NodeKind::Vector { fill, stroke: Some(_), gradient, .. }
+            if fill.is_some() || gradient.is_some()
+    )
 }
 
 /// An effect drawn round where its layer is solid, which finds a faded
@@ -31902,6 +32151,242 @@ mod tests {
             (step_w - end_w).abs() < 3.0,
             "the step is as wide as the ends: {step_w} against {end_w}"
         );
+    }
+
+    /// A closed or open path of straight sides, added at (50, 50).
+    fn add_outline(s: &mut Session, name: &str, points: &[[f32; 2]], closed: bool) -> NodeId {
+        let id = add_rect(s, name, 1.0, 1.0);
+        let NodeKind::Vector { fill, .. } = s.document().node(id).unwrap().kind.clone() else {
+            panic!("a shape");
+        };
+        s.apply(Command::SetKind {
+            id,
+            kind: Box::new(NodeKind::Vector {
+                shape: VectorShape::Path {
+                    points: points.to_vec(),
+                    closed,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+                fill,
+                stroke: None,
+                gradient: None,
+            }),
+        })
+        .unwrap();
+        s.apply(Command::SetTransform {
+            id,
+            transform: Transform::translation(50.0, 50.0),
+        })
+        .unwrap();
+        id
+    }
+
+    fn covered(s: &Session) -> f32 {
+        chitrakar_render::render(s.document())
+            .unwrap()
+            .pixels
+            .iter()
+            .map(|p| p.a)
+            .sum()
+    }
+
+    /// Cut after an exclusion, the empty overlap stays empty in the pieces.
+    #[test]
+    fn a_cut_leaves_an_exclusions_hole_empty() {
+        for (w, h, other, cut) in [
+            (
+                93.0,
+                180.0,
+                [[106.0, 189.0], [7.0, 180.0], [16.0, 81.0], [115.0, 90.0]],
+                [0.0, 88.0, 300.0, 109.0],
+            ),
+            (
+                270.0,
+                134.0,
+                [[132.0, 19.0], [107.0, 0.0], [126.0, -25.0], [151.0, -6.0]],
+                [0.0, 204.0, 300.0, 164.0],
+            ),
+        ] {
+            let mut s = Session::new(400, 300, ColorMode::Rgb);
+            let a = add_rect(&mut s, "a", w, h);
+            s.apply(Command::SetTransform {
+                id: a,
+                transform: Transform::translation(50.0, 50.0),
+            })
+            .unwrap();
+            let b = add_outline(&mut s, "b", &other, true);
+            let r = s.boolean_nodes(&[a, b], "exclude").unwrap();
+            let before = covered(&s);
+            s.knife(&[r], [cut[0], cut[1]], [cut[2], cut[3]]).unwrap();
+            let after = covered(&s);
+            assert!(
+                (before - after).abs() < before * 0.02,
+                "{before} covered before the cut, {after} after"
+            );
+        }
+    }
+
+    /// A twirl stretched with its frame comes back with it, and a smear
+    /// out of a group stretched the other way is as long as it was.
+    #[test]
+    fn filters_stretched_come_back() {
+        let mut s = Session::new(800, 600, ColorMode::Rgb);
+        let frame = s
+            .add_artboard("Frame", 0.0, 0.0, 240.0, 200.0, None)
+            .unwrap();
+        let id = s.document().peek_next_id();
+        s.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: Box::new(Node::filter(
+                "t",
+                chitrakar_doc::Filter::Twirl {
+                    degrees: 90.0,
+                    radius: 0.8,
+                    center: [0.5, 0.5],
+                },
+            )),
+        })
+        .unwrap();
+        s.apply(Command::SetPinning {
+            id,
+            pinned: chitrakar_doc::Pinning {
+                x: chitrakar_doc::Pin::Stretch,
+                y: chitrakar_doc::Pin::Stretch,
+            },
+        })
+        .unwrap();
+        for w in [360.0, 240.0, 360.0, 240.0] {
+            for cmd in s.artboard_resize_cmds(frame, w, 200.0, 0.0, 0.0).unwrap() {
+                s.apply(cmd).unwrap();
+            }
+        }
+        let NodeKind::Filter(chitrakar_doc::Filter::Twirl { radius, .. }) =
+            &s.document().node(id).unwrap().kind
+        else {
+            panic!("still a twirl");
+        };
+        assert!((radius - 0.8).abs() < 1e-4, "{radius}");
+        let wide = Transform {
+            a: 3.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let page = (800.0, 600.0);
+        let smear = |degrees: f32| {
+            let f = chitrakar_doc::Filter::MotionBlur {
+                distance: 40.0,
+                degrees,
+            };
+            match f.carried_on_page(wide, page, page, true) {
+                chitrakar_doc::Filter::MotionBlur { distance, .. } => distance,
+                _ => unreachable!(),
+            }
+        };
+        assert!((smear(90.0) - 40.0).abs() < 1e-3 && (smear(0.0) - 120.0).abs() < 1e-3);
+    }
+
+    /// A comp keeps a layer's fade as "Only on" moves it to the wrapper,
+    /// and as dissolving the wrapper hands it back.
+    #[test]
+    fn a_comp_follows_a_fade_moved_to_a_group() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let id = add_rect(&mut s, "sq", 60.0, 60.0);
+        s.apply(Command::SetOpacity { id, opacity: 0.45 }).unwrap();
+        s.apply(Command::SetEffects {
+            id,
+            effects: vec![chitrakar_doc::Effect::Outline {
+                width: 8.0,
+                color: chitrakar_color::AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        let before = covered(&s);
+        s.keep_comp("one").unwrap();
+        s.adjust_node(
+            id,
+            Node::adjustment(
+                "Exposure",
+                chitrakar_doc::Adjustment::Exposure { stops: 0.0 },
+            ),
+        )
+        .unwrap();
+        s.apply_comp("one").unwrap();
+        assert!((covered(&s) - before).abs() < 1.0, "wrapped");
+        let wrapper = s.document().parent_of(id).unwrap();
+        for kid in s.document().children_of(wrapper).unwrap().to_vec() {
+            if kid != id {
+                s.apply(Command::RemoveNode { id: kid }).unwrap();
+            }
+        }
+        s.ungroup_node(wrapper).unwrap();
+        s.apply_comp("one").unwrap();
+        assert!((covered(&s) - before).abs() < 1.0, "dissolved");
+    }
+
+    /// Joined, combined, cut at an anchor or blended, a shape keeps what is
+    /// clipped to it clipped to what it became.
+    #[test]
+    fn what_is_clipped_to_a_shape_stays_clipped_to_what_it_becomes() {
+        for how in ["join", "unite", "split", "blend"] {
+            let mut s = Session::new(300, 300, ColorMode::Rgb);
+            let zig = [[0.0, 0.0], [60.0, 0.0], [60.0, 60.0], [10.0, 80.0]];
+            let far = [[10.0, 90.0], [70.0, 90.0], [70.0, 150.0], [0.0, 160.0]];
+            let shut = matches!(how, "unite" | "blend");
+            let a = add_outline(&mut s, "a", &zig, shut);
+            let between = add_outline(
+                &mut s,
+                "x",
+                &[[150.0, 0.0], [160.0, 0.0], [160.0, 9.0]],
+                true,
+            );
+            let b = add_outline(&mut s, "b", &far, shut);
+            let rider = add_rect(&mut s, "rider", 300.0, 300.0);
+            s.apply(Command::SetClipped {
+                id: rider,
+                clipped: true,
+            })
+            .unwrap();
+            let before = covered(&s);
+            match how {
+                "join" => {
+                    s.join_paths(a, b).unwrap();
+                }
+                "unite" => {
+                    s.boolean_nodes(&[a, b], "union").unwrap();
+                }
+                "split" => {
+                    s.split_path(b, 1).unwrap();
+                }
+                _ => {
+                    s.blend_shapes(b, a, 1).unwrap();
+                }
+            }
+            assert!(
+                s.document().node(rider).unwrap().clipped,
+                "{how}: still clipped"
+            );
+            let base = clip_base(s.document(), rider).unwrap();
+            assert_ne!(base, between, "{how}: to what it was, not what lay between");
+            assert!(
+                covered(&s) < before * 4.0,
+                "{how}: {before} covered before, {} after",
+                covered(&s)
+            );
+            s.undo().unwrap();
+            assert!((covered(&s) - before).abs() < 1.0, "{how}: undone");
+        }
     }
 
     /// An outline is drawn round where a layer is solid, so "Only on" a

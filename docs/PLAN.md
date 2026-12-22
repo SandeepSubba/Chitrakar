@@ -235,6 +235,19 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-eighteenth: what was clipped to a path let go as it
+     was joined, combined, cut or blended; the Knife filling an
+     exclusion's empty overlap; one self-crossing shape in ten refused;
+     Offset path in stairs on an enlarged path; anchors added from
+     seventy pixels off one; ends met from ten pixels apart; lines of two
+     scripts shaped as one, Arabic after Hebrew unjoined, and an SVG's
+     English losing its ligatures after Cyrillic; a 75 KB font running the
+     engine out of memory; a fixed-width PDF copying out a letter a line; a
+     damaged bold face lost unsaid; the canvas a pixel short at 125%; a
+     bordered shape's fade moved to a group and back; comps losing it; a
+     stretched twirl shrinking with its frame; Fill ticked on one shape
+     recolouring the rest; a locked frame resized by its preset; a new
+     document wearing the last one's thumbnail.
      The hundred-and-seventeenth: blurs of whole-pixel boxes only, so a
      blur of one read as six at a quarter of the size and half the
      slider's steps did nothing (each box now ends in part of a pixel, on
@@ -13504,6 +13517,56 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighteenth audit (December 2026).** Its check of round
+  117: at 125% half of all window heights had a canvas a pixel short, an
+  edge said a hair under a half (its size is what the browser says it
+  paints, where that is within a pixel of the sum); a fade handed between a
+  layer and its group changed a bordered shape, which fades its fill and
+  its border apart (not handed there); comps kept the fade on the layer it
+  had left (carried); a twirl pinned to stretch shrank each time its frame
+  was widened and put back (by the area); a motion blur out of a group
+  stretched the other way grew with it (by its own direction); 17 KB of
+  PDF laying one mask of nested forms over and over took 47 seconds (each
+  asked about once, 64 forms opened at the most); a slip of three pixels
+  at 800% left a speck of a layer (one side has to be meant). Limits: a
+  bordered, faded shape under an outline or a bevel still changes a
+  little as "Only on" wraps it; Lens correction and Ripple change as
+  their group is dissolved; a double-click on a window's scrim over a text
+  layer opens it.
+  Its editing pass, paths and booleans: Join, Combine, Split and Blend put
+  their result where what was clipped to a shape lost it, and it covered
+  the page (carried onto what the shape became; Split's two pieces go in a
+  group, as the Knife's do); a ring was asked whether it lay in another at
+  its first point, which two rings can share, so one combine in ten with a
+  bow tie was refused (asked a hair inside it, `boolean::point_inside`);
+  the Knife across an exclusion filled its empty overlap where a corner of
+  one outline lay on the other's edge (`boolean::told_apart`); the Node
+  tool's reach, Join's same spot and the boolean's weld were in the
+  layer's or the group's units (the page's; `combining_scale`); Offset
+  path traced an enlarged path at its own size (at the page's). Limits:
+  about one shape in twenty cut on a slant and united again keeps its
+  seam; Offset path on a tangle of 3,000 anchors takes two seconds.
+  Its files pass, text and fonts: a line of two scripts was shaped as one,
+  by the first one's rules (`script_runs`: a script at a time, as a
+  browser shapes it, and an SVG's face cut to hold what that asks for); a
+  face whose rules list one table under many ran the shaper out of memory
+  as it was opened (`rules_past_reason`); a PDF's glyphs were shown one at
+  a time and PDFium read a fixed-width block as columns (a line is one
+  array); a bold or italic face that could not be read was left out
+  unsaid. Limits: tracked text in an SVG from elsewhere comes in with its
+  ligatures; a ligature split by a change of size comes back in one look;
+  "->" in a face with arrows copies as ">" from PDFium; a font file opened
+  or dropped is called no picture.
+  Its interface pass, the panels: Fill put back on one shape gave every
+  other picked shape the colour it came back in, and one ink moved gave
+  them all of the first one's inks (a colour given another, and that ink
+  alone); a frame's size preset resized a locked frame (refused); a new
+  document's first adjustment wore the last one's thumbnail; a copy's long
+  name pushed its buttons off the panel (cut). Limits: a layer chord does
+  nothing with the caret in a panel box after Enter; unticking Colorize on
+  a copy of a tinted layer greys it; a kind filter hides what is drawn
+  under it; "Select the group this is in" goes by the first layer picked;
+  there is no picking a range of rows.
   **A hundred-and-seventeenth audit (December 2026).** Its check of round
   116: a press on a window's scrim left its flag set, the window being
   gone by the lift and no click coming to end it, and the next click a

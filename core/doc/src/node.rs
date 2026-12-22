@@ -2369,7 +2369,13 @@ impl Filter {
                 *degrees = turned(*degrees);
             }
             Filter::MotionBlur { distance, degrees } => {
-                *distance *= k;
+                // A length one way, which a stretch the other way leaves:
+                // out of a group three times as wide, an upright smear
+                // came out three times as long.
+                if top {
+                    let (s, c) = degrees.to_radians().sin_cos();
+                    *distance *= (m.a * c + m.c * s).hypot(m.b * c + m.d * s);
+                }
                 *degrees = turned(*degrees);
             }
             Filter::RadialBlur { center, .. } => *center = centre(*center),
