@@ -745,13 +745,14 @@ pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfE
                 }
                 None => false,
             },
-            // A state with a font, or with a soft mask, whose group can set
-            // text in a font the page never names: text in a mask drawn in a
-            // stand-in face went unsaid.
+            // A state with a font. (One with a soft mask has its group's
+            // fonts read below, where they are its own; counted as setting
+            // text, every page with any transparency named every font it
+            // lists.)
             DrawnBy::State => res
                 .ext_g_states
                 .get::<Dict<'_>>(name)
-                .is_none_or(|g| g.contains_key(b"Font") || g.get::<Dict<'_>>(b"SMask").is_some()),
+                .is_none_or(|g| g.contains_key(b"Font")),
         }
     });
     let mut found = fonts_not_carried(

@@ -250,10 +250,14 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         // not the red the press prints).
         if let Some(inked) = cmyk_jpeg(bytes, &icc) {
             rgba8 = inked;
-        } else {
+        } else if !jpeg_holds_inks(bytes) {
             // Best effort: an unparseable or non-RGB profile leaves pixels as-is.
             chitrakar_color::cms::normalize_rgba8_to_srgb(&icc, &mut rgba8);
         }
+        // (A CMYK JPEG whose profile is not for inks — an RGB one kept
+        // through a conversion — is shown as its plain inks, as browsers
+        // show it: taken through that profile, its colours were the inks
+        // made RGB and then read as Adobe RGB, a hundred levels off.)
     }
     Ok(upright(
         SourceImage {
@@ -270,6 +274,20 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
 /// profile is not a CMYK one. The inks come as Photoshop writes them,
 /// inverted (the decoder reads every CMYK JPEG so), and go through the
 /// profile as a TIFF's do (`tiff_import`).
+/// Whether a JPEG holds its colour as inks (CMYK or YCCK).
+fn jpeg_holds_inks(bytes: &[u8]) -> bool {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace};
+    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return false;
+    }
+    let mut d = zune_jpeg::JpegDecoder::new(ZCursor::new(bytes));
+    d.decode_headers().is_ok()
+        && matches!(
+            d.input_colorspace(),
+            Some(ColorSpace::CMYK | ColorSpace::YCCK)
+        )
+}
+
 fn cmyk_jpeg(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {

@@ -109,6 +109,7 @@ import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
 import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
 import { draftsAreKept, engineStopped, guardCall, guardSession, isEngineTrap } from "./engineGuard";
+import { whileHeld } from "./leaving";
 import { shutAway } from "./windowFocus";
 import {
   addLensFiles,
@@ -1744,19 +1745,26 @@ let ownTypingAside: HTMLInputElement | null = null;
  * no menu was open yet and a number typed and not entered was made a
  * step before Edit › Redo could drop it, losing the redo. */
 function afterThePress(then: () => void): void {
-  let done = false;
-  const go = () => {
-    if (done) return;
-    done = true;
-    window.removeEventListener("click", go, true);
-    window.setTimeout(then, 0);
-  };
-  window.addEventListener("pointerup", () => window.addEventListener("click", go, true), {
-    once: true,
-    capture: true,
-  });
-  // A press that makes no click (let go of elsewhere) is done too.
-  window.setTimeout(go, 700);
+  // Only a press that is going on: F10 puts the typing aside with no
+  // press at all, and a timer started then settled the number and took
+  // the focus off the bar, and the arrows moved the layer.
+  window.addEventListener(
+    "pointerup",
+    () => {
+      let done = false;
+      const go = () => {
+        if (done) return;
+        done = true;
+        window.removeEventListener("click", go, true);
+        window.clearTimeout(late);
+        window.setTimeout(then, 0);
+      };
+      window.addEventListener("click", go, true);
+      // A press that makes no click (let go of elsewhere) is done too.
+      const late = window.setTimeout(go, 400);
+    },
+    { once: true, capture: true },
+  );
 }
 function putTypingAside(): void {
   const el = document.activeElement;
@@ -1795,15 +1803,29 @@ let lastMenuPress = 0;
  * menu it closed is gone, and the typing box blurred by one was held
  * open for the menus with nothing to give it its caret back. */
 let lastPressInMenus = false;
-/** When a window's scrim was last pressed: the mouse's own press after
- * it lands on whatever the window was over, gone by then, and took the
- * focus there — ending the typing the drawer had just given back. */
-let scrimPressed = 0;
+/** Whether the press going on began on a window's scrim: the rest of it
+ * — the mouse's own press and the click, which land on whatever the
+ * window was over, gone by then — reaches nothing. Let through, the
+ * mouse's press took the focus there, ending the typing the drawer had
+ * just given back, and a finger's tap pressed the button under the
+ * scrim: the layer's eye, Undo. Only that press: a click made a moment
+ * later is a press of its own, and was swallowed. */
+let scrimPress = false;
 if (typeof window !== "undefined") {
   window.addEventListener(
     "mousedown",
     (e) => {
-      if (Date.now() - scrimPressed < 500) e.preventDefault();
+      if (scrimPress) e.preventDefault();
+    },
+    true,
+  );
+  window.addEventListener(
+    "click",
+    (e) => {
+      if (!scrimPress) return;
+      scrimPress = false;
+      e.preventDefault();
+      e.stopPropagation();
     },
     true,
   );
@@ -1825,7 +1847,7 @@ if (typeof window !== "undefined") {
     "pointerdown",
     (e) => {
       const t = e.target instanceof Element ? e.target : null;
-      if (t && t.matches(".modal-scrim, .sheet-scrim")) scrimPressed = Date.now();
+      scrimPress = !!t && t.matches(".modal-scrim, .sheet-scrim");
       if (e.pointerType === "touch" && t && t.matches(".modal-scrim, .sheet-scrim")) {
         holdFingersBack(e.pointerId);
         // Nor do the mouse events a touch is followed by land on the page
@@ -15937,18 +15959,22 @@ export function App() {
           setImporting(`Reading ${name}…`);
           try {
             // Read in the reader's worker, which can be stopped.
+            // Shown only once it takes a moment: a small file's flashed up
+            // and away on every open.
             const reading = readPdfPageSizes(raw);
-            setImporting(null);
-            setPdfDrawing({ name, stop: reading.stop, reading: true });
+            const shown = window.setTimeout(() => setPdfDrawing({ name, stop: reading.stop, reading: true }), 300);
             let sizes: [number, number][];
             try {
               sizes = await reading.done;
             } finally {
+              window.clearTimeout(shown);
               setPdfDrawing(null);
+              setImporting(null);
             }
             // Its question waits behind a window already up: asked under
             // Preferences, the first Escape cancelled it unseen.
-            while (document.querySelector(".modal-scrim, .sheet-scrim")) {
+            // (Not its own Reading window, put away a render from now.)
+            while (document.querySelector(".modal-scrim:not(:has(.pdf-drawing)), .sheet-scrim")) {
               await new Promise((r) => setTimeout(r, 200));
             }
             // The files after it wait for its answer: two PDFs dropped
@@ -16290,7 +16316,11 @@ export function App() {
    * was undone or edited meanwhile, and what it was going onto is gone. */
   const movedMeanwhile =
     "the document was changed while it was developed (an undo or an edit), so it was not laid on; do it again";
-  const finishDevelop = async (given: RawSettings, all = false) => {
+  // Asked about before the page is left while it runs: the window asks
+  // while it is up, and pressed, the development that followed was lost
+  // to a reload with nothing said, six seconds of a big raw's.
+  const finishDevelop = (given: RawSettings, all = false) => whileHeld(() => finishDevelopNow(given, all));
+  const finishDevelopNow = async (given: RawSettings, all = false) => {
     const d = developing;
     setDeveloping(null);
     if (!session || !d) {
@@ -16515,7 +16545,9 @@ export function App() {
    * belongs with (a Paste style), joined to it only if that step is
    * still the last when the development lands — undone meanwhile, the
    * development went into whatever step was last instead. */
-  const developLike = async (settings: string, others: LayerInfo[], joinAfter?: number) => {
+  const developLike = (settings: string, others: LayerInfo[], joinAfter?: number) =>
+    whileHeld(() => developLikeNow(settings, others, joinAfter));
+  const developLikeNow = async (settings: string, others: LayerInfo[], joinAfter?: number) => {
     if (!session || others.length === 0) return;
     // One raw file at a time: another being developed holds the engine's.
     if (rawBusy.current || againBusy.current) {
@@ -17308,16 +17340,21 @@ export function App() {
       // Export placed the clipboard's picture under it, and the Export
       // window's picture changed beneath the person. Marked seen, so the
       // chord's own paste does not follow either.
-      if (aWindowIsUp()) {
-        pasteSeen.current = true;
-        e.preventDefault();
-        return;
-      }
       // Files copied in the system's file manager go the way a drop goes:
       // a PDF or a document, or a picture whose type was not said, was
       // passed over and the last layers copied were pasted instead.
       const files = Array.from(e.clipboardData?.files ?? []);
-      if (files.length > 0 && !(files.length === 1 && files[0].type.startsWith("image/"))) {
+      const asFiles = files.length > 0 && !(files.length === 1 && files[0].type.startsWith("image/"));
+      if (aWindowIsUp()) {
+        pasteSeen.current = true;
+        e.preventDefault();
+        // Such files wait for the window, as dropped ones do: a raw
+        // pasted over the develop window was dropped without a word,
+        // where the same raw dropped there was developed next.
+        if (asFiles) takeFilesRef.current(files);
+        return;
+      }
+      if (asFiles) {
         pasteSeen.current = true;
         e.preventDefault();
         takeFilesRef.current(files);

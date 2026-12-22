@@ -3943,7 +3943,13 @@ impl Session {
         };
         let mut moved = node.clone();
         moved.name = format!("{} offset", node.name);
-        if let NodeKind::Vector { shape, .. } = &mut moved.kind {
+        if let NodeKind::Vector { shape, stroke, .. } = &mut moved.kind {
+            // The border on the side it was on: a rect's or an ellipse's is
+            // inside its edge, a path's across it, and carried over as it
+            // was the offset outline came out a border's width larger.
+            if let Some(line) = stroke.as_mut() {
+                *line = stroke_as_path(shape, line);
+            }
             *shape = chitrakar_doc::VectorShape::Path {
                 points: shift(&rings[0]),
                 closed: true,
@@ -4965,12 +4971,14 @@ impl Session {
                 fill: fill_a,
                 stroke: stroke_a,
                 gradient: grad_a,
+                shape: shape_a,
                 ..
             },
             NodeKind::Vector {
                 fill: fill_b,
                 stroke: stroke_b,
                 gradient: grad_b,
+                shape: shape_b,
                 ..
             },
         ) = (&from.kind, &to.kind)
@@ -5007,15 +5015,40 @@ impl Session {
                 (Some(x), Some(y)) => Some(blended_color(x, y, t)),
                 (x, y) => (if t < 0.5 { x } else { y }).clone(),
             };
+            // Each end's border on the side it is on — a rect's and an
+            // ellipse's inside the edge, where a step's path draws it
+            // across, a border's width larger — and its dashes as long as
+            // they show, as its width is: the steps' dashes were a third
+            // as long as those of ends scaled three times.
+            let shown_line = |shape: &VectorShape, line: &chitrakar_doc::Stroke, scale: f32| {
+                let mut s = stroke_as_path(shape, line);
+                s.dash = s.dash.iter().map(|d| d * scale).collect();
+                s.dash_offset *= scale;
+                s
+            };
             let stroke = match (stroke_a, stroke_b) {
                 (Some(x), Some(y)) => {
+                    let (x, y) = (
+                        shown_line(shape_a, x, scale_a),
+                        shown_line(shape_b, y, scale_b),
+                    );
                     let mut s = if t < 0.5 { x.clone() } else { y.clone() };
                     s.color = blended_color(&x.color, &y.color, t);
                     s.width = x.width * scale_a + (y.width * scale_b - x.width * scale_a) * t;
                     s.widths.clear();
                     Some(s)
                 }
-                (x, y) => (if t < 0.5 { x } else { y }).clone(),
+                (Some(x), None) if t < 0.5 => {
+                    let mut s = shown_line(shape_a, x, scale_a);
+                    s.width *= scale_a;
+                    Some(s)
+                }
+                (None, Some(y)) if t >= 0.5 => {
+                    let mut s = shown_line(shape_b, y, scale_b);
+                    s.width *= scale_b;
+                    Some(s)
+                }
+                _ => None,
             };
             let mut n = Node::vector(
                 &format!("{} {k}", from.name),
@@ -10234,21 +10267,13 @@ impl Session {
         // Its soft edge as far as it goes in the mask's own space, carried
         // with it: grown on the page, a feather in a group scaled four
         // times was cut to a quarter of its reach.
-        // And as far as its effects reach past it, in the same space: a
-        // shadow or a glow is made from what the mask leaves and drawn
-        // beyond it. Those that stay inside the layer — an inner shadow,
-        // a bevel, an overlay — reach nothing past it: counted as a
-        // shadow is, a layer wearing one was not cut at all, and a region
-        // over what its mask hides was taken again.
-        let outside = node.effects.iter().filter(|e| {
-            matches!(
-                e,
-                chitrakar_doc::Effect::DropShadow { .. }
-                    | chitrakar_doc::Effect::Outline { .. }
-                    | chitrakar_doc::Effect::Blur { .. }
-            )
-        });
-        let grow = mask.feather.max(0.0) * 3.0 + chitrakar_doc::Effect::reach_of(outside);
+        // Not grown by its effects: they are drawn from what the mask
+        // leaves, so a region over a shadow alone, outside the mask, takes
+        // none of the layer — copied, it pasted as nothing, and hidden it
+        // was a step that changed nothing; and grown every way, a piece
+        // whose shadow fell on the page was taken to be on it, and pasted
+        // into a smaller document was left off it.
+        let grow = mask.feather.max(0.0) * 3.0;
         let (x0, y0, x1, y1) = (x0 - grow, y0 - grow, x1 + grow, y1 + grow);
         let (mut m0, mut n0, mut m1, mut n1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for [x, y] in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
@@ -31736,6 +31761,57 @@ mod tests {
                 "{name}: the step between runs its ramp as the ends do: end {end:?}, step {step:?}"
             );
         }
+    }
+
+    /// The steps between two bordered squares are those squares: a rect's
+    /// border is inside its edge, and carried onto the steps' paths as it
+    /// was, it was drawn across theirs, a border's width larger.
+    #[test]
+    fn a_blends_steps_keep_a_rects_border_inside() {
+        let mut s = Session::new(400, 200, ColorMode::Rgb);
+        let mut ends = Vec::new();
+        for x in [20.0, 260.0] {
+            let id = add_rect(&mut s, "sq", 120.0, 120.0);
+            let mut kind = s.document().node(id).unwrap().kind.clone();
+            if let NodeKind::Vector { stroke, .. } = &mut kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: chitrakar_color::AuthoredColor::Srgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    width: 20.0,
+                    widths: Vec::new(),
+                    cap: Default::default(),
+                    join: Default::default(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    align: None,
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                });
+            }
+            s.apply(Command::SetKind {
+                id,
+                kind: Box::new(kind),
+            })
+            .unwrap();
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 40.0),
+            })
+            .unwrap();
+            ends.push(id);
+        }
+        let group = s.blend_shapes(ends[0], ends[1], 1).unwrap();
+        let step = s.document().children_of(group).unwrap()[0];
+        let [_, _, end_w, _] = s.drawn_bounds_of(ends[0]).unwrap();
+        let [_, _, step_w, _] = s.drawn_bounds_of(step).unwrap();
+        assert!(
+            (step_w - end_w).abs() < 3.0,
+            "the step is as wide as the ends: {step_w} against {end_w}"
+        );
     }
 
     /// A copy's own layer deleted lets the copy follow the original there

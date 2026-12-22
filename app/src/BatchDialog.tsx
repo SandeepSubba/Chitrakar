@@ -12,6 +12,7 @@
  * JPEGs, a few megabytes each, are kept until they are written together
  * — the downloads in a browser, one folder in the shell.
  */
+import { whileHeld } from "./leaving";
 import { useEffect, useRef, useState } from "react";
 import { withDefaults, type DevelopPreset } from "./develop";
 import { said } from "./imports";
@@ -112,7 +113,11 @@ export function BatchDialog({
   }, [onClose]);
 
   const unwritten = useRef<{ key: string; done: Outgoing[]; failed: string[] } | null>(null);
-  const run = async () => {
+  // Asked about before the page is left while it runs: a reload at the
+  // last photograph of a shoot lost every one, the files written only at
+  // the end.
+  const run = () => whileHeld(runNow);
+  const runNow = async () => {
     const kept = presets.find((p) => p.name === preset);
     const settings = JSON.stringify(withDefaults(kept?.settings ?? {}));
     const opts = {

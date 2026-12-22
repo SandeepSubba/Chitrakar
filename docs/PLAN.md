@@ -235,6 +235,18 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-sixteenth: round 115's mask box grown by any
+     effect's reach, so a region over a masked layer's shadow alone was
+     copied as nothing and hidden as a step of nothing; a number typed
+     and put aside by F10 settled before the menu could drop it; a
+     finger's tap on a window's scrim clicking what lay under it, and a
+     deliberate click just after shutting one swallowed; a damaged PDF's
+     "Reading" window flashing up; text in a soft mask's font counted as
+     ruling the page out; a blend or an offset path of a shape whose
+     border lies inside made a border's width larger, its dashes left at
+     the ends' own lengths; a CMYK JPEG carrying an RGB profile read
+     through it; leaving the page while a raw developed or a batch ran
+     asked nothing; a raw pasted over the develop window dropped.
      The hundred-and-fifteenth: round 114's mask cut lifted for any
      effect, so an inner shadow let a region over what the mask hides be
      copied again and a piece wearing one pasted off a smaller page;
@@ -13479,6 +13491,54 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixteenth audit (December 2026).** Its check of round
+  115: the mask's box grown by the reach of a layer's shadows, outlines
+  and blurs let a region over that halo alone, outside the mask, be
+  copied (the paste drew nothing) and hidden (a step that changed
+  nothing), and a piece pasted off a smaller page stayed off it (the
+  box is the mask's own again, grown by its feather only); F10 settled
+  a number typed and not entered 700 ms after the bar opened, before
+  Edit › Undo could drop it (the check waits for the press's own click,
+  or a moment past its lift); a finger tapping a window's scrim to shut
+  it clicked what lay under it, and the mouse press swallowed after a
+  scrim press for half a second ate a deliberate click on the canvas
+  (only that press's own events are swallowed); a damaged PDF showed
+  "Reading" for a moment where reading took 75 ms (it waits 300 ms
+  before showing); a graphics state with a soft mask counted as
+  setting text, so a page whose mask held text in a font not carried
+  was said to set it in a stand-in (the mask's fonts are read and said,
+  and no longer rule the rest out). Limits: a soft mask's own soft
+  masks are not read for fonts; a PDF reader that could not start says
+  only that it failed.
+  Its editing pass, vector paths and styles: Blend shapes and Offset
+  path copied a rectangle's or ellipse's stroke onto a path, where a
+  border with no side said lies across the edge, so the steps and the
+  offset shape were a border's width larger than the ends (the stroke's
+  side settled first, as Convert to path settles it), and the steps'
+  dashes kept the ends' unscaled lengths while their widths were
+  scaled (dashes scaled with the width). Limits: gradient stops out of
+  order cannot be put back in order by a knob; keeping a style again
+  restyles its locked followers; a kept style's gradient is in the
+  box's units, so it lands differently on a layer of another shape.
+  Its files pass, pictures by their pixels: a CMYK JPEG carrying an
+  RGB profile was read through that profile, far from what browsers
+  and the engine's own TIFF reader show (a profile of the wrong space
+  is passed over, as theirs is). Limits: a JPEG of a few pixels
+  subsampled reads up to 38 off a browser's at its edges; a BMP's dpi
+  is not read; a palette index past the palette is read as black
+  rather than refused; a PNG with two pHYs chunks takes the last; an
+  RGB-coded JPEG that also says JFIF is read as YCbCr; undoing an
+  Open leaves the document's dpi as the file's.
+  Its interface pass, developing raws in a browser: leaving or
+  reloading the page while Place developed a raw, or while a batch ran,
+  asked nothing and lost the work (the page asks while either runs); a
+  raw copied in a file manager and pasted over the develop window was
+  dropped where the same file dropped there was developed next (it
+  waits for the window, as a drop does). Limits: the develop window's
+  preview is not drawn through the monitor's profile; a crop starting
+  on an odd pixel shows false colour in the preview until placed; Auto
+  white reads a block-averaged copy at least 512 pixels across, not
+  the whole photograph.
   **A hundred-and-fifteenth audit (December 2026).** Its check of round
   114: a layer wearing any effect was no longer cut to its mask, so an
   inner shadow, a bevel or an overlay made a region over what the mask
