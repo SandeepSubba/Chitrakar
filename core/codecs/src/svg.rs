@@ -387,8 +387,11 @@ fn write_node(
         // reader spent it; the wrapper takes the copied blend now, as it
         // takes the layer's own. Unwrapped, the copy's `<use>` is not
         // isolated and the blend inside meets the page already.
+        // Not one with effects of its own: that is drawn apart for them to
+        // grow from, its blend meeting nothing, and laid down plainly.
         let brought_down = if node.blend == BlendMode::Normal
             && wrapped
+            && node.effects.is_empty()
             && chitrakar_render::copies_a_blend(doc, child)
         {
             copied_blend(doc, child)

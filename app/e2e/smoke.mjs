@@ -17668,6 +17668,20 @@ assert(
   await batchWin.locator('input[aria-label="Batch long edge"]').fill("32");
   const downloads = [];
   const onDownload = (d) => downloads.push(d);
+  // Writing that fails keeps what was developed, and asks again.
+  await page.evaluate(() => {
+    window.__click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = () => {
+      throw new Error("No space left on device");
+    };
+  });
+  await batchWin.locator('button:text-is("Export 2")').click();
+  await page.waitForSelector('[aria-label="Batch failures"]', { timeout: 60000 });
+  assert(
+    /No space left on device.*2 developed photographs wait/.test(await page.textContent('[aria-label="Batch failures"]')),
+    `a full disk is said, and that both wait (${await page.textContent('[aria-label="Batch failures"]')})`,
+  );
+  await page.evaluate(() => (HTMLAnchorElement.prototype.click = window.__click));
   page.on("download", onDownload);
   await batchWin.locator('button:text-is("Export 2")').click();
   await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="Batch export"]'), null, { timeout: 60000 });
@@ -23389,12 +23403,16 @@ assert(
   await page.mouse.move(...at(220, 220), { steps: 4 });
   await page.mouse.up();
   await page.waitForTimeout(250);
-  const x = page.locator(".geometry .geo-x input");
-  await x.click();
-  await x.press("Control+a");
-  await page.keyboard.type("340");
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(250);
+  // On whole pixels: drawn by hand it stands a part of one off, and goes
+  // out with the row it half covers.
+  for (const [box, value] of [["x", "340"], ["y", "100"], ["h", "120"]]) {
+    const field = page.locator(`.geometry .geo-${box} input`);
+    await field.click();
+    await field.press("Control+a");
+    await page.keyboard.type(value);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(250);
+  }
   await page.keyboard.press("Control+Shift+E");
   await page.waitForSelector('[role=dialog][aria-label="Export"]');
   await page.click('.export-formats .preset:text-is("PNG")');
@@ -25937,6 +25955,93 @@ assert(
   assert(
     after[0] === before[1] && after[1] === before[0] && after.at(-1) === before.at(-1),
     `the row in hand is the one that moves (${before} -> ${after})`,
+  );
+  await ctx.close();
+}
+
+// 9ei. The hundred-and-twenty-third audit. The Fill well in a document of
+// inks stays under its picker, and what is picked is a step; what is
+// picked goes out on whole pixels.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  await p.click('button[aria-label="New document"]');
+  await p.selectOption('select[aria-label="Colour mode"]', "cmyk");
+  await p.click('[role="dialog"] button:text-is("Create")');
+  await p.waitForTimeout(700);
+  const r = await p.locator("#engine-page").boundingBox();
+  await p.locator("#engine-canvas").hover();
+  await p.keyboard.press("r");
+  await p.mouse.move(r.x + 60, r.y + 60);
+  await p.mouse.down();
+  await p.mouse.move(r.x + 220, r.y + 180, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  await p.keyboard.press("v");
+  await p.click('button[aria-label="Add to the palette"]');
+  await p.waitForTimeout(150);
+  await p.click('button[aria-label^="Colour Swatch 1"]');
+  await p.waitForTimeout(200);
+  const steps = () => p.locator(".history li:not(.history-start):not(.future)").count();
+  const before = await steps();
+  const well = p.locator('input[aria-label="Fill color"]');
+  assert((await well.count()) === 1, "a palette colour's fill has its well");
+  // The picker held open: a colour at a time, the one element throughout.
+  await well.evaluate((w) => {
+    window.__well = w;
+    w.focus();
+  });
+  for (const hex of ["#d04050", "#80a060", "#20a040"]) {
+    const there = await p.evaluate((hex) => {
+      const w = window.__well;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(w, hex);
+      w.dispatchEvent(new Event("input", { bubbles: true }));
+      return w.isConnected;
+    }, hex);
+    await p.waitForTimeout(80);
+    assert(there, `the well is there for ${hex}`);
+  }
+  await p.evaluate(() => window.__well.blur());
+  await p.waitForTimeout(250);
+  assert((await steps()) === before + 1, `the colour picked is one step (${before} -> ${await steps()})`);
+  assert(
+    Number(await p.locator('input[aria-label="C ink"]').inputValue()) > 0.7 &&
+      Number(await p.locator('input[aria-label="M ink"]').inputValue()) < 0.1,
+    "and it is the last one picked, a green",
+  );
+  const X = p.locator('input[aria-label="X position"]');
+  await X.fill("10.5");
+  await X.press("Enter");
+  await p.waitForTimeout(200);
+  await p.keyboard.press("Escape");
+  await p.locator(".panel ul li .layer-name").first().click();
+  await p.keyboard.press("Control+Shift+E");
+  const win = p.locator('[role=dialog][aria-label="Export"]');
+  await win.waitFor();
+  await win.locator('select[aria-label="Area"]').selectOption("selection");
+  await p.waitForTimeout(500);
+  const box = await p.evaluate(() => document.querySelector('[role=dialog][aria-label="Export"]').innerText);
+  const said = box.match(/(\d+) × (\d+) px/);
+  assert(!!said, `the size is said (${box.slice(0, 300)})`);
+  const got = await p.evaluate(async () => {
+    const img = document.querySelector('[role=dialog][aria-label="Export"] img');
+    if (!img) return null;
+    await img.decode().catch(() => {});
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    const g = c.getContext("2d");
+    g.drawImage(img, 0, 0);
+    const y = c.height >> 1;
+    return [0, 2, c.width - 3, c.width - 1].map((x) => g.getImageData(x, y, 1, 1).data[3]);
+  });
+  // Half a pixel at the left, as on the page, and whole within.
+  assert(
+    got && got[1] === 255 && got[2] === 255 && got[0] > 90 && got[0] < 165,
+    `what is picked is the page's own pixels (${got})`,
   );
   await ctx.close();
 }

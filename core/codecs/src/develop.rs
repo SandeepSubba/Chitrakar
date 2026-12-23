@@ -154,11 +154,6 @@ impl Lens {
             .all(|v| v.iter().all(|x| x.is_finite()))
     }
 
-    /// Whether these corrections say how the lens fringes.
-    fn fringes(&self) -> bool {
-        self.red.iter().chain(&self.blue).any(|v| v.abs() > 1e-6)
-    }
-
     /// `base`'s distortion and light, if there is one, with red and blue
     /// scaled as `f` measured (whatever `base` said of them): tabled
     /// every twentieth of the half-diagonal, a little past the corner.
@@ -1782,6 +1777,26 @@ impl RawPhoto {
             ((f(fy) * uh as f32) as usize).min(uh as usize - 1),
         );
         let (cx, cy) = unturn(ux, uy, self.width, self.height, self.orientation);
+        // Where the lens put that point on the sensor, green's place the
+        // middle of the three: read where it was asked for, a square near
+        // the corner of a straightened photograph showed another part of
+        // it, a hundred pixels off and more.
+        let geometry = self
+            .straighten(s, self.width, self.height)
+            .filter(|_| self.width >= 2 && self.height >= 2);
+        let half = (self.width as f32 * 0.5, self.height as f32 * 0.5);
+        let asked = (cx as f32 + 0.5 - half.0, cy as f32 + 0.5 - half.1);
+        let (cx, cy) = match &geometry {
+            Some(g) => {
+                let f = g.sources(asked.0, asked.1)[1];
+                let on = |v: f32, most: usize| v.floor().clamp(0.0, (most - 1) as f32) as usize;
+                (
+                    on(f[0] + half.0, self.width),
+                    on(f[1] + half.1, self.height),
+                )
+            }
+            None => (cx, cy),
+        };
         // The square on the sensor, and three sites round it for Detail.
         let x0 = cx.saturating_sub(size / 2).min(self.width - size);
         let y0 = cy.saturating_sub(size / 2).min(self.height - size);
@@ -1794,23 +1809,31 @@ impl RawPhoto {
         let (mw, mh) = (mx1 - mx0, my1 - my0);
         let mut px = vec![0u8; mw * mh * 4];
         let lens = self.lens_for(s);
-        // The square is not moved by the lens's distortion, which at one
+        // The square is not bent by the lens's distortion, which at one
         // site a pixel is a shift of where it is taken from, not of what
         // it shows; but its fringes are taken out — they are what a
         // square at its own size shows — by moving red and blue as far
-        // against green as the lens has them moved at the square's middle.
-        let shifts = lens.as_deref().filter(|l| l.fringes()).map(|l| {
-            let (hw, hh) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
-            let (dx, dy) = (
-                (x0 + size / 2) as f32 + 0.5 - hw,
-                (y0 + size / 2) as f32 + 0.5 - hh,
-            );
-            let r = (dx * dx + dy * dy).sqrt() / (hw * hw + hh * hh).sqrt();
-            [&l.red, &l.blue].map(|k| {
-                let k = l.at(k, 0.0, r);
-                [(dx * k).clamp(-16.0, 16.0), (dy * k).clamp(-16.0, 16.0)]
+        // against green as the straightening has them moved at the
+        // square's middle, whichever lens's it is.
+        let shifts = geometry
+            .as_ref()
+            .map(|g| {
+                let middle = [
+                    (x0 + size / 2) as f32 + 0.5 - half.0,
+                    (y0 + size / 2) as f32 + 0.5 - half.1,
+                ];
+                // The point of the picture the square's middle is, which is
+                // not the one asked for where the square was held inside.
+                let g0 = g.sources(asked.0, asked.1)[1];
+                let of = g.sources(asked.0 + middle[0] - g0[0], asked.1 + middle[1] - g0[1]);
+                [of[0], of[2]].map(|c| {
+                    [
+                        (c[0] - of[1][0]).clamp(-16.0, 16.0),
+                        (c[1] - of[1][1]).clamp(-16.0, 16.0),
+                    ]
+                })
             })
-        });
+            .filter(|sh| sh.iter().flatten().any(|v| v.abs() > 1e-3));
         // Room round the region for the colours to be read from.
         let extra = shifts.map_or(0, |sh| {
             sh.iter().flatten().fold(0f32, |m, v| m.max(v.abs())).ceil() as usize + 1
@@ -4715,6 +4738,51 @@ mod tests {
         // And the file's own warp still laid on with them.
         let bent = with_list3(&photo, warp(0.97));
         assert_ne!(bent.develop(&on).rgba8, warped.develop(&on).rgba8);
+    }
+
+    /// The square at its own size shows what is under the point asked for
+    /// in the straightened picture, and its colours moved as they are
+    /// there: read from the same place on the sensor, it was another part
+    /// of the photograph.
+    #[test]
+    fn a_square_shows_the_point_asked_for_through_a_warp() {
+        let photo = fringed_photo(1024, 680, 0.003, -0.002);
+        let bent = with_list3(
+            &photo,
+            vec![Op::Warp {
+                planes: vec![[1.0, -0.06, 0.0, 0.0, 0.0, 0.0]],
+                centre: [0.5, 0.5],
+            }],
+        );
+        for s in [
+            RawDevelop::default(),
+            RawDevelop {
+                fringe: true,
+                ..Default::default()
+            },
+        ] {
+            let full = bent.develop(&s);
+            for (fx, fy) in [(0.9f32, 0.85f32), (0.12, 0.2), (0.5, 0.5), (0.88, 0.3)] {
+                let sq = bent.develop_square(&s, fx, fy, 96);
+                let (cx, cy) = ((fx * 1024.0) as u32, (fy * 680.0) as u32);
+                let mut off = 0f32;
+                for y in 0..9 {
+                    for x in 0..9 {
+                        let a = px(&full, cx + x - 4, cy + y - 4);
+                        let b = px(&sq, 48 + x - 4, 48 + y - 4);
+                        off += (0..3)
+                            .map(|c| (a[c] as f32 - b[c] as f32).abs())
+                            .sum::<f32>();
+                    }
+                }
+                let off = off / (81.0 * 3.0);
+                assert!(
+                    off < 12.0,
+                    "at {fx},{fy}, fringe {}: {off} levels off",
+                    s.fringe
+                );
+            }
+        }
     }
 
     #[test]

@@ -1014,6 +1014,10 @@ impl Page {
                 // of the three. Placed as pixels on its own, a clone had
                 // nothing under it to lift and laid nothing, and every PDF
                 // of a retouched page came out without the retouching.
+                _ if self.patchable(&children, i)? => {
+                    self.flush(&mut pending)?;
+                    self.place_patch(&children[..=i], child)?;
+                }
                 _ if works_on_what_is_under(&self.doc, child)
                     || (reads_what_is_under(&self.doc, child) && !self.is_live(child)?) =>
                 {
@@ -1080,11 +1084,139 @@ impl Page {
                 && (works_on_what_is_under(&self.doc, children[i])
                     || (reads_what_is_under(&self.doc, children[i])
                         && !self.is_live(children[i])?))
+                && !self.patchable(children, i)?
             {
                 last = Some(i + 1);
             }
         }
         Ok(last)
+    }
+
+    /// The box on the page, in whole pixels of it, that a layer and its
+    /// effects lie in: where a picture of the page as the layer leaves it
+    /// is all that has to go down for it.
+    fn patch_box(&self, id: NodeId) -> Option<[f32; 4]> {
+        let Ok(chitrakar_render::Bounds::Rect(x0, y0, x1, y1)) =
+            chitrakar_render::node_bounds(&self.doc, id)
+        else {
+            return None;
+        };
+        let v = self.view;
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            .map(|[x, y]| [v.a * x + v.c * y + v.e, v.b * x + v.d * y + v.f]);
+        let bleed = self.marks.bleed();
+        let of = |k: usize, f: fn(f32, f32) -> f32| corners.iter().map(|p| p[k]).reduce(f);
+        let on = [
+            of(0, f32::min)?.floor().max(-bleed.ceil()),
+            of(1, f32::min)?.floor().max(-bleed.ceil()),
+            of(0, f32::max)?.ceil().min(self.size[0] + bleed.ceil()),
+            of(1, f32::max)?.ceil().min(self.size[1] + bleed.ceil()),
+        ];
+        (on[2] > on[0] && on[3] > on[1]).then_some(on)
+    }
+
+    /// Whether the layer at `children[i]` that has to take what is under it
+    /// into a picture need take only the part it lies over, the rest left
+    /// as it was drawn: a badge in the corner made a picture of every word
+    /// on the page. Only where what is under it is solid or nothing at
+    /// every point, since what is drawn there already stays under the
+    /// picture and would show through it twice; and where it is small
+    /// enough to be worth it.
+    fn patchable(&self, children: &[NodeId], i: usize) -> Result<bool, PdfError> {
+        let id = children[i];
+        let node = self.doc.node(id)?;
+        if !node.visible
+            || node.opacity <= 0.0
+            || works_on_what_is_under(&self.doc, id)
+            || !reads_what_is_under(&self.doc, id)
+            || self.is_live(id)?
+        {
+            return Ok(false);
+        }
+        let Some([x0, y0, x1, y1]) = self.patch_box(id) else {
+            return Ok(false);
+        };
+        if (x1 - x0) * (y1 - y0) > 0.4 * self.size[0] * self.size[1] {
+            return Ok(false);
+        }
+        let (rgba, ..) = self.pixels_within(&children[..i], [x0, y0, x1, y1])?;
+        Ok(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 0 || p[3] == 255))
+    }
+
+    /// The page as `shown` of the top-level layers make it, over the part
+    /// of it `id` lies on, laid down as a picture.
+    fn place_patch(&mut self, shown: &[NodeId], id: NodeId) -> Result<(), PdfError> {
+        let Some(on) = self.patch_box(id) else {
+            return Ok(());
+        };
+        let (rgba, w, h, over) = self.pixels_within(shown, on)?;
+        if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            return Ok(());
+        }
+        let name = self.image(w, h, &rgba)?;
+        let back = self.page_back();
+        let _ = writeln!(
+            self.content,
+            "q\n{back}{} 0 0 {} {} {} cm\n/{name} Do\nQ",
+            num(w as f32 / over),
+            num(-(h as f32) / over),
+            num(on[0]),
+            num(on[1] + h as f32 / over)
+        );
+        Ok(())
+    }
+
+    /// The pixels `shown` of the top-level layers make over a box of the
+    /// page, at the fineness of the other pictures drawn for print, with
+    /// their size and how many of them there are to a page pixel.
+    fn pixels_within(
+        &self,
+        shown: &[NodeId],
+        [x0, y0, x1, y1]: [f32; 4],
+    ) -> Result<(Vec<u8>, u32, u32, f32), PdfError> {
+        let alone = self.alone(shown)?;
+        let over = self.print_over();
+        // With room round it for what an effect or a softened edge reads.
+        let reach = chitrakar_render::effects_reach(&alone) * 2.0
+            + chitrakar_render::softening_reach(&alone)
+            + chitrakar_render::reach_past_page(&alone) as f32;
+        let room = (reach * self.view.max_scale()).ceil().clamp(0.0, 512.0) + 1.0;
+        let (w, h) = (
+            ((x1 - x0) * over).round().max(1.0) as u32,
+            ((y1 - y0) * over).round().max(1.0) as u32,
+        );
+        let past = (room * over).ceil() as u32;
+        let (sw, sh) = (w + 2 * past, h + 2 * past);
+        let mut surface = chitrakar_render::Surface::new(sw, sh);
+        chitrakar_render::render_past_the_page_at(
+            &alone,
+            &mut surface,
+            chitrakar_render::ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: sw,
+                y1: sh,
+            },
+            Transform {
+                a: over,
+                d: over,
+                e: past as f32 - x0 * over,
+                f: past as f32 - y0 * over,
+                ..Default::default()
+            }
+            .compose(self.view),
+        )?;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in past..past + h {
+            for x in past..past + w {
+                rgba.extend_from_slice(&surface.pixels[(y * sw + x) as usize].to_srgb8());
+            }
+        }
+        Ok((rgba, w, h, over))
     }
 
     fn flush(&mut self, pending: &mut Vec<NodeId>) -> Result<(), PdfError> {
@@ -1198,11 +1330,8 @@ impl Page {
         })
     }
 
-    /// Render the page with only `shown` of the top-level layers visible
-    /// and place what comes out as an image, trimmed to its ink, landing
-    /// with `blend`. Opacity is already in the pixels; a blend is not, as
-    /// there was nothing under them to blend with.
-    fn place_rendered(&mut self, shown: &[NodeId], blend: BlendMode) -> Result<(), PdfError> {
+    /// The document with only `shown` of the top-level layers on the page.
+    fn alone(&self, shown: &[NodeId]) -> Result<Document, PdfError> {
         // Everything else is put aside into a hidden group rather than
         // hidden itself: a copy draws what it copies only while that is
         // visible, and a copy drawn as a picture of its own — one wearing
@@ -1237,6 +1366,27 @@ impl Page {
                 })?;
             }
         }
+        Ok(alone)
+    }
+
+    /// The page's view undone, for what is placed in the page's own pixels.
+    fn page_back(&self) -> String {
+        match chitrakar_render::invert(self.view) {
+            Some(b) if b != Transform::default() => format!(
+                "{} {} {} {} {} {} cm\n",
+                num(b.a),
+                num(b.b),
+                num(b.c),
+                num(b.d),
+                num(b.e),
+                num(b.f)
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// How many samples to a page pixel a picture drawn for print has.
+    fn print_over(&self) -> f32 {
         // Pixels for print: a screen-resolution document would put
         // screen-resolution text on the page, so the render is oversampled
         // towards 300 dpi (up to four times).
@@ -1247,9 +1397,18 @@ impl Page {
         // and a page larger than the budget itself coarser than its own
         // pixels rather than not at all.
         let area = (self.size[0].max(1.0) * self.size[1].max(1.0)).max(1.0);
-        let over = (300.0 / self.doc.meta.dpi.max(1.0))
+        (300.0 / self.doc.meta.dpi.max(1.0))
             .clamp(1.0, 4.0)
-            .min((PRINT_PIXELS_MOST / area).sqrt());
+            .min((PRINT_PIXELS_MOST / area).sqrt())
+    }
+
+    /// Render the page with only `shown` of the top-level layers visible
+    /// and place what comes out as an image, trimmed to its ink, landing
+    /// with `blend`. Opacity is already in the pixels; a blend is not, as
+    /// there was nothing under them to blend with.
+    fn place_rendered(&mut self, shown: &[NodeId], blend: BlendMode) -> Result<(), PdfError> {
+        let alone = self.alone(shown)?;
+        let over = self.print_over();
         // Over what the page shows, from its corner: the samples line up
         // with the page's own pixels, which for a frame start where the
         // frame does.
@@ -1328,18 +1487,7 @@ impl Page {
         // Placed in the page's own pixels, however many samples it
         // holds — which, the content being written in the document's, is
         // through the page's view undone.
-        let back = match chitrakar_render::invert(self.view) {
-            Some(b) if b != Transform::default() => format!(
-                "{} {} {} {} {} {} cm\n",
-                num(b.a),
-                num(b.b),
-                num(b.c),
-                num(b.d),
-                num(b.e),
-                num(b.f)
-            ),
-            _ => String::new(),
-        };
+        let back = self.page_back();
         let _ = writeln!(
             self.content,
             "q\n{back}{gs}{} 0 0 {} {} {} cm\n/{name} Do\nQ",
@@ -1832,15 +1980,17 @@ impl Page {
                     Vec::new()
                 };
                 // And one with an effect of its own, which grows from the
-                // copy drawn apart, of a frame that is not.
+                // copy drawn apart, of a blended layer, or of a frame that
+                // is not: over the copy's own shadow, a Multiply was black.
                 (!stand_ins.is_empty()
                     && chitrakar_render::any_reads_backdrop(&self.doc, &stand_ins)?)
                     || (!node.effects.is_empty()
-                        && chitrakar_render::copies_a_frame_in_place(
-                            &self.doc,
-                            id,
-                            chitrakar_render::ancestor_space(&self.doc, id),
-                        ))
+                        && (chitrakar_render::copies_a_blend(&self.doc, id)
+                            || chitrakar_render::copies_a_frame_in_place(
+                                &self.doc,
+                                id,
+                                chitrakar_render::ancestor_space(&self.doc, id),
+                            )))
             }
             _ => false,
         };
@@ -2125,9 +2275,22 @@ impl Page {
                                 if off == 0.0 {
                                     let _ = writeln!(self.content, "{w} w\n{path}S");
                                 } else if let Some(moved) = chitrakar_render::inset(shape, off) {
+                                    // A corner rounded no wider than half
+                                    // the band is square once it is moved
+                                    // in, and its outer edge stood past
+                                    // the shape's round one: cut to the
+                                    // shape, as the SVG's is.
+                                    let tight = off > 0.0
+                                        && matches!(shape, VectorShape::Rect { radius, .. }
+                                            if *radius > 0.0 && *radius <= off);
+                                    let cut = if tight {
+                                        format!("{path}W n\n")
+                                    } else {
+                                        String::new()
+                                    };
                                     let _ = writeln!(
                                         self.content,
-                                        "q\n1 0 0 1 {} {} cm\n{}{w} w S\nQ",
+                                        "q\n{cut}1 0 0 1 {} {} cm\n{}{w} w S\nQ",
                                         num(off),
                                         num(off),
                                         path_ops(&moved)
@@ -2436,6 +2599,8 @@ impl Page {
         const REPEATS_MOST: f32 = 4096.0;
         // The most samples one shading's ramp holds, every period together.
         const RAMP_SAMPLES_MOST: usize = 262_144;
+        // The most pieces one is said in, before it is one long ramp.
+        const PIECES_MOST: usize = 2048;
         let mut stops: Vec<(f32, chitrakar_color::LinearRgba)> = g
             .stops()
             .iter()
@@ -2523,11 +2688,58 @@ impl Page {
         // where there are thousands of them, the whole held to what a
         // shading should carry.
         let periods = (t1 - t0).round().max(1.0) as usize;
-        let samples = periods * SAMPLES.min((RAMP_SAMPLES_MOST / periods).max(8));
+        // Said a piece at a time, from stop to stop and period to period,
+        // each reading its part of one period's samples: a reader that
+        // draws a shading by looking for where its colour bends looks at a
+        // few places in each piece, and handed the whole as one it found
+        // the same colour at all of them and drew the stripes flat.
+        let pieces: Vec<(f32, f32, f32)> = {
+            let mut cuts = vec![0.0f32];
+            for (at, _) in &stops {
+                if *at > cuts[cuts.len() - 1] + 1e-4 && *at < 1.0 - 1e-4 {
+                    cuts.push(*at);
+                }
+            }
+            cuts.push(1.0);
+            if periods * (cuts.len() - 1) > PIECES_MOST {
+                cuts = vec![0.0, 1.0];
+            }
+            if periods > PIECES_MOST {
+                Vec::new()
+            } else {
+                (0..periods)
+                    .flat_map(|k| {
+                        let back = spread == chitrakar_doc::Spread::Reflect
+                            && (t0 as i64 + k as i64).rem_euclid(2) == 1;
+                        let n = cuts.len() - 1;
+                        let cuts = &cuts;
+                        (0..n).map(move |i| {
+                            let (a, b) = if back {
+                                (cuts[n - i], cuts[n - i - 1])
+                            } else {
+                                (cuts[i], cuts[i + 1])
+                            };
+                            let end = if back { 1.0 - b } else { b };
+                            ((k as f32 + end) / periods as f32, a, b)
+                        })
+                    })
+                    .collect()
+            }
+        };
+        let samples = if pieces.is_empty() {
+            periods * SAMPLES.min((RAMP_SAMPLES_MOST / periods).max(8))
+        } else {
+            SAMPLES
+        };
         let ramp: Vec<[u8; 4]> = (0..samples)
             .map(|i| {
-                let t = t0 + (t1 - t0) * i as f32 / (samples - 1) as f32;
-                chitrakar_render::ramp_color(&stops, spread.place(t)).to_srgb8()
+                let u = i as f32 / (samples - 1) as f32;
+                let t = if pieces.is_empty() {
+                    spread.place(t0 + (t1 - t0) * u)
+                } else {
+                    u
+                };
+                chitrakar_render::ramp_color(&stops, t).to_srgb8()
             })
             .collect();
         // The line's ends and the ring's reach, carried to `t0` and `t1`.
@@ -2626,13 +2838,35 @@ impl Page {
         let sampled =
             |this: &mut Self, channels: usize, data: Vec<u8>| -> Result<usize, PdfError> {
                 let range = vec!["0 1"; channels].join(" ");
-                Ok(this.push(&stream_object(
+                let one = this.push(&stream_object(
                     &format!(
                         "<< /FunctionType 0 /Domain [0 1] /Range [{range}] /Size [{samples}] \
                      /BitsPerSample 8 /Filter /FlateDecode"
                     ),
                     &deflate(&data)?,
-                )))
+                ));
+                if pieces.len() < 2 {
+                    return Ok(one);
+                }
+                let each = format!("{one} 0 R ").repeat(pieces.len());
+                let bounds: Vec<String> = pieces[..pieces.len() - 1]
+                    .iter()
+                    .map(|(end, ..)| format!("{end:.7}"))
+                    .collect();
+                let encode: Vec<String> = pieces
+                    .iter()
+                    .map(|(_, a, b)| format!("{a:.5} {b:.5}"))
+                    .collect();
+                Ok(this.push(
+                    format!(
+                        "<< /FunctionType 3 /Domain [0 1] /Range [{range}] /Functions [{}] \
+                         /Bounds [{}] /Encode [{}] >>",
+                        each.trim_end(),
+                        bounds.join(" "),
+                        encode.join(" ")
+                    )
+                    .as_bytes(),
+                ))
             };
         let (space, channels, colours) = match &self.separate {
             Some(sep) => {
@@ -3583,7 +3817,11 @@ fn path_ops(shape: &VectorShape) -> String {
 /// a blended picture in perspective, which goes as pixels, came down
 /// Normal.
 fn landing_blend(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> BlendMode {
-    if node.blend == BlendMode::Normal && chitrakar_render::copies_a_blend(doc, id) {
+    // (One with effects of its own is drawn apart for them, and laid plainly.)
+    if node.blend == BlendMode::Normal
+        && node.effects.is_empty()
+        && chitrakar_render::copies_a_blend(doc, id)
+    {
         if let NodeKind::Instance { of, .. } = &node.kind {
             if let Ok(original) = doc.node(*of) {
                 return original.blend;
@@ -7926,6 +8164,202 @@ mod tests {
                 "sample {i} of the ramp is {px:?}, not red"
             );
         }
+    }
+
+    /// A ramp said over and over is said a period at a time, there and
+    /// back for a reflected one, and one of several stops a stop at a time:
+    /// a reader looking at a few places of the whole drew it flat.
+    #[test]
+    fn a_repeated_ramp_is_said_a_piece_at_a_time() {
+        let stop = |offset: f32, r: f32| chitrakar_doc::GradientStop {
+            offset,
+            color: AuthoredColor::Srgb {
+                r,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        };
+        let written = |spread, to: f32, stops: Vec<chitrakar_doc::GradientStop>| {
+            let mut doc = Document::new(64, 40, chitrakar_color::ColorMode::Rgb);
+            let mut band = shape(
+                "band",
+                VectorShape::Rect {
+                    width: 40.0,
+                    height: 16.0,
+                    radius: 0.0,
+                },
+                Some(RED),
+            );
+            if let NodeKind::Vector { gradient, .. } = &mut band.kind {
+                *gradient = Some(chitrakar_doc::Gradient::Linear {
+                    from: [0.25, 0.5],
+                    to: [to, 0.5],
+                    stops,
+                    spread,
+                });
+            }
+            add(&mut doc, band, [2.0, 2.0]);
+            String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).into_owned()
+        };
+        use chitrakar_doc::Spread;
+        let two = || vec![stop(0.0, 0.0), stop(1.0, 1.0)];
+        let mirrored = written(Spread::Reflect, 0.5, two());
+        assert!(
+            mirrored.contains("/Bounds [0.2500000 0.5000000 0.7500000]"),
+            "four periods"
+        );
+        assert!(
+            mirrored.contains(
+                "/Encode [1.00000 0.00000 0.00000 1.00000 1.00000 0.00000 0.00000 1.00000]"
+            ),
+            "the first of them, left of the line, the wrong way round"
+        );
+        let again = written(Spread::Repeat, 0.5, two());
+        assert!(again
+            .contains("/Encode [0.00000 1.00000 0.00000 1.00000 0.00000 1.00000 0.00000 1.00000]"));
+        let three = written(
+            Spread::Pad,
+            0.5,
+            vec![stop(0.0, 0.0), stop(0.6, 1.0), stop(1.0, 0.0)],
+        );
+        assert!(three.contains("/Bounds [0.6000000]"));
+        assert!(!written(Spread::Pad, 0.5, two()).contains("/FunctionType 3"));
+    }
+
+    /// A small blended badge that has to take the page under it into a
+    /// picture takes no more than it lies on: the words elsewhere stay
+    /// words.
+    #[test]
+    fn a_badge_leaves_the_rest_of_the_page_as_it_was() {
+        let written = |badge: bool, ground: bool| {
+            let mut doc = Document::new(300, 200, chitrakar_color::ColorMode::Rgb);
+            let rect = |w: f32, h: f32| VectorShape::Rect {
+                width: w,
+                height: h,
+                radius: 0.0,
+            };
+            if ground {
+                add(
+                    &mut doc,
+                    shape("ground", rect(300.0, 200.0), Some(RED)),
+                    [0.0, 0.0],
+                );
+            }
+            add(
+                &mut doc,
+                shape("live", rect(80.0, 40.0), Some(RED)),
+                [10.0, 10.0],
+            );
+            if badge {
+                let mut b = shape("badge", rect(30.0, 20.0), Some(RED));
+                b.blend = BlendMode::Multiply;
+                let drop = |dx: f32| chitrakar_doc::Effect::DropShadow {
+                    dx,
+                    dy: 3.0,
+                    blur: 0.0,
+                    color: RED,
+                    opacity: 1.0,
+                    spread: 0.0,
+                };
+                b.effects = vec![drop(3.0), drop(-3.0)];
+                add(&mut doc, b, [250.0, 160.0]);
+            }
+            export_pdf_document(&doc).unwrap()
+        };
+        for ground in [false, true] {
+            let content = content_of(&written(true, ground));
+            let bare = content_of(&written(false, ground));
+            assert_eq!(content.matches(" Do").count(), 1, "one picture");
+            assert_eq!(bare.matches(" Do").count(), 0);
+            // All that was drawn without the badge is drawn with it.
+            let fills = |c: &str| c.lines().filter(|l| l.trim_end().ends_with('f')).count();
+            assert_eq!(fills(&content), fills(&bare), "{content}");
+        }
+    }
+
+    /// A copy, with a shadow of its own, of a blended layer is drawn apart
+    /// for the shadow, so its blend meets nothing: over that shadow it was
+    /// black.
+    #[test]
+    fn a_copy_of_a_blend_with_a_shadow_of_its_own_is_a_group() {
+        let mut doc = Document::new(120, 80, chitrakar_color::ColorMode::Rgb);
+        let rect = VectorShape::Rect {
+            width: 30.0,
+            height: 20.0,
+            radius: 0.0,
+        };
+        let mut of = shape("of", rect, Some(RED));
+        of.blend = BlendMode::Multiply;
+        let of = add(&mut doc, of, [10.0, 10.0]);
+        let mut copy = shape(
+            "copy",
+            VectorShape::Rect {
+                width: 1.0,
+                height: 1.0,
+                radius: 0.0,
+            },
+            None,
+        );
+        copy.kind = NodeKind::Instance {
+            of,
+            replaces: Default::default(),
+        };
+        copy.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 4.0,
+            dy: 4.0,
+            blur: 0.0,
+            color: RED,
+            opacity: 1.0,
+            spread: 0.0,
+        }];
+        let plain = {
+            let mut bare = copy.clone();
+            bare.effects.clear();
+            let mut doc = doc.clone();
+            add(&mut doc, bare, [60.0, 40.0]);
+            String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).into_owned()
+        };
+        add(&mut doc, copy, [60.0, 40.0]);
+        let pdf = String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).into_owned();
+        assert!(!plain.contains("/S /Transparency"), "meets the page");
+        assert!(pdf.contains("/S /Transparency"), "a group of its own");
+        // And in an SVG its wrapper takes no blend.
+        let svg = crate::svg::export_svg(&doc).unwrap();
+        let wrapper = svg
+            .lines()
+            .find(|l| l.contains("filter=\"url("))
+            .expect("the shadow's group");
+        assert!(!wrapper.contains("mix-blend-mode"), "{wrapper}");
+    }
+
+    /// An inside border at least twice as wide as the corners are round is
+    /// cut to the shape: moved in, its square corners stood past them.
+    #[test]
+    fn an_inside_border_round_a_tight_corner_is_cut_to_it() {
+        let written = |radius: f32| {
+            let mut doc = Document::new(120, 90, chitrakar_color::ColorMode::Rgb);
+            let mut card = shape(
+                "card",
+                VectorShape::Rect {
+                    width: 100.0,
+                    height: 70.0,
+                    radius,
+                },
+                Some(RED),
+            );
+            if let NodeKind::Vector { stroke, .. } = &mut card.kind {
+                *stroke = serde_json::from_str(
+                    r#"{"color":{"Srgb":{"r":0.0,"g":0.0,"b":1.0,"a":1.0}},"width":16.0,"align":"Inside"}"#,
+                )
+                .unwrap();
+            }
+            add(&mut doc, card, [10.0, 10.0]);
+            content_of(&export_pdf_document(&doc).unwrap())
+        };
+        assert!(written(8.0).contains("W n\n1 0 0 1 8 8 cm"));
+        assert!(!written(9.0).contains("W n\n1 0 0 1 8 8 cm"));
+        assert!(!written(0.0).contains("W n\n1 0 0 1 8 8 cm"));
     }
 
     #[test]

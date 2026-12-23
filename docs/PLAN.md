@@ -235,6 +235,17 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-third: a JPEG written a scan to a colour opening
+     as green stripes with nothing said; picked layers exported half a pixel
+     off, a photograph soft; a region at half size see-through along its
+     last row; the Fill well going from under its picker in a document of
+     inks, the colour picked never written down; a short reflected gradient
+     coming back from a PDF as one flat colour, and a thick inside border
+     squaring off round corners there; a shoot developed in one go thrown
+     away when the disk was full; the develop window's 1:1 square showing
+     another part of the photograph than the one clicked; every drag on a
+     retouched photograph slow; a mask's corner lost by softening it after a
+     crop; a file that saved and would not open again.
      The hundred-and-twenty-second: fingers going dead until a reload, after
      a press the system took back or a pen lifted off the page; a thumb on
      another row moving the wrong layer; a pen's hover drawn into a
@@ -13565,6 +13576,55 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-third audit (December 2026).** Its check of
+  round 122: a repaint is given the room its own box reads (`read_for`) and
+  is made of what the change shows in (`touched_by`), layer by layer, where
+  the whole document's reach went round every one, and two hundred healing
+  dabs made each drag a tenth of a second; how far a clone reads is the
+  length of its way across, not the longer side of it, and no further than
+  the box it all came from; a mask's outline is known for carried past the
+  page by the short steps out to it (`carried_back`), and by the softness
+  as the page measures it, not as a scaled group does; masks inside masks
+  past six deep are taken as a picture (`mask_to_add_to`), a file two dozen
+  deep saving and not opening; a feathered mask is counted in the room to
+  draw (`drawing_room`); a PDF's blended badge takes only what it lies over
+  into a picture, where that is solid or bare (`patchable`); a copy with
+  effects of its own is drawn apart and laid plainly in PDF and SVG as on
+  the page; a pen or mouse hovers as ever while a finger rests off the
+  page (`canvasDown`); a centred or right-set block with a word longer than
+  its wrap is typed over where it stands. Limits: a browser's PDF loses its
+  soft masks where the group leaves out its type or is written elsewhere,
+  or a form field's border is coloured in the same file; a Multiply layer
+  in a faded frame is isolated in SVG; a masked Multiply layer gains two
+  groups each trip through SVG; a bold block in Serif or Mono wraps
+  otherwise in the typing box; Merge of several shadowed layers past sixty
+  megapixels may be refused.
+  Its editing pass, colour, fills, strokes and styles: the panel's Fill
+  well stays while its picker is open on it (`wellFor`); a PDF's repeated
+  gradient is said a period at a time and any ramp a stop at a time, since
+  a reader looks for where a colour bends at a few places in each piece
+  (`pieces` in `gradient_fill`); a band moved in past a round corner is cut
+  to the shape there as in an SVG. Limits: the panel's Text colour, with
+  several blocks picked, is the first one's; a smooth bend tighter than its
+  line is wide is joined at the steps it is drawn in, so a mitred one has a
+  spike the SVG does not; a flat ellipse with a thick border bulges a few
+  pixels past its edge in SVG and PDF; a swatch pressed with a frame picked
+  does not colour its ground.
+  Its files pass, pictures in and out: a baseline JPEG whose colours come in
+  scans of their own is read by `jpeg-decoder` (`jpeg_in_scans`), the
+  decoder for the rest walking such scans by the wrong rows; what is picked
+  goes out on whole pixels (`onPage`), as a region does; a region's cover
+  is stretched as its picture is. Limits: an RGB profile with a
+  colorimetric table and no perceptual one is passed over; a PNG with
+  everything but its end marker is refused.
+  Its interface pass, the develop window and a shoot at a time: what was
+  developed waits for another press when writing fails or a share came too
+  late, and is asked about before it is let go of; the 1:1 square goes
+  through the lens's straightening to where the point clicked came from,
+  with its fringes moved as they are there (`develop_square`); a preset
+  already in use is no step whatever order its settings are kept in.
+  Limits: Pick grey pressed beside the picture ends the picking unsaid; a
+  number undone within the same tick as it was typed can keep its text.
   **A hundred-and-twenty-second audit (December 2026).** Its check of
   round 121: room to draw was asked for as an export's, with a surface and
   a copy more than Trim, the wand and Merge use (`drawing_room`); a mask

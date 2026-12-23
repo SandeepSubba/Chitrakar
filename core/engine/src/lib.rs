@@ -1609,14 +1609,11 @@ impl Session {
             // render_cached additionally computes a padded margin so the
             // reported region's own values are correct.
             let mut bounds = pre.union(post);
-            let reach = if self.reaches {
-                chitrakar_render::filter_reach(&self.doc) as f32
-            } else {
-                0.0
-            };
-            if reach > 0.0 {
+            if self.reaches {
                 if let Bounds::Rect(x0, y0, x1, y1) = bounds {
-                    bounds = Bounds::Rect(x0 - reach, y0 - reach, x1 + reach, y1 + reach);
+                    let [x0, y0, x1, y1] =
+                        chitrakar_render::touched_by(&self.doc, [x0, y0, x1, y1]);
+                    bounds = Bounds::Rect(x0, y0, x1, y1);
                 }
             }
             self.mark_dirty(bounds);
@@ -3259,7 +3256,12 @@ impl Session {
             )));
         }
         if (w as usize) * (h as usize) >= 16_000_000
-            && !Self::drawing_room(w, h, Self::surfaces_down(&scratch, gathered, 1))
+            && !Self::drawing_room(
+                w,
+                h,
+                Self::surfaces_down(&scratch, gathered, 1),
+                Self::softens(&scratch, gathered, 0),
+            )
         {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory left to merge into a picture of {w} × {h}; merge fewer layers at once, or make the page smaller"
@@ -10306,32 +10308,62 @@ impl Session {
                     return ring;
                 }
                 let n = ring.len();
-                // Only an edge at least that far out was carried there.
-                let home = |p: [f32; 2], side: u8| {
-                    let back = shifted(p, side, -out);
-                    let far = match side {
-                        1 => back[0] <= PAST,
-                        2 => back[1] <= PAST,
-                        4 => back[0] >= w - PAST,
-                        8 => back[1] >= h - PAST,
-                        _ => false,
-                    };
-                    if far {
-                        back
-                    } else {
-                        p
+                let near =
+                    |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) <= 2.0 * PAST;
+                // The side each edge was carried past, from `ring[i]` on:
+                // one at least that far out, and joined at each end by the
+                // short step out there from where it was, or to another
+                // carried so. By how far out it lay alone, the step itself
+                // was taken for an edge carried past the next side, and a
+                // corner of the outline went with it.
+                let mut side: Vec<u8> = (0..n)
+                    .map(|i| {
+                        let (p, q) = (ring[i], ring[(i + 1) % n]);
+                        let s = side_along(p, q, w, h);
+                        let back = shifted(p, s, -out);
+                        let far = match s {
+                            1 => back[0] <= PAST,
+                            2 => back[1] <= PAST,
+                            4 => back[0] >= w - PAST,
+                            8 => back[1] >= h - PAST,
+                            _ => false,
+                        };
+                        if far {
+                            s
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                loop {
+                    let was = side.clone();
+                    for i in 0..n {
+                        if was[i] == 0 {
+                            continue;
+                        }
+                        let (last, next) = ((i + n - 1) % n, (i + 1) % n);
+                        let joined = |at: [f32; 2], beyond: [f32; 2], other: u8| {
+                            near(shifted(at, was[i], -out), beyond)
+                                || (other != 0 && other != was[i])
+                        };
+                        if !joined(ring[i], ring[last], was[last])
+                            || !joined(ring[next], ring[(i + 2) % n], was[next])
+                        {
+                            side[i] = 0;
+                        }
                     }
-                };
+                    if side == was {
+                        break;
+                    }
+                }
                 (0..n)
                     .map(|i| {
-                        let p = ring[i];
-                        let before = side_along(ring[(i + n - 1) % n], p, w, h);
-                        let after = side_along(p, ring[(i + 1) % n], w, h);
-                        let mut to = home(p, before);
+                        let (before, after) = (side[(i + n - 1) % n], side[i]);
+                        let mut to = shifted(ring[i], before, -out);
                         if after != before {
-                            to = home(to, after);
+                            to = shifted(to, after, -out);
                         }
-                        moved |= to != p;
+                        moved |= before != 0 || after != 0;
                         to
                     })
                     .collect()
@@ -10919,8 +10951,9 @@ impl Session {
                 self.doc.node(id)?.name
             )));
         }
-        let mask =
-            self.selection_mask_of(id, if hide { Holding::Hide } else { Holding::Show }, picked)?;
+        let how = if hide { Holding::Hide } else { Holding::Show };
+        let existing = self.mask_to_add_to(id)?;
+        let mask = self.selection_mask_of(id, how, picked, existing)?;
         self.apply_labeled(
             Command::SetMask {
                 id,
@@ -10955,7 +10988,7 @@ impl Session {
         let Some(mut mask) = began.unwrap_or_else(|| self.doc.node(id).ok()?.mask.clone()) else {
             return Ok(None);
         };
-        let was = mask.feather;
+        let old = mask.clone();
         mask.feather = if feather.is_finite() {
             feather.max(0.0)
         } else {
@@ -10965,6 +10998,8 @@ impl Session {
         let Some(out) = Self::carried_out(&mask, space) else {
             return Ok(Some(mask));
         };
+        // The softness it had, as the page measures it.
+        let was = Self::carried_out(&old, space).map_or(0.0, |m| m.feather);
         let back = self.carried_back(&out, was);
         let past = self.carried_past(&back);
         // As it was wherever nothing had to be carried.
@@ -11027,7 +11062,8 @@ impl Session {
             )));
         }
         let picked = self.picked_whole(id, true)?;
-        let mask = self.selection_mask_of(id, Holding::Inside, picked)?;
+        let existing = self.mask_to_add_to(id)?;
+        let mask = self.selection_mask_of(id, Holding::Inside, picked, existing)?;
         let mut root = self.clip_of(id)?;
         root.node.mask = Some(mask);
         self.to_clipboard_as(vec![root], true);
@@ -11290,6 +11326,45 @@ impl Session {
         Ok(within)
     }
 
+    /// The mask a layer has, for a region to be added to or taken from:
+    /// as it is, unless masks lie inside its strokes' own regions many
+    /// deep — a region hidden and the whole softened, over and over, puts
+    /// the last mask inside the next each time, and past two dozen the
+    /// file saved would not open again. Then as the picture of what it
+    /// covers, the part of it off the page showing or not as it did.
+    fn mask_to_add_to(&mut self, id: NodeId) -> Result<Option<chitrakar_doc::Mask>, EngineError> {
+        const DEEPEST: usize = 6;
+        fn deep(mask: &chitrakar_doc::Mask) -> usize {
+            let chitrakar_doc::MaskKind::Painted { strokes } = &mask.kind else {
+                return 0;
+            };
+            strokes
+                .iter()
+                .filter_map(|s| s.clip.as_deref())
+                .map(|c| 1 + deep(c))
+                .max()
+                .unwrap_or(0)
+        }
+        let Some(mask) = self.doc.node(id)?.mask.clone() else {
+            return Ok(None);
+        };
+        if deep(&mask) < DEEPEST {
+            return Ok(Some(mask));
+        }
+        let space = chitrakar_render::ancestor_space(&self.doc, id);
+        // A brushed mask shows whatever was not rubbed out.
+        let shows = !mask.invert;
+        let Some(mut out) = Self::carried_out(&mask, space) else {
+            return Ok(Some(mask));
+        };
+        out.invert = shows;
+        let Some(mut flat) = self.region_as_picture(&out) else {
+            return Ok(Some(mask));
+        };
+        flat.invert = shows;
+        Ok(Some(Self::carried_into(&flat, space).unwrap_or(mask)))
+    }
+
     /// The mask a layer would wear for a region of the page, held the way
     /// `how` says, without giving it.
     fn selection_mask_of(
@@ -11297,10 +11372,10 @@ impl Session {
         id: NodeId,
         how: Holding,
         selection: chitrakar_doc::Mask,
+        existing: Option<chitrakar_doc::Mask>,
     ) -> Result<chitrakar_doc::Mask, EngineError> {
         let mut selection = self.past_the_page(&selection);
         let parent = chitrakar_render::ancestor_space(&self.doc, id);
-        let existing = self.doc.node(id)?.mask.clone();
         // A mask brushed by hand keeps every stroke it has, and the region
         // is rubbed out of it as one more: a stroke over the whole page,
         // confined to the region (or, keeping only what is inside, to
@@ -13000,11 +13075,19 @@ impl Session {
         // with the surface the region's own box, a fade running off the
         // page came out more opaque than the canvas draws it.
         let room = ((region.feather.max(0.0) * scale * 3.0).ceil() as u32 + 4).min(4096);
+        // As the picture was: filling its whole pixels, where the box's
+        // side at the scale ends part of the way into one. Taken at the
+        // scale alone, the region stopped short of the last column and
+        // row, and a photograph's were see-through.
+        let (kx, ky) = (
+            w as f32 / (clip.x1 - clip.x0) as f32,
+            h as f32 / (clip.y1 - clip.y0) as f32,
+        );
         let seen = Transform {
-            a: scale,
-            d: scale,
-            e: -bx * scale + room as f32,
-            f: -by * scale + room as f32,
+            a: kx,
+            d: ky,
+            e: -bx * kx + room as f32,
+            f: -by * ky + room as f32,
             ..Default::default()
         };
         let cover = chitrakar_render::mask_plane_over(
@@ -14536,7 +14619,19 @@ impl Session {
                 // the exact region — the padding ring, whose values clamp
                 // against stale surroundings, is discarded. The reach is a
                 // document-space figure, so it scales with the view too.
-                let pad = (chitrakar_render::filter_reach(&self.doc) as f32 * scale).ceil() as u32;
+                // What of the page the region's own box reads, no more:
+                // most repaints are nowhere near what reaches furthest.
+                let pad = if self.reaches {
+                    let on = [
+                        (clip.x0 as f32 - view.e) / scale,
+                        (clip.y0 as f32 - view.f) / scale,
+                        (clip.x1 as f32 - view.e) / scale,
+                        (clip.y1 as f32 - view.f) / scale,
+                    ];
+                    (chitrakar_render::reach_past_box(&self.doc, on) as f32 * scale).ceil() as u32
+                } else {
+                    0
+                };
                 // And what lies past the window's own edge has to be drawn
                 // too, as far as anything inside the window could read it:
                 // a filter's reach, and twice the furthest any effect is
@@ -14860,7 +14955,12 @@ impl Session {
         let (w, h) = (self.doc.meta.width, self.doc.meta.height);
         // Nothing a small page stacks comes near it.
         if (w as usize) * (h as usize) < 16_000_000
-            || Self::drawing_room(w, h, self.surfaces_deep())
+            || Self::drawing_room(
+                w,
+                h,
+                self.surfaces_deep(),
+                Self::softens(&self.doc, self.doc.root(), 0),
+            )
         {
             return Ok(());
         }
@@ -15600,13 +15700,27 @@ impl Session {
     /// for as an export's, with a second surface and a cut-out copy that
     /// these never make, a page of two plain layers they had always
     /// managed in half the memory was refused.
-    fn drawing_room(w: u32, h: u32, deep: usize) -> bool {
+    /// And with a feathered mask anywhere (`soft`), its coverage and what
+    /// that is softened through, twelve more: a blur behind one was let
+    /// through at ninety megapixels and stopped the engine.
+    fn drawing_room(w: u32, h: u32, deep: usize, soft: bool) -> bool {
         let out = w as usize * h as usize;
         Self::can_have(
             out.saturating_mul(16)
                 .saturating_mul(1 + deep)
-                .saturating_add(out * 6),
+                .saturating_add(out.saturating_mul(if soft { 18 } else { 6 })),
         )
+    }
+
+    /// Whether `id` or anything in it wears a feathered mask.
+    fn softens(doc: &Document, id: NodeId, depth: usize) -> bool {
+        let Ok(node) = doc.node(id) else { return false };
+        depth <= 256
+            && (node.mask.as_ref().is_some_and(|m| m.feather > 0.0)
+                || matches!(&node.kind, NodeKind::Instance { of, .. } if Self::softens(doc, *of, depth + 1))
+                || doc
+                    .children_of(id)
+                    .is_ok_and(|kids| kids.iter().any(|k| Self::softens(doc, *k, depth + 1))))
     }
 
     /// Whether `bytes` more of memory can be had now. Asked for and let
@@ -33592,6 +33706,27 @@ mod tests {
         }
     }
 
+    /// A region written at a scale that ends part of the way into a pixel
+    /// is whole to its last column and row, as the page's own picture is.
+    #[test]
+    fn a_region_at_half_size_is_whole_to_its_edge() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        add_rect(&mut s, "photo", 400.0, 300.0);
+        marquee(&mut s, 20.0, 30.0, 301.0, 201.0, "replace");
+        for scale in [0.5, 0.781, 1.0, 1.5] {
+            let png = s.selection_png(scale).unwrap();
+            let read = chitrakar_codecs::decode(&png).unwrap();
+            let clear = read.rgba8.as_chunks::<4>().0.iter().filter(|p| p[3] < 255);
+            assert_eq!(
+                clear.count(),
+                0,
+                "at {scale}: {}x{}",
+                read.width,
+                read.height
+            );
+        }
+    }
+
     /// Combined down to what the lower shape's mask hides, the shapes are
     /// refused as nothing rather than taken for a layer that draws none.
     #[test]
@@ -33741,6 +33876,114 @@ mod tests {
                 assert_eq!(off, 0, "mask {n}, held {held}");
             }
         }
+    }
+
+    /// A mask hanging off a cropped page is softened a step at a time as it
+    /// is at once: the short steps out past one side were taken for edges
+    /// carried past the next, and a corner of the outline went with them.
+    #[test]
+    fn a_cropped_mask_is_softened_the_same_by_steps_as_at_once() {
+        let made = || {
+            let mut s = Session::new(300, 220, ColorMode::Rgb);
+            let id = add_rect(&mut s, "photo", 300.0, 220.0);
+            let lasso = VectorShape::Path {
+                points: vec![[20.0, 30.0], [20.0, 190.0], [260.0, 215.0]],
+                closed: true,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            };
+            s.pick_region(lasso, Transform::default(), "replace")
+                .unwrap();
+            s.mask_from_selection(id, false).unwrap();
+            s.resize_canvas(120, 120, -40.0, -40.0).unwrap();
+            (s, id)
+        };
+        let soften = |s: &mut Session, id: NodeId, feather: f32| {
+            let mask = s.mask_feathered(id, feather).unwrap().map(Box::new);
+            s.apply(Command::SetMask { id, mask }).unwrap();
+        };
+        let ((mut by_steps, a), (mut at_once, b)) = (made(), made());
+        for feather in [5.0, 10.0, 5.0, 2.0, 12.0] {
+            soften(&mut by_steps, a, feather);
+        }
+        soften(&mut at_once, b, 12.0);
+        for (i, (p, q)) in alphas(&by_steps).iter().zip(alphas(&at_once)).enumerate() {
+            assert!((p - q).abs() < 0.01, "pixel {i}: {p} and {q}");
+        }
+    }
+
+    /// In a group drawn at another size the mask comes home as well.
+    #[test]
+    fn a_mask_in_a_scaled_group_comes_home_from_softening() {
+        for size in [0.5f32, 2.0] {
+            let mut s = Session::new(200, 150, ColorMode::Rgb);
+            let photo = add_rect(&mut s, "photo", 900.0, 900.0);
+            let group = s.group_nodes(&[photo], "g").unwrap();
+            s.apply(Command::SetTransform {
+                id: group,
+                transform: Transform {
+                    a: size,
+                    d: size,
+                    e: -100.0,
+                    f: -100.0,
+                    ..Transform::default()
+                },
+            })
+            .unwrap();
+            marquee(&mut s, 0.0, 0.0, 200.0, 60.0, "replace");
+            s.mask_from_selection(photo, false).unwrap();
+            // As an outline of points, which is what is carried.
+            marquee(&mut s, 0.0, 0.0, 80.0, 80.0, "replace");
+            s.mask_from_selection(photo, true).unwrap();
+            let seen = |s: &mut Session| {
+                s.resize_canvas(500, 400, 150.0, 100.0).unwrap();
+                let wide = alphas(s);
+                s.undo().unwrap();
+                wide
+            };
+            let before = seen(&mut s);
+            for feather in [8.0, 0.0] {
+                let mask = s.mask_feathered(photo, feather).unwrap().map(Box::new);
+                s.apply(Command::SetMask { id: photo, mask }).unwrap();
+            }
+            let after = seen(&mut s);
+            let off = before
+                .iter()
+                .zip(&after)
+                .filter(|(a, b)| (**a - **b).abs() > 0.02)
+                .count();
+            assert_eq!(off, 0, "at {size}");
+        }
+    }
+
+    /// A region hidden and the mask softened, over and over, saves a file
+    /// that opens, with every region hidden still.
+    #[test]
+    fn a_mask_hidden_and_softened_many_times_opens_again() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let photo = add_rect(&mut s, "photo", 400.0, 300.0);
+        for i in 0..32 {
+            let (x, y) = (10.0 + i as f32 * 11.0, 20.0 + ((i * 37) % 200) as f32);
+            marquee(&mut s, x, y, 30.0, 30.0, "replace");
+            s.mask_from_selection(photo, true).unwrap();
+            let soft = 1.0 + (i % 3) as f32;
+            let mask = s.mask_feathered(photo, soft).unwrap().map(Box::new);
+            s.apply(Command::SetMask { id: photo, mask }).unwrap();
+        }
+        let mut again = Session::load(&s.save().unwrap()).unwrap();
+        let a = alphas(&again);
+        // (The first of them softened with all the rest since, two dozen
+        // times over, so only part hidden.)
+        for i in 0..32usize {
+            let (x, y) = (25 + i * 11, 35 + (i * 37) % 200);
+            let most = if i < 24 { 0.6 } else { 0.05 };
+            assert!(a[y * 400 + x] < most, "region {i}: {}", a[y * 400 + x]);
+        }
+        assert!(a[290 * 400 + 200] > 0.95);
+        // And what lies off the page shows as it did.
+        again.resize_canvas(420, 300, 20.0, 0.0).unwrap();
+        assert!(alphas(&again)[150 * 420 + 10] < 0.05, "no photograph there");
     }
 
     /// Boxes snapped to the page's corner and past it, put together and

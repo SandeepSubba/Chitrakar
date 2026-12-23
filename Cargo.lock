@@ -260,6 +260,7 @@ dependencies = [
  "flate2",
  "image",
  "image-webp",
+ "jpeg-decoder",
  "rayon",
  "resvg",
  "roxmltree",

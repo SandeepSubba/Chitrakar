@@ -5615,9 +5615,20 @@ export function App() {
 
   /** The pointers pressed on the page now, by id. */
   const pointersDown = useRef(new Set<number>());
+  /** Those of them pressed on the canvas itself: a finger holding the
+   * screen's Shift, or resting on the panel, is not at work there. */
+  const canvasDown = useRef(new Set<number>());
   useEffect(() => {
-    const down = (e: PointerEvent) => pointersDown.current.add(e.pointerId);
-    const up = (e: PointerEvent) => pointersDown.current.delete(e.pointerId);
+    const down = (e: PointerEvent) => {
+      pointersDown.current.add(e.pointerId);
+      const on = e.target;
+      if (on instanceof Element && on.closest(".canvas-host") && !on.closest(".tool-options, .crop-commit-float, .held-keys"))
+        canvasDown.current.add(e.pointerId);
+    };
+    const up = (e: PointerEvent) => {
+      pointersDown.current.delete(e.pointerId);
+      canvasDown.current.delete(e.pointerId);
+    };
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
@@ -7132,16 +7143,19 @@ export function App() {
   /** A box cut to the page, as a region's export box is: what is drawn
    * of a layer stops at the page's edge, and a picked layer hanging off
    * it was written the size of the whole layer with the rest empty
-   * (white, in a JPEG). Nothing when nothing of it is on the page. */
+   * (white, in a JPEG). Out to whole pixels, too, as a region's is: a
+   * shadow half a pixel wide of one had every pixel of the picture drawn
+   * between two of the page's, and a photograph went out soft. Nothing
+   * when nothing of it is on the page. */
   const onPage = (
     box: [number, number, number, number] | null,
   ): [number, number, number, number] | null => {
     if (!box || !session) return null;
     const cut: [number, number, number, number] = [
-      Math.max(0, box[0]),
-      Math.max(0, box[1]),
-      Math.min(session.width, box[2]),
-      Math.min(session.height, box[3]),
+      Math.max(0, Math.floor(box[0] + 1e-3)),
+      Math.max(0, Math.floor(box[1] + 1e-3)),
+      Math.min(session.width, Math.ceil(box[2] - 1e-3)),
+      Math.min(session.height, Math.ceil(box[3] - 1e-3)),
     ];
     return cut[2] > cut[0] && cut[3] > cut[1] ? cut : null;
   };
@@ -9622,9 +9636,9 @@ export function App() {
     if (ignoredRef.current.has(e.pointerId)) return;
     if (pinchRef.current) return; // two fingers are the view's, not a tool's
     // Nor is a pen or a mouse passing over with nothing pressed, while
-    // something else is: a pen hovering by the finger that was drawing
-    // put its own way across into the stroke.
-    if (pointersDown.current.size > 0 && !pointersDown.current.has(e.pointerId)) return;
+    // something else is pressed on the page: a pen hovering by the finger
+    // that was drawing put its own way across into the stroke.
+    if (canvasDown.current.size > 0 && !canvasDown.current.has(e.pointerId)) return;
     // A held press goes to the tool once the finger has moved off it.
     const held = heldPress.current;
     if (held && held.e.pointerId === e.pointerId) {
@@ -21249,16 +21263,29 @@ export function App() {
               // word late in it, and the caret stood a word out.)
               // It lies on the side the lines grow toward, so the box is
               // moved back by it.
+              // A word longer than the wrap runs past it, and what is
+              // centred or set right is then set to that word's width on
+              // the page: the box is as wide, where it still breaks the
+              // lines the same, and else is typed in as what it is, over
+              // the panel's colour.
+              const across = selLocal[2] - selLocal[0];
+              const wide =
+                spec.width > 0 && across > spec.width + 0.5 && (spec.align === "Center" || spec.align === "Right")
+                  ? across
+                  : spec.width;
+              let breaksElsewhere = false;
               const extra = (() => {
                 if (!(spec.width > 0)) return 0;
                 const [least, most] = session.wrap_room(selected);
                 if (most === undefined) return 0;
                 const room = Math.min(0.5 + spec.width * 0.002, (most - least) / 2);
-                return Math.min(most - room, Math.max(least + room, spec.width)) - spec.width;
+                breaksElsewhere = wide > most;
+                return Math.min(most - room, Math.max(least + room, wide)) - wide;
               })();
               const before =
                 padBefore + (spec.align === "Right" ? extra : spec.align === "Center" ? extra / 2 : 0);
               const mirrored =
+                !breaksElsewhere &&
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
@@ -21285,14 +21312,14 @@ export function App() {
                     // by the padding before it, in the block's own space.
                     transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * before) * z}, ${view.y + (t.f - t.b * before) * z})`,
                     width:
-                      spec.width > 0 ? spec.width + extra : Math.max(0, selLocal[2] - selLocal[0]),
+                      spec.width > 0 ? wide + extra : Math.max(0, selLocal[2] - selLocal[0]),
                     paddingLeft: padBefore,
                     // And room for a word longer than the wrap, which
                     // runs past it on the page.
                     paddingRight:
                       spec.size -
                       padBefore +
-                      (spec.width > 0 ? Math.max(0, selLocal[2] - selLocal[0] - spec.width) : 0),
+                      (spec.width > 0 ? Math.max(0, across - wide) : 0),
                     height: selLocal[3] - selLocal[1] + spec.size,
                     fontFamily: `"${spec.font || "DejaVu Sans"}", sans-serif`,
                     // The document's size is the ascent-to-descent height;
@@ -24225,7 +24252,7 @@ function RawDevelopDialog({
     if (s === recorded.current) return;
     if (stepping.current) {
       stepping.current = false;
-    } else if (JSON.stringify(s) === JSON.stringify(recorded.current)) {
+    } else if (samePreset({ name: "", settings: s }, recorded.current)) {
       // The same settings again — Reset at the defaults, a preset
       // already in use — are no step: each was one, lit Undo, and undid
       // nothing.
@@ -24384,7 +24411,7 @@ function RawDevelopDialog({
         : lightOf(s);
   /** Whether anything has been changed since the window opened: a click
    * beside the window then is not taken as leaving it. */
-  const changed = JSON.stringify(s) !== JSON.stringify(initial);
+  const changed = !samePreset({ name: "", settings: s }, initial);
   const pickingRef = useRef(false);
   pickingRef.current = picking;
   const changedRef = useRef(changed);
@@ -27427,6 +27454,10 @@ function KindProps({
   const [range, setRange] = useState(1);
   // And which channel comes out, in a channel mixer.
   const [output, setOutput] = useState(0);
+  // The layer whose Fill well has its picker open.
+  const [wellFor, setWellFor] = useState<NodeId | null>(null);
+  const wellInHand = wellFor !== null && wellFor === layer;
+  const setWellInHand = (on: boolean) => setWellFor(on ? (layer ?? null) : null);
   if (typeof kind !== "object") return null;
 
   const slider = (
@@ -28865,14 +28896,23 @@ function KindProps({
             aria-label="Fill enabled"
           />
           Fill
-          {!grad && v.fill && !("Cmyk" in v.fill) && (
+          {/* Kept while its picker is open on it: in a document of inks
+              the first colour picked is ink, and the well went from under
+              the picker with it — the colours after went nowhere, and
+              what was picked was never written down. */}
+          {!grad && v.fill && (!("Cmyk" in v.fill) || wellInHand) && (
             <input
               type="color"
               value={colorToHex(v.fill)}
-              onChange={(e) =>
-                onEdit(patch({ fill: alphaKept(authored(e.target.value), v.fill) }), true)
-              }
-              onBlur={onGestureEnd}
+              onFocus={() => setWellInHand(true)}
+              onChange={(e) => {
+                setWellInHand(true);
+                onEdit(patch({ fill: alphaKept(authored(e.target.value), v.fill) }), true);
+              }}
+              onBlur={() => {
+                setWellInHand(false);
+                onGestureEnd();
+              }}
               aria-label="Fill color"
             />
           )}

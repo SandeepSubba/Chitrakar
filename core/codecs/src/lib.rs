@@ -234,6 +234,17 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         None => image::ImageDecoder::orientation(&mut decoder).ok(),
     }
     .unwrap_or(image::metadata::Orientation::NoTransforms);
+    if let Some(read) = jpeg_in_scans(bytes) {
+        let rgba8 = in_scans_as_srgb(&read, icc.as_deref());
+        return Ok(upright(
+            SourceImage {
+                width: read.width,
+                height: read.height,
+                rgba8,
+            },
+            orientation,
+        ));
+    }
     let (width, height, mut rgba8) = match eight_bit(decoder)? {
         Ok(done) => done,
         Err(decoder) => {
@@ -267,6 +278,115 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         },
         orientation,
     ))
+}
+
+/// A JPEG read a scan at a time: its size, and its pixels as RGB or, with
+/// `inks`, as CMYK, no ink 0 and full ink 255.
+struct InScans {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    inks: bool,
+}
+
+/// Whether a JPEG is a baseline one whose components do not all come in
+/// its first scan (`jpegtran -scans`, some cameras' and phones' hardware).
+fn comes_in_scans(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    let (mut at, mut components) = (2usize, 0u8);
+    while let Some([0xff, marker]) = bytes.get(at..at + 2) {
+        // Fill bytes, and markers that stand alone.
+        if matches!(marker, 0xff) {
+            at += 1;
+            continue;
+        }
+        if matches!(marker, 0x01 | 0xd0..=0xd7) {
+            at += 2;
+            continue;
+        }
+        let Some([a, b]) = bytes.get(at + 2..at + 4) else {
+            return false;
+        };
+        let long = usize::from(u16::from_be_bytes([*a, *b]));
+        match marker {
+            0xc0 | 0xc1 => components = bytes.get(at + 9).copied().unwrap_or(0),
+            // Progressive and the rest are read as they are.
+            0xc2 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return false,
+            0xda => {
+                let here = bytes.get(at + 4).copied().unwrap_or(0);
+                return here > 0 && here < components;
+            }
+            0xd9 => return false,
+            _ => {}
+        }
+        at += 2 + long.max(2);
+    }
+    false
+}
+
+/// A baseline JPEG written a scan to a component, or `None` for any other
+/// and for one that cannot be read whole: the decoder all the others go
+/// through walks each scan by the rows of the picture's own blocks, which
+/// a scan of one component has twice as many of where the rest are
+/// halved, and the picture came in as green stripes with nothing said.
+fn jpeg_in_scans(bytes: &[u8]) -> Option<InScans> {
+    if !comes_in_scans(bytes) {
+        return None;
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(bytes);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    fits(width, height).ok()?;
+    let inks = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => false,
+        jpeg_decoder::PixelFormat::CMYK32 => true,
+        _ => return None,
+    };
+    let pixels = decoder.decode().ok()?;
+    let each = if inks { 4 } else { 3 };
+    (pixels.len() == width as usize * height as usize * each).then_some(InScans {
+        width,
+        height,
+        pixels,
+        inks,
+    })
+}
+
+/// Its pixels as 8-bit sRGB RGBA, through the profile the file carries
+/// where it is one for what the file holds.
+fn in_scans_as_srgb(read: &InScans, icc: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(read.width as usize * read.height as usize * 4);
+    if !read.inks {
+        for p in read.pixels.as_chunks::<3>().0 {
+            out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        if let Some(icc) = icc {
+            // Best effort, as for every other picture.
+            chitrakar_color::cms::normalize_rgba8_to_srgb(icc, &mut out);
+        }
+        return out;
+    }
+    let cms = icc.and_then(|icc| chitrakar_color::cms::CmykCms::new(icc).ok());
+    let srgb = |v: f32| (chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+    for p in read.pixels.as_chunks::<4>().0 {
+        let [c, m, y, k] = p.map(|v| f32::from(v) / 255.0);
+        out.extend_from_slice(&match &cms {
+            Some(cms) => {
+                let w = cms.to_working(c, m, y, k, 1.0);
+                [srgb(w.r), srgb(w.g), srgb(w.b), 255]
+            }
+            // The plain way, as browsers show inks with no profile.
+            None => {
+                let [r, g, b] =
+                    [c, m, y].map(|ink| ((1.0 - ink) * (1.0 - k) * 255.0).round() as u8);
+                [r, g, b, 255]
+            }
+        });
+    }
+    out
 }
 
 /// A CMYK JPEG's pixels through its own profile, as 8-bit sRGB RGBA in
@@ -771,6 +891,121 @@ mod tests {
             fits(12_000, 12_000).is_ok(),
             "and a big photograph still fits"
         );
+    }
+
+    /// A baseline JPEG of flat 8 by 8 blocks, 32 pixels square, its colour
+    /// halved each way, written a scan to a component: `luma` by rows of
+    /// four blocks, `blue` and `red` of two.
+    fn jpeg_in_three_scans(
+        luma: [i32; 16],
+        blue: [i32; 4],
+        red: [i32; 4],
+        restart: u16,
+    ) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        let seg = |out: &mut Vec<u8>, marker: u8, body: &[u8]| {
+            out.extend([0xff, marker]);
+            out.extend((body.len() as u16 + 2).to_be_bytes());
+            out.extend(body);
+        };
+        // Every step 8, so a block's one number is its level.
+        let mut table = vec![0u8];
+        table.extend([8u8; 64]);
+        seg(&mut out, 0xdb, &table);
+        seg(
+            &mut out,
+            0xc0,
+            &[8, 0, 32, 0, 32, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0],
+        );
+        // Twelve sizes, each four bits long; and nothing after them.
+        let mut dc = vec![0u8, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        dc.extend(0u8..12);
+        seg(&mut out, 0xc4, &dc);
+        seg(
+            &mut out,
+            0xc4,
+            &[0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        if restart > 0 {
+            seg(&mut out, 0xdd, &restart.to_be_bytes());
+        }
+        for (c, blocks) in [(1u8, &luma[..]), (2, &blue[..]), (3, &red[..])] {
+            seg(&mut out, 0xda, &[1, c, 0, 0, 63, 0]);
+            let (mut bits, mut before) = (String::new(), 0);
+            let flush = |bits: &mut String, out: &mut Vec<u8>| {
+                while !bits.len().is_multiple_of(8) {
+                    bits.push('1');
+                }
+                for byte in bits.as_bytes().chunks(8) {
+                    let v = byte.iter().fold(0u8, |v, b| v << 1 | (b - b'0'));
+                    out.push(v);
+                    if v == 0xff {
+                        out.push(0);
+                    }
+                }
+                bits.clear();
+            };
+            for (n, level) in blocks.iter().enumerate() {
+                if restart > 0 && n > 0 && n % restart as usize == 0 {
+                    flush(&mut bits, &mut out);
+                    out.extend([0xff, 0xd0 + ((n / restart as usize - 1) % 8) as u8]);
+                    before = 0;
+                }
+                let d: i32 = level - before;
+                before = *level;
+                let size = (32 - d.unsigned_abs().leading_zeros()) as usize;
+                bits += &format!("{size:04b}");
+                if size > 0 {
+                    let v = if d > 0 { d } else { d + (1 << size) - 1 };
+                    bits += &format!("{v:0size$b}");
+                }
+                bits.push('0');
+            }
+            flush(&mut bits, &mut out);
+        }
+        out.extend([0xff, 0xd9]);
+        out
+    }
+
+    /// One written a scan to a component comes in as the picture it is.
+    #[test]
+    fn a_jpeg_in_a_scan_to_a_component_comes_in_whole() {
+        let mut luma = [0i32; 16];
+        for (i, l) in luma.iter_mut().enumerate() {
+            *l = i as i32 * 12 - 90;
+        }
+        for restart in [0, 3] {
+            let bytes = jpeg_in_three_scans(luma, [0; 4], [0, 0, 60, 60], restart);
+            assert!(comes_in_scans(&bytes));
+            let read = decode(&bytes).unwrap();
+            assert_eq!((read.width, read.height), (32, 32));
+            for (i, l) in luma.iter().enumerate() {
+                let (x, y) = (i % 4 * 8 + 4, i / 4 * 8 + 4);
+                let p = &read.rgba8[(y * 32 + x) * 4..][..4];
+                let red = if y > 20 {
+                    60.0
+                } else if y < 10 {
+                    0.0
+                } else {
+                    continue;
+                };
+                let l = *l as f32 + 128.0;
+                let want = [l + 1.402 * red, l - 0.714 * red, l];
+                for (got, want) in p.iter().zip(want) {
+                    let want = want.clamp(0.0, 255.0);
+                    assert!(
+                        (f32::from(*got) - want).abs() < 4.0,
+                        "{restart} at {x},{y}: {p:?} for {want}"
+                    );
+                }
+            }
+        }
+        // One of the ordinary kind is not read so.
+        let mut plain = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut plain)
+            .encode(&[90; 32 * 32 * 3], 32, 32, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(!comes_in_scans(&plain));
     }
 
     /// A phone's JPEG taken upright is stored on its side with an EXIF

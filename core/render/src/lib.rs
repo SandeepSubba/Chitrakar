@@ -1745,39 +1745,14 @@ pub fn reach_past_page(doc: &Document) -> u32 {
 /// past the page's alone, a twirl's circle reaching well past a region
 /// inside the page was given no room there, and the region's own edge
 /// was twirled in where the page beyond it should have been.
-pub fn reach_past_box(doc: &Document, [x0, y0, x1, y1]: [f32; 4]) -> u32 {
-    doc.nodes()
-        .map(|(id, node)| match &node.kind {
-            // Where its own box (`filter_area`) lies on the page's axes: a
-            // frame at the page's corner is one, and its circle is a
-            // share of the frame, not of the page.
-            NodeKind::Filter(Filter::Twirl { radius, center, .. })
-            | NodeKind::Filter(Filter::Pinch { radius, center, .. })
-                if filter_area(doc, *id, ancestor_space(doc, *id)).1 == Transform::default() =>
-            {
-                let (area, _) = filter_area(doc, *id, ancestor_space(doc, *id));
-                let ([cx, cy], r) = warp_circle(*radius, *center, area);
-                // A circle the box does not reach moves nothing in it.
-                if cx + r < x0 || cx - r > x1 || cy + r < y0 || cy - r > y1 {
-                    return 0;
-                }
-                let over = (x0 + r - cx)
-                    .max(cx + r - x1)
-                    .max(y0 + r - cy)
-                    .max(cy + r - y1)
-                    .max(0.0);
-                // A pixel on the page reads from anywhere in the circle,
-                // and the circle's farthest past the page is this far.
-                if over > 0.0 {
-                    ((over.min(2.0 * r).ceil()) as u32).saturating_add(2)
-                } else {
-                    0
-                }
-            }
-            _ => node_reach(doc, *id, node),
-        })
-        .fold(0u32, u32::saturating_add)
-        .saturating_add(copies_reach(doc))
+pub fn reach_past_box(doc: &Document, area: [f32; 4]) -> u32 {
+    let read = read_for(doc, area);
+    let past = (area[0] - read[0])
+        .max(area[1] - read[1])
+        .max(read[2] - area[2])
+        .max(read[3] - area[3]);
+    // (Into a whole number, and held to the most there is.)
+    past.max(0.0).ceil() as u32
 }
 
 /// How far, in pixels, the filters drawn *after* a layer read what it
@@ -1853,42 +1828,355 @@ fn measured_on(doc: &Document, id: NodeId) -> ((f32, f32), f32) {
 /// alone, a window that held the second patch and not what the first was
 /// taken from drew the photograph as it was before either.
 fn clone_reach(strokes: &[chitrakar_doc::PaintStroke]) -> f32 {
-    // Where each lays, and how far what is there was brought from.
-    let mut laid: Vec<([f32; 4], f32)> = Vec::with_capacity(strokes.len());
+    // Where each lays, the box all of what it lays was brought from, and
+    // how far that is.
+    let mut laid: Vec<([f32; 4], [f32; 4], f32)> = Vec::with_capacity(strokes.len());
     let mut far = 0.0f32;
     for s in strokes {
-        let Some([x0, y0, x1, y1]) = s.bounds() else {
+        let Some(at) = s.bounds() else {
             continue;
         };
-        let [sx, sy] = s.source;
-        let mut own = sx.abs().max(sy.abs());
-        // Round the source, a pixel or so more for where it is rounded to.
-        let mut from = [x0 + sx - 2.0, y0 + sy - 2.0, x1 + sx + 2.0, y1 + sy + 2.0];
+        let from = lifted_from(s, at);
+        // The length of the way across, not its longer side: in a layer
+        // turned an eighth, it lies along the page's own axes.
+        let mut own = s.source[0].hypot(s.source[1]);
         if s.heal {
-            own += (x1 - x0).max(y1 - y0);
-            from = [
-                from[0].min(x0),
-                from[1].min(y0),
-                from[2].max(x1),
-                from[3].max(y1),
-            ];
+            own += (at[2] - at[0]).hypot(at[3] - at[1]);
         }
-        let mut before = 0.0f32;
-        for (at, reach) in &laid {
-            if *reach > before
-                && at[0] < from[2]
-                && at[2] > from[0]
-                && at[1] < from[3]
-                && at[3] > from[1]
-            {
-                before = *reach;
+        let (mut before, mut all) = (0.0f32, from);
+        for (put, brought, reach) in &laid {
+            if boxes_meet(put, &from) {
+                before = before.max(*reach);
+                all = box_round(&all, brought);
             }
         }
-        let reach = own + before;
+        // No further than the far side of the box it all came from: two
+        // hundred dabs over one face, each half over the last, are not a
+        // chain across the page.
+        let across = (all[2] - at[0]).max(at[2] - all[0]).max(0.0);
+        let down = (all[3] - at[1]).max(at[3] - all[1]).max(0.0);
+        let reach = (own + before).min(across.hypot(down));
         far = far.max(reach);
-        laid.push(([x0, y0, x1, y1], reach));
+        laid.push((at, all, reach));
     }
     far
+}
+
+/// The box a clone stroke laying in `at` reads, a pixel or so more for
+/// where it is rounded to: its source, and for a healing one what is
+/// under it as well.
+fn lifted_from(s: &chitrakar_doc::PaintStroke, at: [f32; 4]) -> [f32; 4] {
+    let [sx, sy] = s.source;
+    let from = [
+        at[0] + sx - 2.0,
+        at[1] + sy - 2.0,
+        at[2] + sx + 2.0,
+        at[3] + sy + 2.0,
+    ];
+    if s.heal {
+        box_round(&from, &at)
+    } else {
+        from
+    }
+}
+
+fn boxes_meet(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn box_round(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// What two boxes share; back to front where they do not meet.
+fn box_shared(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+fn box_grown(a: &[f32; 4], by: f32) -> [f32; 4] {
+    [a[0] - by, a[1] - by, a[2] + by, a[3] + by]
+}
+
+/// `a` out to a warp's circle on each side it reaches past, and two more
+/// there for what is read between pixels.
+fn out_to_circle(a: &[f32; 4], c: &[f32; 4]) -> [f32; 4] {
+    [
+        if c[0] < a[0] { c[0] - 2.0 } else { a[0] },
+        if c[1] < a[1] { c[1] - 2.0 } else { a[1] },
+        if c[2] > a[2] { c[2] + 2.0 } else { a[2] },
+        if c[3] > a[3] { c[3] + 2.0 } else { a[3] },
+    ]
+}
+
+/// The upright box round `a` carried through `t`.
+fn box_carried(t: Transform, a: &[f32; 4]) -> [f32; 4] {
+    let at = |x: f32, y: f32| [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f];
+    let c = [
+        at(a[0], a[1]),
+        at(a[2], a[1]),
+        at(a[2], a[3]),
+        at(a[0], a[3]),
+    ];
+    let of = |k: usize, f: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(f).unwrap_or(0.0);
+    [
+        of(0, f32::min),
+        of(1, f32::min),
+        of(0, f32::max),
+        of(1, f32::max),
+    ]
+}
+
+/// A layer that reads what is under it away from where it paints, and
+/// where: what [`read_for`] and [`touched_by`] walk.
+enum Reader<'a> {
+    /// A clone layer: its strokes, in a space carried by the first map
+    /// onto the page and by the second back; and all it can touch, where
+    /// it or a group round it wears an effect.
+    Strokes(
+        &'a [chitrakar_doc::PaintStroke],
+        Transform,
+        Transform,
+        Option<[f32; 4]>,
+    ),
+    /// A filter, or a copy holding one: as far round each pixel, within a
+    /// box where it is held to one.
+    Around(f32, Option<[f32; 4]>),
+    /// A twirl or a pinch on the page: its circle, any of it from any of it.
+    Circle([f32; 4]),
+}
+
+/// The box on the page a mask lets anything show in, with room for its
+/// softness: none for one inside out, or whose reach is not its shape's.
+fn mask_box(mask: &Mask, space: Transform) -> Option<[f32; 4]> {
+    if mask.invert {
+        return None;
+    }
+    let (t, (x0, y0, x1, y1)) = match &mask.kind {
+        MaskKind::Vector { shape, transform } => {
+            (transform, local_bounds(flatten_shape(shape).as_ref()))
+        }
+        MaskKind::Raster {
+            width,
+            height,
+            transform,
+            ..
+        } => (transform, (0.0, 0.0, *width as f32, *height as f32)),
+        _ => return None,
+    };
+    let soft = mask.feather.max(0.0) * max_scale(space) * 4.0 + 2.0;
+    let on = box_carried(space.compose(*t), &[x0, y0, x1, y1]);
+    on.iter()
+        .all(|v| v.is_finite())
+        .then(|| box_grown(&on, soft))
+}
+
+/// Where on the page a copy that reads what is round it changes
+/// anything: a copy of a group works on what it holds, and shows it no
+/// further than `reach` past its box; one of a filter, where the two's
+/// masks let it.
+fn copy_works_in(doc: &Document, id: NodeId, reach: f32) -> Option<[f32; 4]> {
+    let mut space = ancestor_space(doc, id);
+    let mut within: Option<[f32; 4]> = None;
+    let mut at = id;
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        let node = doc.node(at).ok()?;
+        if let Some(b) = node.mask.as_ref().and_then(|m| mask_box(m, space)) {
+            within = Some(within.map_or(b, |w| box_shared(&w, &b)));
+        }
+        match &node.kind {
+            NodeKind::Instance { of, .. } => {
+                let back = invert(doc.node(*of).ok()?.transform)?;
+                space = space.compose(node.transform).compose(back);
+                at = *of;
+            }
+            NodeKind::Group => {
+                let Ok(Bounds::Rect(x0, y0, x1, y1)) = drawn_bounds_in_parent_space(doc, id) else {
+                    return within;
+                };
+                let drawn = box_carried(ancestor_space(doc, id), &[x0, y0, x1, y1]);
+                let drawn = box_grown(&drawn, reach);
+                return Some(within.map_or(drawn, |w| box_shared(&w, &drawn)));
+            }
+            _ => return within,
+        }
+    }
+    None
+}
+
+/// Every such layer, the bottom one first.
+fn readers(doc: &Document) -> Vec<Reader<'_>> {
+    fn walk<'a>(doc: &'a Document, at: NodeId, depth: usize, out: &mut Vec<Reader<'a>>) {
+        if depth > chitrakar_doc::MAX_DEPTH {
+            return;
+        }
+        let Ok(kids) = doc.children_of(at) else {
+            return;
+        };
+        for &id in kids {
+            let Ok(node) = doc.node(id) else { continue };
+            walk(doc, id, depth + 1, out);
+            let worn_box = || match node_bounds(doc, id) {
+                Ok(Bounds::Rect(x0, y0, x1, y1)) => Some([x0, y0, x1, y1]),
+                _ => None,
+            };
+            match &node.kind {
+                NodeKind::Clone { strokes } => {
+                    let t = ancestor_space(doc, id).compose(node.transform);
+                    if let Some(back) = invert(t) {
+                        let worn = !node.effects.is_empty() || ancestors_have_effects(doc, id);
+                        out.push(Reader::Strokes(
+                            strokes,
+                            t,
+                            back,
+                            worn.then(worn_box).flatten(),
+                        ));
+                    }
+                }
+                NodeKind::Filter(Filter::Twirl { radius, center, .. })
+                | NodeKind::Filter(Filter::Pinch { radius, center, .. })
+                    if filter_area(doc, id, ancestor_space(doc, id)).1 == Transform::default() =>
+                {
+                    let (area, _) = filter_area(doc, id, ancestor_space(doc, id));
+                    let ([cx, cy], r) = warp_circle(*radius, *center, area);
+                    out.push(Reader::Circle([cx - r, cy - r, cx + r, cy + r]));
+                }
+                NodeKind::Instance { .. } => {
+                    let mut left = COPIES_WALKED;
+                    match subtree_reach(doc, id, Transform::default(), 0, &mut left) {
+                        0 => {}
+                        r => {
+                            let r = r as f32;
+                            out.push(Reader::Around(r, copy_works_in(doc, id, r)));
+                        }
+                    }
+                }
+                _ => match node_reach(doc, id, node) {
+                    0 => {}
+                    r => {
+                        let within = node
+                            .mask
+                            .as_ref()
+                            .and_then(|m| mask_box(m, ancestor_space(doc, id)));
+                        out.push(Reader::Around(r as f32, within));
+                    }
+                },
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(doc, doc.root(), 0, &mut out);
+    out
+}
+
+/// The box, in document units, that has to be drawn for `area` to come out
+/// as it is on the whole page: what the filters and clones in it read, and
+/// what those under them read for that. As much as is there, rather than
+/// the whole document's reach (`filter_reach`) round it: a sticker dragged
+/// beside a face retouched with two hundred dabs was redrawn with the
+/// face and the room round it, every frame.
+pub fn read_for(doc: &Document, area: [f32; 4]) -> [f32; 4] {
+    // What an effect or a feather makes of what is further off.
+    let near = effects_reach(doc) * 2.0 + softening_reach(doc);
+    let mut all = area;
+    for reader in readers(doc).iter().rev() {
+        let seen = box_grown(&all, near);
+        match reader {
+            Reader::Around(r, held) => {
+                let on = held.map_or(seen, |b| box_shared(&seen, &b));
+                if on[0] < on[2] && on[1] < on[3] {
+                    let on = held.map_or(all, |_| on);
+                    all = box_round(&all, &box_grown(&on, *r));
+                }
+            }
+            Reader::Circle(c) => {
+                if boxes_meet(c, &seen) {
+                    all = out_to_circle(&all, c);
+                }
+            }
+            Reader::Strokes(strokes, t, back, _) => {
+                let mut seen = box_carried(*back, &seen);
+                let mut read: Option<[f32; 4]> = None;
+                for s in strokes.iter().rev() {
+                    let Some(at) = s.bounds() else { continue };
+                    if !boxes_meet(&at, &seen) {
+                        continue;
+                    }
+                    // A healing stroke's colour is an average over all of it.
+                    let on = if s.heal { at } else { box_shared(&at, &seen) };
+                    let from = lifted_from(s, on);
+                    seen = box_round(&seen, &from);
+                    read = Some(read.map_or(from, |r| box_round(&r, &from)));
+                }
+                if let Some(read) = read {
+                    all = box_round(&all, &box_carried(*t, &read));
+                }
+            }
+        }
+    }
+    all
+}
+
+/// The box, in document units, a change inside `area` shows in: what the
+/// filters and clones over it make of it, and those over them.
+pub fn touched_by(doc: &Document, area: [f32; 4]) -> [f32; 4] {
+    let mut all = area;
+    for reader in &readers(doc) {
+        match reader {
+            Reader::Around(r, held) => {
+                let on = box_grown(&all, *r);
+                let on = held.map_or(on, |b| box_shared(&on, &b));
+                if on[0] < on[2] && on[1] < on[3] {
+                    all = box_round(&all, &on);
+                }
+            }
+            Reader::Circle(c) => {
+                if boxes_meet(c, &all) {
+                    all = out_to_circle(&all, c);
+                }
+            }
+            Reader::Strokes(strokes, t, back, worn) => {
+                let mut changed = box_carried(*back, &all);
+                let mut put: Option<[f32; 4]> = None;
+                for s in strokes.iter() {
+                    let Some(at) = s.bounds() else { continue };
+                    if !boxes_meet(&lifted_from(s, at), &changed) {
+                        continue;
+                    }
+                    let on = if s.heal {
+                        at
+                    } else {
+                        let [sx, sy] = s.source;
+                        let moved = [
+                            changed[0] - sx - 2.0,
+                            changed[1] - sy - 2.0,
+                            changed[2] - sx + 2.0,
+                            changed[3] - sy + 2.0,
+                        ];
+                        box_shared(&at, &moved)
+                    };
+                    if on[0] < on[2] && on[1] < on[3] {
+                        changed = box_round(&changed, &on);
+                        put = Some(put.map_or(on, |p| box_round(&p, &on)));
+                    }
+                }
+                if let Some(put) = put {
+                    let put = worn.unwrap_or_else(|| box_carried(*t, &put));
+                    all = box_round(&all, &put);
+                }
+            }
+        }
+    }
+    all
 }
 
 /// One layer's share of [`filter_reach`].
@@ -24904,7 +25192,8 @@ mod tests {
             dab(100.0, [-60.0, 0.0], false),
             dab(105.0, [0.0, 90.0], true),
         ];
-        assert!(clone_reach(&healed) >= 170.0);
+        let both = clone_reach(&healed);
+        assert!((120.0..170.0).contains(&both), "{both}");
     }
 
     /// A copy drawn larger reads further, by as much as it is larger.

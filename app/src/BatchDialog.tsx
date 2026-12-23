@@ -17,7 +17,7 @@ import { useEffect, useRef, useState } from "react";
 import { withDefaults, type DevelopPreset } from "./develop";
 import { said } from "./imports";
 import { WasmSession } from "./engine";
-import type { Outgoing } from "./files";
+import { ShareAgain, type Outgoing } from "./files";
 import { developElsewhere } from "./developer";
 import { giveLensProfiles, lensProfileTexts } from "./lensProfiles";
 import { watermarkJson, type Prefs } from "./prefs";
@@ -104,15 +104,28 @@ export function BatchDialog({
   // being developed, which "Stop after this one" is for.
   const runningRef = useRef(running);
   runningRef.current = running;
+  const unwritten = useRef<{ key: string; done: Outgoing[]; failed: string[] } | null>(null);
+  /** Put the window away, asking first where that throws developed
+   * photographs out. */
+  const leave = () => {
+    const n = unwritten.current?.done.length ?? 0;
+    if (
+      n > 0 &&
+      !confirm(`${n} developed ${n === 1 ? "photograph has" : "photographs have"} not been written. Close and lose ${n === 1 ? "it" : "them"}?`)
+    )
+      return;
+    onClose();
+  };
+  const leaveRef = useRef(leave);
+  leaveRef.current = leave;
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !runningRef.current) onClose();
+      if (e.key === "Escape" && !runningRef.current) leaveRef.current();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [onClose]);
+  }, []);
 
-  const unwritten = useRef<{ key: string; done: Outgoing[]; failed: string[] } | null>(null);
   // Asked about before the page is left while it runs: a reload at the
   // last photograph of a shoot lost every one, the files written only at
   // the end.
@@ -167,10 +180,16 @@ export function BatchDialog({
     }
     setRunning(done.length > 0 ? "Writing…" : null);
     let written = true;
+    /** Why what was developed is still to be written. */
+    let why = "Nothing was written.";
     try {
       if (done.length > 0) written = await write(done);
     } catch (err) {
-      failed.push(`Writing: ${err}`);
+      // Kept as well: a full disk, or a shoot that took longer to develop
+      // than the press lasts on a tablet, threw every photograph out, with
+      // Close the only button left.
+      written = false;
+      why = err instanceof ShareAgain ? "Ready to send." : `Not all of it was written: ${said(err)}.`.replace("..", ".");
     }
     setRunning(null);
     // Nothing written, and nothing gone wrong: the person put the folder
@@ -181,7 +200,7 @@ export function BatchDialog({
       unwritten.current = { key, done, failed };
       // With what would not develop, said now rather than on the next try.
       setFailures([
-        `Nothing was written. ${done.length} developed ${done.length === 1 ? "photograph waits" : "photographs wait"}: export again to choose where.`,
+        `${why} ${done.length} developed ${done.length === 1 ? "photograph waits" : "photographs wait"}: export again to choose where.`,
         ...failed,
       ]);
       return;
@@ -299,7 +318,7 @@ export function BatchDialog({
             </button>
           ) : (
             <>
-              <button onClick={onClose}>{failures.length > 0 ? "Close" : "Cancel"}</button>
+              <button onClick={leave}>{failures.length > 0 ? "Close" : "Cancel"}</button>
               {(failures.length === 0 || unwritten.current !== null) && (
                 <button className="primary" onClick={() => void run()}>
                   Export {files.length}
