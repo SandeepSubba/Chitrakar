@@ -3063,6 +3063,18 @@ pub fn face_has_char(data: &[u8], index: u32, c: char) -> bool {
     rustybuzz::ttf_parser::Face::parse(data, index).is_ok_and(|f| f.glyph_index(c).is_some())
 }
 
+/// The glyph a face has for each of `chars` that it has one for.
+pub fn glyphs_of(data: &[u8], index: u32, chars: &[char]) -> Vec<(u32, u16)> {
+    let Ok(face) = rustybuzz::ttf_parser::Face::parse(data, index) else {
+        return Vec::new();
+    };
+    chars
+        .iter()
+        .filter_map(|&c| Some((c as u32, face.glyph_index(c)?.0)))
+        .filter(|&(_, g)| g != 0)
+        .collect()
+}
+
 /// Whether a character is drawn the same whatever stands beside it, so
 /// that it can be taken from another face alone.
 pub fn stands_alone(c: char) -> bool {

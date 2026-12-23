@@ -1712,9 +1712,20 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
     // to its offset — where the engine's stamp takes it. A reader holds a
     // transfer's answer at one, which is the engine's hold at full. The
     // name of what the flood is to be cut to comes back.
-    let gained = |into: &mut String, name: &str, hard: f32| {
+    //
+    // At full is as covered as the layer is where it is whole (`full`),
+    // its opacity being in its cover: gained to one there and faded after.
+    let gained = |into: &mut String, name: &str, hard: f32, full: f32| {
         let gain = chitrakar_doc::spread_gain(hard);
-        if gain > 1.0 {
+        if gain > 1.0 && full < 1.0 {
+            let full = full.max(1e-3);
+            let _ = write!(
+                into,
+                r#"<feComponentTransfer in="{name}o" result="{name}w"><feFuncA type="linear" slope="{}" intercept="0"/></feComponentTransfer><feComponentTransfer in="{name}w" result="{name}g"><feFuncA type="linear" slope="{full}" intercept="0"/></feComponentTransfer>"#,
+                gain / full
+            );
+            format!("{name}g")
+        } else if gain > 1.0 {
             let _ = write!(
                 into,
                 r#"<feComponentTransfer in="{name}o" result="{name}g"><feFuncA type="linear" slope="{gain}" intercept="0"/></feComponentTransfer>"#
@@ -1769,7 +1780,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                     body,
                     r#"<feOffset in="{name}b" dx="{dx}" dy="{dy}" result="{name}o"/>"#
                 );
-                let shape = gained(&mut body, &name, *hard);
+                let shape = gained(&mut body, &name, *hard, node.opacity);
                 let _ = write!(
                     body,
                     r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}"/>"#,
@@ -1788,7 +1799,10 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 // Inside is where the layer is at least half as covered
                 // as its opacity lets it be — a step there, steep enough
                 // to be one at eight bits.
-                let edge = 0.5 * node.opacity.max(1e-3);
+                let edge = chitrakar_render::outline_edge(
+                    node.opacity,
+                    chitrakar_render::fullest_cover(doc, id),
+                );
                 let _ = write!(
                     body,
                     r#"<feComponentTransfer in="SourceAlpha" result="{name}i"><feFuncA type="linear" slope="1000" intercept="{}"/></feComponentTransfer>"#,
@@ -1830,16 +1844,26 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 if *opacity <= 0.0 {
                     continue;
                 }
-                let _ = write!(
-                    body,
-                    r#"<feComponentTransfer in="SourceAlpha" result="{name}h"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer>"#
-                );
+                // The hole round it where it is whole, its opacity being in
+                // its cover.
+                let _ = if node.opacity < 1.0 {
+                    write!(
+                        body,
+                        r#"<feComponentTransfer in="SourceAlpha" result="{name}h"><feFuncA type="linear" slope="{}" intercept="1"/></feComponentTransfer>"#,
+                        -1.0 / node.opacity.max(1e-3)
+                    )
+                } else {
+                    write!(
+                        body,
+                        r#"<feComponentTransfer in="SourceAlpha" result="{name}h"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer>"#
+                    )
+                };
                 blurred(&mut body, &format!("{name}h"), *blur, &format!("{name}b"));
                 let _ = write!(
                     body,
                     r#"<feOffset in="{name}b" dx="{dx}" dy="{dy}" result="{name}o"/>"#
                 );
-                let shape = gained(&mut body, &name, *hard);
+                let shape = gained(&mut body, &name, *hard, 1.0);
                 let _ = write!(
                     body,
                     r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}s"/><feComposite in="{name}s" in2="SourceAlpha" operator="in" result="{name}"/>"#,

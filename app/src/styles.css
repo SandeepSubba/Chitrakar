@@ -1956,6 +1956,14 @@ body {
   pointer-events: none;
 }
 
+/* And any tool but Move, Node and Gradient begins under a mask's and a
+   gradient's (a shape's own tool under a mask's alone): they lie across the middle of the layer, where a marquee is
+   begun as often as a stroke. */
+.canvas-host.beneath [data-grad],
+.canvas-host:is(.beneath, .drawing-over) :is([data-mask], [data-mask-end], .grad-mask-hit) {
+  pointer-events: none;
+}
+
 /* The line between a gradient mask's ends: wide enough to take hold of,
    drawn by the thin dashed one beneath it. */
 .grad-mask-line .grad-mask-hit {

@@ -1537,6 +1537,14 @@ impl WasmSession {
             .unwrap_or_default()
     }
 
+    /// The same, held to where its mask lets it be seen.
+    pub fn shown_bounds_of(&self, id: f64) -> Vec<f32> {
+        self.inner
+            .shown_bounds_of(NodeId(id as u64))
+            .map(|b| b.to_vec())
+            .unwrap_or_default()
+    }
+
     /// Whether a layer reaches the whole page (`Session::reaches_page`).
     pub fn reaches_page(&self, id: f64) -> bool {
         self.inner.reaches_page(NodeId(id as u64))

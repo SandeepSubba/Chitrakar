@@ -286,6 +286,27 @@ pub fn along_known(ring: &[P], known: &[Known], tolerance: f32) -> Option<Fitted
         }
         segments.push(bez);
     }
+    // Where shapes ran along one another the nudge that told them apart
+    // leaves a step a few hundredths long, and an anchor at each end of it:
+    // two anchors nobody could tell apart, one of which the Node tool took.
+    const STEP: f32 = 0.06;
+    let mut i = 0;
+    while segments.len() > 3 && i < segments.len() {
+        let n = segments.len();
+        let [a, _, _, b] = segments[i];
+        if dist(a, b) >= STEP {
+            i += 1;
+            continue;
+        }
+        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        let before = &mut segments[(i + n - 1) % n];
+        before[2] = add(before[2], sub(mid, a));
+        before[3] = mid;
+        let after = &mut segments[(i + 1) % n];
+        after[1] = add(after[1], sub(mid, b));
+        after[0] = mid;
+        segments.remove(i);
+    }
     if segments.len() < 2 {
         return None;
     }

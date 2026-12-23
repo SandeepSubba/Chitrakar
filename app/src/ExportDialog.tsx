@@ -768,6 +768,9 @@ export function ExportDialog({
             // it, transparent, and the page looked square.
             <div className="export-preview-frame">
               <img
+                // Dragged, the browser offers it as a file, and let go of a
+                // few pixels on it was a picture dropped on the page.
+                draggable={false}
                 src={preview.url}
                 alt={preview.standIn ? "The page as it draws" : "The file as it will be written"}
                 onLoad={(e) => {

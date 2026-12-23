@@ -1611,6 +1611,11 @@ let pressedLast = false;
 let navigating = false;
 /** The tools that paint where they are pressed, which no handle on the
  * page takes a press from. */
+/** Whether a mask's and a gradient's handles are for this tool: they lie
+ * across the middle of the layer, in the way of every other. */
+const holdsLaidOver = (tool: string) => tool === "Move" || tool === "Gradient" || tool === "Node";
+/** The tools that put a new shape down. */
+const DRAWING_TOOLS = new Set<string>(SHAPE_TOOLS);
 const BRUSH_TOOLS = new Set<string>(["Paint", "Brush", "Eraser", "Clone", "Heal"]);
 const MOVES_FOCUS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
 if (typeof window !== "undefined") {
@@ -2025,7 +2030,12 @@ const alertsGathered: string[][] & { base?: (m?: unknown) => void } = [];
 function gatherAlerts(into: string[]): void {
   if (alertsGathered.length === 0) alertsGathered.base = window.alert;
   alertsGathered.push(into);
-  window.alert = (m?: unknown) => void alertsGathered[alertsGathered.length - 1].push(String(m ?? ""));
+  // (The alert itself goes with it, for what cannot wait to be gathered:
+  // the engine stopping, `engineStopped`.)
+  window.alert = Object.assign(
+    (m?: unknown) => void alertsGathered[alertsGathered.length - 1].push(String(m ?? "")),
+    { itself: alertsGathered.base },
+  );
 }
 function stopGathering(into: string[]): void {
   const at = alertsGathered.indexOf(into);
@@ -2038,6 +2048,12 @@ function stopGathering(into: string[]): void {
 function writesTheFile(id: string): boolean {
   return /^(save|export|open|new$|new-|close|print|share)/.test(id);
 }
+
+/** The commands that change the picked layers, or which they are. */
+const ACTS_ON_LAYERS = new Set([
+  "cut", "paste", "duplicate", "paste-style", "find-replace", "select-all", "deselect", "pick-inverse",
+  "group", "ungroup", "clip", "to-front", "to-back", "forward", "backward",
+]);
 
 /** Whether a menu row makes the page another page — another size, turned,
  * mirrored — on which a path half drawn frames nothing it meant: it goes in
@@ -4202,6 +4218,25 @@ export function App() {
   /** When the oldest change not yet in the draft was made: the draft waits
    * a breath after each change, and at most ten seconds after this. */
   const draftWaiting = useRef<number | null>(null);
+  /** When the first change no draft on disk holds yet was made, and how to
+   * begin its draft now. Kept apart from when one was last begun: each new
+   * picture begins a draft and the one before it gives up, and while a
+   * hundred photographs were being placed none was ever finished. */
+  const draftOwed = useRef<number | null>(null);
+  const draftNow = useRef<(() => void) | null>(null);
+  /** Waits for the draft to catch up where it has been owed longer than
+   * `most`, before more is taken in: a page that ran out of memory at the
+   * ninetieth photograph had none of them to offer back. */
+  const letDraftCatchUp = async (most: number) => {
+    const owed = () => draftOwed.current !== null && Date.now() - draftOwed.current > most;
+    // The last thing taken in is drawn, and its draft begun, first. (Not
+    // waited for where nothing is drawn: a tab behind another.)
+    await Promise.race([nextPaint(), new Promise((r) => setTimeout(r, 100))]);
+    if (!owed()) return;
+    draftNow.current?.();
+    const until = Date.now() + 20_000;
+    while (draftOwed.current !== null && Date.now() < until) await new Promise((r) => setTimeout(r, 30));
+  };
   /** Whether this tab has said that its work has no draft slot. */
   const toldNoSlot = useRef(false);
   /** The draft whose Restore has been pressed, while it comes back. */
@@ -4329,6 +4364,7 @@ export function App() {
     // work brought none of it back.
     const now = Date.now();
     draftWaiting.current ??= now;
+    draftOwed.current ??= now;
     // A picture not yet on disk is written as soon as the page is idle,
     // not put off by every edit after it: a photograph opened and worked
     // on, edit after edit, was not kept for ten seconds, and a page left
@@ -4361,7 +4397,12 @@ export function App() {
           await moveOfferedOut();
         })
         .then(() => putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []))
+        .then(() => {
+          if (draftRun.current === mine) draftOwed.current = null;
+        })
         .catch((err) => {
+          // Nor waited for, one that cannot be.
+          draftOwed.current = null;
           // A draft that cannot be written is not worth an alert, but the
           // engine stopping must not promise it back (`draftsAreKept`).
           draftsAreKept(false);
@@ -4386,6 +4427,10 @@ export function App() {
         });
     };
     const t = setTimeout(keep, wait);
+    draftNow.current = () => {
+      clearTimeout(t);
+      keep();
+    };
     // And at once when the page is put away or left: waiting out its
     // breath, a reload lost up to the last ten seconds of work.
     // Written at once first, where it can be (`putDraftAtOnce`), then the
@@ -7792,7 +7837,7 @@ export function App() {
    * it is on the page, and a finger on one is counted, so a second
    * finger makes it a pinch rather than a resize. A palm drifting over a
    * corner resized the layer. True when the press is not the handle's. */
-  const handleRefuses = (e: React.PointerEvent): boolean => {
+  const handleRefuses = (e: React.PointerEvent, laidOver = false, fills = false): boolean => {
     // A handle is for the plain press. The middle button, the space bar
     // and the hand pan from it as from anywhere, and the right button
     // asks for the menu: each of them resized the layer, and the right
@@ -7803,6 +7848,13 @@ export function App() {
     // mask, and a strip down the middle of the photograph could not be
     // healed while that adjustment was picked.
     if (BRUSH_TOOLS.has(tool)) return true;
+    // Nor, for a mask's or a gradient's (`laidOver`), any tool's but those
+    // that move things and lay ramps: they lie across the middle of the
+    // layer, where a region is begun as often as a stroke, and a marquee
+    // begun on one moved the mask and picked nothing.
+    // (A gradient's own answer to a tool that draws, too: a shape just
+    // drawn and given one is aimed with the tool still in hand.)
+    if (laidOver && !holdsLaidOver(tool) && !(fills && DRAWING_TOOLS.has(tool))) return true;
     if (rejectPalm(e)) {
       e.stopPropagation();
       return true;
@@ -8533,7 +8585,7 @@ export function App() {
     // on the page, clipped to the frame, or went in under it and let go.
     const together = made ?? moved;
     if (together.some((id) => byId.get(id)?.clipped) && (made || together.every((id) => byId.get(id)?.parent === s.root_id))) {
-      const boxes = together.map((id) => s.bounds_of(id)).filter((b) => b && b.length >= 4);
+      const boxes = together.map((id) => s.shown_bounds_of(id)).filter((b) => b && b.length >= 4);
       if (boxes.length === 0 || together.some((id) => byId.get(id)?.parent !== s.root_id)) return;
       const x0 = Math.min(...boxes.map((b) => b[0]));
       const y0 = Math.min(...boxes.map((b) => b[1]));
@@ -8578,7 +8630,7 @@ export function App() {
       byId.get(home)?.kind === "artboard" &&
       together.every((id) => byId.get(id)?.parent === home)
     ) {
-      const boxes = together.map((id) => s.bounds_of(id)).filter((b) => b && b.length >= 4);
+      const boxes = together.map((id) => s.shown_bounds_of(id)).filter((b) => b && b.length >= 4);
       if (boxes.length === 0) return;
       const x0 = Math.min(...boxes.map((b) => b[0]));
       const y0 = Math.min(...boxes.map((b) => b[1]));
@@ -8607,7 +8659,7 @@ export function App() {
     for (const id of moved) {
       const parent = byId.get(id)?.parent as NodeId | undefined;
       if (parent === undefined) continue;
-      const box = s.bounds_of(id);
+      const box = s.shown_bounds_of(id);
       if (!box || box.length < 4) continue;
       // A layer on the page put down wholly over a frame goes into it, as
       // a shape drawn there does: left on the page it covered the frame,
@@ -8665,6 +8717,11 @@ export function App() {
       }
     }
   };
+  /** Whether a finger or a pen is still within the drift of a tap from
+   * where it began: a tap inside a region carried it three pixels, and one
+   * beside it, meant to let it go, picked a speck. */
+  const tapDrifts = (e: React.PointerEvent): boolean =>
+    handleWobble.current?.id === e.pointerId && !handleWobble.current.free;
   const onCanvasPointerDown = (e: React.PointerEvent) => {
     if (rejectPalm(e)) {
       e.stopPropagation();
@@ -9909,6 +9966,7 @@ export function App() {
       const drag = toolDragRef.current;
       if (drag?.region) {
         const [x, y] = docPoint(e);
+        if (!drag.moved && tapDrifts(e)) return;
         drag.moved = true;
         let [mx, my] = [x - drag.startX, y - drag.startY];
         const next: Guides = { x: [], y: [] };
@@ -9934,6 +9992,7 @@ export function App() {
       }
       if (drag && SELECT_TOOLS.includes(drag.tool as never)) {
         let [x, y] = docPoint(e);
+        if (!drag.moved && drag.tool !== "Lasso" && tapDrifts(e)) return;
         // The same lines, and the same two ways out of them: ctrl says
         // never mind, and shift wins outright because it is asking for
         // a square — one nudged onto a line would be neither square nor
@@ -9952,7 +10011,9 @@ export function App() {
         }
         drag.lastX = x;
         drag.lastY = y;
-        drag.moved = true;
+        // A lasso's drift is kept, for the loop it may be the start of; it
+        // is a tap if it comes to nothing more.
+        drag.moved ||= !tapDrifts(e);
         // A lasso keeps every sample; a box keeps only where it is now.
         if (drag.tool === "Lasso") {
           for (const sample of samplesOf(e)) {
@@ -10414,7 +10475,7 @@ export function App() {
       // uses, and the shape combinations this one already had.
       const shift = e?.shiftKey ?? false;
       const how = drag.combine ?? "replace";
-      const shape = regionOutline(drag, shift && how !== "union" && how !== "intersect");
+      const shape = !drag.moved && drag.tool === "Lasso" ? null : regionOutline(drag, shift && how !== "union" && how !== "intersect");
       if (!shape) {
         // A click rather than a drag: with nothing added or taken away,
         // it means let go of what is picked out.
@@ -12869,6 +12930,14 @@ export function App() {
       // rows does not matter.
       const pressedNow = chordFromEvent(e);
       const fired = chords.byChord[pressedNow];
+      // Words picked out of a note or a window are what Copy is for there:
+      // the layer's went on the clipboard in their place.
+      if (fired === "copy" && !typing) {
+        const words = window.getSelection();
+        const from = words?.anchorNode;
+        const at = from instanceof Element ? from : from?.parentElement;
+        if (words && !words.isCollapsed && at?.closest('.recover, .import-notes, [role="status"], .modal')) return;
+      }
       if (fired && (!typing || (firesWhileTyping(fired) && !typesAlone(pressedNow)))) {
         // Everything but paste, which asks for the event's own
         // clipboard first and has to let it through.
@@ -12880,6 +12949,10 @@ export function App() {
         // drop the typing instead (`dropUnsettled`).
         if (typing && fired !== "undo" && fired !== "redo") settleTyped();
         if (writesTheFile(fired)) penFirst.current();
+        // A handle in hand is let go of before anything is done to the
+        // layer it is on: grouped mid-turn, the turn meant for the layer
+        // went on with the group's as well.
+        if (toolDragRef.current === null && handleHeld() && ACTS_ON_LAYERS.has(fired)) cancelGesture(true);
         switch (fired) {
           case "duplicate":
             duplicateSelected();
@@ -13281,9 +13354,13 @@ export function App() {
     );
   };
 
+  /** Those of `ids` that show: what is hidden is left as it is by a
+   * combine and a merge, and so are the copies that follow it. */
+  const showingOf = (ids: NodeId[]) => ids.filter((id) => layerAt(id)?.visible !== false);
+
   const combineSelection = (op: string) => {
     if (!session || selectionSet.length < 2) return;
-    if (!copiesAllow(selectionSet, "combining")) return;
+    if (!copiesAllow(showingOf(selectionSet), "combining")) return;
     try {
       const id = session.boolean_nodes(new Float64Array(selectionSet), op);
       setSelected(id);
@@ -13583,7 +13660,7 @@ export function App() {
    * be painted on. The picture is picked after it. */
   const mergeLayers = () => {
     if (!session || selectionSet.length === 0) return;
-    if (!copiesAllow(selectionSet, "merging")) return;
+    if (!copiesAllow(showingOf(selectionSet), "merging")) return;
     try {
       const before = session.history_mark();
       const id = session.merge_layers(new Float64Array(selectionSet));
@@ -14286,7 +14363,7 @@ export function App() {
     e: React.PointerEvent,
     part: "from" | "to" | "centre" | "focus" | "radius" | "angle" | number,
   ) => {
-    if (handleRefuses(e)) return;
+    if (handleRefuses(e, true, true)) return;
     if (!session || selected === null || !selectedKind || heldByLock(selected)) return;
     if (typeof selectedKind !== "object" || !("Vector" in selectedKind)) return;
     e.stopPropagation();
@@ -14405,7 +14482,7 @@ export function App() {
   };
 
   const onMaskHandleDown = (e: React.PointerEvent, corner: Handle | "move") => {
-    if (handleRefuses(e)) return;
+    if (handleRefuses(e, true)) return;
     if (!session || selected === null || !selectedMask || heldByLock(selected)) return;
     const held = maskBox(selectedMask);
     if (!held || !invertT(held.transform)) return;
@@ -14482,7 +14559,7 @@ export function App() {
   } | null>(null);
   const onGradMaskDown = (e: React.PointerEvent, end: "from" | "to" | "both") => {
     if (!session || selected === null || !selectedMask || !("Gradient" in selectedMask.kind)) return;
-    if (heldByLock(selected) || handleRefuses(e)) return;
+    if (handleRefuses(e, true) || heldByLock(selected)) return;
     e.stopPropagation();
     gradMaskRef.current = { end, mask: JSON.parse(JSON.stringify(selectedMask)), start: layerPoint(e) };
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -16367,7 +16444,7 @@ export function App() {
         alert(`${name} was not ${verb === "open" ? "opened" : "placed"}: the document it was going into was closed while it was read.`);
         return true;
       };
-      placing.current = placing.current.then(() => file.arrayBuffer()).then(async (buf) => {
+      placing.current = placing.current.then(() => letDraftCatchUp(6000)).then(() => file.arrayBuffer()).then(async (buf) => {
         if (gone()) return;
         const raw = new Uint8Array(buf);
         // Every byte to go by: a DNG whose directory comes after its
@@ -17216,10 +17293,114 @@ export function App() {
     }
   };
 
+  /** Takes back the draft the bar offers. `begun` is called once its place
+   * in the line of what waits for the engine is taken. */
+  const restoreDraft = async (begun: () => void): Promise<void> => {
+    const draft = recoverable;
+    if (!draft) return;
+    // Once: a second press while its pictures were read restored
+    // it again, and the next draft waiting was hidden from every
+    // tab for the rest of the visit.
+    if (restoring.current === draft) return;
+    restoring.current = draft;
+    // Once the engine is there: on the first visit after an
+    // update the bar is up seconds before it, and the draft
+    // "could not be opened".
+    const started = whenStarted("The draft");
+    begun();
+    if (!(await started)) {
+      restoring.current = null;
+      return;
+    }
+    const still = stillAsAsked();
+    // After a move of it out of this tab's slot already under way,
+    // which says where it went: read before, it was restored and
+    // also kept where the move put it, and offered twice later.
+    await movingDraft.current?.catch(() => {});
+    // Read failing, the press is let go of: held, Restore did
+    // nothing again for the rest of the visit.
+    let parts: Map<string, Uint8Array>;
+    try {
+      parts = await getDraftParts(draft.parts);
+    } catch (err) {
+      restoring.current = null;
+      alert(`The draft could not be read: ${said(err)}`);
+      return;
+    }
+    // Kept, and still offered.
+    if (!still()) {
+      restoring.current = null;
+      return;
+    }
+    // Said, as a big file's opening is, by the size of what
+    // comes back with its pictures: twelve photographs held
+    // the page ten seconds under a bar whose buttons did
+    // nothing.
+    let size = draft.bytes.length;
+    for (const b of parts?.values() ?? []) size += b.length;
+    const name = draft.name ?? "the draft";
+    const open = () => {
+      if (!openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map())) return false;
+      setRecoverable(null);
+      return true;
+    };
+    if (!(await saidOpening(name, size, open))) {
+      restoring.current = null;
+      // Kept: let go of, it stood in this tab's own slot, and the
+      // next edit wrote the page over it. It moves out of the way
+      // and is offered again on the next visit — or here, if
+      // there is no place for it.
+      try {
+        await moveOfferedOut();
+      } catch {
+        return;
+      }
+      // The rest are still offered: they waited until the next
+      // visit behind one that would not open.
+      offerNextDraft(recoverableRef.current?.slot ?? draft.slot);
+      return;
+    }
+    // Back with the file it had, so Save writes there again;
+    // and, unless that file already held it, as work still to
+    // save — it is a draft because it was not written down,
+    // and coming back must not make it look as if it had been.
+    setDocPath(draft.path);
+    if (!draft.saved) setSavedAt(-1);
+    // A closed tab's draft is this tab's now: kept in its slot
+    // at once, and only then let go of by the old one. Let go
+    // of first, its pictures were listed by no draft until this
+    // tab's was written a breath later — another tab's draft
+    // swept them as stale, and a crash or a close in that time
+    // lost the whole document.
+    if (draft.slot !== draftSlot) {
+      const restored = liveSession.current;
+      const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved };
+      void (async () => {
+        await (slotReady.current ?? Promise.resolve(0));
+        // Not over a draft this tab is still offering from its
+        // own slot; the old slot then waits for the next.
+        const offered = recoverableRef.current;
+        if (!restored || draftSlot < 0 || (offered && offered.slot === draftSlot)) return;
+        await putDraft(restored, () => true, notes, [...draft.parts, ...(offered?.parts ?? [])]);
+        await clearDraft(draft.slot, true);
+        releaseMovedSlot(draft.slot);
+      })().catch(() => {
+        // Kept where it was: offered again rather than lost.
+      });
+    }
+    offerNextDraft(draft.slot);
+  };
+
   const placeImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (file) void whenStarted(file.name).then((ok) => ok && placeFileNow.current(file));
+    if (!file) return;
+    const placed = whenStarted(file.name).then((ok) => {
+      if (ok) placeFileNow.current(file);
+      return placing.current;
+    });
+    // What is asked for after it waits for the picture to be on the page.
+    if (!liveSession.current) starting.current = Promise.all([starting.current, placed]);
   };
   const placeFileNow = useRef(placeImageFile);
   placeFileNow.current = placeImageFile;
@@ -17447,6 +17628,8 @@ export function App() {
         const start = () => gatherAlerts(gathered);
         placing.current = placing.current.then(start, start);
       }
+      // What is on the page is kept before a pile of files is taken in.
+      if (placed.length > 1) placing.current = placing.current.then(() => letDraftCatchUp(0));
       files.forEach((file, i) => {
         if (kinds[i] === "document") unopened.push(named(file));
         else if (kinds[i]) placeImageFile(file);
@@ -17597,6 +17780,7 @@ export function App() {
       const start = () => gatherAlerts(gathered);
       placing.current = placing.current.then(start, start);
     }
+    if (placed.length > 1) placing.current = placing.current.then(() => letDraftCatchUp(0));
     for (const [path, kind] of rest) {
       if (kind === "document") {
         unopened.push(baseName(path));
@@ -17676,7 +17860,8 @@ export function App() {
   // Files dropped anywhere in the window — on the panel, the rail, the
   // bar — are taken as a drop on the canvas is: there they did nothing,
   // and the browser was left to open the picture in place of the editor.
-  // Not into a field. Over a window, what its own fields do not take is
+  // On a field too, which has no use for a file: a photograph let go of
+  // over the X box was thrown away, unsaid. Over a window, it is
   // taken once it closes (`takeFiles` waits): it was thrown away without
   // a word, and a photograph dropped while the develop window was up
   // never came.
@@ -17688,7 +17873,6 @@ export function App() {
     const drop = (e: DragEvent) => {
       if (e.defaultPrevented || !e.dataTransfer?.files.length) return;
       e.preventDefault();
-      if (isTextEntry(e.target)) return;
       takeFilesRef.current(Array.from(e.dataTransfer.files));
     };
     window.addEventListener("dragover", over);
@@ -18751,7 +18935,7 @@ export function App() {
         e.preventDefault();
         return;
       }
-      if (toolDragRef.current || handleDragRef.current) cancelGesture(true);
+      if (handleHeld()) cancelGesture(true);
       for (const m of menusRef.current) {
         const entry = findEntry(m.entries, row);
         if (entry) {
@@ -18842,96 +19026,18 @@ export function App() {
               // In place of what is on the page, so what is there and
               // not saved is asked about first, as New and Open ask.
               if (!mayDiscard()) return;
-              const draft = recoverable;
-              // Once: a second press while its pictures were read restored
-              // it again, and the next draft waiting was hidden from every
-              // tab for the rest of the visit.
-              if (restoring.current === draft) return;
-              restoring.current = draft;
-              // Once the engine is there: on the first visit after an
-              // update the bar is up seconds before it, and the draft
-              // "could not be opened".
-              if (!(await whenStarted("The draft"))) {
-                restoring.current = null;
-                return;
-              }
-              const still = stillAsAsked();
-              // After a move of it out of this tab's slot already under way,
-              // which says where it went: read before, it was restored and
-              // also kept where the move put it, and offered twice later.
-              await movingDraft.current?.catch(() => {});
-              // Read failing, the press is let go of: held, Restore did
-              // nothing again for the rest of the visit.
-              let parts: Map<string, Uint8Array>;
+              // What is asked for after it, before the engine is there,
+              // waits for the draft to be on the page.
+              let restored: () => void = () => {};
+              const waits = liveSession.current === null;
+              const whole = new Promise<void>((done) => (restored = done));
               try {
-                parts = await getDraftParts(draft.parts);
-              } catch (err) {
-                restoring.current = null;
-                alert(`The draft could not be read: ${said(err)}`);
-                return;
-              }
-              // Kept, and still offered.
-              if (!still()) {
-                restoring.current = null;
-                return;
-              }
-              // Said, as a big file's opening is, by the size of what
-              // comes back with its pictures: twelve photographs held
-              // the page ten seconds under a bar whose buttons did
-              // nothing.
-              let size = draft.bytes.length;
-              for (const b of parts?.values() ?? []) size += b.length;
-              const name = draft.name ?? "the draft";
-              const open = () => {
-                if (!openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map())) return false;
-                setRecoverable(null);
-                return true;
-              };
-              if (!(await saidOpening(name, size, open))) {
-                restoring.current = null;
-                // Kept: let go of, it stood in this tab's own slot, and the
-                // next edit wrote the page over it. It moves out of the way
-                // and is offered again on the next visit — or here, if
-                // there is no place for it.
-                try {
-                  await moveOfferedOut();
-                } catch {
-                  return;
-                }
-                // The rest are still offered: they waited until the next
-                // visit behind one that would not open.
-                offerNextDraft(recoverableRef.current?.slot ?? draft.slot);
-                return;
-              }
-              // Back with the file it had, so Save writes there again;
-              // and, unless that file already held it, as work still to
-              // save — it is a draft because it was not written down,
-              // and coming back must not make it look as if it had been.
-              setDocPath(draft.path);
-              if (!draft.saved) setSavedAt(-1);
-              // A closed tab's draft is this tab's now: kept in its slot
-              // at once, and only then let go of by the old one. Let go
-              // of first, its pictures were listed by no draft until this
-              // tab's was written a breath later — another tab's draft
-              // swept them as stale, and a crash or a close in that time
-              // lost the whole document.
-              if (draft.slot !== draftSlot) {
-                const restored = liveSession.current;
-                const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved };
-                void (async () => {
-                  await (slotReady.current ?? Promise.resolve(0));
-                  // Not over a draft this tab is still offering from its
-                  // own slot; the old slot then waits for the next.
-                  const offered = recoverableRef.current;
-                  if (!restored || draftSlot < 0 || (offered && offered.slot === draftSlot)) return;
-                  await putDraft(restored, () => true, notes, [...draft.parts, ...(offered?.parts ?? [])]);
-                  await clearDraft(draft.slot, true);
-                  releaseMovedSlot(draft.slot);
-                })().catch(() => {
-                  // Kept where it was: offered again rather than lost.
+                await restoreDraft(() => {
+                  if (waits) starting.current = Promise.all([starting.current, whole]);
                 });
+              } finally {
+                restored();
               }
-              offerNextDraft(draft.slot);
             }}
           >
             Restore
@@ -19991,7 +20097,13 @@ export function App() {
           onCancel={() => setNewDocOpen(false)}
           onCreate={(w, h, useCmyk, dpi) => {
             setNewDocOpen(false);
-            void whenStarted("The new document").then((ok) => ok && newDocument(useCmyk, w, h, dpi, true));
+            const waits = liveSession.current === null;
+            void whenStarted("The new document").then(
+              // Asked again where it had to wait: a draft restored, or a
+              // picture placed, before the engine was there is on the page
+              // now, and went without a word.
+              (ok) => ok && (!waits || mayDiscardNow.current()) && newDocument(useCmyk, w, h, dpi, true),
+            );
           }}
         />
       )}
@@ -20721,7 +20833,7 @@ export function App() {
           )}
         </nav>
         <main
-          className={`canvas-host${BRUSH_TOOLS.has(tool) ? " brushing" : ""}${
+          className={`canvas-host${BRUSH_TOOLS.has(tool) ? " brushing" : holdsLaidOver(tool) ? "" : DRAWING_TOOLS.has(tool) ? " drawing-over" : " beneath"}${
             painting || cloning
               ? " painting"
               : tool === "Hand"
@@ -20737,8 +20849,15 @@ export function App() {
                         : ""
           }`}
           ref={hostRef}
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={onHostDrop}
+          // Words dragged to the box being typed in are the box's own to
+          // take, from in it as from another window: every drop on the
+          // canvas being the canvas's, they went nowhere.
+          onDragOver={(e) => {
+            if (!isTextEntry(e.target) || e.dataTransfer.types.includes("Files")) e.preventDefault();
+          }}
+          onDrop={(e) => {
+            if (!isTextEntry(e.target) || e.dataTransfer.types.includes("Files")) onHostDrop(e);
+          }}
           // A number typed into the panel is taken before the press does
           // anything: the press picks another layer, the field is drawn
           // afresh for it, and the typing went with the old one, unsaid.
@@ -25748,7 +25867,7 @@ function TraceDialog({
         <h2>Trace {name} into shapes</h2>
         <figure className="trace-preview">
           {preview ? (
-            <img src={preview} alt="Trace preview" />
+            <img src={preview} alt="Trace preview" draggable={false} />
           ) : (
             <span className="modal-note">{failed ?? "Tracing…"}</span>
           )}

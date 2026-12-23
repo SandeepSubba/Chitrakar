@@ -840,9 +840,11 @@ fn lays_in_place(doc: &Document, id: NodeId) -> bool {
 
 /// Whether a layer that has to go as pixels cannot go as pixels of its
 /// own, laid down by one blend: one drawn where it stands
-/// (`lays_in_place`), or one blended with several effects on a side, each
-/// of which meets the page by the blend in turn. What is under it goes
-/// into the picture with it.
+/// (`lays_in_place`), or one blended with several effects on a side, or
+/// with one and the layer itself, each of which meets the page by the
+/// blend in turn. (Two that multiply the page in turn multiply it by the
+/// two multiplied, and so with the others of that kind: those can go.)
+/// What is under it goes into the picture with it.
 fn reads_what_is_under(doc: &Document, id: NodeId) -> bool {
     lays_in_place(doc, id)
         || doc.node(id).is_ok_and(|n| {
@@ -850,6 +852,22 @@ fn reads_what_is_under(doc: &Document, id: NodeId) -> bool {
                 && [false, true]
                     .iter()
                     .any(|&over| n.effects.iter().filter(|e| e.over() == over).count() > 1)
+                || !matches!(
+                    n.blend,
+                    BlendMode::Normal
+                        | BlendMode::Multiply
+                        | BlendMode::Screen
+                        | BlendMode::Darken
+                        | BlendMode::Lighten
+                ) && n.effects.iter().any(|e| {
+                    !e.over()
+                        && e.draws()
+                        && !matches!(
+                            e,
+                            chitrakar_doc::Effect::ColorOverlay { .. }
+                                | chitrakar_doc::Effect::Blur { .. }
+                        )
+                })
         })
 }
 
@@ -1475,7 +1493,26 @@ impl Page {
             (pw * over).ceil().max(1.0) as usize,
             (ph * over).ceil().max(1.0) as usize,
         );
-        let mut surface = chitrakar_render::Surface::new(w as u32, h as u32);
+        // And with room past that for what an effect reads there, cut off
+        // below as an export of the page cuts it: a group's blurred
+        // silhouette, or its shadow's, stopped at the surface's own edge,
+        // and the shadow of a shape hanging off the page was not on it.
+        let reads = chitrakar_render::effects_reach(&alone) * 2.0
+            + chitrakar_render::softening_reach(&alone);
+        let room = if reads > 0.0 {
+            ((reads * over).ceil() as u32)
+                .saturating_add(2)
+                .min(1024)
+                .min(chitrakar_render::room_within(
+                    w as u32,
+                    h as u32,
+                    (2 * w as u64 * h as u64).max(4_000_000),
+                )) as usize
+        } else {
+            0
+        };
+        let (full_w, full_h) = (w + 2 * room, h + 2 * room);
+        let mut surface = chitrakar_render::Surface::new(full_w as u32, full_h as u32);
         // Past the page's edge, since the surface is already what the page
         // shows: for the whole document that is the document, and for a
         // frame it is the frame, wherever it stands.
@@ -1485,18 +1522,26 @@ impl Page {
             chitrakar_render::ClipRect {
                 x0: 0,
                 y0: 0,
-                x1: w as u32,
-                y1: h as u32,
+                x1: full_w as u32,
+                y1: full_h as u32,
             },
             Transform {
                 a: over,
                 d: over,
-                e: bleed * over,
-                f: bleed * over,
+                e: bleed * over + room as f32,
+                f: bleed * over + room as f32,
                 ..Default::default()
             }
             .compose(self.view),
         )?;
+        if room > 0 {
+            let mut kept = chitrakar_render::Surface::new(w as u32, h as u32);
+            for (y, row) in kept.pixels.chunks_mut(w).enumerate() {
+                let from = (y + room) * full_w + room;
+                row.copy_from_slice(&surface.pixels[from..from + w]);
+            }
+            surface = kept;
+        }
         // The ink's bounding box; nothing to place when there is none.
         let inked = |x: usize, y: usize| surface.pixels[y * w + x].a > 0.0;
         let Some(y0) = (0..h).find(|&y| (0..w).any(|x| inked(x, y))) else {
@@ -7887,6 +7932,104 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(widest <= 16384, "a picture {widest} wide");
+    }
+
+    #[test]
+    fn a_shadow_from_off_the_page_is_in_a_blurred_groups_picture() {
+        // A shape hanging off the left edge, its shadow cast forty across
+        // onto the page, in a group out of focus: the picture reaches as
+        // far as the shadow does.
+        let mut doc = Document::new(200, 150, chitrakar_color::ColorMode::Rgb);
+        let group = add(&mut doc, chitrakar_doc::Node::group("g"), [0.0, 0.0]);
+        doc.apply(Command::SetEffects {
+            id: group,
+            effects: vec![chitrakar_doc::Effect::Blur { sigma: 0.5 }],
+        })
+        .unwrap();
+        let mut tile = shape(
+            "tile",
+            VectorShape::Rect {
+                width: 60.0,
+                height: 80.0,
+                radius: 0.0,
+            },
+            Some(BLUE),
+        );
+        tile.transform = Transform::translation(-50.0, 30.0);
+        tile.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 40.0,
+            dy: 24.0,
+            blur: 0.0,
+            color: RED,
+            opacity: 1.0,
+            spread: 0.0,
+        }];
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 0,
+            node: Box::new(tile),
+        })
+        .unwrap();
+        let content = content_of(&export_pdf_document(&doc).unwrap());
+        let across: f32 = content
+            .lines()
+            .filter(|l| l.ends_with(" cm") && l.contains(" 0 0 "))
+            .filter_map(|l| l.split(' ').next()?.parse().ok())
+            .fold(0.0, f32::max);
+        assert!(across > 49.0, "{across}: {content}");
+    }
+
+    /// A blended layer that goes as a picture goes with what is under it
+    /// where a shadow of its own is: each meets the page in turn, and laid
+    /// down as one they met it once.
+    #[test]
+    fn a_blended_layers_one_shadow_meets_the_page_on_its_own() {
+        let mut doc = Document::new(64, 40, chitrakar_color::ColorMode::Rgb);
+        let tile = add(
+            &mut doc,
+            shape(
+                "tile",
+                VectorShape::Rect {
+                    width: 20.0,
+                    height: 16.0,
+                    radius: 0.0,
+                },
+                Some(BLUE),
+            ),
+            [8.0, 4.0],
+        );
+        let shadow = chitrakar_doc::Effect::DropShadow {
+            dx: 2.0,
+            dy: 3.0,
+            blur: 2.0,
+            color: RED,
+            opacity: 0.8,
+            spread: 0.0,
+        };
+        let quiet = chitrakar_doc::Effect::DropShadow {
+            dx: 2.0,
+            dy: 3.0,
+            blur: 2.0,
+            color: RED,
+            opacity: 0.0,
+            spread: 0.0,
+        };
+        for (blend, effect, reads) in [
+            (BlendMode::Normal, &shadow, false),
+            (BlendMode::Multiply, &shadow, false),
+            (BlendMode::Difference, &shadow, true),
+            (BlendMode::Overlay, &shadow, true),
+            (BlendMode::Overlay, &quiet, false),
+        ] {
+            doc.apply(Command::SetBlendMode { id: tile, blend })
+                .unwrap();
+            doc.apply(Command::SetEffects {
+                id: tile,
+                effects: vec![effect.clone()],
+            })
+            .unwrap();
+            assert_eq!(reads_what_is_under(&doc, tile), reads, "{blend:?}");
+        }
     }
 
     #[test]

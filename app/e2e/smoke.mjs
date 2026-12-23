@@ -26423,6 +26423,24 @@ assert(
     Math.abs((await box()).width - wideBefore) < 1 && (await names()).length === drawn.length + 1,
     `a stroke is not turned with the page under it (${await names()})`,
   );
+  // And in the middle of a turn, the turn is let go of first.
+  await p.keyboard.press("v");
+  await rows("Rect 2").click();
+  const spin = await p.locator('[data-handle="rotate"]').boundingBox();
+  await p.mouse.move(spin.x + spin.width / 2, spin.y + spin.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(spin.x + 60, spin.y + 40, { steps: 5 });
+  await p.keyboard.press("Control+Alt+r");
+  await p.waitForTimeout(200);
+  await p.mouse.move(spin.x + 90, spin.y + 60, { steps: 3 });
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  const angle = await p.locator('input[aria-label="Angle"]').first().inputValue();
+  assert(Math.abs(Math.abs(parseFloat(angle)) - 90) < 0.1, `the layer is turned with the page and no more (${angle})`);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(200);
+  r = await box();
+  await p.keyboard.press("n");
   // The brush in hand, made wider, and everything put back.
   const width = () => p.locator('input[aria-label="Paint width"]').first().inputValue();
   const first = await width();
@@ -26580,6 +26598,180 @@ assert(
     /500×/.test(page) && (await names(p)).length === 1,
     `a page and a picture asked for early arrive (${await names(p)}; ${page.replace(/\s+/g, " ")})`,
   );
+  await p.close();
+  // And the other way about: a page asked for over a draft being restored
+  // is asked about once the draft is there.
+  p = await open(false);
+  await p.waitForTimeout(1000);
+  await draw(p, 40);
+  await p.waitForTimeout(2200);
+  await p.close();
+  p = await ctx.newPage();
+  await slow(p);
+  await p.goto("http://localhost:8123/", { waitUntil: "commit" });
+  await p.waitForSelector("#engine-canvas");
+  said.length = 0;
+  await p.locator('.recover button:text-is("Restore")').click();
+  await p.click('button[aria-label="New document"]');
+  await p.waitForTimeout(200);
+  await p.locator('.modal button:text-is("Create")').click();
+  await p.waitForTimeout(4000);
+  assert(said.length === 1 && /not been saved/.test(said[0]), `New over a draft on its way back asks (${said})`);
+  await ctx.close();
+}
+
+// 9en. The hundred-and-twenty-seventh audit. A marquee begun on the line of
+// a picked layer's graduated mask, or on its knob, picks a region and leaves
+// the mask; and a finger's tap that drifts a little with a region out lets
+// it go, or inside it leaves it, rather than carrying it or picking a speck.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 }, hasTouch: true });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const drag = async (x0, y0, x1, y1) => {
+    await p.mouse.move(r.x + x0, r.y + y0);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x1, r.y + y1, { steps: 5 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const steps = () => p.locator(".history-list button, .panel .history button").allTextContents();
+  await p.keyboard.press("r");
+  await drag(60, 60, 460, 360);
+  await p.click('.menu-label:text-is("Layer")');
+  await p.waitForTimeout(120);
+  await p.locator(".menu-pop .menu-item", { hasText: /^Mask/ }).first().hover();
+  await p.waitForTimeout(250);
+  await p.locator(".menu-item", { hasText: "Add graduated mask" }).first().click();
+  await p.waitForTimeout(250);
+  const knob = () => p.locator('[data-mask-end="from"]').evaluate((el) => [el.style.left, el.style.top].join());
+  const was = await knob();
+  const at = await p.locator('[data-mask-end="from"]').boundingBox();
+  await p.keyboard.press("m");
+  await drag(at.x + at.width / 2 - r.x, at.y + at.height / 2 - r.y, 380, 200);
+  const ants = () => p.locator(".region-ants, .selection-ants, .ants").count();
+  const picked = await ants();
+  assert(picked > 0 && (await knob()) === was, `a marquee begun on the mask's knob picks a region (${picked}, ${was} then ${await knob()})`);
+  const cdp = await ctx.newCDPSession(p);
+  const tap = async (x, y) => {
+    const send = (type, pts) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: pts });
+    const pt = (dx, dy) => [{ x: Math.round(r.x + x + dx), y: Math.round(r.y + y + dy), id: 1 }];
+    await send("touchStart", pt(0, 0));
+    await p.waitForTimeout(200);
+    await send("touchMove", pt(2, 1));
+    await p.waitForTimeout(20);
+    await send("touchMove", pt(3, 2));
+    await p.waitForTimeout(20);
+    await send("touchEnd", []);
+    await p.waitForTimeout(300);
+  };
+  const outline = () => p.locator(".region-ants, .selection-ants, .ants").first().evaluate((el) => el.outerHTML.replace(/style="[^"]*"/g, ""));
+  const before = await outline();
+  await tap(340, 150);
+  assert((await ants()) > 0 && (await outline()) === before, "a finger's tap inside the region leaves it where it was");
+  await tap(560, 420);
+  assert((await ants()) === 0, `and one outside lets it go (${await ants()})`);
+  await ctx.close();
+}
+
+// 9eo. The hundred-and-twenty-seventh audit's files. Words dropped on the
+// text box being typed in are the box's to take, and a file dropped on a
+// box in the panel is placed; the Export window's picture is not itself
+// dragged off as a file; Copy with words of a note picked is the browser's;
+// and the engine stopping while several files are placed is still said.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => (said.push(d.message()), void d.accept()));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const r = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("r");
+  await p.mouse.move(r.x + 60, r.y + 60);
+  await p.mouse.down();
+  await p.mouse.move(r.x + 200, r.y + 160, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(200);
+  /** Whether a drag over `at` carrying a file or words is the page's. */
+  const taken = (at, file) =>
+    p.evaluate(
+      ([at, file]) => {
+        const dt = new DataTransfer();
+        if (file) dt.items.add(new File([Uint8Array.from(atob(file), (c) => c.charCodeAt(0))], "dot.png", { type: "image/png" }));
+        else dt.setData("text/plain", "words");
+        return ["dragover", "drop"].map((t) => {
+          const e = new DragEvent(t, { bubbles: true, cancelable: true, dataTransfer: dt });
+          document.querySelector(at).dispatchEvent(e);
+          return e.defaultPrevented;
+        });
+      },
+      [at, file],
+    );
+  const dot = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const wide = await taken('input[aria-label="X position"]', dot);
+  await p.waitForTimeout(500);
+  assert(wide[1] && (await names()).includes("dot.png"), `a picture dropped on the X box is placed (${wide}; ${await names()})`);
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + 60, r.y + 300);
+  await p.waitForSelector("textarea.inline-text");
+  const words = await taken("textarea.inline-text");
+  const bare = await taken("#engine-canvas");
+  assert(!words[0] && !words[1] && bare[0], `words over the box typed in are its own (${words}, ${bare})`);
+  await p.keyboard.type("hello");
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Control+Shift+E");
+  await p.waitForSelector(".export-preview img");
+  assert(
+    (await p.locator(".export-preview img").getAttribute("draggable")) === "false",
+    "the Export window's picture is no file to drag",
+  );
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  // Copy with a note's words picked.
+  const kept = await p.evaluate(() => {
+    const note = document.createElement("div");
+    note.className = "recover import-notes";
+    note.textContent = "a note to be read";
+    document.querySelector(".app, #root").append(note);
+    getSelection().selectAllChildren(note);
+    const e = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(e);
+    getSelection().removeAllRanges();
+    const f = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(f);
+    note.remove();
+    return [e.defaultPrevented, f.defaultPrevented];
+  });
+  assert(!kept[0] && kept[1], `Copy takes the words picked, and the layer where none are (${kept})`);
+  // The engine stopping as the second of three files is placed.
+  said.length = 0;
+  const again = p.waitForEvent("load");
+  await p.evaluate((dot) => {
+    let nth = 0;
+    const was = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      if (++nth === 2) {
+        window.dispatchEvent(
+          new ErrorEvent("error", { error: new WebAssembly.RuntimeError("unreachable"), message: "unreachable" }),
+        );
+      }
+      return was.call(this);
+    };
+    const dt = new DataTransfer();
+    for (const n of ["a.png", "b.png", "c.png"])
+      dt.items.add(new File([Uint8Array.from(atob(dot), (c) => c.charCodeAt(0))], n, { type: "image/png" }));
+    document
+      .querySelector("#engine-canvas")
+      .dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  }, dot);
+  await Promise.race([again, p.waitForTimeout(6000)]);
+  assert(said.some((m) => /engine stopped/.test(m)), `the engine stopping in the middle of a drop is said (${said})`);
   await ctx.close();
 }
 

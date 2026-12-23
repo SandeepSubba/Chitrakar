@@ -542,12 +542,76 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         fonts.set_fantasy_family("DejaVu Sans");
         fonts.set_monospace_family("DejaVu Sans");
     }
-    // A letter a span's face lacks that another face the file asks for
-    // has is that face's span's to set, not the reader's to fall back for:
-    // the reader shapes a span's face over the whole line, and a fallback
-    // that covered the line (the bundled face covers most scripts) was set
-    // in place of every glyph, so a line in Inter with a word of Hebrew in
-    // another face came back wholly in the fallback.
+    // Where a letter a span's face lacks is taken from: the next face its
+    // own list of families gives, and the bundled one after them all — each
+    // cut down to the letters of the file that none before it has.
+    //
+    // Cut down, because the reader shapes a face over the whole line and
+    // lays down only what was missing — but for one that has every letter
+    // of the line, which it sets in place of all: a tick put a line of
+    // Liberation Serif in DejaVu Sans, and a word of Hebrew in another
+    // face the line round it. And a face is given whether or not it has the
+    // letter asked for, while there is one: the reader stops at the first
+    // letter with no answer, and one ideograph no face had took every tick
+    // and Greek letter after it.
+    let written: Vec<char> = std::str::from_utf8(data)
+        .map(|t| {
+            let set: std::collections::BTreeSet<char> = entities_read(t).chars().collect();
+            set.into_iter().filter(|c| !c.is_control()).collect()
+        })
+        .unwrap_or_default();
+    type Faces = Vec<usvg::fontdb::ID>;
+    let lists: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<usvg::fontdb::ID, Faces>>,
+    > = Default::default();
+    let select = usvg::FontResolver::default_font_selector();
+    opt.font_resolver.select_font = {
+        let lists = lists.clone();
+        let bundled = bundled.clone();
+        Box::new(move |font, db| {
+            let first = select(font, db)?;
+            // The faces of a family a browser would look in: those nearest
+            // the weight and the lean asked for, of which there are several
+            // where one is carried in parts — Latin in one, Cyrillic in the
+            // next, as a web font's are.
+            let mut then: Faces = Vec::new();
+            for family in font.families() {
+                let usvg::FontFamily::Named(name) = family else {
+                    continue;
+                };
+                let leans = font.style() != usvg::FontStyle::Normal;
+                let off = |f: &usvg::fontdb::FaceInfo| {
+                    (
+                        (f.style != usvg::fontdb::Style::Normal) != leans,
+                        f.weight.0.abs_diff(font.weight()),
+                    )
+                };
+                let of: Vec<&usvg::fontdb::FaceInfo> = db
+                    .faces()
+                    .filter(|f| f.families.iter().any(|(n, _)| n == name))
+                    .collect();
+                // (The first family's as the reader chose of them.)
+                let near = match of.iter().find(|f| f.id == first) {
+                    Some(f) => Some(off(f)),
+                    None => of.iter().map(|f| off(f)).min(),
+                };
+                for f in of {
+                    if Some(off(f)) == near && f.id != first && !then.contains(&f.id) {
+                        then.push(f.id);
+                    }
+                }
+            }
+            then.extend(bundled.iter().copied());
+            let mut lists = lists.lock().unwrap_or_else(|p| p.into_inner());
+            let list = lists.entry(first).or_default();
+            for f in then {
+                if f != first && !list.contains(&f) {
+                    list.push(f);
+                }
+            }
+            Some(first)
+        })
+    };
     let fallback = usvg::FontResolver::default_fallback_selector();
     // Only a face some text asks for by name: any face the file carries
     // was enough, and a letter of a span whose face lacked it came out as
@@ -556,86 +620,87 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         .iter()
         .map(|n| n.to_lowercase())
         .collect();
-    let rests: std::sync::Mutex<std::collections::HashMap<_, Option<usvg::fontdb::ID>>> =
-        Default::default();
+    // What was cut of the second of each of these for text in the first:
+    // the face made, or nothing where it has nothing to add.
+    type Cuts =
+        std::collections::HashMap<(usvg::fontdb::ID, usvg::fontdb::ID), Option<usvg::fontdb::ID>>;
+    let cuts: std::sync::Mutex<(Cuts, usize)> = Default::default();
     opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
-        let has = |f: usvg::fontdb::ID, c: char| {
-            db.with_face_data(f, |data, index| {
-                chitrakar_render::text::face_has_char(data, index, c)
-            })
-            .unwrap_or(false)
-        };
-        // One family is often carried as several faces of a weight, each
-        // with its own letters — Latin in one, Cyrillic in the next, as a
-        // web font's are — and what the line's lacks is its twin's to
-        // set: the letters of the rest came in as nothing, unsaid.
-        let line = used.first().and_then(|id| db.face(*id));
-        let twins: Vec<usvg::fontdb::ID> = line
-            .filter(|l| !bundled.contains(&l.id))
-            .map(|l| {
-                db.faces()
-                    .filter(|f| f.id != l.id && f.weight == l.weight && f.style == l.style)
-                    .filter(|f| f.families.iter().any(|n| l.families.contains(n)))
-                    .map(|f| f.id)
-                    .collect()
-            })
+        let first = *used.first()?;
+        let list = lists
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&first)
+            .cloned()
             .unwrap_or_default();
-        if let Some(twin) = twins
-            .iter()
-            .find(|f| !bundled.contains(f) && !used.contains(f) && has(**f, c))
-        {
-            return Some(*twin);
+        let mut cuts = cuts.lock().unwrap_or_else(|p| p.into_inner());
+        let (cuts, held) = &mut *cuts;
+        for (k, &face) in list.iter().enumerate() {
+            let made = match cuts.get(&(first, face)) {
+                Some(made) => *made,
+                None => {
+                    let glyphs = |id: usvg::fontdb::ID, of: &[char]| {
+                        db.with_face_data(id, |data, index| {
+                            chitrakar_render::text::glyphs_of(data, index, of)
+                        })
+                        .unwrap_or_default()
+                    };
+                    let mut lacking = written.clone();
+                    for before in std::iter::once(&first).chain(&list[..k]) {
+                        let has: std::collections::HashSet<u32> =
+                            glyphs(*before, &lacking).into_iter().map(|p| p.0).collect();
+                        lacking.retain(|c| !has.contains(&(*c as u32)));
+                    }
+                    let pairs = glyphs(face, &lacking);
+                    // Not past what the faces of one file are read up to.
+                    let cut = db
+                        .with_face_data(face, |data, index| {
+                            (index == 0 && *held + data.len() <= CARRIED_MOST)
+                                .then(|| crate::subset::answering_only(data, pairs))
+                                .flatten()
+                        })
+                        .flatten();
+                    let made = cut.and_then(|cut| {
+                        *held += cut.len();
+                        let db = std::sync::Arc::make_mut(db);
+                        let source = usvg::fontdb::Source::Binary(std::sync::Arc::new(cut));
+                        let id = db.load_font_source(source).first().copied()?;
+                        // By a name nothing asks for: by its own it was one
+                        // more face of the family, and the next text in it
+                        // was set in what this one lacked.
+                        let mut info = db.face(id)?.clone();
+                        db.remove_face(id);
+                        for (name, _) in &mut info.families {
+                            *name = format!("{name} \u{1}{}", cuts.len());
+                        }
+                        Some(db.push_face_info(info))
+                    });
+                    cuts.insert((first, face), made);
+                    made
+                }
+            };
+            if let Some(made) = made.filter(|id| !used.contains(id)) {
+                return Some(made);
+            }
         }
-        let mut rests = rests.lock().unwrap_or_else(|p| p.into_inner());
-        // (Nor the cut-down one made below for another line, which is the
-        // bundled one by name: taken for a face the file carries, it left
-        // every line but the first without its tick.)
-        let made: Vec<usvg::fontdb::ID> = rests.values().copied().flatten().collect();
+        // None of the span's own: a letter another span's face has is that
+        // span's to set. (Not one the cuts above were made of.)
         let elsewhere = db
             .faces()
             .filter(|f| !bundled.contains(&f.id) && !used.contains(&f.id))
-            .filter(|f| !made.contains(&f.id))
             .filter(|f| {
                 f.families
                     .iter()
                     .any(|(n, _)| asked.contains(&n.to_lowercase()))
             })
-            .any(|f| has(f.id, c));
+            .any(|f| {
+                db.with_face_data(f.id, |data, index| {
+                    chitrakar_render::text::face_has_char(data, index, c)
+                })
+                .unwrap_or(false)
+            });
         if elsewhere {
             return None;
-        }
-        // A letter the line's own face lacks is set from the bundled one
-        // with nothing in it but what that face lacks: a fallback that has
-        // every letter of the line is set in place of them all, and one
-        // tick put a whole line of Liberation Serif in DejaVu Sans. (Not a
-        // letter that joins its neighbours, which is shaped with them.)
-        let first = used.first().filter(|id| !bundled.contains(id));
-        if let Some(first) = first.filter(|_| chitrakar_render::text::stands_alone(c)) {
-            if !rests.contains_key(first) && rests.len() < 16 {
-                let made = db
-                    .with_face_data(*first, |data, index| {
-                        let mut lacking =
-                            chitrakar_render::text::characters_lacking(FACE, data, index);
-                        lacking.retain(|(c, _)| {
-                            char::from_u32(*c).is_none_or(|c| !twins.iter().any(|f| has(*f, c)))
-                        });
-                        crate::subset::answering_only(FACE, lacking)
-                    })
-                    .flatten()
-                    .and_then(|rest| {
-                        let source = usvg::fontdb::Source::Binary(std::sync::Arc::new(rest));
-                        std::sync::Arc::make_mut(db)
-                            .load_font_source(source)
-                            .first()
-                            .copied()
-                    });
-                rests.insert(*first, made);
-            }
-            if let Some(Some(rest)) = rests.get(first) {
-                if !used.contains(rest) {
-                    return Some(*rest);
-                }
-            }
         }
         fallback(c, used, db)
     });
@@ -1142,6 +1207,10 @@ fn without_urls(text: &str) -> String {
     out
 }
 
+/// The most of the faces one file carries that are read, and that are cut
+/// from them for the letters others lack.
+const CARRIED_MOST: usize = 32 << 20;
+
 /// The font files a drawing carries in data addresses — `@font-face`
 /// sources in its style sheets, quoted or not — that are TrueType or
 /// OpenType with a table directory that fits in the file, which is what
@@ -1151,7 +1220,6 @@ fn without_urls(text: &str) -> String {
 /// and stopped the engine. Held to a total, as everything a file asks
 /// for is.
 fn carried_faces(data: &[u8]) -> Vec<CarriedFace> {
-    const MOST: usize = 32 << 20;
     let Ok(text) = std::str::from_utf8(data) else {
         return Vec::new();
     };
@@ -1173,7 +1241,7 @@ fn carried_faces(data: &[u8]) -> Vec<CarriedFace> {
             .get(4..6)
             .map(|n| u16::from_be_bytes([n[0], n[1]]) as usize);
         let fits = tables.is_some_and(|n| n > 0 && 12 + 16 * n <= bytes.len());
-        if single && fits && total + bytes.len() <= MOST {
+        if single && fits && total + bytes.len() <= CARRIED_MOST {
             total += bytes.len();
             let (weight, style) = face_look(&lower, &range);
             out.push(CarriedFace {
@@ -2583,6 +2651,7 @@ fn effects_of(
     let mut page = Page {
         at,
         edge: std::cell::Cell::new(None),
+        whole: std::cell::Cell::new(None),
         soft: None,
     };
     for filter in group.filters() {
@@ -2714,10 +2783,13 @@ fn effects_of(
         }
     }
     // Half covered at full opacity is no fade at all.
+    // What a shadow says of it is the opacity itself; an outline's edge is
+    // that and as much again as the layer's colours are see-through.
     let fade = page
-        .edge
+        .whole
         .get()
-        .map(|edge| (2.0 * edge).clamp(0.0, 1.0))
+        .or(page.edge.get().map(|edge| 2.0 * edge))
+        .map(|fade| fade.clamp(0.0, 1.0))
         .filter(|fade| *fade > 1e-3 && *fade < 0.999);
     Some((out, fade))
 }
@@ -2835,6 +2907,9 @@ struct Page {
     at: usvg::Transform,
     /// Where an outline among the effects puts its edge, as a coverage.
     edge: std::cell::Cell<Option<f32>>,
+    /// The layer's own opacity, where a shadow among them says it: as far
+    /// as its spread is gained, or as its hole is taken from.
+    whole: std::cell::Cell<Option<f32>>,
     /// What the layer blurred and its alpha are called, when the filter
     /// blurs it first: what the rest reads in place of the source.
     soft: Option<(String, String)>,
@@ -3165,6 +3240,7 @@ impl Page {
         use usvg::filter::{ColorMatrixKind, CompositeOperator, Input, Kind, TransferFunction};
         let (mut dx, mut dy, mut blur, mut inverted, mut grown) = (0.0, 0.0, 0.0, false, None);
         let mut spread = 0.0;
+        let mut full: Option<f32> = None;
         for _ in 0..16 {
             let input = match p.kind() {
                 Kind::Offset(o) => {
@@ -3232,6 +3308,21 @@ impl Page {
                             if t.len() == 2 && t[0] == 1.0 && t[1] == 0.0 =>
                         {
                             inverted = true;
+                            self.whole.set(Some(1.0));
+                        }
+                        // The same of a layer faded, from where it is whole.
+                        TransferFunction::Linear { slope, intercept }
+                            if *slope <= -1.0 && (intercept - 1.0).abs() < 1e-6 =>
+                        {
+                            inverted = true;
+                            self.whole.set(Some(-1.0 / slope));
+                        }
+                        // And a spread of one gained as far as that, met
+                        // after it, walked back.
+                        TransferFunction::Linear { slope, intercept }
+                            if *slope > 0.0 && *slope < 1.0 && intercept.abs() < 1e-6 =>
+                        {
+                            full = Some(*slope);
                         }
                         // The exporter's hard edge for an outline.
                         TransferFunction::Linear { slope, intercept } if *slope >= 100.0 => {
@@ -3243,7 +3334,8 @@ impl Page {
                         TransferFunction::Linear { slope, intercept }
                             if *slope > 1.0 && intercept.abs() < 1e-6 =>
                         {
-                            spread = 1.0 - 1.0 / slope;
+                            spread = 1.0 - 1.0 / (slope * full.unwrap_or(1.0));
+                            self.whole.set(Some(full.unwrap_or(1.0)));
                         }
                         _ => return None,
                     }
@@ -7336,6 +7428,46 @@ mod tests {
         }
     }
 
+    /// What a line's face lacks comes from the next family its text lists,
+    /// and then from the bundled face, letter by letter; and a letter that
+    /// none of them has takes no other with it.
+    #[test]
+    fn a_missing_letter_takes_no_other_with_it() {
+        use chitrakar_render::text::{characters_lacking, face_has_char};
+        let serif = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        let mono = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        let one = characters_lacking(FACE, mono, 0)[..1].to_vec();
+        let small = crate::subset::answering_only(FACE, one).unwrap();
+        let all = characters_lacking(serif, &small, 0);
+        let cut = |text: &str| {
+            let asked = all
+                .iter()
+                .filter(|(c, _)| char::from_u32(*c).is_some_and(|c| text.contains(c)));
+            crate::subset::answering_only(serif, asked.copied().collect()).unwrap()
+        };
+        let sheet = rule("A", "", &cut("Latin ")) + &rule("B", "", &cut("жито"));
+        let whole = rule("A", "", serif);
+        let line = |family: &str, said: &str| {
+            format!(r#"<text y="50" font-size="40" font-family="{family}">{said}</text>"#)
+        };
+        // The next family's, where it is listed.
+        assert_eq!(
+            set_in(&sheet, &line("A, B", "Latin жито")),
+            set_in(&whole, &line("A", "Latin жито"))
+        );
+        // Where it is not, the bundled one's, though other text asks for B.
+        let beside = r#"<text y="90" font-size="40" font-family="B">ж</text>"#;
+        let two = set_in(&sheet, &(line("A", "Latin жито") + beside)).1;
+        let alone = set_in(&sheet, &line("A", "Latin")).1 + set_in(&sheet, beside).1;
+        assert!(two > alone + 3, "{two} outlines against {alone}");
+        // An ideograph ahead of them, which nothing here has.
+        assert!(!face_has_char(FACE, 0, '日'));
+        assert_eq!(
+            set_in(&sheet, &line("A, B", "日Latin жито")).1,
+            set_in(&whole, &line("A", "日Latin жито")).1
+        );
+    }
+
     /// A letter carried faces lack is set on every line that has it, also
     /// where some text asks for the bundled face by name: the face cut
     /// down for the first line was taken for one the file carries, and
@@ -10276,6 +10408,7 @@ mod tests {
             let page = Page {
                 at: usvg::Transform::from_scale(scale, scale),
                 edge: std::cell::Cell::new(None),
+                whole: std::cell::Cell::new(None),
                 soft: None,
             };
             for k in 2..240 {

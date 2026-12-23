@@ -3502,9 +3502,14 @@ fn gathered(
         // (`a_mask_inside_a_masked_layer_is_drawn`), and the random
         // pages went from 3081 drawn to 3107 with none apart.
 
+        let fullest = match wearing_clone {
+            Some(_) => 1.0,
+            None => chitrakar_render::fullest_cover(doc, child),
+        };
+        let soft_worn = chitrakar_doc::Effect::blur_of(effects_here) > 0.0;
         let shadings: Vec<Shading> = effects_here
             .iter()
-            .map(|e| effect_of(doc, e, fx_parent, worn_opacity))
+            .map(|e| effect_of(doc, e, fx_parent, worn_opacity, (fullest, soft_worn)))
             .collect::<Option<Vec<_>>>()?
             .into_iter()
             .flatten()
@@ -5237,8 +5242,11 @@ fn gathered(
                     None => ([0.0, 0.0], [0.0; 3]),
                 };
                 let said = match s.spread {
-                    Spread::Band { inside, .. } => [2.0, inside, cut[0], cut[1]],
-                    _ => [if s.invert { 1.0 } else { 0.0 }, 0.0, cut[0], cut[1]],
+                    // (A 3 for a layer out of focus, which has no hairlines.)
+                    Spread::Band { inside, soft, .. } => {
+                        [if soft { 3.0 } else { 2.0 }, inside, cut[0], cut[1]]
+                    }
+                    _ => [if s.invert { 1.0 } else { 0.0 }, s.whole, cut[0], cut[1]],
                 };
                 // A bevel's field is heights: the silhouette in white,
                 // its colour coming at the stamp, once it is lit.
@@ -7447,6 +7455,9 @@ struct Shading {
     over: bool,
     /// Built from the hole around the layer instead of the layer.
     invert: bool,
+    /// How covered the layer is where it is whole, which the hole is taken
+    /// from: its own opacity.
+    whole: f32,
     /// Held to the layer's own coverage on the way down, which is what
     /// keeps an inner shadow inside the silhouette.
     inside: bool,
@@ -7492,7 +7503,8 @@ enum Spread {
     /// band. Two passes, since the exact Euclidean transform separates —
     /// one down each column, one along each row. `inside` is the
     /// coverage at which a pixel counts as part of the silhouette.
-    Band { width: f32, inside: f32 },
+    /// `soft` for a layer out of focus, which has no hairlines.
+    Band { width: f32, inside: f32, soft: bool },
 }
 
 /// A copy of a clone layer through any number of copies, none of them
@@ -7688,6 +7700,7 @@ fn effect_of(
     effect: &chitrakar_doc::Effect,
     parent: Transform,
     layer_opacity: f32,
+    (fullest, soft): (f32, bool),
 ) -> Option<Vec<Shading>> {
     use chitrakar_doc::Effect as E;
     let scale = parent.max_scale();
@@ -7735,7 +7748,15 @@ fn effect_of(
                     None => Spread::Still,
                 },
                 offset: along(*dx, *dy),
-                gain: [chitrakar_doc::spread_gain(*spread), tint[3]],
+                gain: [
+                    chitrakar_doc::spread_gain(*spread),
+                    if inner {
+                        tint[3]
+                    } else {
+                        tint[3] * layer_opacity
+                    },
+                ],
+                whole: layer_opacity.max(1e-3),
                 lit: None,
             })
             .map(|s| vec![s])
@@ -7777,6 +7798,7 @@ fn effect_of(
                 },
                 offset: [0.0; 2],
                 gain: [1.0, 0.0],
+                whole: 1.0,
                 lit: Some(Lit {
                     toward: [light.toward[0], light.toward[1]],
                     lift,
@@ -7810,6 +7832,7 @@ fn effect_of(
                     spread: Spread::Still,
                     offset: [0.0; 2],
                     gain: [1.0, 0.0],
+                    whole: 1.0,
                     lit: None,
                 }]);
             }
@@ -7843,10 +7866,12 @@ fn effect_of(
                 // otherwise have no inside at all, and cast no outline.
                 spread: Spread::Band {
                     width: w,
-                    inside: 0.5 * layer_opacity.max(1e-3),
+                    inside: chitrakar_render::outline_edge(layer_opacity, fullest),
+                    soft,
                 },
                 offset: [0.0; 2],
                 gain: [1.0, 0.0],
+                whole: 1.0,
                 lit: None,
             })
             .map(|s| vec![s])

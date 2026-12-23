@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-seventh: letters of an SVG's text gone where its
+     fonts come in parts or in a list, or after one no font has; no crash
+     draft while many photographs are placed, and the engine stopping among
+     them unsaid; a flat copy of the page dropped into it by a slip on the
+     Export window's picture; an outline drawn inside a faint shape as well
+     as round it; a shadow with a spread, or an inner shadow, not fading with
+     its layer; a PDF's shadows cut off at the page's edge and its blends
+     wrong under one; a marquee moving a mask; Auto making a small region
+     black and white; New over a draft on its way back, unasked.
      The hundred-and-twenty-sixth: a draft lost by pressing Restore before
      the engine had arrived, or written over once it would not open; a
      circle a little further out of shape with every combine; what Exclude
@@ -13602,6 +13611,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-seventh audit (December 2026).** Its check of
+  round 126: what a letter's face lacks is taken from the next faces its
+  text's own list gives, and the bundled one last, each cut down to what
+  none before it has and each tried in turn (`select_font` and
+  `select_fallback` in `svg_import.rs`); any handle's drag is let go of
+  before a person's chord, or a command on the layer (`ACTS_ON_LAYERS`);
+  New asks again once what it waited for is on the page, and what is asked
+  for before the engine is there waits for a restore to be done
+  (`restoreDraft`); a combine and a merge ask only of layers that show
+  (`showing_of`, `showingOf`); the two anchors a nudge left a few hundredths
+  apart are one (`fit::along_known`). Limits: a letter written as a base and
+  a mark apart can lose the marks after it where its font comes in parts; a
+  file dropped and then New, both before the engine is there, ends with the
+  file; uniting some hundreds of letters turned to shapes takes seconds.
+  Its editing pass, gradients and effects: an outline begins at half of what
+  the layer can cover by its own colours and children (`outline_edge`,
+  `fullest_cover`), and a rim is no hairline (`ridge` looks two pixels each
+  way), on both renderers and in an SVG; a spread is gained as far as the
+  layer's opacity, and an inner shadow's hole is taken from there (`Gain`,
+  `silhouette`), written and read back by the SVG roads (`Page::whole`); a
+  picture in a PDF is drawn with room past the page (`place_rendered`), and
+  a blended layer with one effect under it goes in with what is under it
+  (`reads_what_is_under`). Limits: a group holding shapes of very different
+  faintness outlines only those over half the strongest; an outline goes
+  round a hairline on the page and not in the SVG; a soft brush in a PDF
+  mixes as the reader mixes; a bevel in a turned group is lit otherwise by
+  Chromium.
+  Its files pass, the clipboard and drops: a draft owed for six seconds is
+  waited for before the next picture is taken in, and one before a pile of
+  them (`letDraftCatchUp`); the engine stopping speaks past the gathering
+  of a drop's messages; the Export and Trace pictures are no files to drag;
+  words dropped on the box typed in are its own, a file dropped on a box in
+  the panel is placed, and Copy takes words picked in a note. Limits:
+  thousands of short lines in one text block take seconds a letter; SVG
+  markup dragged in as words does nothing.
+  Its interface pass, selections: a mask's and a gradient's handles are for
+  Move, Node and Gradient, and a gradient's for the shape tools too
+  (`laidOver`, `.beneath`); a finger's or a pen's
+  tap that drifts is a tap (`tapDrifts`); the histogram and Auto are read
+  from the region's own pixels, as far as it is picked (`histogram`); a
+  layer goes into a frame by what its mask shows (`shown_bounds_of`).
+  Limits: the bucket on a shape recolours all of it, region or not; Select ›
+  Layer's shape takes in what a frame hides.
   **A hundred-and-twenty-sixth audit (December 2026).** Its check of
   round 125: a filter in a frame reads the frame's ground, and the page
   under one drawn where it stands (`held_under`); a layer shown alone inside

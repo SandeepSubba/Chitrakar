@@ -2284,23 +2284,34 @@ fn fs_field(in: ImageOut) -> @location(0) vec4f {
     // pixels with the same share of the composite taken, the same least
     // coverage (0.4 of the half that is an edge, which is the CPU's 0.2
     // of the layer's opacity) and the same margin (0.08 of that).
-    if in.params.x == 2.0 {
+    if in.params.x >= 2.0 {
         let size = vec2i(textureDimensions(image));
         let here = vec2i(floor(in.uv * vec2f(size)));
         let c = field_cover(here, size, in.alpha);
         let faint = 0.4 * in.params.y;
-        let thin = c > faint
+        let thin = in.params.x == 2.0 && c > faint
             && ridge(
                 c,
-                field_cover(here - vec2i(1, 0), size, in.alpha),
-                field_cover(here + vec2i(1, 0), size, in.alpha),
-                field_cover(here - vec2i(0, 1), size, in.alpha),
-                field_cover(here + vec2i(0, 1), size, in.alpha),
+                vec4f(
+                    field_cover(here - vec2i(1, 0), size, in.alpha),
+                    field_cover(here + vec2i(1, 0), size, in.alpha),
+                    field_cover(here - vec2i(2, 0), size, in.alpha),
+                    field_cover(here + vec2i(2, 0), size, in.alpha),
+                ),
+                vec4f(
+                    field_cover(here - vec2i(0, 1), size, in.alpha),
+                    field_cover(here + vec2i(0, 1), size, in.alpha),
+                    field_cover(here - vec2i(0, 2), size, in.alpha),
+                    field_cover(here + vec2i(0, 2), size, in.alpha),
+                ),
                 0.08 * faint,
             );
         return vec4f(select(0.0, 1.0, a >= in.params.y || thin));
     }
-    let cover = select(a, 1.0 - a, in.params.x != 0.0);
+    // The hole is round the layer where it is whole, which is where it is
+    // as covered as its opacity (`params.y`).
+    let hole = 1.0 - min(a / max(in.params.y, 1e-3), 1.0);
+    let cover = select(a, hole, in.params.x != 0.0);
     return in.grad * cover;
 }
 
@@ -2320,9 +2331,18 @@ fn field_cover(p: vec2i, size: vec2i, alpha: f32) -> f32 {
 // edge — which is not the same noise here as on the CPU — makes no ridge.
 // And a crest by more than it is a slope: falling away across further
 // than it rises the other way (the CPU renderer's `ridge`).
-fn ridge(c: f32, l: f32, r: f32, u: f32, d: f32, step: f32) -> bool {
-    let across_x = c >= max(l, r) - step && (c > l + step || c > r + step) && max(u, d) - c <= c - min(l, r);
-    let across_y = c >= max(u, d) - step && (c > u + step || c > d + step) && max(l, r) - c <= c - min(u, d);
+// And falling away on both sides within two pixels (`z` and `w`, the ones
+// past the neighbours), or it is the rim of a shape and not a line.
+fn crest(c: f32, n: vec4f, step: f32) -> bool {
+    return c >= max(n.x, n.y) - step
+        && (c > n.x + step || c > n.y + step)
+        && (c > n.x + step || c > n.z + step)
+        && (c > n.y + step || c > n.w + step);
+}
+
+fn ridge(c: f32, h: vec4f, v: vec4f, step: f32) -> bool {
+    let across_x = crest(c, h, step) && max(v.x, v.y) - c <= c - min(h.x, h.y);
+    let across_y = crest(c, v, step) && max(h.x, h.y) - c <= c - min(v.x, v.y);
     return across_x || across_y;
 }
 

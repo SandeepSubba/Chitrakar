@@ -2030,6 +2030,18 @@ fn worn_round(doc: &Document, id: NodeId) -> f32 {
 /// The box on the page a mask lets anything show in, with room for its
 /// softness: none for one inside out, or whose reach is not its shape's.
 fn mask_box(mask: &Mask, space: Transform) -> Option<[f32; 4]> {
+    mask_box_to(mask, space, 4.0, 2.0)
+}
+
+/// The box on the page a layer's mask lets it be *seen* in, its softness
+/// followed as far as the eye does: past twice its spread a fortieth shows.
+/// None where the mask holds it to no box.
+pub fn mask_shows_in(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
+    let mask = doc.node(id).ok()?.mask.as_ref()?;
+    mask_box_to(mask, ancestor_space(doc, id), 2.0, 0.0)
+}
+
+fn mask_box_to(mask: &Mask, space: Transform, spreads: f32, room: f32) -> Option<[f32; 4]> {
     if mask.invert {
         return None;
     }
@@ -2045,7 +2057,7 @@ fn mask_box(mask: &Mask, space: Transform) -> Option<[f32; 4]> {
         } => (transform, (0.0, 0.0, *width as f32, *height as f32)),
         _ => return None,
     };
-    let soft = mask.feather.max(0.0) * max_scale(space) * 4.0 + 2.0;
+    let soft = mask.feather.max(0.0) * max_scale(space) * spreads + room;
     let on = box_carried(space.compose(*t), &[x0, y0, x1, y1]);
     on.iter()
         .all(|v| v.is_finite())
@@ -3000,6 +3012,7 @@ fn lit_apart(
             here(clip),
             BlendMode::Normal,
             node.opacity,
+            (1.0, false),
             held,
         );
     }
@@ -3891,6 +3904,7 @@ fn lay_clone(
             clip,
             blend,
             node.opacity,
+            (1.0, false),
             cover,
         );
     }
@@ -3911,6 +3925,7 @@ fn lay_clone(
             clip,
             blend,
             node.opacity,
+            (1.0, false),
             cover,
         );
     }
@@ -3981,6 +3996,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
+                        (1.0, false),
                         None,
                     );
                 }
@@ -3997,6 +4013,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
+                        (1.0, false),
                         None,
                     );
                 }
@@ -4522,7 +4539,7 @@ const ROOM_PIXELS: u64 = 1 << 23;
 /// The widest margin `m` for which a `width`×`height` page grown by `m`
 /// on every side holds no more than `budget` pixels — none, for a page
 /// that holds that many already.
-fn room_within(width: u32, height: u32, budget: u64) -> u32 {
+pub fn room_within(width: u32, height: u32, budget: u64) -> u32 {
     let (w, h) = (width as f64, height as f64);
     let spare = budget as f64 - w * h;
     if spare <= 0.0 {
@@ -4899,6 +4916,16 @@ fn draw_effected(
         // Effects behind the layer, then the layer, then the ones that
         // belong on top of it — an inner shadow shades the pixels it sits
         // on, so it cannot be painted before they are there.
+        let fullest = if node
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Outline { .. }))
+        {
+            fullest_cover(doc, child)
+        } else {
+            1.0
+        };
+        let soft = wears_blur(node);
         for effect in node.effects.iter().filter(|e| !e.over()) {
             draw_effect(
                 dst,
@@ -4911,6 +4938,7 @@ fn draw_effected(
                 clip,
                 node.blend,
                 node.opacity,
+                (fullest, soft),
                 cover,
             );
         }
@@ -4955,6 +4983,7 @@ fn draw_effected(
                 clip,
                 node.blend,
                 node.opacity,
+                (fullest, soft),
                 cover,
             );
         }
@@ -6022,6 +6051,7 @@ fn draw_effect(
     clip: ClipRect,
     blend: BlendMode,
     layer_opacity: f32,
+    (fullest, soft): (f32, bool),
     held: Option<&Cover>,
 ) {
     let scale = parent.max_scale();
@@ -6050,7 +6080,7 @@ fn draw_effect(
                 return;
             }
             let tint = scale_alpha(resolve_color(doc, color), *opacity);
-            let cover = silhouette(layer, origin, layer_clip, false, blur * scale);
+            let cover = silhouette(layer, origin, layer_clip, None, blur * scale);
             stamp(
                 dst,
                 Field::Cover(&cover, layer.width, tint),
@@ -6060,7 +6090,7 @@ fn draw_effect(
                 write,
                 blend,
                 None,
-                Gain::of(*spread, tint),
+                Gain::of(*spread, tint, layer_opacity),
                 held,
             );
         }
@@ -6079,7 +6109,7 @@ fn draw_effect(
             // kept inside it: what shows is the part of that shadow the
             // silhouette itself covers, which is the edge, from inside.
             let tint = scale_alpha(resolve_color(doc, color), *opacity);
-            let cover = silhouette(layer, origin, layer_clip, true, blur * scale);
+            let cover = silhouette(layer, origin, layer_clip, Some(layer_opacity), blur * scale);
             stamp(
                 dst,
                 Field::Cover(&cover, layer.width, tint),
@@ -6089,7 +6119,7 @@ fn draw_effect(
                 write,
                 blend,
                 Some(layer),
-                Gain::of(*spread, tint),
+                Gain::of(*spread, tint, 1.0),
                 held,
             );
         }
@@ -6150,7 +6180,14 @@ fn draw_effect(
                 return;
             }
             let tint = scale_alpha(resolve_color(doc, color), *opacity);
-            let band = outline_band(layer, origin, layer_clip, w, layer_opacity);
+            let band = outline_band(
+                layer,
+                origin,
+                layer_clip,
+                w,
+                outline_edge(layer_opacity, fullest),
+                !soft,
+            );
             stamp(
                 dst,
                 Field::Cover(&band, layer.width, tint),
@@ -6185,7 +6222,7 @@ fn bevel_field(
     layer_opacity: f32,
     [hi, lo]: [LinearRgba; 2],
 ) -> Surface {
-    let field = silhouette(layer, origin, clip, false, light.sigma);
+    let field = silhouette(layer, origin, clip, None, light.sigma);
     let lift = light.surface_scale / layer_opacity.max(1e-3);
     let height = |x: i64, y: i64| {
         if x < clip.x0 as i64 || y < clip.y0 as i64 || x >= clip.x1 as i64 || y >= clip.y1 as i64 {
@@ -6228,11 +6265,15 @@ fn bevel_field(
 /// was a picture of the tint once, blurred in all four channels — the
 /// same answer, the blur being linear, to a rounding — and a page of
 /// shapes casting shadows spent most of its frame there.
+///
+/// `hole` is given for the hole, and is the layer's own opacity: a layer
+/// faded to half is whole inside its edge all the same, and taken for half
+/// a hole, its middle was shaded by its own inner shadow.
 fn silhouette(
     layer: &Surface,
     origin: (u32, u32),
     clip: ClipRect,
-    invert: bool,
+    hole: Option<f32>,
     sigma: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; layer.pixels.len()];
@@ -6240,7 +6281,7 @@ fn silhouette(
         for x in clip.x0..clip.x1 {
             let i = at_in(origin, layer.width, x, y);
             let a = layer.pixels[i].a;
-            out[i] = if invert { 1.0 - a } else { a };
+            out[i] = hole.map_or(a, |full| 1.0 - (a / full.max(1e-3)).min(1.0));
         }
     }
     // Past the window this was built over there is nothing — the window
@@ -6351,12 +6392,106 @@ const OUTLINE_STEP: f32 = 0.08;
 /// and climbs the other way into the shape by much more; taken for a
 /// ridge, the outline of a blurred or feathered disc grew spikes in eight
 /// directions.
-fn ridge(a: f32, across_x: [f32; 2], across_y: [f32; 2], step: f32) -> bool {
-    let crest = |[p, q]: [f32; 2]| a >= p.max(q) - step && (a > p + step || a > q + step);
-    let falls = |[p, q]: [f32; 2]| a - p.min(q);
-    let rises = |[p, q]: [f32; 2]| p.max(q) - a;
+///
+/// And falling away on both sides, within two pixels: a line laid over two
+/// of them is as covered in the one as in the other, but the rim of a shape
+/// two fifths solid is a crest with the shape itself on one side, and taken
+/// for a line's middle, the outline ran as far in from the rim as out.
+fn ridge(a: f32, across_x: [f32; 4], across_y: [f32; 4], step: f32) -> bool {
+    let crest = |[p, q, pp, qq]: [f32; 4]| {
+        a >= p.max(q) - step
+            && (a > p + step || a > q + step)
+            && (a > p + step || a > pp + step)
+            && (a > q + step || a > qq + step)
+    };
+    let falls = |[p, q, ..]: [f32; 4]| a - p.min(q);
+    let rises = |[p, q, ..]: [f32; 4]| p.max(q) - a;
     (crest(across_x) && rises(across_y) <= falls(across_x))
         || (crest(across_y) && rises(across_x) <= falls(across_y))
+}
+
+/// How covered a layer's pixel is where an outline round it begins: half as
+/// covered as the layer ever is. The layer was staged with its own opacity
+/// already applied, so a layer at a third opacity would otherwise have no
+/// inside at all, and cast no outline; and a group is no more covered than
+/// what it holds (`fullest_cover`), so one holding a shape at two fifths,
+/// or a shape filled with a colour that is, had none either.
+pub fn outline_edge(layer_opacity: f32, fullest: f32) -> f32 {
+    0.5 * (layer_opacity * fullest).max(1e-3)
+}
+
+/// Whether a layer is out of focus, and so has no hairlines to outline: a
+/// soft shape never half covered has crests all over it, which a thousandth
+/// of its cover makes and unmakes.
+pub fn wears_blur(node: &chitrakar_doc::Node) -> bool {
+    Effect::blur_of(&node.effects) > 0.0
+}
+
+/// The most a layer can cover a pixel before its own opacity, by what it
+/// says of itself: its colours' alphas, and its children's opacities. Read
+/// from the document and not from the pixels, which would answer one thing
+/// for a window and another for the page.
+pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
+    fn walk(doc: &Document, id: NodeId, depth: usize, left: &mut usize) -> f32 {
+        if depth > chitrakar_doc::MAX_DEPTH || *left == 0 {
+            return 1.0;
+        }
+        *left -= 1;
+        let Ok(node) = doc.node(id) else { return 0.0 };
+        let mut held = |ids: &[NodeId]| {
+            let mut most = 0.0f32;
+            for &k in ids {
+                let Ok(n) = doc.node(k) else { continue };
+                if n.visible && most < 1.0 {
+                    most = most.max(walk(doc, k, depth + 1, left) * n.opacity);
+                }
+            }
+            most
+        };
+        match &node.kind {
+            NodeKind::Vector {
+                fill,
+                stroke,
+                gradient,
+                ..
+            } => {
+                let inside = match gradient {
+                    Some(g) => g
+                        .stops()
+                        .iter()
+                        .map(|s| s.color.alpha())
+                        .fold(0.0, f32::max),
+                    None => fill.as_ref().map_or(0.0, |c| c.alpha()),
+                };
+                stroke
+                    .as_ref()
+                    .filter(|s| s.width > 0.0)
+                    .map_or(inside, |s| inside.max(s.color.alpha()))
+            }
+            NodeKind::Text(text) => text
+                .runs
+                .iter()
+                .filter_map(|r| r.fill.as_ref())
+                .map(|c| c.alpha())
+                .fold(text.fill.alpha(), f32::max),
+            NodeKind::Group => held(doc.children_of(id).unwrap_or(&[])),
+            NodeKind::Artboard { background, .. } => held(doc.children_of(id).unwrap_or(&[]))
+                .max(background.as_ref().map_or(0.0, |c| c.alpha())),
+            NodeKind::Instance { of, .. } => {
+                let shows = doc.node(*of).map_or(1.0, |n| n.opacity);
+                walk(doc, *of, depth + 1, left) * shows
+            }
+            NodeKind::Adjustment(_) | NodeKind::Filter(_) => 0.0,
+            NodeKind::Raster(_) | NodeKind::Paint { .. } | NodeKind::Clone { .. } => 1.0,
+        }
+    }
+    let mut left = 4096;
+    let most = walk(doc, id, 0, &mut left);
+    if most > 0.0 {
+        most.min(1.0)
+    } else {
+        1.0
+    }
 }
 
 fn outline_band(
@@ -6364,7 +6499,8 @@ fn outline_band(
     origin: (u32, u32),
     clip: ClipRect,
     width: f32,
-    layer_opacity: f32,
+    edge: f32,
+    thin: bool,
 ) -> Vec<f32> {
     let (w, h) = ((clip.x1 - clip.x0) as usize, (clip.y1 - clip.y0) as usize);
     let mut inside = vec![false; w * h];
@@ -6379,22 +6515,19 @@ fn outline_band(
         }
         layer.pixels[at_in(origin, layer.width, x as u32, y as u32)].a
     };
-    // Half covered is inside. The layer was staged with its own opacity
-    // already applied, so half of *that* is where its edge is: a layer
-    // at a third opacity would otherwise have no inside at all, and cast
-    // no outline.
-    let edge = 0.5 * layer_opacity.max(1e-3);
-    let faint = OUTLINE_FAINT * layer_opacity.max(1e-3);
+    // From half covered in, which is what `outline_edge` says.
+    let faint = OUTLINE_FAINT * 2.0 * edge;
     for y in 0..h {
         for x in 0..w {
             let (px, py) = ((x as u32 + clip.x0) as i64, (y as u32 + clip.y0) as i64);
             let a = cover_at(px, py);
             inside[y * w + x] = a >= edge
-                || (a > faint
+                || (thin
+                    && a > faint
                     && ridge(
                         a,
-                        [cover_at(px - 1, py), cover_at(px + 1, py)],
-                        [cover_at(px, py - 1), cover_at(px, py + 1)],
+                        [-1, 1, -2, 2].map(|d| cover_at(px + d, py)),
+                        [-1, 1, -2, 2].map(|d| cover_at(px, py + d)),
                         faint * OUTLINE_STEP,
                     ));
         }
@@ -6556,16 +6689,19 @@ enum Field<'a> {
 #[derive(Clone, Copy)]
 struct Gain {
     gain: f32,
-    tint_alpha: f32,
+    most: f32,
 }
 
 impl Gain {
     /// Nothing to do at no spread, or for a tint with nothing in it.
-    fn of(spread: f32, tint: LinearRgba) -> Option<Gain> {
+    /// `full` is as covered as the silhouette is where it is whole — the
+    /// layer's own opacity: gained past it, the shadow of a layer faded to
+    /// a third was as dark as before.
+    fn of(spread: f32, tint: LinearRgba, full: f32) -> Option<Gain> {
         let gain = chitrakar_doc::spread_gain(spread);
         (gain > 1.0 && tint.a > 0.0).then_some(Gain {
             gain,
-            tint_alpha: tint.a,
+            most: tint.a * full.clamp(0.0, 1.0),
         })
     }
 
@@ -6573,7 +6709,7 @@ impl Gain {
         if px.a <= 0.0 {
             return px;
         }
-        scale_alpha(px, self.gain.min(self.tint_alpha / px.a))
+        scale_alpha(px, self.gain.min(self.most / px.a))
     }
 }
 
@@ -16265,6 +16401,7 @@ pub fn effect_pixels_held(
             whole,
             BlendMode::Normal,
             node.opacity,
+            (fullest_cover(doc, id), wears_blur(node)),
             None,
         );
     }
@@ -26057,7 +26194,7 @@ mod tests {
             for colour in [false, true] {
                 for (keep, gain, held) in [
                     (false, None, None),
-                    (true, Gain::of(0.5, tint), None),
+                    (true, Gain::of(0.5, tint, 1.0), None),
                     (false, None, Some(&held)),
                 ] {
                     let field = if colour {
@@ -26189,7 +26326,7 @@ mod tests {
         ] {
             let mut by_cover = Surface::new(70, 60);
             let mut by_picture = Surface::new(70, 60);
-            let cover = silhouette(&layer, origin, window, invert, sigma);
+            let cover = silhouette(&layer, origin, window, invert.then_some(1.0), sigma);
             let picture = tinted(invert, sigma);
             let write = window;
             stamp(
@@ -26201,7 +26338,7 @@ mod tests {
                 write,
                 BlendMode::Normal,
                 keep.then_some(&layer),
-                Gain::of(spread, tint),
+                Gain::of(spread, tint, 1.0),
                 None,
             );
             stamp(
@@ -26213,7 +26350,7 @@ mod tests {
                 write,
                 BlendMode::Normal,
                 keep.then_some(&layer),
-                Gain::of(spread, tint),
+                Gain::of(spread, tint, 1.0),
                 None,
             );
             let exact = sigma == 0.0 && offset == (0.0, 0.0);
@@ -32854,6 +32991,123 @@ mod tests {
             s.get(18, 30)
         );
         assert_eq!(s.get(14, 30).a, 0.0, "and it still stops at its width");
+    }
+
+    /// A group's outline goes round what it holds however faint that is:
+    /// below half cover the shape's rim alone was taken for a line, and the
+    /// band ran as far in from it as out, or was not there at all.
+    #[test]
+    fn an_outline_goes_round_a_faint_shape_in_a_group() {
+        for opacity in [1.0, 0.6, 0.45, 0.3, 0.1] {
+            // Faint by its own opacity, and by its colour's.
+            for by_colour in [false, true] {
+                let mut doc = Document::new(64, 64, ColorMode::Rgb);
+                let root = doc.root();
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index: 0,
+                    node: Box::new(Node::group("g")),
+                })
+                .unwrap();
+                let group = doc.children_of(root).unwrap()[0];
+                let ink = AuthoredColor::Srgb {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: if by_colour { opacity } else { 1.0 },
+                };
+                let mut square = filled_rect("r", 30.0, 30.0, ink);
+                square.transform = Transform::translation(17.0, 17.0);
+                square.opacity = if by_colour { 1.0 } else { opacity };
+                doc.apply(Command::AddNode {
+                    parent: group,
+                    index: 0,
+                    node: square,
+                })
+                .unwrap();
+                doc.apply(Command::SetEffects {
+                    id: group,
+                    effects: vec![chitrakar_doc::Effect::Outline {
+                        width: 4.0,
+                        color: BLACK,
+                        opacity: 1.0,
+                    }],
+                })
+                .unwrap();
+                let s = render(&doc).unwrap();
+                let said = format!("{opacity} by colour {by_colour}");
+                assert!(s.get(15, 32).a > 0.99, "a band outside, {said}");
+                assert_eq!(s.get(11, 32).a, 0.0, "as wide as it is, {said}");
+                let (rim, middle) = (s.get(18, 32), s.get(32, 32));
+                assert!(
+                    (rim.r - middle.r).abs() < 1e-3 && (rim.a - middle.a).abs() < 1e-3,
+                    "one thing under all of it, {said}: {rim:?} and {middle:?}"
+                );
+            }
+        }
+    }
+
+    /// What a layer wears fades with it, spread or not: a gain held at full
+    /// brought the shadow of a layer at a third back up to black, and the
+    /// middle of a faded layer was half a hole to its own inner shadow.
+    #[test]
+    fn a_shadow_that_spreads_fades_with_its_layer() {
+        let worn = |effect: chitrakar_doc::Effect, opacity: f32| {
+            let mut doc = Document::new(64, 64, ColorMode::Rgb);
+            let root = doc.root();
+            let mut square = filled_rect("r", 30.0, 30.0, RED);
+            square.transform = Transform::translation(12.0, 12.0);
+            square.opacity = opacity;
+            square.effects = vec![effect];
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: square,
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        for spread in [0.0, 0.7] {
+            for opacity in [0.7, 0.3, 0.1] {
+                let drop = |o: f32| {
+                    worn(
+                        chitrakar_doc::Effect::DropShadow {
+                            dx: 12.0,
+                            dy: 12.0,
+                            blur: 2.0,
+                            color: BLACK,
+                            opacity: 1.0,
+                            spread,
+                        },
+                        o,
+                    )
+                };
+                let (whole, faded) = (drop(1.0), drop(opacity));
+                for x in [44, 48, 52, 56] {
+                    let (w, f) = (whole.get(x, 44).a, faded.get(x, 44).a);
+                    assert!(
+                        (f - w * opacity).abs() < 1e-3,
+                        "{spread} {opacity}: {f} of {w}"
+                    );
+                }
+                let inner = worn(
+                    chitrakar_doc::Effect::InnerShadow {
+                        dx: 0.0,
+                        dy: 0.0,
+                        blur: 2.0,
+                        color: BLACK,
+                        opacity: 1.0,
+                        spread,
+                    },
+                    opacity,
+                );
+                let middle = inner.get(27, 27);
+                assert!(
+                    (middle.r - opacity).abs() < 1e-3 && (middle.a - opacity).abs() < 1e-3,
+                    "its middle is the layer's, {spread} {opacity}: {middle:?}"
+                );
+            }
+        }
     }
 
     /// A grainy picture of two flat tones, dark left and light right, its

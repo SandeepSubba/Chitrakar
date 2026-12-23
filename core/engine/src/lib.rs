@@ -2977,7 +2977,7 @@ impl Session {
     }
 
     pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
-        self.none_locked(ids, "merged")?;
+        self.none_locked(&self.showing_of(ids), "merged")?;
         // A picture kept unread has no pixels to merge: merged, it came out
         // clear, and the next save lost what opening had promised to keep.
         if let Some(name) = ids.iter().find_map(|id| self.unread_under(*id)) {
@@ -4275,7 +4275,7 @@ impl Session {
         // A locked layer is not rewritten into a combination, any more
         // than it is moved: one was replaced by the union, the other
         // layer gone.
-        self.none_locked(ids, "combined")?;
+        self.none_locked(&self.showing_of(ids), "combined")?;
         let parent = self
             .doc
             .parent_of(ids[0])
@@ -5905,11 +5905,51 @@ impl Session {
     pub fn histogram(&self, below: Option<NodeId>) -> Result<Vec<u32>, EngineError> {
         let doc = self.seen_by(below)?;
         let (w, h) = (doc.meta.width.max(1) as f32, doc.meta.height.max(1) as f32);
-        let scale = (100_000.0 / (w * h)).sqrt().min(1.0);
+        // With a region out, a hundred thousand of its own pixels: off the
+        // whole page shrunk so far, a small region of a photograph was read
+        // from two of them, and Auto made it black and white.
+        let on = doc.selection().and_then(|region| {
+            let [x0, y0, x1, y1] = self.region_bounds(region)?;
+            let soft = region.feather.max(0.0);
+            let near = |by: f32| {
+                [
+                    (x0 - by).max(0.0),
+                    (y0 - by).max(0.0),
+                    (x1 + by).min(w),
+                    (y1 + by).min(h),
+                ]
+            };
+            let on = near(soft);
+            (on[0] < on[2] && on[1] < on[3]).then(|| {
+                let read = chitrakar_render::read_for(&doc, on);
+                let room = near(soft * 4.0 + 2.0);
+                let from = [
+                    read[0].min(room[0]).max(0.0),
+                    read[1].min(room[1]).max(0.0),
+                    read[2].max(room[2]).min(w),
+                    read[3].max(room[3]).min(h),
+                ];
+                (on, from)
+            })
+        });
+        let (on, from) = on.unwrap_or(([0.0, 0.0, w, h], [0.0, 0.0, w, h]));
+        let area = |b: &[f32; 4]| ((b[2] - b[0]) * (b[3] - b[1])).max(1.0);
+        let scale = (100_000.0 / area(&on))
+            .min(4_000_000.0 / area(&from))
+            .sqrt()
+            .min(1.0);
+        let (ox, oy) = ((from[0] * scale).floor(), (from[1] * scale).floor());
         let (pw, ph) = (
-            (w * scale).round().max(1.0) as u32,
-            (h * scale).round().max(1.0) as u32,
+            (from[2] * scale - ox).round().max(1.0) as u32,
+            (from[3] * scale - oy).round().max(1.0) as u32,
         );
+        let to = Transform {
+            a: scale,
+            d: scale,
+            e: -ox,
+            f: -oy,
+            ..Default::default()
+        };
         let mut surface = Surface::new(pw, ph);
         chitrakar_render::render_region_at(
             &doc,
@@ -5920,11 +5960,7 @@ impl Session {
                 x1: pw,
                 y1: ph,
             },
-            Transform {
-                a: scale,
-                d: scale,
-                ..Default::default()
-            },
+            to,
         )?;
         // What is picked out, if anything is: a histogram is read to
         // decide where a picture's tones sit, and with a region picked
@@ -5938,11 +5974,7 @@ impl Session {
             chitrakar_render::mask_plane_over(
                 &doc,
                 region,
-                Transform {
-                    a: scale,
-                    d: scale,
-                    ..Default::default()
-                },
+                to,
                 ClipRect {
                     x0: 0,
                     y0: 0,
@@ -5952,9 +5984,15 @@ impl Session {
                 (pw, ph),
             )
         });
+        // Half as much as it is anywhere, for one so soft that it is
+        // nowhere half picked: its ants are drawn, and the graph under them
+        // was empty.
+        let half = picked.as_ref().map_or(0.0, |c| {
+            c.iter().copied().fold(0.0f32, f32::max).clamp(1e-3, 1.0) / 2.0
+        });
         let mut bins = vec![0u32; 256 * 4];
         for (at, px) in surface.pixels.iter().enumerate() {
-            if px.a <= 0.0 || picked.as_ref().is_some_and(|c| c[at] < 0.5) {
+            if px.a <= 0.0 || picked.as_ref().is_some_and(|c| c[at] < half) {
                 continue;
             }
             let [r, g, b, _] = px.to_srgb8();
@@ -7415,6 +7453,14 @@ impl Session {
             chitrakar_render::mask_thumbnail(&self.doc, id, Self::square(size))?
                 .unwrap_or_default(),
         )
+    }
+
+    /// Those of `ids` that show, which are all a merge or a combine takes.
+    fn showing_of(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        ids.iter()
+            .copied()
+            .filter(|id| self.doc.node(*id).is_ok_and(|n| n.visible))
+            .collect()
     }
 
     /// Put a new anchor on a path at the point nearest a document point,
@@ -18241,6 +18287,26 @@ impl Session {
             ]),
             Bounds::Rect(x0, y0, x1, y1) => Some([x0, y0, x1 - x0, y1 - y0]),
         }
+    }
+
+    /// [`Session::bounds_of`], held to where the layer's own mask lets it
+    /// be seen: a piece cut from a photograph is the whole photograph in a
+    /// mask, and was taken for a layer hanging out of the frame it was put
+    /// back into.
+    pub fn shown_bounds_of(&self, id: NodeId) -> Option<[f32; 4]> {
+        let whole = self.bounds_of(id)?;
+        let Some(m) = chitrakar_render::mask_shows_in(&self.doc, id) else {
+            return Some(whole);
+        };
+        let [x, y, w, h] = whole;
+        let (x0, y0) = (x.max(m[0]), y.max(m[1]));
+        let (x1, y1) = ((x + w).min(m[2]), (y + h).min(m[3]));
+        // Nothing of it seen: where it is, then.
+        Some(if x1 > x0 && y1 > y0 {
+            [x0, y0, x1 - x0, y1 - y0]
+        } else {
+            whole
+        })
     }
 
     /// Every palette name a colour in the document stands for, the
@@ -34362,6 +34428,15 @@ mod tests {
             visible: false,
         })
         .unwrap();
+        // Nor does its lock hold up what leaves it alone.
+        s.apply(Command::SetLocked {
+            id: ids[0],
+            locked: true,
+        })
+        .unwrap();
+        s.merge_layers(&ids).unwrap();
+        assert!(s.document().node(ids[0]).is_ok());
+        s.undo().unwrap();
         let one = s.boolean_nodes(&ids, "union").unwrap();
         assert!((covered(&s) - 5000.0).abs() < 1.0);
         let hidden = s.document().node(ids[0]).unwrap();
@@ -42869,6 +42944,78 @@ mod tests {
             (black, white),
             "the page's own reading comes back"
         );
+    }
+
+    /// A small region of a big picture is read from its own pixels, not
+    /// from the two of them a shrunken page has, and one so soft that it
+    /// is nowhere half picked is read as far as it is.
+    #[test]
+    fn a_small_or_a_soft_region_has_a_histogram_of_its_own() {
+        let mut s = Session::new(2000, 1500, ColorMode::Rgb);
+        // Tones from 80 to 150 over every forty pixels.
+        let px: Vec<u8> = (0..2000 * 1500)
+            .flat_map(|i| {
+                let v = 80 + ((i % 2000) * 70 / 20 % 71) as u8;
+                [v, v, v, 255]
+            })
+            .collect();
+        let png = chitrakar_codecs::encode_png(2000, 1500, &px).unwrap();
+        s.place_image(&png, "photo").unwrap();
+        let count = |s: &Session| -> u32 { s.histogram(None).unwrap()[768..].iter().sum() };
+        for (size, soft) in [(20.0f32, 0.0), (60.0, 0.0), (8.0, 0.0), (200.0, 100.0)] {
+            s.pick_region(
+                VectorShape::Ellipse {
+                    rx: size / 2.0,
+                    ry: size / 2.0,
+                },
+                Transform::translation(700.0, 700.0),
+                "replace",
+            )
+            .unwrap();
+            s.feather_selection(soft).unwrap();
+            assert!(count(&s) > 40, "{size} {soft}: {}", count(&s));
+            let [black, white] = s.auto_levels(None).unwrap();
+            let shown = |v: f32| chitrakar_color::linear_to_srgb(v) * 255.0;
+            if size >= 20.0 {
+                assert!(
+                    (shown(black) - 80.0).abs() < 8.0 && (shown(white) - 150.0).abs() < 8.0,
+                    "{size} {soft}: {} to {}",
+                    shown(black),
+                    shown(white)
+                );
+            }
+        }
+    }
+
+    /// Where a layer is to be put is asked of what its mask shows of it.
+    #[test]
+    fn a_masked_layers_shown_box_is_its_masks() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let id = add_rect(&mut s, "photo", 400.0, 300.0);
+        assert_eq!(s.shown_bounds_of(id), s.bounds_of(id));
+        for (invert, feather, want) in [
+            (false, 0.0, [100.0, 80.0, 50.0, 40.0]),
+            (false, 10.0, [80.0, 60.0, 90.0, 80.0]),
+            (true, 0.0, [0.0, 0.0, 400.0, 300.0]),
+        ] {
+            s.apply(Command::SetMask {
+                id,
+                mask: Some(Box::new(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Rect {
+                            width: 50.0,
+                            height: 40.0,
+                            radius: 0.0,
+                        },
+                        transform: Transform::translation(100.0, 80.0),
+                    },
+                    invert,
+                    feather,
+                })),
+            })
+            .unwrap();
+            assert_eq!(s.shown_bounds_of(id), Some(want));
+        }
     }
 
     #[test]

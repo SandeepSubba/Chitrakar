@@ -70,9 +70,14 @@ export function engineStopped(err: unknown): void {
   stopped = true;
   console.error("engine stopped:", err);
   try {
+    // The alert itself, where several files' messages are being gathered
+    // for the end of a drop: said to the gatherer, the page opened again
+    // by itself, without a word.
+    const say = (window.alert as typeof window.alert & { itself?: typeof window.alert }).itself ?? window.alert;
     // With the draft turned off there is nothing to offer: promised, the
     // page opened again empty and the work was simply gone.
-    alert(
+    say.call(
+      window,
       "The editor's engine stopped on the last thing it was asked to do, and cannot go on. " +
         (!draftsKept()
           ? "The page will open again. The crash-recovery draft is turned off (Preferences), so the work since it was last saved cannot be offered back."
