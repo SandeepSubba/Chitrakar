@@ -116,6 +116,14 @@ export function BatchDialog({
       return;
     onClose();
   };
+  // And leaving the page asks too, while they wait.
+  useEffect(() => {
+    const ask = (e: BeforeUnloadEvent) => {
+      if (unwritten.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, []);
   const leaveRef = useRef(leave);
   leaveRef.current = leave;
   useEffect(() => {

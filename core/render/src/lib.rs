@@ -1948,11 +1948,33 @@ enum Reader<'a> {
         Transform,
         Option<[f32; 4]>,
     ),
-    /// A filter, or a copy holding one: as far round each pixel, within a
-    /// box where it is held to one.
-    Around(f32, Option<[f32; 4]>),
-    /// A twirl or a pinch on the page: its circle, any of it from any of it.
-    Circle([f32; 4]),
+    /// A filter, or a copy of one: as far round each pixel, within a box
+    /// where it is held to one; and how far the effects of what it is in
+    /// carry what it makes.
+    Around(f32, Option<[f32; 4]>, f32),
+    /// A copy of a group holding a filter, which works on what the group
+    /// holds and nothing under the copy: as far round, in its box.
+    Apart(f32, Option<[f32; 4]>),
+    /// A twirl or a pinch on the page: its circle, any of it from any of
+    /// it, and as far as the effects round it carry that.
+    Circle([f32; 4], f32),
+}
+
+/// How far the effects of the groups and frames `id` is in are drawn from
+/// what casts them, all together, on the page.
+fn worn_round(doc: &Document, id: NodeId) -> f32 {
+    let mut far = 0.0;
+    let mut at = doc.parent_of(id);
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        let Some(up) = at else { break };
+        if let Ok(node) = doc.node(up) {
+            if !node.effects.is_empty() {
+                far += Effect::reach_of(&node.effects) * max_scale(ancestor_space(doc, up));
+            }
+        }
+        at = doc.parent_of(up);
+    }
+    far
 }
 
 /// The box on the page a mask lets anything show in, with room for its
@@ -1978,6 +2000,19 @@ fn mask_box(mask: &Mask, space: Transform) -> Option<[f32; 4]> {
     on.iter()
         .all(|v| v.is_finite())
         .then(|| box_grown(&on, soft))
+}
+
+/// Whether what a copy copies, through copies of copies, is a group.
+fn copies_a_group(doc: &Document, id: NodeId) -> bool {
+    let mut at = id;
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        match doc.node(at).map(|n| &n.kind) {
+            Ok(NodeKind::Instance { of, .. }) => at = *of,
+            Ok(NodeKind::Group) => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Where on the page a copy that reads what is round it changes
@@ -2048,7 +2083,10 @@ fn readers(doc: &Document) -> Vec<Reader<'_>> {
                 {
                     let (area, _) = filter_area(doc, id, ancestor_space(doc, id));
                     let ([cx, cy], r) = warp_circle(*radius, *center, area);
-                    out.push(Reader::Circle([cx - r, cy - r, cx + r, cy + r]));
+                    out.push(Reader::Circle(
+                        [cx - r, cy - r, cx + r, cy + r],
+                        worn_round(doc, id),
+                    ));
                 }
                 NodeKind::Instance { .. } => {
                     let mut left = COPIES_WALKED;
@@ -2056,7 +2094,12 @@ fn readers(doc: &Document) -> Vec<Reader<'_>> {
                         0 => {}
                         r => {
                             let r = r as f32;
-                            out.push(Reader::Around(r, copy_works_in(doc, id, r)));
+                            let within = copy_works_in(doc, id, r);
+                            out.push(if copies_a_group(doc, id) {
+                                Reader::Apart(r, within)
+                            } else {
+                                Reader::Around(r, within, worn_round(doc, id))
+                            });
                         }
                     }
                 }
@@ -2067,7 +2110,7 @@ fn readers(doc: &Document) -> Vec<Reader<'_>> {
                             .mask
                             .as_ref()
                             .and_then(|m| mask_box(m, ancestor_space(doc, id)));
-                        out.push(Reader::Around(r as f32, within));
+                        out.push(Reader::Around(r as f32, within, worn_round(doc, id)));
                     }
                 },
             }
@@ -2088,17 +2131,27 @@ pub fn read_for(doc: &Document, area: [f32; 4]) -> [f32; 4] {
     // What an effect or a feather makes of what is further off.
     let near = effects_reach(doc) * 2.0 + softening_reach(doc);
     let mut all = area;
+    let mut apart = area;
     for reader in readers(doc).iter().rev() {
         let seen = box_grown(&all, near);
         match reader {
-            Reader::Around(r, held) => {
+            Reader::Around(r, held, worn) => {
                 let on = held.map_or(seen, |b| box_shared(&seen, &b));
                 if on[0] < on[2] && on[1] < on[3] {
-                    let on = held.map_or(all, |_| on);
+                    let on = held.map_or(box_grown(&all, *worn), |_| on);
                     all = box_round(&all, &box_grown(&on, *r));
                 }
             }
-            Reader::Circle(c) => {
+            // What it holds has to be drawn, and is read by nothing under
+            // it: kept beside, or each card of a wall of them widened what
+            // the next was drawn for, until each drew them all.
+            Reader::Apart(r, held) => {
+                let on = held.map_or(seen, |b| box_shared(&seen, &b));
+                if on[0] < on[2] && on[1] < on[3] {
+                    apart = box_round(&apart, &box_grown(&on, *r));
+                }
+            }
+            Reader::Circle(c, _) => {
                 if boxes_meet(c, &seen) {
                     all = out_to_circle(&all, c);
                 }
@@ -2123,7 +2176,7 @@ pub fn read_for(doc: &Document, area: [f32; 4]) -> [f32; 4] {
             }
         }
     }
-    all
+    box_round(&all, &apart)
 }
 
 /// The box, in document units, a change inside `area` shows in: what the
@@ -2132,16 +2185,22 @@ pub fn touched_by(doc: &Document, area: [f32; 4]) -> [f32; 4] {
     let mut all = area;
     for reader in &readers(doc) {
         match reader {
-            Reader::Around(r, held) => {
+            // Carried on as far as the shadow or the glow of a group round
+            // it goes: what a masked blur made of a shape moved in a
+            // shadowed group left the shadow's old edge behind.
+            Reader::Around(r, held, worn) => {
                 let on = box_grown(&all, *r);
                 let on = held.map_or(on, |b| box_shared(&on, &b));
                 if on[0] < on[2] && on[1] < on[3] {
-                    all = box_round(&all, &on);
+                    all = box_round(&all, &box_grown(&on, *worn));
                 }
             }
-            Reader::Circle(c) => {
+            // Nothing under it shows in it; a change to what it copies is
+            // marked where the copy is (`copies_bounds`).
+            Reader::Apart(..) => {}
+            Reader::Circle(c, worn) => {
                 if boxes_meet(c, &all) {
-                    all = out_to_circle(&all, c);
+                    all = out_to_circle(&all, &box_grown(c, *worn));
                 }
             }
             Reader::Strokes(strokes, t, back, worn) => {
@@ -10929,16 +10988,18 @@ fn fill_ellipse_scanlines(
     // `u` is affine in the device point and `|u|² <= 1` is a quadratic —
     // one in x alone once a row is fixed, whose two roots are the span.
     //
-    // Affine, so the map is read off three points rather than assembled:
-    // where the origin goes, and where a step across and a step down go.
-    // A turn or a shear is then nothing special, which is why this rule
-    // covers every ellipse rather than only the ones standing square on
-    // the page.
-    let at00 = inv.at(0.0, 0.0);
-    let across = inv.at(1.0, 0.0);
-    let down = inv.at(0.0, 1.0);
-    let (mx0, mx1) = ((across.0 - at00.0) / rx, (across.1 - at00.1) / ry);
-    let (my0, my1) = ((down.0 - at00.0) / rx, (down.1 - at00.1) / ry);
+    // Affine, so the map is where one point goes and what a step across
+    // and a step down add. A turn or a shear is then nothing special,
+    // which is why this rule covers every ellipse rather than only the
+    // ones standing square on the page. The steps are the map's own: taken
+    // as the difference of two points a long way off, each was a rounding
+    // out, and a thousand of them put the edge a third of a pixel away,
+    // one side of the window or the other. And the point is the box's
+    // corner, for the same reason.
+    let (ox, oy) = (bbox.x0 as f32, bbox.y0 as f32);
+    let at00 = inv.at(ox, oy);
+    let (mx0, mx1) = (inv.a / rx, inv.b / ry);
+    let (my0, my1) = (inv.c / rx, inv.d / ry);
     let (o0, o1) = ((at00.0 - rx) / rx, (at00.1 - ry) / ry);
     // How fast |u|² grows across a row. Zero only where the map has
     // collapsed the row to a point, which `Inverse::of` has already
@@ -10953,7 +11014,7 @@ fn fill_ellipse_scanlines(
     for py in bbox.y0..bbox.y1 {
         cov.fill(0.0);
         for j in 0..N {
-            let sy = py as f32 + (j as f32 + 0.5) / N as f32;
+            let sy = (py - bbox.y0) as f32 + (j as f32 + 0.5) / N as f32;
             let (b0, b1) = (o0 + my0 * sy, o1 + my1 * sy);
             let lin = 2.0 * (mx0 * b0 + mx1 * b1);
             let cst = b0 * b0 + b1 * b1 - 1.0;
@@ -10963,8 +11024,8 @@ fn fill_ellipse_scanlines(
             }
             let root = disc.sqrt();
             xs.clear();
-            xs.push((-lin - root) / (2.0 * quad));
-            xs.push((-lin + root) / (2.0 * quad));
+            xs.push(ox + (-lin - root) / (2.0 * quad));
+            xs.push(ox + (-lin + root) / (2.0 * quad));
             add_spans(&mut cov, &xs, bbox, N);
         }
         blend_row(dst, doc, inv, paint, mode, mask, &cov, bbox, py);
@@ -13821,6 +13882,16 @@ pub fn emboss_offset(degrees: f32, height: f32, view: Transform) -> (i64, i64) {
     let h = emboss_height(height);
     let (dx, dy) = (t.cos() * h, t.sin() * h);
     let (ox, oy) = (view.a * dx + view.c * dy, view.b * dx + view.d * dy);
+    // Never less than a pixel along the light: drawn small, both rounded
+    // to nothing and the relief was one flat grey, on the screen and in a
+    // file written smaller.
+    let far = ox.abs().max(oy.abs());
+    let up = if far > 0.0 && far < 0.5 {
+        1.0 / far
+    } else {
+        1.0
+    };
+    let (ox, oy) = (ox * up, oy * up);
     // A view that is no view is no offset rather than a wild one.
     let whole = |v: f32| {
         if v.is_finite() {
@@ -17308,6 +17379,17 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
 /// adjustment layers are not hit-testable.
 pub fn hit_test(doc: &Document, x: f32, y: f32) -> Result<Option<NodeId>, DocError> {
     hit_in_group(doc, doc.root(), x, y, Transform::default())
+}
+
+/// [`hit_test`] with one layer shown on its own: that layer, or what is in
+/// it, and nothing else on the page.
+pub fn hit_test_alone(
+    doc: &Document,
+    id: NodeId,
+    x: f32,
+    y: f32,
+) -> Result<Option<NodeId>, DocError> {
+    hit_child(doc, id, x, y, ancestor_space(doc, id))
 }
 
 fn hit_in_group(
@@ -33906,6 +33988,77 @@ mod tests {
         }
         let bare = page(false, emboss(180.0, 1.0), 1.0);
         assert!(bare.pixels.iter().all(|p| p.a == 0.0), "nothing covered");
+    }
+
+    /// Drawn small, an emboss still reads a pixel along its light: both
+    /// ways rounded to nothing, it was one flat grey.
+    #[test]
+    fn an_emboss_drawn_small_is_still_a_relief() {
+        let at = |scale: f32, degrees: f32, height: f32| {
+            let view = Transform {
+                a: scale,
+                d: scale,
+                ..Default::default()
+            };
+            emboss_offset(degrees, height, view)
+        };
+        assert_eq!(at(1.0, 225.0, 2.0), (-1, -1));
+        assert_eq!(at(0.25, 225.0, 2.0), (-1, -1));
+        assert_eq!(at(1.0, 225.0, 0.5), (-1, -1));
+        assert_eq!(at(0.1, 0.0, 2.0), (1, 0));
+        assert_eq!(at(0.1, 90.0, 2.0), (0, 1));
+        assert_eq!(at(4.0, 180.0, 2.0), (-8, 0));
+        assert_eq!(at(1.0, 225.0, 0.0), (0, 0), "of no height");
+    }
+
+    /// An ellipse a long way across the page is drawn the same wherever
+    /// the window over it starts: its edge was a third of a pixel out one
+    /// way or the other.
+    #[test]
+    fn an_ellipse_far_across_the_page_is_the_same_in_any_window() {
+        let mut doc = Document::new(4000, 3000, ColorMode::Rgb);
+        let mut e = Node::vector("e", VectorShape::Ellipse { rx: 60.0, ry: 40.0 });
+        e.transform = Transform::translation(1310.0, 1010.0);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(e),
+        })
+        .unwrap();
+        let drawn = |x: u32, y: u32| {
+            let on = Transform {
+                a: 2.8285,
+                d: 2.82833,
+                ..Default::default()
+            };
+            let (w, h) = (4100 - x, 3200 - y);
+            let mut s = Surface::new(w, h);
+            let clip = ClipRect {
+                x0: 3690 - x,
+                y0: 2840 - y,
+                x1: w,
+                y1: h,
+            };
+            let view = Transform::translation(-(x as f32), -(y as f32)).compose(on);
+            render_region_at(&doc, &mut s, clip, view).unwrap();
+            let mut out = Vec::new();
+            for py in 2840..3190 {
+                for px in 3690..4090 {
+                    out.push(s.pixels[((py - y) * w + px - x) as usize].a);
+                }
+            }
+            out
+        };
+        let whole = drawn(3690, 2840);
+        for (x, y) in [(0, 0), (1689, 1123), (1745, 1105)] {
+            let most = whole
+                .iter()
+                .zip(drawn(x, y))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(most < 0.02, "from {x},{y}: {most} off");
+        }
     }
 
     /// A high pass leaves the detail on the grey a device shows as its

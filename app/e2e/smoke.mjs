@@ -1608,11 +1608,11 @@ assert(px[3] === 255 && px[0] < 80, `stroke band painted (got ${px})`);
 
 // 8k1. That stroke can be broken up: the picker's patterns leave gaps
 // along the line, and Solid puts it back. Read along the top band of the
-// same rect, two pixels in from its edge.
+// same rect, down the middle of it.
 {
   const alongEdge = async () => {
     const row = [];
-    for (let x = 320; x < 380; x += 3) row.push((await canvasPixel(x, 302))[0]);
+    for (let x = 320; x < 380; x += 3) row.push((await canvasPixel(x, 301))[0]);
     return row;
   };
   const solid = await alongEdge();
@@ -22132,6 +22132,77 @@ assert(
   );
   assert(launchedErrors.length === 0, `nothing went wrong (${launchedErrors.join(" | ")})`);
   await launched.close();
+
+  // Slow disks (the hundred-and-twenty-fourth audit). A document opened
+  // while another's save is still being written keeps its own file, and
+  // its own unsaved work; and what is drawn while a file is being read is
+  // asked about before the file takes its place.
+  const slow = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const slowAsked = [];
+  let slowAnswer = true;
+  slow.on("dialog", async (d) => {
+    slowAsked.push(d.message());
+    await (slowAnswer ? d.accept() : d.dismiss());
+  });
+  const spring = "/home/ané/Posters/spring.chitra";
+  await slow.addInitScript(standInShell, { fs: { [autumn]: autumnBytes, [spring]: autumnBytes }, opened: [autumn] });
+  await slow.goto("http://localhost:8123/");
+  await slow.waitForSelector("#engine-canvas");
+  await slow.waitForTimeout(900);
+  const slowName = () => slow.inputValue('input[aria-label="Document name"]');
+  const slowRows = () => slow.locator(".panel ul li .layer-name").count();
+  const slowRect = async (x) => {
+    const r = await slow.locator("#engine-page").boundingBox();
+    await slow.keyboard.press("r");
+    await slow.mouse.move(r.x + x, r.y + 200);
+    await slow.mouse.down();
+    await slow.mouse.move(r.x + x + 60, r.y + 260, { steps: 4 });
+    await slow.mouse.up();
+    await slow.waitForTimeout(200);
+  };
+  await slow.evaluate(() => {
+    const real = window.__TAURI_INTERNALS__.invoke;
+    window.__delay = { write_path: 1500, read_path: 0 };
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
+      const ms = window.__delay[cmd] ?? 0;
+      if (ms) await new Promise((r) => setTimeout(r, ms));
+      return real(cmd, args, options);
+    };
+  });
+  await slowRect(60);
+  await slow.keyboard.press("Control+s");
+  await slow.waitForTimeout(150);
+  await slow.evaluate((p) => {
+    window.__shell.opened.push(p);
+    return window.__shell.emit("chitrakar://opened", null);
+  }, spring);
+  await slow.waitForTimeout(700);
+  assert((await slowName()) === "spring", `the other opens while the first is written (${await slowName()})`);
+  await slowRect(160);
+  await slow.waitForTimeout(1200);
+  assert((await slow.locator(".unsaved-dot").count()) === 1, "and what is drawn in it is still to save once the first is written");
+  await slow.evaluate(() => (window.__delay.write_path = 0));
+  await slow.keyboard.press("Control+s");
+  await slow.waitForTimeout(400);
+  const slowWrites = await slow.evaluate(() => window.__shell.calls.filter((c) => c.cmd === "write_path").map((c) => c.args.path));
+  assert(slowWrites.join() === [autumn, spring].join(), `each is saved to its own file (${slowWrites})`);
+  // Read slowly, and drawn on meanwhile: asked, and kept on a no.
+  slowAsked.length = 0;
+  slowAnswer = false;
+  await slow.evaluate((p) => {
+    window.__delay.read_path = 1200;
+    window.__shell.answers.open.push(p);
+  }, autumn);
+  await slow.keyboard.press("Control+o");
+  await slow.waitForTimeout(200);
+  const slowBefore = await slowRows();
+  await slowRect(260);
+  await slow.waitForTimeout(1500);
+  assert(
+    slowAsked.length === 1 && (await slowName()) === "spring" && (await slowRows()) === slowBefore + 1,
+    `drawn on while a file is read, the page is asked about first (${slowAsked.length} asked, ${await slowName()}, ${await slowRows()} rows)`,
+  );
+  await slow.close();
   assert(shellErrors.length === 0, `nothing went wrong on the way (${shellErrors.join(" | ")})`);
   await shell.close();
 }
@@ -26043,6 +26114,90 @@ assert(
     got && got[1] === 255 && got[2] === 255 && got[0] > 90 && got[0] < 165,
     `what is picked is the page's own pixels (${got})`,
   );
+  await ctx.close();
+}
+
+// 9ej. The hundred-and-twenty-fourth audit. With one layer shown on its
+// own, the others are not there to be pressed; the distances shown with
+// Alt are measured again as the layer is nudged and as the view is zoomed
+// under a still pointer; and a small page fitted sits on whole pixels.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1401, height: 901 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  let r = await p.locator("#engine-page").boundingBox();
+  const rect = async (x, y) => {
+    await p.locator("#engine-canvas").hover();
+    await p.keyboard.press("r");
+    await p.mouse.move(r.x + x, r.y + y);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x + 80, r.y + y + 60, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  await rect(60, 60);
+  await rect(360, 260);
+  const X = () => p.locator('input[aria-label="X position"]').inputValue();
+  const steps = () => p.locator(".history li:not(.history-start):not(.future)").count();
+  await p.keyboard.press("v");
+  // Alt over the first, from the second: then a nudge to the left.
+  await p.mouse.move(r.x + 100, r.y + 90);
+  await p.keyboard.down("Alt");
+  await p.waitForTimeout(150);
+  const gaps = async () => (await p.locator(".measure-label, .measures text").allTextContents()).map((t) => parseFloat(t));
+  const before = await gaps();
+  await p.keyboard.press("ArrowLeft");
+  await p.waitForTimeout(200);
+  const after = await gaps();
+  assert(
+    before.length >= 2 && after.length === before.length && Math.abs(before[0] - after[0] - 1) < 0.02 && after[1] === before[1],
+    `the distances are what they are after a nudge (${before} -> ${after})`,
+  );
+  await p.keyboard.up("Alt");
+  // The view zoomed under a still pointer: read out where it now is.
+  const readout = () => p.locator('.pointer-readout, [aria-label="Pointer position"]').first().textContent();
+  await p.mouse.move(r.x + 101, r.y + 90);
+  const was = await readout();
+  await p.keyboard.press("Control+=");
+  await p.waitForTimeout(250);
+  const now = await readout();
+  assert(was !== now, `the readout follows a zoom by its keys (${was} -> ${now})`);
+  await p.keyboard.press("Control+0");
+  await p.waitForTimeout(250);
+  // The first layer shown on its own, and a press where the second is.
+  r = await p.locator("#engine-page").boundingBox();
+  await p.locator(".panel ul li .visibility").last().click({ modifiers: ["Alt"] });
+  await p.waitForTimeout(250);
+  const n = await steps();
+  await p.mouse.move(r.x + 400, r.y + 290);
+  await p.mouse.down();
+  await p.mouse.move(r.x + 460, r.y + 340, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  assert((await steps()) === n, "a layer not shown is not moved by a press on the bare page");
+  await p.locator(".panel ul li .visibility").last().click({ modifiers: ["Alt"] });
+  await p.waitForTimeout(200);
+  await p.mouse.click(r.x + 400, r.y + 290);
+  await p.waitForTimeout(200);
+  assert(parseFloat(await X()) > 200, `and shown again, it is picked there (${await X()})`);
+  // An icon's page, fitted.
+  await p.click('button[aria-label="New document"]');
+  await p.waitForTimeout(250);
+  const size = p.locator('[role="dialog"]');
+  await size.locator('input[aria-label="Width"]').fill("48");
+  await size.locator('input[aria-label="Height"]').fill("48");
+  await size.locator('button:text-is("Create")').click();
+  await p.waitForTimeout(600);
+  if ((await size.count()) > 0) throw new Error("the page was not made");
+  const at = await p.evaluate(() => {
+    const c = document.querySelector("#engine-canvas").getBoundingClientRect();
+    const g = document.querySelector("#engine-page").getBoundingClientRect();
+    return [g.x - c.x, g.y - c.y];
+  });
+  assert(at.every((v) => Math.abs(v - Math.round(v)) < 0.01), `a small page fitted is on whole pixels (${at})`);
   await ctx.close();
 }
 

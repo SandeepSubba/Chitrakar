@@ -370,10 +370,20 @@ fn write_node(
         // engine brings down.
         let wrapped =
             !cut.is_empty() || effects.is_some() || !masked.is_empty() || !confined.is_empty();
+        // A copy of a blended layer, faded: its `<g>` is isolated by the
+        // fade alone, so it takes the blend it copies on itself.
+        let faded_copy = !wrapped
+            && node.opacity < 1.0
+            && node.blend == BlendMode::Normal
+            && chitrakar_render::copies_a_blend(doc, child);
         let common = if wrapped {
             let mut plain = node.clone();
             plain.blend = BlendMode::Normal;
             common_attrs(&plain)
+        } else if faded_copy {
+            let mut blended = node.clone();
+            blended.blend = copied_blend(doc, child);
+            common_attrs(&blended)
         } else {
             common_attrs(node)
         };
@@ -5358,6 +5368,40 @@ mod tests {
                 "at {x},{y} the file has {got:?} where the page has {want:?}"
             );
         }
+    }
+
+    /// A faded copy of a blended layer blends as it does on the page: its
+    /// fade gave it a group of its own, where the blend it copies met
+    /// nothing.
+    #[test]
+    fn a_faded_copy_of_a_blended_layer_blends() {
+        let mut doc = Document::new(80, 40, ColorMode::Rgb);
+        let srgb = |r, g, b| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let rect = |w, h| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        place(
+            &mut doc,
+            painted("ground", rect(80.0, 40.0), srgb(0.0, 0.0, 1.0)),
+            [0.0, 0.0],
+        );
+        let mut of = painted("of", rect(20.0, 20.0), srgb(1.0, 1.0, 0.0));
+        of.blend = BlendMode::Multiply;
+        let of = place(&mut doc, of, [5.0, 5.0]);
+        let mut copy = painted("copy", rect(1.0, 1.0), srgb(0.0, 0.0, 0.0));
+        copy.kind = NodeKind::Instance {
+            of,
+            replaces: Vec::new(),
+        };
+        copy.opacity = 0.9;
+        place(&mut doc, copy, [45.0, 5.0]);
+        let drawn = resvg_pixels(&doc);
+        let at = |x: usize| &drawn[(15 * 80 + x) * 4..][..3];
+        assert!(at(15).iter().all(|c| *c < 4), "the layer: {:?}", at(15));
+        // Yellow on blue is black, and nothing of the yellow is seen.
+        assert!(at(55)[0] < 4 && at(55)[1] < 4, "the copy: {:?}", at(55));
     }
 
     /// A see-through line's arrowhead is as light where the line runs

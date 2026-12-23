@@ -1139,6 +1139,13 @@ impl Page {
         if (x1 - x0) * (y1 - y0) > 0.4 * self.size[0] * self.size[1] {
             return Ok(false);
         }
+        // Where what it reads is more than a picture of the page holds, the
+        // page is that picture.
+        let read = self.read_round(&self.alone(&children[..=i])?, [x0, y0, x1, y1]);
+        let over = self.print_over();
+        if (read[2] - read[0]) * (read[3] - read[1]) * over * over > PRINT_PIXELS_MOST {
+            return Ok(false);
+        }
         let (rgba, ..) = self.pixels_within(&children[..i], [x0, y0, x1, y1])?;
         Ok(rgba
             .as_chunks::<4>()
@@ -1170,6 +1177,57 @@ impl Page {
         Ok(())
     }
 
+    /// The box that has to be drawn for the box `on` of the page to come
+    /// out as it does on the whole of it, both in the page's own pixels:
+    /// what the clones and filters read for it, past this box rather than
+    /// the page's — a retouched photograph came back as it was before under
+    /// the badge laid on it — and round that what an effect or a softened
+    /// edge does. No further than the page for what is read, since past it
+    /// there is nothing; a file saying an extreme number asked for more than
+    /// there is memory for.
+    fn read_round(&self, doc: &Document, on: [f32; 4]) -> [f32; 4] {
+        fn carried(t: Transform, b: [f32; 4]) -> [f32; 4] {
+            let c = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+                .map(|[x, y]| [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]);
+            let of =
+                |k: usize, f: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(f).unwrap_or(0.0);
+            [
+                of(0, f32::min),
+                of(1, f32::min),
+                of(0, f32::max),
+                of(1, f32::max),
+            ]
+        }
+        let near = ((chitrakar_render::effects_reach(doc) * 2.0
+            + chitrakar_render::softening_reach(doc))
+            * self.view.max_scale())
+        .ceil()
+        .clamp(0.0, 512.0);
+        let grown = |b: [f32; 4]| [b[0] - near, b[1] - near, b[2] + near, b[3] + near];
+        let Some(back) = chitrakar_render::invert(self.view) else {
+            return grown(on);
+        };
+        let read = carried(
+            self.view,
+            chitrakar_render::read_for(doc, carried(back, on)),
+        );
+        // (The document's page, which a frame's own is a part of.)
+        let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
+        let whole = carried(self.view, [0.0, 0.0, w, h]);
+        let page = [
+            on[0].min(whole[0]),
+            on[1].min(whole[1]),
+            on[2].max(whole[2]),
+            on[3].max(whole[3]),
+        ];
+        grown([
+            read[0].clamp(page[0], on[0]),
+            read[1].clamp(page[1], on[1]),
+            read[2].clamp(on[2], page[2]),
+            read[3].clamp(on[3], page[3]),
+        ])
+    }
+
     /// The pixels `shown` of the top-level layers make over a box of the
     /// page, at the fineness of the other pictures drawn for print, with
     /// their size and how many of them there are to a page pixel.
@@ -1180,17 +1238,14 @@ impl Page {
     ) -> Result<(Vec<u8>, u32, u32, f32), PdfError> {
         let alone = self.alone(shown)?;
         let over = self.print_over();
-        // With room round it for what an effect or a softened edge reads.
-        let reach = chitrakar_render::effects_reach(&alone) * 2.0
-            + chitrakar_render::softening_reach(&alone)
-            + chitrakar_render::reach_past_page(&alone) as f32;
-        let room = (reach * self.view.max_scale()).ceil().clamp(0.0, 512.0) + 1.0;
+        let read = self.read_round(&alone, [x0, y0, x1, y1]);
         let (w, h) = (
             ((x1 - x0) * over).round().max(1.0) as u32,
             ((y1 - y0) * over).round().max(1.0) as u32,
         );
-        let past = (room * over).ceil() as u32;
-        let (sw, sh) = (w + 2 * past, h + 2 * past);
+        let room = |far: f32| (far.max(0.0) * over).ceil() as u32 + 1;
+        let (left, top) = (room(x0 - read[0]), room(y0 - read[1]));
+        let (sw, sh) = (w + left + room(read[2] - x1), h + top + room(read[3] - y1));
         let mut surface = chitrakar_render::Surface::new(sw, sh);
         chitrakar_render::render_past_the_page_at(
             &alone,
@@ -1204,15 +1259,15 @@ impl Page {
             Transform {
                 a: over,
                 d: over,
-                e: past as f32 - x0 * over,
-                f: past as f32 - y0 * over,
+                e: left as f32 - x0 * over,
+                f: top as f32 - y0 * over,
                 ..Default::default()
             }
             .compose(self.view),
         )?;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in past..past + h {
-            for x in past..past + w {
+        for y in top..top + h {
+            for x in left..left + w {
                 rgba.extend_from_slice(&surface.pixels[(y * sw + x) as usize].to_srgb8());
             }
         }
@@ -2600,7 +2655,8 @@ impl Page {
         // The most samples one shading's ramp holds, every period together.
         const RAMP_SAMPLES_MOST: usize = 262_144;
         // The most pieces one is said in, before it is one long ramp.
-        const PIECES_MOST: usize = 2048;
+        // MuPDF takes no more than 256 in one function, and draws nothing.
+        const PIECES_MOST: usize = 240;
         let mut stops: Vec<(f32, chitrakar_color::LinearRgba)> = g
             .stops()
             .iter()
@@ -2736,6 +2792,11 @@ impl Page {
                 let u = i as f32 / (samples - 1) as f32;
                 let t = if pieces.is_empty() {
                     spread.place(t0 + (t1 - t0) * u)
+                } else if spread != chitrakar_doc::Spread::Pad {
+                    // Just inside the period's ends: a stop laid under
+                    // another there shows nowhere on the page, and was a
+                    // hairline of its colour at every fold.
+                    u.clamp(1e-4, 1.0 - 1e-4)
                 } else {
                     u
                 };
@@ -4262,12 +4323,13 @@ mod tests {
                 break;
             };
             let data = &pdf[start..end];
-            let mut text = String::new();
-            if ZlibDecoder::new(data).read_to_string(&mut text).is_err() {
-                text = String::from_utf8_lossy(data).into_owned();
+            let mut held = Vec::new();
+            if ZlibDecoder::new(data).read_to_end(&mut held).is_err() {
+                held = data.to_vec();
             }
-            out.push(text);
-            from = end;
+            out.push(String::from_utf8_lossy(&held).into_owned());
+            // Past the word that ends it, which has "stream" in it too.
+            from = end + "\nendstream".len();
         }
         out
     }
@@ -8224,6 +8286,19 @@ mod tests {
             vec![stop(0.0, 0.0), stop(0.6, 1.0), stop(1.0, 0.0)],
         );
         assert!(three.contains("/Bounds [0.6000000]"));
+        // No more of them than MuPDF takes in one function: past 256 it
+        // drew nothing at all. A stop at a time where that fits, a period
+        // at a time where only that does, and one long ramp past it.
+        for (to, pieces) in [(0.26, 100), (0.255, 200), (0.252, 1)] {
+            let many = written(Spread::Repeat, to, two());
+            let said = many.split("/Encode [").nth(1).map_or(1, |e| {
+                e.split(']').next().unwrap().split_whitespace().count() / 2
+            });
+            assert!(
+                said <= 240 && said.abs_diff(pieces) <= 2,
+                "{to}: {said} pieces for {pieces}"
+            );
+        }
         assert!(!written(Spread::Pad, 0.5, two()).contains("/FunctionType 3"));
     }
 
@@ -8276,6 +8351,75 @@ mod tests {
             let fills = |c: &str| c.lines().filter(|l| l.trim_end().ends_with('f')).count();
             assert_eq!(fills(&content), fills(&bare), "{content}");
         }
+    }
+
+    /// The page under a blended badge is taken as a picture with what a
+    /// clone brings there from far off: taken with room for no more than
+    /// the badge's own shadow, the picture had the page as it was before
+    /// it was retouched.
+    #[test]
+    fn a_badge_over_a_clone_keeps_what_was_cloned() {
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        // A colour whose three bytes can be looked for: "AzB".
+        let mark = AuthoredColor::Srgb {
+            r: 65.0 / 255.0,
+            g: 122.0 / 255.0,
+            b: 66.0 / 255.0,
+            a: 1.0,
+        };
+        let mut doc = Document::new(500, 100, chitrakar_color::ColorMode::Rgb);
+        add(
+            &mut doc,
+            shape("ground", rect(500.0, 100.0), Some(RED)),
+            [0.0, 0.0],
+        );
+        add(
+            &mut doc,
+            shape("far", rect(80.0, 80.0), Some(mark)),
+            [10.0, 10.0],
+        );
+        let clone = add(
+            &mut doc,
+            chitrakar_doc::Node::clone_layer("retouch"),
+            [0.0, 0.0],
+        );
+        doc.apply(Command::AddStroke {
+            id: clone,
+            index: 0,
+            on_mask: false,
+            stroke: Box::new(chitrakar_doc::PaintStroke {
+                points: vec![[440.0, 50.0]],
+                radii: vec![30.0],
+                color: RED,
+                softness: 0.0,
+                erase: false,
+                source: [-390.0, 0.0],
+                heal: false,
+                clip: None,
+            }),
+        })
+        .unwrap();
+        let mut badge = shape("badge", rect(30.0, 20.0), Some(RED));
+        badge.blend = BlendMode::Multiply;
+        let drop = |dx: f32| chitrakar_doc::Effect::DropShadow {
+            dx,
+            dy: 3.0,
+            blur: 0.0,
+            color: RED,
+            opacity: 1.0,
+            spread: 0.0,
+        };
+        badge.effects = vec![drop(3.0), drop(-3.0)];
+        add(&mut doc, badge, [425.0, 40.0]);
+        let marked = all_streams(&export_pdf_document(&doc).unwrap())
+            .iter()
+            .filter(|s| s.contains("AzBAzBAzB"))
+            .count();
+        assert_eq!(marked, 2, "the page's picture and the badge's");
     }
 
     /// A copy, with a shadow of its own, of a blended layer is drawn apart

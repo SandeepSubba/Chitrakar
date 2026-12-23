@@ -4066,7 +4066,10 @@ export function App() {
   const [spacing, setSpacing] = useState<Gap[]>([]);
   /** Where the pointer last was over the canvas, in document units, so
    * pressing alt without moving shows the distances there. */
-  const lastPointer = useRef<[number, number] | null>(null);
+  /** Where in the window the pointer last was over the canvas: the point
+   * of the page under it is asked for when it is wanted, since the page
+   * may have been moved or zoomed under it. */
+  const lastClient = useRef<{ clientX: number; clientY: number } | null>(null);
   const toolDragRef = useRef<ToolDrag | null>(null);
   const handleDragRef = useRef<HandleDrag | null>(null);
   const panDragRef = useRef<PanDrag | null>(null);
@@ -4777,8 +4780,8 @@ export function App() {
     const zoom = Math.min(host.clientWidth / w, host.clientHeight / h) * 0.9;
     s.set_viewport(
       zoom * d,
-      ((host.clientWidth - w * zoom) / 2) * d,
-      ((host.clientHeight - h * zoom) / 2) * d,
+      onDevicePixel((host.clientWidth - w * zoom) / 2) * d,
+      onDevicePixel((host.clientHeight - h * zoom) / 2) * d,
       Math.round(host.clientWidth * d),
       Math.round(host.clientHeight * d),
     );
@@ -4798,8 +4801,11 @@ export function App() {
     );
     setView({
       zoom,
-      x: (host.clientWidth - docSizeRef.current[0] * zoom) / 2,
-      y: (host.clientHeight - docSizeRef.current[1] * zoom) / 2,
+      // On whole pixels of the screen, as every other way to a zoom
+      // leaves it: an icon fitted at 800% sat on half of one, every edge
+      // of it soft.
+      x: onDevicePixel((host.clientWidth - docSizeRef.current[0] * zoom) / 2),
+      y: onDevicePixel((host.clientHeight - docSizeRef.current[1] * zoom) / 2),
     });
   }, []);
 
@@ -6820,6 +6826,8 @@ export function App() {
     ];
   };
 
+  /** Where the pointer was last read out, while it is over the canvas. */
+  const readAt = useRef<{ clientX: number; clientY: number } | null>(null);
   // The pointer's place on the page, read out as it moves over the
   // canvas and cleared when it leaves. Re-bound when the view or the
   // units change, so the numbers are always the page's in those units.
@@ -6828,19 +6836,25 @@ export function App() {
     const out = readoutRef.current;
     if (!host || !out) return;
     const places = units === "px" ? 0 : units === "mm" ? 1 : 2;
-    const move = (e: PointerEvent) => {
+    const move = (e: { clientX: number; clientY: number }) => {
       if (!canvasRef.current) return;
+      readAt.current = { clientX: e.clientX, clientY: e.clientY };
       const [x, y] = docPoint(e);
       // Rounded first, so a hair left of the edge reads 0 and not -0.
       const say = (v: number) => {
         const t = (v * perPixel(units, docDpi)).toFixed(places);
-        return /^-0(\.0*)?$/.test(t) ? t.slice(1) : t;
+        const t0 = /^-0(\.0*)?$/.test(t) ? t.slice(1) : t;
+        return commaIsDecimal() ? t0.replace(".", ",") : t0;
       };
-      out.textContent = `${say(x)}, ${say(y)} ${units}`;
+      // Two numbers written with commas are kept apart by something else.
+      out.textContent = `${say(x)}${commaIsDecimal() && places > 0 ? ";" : ","} ${say(y)} ${units}`;
     };
     const leave = () => {
+      readAt.current = null;
       out.textContent = "";
     };
+    // The view changed under a pointer held still: said again.
+    if (readAt.current) move(readAt.current);
     host.addEventListener("pointermove", move);
     host.addEventListener("pointerleave", leave);
     return () => {
@@ -6990,6 +7004,13 @@ export function App() {
   /** The lines a drag can catch on: the page's own edges and middle, and
    * the same three from every layer that is not travelling with the drag
    * (its ancestors and descendants move too, so they are no use). */
+  /** How much of the canvas's left and top the rulers take: none where
+   * they are put away (a phone, a short window). */
+  const rulerRoom = (): number => {
+    const ruler = hostRef.current?.querySelector(".ruler");
+    return ruler && ruler.getClientRects().length > 0 ? RULER : 0;
+  };
+
   /** Whether a layer is seen: shown itself, and every group it is in
    * shown too. A hidden layer is not there to be caught on, as a hidden
    * guide is not — a drag snapped to the edge of a rectangle nobody
@@ -7000,14 +7021,17 @@ export function App() {
     for (const l of layers) {
       let at: LayerInfo | undefined = l;
       let shown = true;
+      // One shown on its own: it and what is in it, and nothing else.
+      let alone = solo === null;
       for (let depth = 0; at && depth < 256; depth++) {
         if (!at.visible) {
           shown = false;
           break;
         }
+        if (at.id === solo) alone = true;
         at = byId.get(at.parent);
       }
-      if (shown) seen.add(l.id);
+      if (shown && alone) seen.add(l.id);
     }
     return seen;
   };
@@ -7823,10 +7847,13 @@ export function App() {
         // so a pinch pans as well as zooms, which is one gesture to a
         // hand and should be one here.
         const k = zoom / pinch.zoom;
+        // At a whole zoom, on whole pixels of the screen; between them the
+        // page goes with the fingers smoothly.
+        const land = Math.abs(zoom - Math.round(zoom)) < 1e-9 ? onDevicePixel : (v: number) => v;
         setView({
           zoom,
-          x: mid[0] - (pinch.mid[0] - pinch.x) * k,
-          y: mid[1] - (pinch.mid[1] - pinch.y) * k,
+          x: land(mid[0] - (pinch.mid[0] - pinch.x) * k),
+          y: land(mid[1] - (pinch.mid[1] - pinch.y) * k),
         });
         return;
       }
@@ -8070,7 +8097,7 @@ export function App() {
     // Dropping a guide back on a ruler is how one is thrown away, so the
     // gesture has to know where the rulers are.
     const overRuler = (ev: { clientX: number; clientY: number }) =>
-      vertical ? ev.clientX - rect.left < RULER : ev.clientY - rect.top < RULER;
+      vertical ? ev.clientX - rect.left < rulerRoom() : ev.clientY - rect.top < rulerRoom();
     // A guide taken hold of is held where it was taken, as a layer is:
     // put where the pointer was, a click on its grab line moved it by as
     // far as the press was from it, four pixels or sixteen, and each such
@@ -9617,12 +9644,12 @@ export function App() {
   useEffect(() => {
     const onAlt = (e: KeyboardEvent) => {
       if (e.key !== "Alt") return;
-      const at = lastPointer.current;
+      const at = lastClient.current;
       if (e.type === "keyup" || !at) {
         setMeasures((m) => (m ? null : m));
         return;
       }
-      measureAt(at[0], at[1], true);
+      measureAt(...docPoint(at), true);
     };
     window.addEventListener("keydown", onAlt);
     window.addEventListener("keyup", onAlt);
@@ -9631,6 +9658,15 @@ export function App() {
       window.removeEventListener("keyup", onAlt);
     };
   });
+
+  // And measured again as what they are of changes under a pointer held
+  // still — a nudge, a step undone, the view zoomed by its keys: they went
+  // on saying what the distance had been.
+  useEffect(() => {
+    const at = lastClient.current;
+    if (measures && at && canvasRef.current) measureAt(...docPoint(at), true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layers, view, selected, multiSel, solo]);
 
   const onCanvasPointerMove = (e: React.PointerEvent) => {
     if (ignoredRef.current.has(e.pointerId)) return;
@@ -9647,7 +9683,7 @@ export function App() {
     }
     {
       const at = docPoint(e);
-      lastPointer.current = at;
+      lastClient.current = { clientX: e.clientX, clientY: e.clientY };
       measureAt(at[0], at[1], e.altKey && e.buttons === 0);
     }
     // A mouse moving with no button held while a drag is under way: its
@@ -10203,12 +10239,13 @@ export function App() {
       setView((v) => {
         const [x0, y0] = [(Math.min(zb[0], zb[2]) - v.x) / v.zoom, (Math.min(zb[1], zb[3]) - v.y) / v.zoom];
         const [dw, dh] = [w / v.zoom, h / v.zoom];
-        const [rw, rh] = [host.clientWidth - RULER, host.clientHeight - RULER];
+        const room = rulerRoom();
+        const [rw, rh] = [host.clientWidth - room, host.clientHeight - room];
         const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), Math.min(rw / dw, rh / dh)));
         return {
           zoom,
-          x: onDevicePixel(RULER + rw / 2 - (x0 + dw / 2) * zoom),
-          y: onDevicePixel(RULER + rh / 2 - (y0 + dh / 2) * zoom),
+          x: onDevicePixel(room + rw / 2 - (x0 + dw / 2) * zoom),
+          y: onDevicePixel(room + rh / 2 - (y0 + dh / 2) * zoom),
         };
       });
       return;
@@ -10649,16 +10686,25 @@ export function App() {
     index: number;
     quad: [number, number][];
     t0: Transform;
+    /** From where it was pressed to the corner itself. */
+    off: [number, number];
   } | null>(null);
   const startWarp = (e: React.PointerEvent, index: number) => {
     if (handleRefuses(e)) return;
     if (!session || selected === null || !selCorners) return;
     e.stopPropagation();
+    const t0 = toTransform(session.transform_of(selected));
+    // Held where it was taken, as a box's handle is: put where the pointer
+    // was, each press off its middle moved the corner by as much.
+    const [px, py] = layerPoint(e, selected);
+    const [ax, ay] = inverseOf(t0)?.(px, py) ?? [px, py];
+    const corner = selCorners.quad[index];
     warpDragRef.current = {
       id: selected,
       index,
       quad: selCorners.quad,
-      t0: toTransform(session.transform_of(selected)),
+      t0,
+      off: [corner[0] - ax, corner[1] - ay],
     };
     (e.target as Element).setPointerCapture(e.pointerId);
   };
@@ -10667,7 +10713,8 @@ export function App() {
     if (!drag || !session || e.buttons === 0) return;
     const [px, py] = layerPoint(e, drag.id);
     const inv = inverseOf(drag.t0);
-    const at = inv ? inv(px, py) : [px, py];
+    const [ax, ay] = inv ? inv(px, py) : [px, py];
+    const at: [number, number] = [ax + drag.off[0], ay + drag.off[1]];
     const quad = drag.quad.map((p, i) => (i === drag.index ? at : p));
     try {
       preview(JSON.parse(session.corners_command(drag.id, new Float32Array(quad.flat()))));
@@ -13544,8 +13591,8 @@ export function App() {
     );
     setView({
       zoom,
-      x: host.clientWidth / 2 - (box[0] + w / 2) * zoom,
-      y: host.clientHeight / 2 - (box[1] + h / 2) * zoom,
+      x: onDevicePixel(host.clientWidth / 2 - (box[0] + w / 2) * zoom),
+      y: onDevicePixel(host.clientHeight / 2 - (box[1] + h / 2) * zoom),
     });
   };
 
@@ -15745,13 +15792,18 @@ export function App() {
         path ?? (await chooseToSave("Save", `${fileName()}.chitra`, docPath, DOCUMENTS));
       if (!target) return;
       await writePath(target, bytes);
+      remember(target);
+      // Another document may have been opened while it was written: what
+      // follows is said of the one that was saved, and said of the other,
+      // its next save went over this one's file, and work of its own not
+      // yet saved was taken for saved.
+      if (session !== liveSession.current) return;
       setDocPath(target);
       // A name chosen in the panel is the document's name from now on.
       // Saving back to the file it already has leaves alone whatever
       // has been typed in the bar since.
       if (!path && saysItsName(target)) setDocName(baseName(target).replace(/\.chitra$/i, ""));
       setSavedAt(at);
-      remember(target);
     } catch (err) {
       alert(`Save failed: ${said(err)}`);
     } finally {
@@ -15772,7 +15824,7 @@ export function App() {
       "application/zip",
       () => session.save(),
     );
-    if (written) setSavedAt(at);
+    if (written && session === liveSession.current) setSavedAt(at);
   };
   /** Save somewhere else, and carry on there. Only where there is a
    * somewhere: a browser's every save is already a new file. */
@@ -16018,6 +16070,7 @@ export function App() {
    * opened from it. */
   const openPath = async (path: string): Promise<boolean> => {
     let bytes: Uint8Array;
+    const still = stillAsAsked();
     try {
       bytes = await readPath(path);
     } catch (err) {
@@ -16027,6 +16080,7 @@ export function App() {
       if (/not found|no such file|cannot find|os error 2\b|os error 3\b/i.test(String(err))) forget(path);
       return false;
     }
+    if (!still()) return false;
     if (importKind(path, bytes.subarray(0, 1024)) !== "document") {
       openForeign(new File([bytes as BlobPart], baseName(path), { type: imageType(path) ?? "" }));
       return false;
@@ -16128,14 +16182,32 @@ export function App() {
     );
   };
 
+  const mayDiscardNow = useRef(mayDiscard);
+  mayDiscardNow.current = mayDiscard;
+  /** To be asked once a file that is to take the page's place has been
+   * read: whether it still may. What was on the page was asked about at
+   * the press, and a big file, a slow disk or a cloud's folder leaves
+   * time to draw on it since, which went without a word. */
+  const stillAsAsked = () => {
+    const live = liveSession.current;
+    const at = live?.history_mark();
+    return () =>
+      (liveSession.current === live && live?.history_mark() === at && !halfDrawn.current) || mayDiscardNow.current();
+  };
+  /** A path or a text block in the making, which is in no step yet. */
+  const halfDrawn = useRef(false);
+  halfDrawn.current = (tool === "Pen" && penPoints.length >= 2) || inlineText !== null;
+
   const openFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const still = stillAsAsked();
     // Once the engine is there: a file chosen in the moments after the
     // page appeared found it not yet started, and failed in its words.
     Promise.all([file.arrayBuffer(), initEngine()]).then(async ([buf]) => {
       const bytes = new Uint8Array(buf);
+      if (!still()) return;
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
         await saidOpening(file.name, bytes.length, () => openDocumentBytes(bytes, file.name));
       } else {
@@ -18654,6 +18726,7 @@ export function App() {
               // tab for the rest of the visit.
               if (restoring.current === draft) return;
               restoring.current = draft;
+              const still = stillAsAsked();
               // After a move of it out of this tab's slot already under way,
               // which says where it went: read before, it was restored and
               // also kept where the move put it, and offered twice later.
@@ -18666,6 +18739,11 @@ export function App() {
               } catch (err) {
                 restoring.current = null;
                 alert(`The draft could not be read: ${said(err)}`);
+                return;
+              }
+              // Kept, and still offered.
+              if (!still()) {
+                restoring.current = null;
                 return;
               }
               setRecoverable(null);
@@ -20731,14 +20809,14 @@ export function App() {
                           y={at + 3}
                           transform={`rotate(-90 ${RULER - 6} ${at + 3})`}
                         >
-                          {v}
+                          {shownNumber(v)}
                         </text>
                       </g>
                     ) : (
                       <g key={v}>
                         <line x1={at} y1={RULER - 5} x2={at} y2={RULER} />
                         <text x={at + 3} y={RULER - 7}>
-                          {v}
+                          {shownNumber(v)}
                         </text>
                       </g>
                     );

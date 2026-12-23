@@ -508,7 +508,15 @@ fn write_chitra(
         zip.write_all(&original.bytes)?;
     }
     if let Some(icc) = doc.cmyk_profile_bytes() {
-        zip.start_file(CMYK_PROFILE_PATH, SimpleFileOptions::default())?;
+        // As it is in a draft, written a breath after every edit: packed
+        // each time, a two-megabyte profile took a tenth of a second of the
+        // page's own thread.
+        let packing = if whole {
+            SimpleFileOptions::default()
+        } else {
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+        };
+        zip.start_file(CMYK_PROFILE_PATH, packing)?;
         zip.write_all(icc)?;
     }
     let bytes = zip.finish()?.into_inner();

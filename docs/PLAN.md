@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-fourth: a twirl zoomed in showing another picture
+     than the one it exports; an emboss one flat grey at a small size, in the
+     file too; a filter dragged or pasted out of a scaled group doubling; a
+     PDF's blended badge putting back what a clone had covered under it; a
+     repeated gradient missing from a PDF in MuPDF; the shadow of a group
+     with a blur in it keeping a ghost; a median or a smear on a large page
+     stopping the engine; a file opened or saved while the page changed
+     letting work go unasked; a round thing's edge a third of a pixel out
+     far across the page.
      The hundred-and-twenty-third: a JPEG written a scan to a colour opening
      as green stripes with nothing said; picked layers exported half a pixel
      off, a photograph soft; a region at half size see-through along its
@@ -13576,6 +13585,58 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-fourth audit (December 2026).** Its check of
+  round 123: what a filter in a group makes goes on as far as the group's
+  shadow does, and a copy of a group is read by nothing under it
+  (`Reader::Around`, `Reader::Apart`, `touched_by`); a PDF's patch has room
+  for what a clone or a twirl under it reads past the patch, not past the
+  page (`reach_past_box` in `pixels_within`); a repeated gradient is said in
+  no more pieces than MuPDF takes (`PIECES_MOST`) and never at the very end
+  of its ramp, where a doubled stop left hairlines; a faded copy of a
+  blended layer blends in SVG (`faded_copy`); a JPEG in scans is read
+  without its end marker and by its Adobe marker, and says when it is cut
+  short (`jpeg_in_scans`); what a filter works in is counted in the room to
+  draw (`works_in`); a mask kept as a picture past six deep holds what it
+  hid off the page (`covered_picture`); closing the tab asks while a shoot
+  is developed and not written. Limits: a badge's patch in a CMYK PDF
+  carries other inks than the live ground round it; a piece of a mask off
+  the page and touching its edge does not come home from being softened; a
+  box-shaped mask on the page's edge fades there when softened from the
+  panel; copies nested several deep over filters are slow to drag.
+  Its editing pass, adjustments and filters: a window is drawn from all it
+  reads, on the side it reads it from, and where that is more than sixteen
+  megapixels from a smaller drawing carried up (`repaint_far`, `read_at`);
+  held to a margin of 1,024, a wide twirl, pinch or lens correction zoomed in
+  was read from the window's own edge. An emboss reads a pixel along its
+  light at the least (`emboss_offset`); a filter's lengths, direction and
+  centre are carried when it is dragged or pasted between groups
+  (`carried_filter`), as Ungroup carries them; an ellipse's slope is the
+  map's own rather than a difference of far points
+  (`fill_ellipse_scanlines`). Limits: a window under such a warp is soft
+  past the zoom where sixteen megapixels hold what it reads; at a zoom that
+  leaves the page a part of a pixel, a warp reading past the page's edge is
+  as see-through as that pixel; a vignette or lens correction held to one
+  layer spoils it when the page is resized; a halftone drawn small is
+  lighter in the shadows, or solid; a pasted masked adjustment's mask is
+  nudged with it; a `.cube` holding a shaper and a table is refused.
+  Its files pass, saving and opening: Save says it wrote only the document
+  still in front (`saveToPath`), and Open and Restore ask again where the
+  page changed while the file was read (`stillAsAsked`); an original that
+  was lost is filled in when its file is placed again (`add_original`); a
+  press profile is kept as it is in the draft, quick to write; the shell
+  asks before a name given an ending lands on a file already there
+  (`needs_asking`). Limits: a page of pictures past 150 megapixels reopens
+  blank; numbers at the far ends of what a file can hold are slow to draw.
+  Its interface pass, moving round the canvas: a layer shown alone is the
+  one pressed (`hit_test_alone`) and listed; the distances with Alt held and
+  the pointer's readout follow a nudge, an undo and a zoom; the warp tool's
+  points stay under the pointer they were picked up by; guides and the zoom
+  box measure from the canvas with the rulers off (`rulerRoom`); a page at a
+  whole zoom sits on whole pixels (`onDevicePixel`), soft before; the rulers
+  and readout use the decimal comma where the rest does. Limits: a snap line
+  stays lit when a corner is dragged with Shift past the side facing it; a
+  tapered stroke's box is as wide as its widest; a curve's edge may differ by
+  a hair after a second pan.
   **A hundred-and-twenty-third audit (December 2026).** Its check of
   round 122: a repaint is given the room its own box reads (`read_for`) and
   is made of what the change shows in (`touched_by`), layer by layer, where

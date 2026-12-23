@@ -80,37 +80,61 @@ async fn choose_to_save(
     beside: Option<String>,
     filters: Vec<files::Filter>,
 ) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt;
-    let mut panel = app
-        .dialog()
-        .file()
-        .set_title(title)
-        .set_file_name(files::offered_name(&name, &filters));
-    if let Some(dir) = beside
-        .as_deref()
-        .and_then(|b| std::path::Path::new(b).parent())
-    {
-        if dir.is_dir() {
-            panel = panel.set_directory(dir);
-        }
-    }
-    for f in &filters {
-        let exts: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
-        panel = panel.add_filter(&f.name, &exts);
-    }
-    match panel.blocking_save_file() {
-        // An address has the name the person gave it in the system's
-        // own panel, and no extension to put right.
-        Some(tauri_plugin_dialog::FilePath::Url(u))
-            if u.scheme() != "file" || cfg!(target_os = "ios") =>
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    loop {
+        let mut panel = app
+            .dialog()
+            .file()
+            .set_title(title.clone())
+            .set_file_name(files::offered_name(&name, &filters));
+        if let Some(dir) = beside
+            .as_deref()
+            .and_then(|b| std::path::Path::new(b).parent())
         {
-            Ok(Some(u.to_string()))
+            if dir.is_dir() {
+                panel = panel.set_directory(dir);
+            }
         }
-        Some(chosen) => {
-            let path = chosen.into_path().map_err(|e| e.to_string())?;
-            files::path_to_string(files::with_extension(path, &filters)).map(Some)
+        for f in &filters {
+            let exts: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+            panel = panel.add_filter(&f.name, &exts);
         }
-        None => Ok(None),
+        let chosen = match panel.blocking_save_file() {
+            // An address has the name the person gave it in the system's
+            // own panel, and no extension to put right.
+            Some(tauri_plugin_dialog::FilePath::Url(u))
+                if u.scheme() != "file" || cfg!(target_os = "ios") =>
+            {
+                return Ok(Some(u.to_string()));
+            }
+            Some(chosen) => chosen.into_path().map_err(|e| e.to_string())?,
+            None => return Ok(None),
+        };
+        let path = files::with_extension(chosen.clone(), &filters);
+        // The panel asked about the name as it was typed. Given the
+        // ending it lacked it may be another file's, which nobody has
+        // been asked about: "poster" went over poster.chitra unasked.
+        if files::needs_asking(&chosen, &path) {
+            let called = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let replace = app
+                .dialog()
+                .message(format!(
+                    "\u{201c}{called}\u{201d} is already there. Replace it?"
+                ))
+                .title(title.clone())
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Replace".to_string(),
+                    "Choose another name".to_string(),
+                ))
+                .blocking_show();
+            if !replace {
+                continue;
+            }
+        }
+        return files::path_to_string(path).map(Some);
     }
 }
 

@@ -234,7 +234,7 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         None => image::ImageDecoder::orientation(&mut decoder).ok(),
     }
     .unwrap_or(image::metadata::Orientation::NoTransforms);
-    if let Some(read) = jpeg_in_scans(bytes) {
+    if let Some(read) = jpeg_in_scans(bytes)? {
         let rgba8 = in_scans_as_srgb(&read, icc.as_deref());
         return Ok(upright(
             SourceImage {
@@ -326,33 +326,85 @@ fn comes_in_scans(bytes: &[u8]) -> bool {
     false
 }
 
-/// A baseline JPEG written a scan to a component, or `None` for any other
-/// and for one that cannot be read whole: the decoder all the others go
+/// What an Adobe marker says a JPEG's three colours are: `Some(true)` for
+/// a brightness and two differences, `Some(false)` for red, green and
+/// blue as they are.
+fn adobe_says_ycc(bytes: &[u8]) -> Option<bool> {
+    let mut at = 2usize;
+    while let Some([0xff, marker]) = bytes.get(at..at + 2) {
+        if matches!(marker, 0xff) {
+            at += 1;
+            continue;
+        }
+        if matches!(marker, 0x01 | 0xd0..=0xd7) {
+            at += 2;
+            continue;
+        }
+        let long = usize::from(u16::from_be_bytes([
+            *bytes.get(at + 2)?,
+            *bytes.get(at + 3)?,
+        ]));
+        match marker {
+            0xee if bytes.get(at + 4..at + 9) == Some(b"Adobe") && long >= 14 => {
+                return bytes.get(at + 15).map(|t| *t != 0);
+            }
+            0xda | 0xd9 => return None,
+            _ => {}
+        }
+        at += 2 + long.max(2);
+    }
+    None
+}
+
+/// A baseline JPEG written a scan to a component, or `None` for any other:
+/// the decoder all the others go
 /// through walks each scan by the rows of the picture's own blocks, which
 /// a scan of one component has twice as many of where the rest are
 /// halved, and the picture came in as green stripes with nothing said.
-fn jpeg_in_scans(bytes: &[u8]) -> Option<InScans> {
+fn jpeg_in_scans(bytes: &[u8]) -> Result<Option<InScans>, CodecError> {
     if !comes_in_scans(bytes) {
-        return None;
+        return Ok(None);
     }
-    let mut decoder = jpeg_decoder::Decoder::new(bytes);
-    decoder.read_info().ok()?;
-    let info = decoder.info()?;
-    let (width, height) = (u32::from(info.width), u32::from(info.height));
-    fits(width, height).ok()?;
-    let inks = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => false,
-        jpeg_decoder::PixelFormat::CMYK32 => true,
-        _ => return None,
+    // One that breaks off, or only lacks the marker that ends it, is read
+    // as far as it goes, as any other JPEG is.
+    let mut ended = bytes.to_vec();
+    if !bytes.ends_with(&[0xff, 0xd9]) {
+        ended.extend([0xff, 0xd9]);
+    }
+    let ycc = adobe_says_ycc(bytes);
+    let read = || -> Option<InScans> {
+        let mut decoder = jpeg_decoder::Decoder::new(&ended[..]);
+        decoder.read_info().ok()?;
+        let info = decoder.info()?;
+        let (width, height) = (u32::from(info.width), u32::from(info.height));
+        fits(width, height).ok()?;
+        let inks = match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => false,
+            jpeg_decoder::PixelFormat::CMYK32 => true,
+            _ => return None,
+        };
+        // Asked for by the Adobe marker where there is one, as every reader
+        // does: the decoder goes by the components' numbers first.
+        if let (false, Some(ycc)) = (inks, ycc) {
+            decoder.set_color_transform(if ycc {
+                jpeg_decoder::ColorTransform::YCbCr
+            } else {
+                jpeg_decoder::ColorTransform::RGB
+            });
+        }
+        let pixels = decoder.decode().ok()?;
+        let each = if inks { 4 } else { 3 };
+        (pixels.len() == width as usize * height as usize * each).then_some(InScans {
+            width,
+            height,
+            pixels,
+            inks,
+        })
     };
-    let pixels = decoder.decode().ok()?;
-    let each = if inks { 4 } else { 3 };
-    (pixels.len() == width as usize * height as usize * each).then_some(InScans {
-        width,
-        height,
-        pixels,
-        inks,
-    })
+    // Said, where it cannot be: handed on, it came in as green stripes.
+    read()
+        .map(Some)
+        .ok_or_else(|| CodecError::Format("this JPEG is cut short or damaged".into()))
 }
 
 /// Its pixels as 8-bit sRGB RGBA, through the profile the file carries
@@ -1000,6 +1052,27 @@ mod tests {
                 }
             }
         }
+        // With its last two bytes lost it is the same picture.
+        let whole = jpeg_in_three_scans(luma, [0; 4], [0; 4], 0);
+        let ends = decode(&whole).unwrap().rgba8;
+        assert_eq!(decode(&whole[..whole.len() - 2]).unwrap().rgba8, ends);
+        // And stopped before its last colour it is said to be cut short,
+        // where it came in whole and in the wrong colours.
+        let last = whole.windows(2).rposition(|w| w == [0xff, 0xda]).unwrap();
+        assert!(decode(&whole[..last]).is_err());
+        // Red, green and blue rather than a brightness and two colours,
+        // where an Adobe marker says so.
+        let mut plain_rgb = whole[..2].to_vec();
+        plain_rgb.extend([0xff, 0xee, 0, 14]);
+        plain_rgb.extend(b"Adobe");
+        plain_rgb.extend([0, 100, 0, 0, 0, 0, 0]);
+        plain_rgb.extend(&whole[2..]);
+        let read = decode(&plain_rgb).unwrap();
+        let p = &read.rgba8[(4 * 32 + 4) * 4..][..3];
+        assert!(
+            p[0].abs_diff(38) < 4 && p[1].abs_diff(128) < 4 && p[2].abs_diff(128) < 4,
+            "{p:?}"
+        );
         // One of the ordinary kind is not read so.
         let mut plain = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut plain)

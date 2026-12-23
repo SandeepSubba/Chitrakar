@@ -923,12 +923,19 @@ impl Document {
     /// and only a layer pointing into it is document state.
     pub fn add_original(&mut self, name: &str, bytes: Vec<u8>) -> String {
         let id = content_id(0, 0, &bytes);
-        self.originals
+        let kept = self
+            .originals
             .entry(id.clone())
             .or_insert_with(|| Original {
                 name: name.to_string(),
-                bytes: bytes.into(),
+                bytes: Vec::new().into(),
             });
+        // One the file named and had lost, or had damaged, is filled in, as
+        // a picture's is: placing the same raw file again is the way to
+        // mend it, and it did nothing.
+        if kept.bytes.is_empty() {
+            kept.bytes = bytes.into();
+        }
         id
     }
 
@@ -6184,6 +6191,22 @@ mod tests {
     /// Undo puts back what was there whatever the copies draw: past the
     /// count by layers added to what they copy, the undo of a delete was
     /// refused and the layer lost.
+    /// A kept file the document names and has lost is mended by keeping it
+    /// again.
+    #[test]
+    fn a_lost_original_is_filled_in_when_it_is_kept_again() {
+        let mut doc = Document::new(10, 10, ColorMode::Rgb);
+        let id = doc.add_original("a.dng", vec![1, 2, 3]);
+        doc.originals.get_mut(&id).unwrap().bytes = Vec::new().into();
+        assert!(doc.original(&id).is_none(), "named, and not held");
+        assert_eq!(doc.add_original("b.dng", vec![1, 2, 3]), id);
+        let kept = doc.original(&id).unwrap();
+        assert_eq!(
+            (&kept.name[..], &kept.bytes[..]),
+            ("a.dng", &[1u8, 2, 3][..])
+        );
+    }
+
     #[test]
     fn an_original_deleted_with_its_copy_comes_back() {
         let mut doc = Document::new(20, 20, ColorMode::Rgb);

@@ -65,7 +65,8 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.subsec_nanos())
                     .unwrap_or(0);
-                let trial = path.with_file_name(format!(".chitrakar-{}-{stamp}.part", std::process::id()));
+                let trial =
+                    path.with_file_name(format!(".chitrakar-{}-{stamp}.part", std::process::id()));
                 let tried = (|| {
                     let mut f = fs::File::create(&trial)?;
                     f.write_all(bytes)?;
@@ -73,7 +74,10 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 })();
                 let _ = fs::remove_file(&trial);
                 tried?;
-                let mut file = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(path)?;
                 file.write_all(bytes)?;
                 return file.sync_all();
             }
@@ -231,6 +235,13 @@ pub fn with_extension(path: PathBuf, filters: &[Filter]) -> PathBuf {
     let mut named = path.into_os_string();
     named.push(format!(".{ext}"));
     PathBuf::from(named)
+}
+
+/// Whether a file would be replaced that the save panel has not asked
+/// about: the name it was answered with was given an ending, and there is
+/// one of that name.
+pub fn needs_asking(answered: &Path, named: &Path) -> bool {
+    answered != named && fs::symlink_metadata(named).is_ok()
 }
 
 /// Which of these paths something is already at. A save panel asks
@@ -410,7 +421,10 @@ mod tests {
         fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
         write_whole(&private, b"new").unwrap();
         assert_eq!(fs::read(&private).unwrap(), b"new");
-        assert_eq!(fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         // Read-only is refused, and left as it was.
         let fixed = dir.join("fixed.chitra");
         fs::write(&fixed, b"old").unwrap();
@@ -423,7 +437,10 @@ mod tests {
         let link = dir.join("link.chitra");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         write_whole(&link, b"new").unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read(&real).unwrap(), b"new");
         // A hard link's other name sees the new contents too.
         let other = dir.join("other.chitra");
@@ -470,6 +487,19 @@ mod tests {
             vec![at("poster@1x.png"), at("poster@3x.png")]
         );
         assert!(already_there(&[]).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_given_its_ending_is_asked_about_when_it_is_taken() {
+        let dir = std::env::temp_dir().join(format!("chitrakar-asking-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (bare, full) = (dir.join("poster"), dir.join("poster.chitra"));
+        assert!(!needs_asking(&bare, &full), "nothing there");
+        fs::write(&full, b"work").unwrap();
+        assert!(needs_asking(&bare, &full));
+        // Answered by its whole name, the panel has asked.
+        assert!(!needs_asking(&full, &full));
         fs::remove_dir_all(&dir).unwrap();
     }
 
