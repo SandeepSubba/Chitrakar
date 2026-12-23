@@ -26726,6 +26726,25 @@ assert(
         `a file dropped then is placed on the draft (${there}; ${said})`,
       );
     }
+    // And what is asked for after a file, both before the engine is there,
+    // waits for the file: a page asked for took its place unasked.
+    if (how === "dropped") {
+      await p.close();
+      p = await open(true);
+      said.length = 0;
+      await p.evaluate((dot) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([Uint8Array.from(atob(dot), (c) => c.charCodeAt(0))], "dot.png", { type: "image/png" }));
+        document
+          .querySelector("#engine-canvas")
+          .dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }, dot);
+      await p.click('button[aria-label="New document"]');
+      await p.waitForTimeout(200);
+      await p.locator('.modal button:text-is("Create")').click();
+      await p.waitForTimeout(4500);
+      assert(said.length === 1 && /not been saved/.test(said[0]), `New over a dropped picture asks (${said})`);
+    }
     await p.close();
   }
   await ctx.close();
@@ -27007,6 +27026,116 @@ assert(
   const double = await topOf();
   assert(Math.abs(double - single) < 4, `the first line's middle stays by its letters (${single}, then ${double})`);
   await page.keyboard.press("Escape");
+  // A Levels point dragged is one step, which one Undo takes back.
+  await menuClick("Adjust", "Levels");
+  await page.waitForTimeout(300);
+  const black = page.locator('input[type="range"][aria-label="Input black"]');
+  await black.scrollIntoViewIfNeeded();
+  const was = await black.inputValue();
+  const k = await black.boundingBox();
+  await page.mouse.move(k.x + 6, k.y + k.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(k.x + k.width * 0.33, k.y + k.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  const moved = await black.inputValue();
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(250);
+  assert(
+    moved !== was && (await black.inputValue()) === was,
+    `one Undo takes back a Levels point dragged (${was} to ${moved}, then ${await black.inputValue()})`,
+  );
+}
+
+// 9eq. The hundred-and-twenty-ninth audit. On a phone, a tap that drifts
+// with a shape tool in hand leaves no speck of a layer; a swipe on the
+// layer list goes on to the sheet's own scroll once the list has no more;
+// a row held at the foot of the screen scrolls it; and a pen whose lift an
+// alert took does not leave the page deaf to fingers.
+{
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const p = await ctx.newPage();
+  let answer = null;
+  p.on("dialog", (d) => {
+    if (answer) answer(d);
+    else void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const cdp = await ctx.newCDPSession(p);
+  const touch = (type, at) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: at ? [{ x: at[0], y: at[1], id: 1 }] : [] });
+  const drag = async (from, to, rest = 0) => {
+    await touch("touchStart", from);
+    for (let i = 1; i <= 8; i++) {
+      await touch("touchMove", [from[0] + ((to[0] - from[0]) * i) / 8, from[1] + ((to[1] - from[1]) * i) / 8]);
+      await p.waitForTimeout(14);
+    }
+    await p.waitForTimeout(rest);
+    await touch("touchEnd");
+    await p.waitForTimeout(150);
+  };
+  const count = () => p.locator(".panel ul li[data-id]").count();
+  const pick = async (key) => {
+    await p.keyboard.press(key);
+    await p.waitForTimeout(80);
+  };
+  const g = await p.locator("#engine-page").boundingBox();
+  for (let i = 0; i < 16; i++) {
+    const [x, y] = [g.x + 20 + (i % 5) * 50, g.y + 20 + Math.floor(i / 5) * 40];
+    await pick("r");
+    await drag([x, y], [x + 30, y + 25]);
+  }
+  const drawn = await count();
+  await pick("r");
+  await drag([g.x + 60, g.y + 170], [g.x + 63, g.y + 172]);
+  assert(drawn === 16 && (await count()) === 16, `a tap that drifts draws nothing (${drawn}, then ${await count()})`);
+
+  // The pen's lift, taken by the alert its press opened.
+  await pick("s");
+  const pen = (type, x, y) =>
+    cdp.send("Input.dispatchMouseEvent", {
+      type,
+      x,
+      y,
+      button: "left",
+      buttons: type === "mouseReleased" ? 0 : 1,
+      clickCount: 1,
+      pointerType: "pen",
+      force: 0.5,
+    });
+  const asked = new Promise((r) => (answer = r));
+  const press = pen("mousePressed", g.x + 200, g.y + 60);
+  const dialog = await Promise.race([asked, p.waitForTimeout(4000)]);
+  assert(!!dialog, "a clone brush with nothing to clone from says so");
+  await dialog?.accept();
+  answer = null;
+  await press.catch(() => {});
+  await p.waitForTimeout(200);
+  await p.locator('button[aria-label="Layers panel"]').tap();
+  await p.waitForTimeout(400);
+  assert(await p.locator(".panel.overlay .layer-list").isVisible(), "and a finger is heard after it");
+
+  // The last layer, reached by swipes on the list alone.
+  const list = await p.locator(".layer-list").boundingBox();
+  const last = p.locator(".layer-list li[data-id]").last();
+  const shows = () =>
+    last.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return !!at && el.contains(at);
+    });
+  let seen = await shows();
+  assert(!seen, "the last of sixteen layers starts out of sight");
+  for (let i = 0; i < 6 && !seen; i++) {
+    const y = Math.min(790, list.y + list.height - 20);
+    await drag([195, y], [195, y - 160]);
+    await p.waitForTimeout(350);
+    seen = await shows();
+  }
+  assert(seen, "swipes on the list bring it");
+  await ctx.close();
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

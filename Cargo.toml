@@ -13,7 +13,12 @@ members = [
 ]
 # The Tauri shell is its own workspace: it needs platform system libraries
 # (webkit2gtk on Linux, etc.) that the core workspace must not depend on.
-exclude = ["shells/tauri/src-tauri"]
+# And a copy of someone else's crate, changed in a few lines, is not ours
+# to lint or test (its CHITRAKAR.md says what and why).
+exclude = ["shells/tauri/src-tauri", "core/vendor/hayro-interpret"]
+
+[patch.crates-io]
+hayro-interpret = { path = "core/vendor/hayro-interpret" }
 
 [workspace.package]
 version = "0.1.0"

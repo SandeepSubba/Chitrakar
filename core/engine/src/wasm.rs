@@ -806,6 +806,11 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// Whether the last merge lost light brighter than white.
+    pub fn merge_dimmed(&self) -> bool {
+        self.inner.merge_dimmed()
+    }
+
     /// Draw the picked layers into one picture that takes their place;
     /// the picture's id.
     pub fn merge_layers(&mut self, ids: Vec<f64>) -> Result<f64, JsError> {

@@ -1095,6 +1095,56 @@ mod tests {
         out
     }
 
+    /// A stamp whose picture is drawn away from the origin at another size
+    /// lands in its rectangle; a highlight that multiplies inside a plain
+    /// transparency group leaves the words under it to be read, and one
+    /// inside an isolated group covers them, as it says; and `sh` paints no
+    /// background round its shading.
+    #[test]
+    fn a_stamp_lands_in_its_box_and_a_highlight_lets_the_words_through() {
+        let form = |more: &str, body: &str| {
+            format!(
+                "<< /Type /XObject /Subtype /Form {more} /Length {} >>\nstream\n{body}\nendstream",
+                body.len()
+            )
+        };
+        let content = "0 g 10 60 80 10 re f 100 0 100 50 re W n /S sh";
+        let page = |group: &str| {
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Annots [5 0 R 6 0 R] /Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Background [0 1 0] /Coords [150 0 200 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> >> >> >> >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+                "<< /Type /Annot /Subtype /Highlight /Rect [10 50 90 80] /F 4 /AP << /N 7 0 R >> >>".to_string(),
+                "<< /Type /Annot /Subtype /Stamp /Rect [120 60 180 90] /F 4 /AP << /N 8 0 R >> >>".to_string(),
+                form(
+                    &format!("/BBox [10 50 90 80] {group} /Resources << /ExtGState << /G << /BM /Multiply >> >> >>"),
+                    "/G gs 1 1 0 rg 10 50 80 30 re f",
+                ),
+                form("/BBox [400 200 430 215]", "1 0 0 rg 400 200 30 15 re f"),
+            ])
+        };
+        let plain = render_pdf_page(&page("/Group << /S /Transparency >>"), 0, 72.0).unwrap();
+        let at = |p: &Page, x: usize, y: usize| {
+            let i = ((99 - y) * p.width as usize + x) * 4;
+            [0, 1, 2, 3].map(|c| p.rgba8[i + c])
+        };
+        assert_eq!(at(&plain, 122, 62), [255, 0, 0, 255], "the stamp's corner");
+        assert_eq!(at(&plain, 178, 88), [255, 0, 0, 255], "and the other");
+        assert_eq!(at(&plain, 116, 62)[3], 0, "and nothing beside it");
+        assert_eq!(at(&plain, 50, 55), [255, 255, 0, 255], "the highlight");
+        assert_eq!(at(&plain, 50, 65), [0, 0, 0, 255], "and the words in it");
+        assert_eq!(at(&plain, 120, 20)[3], 0, "no background round the shading");
+        assert_eq!(at(&plain, 170, 20), [0, 0, 255, 255], "which is there");
+        let apart =
+            render_pdf_page(&page("/Group << /S /Transparency /I true >>"), 0, 72.0).unwrap();
+        assert_eq!(
+            at(&apart, 50, 65),
+            [255, 255, 0, 255],
+            "isolated, it covers"
+        );
+    }
+
     /// Words in a soft mask with no fonts of its own are set in the
     /// page's, and said; a mask that sets none leaves the page's unused
     /// fonts unsaid.

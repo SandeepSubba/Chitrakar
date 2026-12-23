@@ -4531,6 +4531,23 @@ thread_local! {
     static WIDENED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Draws with the page's margin already on the surface: a caller that has
+/// given its own room past the edge, and cuts it off after, is not given
+/// it again for every layer that runs past that too. A page drawn four
+/// times over for a PDF, its room and that room's room were each as large
+/// again, and stopped the engine.
+pub fn with_its_own_room<T>(draw: impl FnOnce() -> T) -> T {
+    struct Given;
+    impl Drop for Given {
+        fn drop(&mut self) {
+            WIDENED.with(|w| w.set(w.get().saturating_sub(1)));
+        }
+    }
+    WIDENED.with(|w| w.set(w.get() + 1));
+    let _given = Given;
+    draw()
+}
+
 /// How many pixels a page widened for its layers' effects may hold, or
 /// twice the page where that is more (a large export still has room):
 /// the widened page, and each surface made over it, is that or smaller.
@@ -4925,7 +4942,7 @@ fn draw_effected(
         } else {
             1.0
         };
-        let soft = wears_blur(node);
+        let soft = fades(doc, child);
         for effect in node.effects.iter().filter(|e| !e.over()) {
             draw_effect(
                 dst,
@@ -6420,11 +6437,52 @@ pub fn outline_edge(layer_opacity: f32, fullest: f32) -> f32 {
     0.5 * (layer_opacity * fullest).max(1e-3)
 }
 
-/// Whether a layer is out of focus, and so has no hairlines to outline: a
-/// soft shape never half covered has crests all over it, which a thousandth
-/// of its cover makes and unmakes.
-pub fn wears_blur(node: &chitrakar_doc::Node) -> bool {
-    Effect::blur_of(&node.effects) > 0.0
+/// Whether a layer fades of itself — out of focus, painted with a soft
+/// brush, or seen through a mask that is neither shown nor hidden — and so
+/// has no hairlines to outline: a soft shape never half covered has crests
+/// all over it, which a thousandth of its cover makes and unmakes; and
+/// where a graduated mask has a shape at a third, its rim and the tips of
+/// its letters are smoothed into crests, which were outlined at one zoom,
+/// left bare at another, and left as loose dots in a PDF.
+pub fn fades(doc: &Document, id: NodeId) -> bool {
+    fades_within(doc, id, 0)
+}
+
+fn fades_within(doc: &Document, id: NodeId, depth: usize) -> bool {
+    let Ok(node) = doc.node(id) else {
+        return false;
+    };
+    if depth > chitrakar_doc::MAX_DEPTH {
+        return false;
+    }
+    use chitrakar_doc::MaskKind;
+    let soft = |strokes: &[chitrakar_doc::PaintStroke]| {
+        strokes.iter().any(|s| s.softness > 0.0 && !s.erase)
+    };
+    let masked = node.mask.as_ref().is_some_and(|m| {
+        m.feather > 0.0
+            || match &m.kind {
+                MaskKind::Vector { .. } => false,
+                MaskKind::Raster { .. } | MaskKind::Gradient { .. } => true,
+                MaskKind::Painted { strokes } => strokes.iter().any(|s| s.softness > 0.0),
+            }
+    });
+    let painted = match &node.kind {
+        NodeKind::Paint { strokes } | NodeKind::Clone { strokes } => soft(strokes),
+        NodeKind::Instance { of, .. } => fades_within(doc, *of, depth + 1),
+        // A group is as sharp as the sharpest thing in it.
+        NodeKind::Group => {
+            let mut shown = doc
+                .children_of(id)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|k| doc.node(**k).is_ok_and(|n| n.visible))
+                .peekable();
+            shown.peek().is_some() && shown.all(|k| fades_within(doc, *k, depth + 1))
+        }
+        _ => false,
+    };
+    masked || painted || Effect::blur_of(&node.effects) > 0.0
 }
 
 /// The most any pixel of a picture covers. Nearly every picture answers
@@ -6457,6 +6515,82 @@ fn fullest_pixel(id: &str, pic: &chitrakar_doc::Resource) -> f32 {
         k.insert(name, most);
     });
     most
+}
+
+/// Whether `bytes` more of memory can be had now. Asked for and let
+/// go: the room is the allocator's to hand straight back.
+pub fn can_have(bytes: usize) -> bool {
+    // Asked for in pieces, all held at once: one request past 2 GB is
+    // refused on 32-bit WebAssembly before any memory is looked at,
+    // and a 45-megapixel photograph with a sharpen was refused with
+    // the engine's 4 GB nearly empty.
+    const PIECE: usize = 1 << 30;
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut left = bytes;
+    while left > 0 {
+        let take = left.min(PIECE);
+        let mut piece: Vec<u8> = Vec::new();
+        if piece.try_reserve_exact(take).is_err() {
+            return false;
+        }
+        held.push(piece);
+        left -= take;
+    }
+    true
+}
+
+/// How many surfaces a layer stacks down its deepest branch (see
+/// the engine's `surfaces_deep`), counting from `level`.
+pub fn surfaces_down(doc: &Document, id: NodeId, level: usize) -> usize {
+    let Ok(node) = doc.node(id) else { return 0 };
+    if level > 256 {
+        return 0;
+    }
+    let own = if node.effects.is_empty() { 0 } else { 2 };
+    match &node.kind {
+        NodeKind::Group | NodeKind::Artboard { .. } => {
+            let inner = doc
+                .children_of(id)
+                .map(|kids| {
+                    kids.iter()
+                        .map(|k| surfaces_down(doc, *k, level + 1))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            // Measured: a group with a shadow stacks two
+            // surfaces down the branch, not three (its own, and
+            // one more for the shadow, whose blur reuses room the
+            // group's inside has let go of). Counted as three,
+            // six nested groups at the page's own size were
+            // refused that drew in three quarters of the memory.
+            1 + own.min(1) + inner
+        }
+        NodeKind::Instance { of, .. } => 1 + own.min(1) + surfaces_down(doc, *of, level + 1),
+        // A filter's copy, and whatever more it holds while it
+        // works, in surfaces: measured, and rounded up. Oil paint
+        // keeps 84 bytes a pixel of its own beside the copy, and
+        // was let through at sizes that stopped the engine.
+        NodeKind::Filter(f) => {
+            own + match f {
+                chitrakar_doc::Filter::OilPaint { .. } => 7,
+                chitrakar_doc::Filter::Twirl { .. } | chitrakar_doc::Filter::Pinch { .. } => 8,
+                chitrakar_doc::Filter::SurfaceBlur { .. } => 4,
+                chitrakar_doc::Filter::RadialBlur { .. } => 3,
+                _ => 1,
+            }
+        }
+        // A layer blended other than Normal is drawn on a surface
+        // of its own and then blended with a copy of what is
+        // under it, two more measured: counted as nothing, a
+        // masked Multiply was offered at a hundred megapixels and
+        // stopped the engine.
+        // And one clipped to the layer under it is drawn apart
+        // with that base, two more again.
+        _ => {
+            own.max(2 * usize::from(node.blend != chitrakar_doc::BlendMode::Normal || node.clipped))
+        }
+    }
 }
 
 /// The most a layer can cover a pixel before its own opacity, by what it
@@ -6893,41 +7027,74 @@ fn blend_or_over(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgb
 fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba {
     match mode {
         BlendMode::Normal => src.over(dst),
-        BlendMode::Multiply => separable(src, dst, |s, d| s * d),
-        BlendMode::Screen => separable(src, dst, screen),
-        BlendMode::Overlay => separable(src, dst, |s, d| hard_light(d, s)),
+        BlendMode::Multiply => separable(src, dst, |s, d| s.min(1.0) * d),
+        BlendMode::Screen => separable(src, dst, |s, d| past_white(s, d, screen)),
+        BlendMode::Overlay => separable(src, dst, |s, d| past_white(s, d, |s, d| hard_light(d, s))),
         BlendMode::Darken => separable(src, dst, f32::min),
         BlendMode::Lighten => separable(src, dst, f32::max),
-        BlendMode::ColorDodge => separable(src, dst, |s, d| {
-            if d <= 0.0 {
-                0.0
-            } else if s >= 1.0 {
-                1.0
-            } else {
-                (d / (1.0 - s)).min(1.0)
-            }
+        BlendMode::ColorDodge => separable(src, dst, |s, d| past_white(s, d, dodge)),
+        BlendMode::ColorBurn => separable(src, dst, |s, d| past_white(s, d, burn)),
+        BlendMode::HardLight => separable(src, dst, |s, d| {
+            hard_light(s.min(1.0), d.min(1.0)) + (2.0 * s).min(1.0) * (d - 1.0).max(0.0)
         }),
-        BlendMode::ColorBurn => separable(src, dst, |s, d| {
-            if d >= 1.0 {
-                1.0
-            } else if s <= 0.0 {
-                0.0
-            } else {
-                1.0 - ((1.0 - d) / s).min(1.0)
-            }
+        BlendMode::SoftLight => separable(src, dst, |s, d| past_white(s, d, soft_light)),
+        BlendMode::Difference => separable(src, dst, |s, d| {
+            let s = s.min(1.0);
+            (s - d.min(1.0)).abs() + (1.0 - s) * (d - 1.0).max(0.0)
         }),
-        BlendMode::HardLight => separable(src, dst, hard_light),
-        BlendMode::SoftLight => separable(src, dst, soft_light),
-        BlendMode::Difference => separable(src, dst, |s, d| (s - d).abs()),
-        BlendMode::Exclusion => separable(src, dst, |s, d| s + d - 2.0 * s * d),
+        BlendMode::Exclusion => separable(src, dst, |s, d| {
+            let (s, white) = (s.min(1.0), d.min(1.0));
+            s + white - 2.0 * s * white + (1.0 - s) * (d - 1.0).max(0.0)
+        }),
         // The four that take one part of a colour and leave the rest have
         // to see all three channels at once.
-        BlendMode::Hue => non_separable(src, dst, |s, b| set_lum(set_sat(s, sat(b)), lum(b))),
-        BlendMode::Saturation => {
-            non_separable(src, dst, |s, b| set_lum(set_sat(b, sat(s)), lum(b)))
-        }
-        BlendMode::Color => non_separable(src, dst, |s, b| set_lum(s, lum(b))),
-        BlendMode::Luminosity => non_separable(src, dst, |s, b| set_lum(b, lum(s))),
+        // (Each white at most, and what the page has past white kept on
+        // top, but for Luminosity, whose light is the layer's.)
+        BlendMode::Hue => non_separable(src, dst, |s, d| {
+            let b = d.map(|v| v.min(1.0));
+            and_past_white(set_lum(set_sat(s.map(|v| v.min(1.0)), sat(b)), lum(b)), d)
+        }),
+        BlendMode::Saturation => non_separable(src, dst, |s, d| {
+            let b = d.map(|v| v.min(1.0));
+            and_past_white(set_lum(set_sat(b, sat(s.map(|v| v.min(1.0)))), lum(b)), d)
+        }),
+        BlendMode::Color => non_separable(src, dst, |s, d| {
+            let b = d.map(|v| v.min(1.0));
+            and_past_white(set_lum(s.map(|v| v.min(1.0)), lum(b)), d)
+        }),
+        BlendMode::Luminosity => non_separable(src, dst, |s, b| {
+            set_lum(b.map(|v| v.min(1.0)), lum(s.map(|v| v.min(1.0))))
+        }),
+    }
+}
+
+/// A blend whose formula is written for nothing to white, over a page that
+/// may be brighter: worked out as though each were white at most, with what
+/// the page has past white kept on top. Read past white as they stand the
+/// formulas turn over — white Screened on white two stops up was a dark
+/// grey, and Overlay on it black.
+#[inline(always)]
+fn past_white(s: f32, d: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    f(s.min(1.0), d.min(1.0)) + (d - 1.0).max(0.0)
+}
+
+fn dodge(s: f32, d: f32) -> f32 {
+    if d <= 0.0 {
+        0.0
+    } else if s >= 1.0 {
+        1.0
+    } else {
+        (d / (1.0 - s)).min(1.0)
+    }
+}
+
+fn burn(s: f32, d: f32) -> f32 {
+    if d >= 1.0 {
+        1.0
+    } else if s <= 0.0 {
+        0.0
+    } else {
+        1.0 - ((1.0 - d) / s).min(1.0)
     }
 }
 
@@ -7206,6 +7373,10 @@ fn separable(src: LinearRgba, dst: LinearRgba, f: impl Fn(f32, f32) -> f32) -> L
 
 /// The same compositing, for a blend that reads all three channels at
 /// once rather than one at a time.
+fn and_past_white(blended: [f32; 3], d: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| blended[i] + (d[i] - 1.0).max(0.0))
+}
+
 fn non_separable(
     src: LinearRgba,
     dst: LinearRgba,
@@ -16393,7 +16564,7 @@ pub fn draw_effect_alone(
         clip,
         BlendMode::Normal,
         node.opacity,
-        (fullest_cover(doc, id), wears_blur(node)),
+        (fullest_cover(doc, id), fades(doc, id)),
         None,
     );
     Ok(())
@@ -16481,7 +16652,7 @@ pub fn effect_pixels_held(
             whole,
             BlendMode::Normal,
             node.opacity,
-            (fullest_cover(doc, id), wears_blur(node)),
+            (fullest_cover(doc, id), fades(doc, id)),
             None,
         );
     }
@@ -33194,6 +33365,79 @@ mod tests {
         }
     }
 
+    /// The outline of a shape seen through a graduated mask ends where the
+    /// shape is half shown, at any zoom: the rim of what was fainter was
+    /// taken for a hairline and outlined at one zoom and not at another, so
+    /// the PDF, drawn at four times over, was not the page.
+    #[test]
+    fn an_outline_under_a_graduated_mask_is_the_same_at_every_zoom() {
+        let mut doc = Document::new(220, 150, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::vector(
+            "tri",
+            VectorShape::Polygon {
+                rx: 60.0,
+                ry: 45.0,
+                points: 3,
+                inner: 1.0,
+                corner: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, .. } = &mut node.kind {
+            *fill = Some(AuthoredColor::Srgb {
+                r: 0.9,
+                g: 0.4,
+                b: 0.1,
+                a: 1.0,
+            });
+        }
+        node.transform = Transform::translation(50.0, 35.0);
+        node.mask = Some(Mask {
+            kind: MaskKind::Gradient {
+                radial: false,
+                from: [0.0, 20.0],
+                to: [0.0, 100.0],
+            },
+            invert: false,
+            feather: 0.0,
+        });
+        node.effects = vec![chitrakar_doc::Effect::Outline {
+            width: 5.0,
+            color: BLACK,
+            opacity: 1.0,
+        }];
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        // How far down the page the outline reaches, at each zoom.
+        let reach = |k: u32| {
+            let mut s = Surface::new(220 * k, 150 * k);
+            let clip = s.full_clip();
+            let view = Transform {
+                a: k as f32,
+                d: k as f32,
+                ..Transform::default()
+            };
+            render_region_at(&doc, &mut s, clip, view).unwrap();
+            let row = (0..150 * k)
+                .rev()
+                .find(|&y| {
+                    (0..220 * k).any(|x| {
+                        let p = s.get(x, y);
+                        p.a > 0.9 && p.r < 0.05 * p.a
+                    })
+                })
+                .unwrap();
+            row as f32 / k as f32
+        };
+        let (one, four) = (reach(1), reach(4));
+        assert!((one - four).abs() < 3.0, "{one} at 1, {four} at 4");
+        assert!(one < 105.0, "and none where it is fainter: {one}");
+    }
+
     /// What a layer wears fades with it, spread or not: a gain held at full
     /// brought the shadow of a layer at a third back up to black, and the
     /// middle of a faded layer was half a hole to its own inner shadow.
@@ -40227,6 +40471,53 @@ mod tests {
                  blur, a pixelation and a sharpen are all readings of what \
                  is there, and none of them is a ceiling."
             );
+        }
+    }
+
+    /// White over white is white in every blend that says so, however far
+    /// past white either has been brightened; and white Multiplied or
+    /// Burned over a page leaves it as it was. Written for nothing to white
+    /// and read past it, the formulas turned over: white Screened on white
+    /// two stops up was a dark grey, and Overlay on it black.
+    #[test]
+    fn blends_do_not_turn_over_past_white() {
+        use BlendMode::*;
+        let flat = |v: f32| LinearRgba {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.0,
+        };
+        let on = |s: f32, d: f32, mode| blend_pixel(flat(s), flat(d), mode).r;
+        for past in [1.0f32, 1.4, 2.0, 4.0] {
+            for mode in [
+                Screen, Overlay, HardLight, SoftLight, ColorDodge, ColorBurn, Multiply, Lighten,
+                Darken, Hue, Saturation, Color, Luminosity,
+            ] {
+                let got = on(past, past, mode);
+                assert!(got > 0.999, "{mode:?} of {past} on itself is {got}");
+            }
+            for mode in [Difference, Exclusion] {
+                let got = on(past, past, mode);
+                assert!(got < 0.01, "{mode:?} of {past} on itself is {got}");
+            }
+            for mode in [Multiply, ColorBurn, Darken] {
+                let got = on(past, 0.3, mode);
+                assert!((got - 0.3).abs() < 1e-3, "{mode:?} of {past} on 0.3: {got}");
+            }
+            // And nothing jumps as the page or the layer passes white.
+            for mode in [
+                Screen, Overlay, HardLight, SoftLight, ColorDodge, Multiply, Difference, Exclusion,
+            ] {
+                for other in [0.05f32, 0.4, 0.9] {
+                    for (a, b) in [
+                        (on(0.9999, other, mode), on(1.0001, other, mode)),
+                        (on(other, 0.9999, mode), on(other, 1.0001, mode)),
+                    ] {
+                        assert!((a - b).abs() < 0.01, "{mode:?} by {other}: {a}, {b}");
+                    }
+                }
+            }
         }
     }
 

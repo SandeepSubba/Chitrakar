@@ -1052,6 +1052,8 @@ pub struct Session {
     /// undo hands back so a selection can follow the layer it brings back
     /// rather than being left pointing at nothing.
     last_touched: Option<NodeId>,
+    /// See [`Session::merge_dimmed`].
+    dimmed: bool,
     /// What the last file brought in could not carry across, in words —
     /// a Photoshop file's adjustment layers, its effects — for the page
     /// to say rather than leave somebody to find.
@@ -1191,6 +1193,7 @@ impl Session {
             painting: None,
             pixels_recomputed: 0,
             last_touched: None,
+            dimmed: false,
             import_notes: Vec::new(),
             raw: None,
             lens_profiles: Default::default(),
@@ -3046,7 +3049,14 @@ impl Session {
         None
     }
 
+    /// Whether the last merge lost light brighter than white where it was
+    /// see-through, so that the page is dimmer there than it was.
+    pub fn merge_dimmed(&self) -> bool {
+        self.dimmed
+    }
+
     pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
+        self.dimmed = false;
         self.none_locked(&self.showing_of(ids), "merged")?;
         // A picture kept unread has no pixels to merge: merged, it came out
         // clear, and the next save lost what opening had promised to keep.
@@ -3371,7 +3381,10 @@ impl Session {
             && !Self::drawing_room(
                 w,
                 h,
-                Self::surfaces_down(&scratch, gathered, 1),
+                // (And one more for what an effect works in: a page of 40
+                // megapixels with two large shadows was let through and
+                // stopped the engine.)
+                1 + chitrakar_render::surfaces_down(&scratch, gathered, 1),
                 Self::works_in(&scratch, gathered, 0),
             )
         {
@@ -3392,6 +3405,15 @@ impl Session {
                 ..Default::default()
             },
         )?;
+        // Light past white, where what is merged is see-through, shows on
+        // the page through the fade and cannot in a picture, which stops at
+        // white: enough of it is said (`merge_dimmed`).
+        self.dimmed = surface
+            .pixels
+            .iter()
+            .filter(|p| p.a > 0.02 && p.a < 0.98 && p.r.max(p.g).max(p.b) > p.a + 0.04)
+            .count()
+            > surface.pixels.len() / 500;
         let resource_id = self.doc.add_resource(w, h, surface.to_srgb8());
         // Still the photograph it was made from, as an export says: merged,
         // a raw and an adjustment over it lost their camera, and the JPEG
@@ -15557,7 +15579,7 @@ impl Session {
                         walk.extend_from_slice(kids);
                     }
                 }
-                Ok(_) => records += 1 + Self::effects_under(self.doc.node(id)?).count(),
+                Ok(_) => records += 1 + self.goes_apart(id),
                 Err(_) => records += 1,
             }
         }
@@ -15607,7 +15629,7 @@ impl Session {
                 }
                 Ok(Bounds::None) => 0,
                 _ => page,
-            } * (1 + Self::effects_under(node).count() as u64);
+            } * (1 + self.goes_apart(id) as u64);
         }
         // Fitted to what was measured through the Export window, which
         // holds the written file and its preview as well: three layers of
@@ -15736,10 +15758,13 @@ impl Session {
             // its own. So does what a layer others are clipped to wears,
             // since they are clipped to the layer and not to its shadow.
             let blend = Self::drawn_blend(&self.doc, id)?;
+            // (Where there is not the memory to draw them apart as well,
+            // they stay in the layer's pixels, as they were before.)
             let apart = !(applies || clipped && run_unclipped)
                 && (node.opacity < 1.0 || blend != chitrakar_doc::BlendMode::Normal || clipped_to)
                 && !self.lays_strokes(id)
-                && Self::effects_under(node).next().is_some();
+                && Self::effects_under(node).next().is_some()
+                && self.room_apart();
             let (name, rgba) = if applies {
                 note(
                     if lays_on_the_page {
@@ -15799,22 +15824,8 @@ impl Session {
                     notes,
                 );
                 for effect in Self::effects_under(node) {
-                    let px = self.with_room(|surface, at| {
-                        chitrakar_render::draw_effect_alone(
-                            &self.doc,
-                            id,
-                            effect,
-                            surface,
-                            at.compose(chitrakar_render::ancestor_space(&self.doc, id)),
-                        )?;
-                        Ok(())
-                    })?;
-                    let mut layer = PsdOutLayer::trimmed(
-                        &format!("{} ({})", node.name, effect.label().to_lowercase()),
-                        self.doc.meta.width,
-                        self.doc.meta.height,
-                        &px,
-                    );
+                    let named = format!("{} ({})", node.name, effect.label().to_lowercase());
+                    let mut layer = self.psd_effect(id, effect, &named)?;
                     layer.blend = blend;
                     layer.clipped = clipped;
                     layer.visible = node.visible;
@@ -15978,6 +15989,100 @@ impl Session {
             .collect();
         scratch.apply(Command::SetEffects { id, effects })?;
         self.psd_drawn(scratch, id, with_mask)
+    }
+
+    /// How many layers of their own a layer's effects go out as: what
+    /// `psd_items` puts under it, as near as can be told without drawing.
+    fn goes_apart(&self, id: NodeId) -> usize {
+        let Ok(node) = self.doc.node(id) else {
+            return 0;
+        };
+        let under = Self::effects_under(node).count();
+        if under == 0 {
+            return 0;
+        }
+        let blended =
+            Self::drawn_blend(&self.doc, id).is_ok_and(|b| b != chitrakar_doc::BlendMode::Normal);
+        let held_to = || {
+            let above = self.doc.parent_of(id).and_then(|p| {
+                let kids = self.doc.children_of(p).ok()?;
+                let at = kids.iter().position(|k| *k == id)?;
+                kids.get(at + 1).copied()
+            });
+            above.is_some_and(|k| self.doc.node(k).is_ok_and(|n| n.clipped))
+        };
+        if node.opacity < 1.0 || blended || held_to() {
+            under
+        } else {
+            0
+        }
+    }
+
+    /// Whether there is memory to draw a layer's effects by themselves
+    /// beside the page's own surfaces.
+    fn room_apart(&self) -> bool {
+        let page = self.doc.meta.width as usize * self.doc.meta.height as usize;
+        page < 16_000_000
+            || chitrakar_render::can_have(
+                page.saturating_mul(16)
+                    .saturating_mul(5 + self.surfaces_deep()),
+            )
+    }
+
+    /// One of a layer's effects, drawn over no more than the layer and it
+    /// reach (over the whole page, a dozen small cards took half a minute),
+    /// cut to the page.
+    fn psd_effect(
+        &self,
+        id: NodeId,
+        effect: &chitrakar_doc::Effect,
+        name: &str,
+    ) -> Result<chitrakar_codecs::psd_export::PsdOutLayer, EngineError> {
+        use chitrakar_codecs::psd_export::PsdOutLayer;
+        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let past = self.export_past_at(1.0, None) as f32;
+        let window = match chitrakar_render::node_bounds(&self.doc, id)? {
+            Bounds::Rect(x0, y0, x1, y1) => [
+                (x0 - 2.0).max(-past).floor(),
+                (y0 - 2.0).max(-past).floor(),
+                (x1 + 2.0).min(pw + past).ceil(),
+                (y1 + 2.0).min(ph + past).ceil(),
+            ],
+            Bounds::None => return Ok(PsdOutLayer::trimmed(name, 0, 0, &[])),
+            Bounds::Everything => [-past, -past, pw + past, ph + past],
+        };
+        let [x0, y0, x1, y1] = window;
+        let (w, h) = ((x1 - x0).max(0.0) as u32, (y1 - y0).max(0.0) as u32);
+        if w == 0 || h == 0 {
+            return Ok(PsdOutLayer::trimmed(name, 0, 0, &[]));
+        }
+        let mut surface = Surface::new(w, h);
+        chitrakar_render::draw_effect_alone(
+            &self.doc,
+            id,
+            effect,
+            &mut surface,
+            Transform::translation(-x0, -y0)
+                .compose(chitrakar_render::ancestor_space(&self.doc, id)),
+        )?;
+        // What of it is on the page.
+        let (left, top) = ((-x0).max(0.0) as usize, (-y0).max(0.0) as usize);
+        let (cw, ch) = (
+            ((x1.min(pw) - x0.max(0.0)).max(0.0)) as usize,
+            ((y1.min(ph) - y0.max(0.0)).max(0.0)) as usize,
+        );
+        let mut rgba = Vec::with_capacity(cw * ch * 4);
+        for y in top..top + ch {
+            let from = y * w as usize + left;
+            for p in &surface.pixels[from..from + cw] {
+                rgba.extend_from_slice(&p.to_srgb8());
+            }
+        }
+        drop(surface);
+        let mut layer = PsdOutLayer::trimmed(name, cw as u32, ch as u32, &rgba);
+        layer.left += x0.max(0.0) as i32;
+        layer.top += y0.max(0.0) as i32;
+        Ok(layer)
     }
 
     fn goes_under(effect: &chitrakar_doc::Effect) -> bool {
@@ -16340,7 +16445,7 @@ impl Session {
             .saturating_add(out * 16)
             .saturating_add(if sharpening { out * 16 } else { 0 })
             .saturating_add(out * 4);
-        Self::can_have(bytes)
+        chitrakar_render::can_have(bytes)
     }
 
     /// Whether a picture of `w` × `h` can be drawn now to be read rather
@@ -16353,7 +16458,7 @@ impl Session {
     /// And what a filter works in beside its copy (`works_in`).
     fn drawing_room(w: u32, h: u32, deep: usize, beside: usize) -> bool {
         let out = w as usize * h as usize;
-        Self::can_have(
+        chitrakar_render::can_have(
             out.saturating_mul(16)
                 .saturating_mul(1 + deep)
                 .saturating_add(out.saturating_mul(6 + beside)),
@@ -16392,28 +16497,6 @@ impl Session {
                 .map(|k| Self::works_in(doc, *k, depth + 1))
                 .fold(own, usize::max)
         })
-    }
-
-    /// Whether `bytes` more of memory can be had now. Asked for and let
-    /// go: the room is the allocator's to hand straight back.
-    fn can_have(bytes: usize) -> bool {
-        // Asked for in pieces, all held at once: one request past 2 GB is
-        // refused on 32-bit WebAssembly before any memory is looked at,
-        // and a 45-megapixel photograph with a sharpen was refused with
-        // the engine's 4 GB nearly empty.
-        const PIECE: usize = 1 << 30;
-        let mut held: Vec<Vec<u8>> = Vec::new();
-        let mut left = bytes;
-        while left > 0 {
-            let take = left.min(PIECE);
-            let mut piece: Vec<u8> = Vec::new();
-            if piece.try_reserve_exact(take).is_err() {
-                return false;
-            }
-            held.push(piece);
-            left -= take;
-        }
-        true
     }
 
     /// Whether an export `width` × `height` can be made now, for the
@@ -16486,7 +16569,7 @@ impl Session {
     /// group (drawn apart) or a filter (a copy) one each, effects two (a
     /// shadow and its blur).
     fn surfaces_deep(&self) -> usize {
-        let deep = Self::surfaces_down;
+        let deep = chitrakar_render::surfaces_down;
         let root = self.doc.root();
         self.doc
             .children_of(root)
@@ -16504,63 +16587,7 @@ impl Session {
     /// a filter in another frame refused the room a feathered edge in
     /// this one was drawn with.
     fn surfaces_deep_of(&self, id: NodeId) -> usize {
-        Self::surfaces_down(&self.doc, id, 1)
-    }
-
-    /// How many surfaces a layer stacks down its deepest branch (see
-    /// [`Self::surfaces_deep`]), counting from `level`.
-    fn surfaces_down(doc: &Document, id: NodeId, level: usize) -> usize {
-        let Ok(node) = doc.node(id) else { return 0 };
-        if level > 256 {
-            return 0;
-        }
-        let own = if node.effects.is_empty() { 0 } else { 2 };
-        match &node.kind {
-            NodeKind::Group | NodeKind::Artboard { .. } => {
-                let inner = doc
-                    .children_of(id)
-                    .map(|kids| {
-                        kids.iter()
-                            .map(|k| Self::surfaces_down(doc, *k, level + 1))
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0);
-                // Measured: a group with a shadow stacks two
-                // surfaces down the branch, not three (its own, and
-                // one more for the shadow, whose blur reuses room the
-                // group's inside has let go of). Counted as three,
-                // six nested groups at the page's own size were
-                // refused that drew in three quarters of the memory.
-                1 + own.min(1) + inner
-            }
-            NodeKind::Instance { of, .. } => {
-                1 + own.min(1) + Self::surfaces_down(doc, *of, level + 1)
-            }
-            // A filter's copy, and whatever more it holds while it
-            // works, in surfaces: measured, and rounded up. Oil paint
-            // keeps 84 bytes a pixel of its own beside the copy, and
-            // was let through at sizes that stopped the engine.
-            NodeKind::Filter(f) => {
-                own + match f {
-                    chitrakar_doc::Filter::OilPaint { .. } => 7,
-                    chitrakar_doc::Filter::Twirl { .. } | chitrakar_doc::Filter::Pinch { .. } => 8,
-                    chitrakar_doc::Filter::SurfaceBlur { .. } => 4,
-                    chitrakar_doc::Filter::RadialBlur { .. } => 3,
-                    _ => 1,
-                }
-            }
-            // A layer blended other than Normal is drawn on a surface
-            // of its own and then blended with a copy of what is
-            // under it, two more measured: counted as nothing, a
-            // masked Multiply was offered at a hundred megapixels and
-            // stopped the engine.
-            // And one clipped to the layer under it is drawn apart
-            // with that base, two more again.
-            _ => own.max(
-                2 * usize::from(node.blend != chitrakar_doc::BlendMode::Normal || node.clipped),
-            ),
-        }
+        chitrakar_render::surfaces_down(&self.doc, id, 1)
     }
 
     /// How far past its edge an export at `scale` is drawn: as far as a
@@ -46175,6 +46202,80 @@ mod tests {
                 let expect = if case == "plain" { 0 } else { effects.len() };
                 assert_eq!(apart, expect, "{what}, {case}: {names:?}");
             }
+        }
+    }
+
+    /// Only an effect that goes out as a layer of its own is counted as
+    /// one: counted for every shadow, five full layers of a photograph's
+    /// page were refused as more than the editor holds, that went out.
+    #[test]
+    fn a_shadow_in_a_layers_pixels_is_not_counted_as_a_layer_of_a_psd() {
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 50.0, 50.0);
+        let b = add_rect(&mut s, "b", 50.0, 50.0);
+        let shadow = chitrakar_doc::Effect::DropShadow {
+            dx: 4.0,
+            dy: 4.0,
+            blur: 2.0,
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+            spread: 0.0,
+        };
+        for id in [a, b] {
+            s.apply(Command::SetEffects {
+                id,
+                effects: vec![shadow.clone()],
+            })
+            .unwrap();
+        }
+        assert_eq!((s.goes_apart(a), s.goes_apart(b)), (0, 0));
+        s.apply(Command::SetOpacity {
+            id: a,
+            opacity: 0.5,
+        })
+        .unwrap();
+        assert_eq!((s.goes_apart(a), s.goes_apart(b)), (1, 0));
+        s.apply(Command::SetOpacity {
+            id: a,
+            opacity: 1.0,
+        })
+        .unwrap();
+        s.apply(Command::SetClipped {
+            id: b,
+            clipped: true,
+        })
+        .unwrap();
+        assert_eq!(s.goes_apart(a), 1, "what another is clipped to");
+    }
+
+    /// A merge that loses light past white where it was see-through says
+    /// so, and one that loses none does not.
+    #[test]
+    fn a_merge_that_dims_the_page_says_so() {
+        for (stops, opacity, said) in [(2.0f32, 0.5f32, true), (2.0, 1.0, false), (0.0, 0.5, false)]
+        {
+            let mut s = Session::new(40, 40, ColorMode::Rgb);
+            let a = add_rect(&mut s, "a", 40.0, 40.0);
+            let root = s.document().root();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 1,
+                node: Box::new(Node::adjustment(
+                    "lift",
+                    chitrakar_doc::Adjustment::Exposure { stops },
+                )),
+            })
+            .unwrap();
+            let lift = s.document().children_of(root).unwrap()[1];
+            let group = s.group_nodes(&[a, lift], "lit").unwrap();
+            s.apply(Command::SetOpacity { id: group, opacity }).unwrap();
+            s.merge_layers(&[group]).unwrap();
+            assert_eq!(s.merge_dimmed(), said, "{stops} stops at {opacity}");
         }
     }
 

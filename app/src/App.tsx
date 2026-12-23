@@ -1474,12 +1474,16 @@ function StretchRange({
   min,
   max,
   value,
+  exact,
   onValue,
   ...rest
 }: {
   min: number;
   max: number;
   value: number;
+  /** What `value` was rounded from, to be put back where a finger only
+   * scrolled past. */
+  exact?: number;
   onValue: (v: number) => void;
 } & Omit<React.InputHTMLAttributes<HTMLInputElement>, "min" | "max" | "value" | "onChange" | "type">) {
   const dragging = useRef(false);
@@ -1503,7 +1507,7 @@ function StretchRange({
       onChange={(e) => onValue(Number(e.target.value))}
       onPointerDown={(e) => {
         dragging.current = true;
-        before.current = e.pointerType === "mouse" ? null : value;
+        before.current = e.pointerType === "mouse" ? null : (exact ?? value);
         onPointerDown?.(e);
       }}
       onPointerUp={(e) => {
@@ -2837,6 +2841,22 @@ const ROW_LIFT_MS = 350;
  * a few hundredths of a second of each other. */
 const TOUCH_SETTLE_MS = 120;
 const TOUCH_SLOP = 6;
+/** Told to the window once an alert or a question of the browser's own has
+ * been answered: a pointer that was down as it opened has lifted, and no
+ * event says so. */
+const ASKED = "chitrakar:asked";
+if (typeof window !== "undefined") {
+  for (const name of ["alert", "confirm", "prompt"] as const) {
+    const was = window[name] as (...args: unknown[]) => unknown;
+    (window as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      try {
+        return was.apply(window, args);
+      } finally {
+        window.dispatchEvent(new Event(ASKED));
+      }
+    };
+  }
+}
 /** How wide a press makes a stroke, as a part of the brush's width: a
  * pen's own pressure, from a quarter up; anything else full width. */
 function pressed(e: { pointerType: string; pressure: number }): number {
@@ -7344,6 +7364,21 @@ export function App() {
       e.stopImmediatePropagation();
       e.preventDefault();
     };
+    // A pen whose lift is never told of: an alert opened by its press took
+    // the lift, and words it had picked up are the browser's own drag,
+    // which ends in no pointer event. Kept down, every finger after it was
+    // its palm, and the page was dead to touch. So once either is over, or
+    // the nib is seen hovering, it is up.
+    const penLeft = () => {
+      for (const id of new Set([...pens, ...pensRef.current])) {
+        pens.delete(id);
+        pointersDown.current.delete(id);
+        forgetPointer.current(id);
+      }
+    };
+    const hovers = (e: PointerEvent) => {
+      if (e.pointerType === "pen" && e.buttons === 0 && (pens.has(e.pointerId) || pensRef.current.has(e.pointerId))) penLeft();
+    };
     const lifted = (e: PointerEvent) => {
       pens.delete(e.pointerId);
       early.delete(e.pointerId);
@@ -7378,12 +7413,22 @@ export function App() {
     };
     window.addEventListener("click", clicked, true);
     window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointermove", hovers, true);
+    window.addEventListener("dragstart", penLeft, true);
+    window.addEventListener("dragend", penLeft, true);
+    window.addEventListener("drop", penLeft, true);
+    window.addEventListener(ASKED, penLeft);
     window.addEventListener("pointermove", along, true);
     window.addEventListener("pointerup", lifted, true);
     window.addEventListener("pointercancel", lifted, true);
     window.addEventListener("touchstart", touched, { capture: true, passive: false });
     return () => {
       window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointermove", hovers, true);
+      window.removeEventListener("dragstart", penLeft, true);
+      window.removeEventListener("dragend", penLeft, true);
+      window.removeEventListener("drop", penLeft, true);
+      window.removeEventListener(ASKED, penLeft);
       window.removeEventListener("pointermove", along, true);
       window.removeEventListener("pointerup", lifted, true);
       window.removeEventListener("pointercancel", lifted, true);
@@ -10063,6 +10108,7 @@ export function App() {
     }
     const drag = toolDragRef.current;
     if (!drag) return;
+    if (drag.tool !== "Move") drag.moved ||= !tapDrifts(e);
     [drag.lastX, drag.lastY] = docPoint(e);
     // A shape being drawn catches the same lines a layer being moved
     // does. Shift wins over them outright: it asks for an exact shape,
@@ -10366,7 +10412,9 @@ export function App() {
       const line = knifeLine;
       knifeRef.current = null;
       setKnifeLine(null);
-      if (!session || !line || Math.hypot(line[2] - line[0], line[3] - line[1]) < 2 / view.zoom) {
+      // (A tap, as it drifts, cuts nothing and asks for nothing.)
+      const slip = e?.pointerType === "touch" ? TOUCH_SLOP : e?.pointerType === "pen" ? 4 : 2;
+      if (!session || !line || Math.hypot(line[2] - line[0], line[3] - line[1]) < slip / view.zoom) {
         return;
       }
       // What is picked, when anything is; else every shape it crosses.
@@ -10634,13 +10682,18 @@ export function App() {
     // screen's, was thrown away without a word.
     // And long enough one way to have been meant: two of the page's
     // pixels, or eight of the screen's. A slip of three pixels at 800%
-    // left a speck of a layer.
+    // left a speck of a layer. And three of the screen's zoomed out, where
+    // two of the page's are less than one: a click that slipped over a
+    // photograph fitted to the window left one too, and a finger's tap or
+    // a nib's, which drift further, is held to be a tap (`tapDrifts`).
     const least = MIN_SIZE / Math.max(1, view.zoom);
-    const meant = Math.min(MIN_SIZE, 8 / view.zoom);
+    const meant = view.zoom >= 1 ? Math.min(MIN_SIZE, 8 / view.zoom) : Math.max(MIN_SIZE, 3 / view.zoom);
+    const tapped = !!e && e.pointerType !== "mouse" && !drag.moved;
     const enough =
-      drag.tool === "Line"
+      !tapped &&
+      (drag.tool === "Line"
         ? Math.hypot(w, h) >= meant
-        : w >= least && h >= least && Math.max(w, h) >= meant;
+        : w >= least && h >= least && Math.max(w, h) >= meant);
     if (drag.tool === "Crop") {
       // The frame is kept, not taken: it can be moved and resized, and
       // Enter, a double-click in it or the bar's Crop takes it. A press
@@ -12041,12 +12094,24 @@ export function App() {
         edge = window.setInterval(() => {
           const list = layerListRef.current;
           if (!list || lastY === null) return;
+          // Its edges as they show: on a phone the list runs on below the
+          // sheet it is in, and a row held at the foot of the screen was
+          // nowhere near the list's own.
           const r = list.getBoundingClientRect();
+          const holder = list.closest<HTMLElement>(".panel");
+          const within = holder?.getBoundingClientRect() ?? r;
+          const top = Math.max(r.top, within.top);
+          const bottom = Math.min(r.bottom, within.bottom, window.innerHeight);
           const zone = 28;
           const by =
-            lastY < r.top + zone ? -Math.ceil((r.top + zone - lastY) / 3) : lastY > r.bottom - zone ? Math.ceil((lastY - r.bottom + zone) / 3) : 0;
+            lastY < top + zone ? -Math.ceil((top + zone - lastY) / 3) : lastY > bottom - zone ? Math.ceil((lastY - bottom + zone) / 3) : 0;
           if (by !== 0) {
+            const was = list.scrollTop;
             list.scrollTop += by;
+            // The list at its end, the sheet goes on.
+            if (list.scrollTop === was && holder && (by > 0 ? r.bottom > bottom + 1 : r.top < top - 1)) {
+              holder.scrollTop += by;
+            }
             // As the pointer it stands for: a made-up move with no
             // pointer was turned away, and the line stayed on a row
             // scrolled out of sight, where the release dropped the row.
@@ -13679,6 +13744,11 @@ export function App() {
       setSelected(id);
       setMultiSel([]);
       refresh(session);
+      if (session.merge_dimmed()) {
+        alert(
+          "Merge: part of what was merged was brighter than white and see-through. A picture stops at white, so it is a little darker there now; Undo brings the layers back.",
+        );
+      }
     } catch (err) {
       alert(`Merge: ${said(err)}`);
     }
@@ -16375,6 +16445,9 @@ export function App() {
         await saidOpening(file.name, bytes.length, () => openDocumentBytes(bytes, file.name));
       } else {
         openForeign(file);
+        // On its page, before what was asked for next is taken up.
+        for (let i = 0; i < 20 && (i < 2 || pendingOpen.current); i++) await nextPaint();
+        await placing.current;
       }
     }).catch((err) => {
       // A file the browser cannot read — moved since, on a disk gone, held
@@ -17466,29 +17539,29 @@ export function App() {
   /** Files handed to the page — dropped on it, shared to it from another
    * app, opened with it from a phone's files: a document opens, and
    * every picture is placed. */
-  const takeFiles = (files: File[]) => {
+  const takeFiles = (files: File[]): Promise<void> => {
     // Before the engine is there, in its place among what else was asked
     // for: a picture dropped after Restore or New was put on the page they
     // were about to replace.
     if (!liveSession.current) {
-      const took = whenStarted(files.map((f) => f.name).join(", ")).then((ok) => {
-        if (ok) takeFilesRef.current(files);
-        return placing.current;
+      const took = whenStarted(files.map((f) => f.name).join(", ")).then(async (ok) => {
+        if (!ok) return;
+        await takeFilesRef.current(files);
+        await placing.current;
       });
       starting.current = Promise.all([starting.current, took]);
-      return;
+      return took;
     }
     // A file whose name says nothing — no extension, no type, as a share
     // or a download often leaves it — is asked by its first bytes, as
     // File › Open asks; one the editor cannot read is said, where it
     // used to be dropped without a word.
-    void (async () => {
+    return (async () => {
       // The document made a moment ago, and this not yet told of it.
       if (!session) {
         await nextPaint();
         await nextPaint();
-        takeFilesRef.current(files);
-        return;
+        return takeFilesRef.current(files);
       }
       // And for the raws in hand to be developed and placed: the window
       // goes before the development is placed, and a document opened in
@@ -17500,8 +17573,7 @@ export function App() {
       if (mustWait(() => rawBusy.current || againBusy.current)) {
         await windowsClosed(() => rawBusy.current || againBusy.current);
         await nextPaint();
-        takeFilesRef.current(files);
-        return;
+        return takeFilesRef.current(files);
       }
       // A folder, or a file that cannot be read, is set aside and said:
       // reading it threw, and the whole drop — the pictures beside it
@@ -24486,6 +24558,8 @@ function GradeWheel({
   const box = useRef<HTMLDivElement>(null);
   /** The pointer turning the wheel; another finger on it is not heard. */
   const turning = useRef<number | null>(null);
+  /** Where it stood as it was taken hold of. */
+  const stood = useRef<[number, number]>([hue, saturation]);
   const at = (e: React.PointerEvent) => {
     const r = box.current!.getBoundingClientRect();
     const [dx, dy] = [e.clientX - (r.left + r.width / 2), -(e.clientY - (r.top + r.height / 2))];
@@ -24509,6 +24583,7 @@ function GradeWheel({
           if (e.button !== 0) return;
           if (turning.current !== null && turning.current !== e.pointerId) return;
           turning.current = e.pointerId;
+          stood.current = [hue, saturation];
           e.currentTarget.setPointerCapture(e.pointerId);
           at(e);
         }}
@@ -24519,7 +24594,9 @@ function GradeWheel({
           if (turning.current === e.pointerId) turning.current = null;
         }}
         onPointerCancel={(e) => {
-          if (turning.current === e.pointerId) turning.current = null;
+          if (turning.current !== e.pointerId) return;
+          turning.current = null;
+          onChange(...stood.current);
         }}
         onDoubleClick={() => onChange(hue, 0)}
         onKeyDown={(e) => {
@@ -24776,9 +24853,9 @@ function RawDevelopDialog({
    * out from the picture's greys (`auto_white`), so it is this
    * photograph's own and not a preset's. Null where none could be read. */
   const [autoWhite, setAutoWhite] = useState<[number, number] | null | undefined>(undefined);
-  // With the lens's corrections or without, the colours it is read from
-  // are other ones (a DNG's gain map).
-  useEffect(() => setAutoWhite(undefined), [s.uncorrected]);
+  /** Whether it was found with the lens's corrections: the colours it is
+   * read from are other ones without (a DNG's gain map). */
+  const autoWhiteFor = useRef<boolean>();
   /** The settings and their steps as a finger came down on a slider: one
    * that went on to scroll the window has set nothing. The slider put back
    * where it was is not enough, being the setting rounded to the slider's
@@ -25146,7 +25223,8 @@ function RawDevelopDialog({
                 onChange={(e) => {
                   if (e.target.value === "Auto") {
                     let found = autoWhite;
-                    if (found === undefined) {
+                    if (found === undefined || autoWhiteFor.current !== !!s.uncorrected) {
+                      autoWhiteFor.current = !!s.uncorrected;
                       const json = session.raw_auto_white();
                       found = json ? (JSON.parse(json) as [number, number]) : null;
                       setAutoWhite(found);
@@ -27890,6 +27968,7 @@ function KindProps({
     max: number,
     step: number,
     set: (v: number) => NodeKind,
+    exact?: number,
   ) => (
     <label key={label}>
       <SliderHead label={label} value={value} />
@@ -27898,6 +27977,7 @@ function KindProps({
         max={max}
         step={step}
         value={value}
+        exact={exact}
         onValue={(v) => onEdit(set(v), true)}
         onPointerUp={onGestureEnd}
         onKeyUp={onGestureEnd}
@@ -28360,10 +28440,12 @@ function KindProps({
       // works in. A black point set to where the picture starts has to
       // be read off the graph that says where that is, and linear light
       // puts the middle of a picture at a fifth of the way along.
-      // Whole, the head rounding what it says: given in hundredths, a
-      // finger that scrolled the panel from one of these put the rounded
-      // point back, a step nobody made.
-      const at = toShown;
+      // In hundredths, as the slider steps: given whole, off its steps by a
+      // millionth after a drag, the browser put the thumb on one, which was
+      // heard as another change after the step was kept — and the next Undo
+      // took that back and nothing seen. The whole of it goes beside, for a
+      // finger that only scrolled the panel from here.
+      const at = (v: number) => Math.round(toShown(v) * 100) / 100;
       return (
         <>
           {/* The tones the sliders are about to move, so the black and
@@ -28388,16 +28470,20 @@ function KindProps({
           </button>
           {slider("Input black", at(p.in_black), 0, 1, 0.01, (v) =>
             set({ in_black: toLinear(v) }),
+            toShown(p.in_black),
           )}
           {slider("Input white", at(p.in_white), 0, 1, 0.01, (v) =>
             set({ in_white: toLinear(v) }),
+            toShown(p.in_white),
           )}
           {slider("Gamma", p.gamma, 0.2, 3, 0.02, (v) => set({ gamma: v }))}
           {slider("Output black", at(p.out_black), 0, 1, 0.01, (v) =>
             set({ out_black: toLinear(v) }),
+            toShown(p.out_black),
           )}
           {slider("Output white", at(p.out_white), 0, 1, 0.01, (v) =>
             set({ out_white: toLinear(v) }),
+            toShown(p.out_white),
           )}
         </>
       );

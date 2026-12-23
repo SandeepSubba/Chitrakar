@@ -4533,6 +4533,12 @@ button.fold:hover {
     left: 10px;
     bottom: 10px;
   }
+  /* On a phone the list runs on below what the sheet shows, and most of
+     what a finger can reach is the list: a swipe on it that has nothing
+     more of it to show goes on to scroll the sheet. */
+  .panel .layer-list {
+    overscroll-behavior: auto;
+  }
 }
 
 /* A phone held upright: the layers come up from the bottom edge as a

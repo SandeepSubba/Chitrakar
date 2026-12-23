@@ -354,7 +354,9 @@ layers, groups, masks, blend modes; what it cannot keep goes to
 `Session::import_notes` and Photoshop's composite comes in hidden beside
 the layers), `core/pdfin` (its own WASM module, `chitrakar-pdf-in`,
 which `app/src/pdf.ts` fetches only when a PDF is first opened: `hayro`
-draws a page at the dpi the `PdfDialog` asks for, PDF-compatible `.ai`
+draws a page at the dpi the `PdfDialog` asks for (its `hayro-interpret`
+is our copy, `core/vendor/hayro-interpret`, changed in the few lines its
+CHITRAKAR.md names), PDF-compatible `.ai`
 too, and the engine is handed the pixels by `place_rgba`) and
 `core/rawin` (`rawler` reads every camera's format, CR3 included; built
 for WASI by `npm run build:wasm-raw` and run in a worker,

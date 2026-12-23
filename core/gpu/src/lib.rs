@@ -3506,7 +3506,8 @@ fn gathered(
             Some(_) => 1.0,
             None => chitrakar_render::fullest_cover(doc, child),
         };
-        let soft_worn = chitrakar_doc::Effect::blur_of(effects_here) > 0.0;
+        let soft_worn = chitrakar_doc::Effect::blur_of(effects_here) > 0.0
+            || chitrakar_render::fades(doc, child);
         let shadings: Vec<Shading> = effects_here
             .iter()
             .map(|e| effect_of(doc, e, fx_parent, worn_opacity, (fullest, soft_worn)))

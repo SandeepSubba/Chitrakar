@@ -1475,13 +1475,57 @@ impl Page {
             .min((PRINT_PIXELS_MOST / area).sqrt())
     }
 
+    /// [`Self::print_over`], held to what there is memory for: drawing
+    /// `shown` stacks a surface for each group and effect down its deepest
+    /// branch, each the size of the picture with its room past the edge,
+    /// `size_at` a scale. A poster of two photographs with a soft shadow
+    /// asked for more than the browser gives and stopped the engine; drawn
+    /// a little coarser it is there.
+    fn over_within(
+        &self,
+        alone: &Document,
+        shown: &[NodeId],
+        size_at: impl Fn(f32) -> (usize, usize),
+    ) -> Result<f32, PdfError> {
+        let deep = shown
+            .iter()
+            .map(|id| chitrakar_render::surfaces_down(alone, *id, 1))
+            .max()
+            .unwrap_or(0);
+        let mut over = self.print_over();
+        loop {
+            let (w, h) = size_at(over);
+            // The one drawn on, those stacked on it, and one more for what
+            // an effect works in and the picture is made from.
+            let bytes = w
+                .saturating_mul(h)
+                .saturating_mul(16)
+                .saturating_mul(2 + deep);
+            // (Under a few megapixels there is no asking.)
+            if w.saturating_mul(h) <= 4_000_000 || chitrakar_render::can_have(bytes) {
+                return Ok(over);
+            }
+            if over < 0.1 {
+                return Err(PdfError::Render(
+                    "there is not enough memory left to draw the page".into(),
+                ));
+            }
+            // A step down through whole samples to a pixel, which line up
+            // with the page's own, and past one by eighths.
+            over = if over > 1.0 {
+                (over.ceil() - 1.0).max(1.0)
+            } else {
+                over * 0.875
+            };
+        }
+    }
+
     /// Render the page with only `shown` of the top-level layers visible
     /// and place what comes out as an image, trimmed to its ink, landing
     /// with `blend`. Opacity is already in the pixels; a blend is not, as
     /// there was nothing under them to blend with.
     fn place_rendered(&mut self, shown: &[NodeId], blend: BlendMode) -> Result<(), PdfError> {
         let alone = self.alone(shown)?;
-        let over = self.print_over();
         // Over what the page shows, from its corner: the samples line up
         // with the page's own pixels, which for a frame start where the
         // frame does.
@@ -1489,51 +1533,65 @@ impl Page {
         // the picture as far as the press is to print it.
         let bleed = self.marks.bleed();
         let [pw, ph] = [self.size[0] + 2.0 * bleed, self.size[1] + 2.0 * bleed];
-        let (w, h) = (
-            (pw * over).ceil().max(1.0) as usize,
-            (ph * over).ceil().max(1.0) as usize,
-        );
+        let sides = |over: f32| {
+            (
+                (pw * over).ceil().max(1.0) as usize,
+                (ph * over).ceil().max(1.0) as usize,
+            )
+        };
         // And with room past that for what an effect reads there, cut off
         // below as an export of the page cuts it: a group's blurred
         // silhouette, or its shadow's, stopped at the surface's own edge,
         // and the shadow of a shape hanging off the page was not on it.
         let reads = chitrakar_render::effects_reach(&alone) * 2.0
             + chitrakar_render::softening_reach(&alone);
-        let room = if reads > 0.0 {
-            ((reads * over).ceil() as u32)
-                .saturating_add(2)
-                .min(1024)
-                .min(chitrakar_render::room_within(
-                    w as u32,
-                    h as u32,
-                    (2 * w as u64 * h as u64).max(4_000_000),
-                )) as usize
-        } else {
-            0
+        let room_at = |over: f32| {
+            let (w, h) = sides(over);
+            if reads > 0.0 {
+                ((reads * over).ceil() as u32)
+                    .saturating_add(2)
+                    .min(1024)
+                    .min(chitrakar_render::room_within(
+                        w as u32,
+                        h as u32,
+                        (2 * w as u64 * h as u64).max(4_000_000),
+                    )) as usize
+            } else {
+                0
+            }
         };
-        let (full_w, full_h) = (w + 2 * room, h + 2 * room);
+        let full_at = |over: f32| {
+            let ((w, h), room) = (sides(over), room_at(over));
+            (w + 2 * room, h + 2 * room)
+        };
+        let over = self.over_within(&alone, shown, full_at)?;
+        let ((w, h), room) = (sides(over), room_at(over));
+        let (full_w, full_h) = full_at(over);
         let mut surface = chitrakar_render::Surface::new(full_w as u32, full_h as u32);
         // Past the page's edge, since the surface is already what the page
         // shows: for the whole document that is the document, and for a
         // frame it is the frame, wherever it stands.
-        chitrakar_render::render_past_the_page_at(
-            &alone,
-            &mut surface,
-            chitrakar_render::ClipRect {
-                x0: 0,
-                y0: 0,
-                x1: full_w as u32,
-                y1: full_h as u32,
-            },
-            Transform {
-                a: over,
-                d: over,
-                e: bleed * over + room as f32,
-                f: bleed * over + room as f32,
-                ..Default::default()
-            }
-            .compose(self.view),
-        )?;
+        let view = Transform {
+            a: over,
+            d: over,
+            e: bleed * over + room as f32,
+            f: bleed * over + room as f32,
+            ..Default::default()
+        }
+        .compose(self.view);
+        let whole = chitrakar_render::ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: full_w as u32,
+            y1: full_h as u32,
+        };
+        let mut draw =
+            || chitrakar_render::render_past_the_page_at(&alone, &mut surface, whole, view);
+        if room > 0 {
+            chitrakar_render::with_its_own_room(draw)?;
+        } else {
+            draw()?;
+        }
         if room > 0 {
             let mut kept = chitrakar_render::Surface::new(w as u32, h as u32);
             for (y, row) in kept.pixels.chunks_mut(w).enumerate() {
@@ -2231,8 +2289,15 @@ impl Page {
                 // with it.
                 let rect = format!("0 0 {} {} re\n", num(*width), num(*height));
                 if let Some(color) = background {
+                    // As see-through as its colour is, and in a state of its
+                    // own, so what stands on it is not.
+                    let clear = self.gstate(color.alpha(), 1.0, BlendMode::Normal);
+                    let _ = writeln!(self.content, "q");
+                    if let Some(gs) = clear {
+                        let _ = writeln!(self.content, "/{gs} gs");
+                    }
                     let _ = writeln!(self.content, "{}", self.color_op(color, false)?);
-                    let _ = writeln!(self.content, "{rect}f");
+                    let _ = writeln!(self.content, "{rect}f\nQ");
                 }
                 let _ = writeln!(self.content, "{rect}W n");
                 let kids = self.doc.children_of(id)?.to_vec();
@@ -5169,6 +5234,24 @@ mod tests {
             see_through.contains("/ca 0.5"),
             "faded by the group at the colour's alpha"
         );
+        // And so does a frame's ground, which went out solid; what stands
+        // on it stays as it is.
+        let mut framed = Document::new(200, 100, chitrakar_color::ColorMode::Rgb);
+        let mut frame = chitrakar_doc::Node::group("f");
+        frame.kind = NodeKind::Artboard {
+            width: 80.0,
+            height: 60.0,
+            background: Some(AuthoredColor::Srgb {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.4,
+            }),
+            export_scale: 1.0,
+        };
+        add(&mut framed, frame, [10.0, 10.0]);
+        let ground = String::from_utf8_lossy(&export_pdf_document(&framed).unwrap()).to_string();
+        assert!(ground.contains("/ca 0.4"), "the ground is see-through");
         // A run of its own keeps its own see-through: faded in solid text,
         // and solid in faded text.
         let with_run = |block: f32, run: f32| {

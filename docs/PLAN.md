@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-ninth: a PDF of two photographs with soft shadows
+     stopping the engine; Screen and Overlay darkening a photograph
+     brightened past white; a pen whose lift an alert took leaving the page
+     deaf to fingers; the last layers out of reach on a phone; a slip of a
+     tap leaving a speck of a layer; a PDF's stamps out of place and its
+     highlights over the words; and, of the round before, a second Undo after
+     a Levels drag and a Photoshop export refused that had gone out.
      The hundred-and-twenty-eighth: a scroll of the develop window from its
      Temperature slider giving every raw the first one's light; Pick grey
      wrong through a DNG's colour gain map; the caret in another word where a
@@ -13618,6 +13625,45 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-ninth audit (December 2026).** Its check of
+  round 128: a Levels point is in hundredths as its slider steps, with the
+  whole of it beside for a finger that only scrolled (`exact`); a PSD counts
+  a layer's effects as layers only where they go out as ones (`goes_apart`),
+  draws them no larger than they reach (`psd_effect`), and leaves them in
+  the layer's pixels where there is not the memory (`room_apart`); a drop
+  and a picture opened before the engine is there are waited for by what is
+  asked next; a hyphen that begins a word is the word's, and Chinese and
+  Japanese lines end where a browser's do (々, half-width marks, quotation
+  marks, a hyphen or a slash after a character); a grading wheel's cancelled
+  drag goes back. Limits: a full-width percent sign or yen beside Latin
+  letters is broken otherwise by a browser.
+  Its editing pass, photographs together: a picture for a PDF is drawn as
+  fine as there is memory for (`over_within`), its room past the edge not
+  given twice (`with_its_own_room`); blends are worked out from nothing to
+  white, with what the page has past white kept on top (`past_white`, and
+  the shader's `blended`); a merge that loses light past white where it was
+  see-through says so (`merge_dimmed`). Limits: soft shadows over a
+  photograph brightened past white are fainter on the page than in its
+  exports; a blended picture in a frame with no ground meets the frame's own
+  shadow or outline.
+  Its files pass, PDF, against poppler, PDFium and MuPDF: the reader is a
+  copy of `hayro-interpret` with a few lines changed
+  (`core/vendor/hayro-interpret/CHITRAKAR.md`), so a stamp whose picture is
+  scaled lands in its box, a group neither isolated nor a knockout, laid
+  down plain, is drawn where it stands and a highlight in one lets the words
+  through, and `sh` paints no background; a layer that fades of itself has
+  no hairlines to outline (`fades`), so its outline is the same at every
+  zoom and in the PDF; a frame's see-through ground goes out as see-through.
+  Limits: such a group faded or blended is still drawn as an isolated one;
+  an embedded Type 1 font that gives no widths is set on one spot; a
+  luminosity mask drawn in colours is weighed a little otherwise.
+  Its interface pass, touch and pen: a pen is up once an alert is answered,
+  a drag of words is over, or it is seen hovering (`penLeft`); on a phone the
+  layer list hands its scroll on to the sheet, and a row held at the foot of
+  what shows of it scrolls on; a tap that drifts draws, crops and cuts
+  nothing (`tapped`), and zoomed out a mouse's slip under three of the
+  screen's pixels neither. Limits: an iPhone's decimal keypad may have no
+  minus sign for the X and Y boxes; a pen's eraser end does nothing.
   **A hundred-and-twenty-eighth audit (December 2026).** Its check of
   round 127: a change to one thing in an outlined group draws all of the
   group again, the outline's edge being measured from the most it can cover

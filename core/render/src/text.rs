@@ -4109,8 +4109,18 @@ fn may_end_between(before: &str, after: &str) -> bool {
     let (Some(last), Some(next)) = (before.chars().next_back(), after.chars().next()) else {
         return false;
     };
+    // Beside Chinese, Japanese or Korean, but for the signs that hold to
+    // what stands before or after them there as anywhere: a hyphen or a
+    // slash after it, and a quotation mark, unless it opens or closes words
+    // of the same writing (他说“你好”吗).
+    let opens = "“‘«‹".contains(next) && after.chars().nth(1).is_some_and(ideographic);
+    let closes = "”’»›".contains(last) && before.chars().rev().nth(1).is_some_and(ideographic);
+    let beside = (ideographic(last) || ideographic(next))
+        && !(ideographic(last) && "-/\u{2010}".contains(next))
+        && (!quotes(next) || opens)
+        && (!quotes(last) || closes);
     // (A space hangs on the line it follows, the ideographic one too.)
-    (ideographic(last) || ideographic(next) || breaks_between(before, after))
+    (beside || breaks_between(before, after))
         && !breaking_space(next)
         && may_break_before(before, after)
         && !no_line_start(next)
@@ -4153,11 +4163,10 @@ fn breaks_between(before: &str, after: &str) -> bool {
         };
     }
     // What no line begins with, whatever stands before it.
-    let quote = |c: char| "\"'“”‘’«»‹›„‚".contains(c);
-    let held = quote(next)
+    let held = quotes(next)
         || no_line_start(next)
         || "-/–\u{2010}\u{2011}\u{00A0}\u{202F}\u{2007}\u{00AD}\u{2060}\u{FEFF}".contains(next);
-    if held || quote(last) || no_line_end(last) {
+    if held || quotes(last) || no_line_end(last) {
         return false;
     }
     if next == '\u{2014}' {
@@ -4177,11 +4186,22 @@ fn breaks_between(before: &str, after: &str) -> bool {
         return next != '′';
     }
     match last {
-        '\u{2013}' | '\u{2014}' | '\u{2010}' | '…' | '-' | '?' | '!' => true,
+        // (A hyphen that begins a word is the word's: "-ér".)
+        '\u{2010}' | '-' => before
+            .chars()
+            .rev()
+            .nth(1)
+            .is_some_and(|c| c != ' ' && !breaking_space(c)),
+        '\u{2013}' | '\u{2014}' | '…' | '?' | '!' => true,
         // (Hebrew is written on after a slash.)
         '/' => !matches!(next, '\u{0590}'..='\u{05FF}'),
         _ => false,
     }
+}
+
+/// A quotation mark, which stays with the word it stands against.
+fn quotes(c: char) -> bool {
+    "\"'“”‘’«»‹›„‚".contains(c)
 }
 
 /// The pictures a line may end on either side of, as a browser takes them:
@@ -4290,6 +4310,18 @@ fn no_line_start(c: char) -> bool {
             | '”'
             | '〜'
             | '゠'
+            // The marks that say the last again, and the half-width ones
+            // for a sound, a comma and a stop.
+            | '々'
+            | '〻'
+            | 'ゝ'
+            | 'ゞ'
+            | 'ヽ'
+            | 'ヾ'
+            | '\u{FF9E}'
+            | '\u{FF9F}'
+            | '\u{FF61}'
+            | '\u{FF64}'
             | '…'
             | '‥'
             | '!'
@@ -4326,6 +4358,9 @@ fn no_line_end(c: char) -> bool {
             | '｛'
             | '｟'
             | '｢'
+            | '￥'
+            | '＄'
+            | '￡'
             | '‘'
             | '“'
             | '('
@@ -5648,6 +5683,16 @@ mod tests {
             "a→b",
             "日|本|語",
             "a|日|b",
+            "様々|な",
+            "京|都-|神|戸",
+            "日|本/|語",
+            "￥5|円",
+            "他|说|“你|好”|吗",
+            "说“ab”吗",
+            "说|«你»|吗",
+            "说\"你|好\"吗",
+            "ﾊﾞ",
+            "x-|é",
             "שלום-|עולם",
         ] {
             let mut s = spec(&word.replace('|', ""), 24.0);

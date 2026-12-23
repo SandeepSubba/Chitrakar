@@ -899,7 +899,34 @@ fn set_sat(c: vec3f, s: f32) -> vec3f {
     return out;
 }
 
-fn blended(mode: i32, s: vec3f, d: vec3f) -> vec3f {
+// (Written for nothing to white; of a page past white, what is past it is
+// kept on top: `past_white` and its fellows in core/render.)
+fn blended(mode: i32, layer: vec3f, page: vec3f) -> vec3f {
+    // (Normal, and anything that is no blend, is the layer as it is.)
+    if mode < 1 || mode > 15 {
+        return layer;
+    }
+    if mode == 4 {
+        return min(layer, page);
+    }
+    if mode == 5 {
+        return max(layer, page);
+    }
+    let one = vec3f(1.0);
+    let s = min(layer, one);
+    let past = max(page - one, vec3f(0.0));
+    var kept = past;
+    switch mode {
+        case 1: { kept = s * past; }
+        case 8: { kept = min(2.0 * s, one) * past; }
+        case 10, 11: { kept = (one - s) * past; }
+        case 15: { kept = vec3f(0.0); }
+        default: {}
+    }
+    return blended_shown(mode, s, min(page, one)) + kept;
+}
+
+fn blended_shown(mode: i32, s: vec3f, d: vec3f) -> vec3f {
     switch mode {
         case 1: { return s * d; }
         case 2: { return vec3f(screen1(s.r, d.r), screen1(s.g, d.g), screen1(s.b, d.b)); }
