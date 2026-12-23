@@ -3054,7 +3054,12 @@ const CHANNEL_STEPS: usize = 1024;
 /// curve put back to straight costs nothing.
 fn drawn_curve(points: &[[f32; 2]]) -> Vec<f32> {
     let finite = points.iter().all(|p| p[0].is_finite() && p[1].is_finite());
-    if points.len() < 2 || !finite || points.iter().all(|p| (p[0] - p[1]).abs() < 1e-4) {
+    // The diagonal from corner to corner: one that starts or ends short of
+    // a corner is flat past there, and moves the tones that far.
+    let straight = points.iter().all(|p| (p[0] - p[1]).abs() < 1e-4)
+        && points.iter().any(|p| p[0] < 1e-4)
+        && points.iter().any(|p| p[0] > 1.0 - 1e-4);
+    if points.len() < 2 || !finite || straight {
         return Vec::new();
     }
     chitrakar_render::curve_lut(points)

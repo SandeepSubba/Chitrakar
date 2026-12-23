@@ -257,7 +257,18 @@ export function cleanCurve(x: unknown, editing = false): [number, number][] | un
   // point just added on it, to be moved next — and is kept while it is:
   // dropped, "+" added nothing and the arrows moved the end instead.
   if (editing && points.length > 2) return points;
-  return points.every(([a, b]) => Math.abs(a - b) < 1e-6) ? undefined : points;
+  return straightCurve(points) ? undefined : points;
+}
+
+/** Whether a curve, its points in order, is the diagonal from corner to
+ * corner. One whose ends lie on it short of a corner is not: it is flat
+ * past them, and lifts the blacks or holds the whites. */
+export function straightCurve(points: [number, number][]): boolean {
+  return (
+    points.every(([a, b]) => Math.abs(a - b) < 1e-6) &&
+    points[0][0] < 1e-6 &&
+    points[points.length - 1][0] > 1 - 1e-6
+  );
 }
 
 /** Each channel taken to its own ends, from the developed preview's

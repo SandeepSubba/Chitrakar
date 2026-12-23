@@ -893,6 +893,48 @@ const SVG_NUMBER_MOST: f64 = 1e9;
 /// The most path data an SVG may hold, in bytes.
 const SVG_OUTLINES_MOST: usize = 96_000_000;
 
+/// The most points one path of an SVG may be drawn through, its curves
+/// laid out as the renderer lays them. A file of a million curves in many
+/// paths comes in; one path of them, crossing itself, is taken apart whole
+/// and stopped the engine.
+const SVG_PATH_POINTS_MOST: f64 = 20e6;
+
+/// About how many points a path's data is drawn through: a point a
+/// straight line, sixteen a curve, four curves at most an arc.
+fn drawn_points(d: &str) -> f64 {
+    let (mut points, mut each) = (0.0, 0.5);
+    let (mut digits, mut dotted, mut last) = (false, false, b' ');
+    for &c in d.as_bytes() {
+        match c {
+            b'0'..=b'9' | b'.' => {
+                let another = c == b'.' && dotted;
+                if !digits || another {
+                    points += each;
+                    dotted = false;
+                }
+                digits = true;
+                dotted |= c == b'.';
+            }
+            b'e' | b'E' => {}
+            b'-' | b'+' if matches!(last, b'e' | b'E') => {}
+            _ => {
+                (digits, dotted) = (false, false);
+                each = match c.to_ascii_uppercase() {
+                    b'M' | b'L' => 0.5,
+                    b'H' | b'V' => 1.0,
+                    b'C' => 16.0 / 6.0,
+                    b'S' | b'Q' => 4.0,
+                    b'T' => 8.0,
+                    b'A' => 64.0 / 7.0,
+                    _ => each,
+                };
+            }
+        }
+        last = c;
+    }
+    points
+}
+
 /// How lopsided a picture's box may be before the reader cannot place it:
 /// one about a billion times wider than tall stopped it outright.
 const IMAGE_SHAPE_MOST: f64 = 1e6;
@@ -1825,18 +1867,27 @@ fn past_reason(data: &[u8]) -> Option<String> {
     // Outlines are the one thing a file holds that the page keeps whole, and
     // several times over while it is read: a quarter of a megabyte that
     // unpacked to a single path of a hundred and forty stopped the engine.
-    let outlines: usize = doc
-        .descendants()
-        .filter(|n| n.is_element())
-        .flat_map(|n| n.attributes())
-        .filter(|a| matches!(a.name(), "d" | "points"))
-        .map(|a| a.value().len())
-        .sum();
+    let drawn = || {
+        doc.descendants()
+            .filter(|n| n.is_element())
+            .flat_map(|n| n.attributes())
+            .filter(|a| matches!(a.name(), "d" | "points"))
+            .map(|a| a.value())
+    };
+    let outlines: usize = drawn().map(str::len).sum();
     if outlines > SVG_OUTLINES_MOST {
         return Some(format!(
             "this file holds {} MB of outlines, more than the editor brings in",
             outlines / 1_000_000
         ));
+    }
+    // (A point takes two characters at the least, and a curve twelve.)
+    if drawn().any(|d| d.len() > 2_000_000 && drawn_points(d) > SVG_PATH_POINTS_MOST) {
+        return Some(
+            "one path of this file is drawn through more points than the editor can take in: \
+             split it into several"
+                .to_string(),
+        );
     }
     for node in doc.descendants().filter(|n| n.is_element()) {
         for a in node.attributes() {
@@ -7102,6 +7153,24 @@ mod tests {
     /// Groups nested past what the reader can recurse through are refused
     /// in words; a deep but reasonable drawing still reads. A thousand
     /// nested groups ran the engine's stack out in a browser.
+    /// One path of more points than there is room for is refused, and the
+    /// same outline in many paths is not counted against it.
+    #[test]
+    fn a_path_of_too_many_points_is_refused() {
+        assert_eq!(drawn_points("M0 0L1 1 2 2H3v4"), 5.0);
+        assert!((drawn_points("M0 0c1.5.5-2-3 1e-3 4") - 17.0).abs() < 0.01);
+        let curves = "c1 2 3 4 5 6".repeat(1_300_000);
+        let svg = |body: &str| {
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{body}</svg>"#)
+        };
+        let one = svg(&format!(r#"<path d="M0 0{curves}"/>"#));
+        let said = past_reason(one.as_bytes()).unwrap();
+        assert!(said.contains("one path"), "{said}");
+        let half = &curves[..curves.len() / 2];
+        let two = svg(&format!(r#"<path d="M0 0{half}"/><path d="M0 0{half}"/>"#));
+        assert_eq!(past_reason(two.as_bytes()), None);
+    }
+
     #[test]
     fn an_svg_nested_past_reading_is_refused() {
         let nest = |n: usize| {

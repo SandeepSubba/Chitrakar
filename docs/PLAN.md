@@ -235,6 +235,20 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-first: a look at another tab in the middle of
+     a word closing the box typed in, the rest of the word going to the
+     tools and Backspace to the layer; the caret a word out in half of
+     wrapped paragraphs, and off a Bold block's letters; a palette colour
+     given to all of a block's words never changed again; an SVG losing
+     the "ff" of an office half in italic, and a justified line with a
+     no-break space run past its column; Delete after a click on a curve's
+     point taking the black point; a mask softened in the panel fading
+     along the page; an inverse filled up again picked 64 pixels outside
+     the page; two shapes combined into one that drew nothing; a box
+     deleted from a feathered brushed mask left half showing; a group
+     deleted leaving its parts' live copies on the canvas; Trim and the
+     wand stopping the engine on a huge page of shadows, and a drawing of
+     one endless path.
      The hundred-and-twentieth: a second soft Delete fading the whole
      border of a photograph, and a picked sky or subject softened along
      the page's edge; a brushed region hidden on a masked layer in stairs;
@@ -13540,6 +13554,50 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-first audit (December 2026).** Its check of
+  round 120: the frame a region inside out is combined in was kept as the
+  region where nothing was left to be its hole (`framed_by_the_page`), and
+  a mask picked back out kept what it is carried past the page by
+  (`back_to_the_page`); only an outline within a hair of the page's edge
+  was carried past it, so a lasso a pixel over it still faded (every
+  region is cut to the page first, boxes too: `held_to`); Stroke to shape
+  at exactly half strength changed a picture it need not (`thinned`, asked
+  of each paint); Subtract and Intersect down to what the lower shape's
+  mask hides left a layer that drew nothing (refused); one path of a
+  million curves stopped the engine well under the outline limit
+  (`drawn_points`); a region hidden under a feathered brushed mask was
+  softened with it (the two go side by side); a paste into the same file
+  opened again lies clear of its original. Limits: a box held sharp as a
+  mask and softened in the panel fades where it meets the page, since a
+  box drawn as a mask is the same thing; a soft shape under a gradient
+  mask comes back from SVG with another outline.
+  Its editing pass, text: the box typed in stays open while the window is
+  put aside, is as wide as breaks its lines where the page does
+  (`wrap_room`; it had three hundredths more), and has the bundled bold as
+  the bold of its face; the palette styles a block as the panel does
+  (`styleBlock`); an SVG's faces keep what each stretch of a line may be
+  shaped into on its own (`glyphs_by_stretch`); a no-break space takes its
+  share of a justified line. Limits: text slid past the start of a closed
+  outline loses its last letters in SVG; a right-to-left line's typed
+  spaces at its end are set on the left there; words typed over a pick of
+  two looks take the last one's.
+  Its files pass, the .chitra format: a group removed or brought back
+  repaints the live copies of what it holds (`copies_bounds`); Trim, the
+  wand, Subject and Merge ask for room as an export does
+  (`room_for_the_page`); a gradient's numbers are held in reason, and the
+  note says size or setting. Limits: two hundred faded groups inside one
+  another can run a large window out of memory; an Inside border on a
+  smooth path of a hundred anchors takes a second or two a frame; all
+  frames to PDF with one a hundred thousand pixels long can stop the
+  engine; memory goes back only as the browser collects it.
+  Its interface pass, adjustments and the develop window: the curve's keys
+  move the point last pressed; points and knobs go as far as the pointer
+  does (`takeHold`); a curve starting on the diagonal short of its corner
+  is a curve (`straightCurve`); Mask feather is a step a key and carries
+  its outline past the page (`mask_feathered`); Auto white balance leaves
+  the shown preview alone; a slider brought back to where it was is no
+  step in the develop window. Limits: where Auto finds no light the list
+  goes back to As shot with only a tooltip to say why.
   **A hundred-and-twentieth audit (December 2026).** Its check of round
   119: a path drawn in curves masked by its anchors alone, in every build
   so far (`path_plane` flattens it as the layer is); New and Open from the
@@ -13581,7 +13639,7 @@ without reading anything else.*
   brushed region is hidden as a stroke of its own, not traced; a corner a
   combination leaves a hair off its pixel takes no pixel more. Limits: the
   page's own rectangle softened is still a soft rim; a feather raised past
-  thirty after a subject is picked can fade at the edge; the bucket
+  forty after a subject is picked can fade at the edge; the bucket
   outside a region fills it; Stroke selection inside pinches at a sharp
   notch; Deselect is live with nothing picked.
   **A hundred-and-nineteenth audit (December 2026).** Its check of round

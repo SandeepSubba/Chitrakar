@@ -11,7 +11,7 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, rangePieces, rangeSays, styleRange, typedRuns, type Styling } from "./runs";
+import { byteAt, editOf, rangePieces, rangeSays, styleBlock, styleRange, typedRuns, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -92,6 +92,7 @@ import {
   type RawSettings,
   samePreset,
   cleanCurve,
+  straightCurve,
   autoChannels,
   cleanMixer,
   MIXER_BANDS,
@@ -14092,6 +14093,18 @@ export function App() {
     vector: Extract<NodeKind, { Vector: unknown }>["Vector"];
   } | null>(null);
 
+  /** How far off a knob's middle it was taken hold of, in the window's
+   * pixels: a knob goes as far as the pointer does, where one read at the
+   * pointer's own place jumped to it at the first move. */
+  const grabbedOff = useRef<[number, number]>([0, 0]);
+  const takeHold = (e: React.PointerEvent) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    grabbedOff.current = [r.left + r.width / 2 - e.clientX, r.top + r.height / 2 - e.clientY];
+  };
+  const atKnob = (e: React.PointerEvent) => ({
+    clientX: e.clientX + grabbedOff.current[0],
+    clientY: e.clientY + grabbedOff.current[1],
+  });
   /** A pointer position in gradient coordinates: 0..1 across the selected
    * layer's own bounding box. */
   const gradPoint = (e: {
@@ -14120,6 +14133,7 @@ export function App() {
     // drag would pick that up and carry it off — a native drag, which
     // cancels the pointer after its first move.
     e.preventDefault();
+    takeHold(e);
     gradDragRef.current = {
       // Shift on the centre pulls the focus out of it, which sits under
       // the centre until it has been moved somewhere of its own.
@@ -14135,7 +14149,7 @@ export function App() {
     if (e.buttons === 0) return;
     const g = drag.vector.gradient;
     if (!g) return;
-    const [u, v] = gradPoint(e);
+    const [u, v] = gradPoint(atKnob(e));
     let next = g;
     if ("Linear" in g) {
       const lin = g.Linear;
@@ -14234,6 +14248,7 @@ export function App() {
     const held = maskBox(selectedMask);
     if (!held || !invertT(held.transform)) return;
     e.stopPropagation();
+    takeHold(e);
     maskDragRef.current = {
       corner,
       mask: JSON.parse(JSON.stringify(selectedMask)),
@@ -14260,6 +14275,7 @@ export function App() {
       // The pointer read in the mask's own space, where the box is
       // upright; the corner across from the one held stays put.
       const inv = invertT(t)!;
+      const [px, py] = layerPoint(atKnob(e));
       const [qx, qy] = [inv.a * px + inv.c * py + inv.e, inv.b * px + inv.d * py + inv.f];
       const west = drag.corner === "nw" || drag.corner === "sw";
       const north = drag.corner === "nw" || drag.corner === "ne";
@@ -14773,17 +14789,7 @@ export function App() {
         // see-through caption given a palette colour came out solid.
         if (range) {
           const was = rangeSays(t.text, t.runs ?? [], range[0], range[1], "fill", t.fill) ?? t.fill;
-          const runs = styleRange(t.text, t.runs ?? [], range[0], range[1], { fill: withAlphaOf(colour, was) }, {
-            fill: t.fill,
-            bold: !!t.bold,
-            italic: !!t.italic,
-            underline: !!t.underline,
-            strike: !!t.strike,
-            font: t.font ?? "",
-            size: t.size,
-            baseline: 0,
-          });
-          return [{ SetKind: { id, kind: { Text: { ...t, runs } } } }];
+          return [{ SetKind: { id, kind: { Text: styleBlock(t, range, { fill: withAlphaOf(colour, was) }) } } }];
         }
         return [{ SetKind: { id, kind: { Text: { ...t, fill: withAlphaOf(colour, t.fill) } } } }];
       }
@@ -21197,12 +21203,22 @@ export function App() {
               // a box of its own that shows its words.
               const padBefore =
                 spec.align === "Center" ? spec.size / 2 : spec.align === "Right" ? spec.size : 0;
-              // The little more a wrap is given (below) lies on the side
-              // the lines grow toward, so the box is moved back by it:
-              // laid past the wrap's own end, a right-set line stood three
-              // hundredths of the wrap right of its letters, a centred one
-              // half that, and the caret a letter off.
-              const extra = spec.width > 0 ? Math.max(1, spec.width * 0.03) : 0;
+              // A wrap is given the width that breaks its lines where the
+              // page does. The browser measures a word a hair differently,
+              // so where a line only just fits, or the next word only just
+              // does not, the box is a little wider or narrower than the
+              // wrap, with that room between the two. (Given three
+              // hundredths more always, half of all paragraphs broke a
+              // word late in it, and the caret stood a word out.)
+              // It lies on the side the lines grow toward, so the box is
+              // moved back by it.
+              const extra = (() => {
+                if (!(spec.width > 0)) return 0;
+                const [least, most] = session.wrap_room(selected);
+                if (most === undefined) return 0;
+                const room = Math.min(0.5 + spec.width * 0.002, (most - least) / 2);
+                return Math.min(most - room, Math.max(least + room, spec.width)) - spec.width;
+              })();
               const before =
                 padBefore + (spec.align === "Right" ? extra : spec.align === "Center" ? extra / 2 : 0);
               const mirrored =
@@ -21231,9 +21247,6 @@ export function App() {
                     // late, a line short of the page. The box is moved back
                     // by the padding before it, in the block's own space.
                     transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * before) * z}, ${view.y + (t.f - t.b * before) * z})`,
-                    // (A wrap given a little more: the browser sets a line
-                    // a few pixels wider than the page does, and a line
-                    // that just fits there broke a word early here.)
                     width:
                       spec.width > 0 ? spec.width + extra : Math.max(0, selLocal[2] - selLocal[0]),
                     paddingLeft: padBefore,
@@ -21293,6 +21306,11 @@ export function App() {
                     inlineSel.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd];
                   }}
                   onBlur={(e) => {
+                    // The window put aside, not the box: another tab or
+                    // program looked at in the middle of a word closed it,
+                    // and what was typed on coming back went to the tools,
+                    // Backspace to the layer.
+                    if (!document.hasFocus() || document.activeElement === e.currentTarget) return;
                     // Into the menus, the box is held open for their rows
                     // (`inlineMenuRow`), its words still picked.
                     const to = e.relatedTarget instanceof Element ? e.relatedTarget : null;
@@ -23268,17 +23286,20 @@ export function App() {
                     // Held by a lock, as the mask's other rows are.
                     disabled={heldByLock(selectedLayer.id)}
                     onValue={(v) =>
+                      session &&
                       preview({
                         SetMask: {
                           id: selectedLayer.id,
-                          mask: {
-                            ...selectedMask!,
-                            feather: v,
-                          },
+                          mask: JSON.parse(session.mask_feathered(selectedLayer.id, v)) as Mask,
                         },
                       })
                     }
                     onPointerUp={() => {
+                      if (session?.commit_preview()) refresh(session);
+                    }}
+                    // A step a key, as every other slider's: held till the
+                    // focus left, six presses were one, and Undo lost them.
+                    onKeyUp={() => {
                       if (session?.commit_preview()) refresh(session);
                     }}
                     onBlur={() => {
@@ -24031,6 +24052,7 @@ function GradeWheel({
         aria-valuenow={saturation}
         tabIndex={0}
         onPointerDown={(e) => {
+          if (e.button !== 0) return;
           if (turning.current !== null && turning.current !== e.pointerId) return;
           turning.current = e.pointerId;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -24119,6 +24141,8 @@ function RawDevelopDialog({
   const future = useRef<RawSettings[]>([]);
   const recorded = useRef<RawSettings>(initial);
   const lastChange = useRef(0);
+  /** What Redo had before the last step was made. */
+  const futureWas = useRef<RawSettings[]>([]);
   const stepping = useRef(false);
   const [, setSteps] = useState(0);
   /** A press of the pointer in progress, and whether it has made a step
@@ -24173,14 +24197,29 @@ function RawDevelopDialog({
       const merged = pressing.current.down
         ? pressing.current.stepped
         : typing || now - lastChange.current <= 400;
-      if (!merged) {
-        past.current.push(recorded.current);
-        if (past.current.length > 100) past.current.shift();
+      const back =
+        merged &&
+        past.current.length > 0 &&
+        JSON.stringify(s) === JSON.stringify(past.current[past.current.length - 1]);
+      if (back) {
+        // Brought back to where the step began — a slider dragged out and
+        // home, one double-clicked at its nought — it is no step: it lit
+        // Undo, which then did nothing, and what Redo had was lost.
+        past.current.pop();
+        future.current = futureWas.current;
+        pressing.current.stepped = false;
+        lastChange.current = 0;
+      } else {
+        if (!merged) {
+          past.current.push(recorded.current);
+          if (past.current.length > 100) past.current.shift();
+          futureWas.current = future.current;
+        }
+        if (pressing.current.down) pressing.current.stepped = true;
+        future.current = [];
+        lastChange.current = now;
       }
-      if (pressing.current.down) pressing.current.stepped = true;
       typedIn.current = field instanceof HTMLInputElement && field.type !== "range" ? field : null;
-      future.current = [];
-      lastChange.current = now;
     }
     recorded.current = s;
     setSteps((n) => n + 1);
@@ -26752,6 +26791,8 @@ function CurveEditor({
     index: number;
     points: [number, number][];
     previewing: boolean;
+    /** How far off the point's middle it was taken hold of. */
+    off: [number, number];
   } | null>(null);
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
   /** The point the keys move, counted along the curve from its left. */
@@ -26824,14 +26865,14 @@ function CurveEditor({
     e.preventDefault();
     e.stopPropagation();
   };
-  const local = (
-    e: React.PointerEvent | React.MouseEvent,
-  ): [number, number] => {
+  /** Where the pointer is on the graph, past its edges too. */
+  const place = (e: React.PointerEvent | React.MouseEvent): [number, number] => {
     const r = svgRef.current!.getBoundingClientRect();
-    return [
-      clamp01((e.clientX - r.left) / r.width),
-      clamp01(1 - (e.clientY - r.top) / r.height),
-    ];
+    return [(e.clientX - r.left) / r.width, 1 - (e.clientY - r.top) / r.height];
+  };
+  const local = (e: React.PointerEvent | React.MouseEvent): [number, number] => {
+    const [x, y] = place(e);
+    return [clamp01(x), clamp01(y)];
   };
   const nearest = (p: [number, number]) => {
     let best = -1;
@@ -26868,11 +26909,18 @@ function CurveEditor({
     } else {
       index = next.findIndex((q) => q === points[index]);
     }
+    // The point pressed is the one the keys move next: they went on with
+    // the first, and Delete after a click took the black point away.
+    setKeyed(index);
+    // It goes as far as the pointer does, from where it is: read from the
+    // pointer's own place, one taken hold of by its edge jumped to it.
+    const raw = place(e);
     dragging.current = {
       id: e.pointerId,
       index,
       points: next,
       previewing: moved || index < 0 || next.length > points.length,
+      off: [next[index][0] - raw[0], next[index][1] - raw[1]],
     };
     svgRef.current!.setPointerCapture(e.pointerId);
     // A new point is previewed at once; pressing an existing one previews
@@ -26882,9 +26930,12 @@ function CurveEditor({
   const onPointerMove = (e: React.PointerEvent) => {
     const drag = dragging.current;
     if (!drag || drag.id !== e.pointerId) return;
-    drag.previewing = true;
-    const p = local(e);
+    const at = place(e);
+    const p = [at[0] + drag.off[0], clamp01(at[1] + drag.off[1])];
     const { index: i } = drag;
+    // A pointer that has not left where it pressed has moved nothing.
+    if (!drag.previewing && Math.hypot(p[0] - drag.points[i][0], p[1] - drag.points[i][1]) < 1e-6) return;
+    drag.previewing = true;
     const next = [...drag.points];
     const lo = i > 0 ? next[i - 1][0] + 0.005 : 0;
     const hi = i < next.length - 1 ? next[i + 1][0] - 0.005 : 1;
@@ -26901,6 +26952,7 @@ function CurveEditor({
   const onDoubleClick = (e: React.MouseEvent) => {
     const i = nearest(local(e));
     if (i < 0 || points.length <= 2) return;
+    setKeyed(Math.max(0, sorted(points).findIndex((q) => q === points[i]) - 1));
     onEdit(
       points.filter((_, j) => j !== i),
       false,
@@ -27219,9 +27271,7 @@ function CurvesPanel({
           // Back on the diagonal, a channel is written out as nothing at
           // all — which is what the engine reads as the identity, and
           // what keeps a file free of curves nobody drew.
-          const bare =
-            points.length === 2 &&
-            points.every(([x, y]) => Math.abs(x - y) < 1e-6);
+          const bare = points.length === 2 && straightCurve(points);
           onEdit(
             channel === "rgb"
               ? { ...curves, points }
@@ -28101,56 +28151,7 @@ function KindProps({
     const selection = () => textRange(t);
     // Apply one styling choice: over the selection as a run, or over the
     // block itself when nothing is selected.
-    const styled = (change: Styling): NodeKind => {
-      const range = selection();
-      // The whole of it picked is the block: written as a run over every
-      // letter, it outranked the block for good, and the block's own Bold
-      // and Size read and changed what nothing showed. What runs said of
-      // it goes, so the block's word is the one that shows — sizes of
-      // their own scaled with it, so a superscript stays a superscript.
-      const whole = range !== null && range[0] <= 0 && range[1] >= new TextEncoder().encode(t.text).length;
-      if (!range || whole) {
-        const block: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(change)) {
-          block[k] = v ?? (k === "font" ? "" : false);
-        }
-        if (!range) return { Text: { ...t, ...block } } as NodeKind;
-        const keys = Object.keys(change) as (keyof StyleRun)[];
-        const runs = (t.runs ?? [])
-          .map((r) => {
-            const out: StyleRun = { ...r };
-            for (const k of keys) {
-              if (k === "size" && typeof r.size === "number" && typeof change.size === "number" && t.size > 0) {
-                out.size = r.baseline ? (r.size * change.size) / t.size : null;
-              } else {
-                (out as unknown as Record<string, unknown>)[k] = null;
-              }
-            }
-            return out;
-          })
-          .filter((r) =>
-            (["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline"] as const).some(
-              (k) => r[k] !== null && r[k] !== undefined,
-            ),
-          );
-        return { Text: { ...t, ...block, runs } } as NodeKind;
-      }
-      return {
-        Text: {
-          ...t,
-          runs: styleRange(t.text, t.runs ?? [], range[0], range[1], change, {
-            fill: t.fill,
-            bold: !!t.bold,
-            italic: !!t.italic,
-            underline: !!t.underline,
-            strike: !!t.strike,
-            font: t.font ?? "",
-            size: t.size,
-            baseline: 0,
-          }),
-        },
-      };
-    };
+    const styled = (change: Styling): NodeKind => ({ Text: styleBlock(t, selection(), change) });
     // Whether a toggle reads as on: what the selection says where there
     // is one, and what the block says where there is not.
     // The picked text's colour, or the block's where none or a mix is.

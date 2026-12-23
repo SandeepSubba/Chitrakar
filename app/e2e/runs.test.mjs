@@ -25,7 +25,7 @@ const src = readFileSync(join(here, "..", "src", "runs.ts"), "utf8");
 const js = (await transform(src, { loader: "ts", format: "esm" })).code;
 const tmp = join(here, "out", "runs.generated.mjs");
 writeFileSync(tmp, js);
-const { byteAt, shiftRuns, styleRange, rangeSays, editOf, rangePieces, typedRuns } = await import(
+const { byteAt, shiftRuns, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns } = await import(
   "file://" + tmp
 );
 unlinkSync(tmp);
@@ -313,6 +313,20 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
     after[0].end === 11,
     `typing at a run's end with nothing carried stays outside (${JSON.stringify(after)})`,
   );
+}
+
+// The whole of a block picked is the block: a colour given to it is the
+// block's own, and the next one given to the block shows.
+{
+  const red = { Srgb: { r: 1, g: 0, b: 0, a: 1 } };
+  const blue = { Srgb: { r: 0, g: 0, b: 1, a: 1 } };
+  const t = { text: "héllo wörld", fill: blue, size: 20, runs: [{ start: 0, end: 3, fill: blue, bold: true }] };
+  const whole = styleBlock(t, [0, 13], { fill: red });
+  check(whole.fill === red, "the block takes the colour");
+  check(whole.runs.length === 1 && whole.runs[0].bold && !whole.runs[0].fill, "and its runs keep only what else they say");
+  const part = styleBlock(t, [7, 13], { fill: red });
+  check(part.fill === blue && part.runs.length === 2, "a part of it is a run");
+  check(styleBlock(t, null, { fill: red }).runs === t.runs, "and with nothing picked the runs are left alone");
 }
 
 for (const f of fails) console.error("FAIL: " + f);

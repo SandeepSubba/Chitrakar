@@ -201,6 +201,7 @@ const straight = [[0, 0], [0.5, 0.5], [1, 1]];
 check(d.cleanCurve(straight) === undefined, "a straight curve is no curve");
 check(d.cleanCurve(straight, true)?.length === 3, "but kept while it is being drawn");
 check(d.cleanCurve([[0, 0], [1, 1]], true) === undefined, "its two ends alone are still none");
+check(d.cleanCurve([[0.2, 0.2], [1, 1]])?.length === 2, "one starting short of the corner lifts the blacks, and is one");
 
 if (fails.length) {
   console.error(`${fails.length} of ${ran} failed:\n  ` + fails.join("\n  "));

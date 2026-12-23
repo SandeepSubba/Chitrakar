@@ -83,6 +83,111 @@ pub fn glyphs_a_reader_may_ask(face_bytes: &[u8], text: &str) -> std::collection
     out
 }
 
+/// The same for each stretch of a block a reader shapes on its own: a
+/// browser stops at a change of face or size, and may at one of colour,
+/// where [`glyphs_a_reader_may_ask`] runs on. "office" with its "off" in
+/// italic asked the italic for an "ff" nothing here had set, and the
+/// letters were drawn as nothing. By the face's name.
+pub fn glyphs_by_stretch(spec: &TextSpec) -> HashMap<String, std::collections::BTreeSet<u16>> {
+    let mut out: HashMap<String, std::collections::BTreeSet<u16>> = HashMap::new();
+    if spec.runs.is_empty() {
+        return out;
+    }
+    let l = layout(spec, 1.0);
+    for (line, at) in &l.lines {
+        // Each piece as it is styled, and each run of pieces set in one
+        // face at one size.
+        let mut stretches: Vec<(usize, usize, TextSpec)> = Vec::new();
+        let mut joined: Option<(usize, usize, TextSpec)> = None;
+        // (Offsets into the line, as `pieces_in` gives them.)
+        for (from, to, run) in pieces_in(spec, *at, line.len()) {
+            let look = spec.styling_under(run.map(|i| &spec.runs[i]));
+            stretches.push((from, to, look.clone()));
+            joined = match joined.take() {
+                Some((a, b, was))
+                    if b == from
+                        && was.font == look.font
+                        && was.bold == look.bold
+                        && was.italic == look.italic
+                        && was.size == look.size =>
+                {
+                    Some((a, to, was))
+                }
+                other => {
+                    stretches.extend(other);
+                    Some((from, to, look))
+                }
+            };
+        }
+        stretches.extend(joined);
+        for (from, to, look) in stretches {
+            let fonts = fonts_for(&look);
+            let asked = out.entry(face_name(&look)).or_default();
+            let piece = &line[from..to];
+            for (a, b) in script_runs(piece) {
+                // Alone, and knowing what stands either side: a letter that
+                // joins its neighbour takes its joined shape across a
+                // change of face too.
+                for among in [false, true] {
+                    let mut buffer = rustybuzz::UnicodeBuffer::new();
+                    if among {
+                        buffer.set_pre_context(&line[..from + a]);
+                    }
+                    buffer.push_str(&piece[a..b]);
+                    if among {
+                        buffer.set_post_context(&line[from + b..]);
+                    }
+                    let shaped = rustybuzz::shape(&fonts.face, &[], buffer);
+                    asked.extend(shaped.glyph_infos().iter().map(|g| g.glyph_id as u16));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The least and the most a wrapped block could be wide and still break
+/// its lines where it does, in document pixels: its widest line that
+/// fits, and the narrowest of its lines with what the next begins with.
+/// Between them a browser given the words breaks them the same, though it
+/// measures them a hair differently — which is what the box typed in over
+/// the block is set to. None for a block with no wrap.
+pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32)> {
+    if spec.width <= 0.0 {
+        return None;
+    }
+    let lines = lines_of(spec, 1.0);
+    let (mut least, mut most) = (0.0f32, f32::MAX);
+    for (k, (line, at)) in lines.iter().enumerate() {
+        let w = line_width(line, *at, spec, 1.0);
+        if w <= spec.width {
+            least = least.max(w);
+        }
+        let Some((next, next_at)) = lines.get(k + 1) else {
+            continue;
+        };
+        if ends_paragraph(spec, line, *at) {
+            continue;
+        }
+        // To the first place the next line could itself end.
+        let word = next
+            .char_indices()
+            .skip(1)
+            .find(|(i, c)| {
+                *c == ' '
+                    || ideographic(*c)
+                    || next[..*i].chars().next_back().is_some_and(ideographic)
+                    || breaks_between(&next[..*i], &next[*i..])
+            })
+            .map_or(next.len(), |(i, _)| i);
+        let over = line_width(&spec.text[*at..next_at + word], *at, spec, 1.0);
+        if over > spec.width {
+            most = most.min(over);
+        }
+    }
+    Some((least, most.max(spec.width)))
+}
+
 /// The stretches of a string each in one script, in order, as byte
 /// ranges: what a shaper is to be asked of one at a time, since a face's
 /// rules are kept by script and it takes them for one. What belongs to no
@@ -2413,6 +2518,10 @@ fn line_start(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
 /// Every space on the line takes a share, an indent's too — which is
 /// what SVG's `word-spacing` says, so the exporter can say it that way
 /// and a reader lays the same line.
+///
+/// A no-break space as much as a plain one, as a browser spreads it: left
+/// at its own width, "1 250 €" stood tight in a line spread wide, and the
+/// same line in an SVG ran past its column by the share each took there.
 fn word_gap(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
     if spec.align != chitrakar_doc::TextAlign::Justify || spec.width <= 0.0 {
         return 0.0;
@@ -2421,12 +2530,22 @@ fn word_gap(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
     if ends_paragraph(spec, line, *at) {
         return 0.0;
     }
-    let spaces = line.bytes().filter(|b| *b == b' ').count();
+    let spaces = spread_spaces(line);
     if spaces == 0 {
         return 0.0;
     }
     let slack = l.width - l.room.0 - l.room.1 - l.indent - l.widths[line_no];
     (slack / spaces as f32).max(0.0)
+}
+
+/// Whether a character takes a share of a justified line's slack.
+fn takes_a_gap(c: char) -> bool {
+    matches!(c, ' ' | '\u{A0}')
+}
+
+/// How many characters of a line take a share of its slack.
+pub fn spread_spaces(line: &str) -> usize {
+    line.chars().filter(|c| takes_a_gap(*c)).count()
 }
 
 /// A line's ascent and its step to the next, in raster pixels: the
@@ -2488,7 +2607,6 @@ fn set_line(spec: &TextSpec, l: &Layout, line_no: usize, scale: f32) -> (Vec<Sha
     let gap = word_gap(spec, l, line_no);
     let mut width = l.widths[line_no];
     if gap > 0.0 {
-        let bytes = line.as_bytes();
         // Each glyph moves on by the spaces standing to its left on the
         // page, which is the order the glyphs come in. Counted in the
         // line's own order instead — the spaces written before it — a
@@ -2496,15 +2614,18 @@ fn set_line(spec: &TextSpec, l: &Layout, line_no: usize, scale: f32) -> (Vec<Sha
         // one another.
         let mut left = 0usize;
         for g in &mut glyphs {
-            let c = g.cluster.min(bytes.len());
+            let c = g.cluster.min(line.len());
             g.x += gap * left as f32;
-            if bytes.get(c) == Some(&b' ') {
+            if line
+                .get(c..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(takes_a_gap)
+            {
                 g.advance += gap;
                 left += 1;
             }
         }
-        let n = bytes.iter().filter(|b| **b == b' ').count();
-        width += gap * n as f32;
+        width += gap * spread_spaces(line) as f32;
     }
     // A list item's marker, set just before where its first line starts,
     // ahead of the line's own glyphs. After the spacing a justified line
@@ -5062,6 +5183,69 @@ mod tests {
         );
     }
 
+    /// Any width between the least and the most breaks the block where its
+    /// own wrap does, and one past either does not.
+    #[test]
+    fn a_wrap_says_the_room_it_has() {
+        let black = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let words = "The quick brown fox jumps over the lazy dog, and then it sleeps for a well-earned while under the old oak tree.";
+        for width in (180..700).step_by(37) {
+            let mut spec = chitrakar_doc::TextSpec::new(words, 32.0, black.clone());
+            spec.width = width as f32;
+            let breaks = |w: f32| {
+                let at = chitrakar_doc::TextSpec {
+                    width: w,
+                    ..spec.clone()
+                };
+                lines_of(&at, 1.0)
+                    .into_iter()
+                    .map(|l| l.1)
+                    .collect::<Vec<_>>()
+            };
+            let (least, most) = wrap_room(&spec).unwrap();
+            let own = breaks(spec.width);
+            assert!(least <= spec.width && spec.width <= most, "{width}");
+            assert_eq!(breaks(least + 0.5), own, "{width}: {least}");
+            assert_ne!(breaks(least - 0.5), own, "{width}: under {least}");
+            if own.len() > 1 {
+                assert_eq!(breaks(most - 0.5), own, "{width}: {most}");
+                assert_ne!(breaks(most + 0.5), own, "{width}: over {most}");
+            }
+        }
+    }
+
+    /// A no-break space takes its share of a justified line.
+    #[test]
+    fn a_no_break_space_spreads_with_the_rest() {
+        let black = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let words = "Le prix est de 1\u{A0}250\u{A0}€ pour les deux billets et le reste";
+        let mut spec = chitrakar_doc::TextSpec::new(words, 32.0, black);
+        spec.width = 420.0;
+        spec.align = chitrakar_doc::TextAlign::Justify;
+        let block = set(&spec);
+        let line = block
+            .lines
+            .iter()
+            .find(|l| l.text.contains('\u{A0}'))
+            .unwrap();
+        assert!(line.gap > 0.0);
+        let spread = line.width + line.gap * spread_spaces(&line.text) as f32;
+        assert!((spread - 420.0).abs() < 0.01, "{spread}");
+        let last = placed(&spec);
+        let right = last.runs[0].glyphs.iter().map(|g| g.x).fold(0.0, f32::max);
+        assert!(right < 420.0, "the last letter starts inside: {right}");
+    }
+
     #[test]
     fn wrapping_keeps_the_spaces_that_were_typed() {
         // Wrapping only ever moves words to the next line. An indent, or a
@@ -6222,6 +6406,38 @@ mod tests {
         let alone = glyphs("office", false);
         let after = glyphs("Привет office", false);
         assert!(after.ends_with(&alone), "{after:?} does not end {alone:?}");
+        // Cut in the middle of a ligature, each part is asked on its own.
+        let mut spec = chitrakar_doc::TextSpec::new(
+            "office",
+            32.0,
+            AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        spec.runs = vec![chitrakar_doc::StyleRun {
+            start: 0,
+            end: 3,
+            fill: None,
+            bold: None,
+            italic: Some(true),
+            underline: None,
+            strike: None,
+            font: None,
+            size: None,
+            baseline: None,
+        }];
+        let by = glyphs_by_stretch(&spec);
+        let plain: std::collections::BTreeSet<u16> = "off"
+            .chars()
+            .flat_map(|c| glyphs_a_reader_may_ask(FONT_BYTES, &c.to_string()))
+            .collect();
+        let joined = &glyphs_a_reader_may_ask(FONT_BYTES, "off") - &plain;
+        assert!(!joined.is_empty());
+        assert!(joined.is_subset(&by[DEFAULT_FONT]), "{by:?}, {joined:?}");
+
         let asked = glyphs_a_reader_may_ask(FONT_BYTES, "Привет office");
         assert!(alone.iter().all(|g| asked.contains(&(*g as u16))));
     }

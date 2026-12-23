@@ -1370,9 +1370,34 @@ impl WasmSession {
         Ok(vec![t.a, t.b, t.c, t.d, t.e, t.f])
     }
 
+    /// The least and the most a wrapped text block could be wide and break
+    /// where it does; empty for a layer that is no wrapped text (see `text::wrap_room`).
+    pub fn wrap_room(&self, id: f64) -> Vec<f32> {
+        match self
+            .inner
+            .document()
+            .node(NodeId(id as u64))
+            .map(|n| &n.kind)
+        {
+            Ok(chitrakar_doc::NodeKind::Text(spec)) => chitrakar_render::text::wrap_room(spec)
+                .map_or_else(Vec::new, |(least, most)| vec![least, most]),
+            _ => Vec::new(),
+        }
+    }
+
     /// A node's kind parameters as JSON (see `Session::kind_json`).
     pub fn kind_json(&self, id: f64) -> Result<String, JsError> {
         self.inner.kind_json(NodeId(id as u64)).map_err(to_js)
+    }
+
+    /// A layer's mask softened by `feather` (`Session::mask_feathered`),
+    /// as JSON; `null` when unmasked.
+    pub fn mask_feathered(&self, id: f64, feather: f64) -> Result<String, JsError> {
+        let mask = self
+            .inner
+            .mask_feathered(NodeId(id as u64), feather as f32)
+            .map_err(to_js)?;
+        serde_json::to_string(&mask).map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// A node's mask as JSON, `null` when unmasked.

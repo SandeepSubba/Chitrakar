@@ -108,6 +108,7 @@ fn carried_faces(doc: &Document) -> String {
         // text, so once a face is enough: asked once a run, 1,600 styled
         // runs on 40,000 letters shaped them all 1,600 times (23 s).
         let mut asked: std::collections::HashSet<(usize, String)> = Default::default();
+        let by_stretch = chitrakar_render::text::glyphs_by_stretch(spec);
         for run in chitrakar_render::text::placed(spec).runs {
             let key = (
                 run.family.clone(),
@@ -127,6 +128,9 @@ fn carried_faces(doc: &Document) -> String {
                         run.face.bytes,
                         &spec.text,
                     ));
+                if let Some(more) = by_stretch.get(&run.face.name) {
+                    entry.1.extend(more);
+                }
             }
         }
     }
@@ -1447,7 +1451,7 @@ fn write_node(
                         // read right to left starts from, and the middle
                         // is the same to all of them.
                         if set.rtl {
-                            let spaces = set.text.bytes().filter(|b| *b == b' ').count() as f32;
+                            let spaces = chitrakar_render::text::spread_spaces(&set.text) as f32;
                             // A reader spaces out after the line's last
                             // letter too, which the page does not: its
                             // middle is half a tracking further on.

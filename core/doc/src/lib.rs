@@ -1301,6 +1301,42 @@ impl Document {
             let (Guide::Vertical(v) | Guide::Horizontal(v)) = guide;
             held += near(v, 0.0) as usize;
         }
+        // A gradient's ends, centre and reach, which a change of the box it
+        // is laid in multiplies: one of 1e20 opened, and the file saved
+        // after a Knife or a Combine would not.
+        let ramp = |g: &mut Gradient| -> bool {
+            let mut moved = false;
+            let mut pair = |p: &mut [f32; 2], plain: [f32; 2]| {
+                moved |= near(&mut p[0], plain[0]) | near(&mut p[1], plain[1]);
+            };
+            match g {
+                Gradient::Linear { from, to, .. } => {
+                    pair(from, [0.0, 0.0]);
+                    pair(to, [1.0, 0.0]);
+                }
+                Gradient::Radial {
+                    center,
+                    radius,
+                    axes,
+                    focus,
+                    ..
+                } => {
+                    pair(center, [0.5, 0.5]);
+                    if let Some(focus) = focus {
+                        pair(focus, [0.5, 0.5]);
+                    }
+                    moved |= near(radius, 0.5);
+                    for (v, plain) in axes.iter_mut().flatten().zip([1.0, 0.0, 0.0, 1.0]) {
+                        moved |= near(v, plain);
+                    }
+                }
+                Gradient::Conic { center, angle, .. } => {
+                    pair(center, [0.5, 0.5]);
+                    moved |= near(angle, 0.0);
+                }
+            }
+            moved
+        };
         // A style's border, which is grown by the group a layer given it
         // sits in: one of 3e38 kept in a file went to infinity.
         for kept in &mut self.styles {
@@ -1309,6 +1345,9 @@ impl Document {
             // group and was wiped to nothing.
             for effect in &mut kept.look.effects {
                 held += effect.hold_in_range() as usize;
+            }
+            if let Some(gradient) = &mut kept.look.gradient {
+                held += ramp(gradient) as usize;
             }
             if let Some(stroke) = &mut kept.look.stroke {
                 let mut moved = near(&mut stroke.width, 1.0);
@@ -1323,8 +1362,14 @@ impl Document {
             // A shape's size, which its outline is twice: an ellipse of
             // 2e38 opened, and made a path its points were infinite, in a
             // file that would not open again.
-            if let NodeKind::Vector { shape, .. } = &mut node.kind {
+            if let NodeKind::Vector {
+                shape, gradient, ..
+            } = &mut node.kind
+            {
                 let mut moved = false;
+                if let Some(gradient) = gradient {
+                    held += ramp(gradient) as usize;
+                }
                 match shape {
                     VectorShape::Rect { width, height, .. } => {
                         moved |= near(width, 0.0);
@@ -3630,6 +3675,40 @@ mod tests {
             Effect::Outline { width, .. } if width == Effect::LONGEST
         ));
         assert_eq!(doc.hold_numbers_in_reason(), 0);
+        // And a gradient's reach, however it runs.
+        let mut node = Node::vector(
+            "ramp",
+            VectorShape::Rect {
+                width: 10.0,
+                height: 10.0,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { gradient, .. } = &mut node.kind {
+            *gradient = Some(Gradient::Linear {
+                from: [0.0, f32::NAN],
+                to: [1e20, 0.5],
+                stops: Vec::new(),
+                spread: Default::default(),
+            });
+        }
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        assert_eq!(doc.hold_numbers_in_reason(), 1);
+        let ramp = doc.children_of(root).unwrap()[0];
+        let NodeKind::Vector {
+            gradient: Some(Gradient::Linear { from, to, .. }),
+            ..
+        } = &doc.node(ramp).unwrap().kind
+        else {
+            panic!("a ramp")
+        };
+        assert_eq!((*from, *to), ([0.0, 0.0], [1e9, 0.5]));
     }
 
     /// Two copies of each other held by nothing are a cycle as much as

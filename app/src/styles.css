@@ -3088,6 +3088,19 @@ body {
   font-family: "DejaVu Sans Bold";
   src: url("/fonts/DejaVuSans-Bold.ttf");
 }
+/* Bold set by the button is that face as the bold of the first, as the
+   engine finds it: made bold by the browser, its letters are the plain
+   ones' width and the caret walks off the line. */
+@font-face {
+  font-family: "DejaVu Sans";
+  font-weight: bold;
+  src: url("/fonts/DejaVuSans-Bold.ttf");
+}
+@font-face {
+  font-family: "DejaVu Sans Mono";
+  font-style: italic;
+  src: url("/fonts/DejaVuSansMono-Oblique.ttf");
+}
 @font-face {
   font-family: "DejaVu Serif";
   src: url("/fonts/DejaVuSerif.ttf");

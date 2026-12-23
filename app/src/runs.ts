@@ -6,7 +6,7 @@
  * and rebuilds the whole list on the way out — a block's text is short
  * enough that rebuilding is simpler and safer than patching ranges in
  * place, and it keeps the list in the shape the engine expects. */
-import type { AuthoredColor, StyleRun } from "./engine";
+import type { AuthoredColor, StyleRun, TextSpec } from "./engine";
 
 /** What one run can say. `null` clears a choice back to the block's. */
 export type Styling = {
@@ -104,6 +104,51 @@ export function styleRange(
     else out.push({ ...piece, start: a, end: b });
   }
   return out;
+}
+
+/** A text block with `change` made to the bytes picked in it, or to the
+ * block where none are.
+ *
+ * The whole of it picked is the block: written as a run over every letter,
+ * the change outranked the block for good, and what the block was given
+ * after showed nothing. What runs said of it goes, so the block's word is
+ * the one that shows — sizes of their own scaled with it, so a superscript
+ * stays a superscript. */
+export function styleBlock(t: TextSpec, range: [number, number] | null, change: Styling): TextSpec {
+  const whole = range !== null && range[0] <= 0 && range[1] >= new TextEncoder().encode(t.text).length;
+  if (range && !whole) {
+    return {
+      ...t,
+      runs: styleRange(t.text, t.runs ?? [], range[0], range[1], change, {
+        fill: t.fill,
+        bold: !!t.bold,
+        italic: !!t.italic,
+        underline: !!t.underline,
+        strike: !!t.strike,
+        font: t.font ?? "",
+        size: t.size,
+        baseline: 0,
+      }),
+    };
+  }
+  const block: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(change)) block[k] = v ?? (k === "font" ? "" : false);
+  if (!range) return { ...t, ...block };
+  const keys = Object.keys(change) as (keyof Styling)[];
+  const runs = (t.runs ?? [])
+    .map((r) => {
+      const out: StyleRun = { ...r };
+      for (const k of keys) {
+        if (k === "size" && typeof r.size === "number" && typeof change.size === "number" && t.size > 0) {
+          out.size = r.baseline ? (r.size * change.size) / t.size : null;
+        } else {
+          (out as unknown as Record<string, unknown>)[k] = null;
+        }
+      }
+      return out;
+    })
+    .filter((r) => KEYS.some((k) => r[k] !== null && r[k] !== undefined));
+  return { ...t, ...block, runs };
 }
 
 /** What the whole of `start..end` says for one property, or `undefined`

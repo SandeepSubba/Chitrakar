@@ -25774,6 +25774,74 @@ assert(
   await ctx.close();
 }
 
+// 9eg. The hundred-and-twenty-first audit. The box typed in is as wide as
+// the block's wrap, so it breaks its lines where the page does; the keys
+// move the curve's point just pressed, which does not jump to the pointer;
+// and the mask's feather is a step a key.
+{
+  await newDocument(900, 700, "rgb");
+  await pickTool("Text");
+  const pg = await page.locator("#engine-page").boundingBox();
+  const z = pg.width / 900;
+  await page.mouse.click(pg.x + 40 * z, pg.y + 60 * z);
+  const box = page.locator("textarea.inline-text");
+  await box.waitFor();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("The quick brown fox jumps over the lazy dog and then it sleeps for a while");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(200);
+  await setSlider("Wrap width", 440);
+  await page.waitForTimeout(200);
+  await pickTool("Move");
+  // The view went with the caret as the line was typed.
+  await page.keyboard.press("Control+0");
+  await page.waitForTimeout(300);
+  const now = await page.locator("#engine-page").boundingBox();
+  await page.mouse.dblclick(now.x + (70 * now.width) / 900, now.y + (76 * now.height) / 700);
+  await box.waitFor();
+  const wide = await box.evaluate((el) => parseFloat(el.style.width));
+  assert(Math.abs(wide - 440) < 4, `the box typed in is the wrap's width (${wide})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  await menuClick("Adjust", "Curves");
+  await page.waitForTimeout(300);
+  const graph = page.locator("svg.curve-editor");
+  await graph.scrollIntoViewIfNeeded();
+  const g = await graph.boundingBox();
+  const said = () => page.locator(".curve-row .said-only").first().textContent();
+  await page.mouse.click(g.x + 0.5 * g.width, g.y + 0.3 * g.height);
+  await page.waitForTimeout(200);
+  assert(/^Point 2 of 3/.test(await said()), `the point just put is the one the keys move (${await said()})`);
+  const was = await said();
+  await page.mouse.move(g.x + 0.5 * g.width + 6, g.y + 0.3 * g.height + 5);
+  await page.mouse.down();
+  await page.mouse.move(g.x + 0.5 * g.width + 7, g.y + 0.3 * g.height + 5);
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const nums = (t) => t.match(/\d+/g).slice(2).map(Number);
+  const [a, b] = [nums(was), nums(await said())];
+  assert(
+    Math.abs(a[0] - b[0]) <= 3 && Math.abs(a[1] - b[1]) <= 1,
+    `a point taken hold of off its middle goes as far as the pointer (${a} to ${b})`,
+  );
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(200);
+  assert(/^Point 1 of 2: in 0, out 0/.test(await said()), `and Delete takes it, not the black point (${await said()})`);
+
+  await page.click('.mask-row button:has-text("Ellipse mask")');
+  await page.waitForTimeout(200);
+  const feather = page.locator('input[aria-label="Mask feather"]');
+  await feather.focus();
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press("ArrowRight");
+    await page.waitForTimeout(60);
+  }
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(200);
+  assert((await feather.inputValue()) === "1.5", `Undo takes back one press of the feather (${await feather.inputValue()})`);
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no
