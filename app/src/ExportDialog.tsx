@@ -388,7 +388,7 @@ export function ExportDialog({
         : "None of the kept regions is on the page.";
     }
     if (area === "selection" && !hasRegion && !selectionBounds()) {
-      return "Nothing is picked.";
+      return pickedIds().length === 0 ? "Nothing is picked." : "Nothing of what is picked is on the page.";
     }
     // The engine's own limits (`canvas_fits`: 30,000 a side, 100
     // megapixels), and WebP's, which holds no more than 16,383 a side:
@@ -1036,7 +1036,7 @@ export function ExportDialog({
                 ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, ×2, ×3`
                 : area === "regions"
                   ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, and each other region's own`
-                  : `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px${capped ? ` — as large as it goes, ${+scale.toFixed(2)} times the page` : ""}`}
+                  : `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px${capped ? ` — as large as it goes, ${+scale.toFixed(2)} times ${area === "page" ? "the page" : "its size"}` : ""}`}
           </span>
         </div>
 

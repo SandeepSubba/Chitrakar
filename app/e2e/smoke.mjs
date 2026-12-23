@@ -26307,6 +26307,282 @@ assert(
   await ctx.close();
 }
 
+// 9el. The hundred-and-twenty-sixth audit. Typing into a window that has
+// just opened replaces its first number; a path half drawn is kept as the
+// picked layer is cut, and its last anchor is what Delete takes; a person's
+// own chord waits for the stroke in hand; "Put everything back" puts the
+// brush in hand back too; words typed into a text block while a file is
+// read are asked about; and a layer's row lifted by a finger is still
+// carried after the hold has asked for its menu.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const p = await ctx.newPage();
+  await p.addInitScript(() => {
+    if (!localStorage.getItem("chitrakar:prefs"))
+      localStorage.setItem("chitrakar:prefs", JSON.stringify({ menuKeys: { "turn-right": "mod+alt+r" } }));
+  });
+  const asked = [];
+  const answers = [];
+  p.on("dialog", (d) => {
+    asked.push(d.message());
+    void ((answers.shift() ?? true) ? d.accept() : d.dismiss());
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const box = () => p.locator("#engine-page").boundingBox();
+  const rows = (n) => p.locator(`.panel ul li:has(.layer-name:text-is("${n}"))`);
+  const menu = async (label, item) => {
+    await p.click(`.menu-label:text-is("${label}")`);
+    await p.waitForTimeout(120);
+    await p.locator(".menu-pop:not(.sub) > .menu-item", { hasText: item }).first().click();
+  };
+  await menu("File", "New document…");
+  await p.waitForTimeout(200);
+  await p.keyboard.type("500");
+  const wide = await p.locator(".modal input").first().inputValue();
+  await p.keyboard.press("Escape");
+  assert(wide === "500", `typing replaces the first number of a window just opened (${wide})`);
+  let r = await box();
+  for (const x of [40, 160, 280, 400]) {
+    await p.keyboard.press("r");
+    await p.mouse.move(r.x + x, r.y + 60);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x + 80, r.y + 120, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  }
+  // A row held by a finger past the hold's menu, and carried.
+  const cdp = await ctx.newCDPSession(p);
+  const touch = (type, at) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: at ? [{ x: at[0], y: at[1] }] : [] });
+  const from = await rows("Rect 4").boundingBox();
+  const to = await rows("Rect 2").boundingBox();
+  const [fx, fy] = [from.x + 90, from.y + from.height / 2];
+  await touch("touchStart", [fx, fy]);
+  await p.waitForTimeout(500);
+  await p.evaluate(
+    ([x, y]) =>
+      document
+        .elementFromPoint(x, y)
+        .dispatchEvent(
+          new PointerEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerType: "touch" }),
+        ),
+    [fx, fy],
+  );
+  await p.waitForTimeout(80);
+  const held = await p.locator(".context-menu").count();
+  for (let i = 1; i <= 8; i++) {
+    await touch("touchMove", [fx, fy + ((to.y + to.height * 0.9 - fy) * i) / 8]);
+    await p.waitForTimeout(16);
+  }
+  const carried = await p.locator(".context-menu").count();
+  await touch("touchEnd");
+  await p.waitForTimeout(300);
+  assert(
+    held === 1 && carried === 0 && (await names()).join() === "Rect 3,Rect 2,Rect 4,Rect 1",
+    `held a while the row asks, and carried it moves (${held}, ${carried}, ${await names()})`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(200);
+  // A path half drawn, and the picked layer cut from the menu.
+  await rows("Rect 1").click();
+  await p.keyboard.press("p");
+  for (const [x, y] of [
+    [500, 200],
+    [600, 260],
+    [560, 330],
+  ]) {
+    await p.mouse.click(r.x + x, r.y + y);
+    await p.waitForTimeout(350);
+  }
+  await p.mouse.click(r.x + 300, r.y + 400, { button: "right" });
+  await p.locator(".context-menu .menu-item", { hasText: "Cut" }).first().click();
+  await p.waitForTimeout(250);
+  const cut = await names();
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(250);
+  const drawn = await names();
+  assert(
+    !cut.includes("Rect 1") && drawn.length === cut.length + 1,
+    `the path is still there once the layer is cut (${cut} then ${drawn})`,
+  );
+  // A chord of the person's own in the middle of a stroke.
+  await p.keyboard.press("n");
+  const wideBefore = (await box()).width;
+  await p.mouse.move(r.x + 100, r.y + 400);
+  await p.mouse.down();
+  await p.mouse.move(r.x + 250, r.y + 420, { steps: 5 });
+  await p.keyboard.press("Control+Alt+r");
+  await p.waitForTimeout(150);
+  await p.mouse.move(r.x + 400, r.y + 400, { steps: 5 });
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  assert(
+    Math.abs((await box()).width - wideBefore) < 1 && (await names()).length === drawn.length + 1,
+    `a stroke is not turned with the page under it (${await names()})`,
+  );
+  // The brush in hand, made wider, and everything put back.
+  const width = () => p.locator('input[aria-label="Paint width"]').first().inputValue();
+  const first = await width();
+  for (let i = 0; i < 4; i++) await p.keyboard.press("]");
+  const wider = await width();
+  await menu("Edit", "Preferences…");
+  await p.locator('.modal button:has-text("Put everything back")').click();
+  await p.waitForTimeout(300);
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  assert(
+    parseFloat(wider) > parseFloat(first) && (await width()) === first,
+    `the brush in hand is put back with the rest (${first}, ${wider}, ${await width()})`,
+  );
+  // A file read slowly, and a text block typed on meanwhile.
+  await p.keyboard.press("t");
+  r = await box();
+  await p.mouse.click(r.x + 60, r.y + 300);
+  await p.waitForTimeout(300);
+  await p.keyboard.type("half");
+  await p.evaluate(() => {
+    const was = Blob.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      await new Promise((r) => setTimeout(r, 1200));
+      return was.call(this);
+    };
+  });
+  asked.length = 0;
+  answers.push(true, false);
+  await p.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array([0x50, 0x4b, 3, 4, 0, 0, 0, 0])], "a.chitra"));
+    const c = document.querySelector("#engine-canvas");
+    for (const t of ["dragenter", "dragover", "drop"])
+      c.dispatchEvent(new DragEvent(t, { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await p.waitForTimeout(400);
+  await p.locator("textarea.inline-text").focus();
+  await p.keyboard.type(" more");
+  await p.waitForTimeout(1500);
+  const said = await p.locator("textarea.inline-text").inputValue();
+  assert(
+    asked.length === 2 && said.endsWith("half more"),
+    `words typed since are asked about again (${asked.length}, ${said})`,
+  );
+  await ctx.close();
+}
+
+// 9em. The hundred-and-twenty-sixth audit's drafts. Restore pressed before
+// the engine has arrived waits for it, as does a picture placed and a page
+// asked for then; and a draft that will not open is kept, not written over
+// by the next edit.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 }, serviceWorkers: "block" });
+  const slow = async (p) => {
+    await p.route(/engine_bg.*wasm/, async (route) => {
+      await new Promise((r) => setTimeout(r, 2500));
+      await route.continue();
+    });
+    p.on("dialog", (d) => {
+      said.push(d.message());
+      void d.accept();
+    });
+  };
+  const said = [];
+  const open = async (engineSlow) => {
+    const p = await ctx.newPage();
+    if (engineSlow) await slow(p);
+    else p.on("dialog", (d) => (said.push(d.message()), void d.accept()));
+    await p.goto("http://localhost:8123/", { waitUntil: "commit" });
+    await p.waitForSelector("#engine-canvas");
+    return p;
+  };
+  const names = (p) => p.locator(".panel ul li .layer-name").allTextContents();
+  const draw = async (p, x) => {
+    const r = await p.locator("#engine-page").boundingBox();
+    await p.keyboard.press("r");
+    await p.mouse.move(r.x + x, r.y + 60);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x + 80, r.y + 120, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  };
+  let p = await open(false);
+  await p.waitForTimeout(1000);
+  await draw(p, 40);
+  await draw(p, 160);
+  await p.waitForTimeout(2200);
+  await p.close();
+  p = await open(true);
+  await p.locator('.recover button:text-is("Restore")').click();
+  await p.waitForTimeout(3500);
+  assert(
+    said.length === 0 && (await names(p)).length === 2,
+    `Restore waits for the engine (${await names(p)}; ${said})`,
+  );
+  await p.waitForTimeout(1500);
+  // Damaged where it is kept: said, and still there after the next edit.
+  await p.close();
+  p = await ctx.newPage();
+  await p.goto("http://localhost:8123/"); // (untouched, it writes nothing)
+  await p.evaluate(
+    () =>
+      new Promise((done) => {
+        const r = indexedDB.open("chitrakar");
+        r.onsuccess = () => {
+          const st = r.result.transaction("drafts", "readwrite").objectStore("drafts");
+          const g = st.get("current");
+          g.onsuccess = () => {
+            g.result.fill(0);
+            st.put(g.result, "current");
+          };
+          st.transaction.oncomplete = () => (r.result.close(), done());
+        };
+      }),
+  );
+  await p.close();
+  p = await open(false);
+  await p.waitForTimeout(1000);
+  await p.locator('.recover button:text-is("Restore")').click();
+  await p.waitForTimeout(800);
+  const refused = said.length;
+  await draw(p, 40);
+  await p.waitForTimeout(2500);
+  const drafts = await p.evaluate(
+    () =>
+      new Promise((done) => {
+        const r = indexedDB.open("chitrakar");
+        r.onsuccess = () => {
+          const g = r.result.transaction("drafts").objectStore("drafts").getAllKeys();
+          g.onsuccess = () => (r.result.close(), done(g.result.filter((k) => /^current/.test(k))));
+        };
+      }),
+  );
+  assert(refused === 1 && drafts.length === 2, `a draft that will not open is kept (${said}; ${drafts})`);
+  await p.close();
+  // A page asked for, and a picture placed, before the engine is there.
+  p = await open(true);
+  await p.waitForTimeout(300);
+  await p.click('button[aria-label="New document"]');
+  await p.waitForTimeout(200);
+  await p.keyboard.type("500");
+  await p.locator('.modal button:text-is("Create")').click();
+  await p.locator('input[type="file"][accept^="image/*"]').first().setInputFiles({
+    name: "dot.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  });
+  await p.waitForTimeout(3800);
+  const page = await p.locator(".titlebar, header").first().innerText();
+  assert(
+    /500×/.test(page) && (await names(p)).length === 1,
+    `a page and a picture asked for early arrive (${await names(p)}; ${page.replace(/\s+/g, " ")})`,
+  );
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

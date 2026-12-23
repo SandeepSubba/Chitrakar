@@ -12,7 +12,7 @@ import {
   type MenuSpec,
 } from "./nativeMenu";
 import { byteAt, editOf, rangePieces, rangeSays, styleBlock, styleRange, typedRuns, type Styling } from "./runs";
-import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, type AlignTo } from "./prefs";
+import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
   baseName,
@@ -2039,6 +2039,13 @@ function writesTheFile(id: string): boolean {
   return /^(save|export|open|new$|new-|close|print|share)/.test(id);
 }
 
+/** Whether a menu row makes the page another page — another size, turned,
+ * mirrored — on which a path half drawn frames nothing it meant: it goes in
+ * first there too, where it was let go of without a word. */
+function remakesThePage(id: string): boolean {
+  return /^(canvas-size|scale-page|crop-to-picked|trim-page|turn-|mirror-|straighten)/.test(id);
+}
+
 /** Where a look typed on carries on to (`typedRuns`), for whichever text
  * box is being typed in: one at a time, and let go of by any edit that is
  * not more typing straight after it. */
@@ -3115,7 +3122,7 @@ function chipNames(names: string[]): string[] {
  * Delete are among them: a region alone gives them nothing to take. */
 const NEEDS_A_LAYER = new Set([
   "cut", "copy", "delete",
-  "duplicate", "instance", "copy-style", "same-fill", "same-stroke", "same-kind",
+  "duplicate", "instance", "copy-style", "paste-style", "same-fill", "same-stroke", "same-kind",
   "pick-from-layer", "pick-layer-mask", "group", "ungroup", "bring-front", "bring-forward",
   "send-backward", "send-back", "flip-h", "flip-v", "square-corners", "mask-rect",
   "mask-ellipse", "mask-linear", "mask-radial", "mask-from-picked", "hide-picked",
@@ -3126,11 +3133,12 @@ const NEEDS_A_LAYER = new Set([
 const needsALayer = (id: string) =>
   NEEDS_A_LAYER.has(id) || id.startsWith("align-") || id.startsWith("combine-") || id.startsWith("style-");
 
-/** Grey out the rows that need a picked layer, when none is. */
-function markNeedsALayer(entries: MenuEntry[], nonePicked: boolean) {
+/** Grey out the rows that need a picked layer, when none is — but for
+ * Delete with a path half drawn, which takes back its last anchor. */
+function markNeedsALayer(entries: MenuEntry[], nonePicked: boolean, midPath: boolean) {
   for (const e of entries) {
-    if (e.kind === "item" && nonePicked && needsALayer(e.id)) e.disabled = true;
-    else if (e.kind === "sub") markNeedsALayer(e.entries, nonePicked);
+    if (e.kind === "item" && nonePicked && needsALayer(e.id)) e.disabled = !(midPath && e.id === "delete");
+    else if (e.kind === "sub") markNeedsALayer(e.entries, nonePicked, midPath);
   }
 }
 
@@ -3853,7 +3861,16 @@ export function App() {
   /** How you like to work, all of it, in one place — see `prefs.ts`.
    * The names below are bound so the call sites that used to hold their
    * own state read exactly as they did. */
-  const { prefs, set: setPrefs, reset: resetPrefs } = usePrefs();
+  const { prefs, set: setPrefs, reset } = usePrefs();
+  /** Everything put back, the brushes in hand too: they went on as they
+   * were, and the next bracket wrote them into the settings again. */
+  const resetPrefs = () => {
+    const as = withSettingsReset(prefs);
+    setBrushSize(as.brushWidth);
+    setPaintSize(as.paintWidth);
+    setPaintSoftness(as.paintSoftness);
+    reset();
+  };
   // The brushes in hand are kept a breath after they last change, not on
   // every step of a slider's drag.
   useEffect(() => {
@@ -4166,6 +4183,9 @@ export function App() {
    * one typed in the bar. Every save and every export is named after it,
    * so a file keeps its name through a session. */
   const [docName, setDocName] = useState("untitled");
+  /** The name typed so far, if it is not the one a document starts with. */
+  const typedName = useRef("");
+  typedName.current = docName.trim() === "" || docName === "untitled" ? "" : docName;
   // The tab says which document it holds, so several can be told apart.
   useEffect(() => {
     const name = docName.trim();
@@ -4921,7 +4941,10 @@ export function App() {
     initEngine().then(
       () => {
         if (cancelled) return;
+        // Its name kept, if one was typed while the engine came.
+        const named = typedName.current;
         newDocument(false);
+        if (named) setDocName(named);
         untouchedStart.current = true;
       },
       (err) => {
@@ -11841,6 +11864,9 @@ export function App() {
      * mouse's or a pen's is lifted from the start. */
     lifted: boolean;
     finger: boolean;
+    /** The finger's hold has asked for the row's menu, which is put away
+     * if the row is carried after all. */
+    asked?: boolean;
     /** Takes the drag back, wherever it has got to. */
     letGo: () => void;
     timer?: number;
@@ -11943,6 +11969,7 @@ export function App() {
       if (!drag.active) {
         if (Math.abs(ev.clientY - drag.startY) < 4) return;
         drag.active = true;
+        if (drag.asked) setContextAt(null);
         // Names a drag swept over are not words picked out of the page:
         // left picked, the next press on one began the browser's own drag
         // of the text, which took the pointer and the row drag with it.
@@ -12622,8 +12649,10 @@ export function App() {
     const ids = only !== undefined ? [only] : withoutNested(selectionSet);
     if (ids.length === 0 || !session) return;
     // A drag still going is let go of first: the layer it moves is about
-    // to be gone, and each move after threw "unknown node id".
-    cancelGesture();
+    // to be gone, and each move after threw "unknown node id". Not a path
+    // half drawn, which is its own and in no step yet: Cut took the picked
+    // layer and the path with it, and undo brought back only the one.
+    cancelGesture(penMidPath);
     // A layer live copies follow is asked about: gone, every copy of it
     // shows nothing, and nothing said so.
     const followed = session.copies_left_empty(new Float64Array(ids));
@@ -16238,7 +16267,7 @@ export function App() {
    * what there is of it; nothing where there is none. */
   const halfDrawn = useRef("");
   halfDrawn.current =
-    tool === "Pen" && penPoints.length >= 2 ? `path ${penPoints.length}` : inlineText !== null ? `text ${inlineText}` : "";
+    tool === "Pen" && penPoints.length >= 2 ? `path ${penPoints.length}` : inlineText !== null ? `text ${inlineText.id} ${inlineText.value}` : "";
 
   const openFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -17190,7 +17219,43 @@ export function App() {
   const placeImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (file) placeImageFile(file);
+    if (file) void whenStarted(file.name).then((ok) => ok && placeFileNow.current(file));
+  };
+  const placeFileNow = useRef(placeImageFile);
+  placeFileNow.current = placeImageFile;
+
+  /** The engine there and a document made, which on the first visit after
+   * an update is some while after the page looks ready: a picture placed
+   * before then went nowhere, unsaid. False, and said, if it never is. */
+  const starting = useRef<Promise<unknown>>(Promise.resolve());
+  const whenStarted = (what: string): Promise<boolean> => {
+    if (liveSession.current) return Promise.resolve(true);
+    // In the order they were asked for, each on the page the one before
+    // it left: a page asked for and then a picture is that page with it.
+    const before = starting.current;
+    const mine = started(what).then(async (ok) => {
+      await before;
+      await nextPaint();
+      return ok;
+    });
+    starting.current = mine.then(nextPaint).then(nextPaint);
+    return mine;
+  };
+  const started = async (what: string): Promise<boolean> => {
+    setImporting("Starting…");
+    try {
+      await initEngine();
+      const until = Date.now() + 15000;
+      while (!liveSession.current && Date.now() < until) await nextPaint();
+      await nextPaint();
+    } catch {
+      // Said on the page itself.
+      return false;
+    } finally {
+      setImporting(null);
+    }
+    if (!liveSession.current) alert(`${what} could not be taken: the editor did not finish starting.`);
+    return !!liveSession.current;
   };
 
   /** Files dropped on the canvas: images become layers, a .chitra opens.
@@ -18209,7 +18274,7 @@ export function App() {
             if (typingVerb("delete")) return;
             // As the key it shows: with a path half drawn, its last anchor
             // and never the picked layer.
-            if (tool === "Pen" && penPoints.length > 0) undo();
+            if (penMidPath) undo();
             else if (aboutRegion()) maskFromSelection(true);
             else deleteSelected();
           },
@@ -18594,6 +18659,7 @@ export function App() {
   markNeedsALayer(
     menus.flatMap((m) => m.entries),
     selectionSet.length === 0,
+    penMidPath,
   );
   {
     const noRegion = antRings.length === 0;
@@ -18639,7 +18705,7 @@ export function App() {
   {
     const first = (entries: MenuEntry[]) => {
       for (const e of entries) {
-        if (e.kind === "item" && writesTheFile(e.id)) {
+        if (e.kind === "item" && (writesTheFile(e.id) || remakesThePage(e.id))) {
           const was = e.run;
           e.run = () => {
             penFirst.current();
@@ -18678,6 +18744,14 @@ export function App() {
       if (isTextEntry(e.target) || e.target instanceof HTMLSelectElement || aWindowIsUp()) return;
       const row = chords.menuByChord[chordFromEvent(e)];
       if (!row) return;
+      // Not while a stroke is being laid down, as no command is; and a
+      // drag in hand is taken back first, since the row may well be about
+      // the layer it carries.
+      if (paintingRef.current || toolDragRef.current?.tool === "Brush") {
+        e.preventDefault();
+        return;
+      }
+      if (toolDragRef.current || handleDragRef.current) cancelGesture(true);
       for (const m of menusRef.current) {
         const entry = findEntry(m.entries, row);
         if (entry) {
@@ -18689,7 +18763,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [chords]);
+  }, [chords, cancelGesture]);
   const menuShape = menuSignature(menus);
   // If the system bar will not take the menu, the one in the window comes
   // back: an app with no menu at all is worse than an app with two.
@@ -18759,7 +18833,7 @@ export function App() {
           <p>{engineFailed}</p>
         </div>
       )}
-      {recoverable && (
+      {recoverable && !importing && (
         <div className="recover" role="status">
           <span>A draft from your last session is here.</span>
           <button
@@ -18774,6 +18848,13 @@ export function App() {
               // tab for the rest of the visit.
               if (restoring.current === draft) return;
               restoring.current = draft;
+              // Once the engine is there: on the first visit after an
+              // update the bar is up seconds before it, and the draft
+              // "could not be opened".
+              if (!(await whenStarted("The draft"))) {
+                restoring.current = null;
+                return;
+              }
               const still = stillAsAsked();
               // After a move of it out of this tab's slot already under way,
               // which says where it went: read before, it was restored and
@@ -18794,7 +18875,6 @@ export function App() {
                 restoring.current = null;
                 return;
               }
-              setRecoverable(null);
               // Said, as a big file's opening is, by the size of what
               // comes back with its pictures: twelve photographs held
               // the page ten seconds under a bar whose buttons did
@@ -18802,10 +18882,25 @@ export function App() {
               let size = draft.bytes.length;
               for (const b of parts?.values() ?? []) size += b.length;
               const name = draft.name ?? "the draft";
-              if (!(await saidOpening(name, size, () => openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map())))) {
+              const open = () => {
+                if (!openDocumentBytes(draft.bytes, draft.name ?? undefined, parts ?? new Map())) return false;
+                setRecoverable(null);
+                return true;
+              };
+              if (!(await saidOpening(name, size, open))) {
+                restoring.current = null;
+                // Kept: let go of, it stood in this tab's own slot, and the
+                // next edit wrote the page over it. It moves out of the way
+                // and is offered again on the next visit — or here, if
+                // there is no place for it.
+                try {
+                  await moveOfferedOut();
+                } catch {
+                  return;
+                }
                 // The rest are still offered: they waited until the next
                 // visit behind one that would not open.
-                offerNextDraft(draft.slot);
+                offerNextDraft(recoverableRef.current?.slot ?? draft.slot);
                 return;
               }
               // Back with the file it had, so Save writes there again;
@@ -19535,7 +19630,7 @@ export function App() {
                   deleted whole. */}
               <MenuItem
                 icon="trash"
-                onClick={() => (aboutRegion() ? maskFromSelection(true) : deleteSelected())}
+                onClick={() => (penMidPath ? undo() : aboutRegion() ? maskFromSelection(true) : deleteSelected())}
                 hint={onAMac() ? "⌫" : "Del"}
               >
                 Delete
@@ -19896,7 +19991,7 @@ export function App() {
           onCancel={() => setNewDocOpen(false)}
           onCreate={(w, h, useCmyk, dpi) => {
             setNewDocOpen(false);
-            newDocument(useCmyk, w, h, dpi, true);
+            void whenStarted("The new document").then((ok) => ok && newDocument(useCmyk, w, h, dpi, true));
           }}
         />
       )}
@@ -22465,13 +22560,17 @@ export function App() {
                   e.preventDefault();
                   // With a row in hand it is one or the other, as on the
                   // canvas: a finger held on, its row not carried anywhere
-                  // yet, is asking; and the other button pressed in the
-                  // middle of a drag takes the drag back. The menu opened
-                  // over a row that was still dropped behind it.
+                  // yet, is asking — until it carries the row after all,
+                  // which puts the menu away (a phone's own asks half a
+                  // second in, hardly after the row has lifted); and the
+                  // other button pressed in the middle of a drag takes the
+                  // drag back. The menu opened over a row that was still
+                  // dropped behind it.
                   const inHand = layerDragRef.current;
                   if (inHand) {
                     if (inHand.finger && inHand.active) return;
-                    inHand.letGo();
+                    if (inHand.finger && inHand.lifted) inHand.asked = true;
+                    else inHand.letGo();
                     // (A Mac's Ctrl-press is the left button's, and asks.)
                     if (inHand.active || (!inHand.finger && e.button === 2)) return;
                   }
@@ -26019,8 +26118,8 @@ function ScalePageDialog({
         )}
         <p className="modal-aside">
           Proportions are kept: a design stretched one way is not the
-          same design. A blur's radius and a stroke's width are the
-          layer's own and stay as they are.
+          same design. Blurs, strokes and effects are scaled with the
+          rest of it.
         </p>
         <div className="modal-actions">
           <button className="mask-button" onClick={onCancel}>

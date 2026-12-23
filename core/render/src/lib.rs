@@ -1746,7 +1746,12 @@ pub fn reach_past_page(doc: &Document) -> u32 {
 /// inside the page was given no room there, and the region's own edge
 /// was twirled in where the page beyond it should have been.
 pub fn reach_past_box(doc: &Document, area: [f32; 4]) -> u32 {
-    let read = read_for(doc, area);
+    reach_past_box_showing(doc, area, Showing::Everything)
+}
+
+/// [`reach_past_box`], where less than the page is shown.
+pub fn reach_past_box_showing(doc: &Document, area: [f32; 4], showing: Showing) -> u32 {
+    let read = read_for_showing(doc, area, showing);
     let past = (area[0] - read[0])
         .max(area[1] - read[1])
         .max(read[2] - area[2])
@@ -2097,7 +2102,22 @@ fn copy_works_in(doc: &Document, id: NodeId, reach: f32) -> Option<[f32; 4]> {
 /// none on the page itself, or where one of them has no box of its own.
 fn held_under(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
     let parent = doc.parent_of(id).filter(|p| *p != doc.root())?;
-    let mut all: Option<[f32; 4]> = None;
+    // A frame drawn where it stands has the page under what it holds, and
+    // one with a ground has that: read only as far as its layers went, a
+    // twirl in a frame at the page's corner brought nothing from past them.
+    if frame_in_place(doc, parent, ancestor_space(doc, parent)).unwrap_or(true) {
+        return None;
+    }
+    let mut all: Option<[f32; 4]> = match doc.node(parent).ok().map(|n| &n.kind) {
+        Some(NodeKind::Artboard {
+            background: Some(_),
+            ..
+        }) => match node_bounds(doc, parent).ok()? {
+            Bounds::Rect(x0, y0, x1, y1) => Some([x0, y0, x1, y1]),
+            _ => return None,
+        },
+        _ => None,
+    };
     for &under in doc.children_of(parent).ok()? {
         if under == id {
             break;
@@ -2112,6 +2132,22 @@ fn held_under(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
         }
     }
     all
+}
+
+/// Whether `id` is the layer shown alone, or one that holds it.
+fn held_open(doc: &Document, id: NodeId, showing: Showing) -> bool {
+    let Showing::Alone(shown) = showing else {
+        return false;
+    };
+    let mut at = Some(shown);
+    for _ in 0..=chitrakar_doc::MAX_DEPTH {
+        match at {
+            Some(n) if n == id => return true,
+            Some(n) => at = doc.parent_of(n),
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Every such layer that `showing` draws, the bottom one first.
@@ -2131,9 +2167,10 @@ fn readers(doc: &Document, showing: Showing) -> Vec<Reader<'_>> {
             // One not drawn reads nothing: a twirl hidden by its eye left
             // the window drawn small for all it would have read. (What a
             // copy draws of a hidden layer is the copy's. And a layer
-            // shown alone is drawn whatever its eye says.)
+            // shown alone is drawn whatever its eye says, and the eyes of
+            // the groups it is in.)
             let hidden = !node.visible || node.opacity <= 0.0;
-            if hidden && showing != Showing::Alone(id) {
+            if hidden && !held_open(doc, id, showing) {
                 continue;
             }
             if showing == Showing::Untouched && matches!(node.kind, NodeKind::Filter(_)) {
@@ -2325,9 +2362,9 @@ pub fn read_for_showing(doc: &Document, area: [f32; 4], showing: Showing) -> [f3
 
 /// The box, in document units, a change inside `area` shows in: what the
 /// filters and clones over it make of it, and those over them.
-pub fn touched_by(doc: &Document, area: [f32; 4]) -> [f32; 4] {
+pub fn touched_by(doc: &Document, area: [f32; 4], showing: Showing) -> [f32; 4] {
     let mut all = area;
-    for reader in &readers(doc, Showing::Everything) {
+    for reader in &readers(doc, showing) {
         match reader {
             // Carried on as far as the shadow or the glow of a group round
             // it goes: what a masked blur made of a shape moved in a
@@ -7946,6 +7983,101 @@ pub fn shape_rings_at(shape: &VectorShape, scale: f32) -> Vec<Vec<[f32; 2]>> {
                 .filter(|r| r.len() >= 3)
                 .collect()
         }
+    }
+}
+
+/// The curves `shape_rings_at` flattens this shape's outline from, each
+/// with the points it gives for it: what an outline cut from it is said
+/// again in (`fit::along_known`). None for one all of straight sides.
+pub fn shape_curves_at(shape: &VectorShape, scale: f32) -> Vec<fit::Known> {
+    if let Some(path) = shape.as_path() {
+        return shape_curves_at(&path, scale);
+    }
+    match shape {
+        VectorShape::Ellipse { .. } | VectorShape::Rect { .. } => {
+            // Four quarters, each an even turn: of an ellipse end to end,
+            // of a rounded rect with its sides between them.
+            let Some(ring) = shape_rings_at(shape, scale).into_iter().next() else {
+                return Vec::new();
+            };
+            let n = ring.len();
+            let (each, round) = match shape {
+                VectorShape::Ellipse { .. } => (n / 4, true),
+                _ if n > 4 => (n / 4 - 1, false),
+                _ => return Vec::new(),
+            };
+            // How long the handles of a quarter of a circle are.
+            const K: f32 = 0.552_284_8;
+            (0..4)
+                .map(|q| {
+                    // (A rounded rect's ring starts where its first corner
+                    // ends.)
+                    let from = if round {
+                        q * each
+                    } else {
+                        (q * (each + 1) + n - each) % n
+                    };
+                    let points: Vec<[f32; 2]> = (0..=each).map(|i| ring[(from + i) % n]).collect();
+                    let (a, b) = (points[0], points[each]);
+                    // Where the two ends' sides meet: across from one and
+                    // down from the other, on the side the arc bulges.
+                    let mid = points[each / 2];
+                    let far = |c: [f32; 2]| (c[0] - mid[0]).hypot(c[1] - mid[1]);
+                    let (c, d) = ([a[0], b[1]], [b[0], a[1]]);
+                    let c = if far(c) < far(d) { c } else { d };
+                    let to = |p: [f32; 2]| [p[0] + (c[0] - p[0]) * K, p[1] + (c[1] - p[1]) * K];
+                    fit::Known {
+                        curve: [a, to(a), to(b), b],
+                        points,
+                    }
+                })
+                .collect()
+        }
+        VectorShape::Path {
+            points,
+            closed,
+            smooth,
+            handles,
+            ..
+        } => {
+            let n = points.len();
+            let curved =
+                handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
+            if n < 2 || !(curved || *smooth && n >= 3) {
+                return Vec::new();
+            }
+            let made;
+            let handles = if curved {
+                handles
+            } else {
+                made = smooth_handles(points, *closed);
+                &made
+            };
+            path_steps(points, handles, *closed, curved)
+                .iter()
+                .enumerate()
+                .map(|(i, &steps)| {
+                    let j = (i + 1) % n;
+                    let (a, b) = (points[i], points[j]);
+                    let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
+                    let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
+                    fit::Known {
+                        curve: [a, c1, c2, b],
+                        points: (0..=steps)
+                            .map(|s| {
+                                let t = s as f32 / steps as f32;
+                                let u = 1.0 - t;
+                                let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                                [0, 1].map(|k| {
+                                    w[0] * a[k] + w[1] * c1[k] + w[2] * c2[k] + w[3] * b[k]
+                                })
+                            })
+                            .collect(),
+                    }
+                })
+                .collect()
+        }
+        VectorShape::Polygon { .. } => Vec::new(),
     }
 }
 

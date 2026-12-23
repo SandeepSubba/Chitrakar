@@ -103,7 +103,9 @@ if (typeof document !== "undefined") {
     "keydown",
     (e) => {
       if (!numberBox(e.target)) return;
-      if (e.key === "Enter") settle(e.target);
+      // And by Escape in a window that has taken each number as it was
+      // typed: 1,500 let go of so was kept as 2.
+      if (e.key === "Enter" || (e.key === "Escape" && e.target.closest(".modal"))) settle(e.target);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") wholly.add(e.target);
       // Moving the caret lets go of the whole — with Ctrl or ⌘ held too
       // (Ctrl+End, ⌘→) — but a modifier alone, or Ctrl+C after Ctrl+A,

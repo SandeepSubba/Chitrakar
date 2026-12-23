@@ -122,6 +122,222 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
     (anchors, handles)
 }
 
+/// A curve an outline was drawn with, and the points it was flattened to,
+/// evenly along it.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub curve: [P; 4],
+    pub points: Vec<P>,
+}
+
+/// How near a point of an answer is to the outline it was cut from: past
+/// the nudge a combine gives, and the weld.
+const ON_IT: f32 = 6e-3;
+
+/// A closed outline cut from outlines whose curves are known, said in those
+/// curves: what is whole of one is that one, what was cut is the part of it
+/// left, and what lies on none is straight, or fitted where it is many
+/// short steps. Fitted anew each time, every combine moved the whole shape
+/// a little, a quarter of a pixel here and there and more with the next.
+/// `None` where it cannot be said so.
+pub fn along_known(ring: &[P], known: &[Known], tolerance: f32) -> Option<Fitted> {
+    if known.is_empty() || ring.len() < 3 {
+        return None;
+    }
+    let mut pts: Vec<P> = Vec::with_capacity(ring.len());
+    for &p in ring {
+        if pts.last().is_none_or(|q| dist(*q, p) > ON_IT) {
+            pts.push(p);
+        }
+    }
+    while pts.len() > 1 && dist(pts[0], pts[pts.len() - 1]) <= ON_IT {
+        pts.pop();
+    }
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+    // Every step of every curve, by the squares of a grid its box is in.
+    let steps = || {
+        known
+            .iter()
+            .enumerate()
+            .flat_map(|(c, k)| (1..k.points.len()).map(move |i| (c, i - 1)))
+    };
+    let longest = steps()
+        .map(|(c, i)| dist(known[c].points[i], known[c].points[i + 1]))
+        .fold(0.5f32, f32::max);
+    if !longest.is_finite() {
+        return None;
+    }
+    let cell = |v: f32| (v / longest).floor() as i64;
+    let mut at: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = Default::default();
+    for (c, i) in steps() {
+        let (a, b) = (known[c].points[i], known[c].points[i + 1]);
+        for y in cell(a[1].min(b[1]) - ON_IT)..=cell(a[1].max(b[1]) + ON_IT) {
+            for x in cell(a[0].min(b[0]) - ON_IT)..=cell(a[0].max(b[0]) + ON_IT) {
+                at.entry((x, y)).or_default().push((c, i));
+            }
+        }
+    }
+    // Which curve each edge of the ring lies along, and from where on it to
+    // where: a step of one, or a part of a step.
+    type On = (usize, f32, f32);
+    let on = |p: P, q: P, before: Option<On>| -> Option<On> {
+        let mid = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+        let mut best: Option<(bool, f32, On)> = None;
+        for &(c, i) in at.get(&(cell(mid[0]), cell(mid[1])))? {
+            let (a, b) = (known[c].points[i], known[c].points[i + 1]);
+            let (ab, len) = (sub(b, a), dist(a, b));
+            if len <= 1e-6 {
+                continue;
+            }
+            let along = |v: P| dot(sub(v, a), ab) / (len * len);
+            let off = segment_distance(p, a, b).max(segment_distance(q, a, b));
+            if off > ON_IT {
+                continue;
+            }
+            let of = (known[c].points.len() - 1) as f32;
+            let t = |v: P| (i as f32 + along(v).clamp(0.0, 1.0)) / of;
+            let here = (c, t(p), t(q));
+            // Going on along the one it was on, before a nearer other.
+            let on_from =
+                before.is_some_and(|(b, _, to)| b == c && (to - here.1).abs() * of < 0.05);
+            if best.is_none_or(|(f, o, _)| (on_from, -off) > (f, -o)) {
+                best = Some((on_from, off, here));
+            }
+        }
+        best.map(|(_, _, here)| here)
+    };
+    let mut edges: Vec<Option<On>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let before = edges.last().copied().flatten();
+        edges.push(on(pts[i], pts[(i + 1) % n], before));
+    }
+    // One stretch as long as it stays on one curve, going one way.
+    let goes_on = |a: Option<On>, b: Option<On>| match (a, b) {
+        (None, None) => true,
+        (Some((c, f, t)), Some((d, g, u))) => {
+            let of = (known[c].points.len() - 1) as f32;
+            c == d && (t - g).abs() * of < 0.05 && (t >= f) == (u >= g)
+        }
+        _ => false,
+    };
+    let start = (0..n).find(|&i| !goes_on(edges[(i + n - 1) % n], edges[i]))?;
+    let mut segments: Vec<[P; 4]> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let from = (start + i) % n;
+        let mut m = 1;
+        while i + m < n && goes_on(edges[(start + i + m - 1) % n], edges[(start + i + m) % n]) {
+            m += 1;
+        }
+        let run: Vec<P> = (0..=m).map(|k| pts[(from + k) % n]).collect();
+        i += m;
+        let (a, b) = (run[0], run[m]);
+        let Some((c, t0, _)) = edges[from] else {
+            // Straight steps nobody drew a curve through: as they are, or
+            // fitted where there are many.
+            if m > 8 {
+                let (anchors, handles) = fit_curves(&run, false, tolerance);
+                let h = |k: usize| handles.get(k).copied().unwrap_or([0.0; 4]);
+                for k in 1..anchors.len() {
+                    let (p, q) = (anchors[k - 1], anchors[k]);
+                    let (hp, hq) = (h(k - 1), h(k));
+                    segments.push([p, add(p, [hp[2], hp[3]]), add(q, [hq[0], hq[1]]), q]);
+                }
+            } else {
+                segments.extend(run.windows(2).map(|w| [w[0], w[0], w[1], w[1]]));
+            }
+            continue;
+        };
+        let t1 = edges[(from + m - 1) % n].map_or(t0, |e| e.2);
+        // Where on the curve itself the two ends are: an arc is walked in
+        // even turns, which are not even steps along its curve, and taken
+        // for them the part left of one set out a little askew.
+        let t0 = nearest_on(&known[c].curve, a, t0);
+        let t1 = nearest_on(&known[c].curve, b, t1);
+        let bez = part(&known[c].curve, t0, t1);
+        let straight = segment_distance(bez[1], bez[0], bez[3])
+            .max(segment_distance(bez[2], bez[0], bez[3]))
+            <= ON_IT;
+        // Between the ring's own points, which its neighbours share.
+        let bez = if straight {
+            [a, a, b, b]
+        } else {
+            [
+                a,
+                add(bez[1], sub(a, bez[0])),
+                add(bez[2], sub(b, bez[3])),
+                b,
+            ]
+        };
+        // And no further from it than the steps are from the curve, which a
+        // big arc's are by the most of a fit's tolerance already.
+        let strays = (1..8).any(|k| {
+            let p = at_t(&bez, k as f32 / 8.0);
+            run.windows(2)
+                .map(|w| segment_distance(p, w[0], w[1]))
+                .fold(f32::MAX, f32::min)
+                > tolerance * 2.0
+        });
+        if strays {
+            return None;
+        }
+        segments.push(bez);
+    }
+    if segments.len() < 2 {
+        return None;
+    }
+    let count = segments.len();
+    let anchors: Vec<P> = segments.iter().map(|s| s[0]).collect();
+    let mut handles = vec![[0.0f32; 4]; count];
+    for (i, s) in segments.iter().enumerate() {
+        let out = sub(s[1], s[0]);
+        let into = sub(s[2], s[3]);
+        let j = (i + 1) % count;
+        handles[i][2..].copy_from_slice(&out);
+        handles[j][..2].copy_from_slice(&into);
+    }
+    if handles.iter().all(|h| h.iter().all(|v| v.abs() <= 1e-6)) {
+        handles.clear();
+    }
+    Some((anchors, handles))
+}
+
+/// Anchors, and the handles of each.
+pub type Fitted = (Vec<P>, Vec<[f32; 4]>);
+
+/// The place on a curve nearest `p`, from a place near it.
+fn nearest_on(b: &[P; 4], p: P, from: f32) -> f32 {
+    if from <= 0.0 || from >= 1.0 {
+        return from;
+    }
+    let mut t = from;
+    for _ in 0..4 {
+        let d = first_derivative(b, t);
+        let speed = dot(d, d);
+        if speed <= 1e-6 {
+            return from;
+        }
+        t -= dot(sub(at_t(b, t), p), d) / speed;
+    }
+    // Near where it was looked for, or it is another place.
+    if (t - from).abs() <= 0.05 {
+        t.clamp(0.0, 1.0)
+    } else {
+        from
+    }
+}
+
+/// The part of a curve from `t0` to `t1`, either way round.
+fn part(b: &[P; 4], t0: f32, t1: f32) -> [P; 4] {
+    let d = |t: f32| first_derivative(b, t);
+    let k = (t1 - t0) / 3.0;
+    let (p, q) = (at_t(b, t0), at_t(b, t1));
+    [p, add(p, scale(d(t0), k)), sub(q, scale(d(t1), k)), q]
+}
+
 /// Fit one stretch, whose end tangents point into it, as few cubics as
 /// stay within `tolerance` of every point.
 fn fit_stretch(pts: &[P], own: &[bool], t0: P, t1: P, tolerance: f32, out: &mut Vec<[P; 4]>) {

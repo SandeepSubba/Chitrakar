@@ -147,7 +147,16 @@ fn share_an_edge(a: &[Ring], b: &[Ring]) -> bool {
             .filter(|(p, q)| p != q)
             .collect()
     };
+    // Only what lies where the other does.
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in b.iter().flatten() {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k] - 0.01);
+            hi[k] = hi[k].max(p[k] + 0.01);
+        }
+    }
     let mut ours = edges(a);
+    ours.retain(|(p, q)| (0..2).all(|k| p[k].min(q[k]) <= hi[k] && p[k].max(q[k]) >= lo[k]));
     let least = |e: &(Point, Point)| e.0[0].min(e.1[0]);
     let most = |e: &(Point, Point)| e.0[0].max(e.1[0]);
     ours.sort_by(|p, q| least(p).total_cmp(&least(q)));
@@ -342,6 +351,31 @@ pub fn combine_or_nudge_traced(
             _ => Vec::new(),
         });
     }
+    // Outlines kept whole of an exclusion can run along one another — two
+    // boxes level with each other — and an edge drawn twice in the one
+    // shape is told apart by no nudge of the other: it is said first as
+    // what it covers.
+    let apart = |rings: &[Ring]| -> Option<Vec<Ring>> {
+        (1..rings.len())
+            .any(|i| share_an_edge(&rings[..i], &rings[i..=i]))
+            .then(|| told_apart(rings))
+            .filter(|out| out.as_slice() != rings)
+    };
+    if op != BoolOp::Exclude {
+        let (one, other) = (if a_traced { None } else { apart(a) }, apart(b));
+        if one.is_some() || other.is_some() {
+            let traced = a_traced || one.is_some();
+            let (a, b) = (one.as_deref().unwrap_or(a), other.as_deref().unwrap_or(b));
+            return combine_nudged(a, b, op, traced);
+        }
+    }
+    combine_nudged(a, b, op, a_traced)
+}
+
+/// [`combine_or_nudge_traced`] of outlines as they are, which
+/// [`told_apart`] asks: asked for their own shared edges as well, it would
+/// be asking itself.
+fn combine_nudged(a: &[Ring], b: &[Ring], op: BoolOp, a_traced: bool) -> Option<Vec<Ring>> {
     // Far from the origin a coordinate is no finer than a weld, and the
     // one crossing worked out from each of its two edges came out two
     // points: a star past 8,192 could not be combined with anything. So
@@ -374,7 +408,7 @@ pub fn combine_or_nudge_traced(
                 .collect()
         };
         if mid.iter().all(|m| m.is_finite()) && mid.iter().any(|m| m.abs() > 1024.0) {
-            return combine_or_nudge_traced(&by(a, -1.0), &by(b, -1.0), op, a_traced)
+            return combine_nudged(&by(a, -1.0), &by(b, -1.0), op, a_traced)
                 .map(|rings| by(&rings, 1.0));
         }
     }
@@ -1590,7 +1624,12 @@ pub fn told_apart(rings: &[Ring]) -> Vec<Ring> {
                 .any(|j| crossing(r[i], r[(i + 1) % r.len()], q[j], q[(j + 1) % q.len()]).is_some())
         })
     };
-    if edges > 2000 || !(1..rings.len()).any(|i| rings[..i].iter().any(|r| cross(r, &rings[i]))) {
+    // Running along one another is no crossing, and is as little an answer:
+    // two boxes level with each other.
+    let meets = |i: usize| {
+        rings[..i].iter().any(|r| cross(r, &rings[i])) || share_an_edge(&rings[..i], &rings[i..=i])
+    };
+    if edges > 2000 || !(1..rings.len()).any(meets) {
         return rings.to_vec();
     }
     let mut out: Vec<Ring> = Vec::new();
@@ -1602,12 +1641,12 @@ pub fn told_apart(rings: &[Ring]) -> Vec<Ring> {
         }
         // Either and not both.
         let apart = (|| {
-            let either = combine_or_nudge(&out, one, BoolOp::Union)?;
-            let both = combine_or_nudge(&out, one, BoolOp::Intersect)?;
+            let either = combine_nudged(&out, one, BoolOp::Union, false)?;
+            let both = combine_nudged(&out, one, BoolOp::Intersect, false)?;
             if both.is_empty() {
                 return Some(either);
             }
-            combine_or_nudge(&either, &both, BoolOp::Subtract)
+            combine_nudged(&either, &both, BoolOp::Subtract, false)
         })();
         match apart {
             Some(apart) => out = apart,

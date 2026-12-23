@@ -1654,7 +1654,7 @@ impl Session {
             if self.reaches {
                 if let Bounds::Rect(x0, y0, x1, y1) = bounds {
                     let [x0, y0, x1, y1] =
-                        chitrakar_render::touched_by(&self.doc, [x0, y0, x1, y1]);
+                        chitrakar_render::touched_by(&self.doc, [x0, y0, x1, y1], self.showing);
                     bounds = Bounds::Rect(x0, y0, x1, y1);
                 }
             }
@@ -4291,6 +4291,18 @@ impl Session {
                 "combined layers must share a parent".into(),
             ));
         }
+        // What is hidden is left as it is, as Merge leaves it: taken in, a
+        // shape nobody saw was added to the picture, and one at the bottom
+        // gave the result its eye, and everything vanished.
+        let ordered: Vec<NodeId> = ordered
+            .into_iter()
+            .filter(|id| self.doc.node(*id).is_ok_and(|n| n.visible))
+            .collect();
+        if ordered.len() < 2 {
+            return Err(EngineError::BadCommand(
+                "combining needs at least two shapes that are showing".into(),
+            ));
+        }
         // Every operand's outline, carried into the space they all share —
         // at about the size it is seen. What counts as the same point there
         // is written for pixels: in a group twenty times its own size, a
@@ -4305,6 +4317,24 @@ impl Session {
         );
         // The hard mask the bottom shape keeps, and whether it is inside out.
         let mut kept_on: Option<(Rings, bool)> = None;
+        // The curves the outlines are drawn with, where they are combined.
+        let mut known: Vec<chitrakar_render::fit::Known> = Vec::new();
+        let mut know = |shape: &VectorShape, t: Transform, seen: f32| {
+            let to = |p: [f32; 2]| {
+                [
+                    (t.a * p[0] + t.c * p[1] + t.e) * k,
+                    (t.b * p[0] + t.d * p[1] + t.f) * k,
+                ]
+            };
+            known.extend(
+                chitrakar_render::shape_curves_at(shape, seen)
+                    .into_iter()
+                    .map(|c| chitrakar_render::fit::Known {
+                        curve: c.curve.map(to),
+                        points: c.points.into_iter().map(to).collect(),
+                    }),
+            );
+        };
         let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
         for id in &ordered {
             let node = self.doc.node(*id)?;
@@ -4344,12 +4374,16 @@ impl Session {
             // that shape is left: cut into or kept inside the others, what is left shows
             // through the same mask as before.
             let bottom_stays = *id == ordered[0] && part_of_the_bottom;
+            know(shape, t, seen);
             let masked = match &node.mask {
                 None => None,
                 Some(mask) => match &mask.kind {
                     chitrakar_doc::MaskKind::Vector { shape, transform } if mask.feather <= 0.0 => {
                         let m = *transform;
                         let parent = chitrakar_render::ancestor_space(&self.doc, *id);
+                        if !bottom_stays {
+                            know(shape, m, parent.compose(m).max_scale());
+                        }
                         let shown: Rings =
                             chitrakar_render::shape_rings_at(shape, parent.compose(m).max_scale())
                                 .into_iter()
@@ -4556,8 +4590,19 @@ impl Session {
                 .into(),
             ));
         }
+        // Said in the curves it was cut from, while it lies on them: a
+        // quarter of a pixel on the page at most from the steps it is in.
+        let page = chitrakar_render::ancestor_space(&self.doc, ordered[0]).max_scale();
+        let mut curved = match acc.as_slice() {
+            [one] => chitrakar_render::fit::along_known(one, &known, 0.25 * k / page.max(1e-6)),
+            _ => None,
+        };
         for p in acc.iter_mut().flatten() {
             *p = [p[0] / k, p[1] / k];
+        }
+        if let Some((anchors, handles)) = &mut curved {
+            anchors.iter_mut().flatten().for_each(|v| *v /= k);
+            handles.iter_mut().flatten().for_each(|v| *v /= k);
         }
         // Written in the bottom shape's own space, which the result keeps:
         // its stroke's width and its gradient are measured there, so a
@@ -4578,6 +4623,20 @@ impl Session {
             for p in acc.iter_mut().flatten() {
                 let (x, y) = (p[0] - bottom.e, p[1] - bottom.f);
                 *p = [a * x + c * y, b * x + d * y];
+            }
+            if let Some((anchors, handles)) = &mut curved {
+                for p in anchors {
+                    let (x, y) = (p[0] - bottom.e, p[1] - bottom.f);
+                    *p = [a * x + c * y, b * x + d * y];
+                }
+                for h in handles {
+                    *h = [
+                        a * h[0] + c * h[1],
+                        b * h[0] + d * h[1],
+                        a * h[2] + c * h[3],
+                        b * h[2] + d * h[3],
+                    ];
+                }
             }
         }
         // Anchors are stored relative to the node's own origin, like every
@@ -4666,7 +4725,12 @@ impl Session {
             }
         };
         let subpaths: Vec<Vec<[f32; 2]>> = subpaths.iter().map(|r| straight(r)).collect();
-        let (points, handles) = if subpaths.is_empty() && points.len() > 8 {
+        let (points, handles) = if let Some((mut anchors, handles)) = curved {
+            for p in &mut anchors {
+                *p = [p[0] - x0, p[1] - y0];
+            }
+            (anchors, handles)
+        } else if subpaths.is_empty() && points.len() > 8 {
             // And no finer than the outline it was worked from, which is
             // flattened in steps that grow with its size: held to a quarter
             // of a pixel alone, a 600-pixel ellipse could not be fitted at
@@ -14753,7 +14817,9 @@ impl Session {
                         (clip.x1 as f32 - view.e) / scale,
                         (clip.y1 as f32 - view.f) / scale,
                     ];
-                    (chitrakar_render::reach_past_box(&self.doc, on) as f32 * scale).ceil() as u32
+                    let past =
+                        chitrakar_render::reach_past_box_showing(&self.doc, on, self.showing);
+                    (past as f32 * scale).ceil() as u32
                 } else {
                     0
                 };
@@ -34138,6 +34204,303 @@ mod tests {
             chitrakar_render::occupied_bounds_in_parent_space(s.document(), group).unwrap(),
             Bounds::Rect(0.0, 0.0, 100.0, 90.0)
         );
+    }
+
+    /// What an exclusion left can be combined again where the two shapes
+    /// ran along one another: two boxes level with each other were
+    /// refused as edges that overlapped exactly, whatever met them.
+    #[test]
+    fn what_an_exclusion_left_is_combined_again() {
+        let at = |s: &mut Session, id: NodeId, x: f32, y: f32| {
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, y),
+            })
+            .unwrap();
+        };
+        // The boxes are 80 across and 60 down, 50 of it shared: 3,600 left.
+        for (op, left) in [
+            ("subtract", 3200.0),
+            ("union", 3600.0),
+            ("intersect", 400.0),
+        ] {
+            for under in [false, true] {
+                // (Under it, all of the small box would be taken away.)
+                if under && op == "subtract" {
+                    continue;
+                }
+                let mut s = Session::new(300, 200, ColorMode::Rgb);
+                let c = under.then(|| add_rect(&mut s, "c", 10.0, 40.0));
+                let a = add_rect(&mut s, "a", 80.0, 60.0);
+                let b = add_rect(&mut s, "b", 80.0, 60.0);
+                at(&mut s, a, 100.0, 50.0);
+                at(&mut s, b, 130.0, 50.0);
+                let both = s.boolean_nodes(&[a, b], "exclude").unwrap();
+                assert!((covered(&s) - 3600.0 - f32::from(u8::from(under)) * 400.0).abs() < 1.0);
+                let c = c.unwrap_or_else(|| add_rect(&mut s, "c", 10.0, 40.0));
+                at(&mut s, c, 110.0, 60.0);
+                s.boolean_nodes(&[both, c], op).unwrap();
+                assert!((covered(&s) - left).abs() < 12.0, "{op}: {}", covered(&s));
+            }
+        }
+    }
+
+    /// Combining a curved shape leaves the rest of its outline as it was,
+    /// however often: fitted anew each time, a circle bitten sixteen times
+    /// was half a pixel off on the side nothing had touched.
+    #[test]
+    fn a_combine_keeps_the_curves_it_did_not_cut() {
+        for (r, op) in [(60.0f32, "subtract"), (100.0, "union"), (300.0, "subtract")] {
+            let mut s = Session::new(800, 800, ColorMode::Rgb);
+            let root = s.document().root();
+            let mut circle = filled_rect("circle", 1.0, 1.0);
+            if let NodeKind::Vector { shape, .. } = &mut circle.kind {
+                *shape = VectorShape::Ellipse { rx: r, ry: r };
+            }
+            circle.transform = Transform::translation(400.0 - r, 400.0 - r);
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: circle,
+            })
+            .unwrap();
+            let mut id = s.document().children_of(root).unwrap()[0];
+            for k in 0..16 {
+                let (sin, cos) = ((k as f32 / 16.0 - 0.5) * 2.4).sin_cos();
+                let bite = add_rect(&mut s, "bite", r * 0.05, r * 0.05);
+                s.apply(Command::SetTransform {
+                    id: bite,
+                    transform: Transform::translation(
+                        400.0 + cos * r - r * 0.025,
+                        400.0 + sin * r - r * 0.025,
+                    ),
+                })
+                .unwrap();
+                id = s.boolean_nodes(&[id, bite], op).unwrap();
+            }
+            let node = s.document().node(id).unwrap();
+            let NodeKind::Vector { shape, .. } = &node.kind else {
+                panic!("a shape")
+            };
+            let t = node.transform;
+            let mut off = 0.0f32;
+            let mut seen = 0;
+            for c in chitrakar_render::shape_curves_at(shape, 1.0) {
+                for p in c.points {
+                    let (x, y) = (
+                        t.a * p[0] + t.c * p[1] + t.e - 400.0,
+                        t.b * p[0] + t.d * p[1] + t.f - 400.0,
+                    );
+                    if x < -10.0 {
+                        off = off.max((x.hypot(y) - r).abs());
+                        seen += 1;
+                    }
+                }
+            }
+            assert!(seen > 20 && off < 0.12, "{r} {op}: {off} over {seen}");
+        }
+    }
+
+    /// Straight sides stay straight, and rounded corners round, beside
+    /// what was cut.
+    #[test]
+    fn a_combine_keeps_a_cards_sides_straight() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut card = filled_rect("card", 200.0, 120.0);
+        if let NodeKind::Vector { shape, .. } = &mut card.kind {
+            *shape = VectorShape::Rect {
+                width: 200.0,
+                height: 120.0,
+                radius: 20.0,
+            };
+        }
+        card.transform = Transform::translation(100.0, 100.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: card,
+        })
+        .unwrap();
+        let mut id = s.document().children_of(root).unwrap()[0];
+        let before = s.render().unwrap();
+        for k in 0..5 {
+            let notch = add_rect(&mut s, "notch", 10.0, 10.0);
+            s.apply(Command::SetTransform {
+                id: notch,
+                transform: Transform::translation(130.0 + 30.0 * k as f32, 212.0),
+            })
+            .unwrap();
+            id = s.boolean_nodes(&[id, notch], "subtract").unwrap();
+        }
+        let after = s.render().unwrap();
+        for y in 0..210 {
+            for x in 0..400 {
+                let (p, q) = (before.get(x, y).a, after.get(x, y).a);
+                assert!((p - q).abs() < 0.12, "({x}, {y}): {p} then {q}");
+            }
+        }
+    }
+
+    /// A hidden shape among those picked is left out of a combine, as it
+    /// is out of a merge: united, a shape nobody saw was added to the
+    /// picture, and one at the bottom hid the whole answer.
+    #[test]
+    fn a_combine_leaves_out_what_is_hidden() {
+        let mut s = Session::new(400, 100, ColorMode::Rgb);
+        let ids = [0.0, 100.0, 200.0].map(|x| {
+            let id = add_rect(&mut s, "box", 50.0, 50.0);
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 0.0),
+            })
+            .unwrap();
+            id
+        });
+        s.apply(Command::SetVisible {
+            id: ids[0],
+            visible: false,
+        })
+        .unwrap();
+        let one = s.boolean_nodes(&ids, "union").unwrap();
+        assert!((covered(&s) - 5000.0).abs() < 1.0);
+        let hidden = s.document().node(ids[0]).unwrap();
+        assert!(!hidden.visible, "and it is still there, hidden");
+        let refused = s.boolean_nodes(&[ids[0], one], "union").unwrap_err();
+        assert!(refused.to_string().contains("showing"), "{refused}");
+    }
+
+    /// A twirl in a frame the page's size brings the frame's ground and
+    /// the page under it into a window, not only the frame's layers.
+    #[test]
+    fn a_twirl_in_a_frame_reads_the_page_under_it() {
+        use chitrakar_doc::Filter;
+        for ground in [
+            None,
+            Some(chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 1.0,
+                b: 0.8,
+                a: 1.0,
+            }),
+        ] {
+            let mut s = Session::new(400, 300, ColorMode::Rgb);
+            let root = s.document().root();
+            for i in 0..8 {
+                let bar = add_rect(&mut s, "bar", 24.0, 300.0);
+                s.apply(Command::SetTransform {
+                    id: bar,
+                    transform: Transform::translation(50.0 * i as f32, 0.0),
+                })
+                .unwrap();
+            }
+            s.apply(Command::AddNode {
+                parent: root,
+                index: 8,
+                node: Box::new(Node::artboard("Frame", 400.0, 300.0, ground.clone())),
+            })
+            .unwrap();
+            let frame = s.document().children_of(root).unwrap()[8];
+            let mut small = filled_rect("small", 60.0, 60.0);
+            small.transform = Transform::translation(180.0, 60.0);
+            for (index, node) in [
+                small,
+                Box::new(Node::filter(
+                    "twirl",
+                    Filter::Twirl {
+                        degrees: 180.0,
+                        radius: 1.0,
+                        center: [0.5, 0.5],
+                    },
+                )),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                s.apply(Command::AddNode {
+                    parent: frame,
+                    index,
+                    node,
+                })
+                .unwrap();
+            }
+            s.set_viewport(2.0, 0.0, 0.0, 800, 600);
+            let whole = s.render_cached().unwrap().0.clone();
+            s.set_viewport(2.0, -500.0, -200.0, 200, 200);
+            let window = s.render_cached().unwrap().0;
+            let mut worst = 0.0f32;
+            for y in 0..200 {
+                for x in 0..200 {
+                    let (p, q) = (window.get(x, y), whole.get(x + 500, y + 200));
+                    worst = worst.max((p.a - q.a).abs()).max((p.r - q.r).abs());
+                }
+            }
+            assert!(worst < 0.02, "{ground:?}: {worst}");
+        }
+    }
+
+    /// A group shown alone inside one whose eye is off is drawn with what
+    /// its filters read, and a change in it is marked as far as they go.
+    #[test]
+    fn a_group_alone_in_a_hidden_one_is_drawn_whole() {
+        use chitrakar_doc::Filter;
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let mut at = s.document().root();
+        for name in ["outer", "inner"] {
+            s.apply(Command::AddNode {
+                parent: at,
+                index: 0,
+                node: Box::new(Node::group(name)),
+            })
+            .unwrap();
+            at = s.document().children_of(at).unwrap()[0];
+        }
+        for i in 0..5 {
+            let mut bar = filled_rect("bar", 40.0, 40.0);
+            bar.transform = Transform::translation(60.0 * i as f32 + 40.0, 40.0 * i as f32 + 40.0);
+            s.apply(Command::AddNode {
+                parent: at,
+                index: i,
+                node: bar,
+            })
+            .unwrap();
+        }
+        s.apply(Command::AddNode {
+            parent: at,
+            index: 5,
+            node: Box::new(Node::filter("blur", Filter::GaussianBlur { sigma: 20.0 })),
+        })
+        .unwrap();
+        let outer = s.document().parent_of(at).unwrap();
+        s.apply(Command::SetVisible {
+            id: outer,
+            visible: false,
+        })
+        .unwrap();
+        s.set_solo(Some(at));
+        s.set_viewport(1.0, 0.0, 0.0, 400, 300);
+        let whole = s.render_cached().unwrap().0.clone();
+        s.set_viewport(1.0, -180.0, -100.0, 60, 60);
+        let window = s.render_cached().unwrap().0.clone();
+        for y in 0..60 {
+            for x in 0..60 {
+                let (p, q) = (window.get(x, y).a, whole.get(x + 180, y + 100).a);
+                assert!((p - q).abs() < 0.01, "({x}, {y}): {p} against {q}");
+            }
+        }
+        let bar = s.document().children_of(at).unwrap()[3];
+        s.apply(Command::SetTransform {
+            id: bar,
+            transform: Transform::translation(300.0, 200.0),
+        })
+        .unwrap();
+        let moved = s.render_cached().unwrap().0.clone();
+        s.set_solo(None);
+        s.set_solo(Some(at));
+        let fresh = s.render_cached().unwrap().0;
+        for (p, q) in moved.pixels.iter().zip(&fresh.pixels) {
+            assert!((p.a - q.a).abs() < 0.004, "{} against {}", p.a, q.a);
+        }
     }
 
     /// Shapes under hard masks combine by what shows of them, and a soft

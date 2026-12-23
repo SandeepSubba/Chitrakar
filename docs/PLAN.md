@@ -235,6 +235,15 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-sixth: a draft lost by pressing Restore before
+     the engine had arrived, or written over once it would not open; a
+     circle a little further out of shape with every combine; what Exclude
+     left of two level boxes combining with nothing; a hidden shape taken
+     into a combine, or hiding it; a twirl in a frame wrong in the window
+     and under the eyedropper; words typed while a file is read thrown away;
+     letters of an SVG's font carried in parts, or its ticks, gone; 500 typed
+     into a window just opened added to what was there; Cut losing a path
+     half drawn.
      The hundred-and-twenty-fifth: an SVG with a font that is allowed but
      odd stopping the engine; letters gone, a face in other capitals not
      found, and Hindi after English broken apart, from the editor's own SVGs;
@@ -10588,7 +10597,7 @@ without reading anything else.*
   rather than exact under undo, beside the straighten. The window asks
   for a width, a height or a percentage and keeps them one number;
   what a layer holds in its own units — a blur's radius, a stroke's
-  width — does not scale, and the window says so.
+  width — scales with it, and the window says so.
   **Styles** — looks kept by name — sit beside the palette and mirror
   it through the whole stack: `Look` (fill, stroke, gradient, effects,
   opacity, blend — what copying a style always copied, now a type of
@@ -13593,6 +13602,45 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-sixth audit (December 2026).** Its check of
+  round 125: a filter in a frame reads the frame's ground, and the page
+  under one drawn where it stands (`held_under`); a layer shown alone inside
+  hidden groups is read, padded and marked for what is shown (`held_open`,
+  `reach_past_box_showing`, `touched_by`); a text block is told from itself
+  by its words (`halfDrawn`); a family an SVG carries as several faces of a
+  weight sets each letter in the one that has it, and the bundled face cut
+  down for one line is no face of the file's for the next
+  (`select_fallback`); a row lifted by a finger is still carried after the
+  hold has asked for its menu, which it puts away. Limits: two outlines of
+  6,000 points sharing an edge take two or three seconds to combine; an
+  SVG's font names with accents and no quotes, `FONT-FAMILY` in capitals and
+  the `font` shorthand's size are not read.
+  Its editing pass, arranging and combining: a combine says its answer in
+  the curves it was cut from, whole or in part, and keeps straight sides
+  straight (`fit::along_known`, `shape_curves_at`), where every one was
+  fitted anew to a quarter of a pixel; an operand whose own outlines run
+  along one another is told apart first (`combine_or_nudge_traced`,
+  `told_apart`); hidden layers are left out, as Merge leaves them. Limits:
+  a shape with holes keeps its steps straight, as before; Align, Distribute
+  and Flip still count a hidden layer that is picked.
+  Its files pass, drafts and tabs: Restore, New and Place wait for the
+  engine, in the order they were asked for (`whenStarted`), and a name typed
+  meanwhile is kept; a draft that will not open is moved out of this tab's
+  slot and offered again on the next visit. Limits: a path half drawn is in
+  no draft; Save, New and close leaves an empty page to be offered; two tabs
+  closed back to back with no question asked can lose the second's last
+  second.
+  Its interface pass, menus and dialogs: a window opens with its first box
+  picked (`windowFocus`); a comma typed is settled by Escape too; a path
+  half drawn survives Cut, goes in before the page is resized or turned
+  (`remakesThePage`), and gives up its last anchor to Delete from either
+  menu; a person's own chord waits for the stroke in hand; "Put everything
+  back" puts the brushes in hand back; Export says when what is picked is
+  off the page. Limits: a row clicked and Delete, with a region out, deletes
+  the layer; Bleed takes no sums; a grid of 64 px has no tick in the menu;
+  Enter on the first control of Straighten, Trace, Develop and the batch
+  does nothing; a watermark with no words is offered; "Leave without placing
+  it?" is asked of a layer already placed.
   **A hundred-and-twenty-fifth audit (December 2026).** Its check of
   round 124: a filter not drawn, turned by nothing, or masked away from
   what is seen reads nothing (`readers`, which is told what is shown), and

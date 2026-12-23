@@ -559,20 +559,48 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     let rests: std::sync::Mutex<std::collections::HashMap<_, Option<usvg::fontdb::ID>>> =
         Default::default();
     opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
+        let has = |f: usvg::fontdb::ID, c: char| {
+            db.with_face_data(f, |data, index| {
+                chitrakar_render::text::face_has_char(data, index, c)
+            })
+            .unwrap_or(false)
+        };
+        // One family is often carried as several faces of a weight, each
+        // with its own letters — Latin in one, Cyrillic in the next, as a
+        // web font's are — and what the line's lacks is its twin's to
+        // set: the letters of the rest came in as nothing, unsaid.
+        let line = used.first().and_then(|id| db.face(*id));
+        let twins: Vec<usvg::fontdb::ID> = line
+            .filter(|l| !bundled.contains(&l.id))
+            .map(|l| {
+                db.faces()
+                    .filter(|f| f.id != l.id && f.weight == l.weight && f.style == l.style)
+                    .filter(|f| f.families.iter().any(|n| l.families.contains(n)))
+                    .map(|f| f.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(twin) = twins
+            .iter()
+            .find(|f| !bundled.contains(f) && !used.contains(f) && has(**f, c))
+        {
+            return Some(*twin);
+        }
+        let mut rests = rests.lock().unwrap_or_else(|p| p.into_inner());
+        // (Nor the cut-down one made below for another line, which is the
+        // bundled one by name: taken for a face the file carries, it left
+        // every line but the first without its tick.)
+        let made: Vec<usvg::fontdb::ID> = rests.values().copied().flatten().collect();
         let elsewhere = db
             .faces()
             .filter(|f| !bundled.contains(&f.id) && !used.contains(&f.id))
+            .filter(|f| !made.contains(&f.id))
             .filter(|f| {
                 f.families
                     .iter()
                     .any(|(n, _)| asked.contains(&n.to_lowercase()))
             })
-            .any(|f| {
-                db.with_face_data(f.id, |data, index| {
-                    chitrakar_render::text::face_has_char(data, index, c)
-                })
-                .unwrap_or(false)
-            });
+            .any(|f| has(f.id, c));
         if elsewhere {
             return None;
         }
@@ -583,14 +611,15 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // letter that joins its neighbours, which is shaped with them.)
         let first = used.first().filter(|id| !bundled.contains(id));
         if let Some(first) = first.filter(|_| chitrakar_render::text::stands_alone(c)) {
-            let mut rests = rests.lock().unwrap_or_else(|p| p.into_inner());
             if !rests.contains_key(first) && rests.len() < 16 {
                 let made = db
                     .with_face_data(*first, |data, index| {
-                        crate::subset::answering_only(
-                            FACE,
-                            chitrakar_render::text::characters_lacking(FACE, data, index),
-                        )
+                        let mut lacking =
+                            chitrakar_render::text::characters_lacking(FACE, data, index);
+                        lacking.retain(|(c, _)| {
+                            char::from_u32(*c).is_none_or(|c| !twins.iter().any(|f| has(*f, c)))
+                        });
+                        crate::subset::answering_only(FACE, lacking)
                     })
                     .flatten()
                     .and_then(|rest| {
@@ -7279,6 +7308,62 @@ mod tests {
         let words = r#"<text y="50" font-size="40" font-family="Two">Sale</text><text y="50" font-size="40" font-family="Two" font-weight="bold">Weekend</text>"#;
         let whole = rule("Two", "", serif);
         assert_eq!(set_in(&sheet, words), set_in(&whole, words));
+    }
+
+    /// One family carried as two faces, each with letters of its own, as a
+    /// web font's are, sets each letter in the one that has it: only the
+    /// first was used, and the rest came in as nothing.
+    #[test]
+    fn a_family_carried_in_parts_sets_every_letter() {
+        let serif = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        use chitrakar_render::text::characters_lacking;
+        let mono = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        // Every letter of the face but one: against a face of that one.
+        let one = characters_lacking(FACE, mono, 0)[..1].to_vec();
+        let small = crate::subset::answering_only(FACE, one).unwrap();
+        let all = characters_lacking(serif, &small, 0);
+        let cut = |text: &str| {
+            let asked = all
+                .iter()
+                .filter(|(c, _)| char::from_u32(*c).is_some_and(|c| text.contains(c)));
+            crate::subset::answering_only(serif, asked.copied().collect()).unwrap()
+        };
+        let sheet = rule("Parts", "", &cut("Latin only")) + &rule("Parts", "", &cut("жито"));
+        let whole = rule("Parts", "", serif);
+        for said in ["Latin only", "жито", "Latin жито"] {
+            let words = format!(r#"<text y="50" font-size="40" font-family="Parts">{said}</text>"#);
+            assert_eq!(set_in(&sheet, &words), set_in(&whole, &words), "{said}");
+        }
+    }
+
+    /// A letter carried faces lack is set on every line that has it, also
+    /// where some text asks for the bundled face by name: the face cut
+    /// down for the first line was taken for one the file carries, and
+    /// the second line lost its own.
+    #[test]
+    fn every_line_keeps_the_letter_its_face_lacks() {
+        let mono = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        let serif = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        let c = chitrakar_render::text::characters_lacking(FACE, mono, 0)
+            .iter()
+            .filter_map(|(c, _)| char::from_u32(*c))
+            .find(|c| {
+                c.is_alphabetic()
+                    && chitrakar_render::text::stands_alone(*c)
+                    && !chitrakar_render::text::face_has_char(serif, 0, *c)
+            })
+            .unwrap();
+        let sheet = rule("One", "", mono) + &rule("Two", "", serif);
+        let line = |y: u32, family: &str| {
+            format!(r#"<text y="{y}" font-size="20" font-family="{family}">ii{c}ii</text>"#)
+        };
+        let alone = |family: &str| set_in(&sheet, &line(20, family)).1;
+        let default = r#"<text y="70" font-size="20" font-family="DejaVu Sans">l</text>"#;
+        let all = [line(20, "One"), line(40, "One"), line(60, "Two")].concat() + default;
+        assert_eq!(
+            set_in(&sheet, &all).1,
+            alone("One") * 2 + alone("Two") + set_in(&sheet, default).1
+        );
     }
 
     /// A family's name is the same however it is capitalled, and a letter

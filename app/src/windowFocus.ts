@@ -226,6 +226,9 @@ export function watchWindowFocus(doc: Document = document): void {
     } else {
       const first = firstStop(win);
       first?.focus({ preventScroll: true });
+      // What it holds is picked, as coming to it by Tab picks it: 500
+      // typed into New document's width made 1024500 of it.
+      if (first instanceof HTMLInputElement && /^(number|text|search)$/.test(first.type)) first.select();
       // Brought into sight within the window, not the page: at twice the
       // size the Export window opened with the focus four hundred pixels
       // below what showed of it, and nothing said where it was.
