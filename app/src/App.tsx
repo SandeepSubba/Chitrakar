@@ -7218,7 +7218,18 @@ export function App() {
       pens.delete(e.pointerId);
       early.delete(e.pointerId);
       along(e);
-      if (!ours.has(e.pointerId)) palms.delete(e.pointerId);
+      if (ours.has(e.pointerId)) return;
+      palms.delete(e.pointerId);
+      // The canvas forgets its own as they lift over it. One that lifts
+      // where it never hears — a pen carried off the page onto the panel,
+      // a finger whose handle went from under it — is forgotten here,
+      // once whoever does hear it has: kept, a pen no longer there made
+      // every finger after it a palm, and a finger no longer there made
+      // every one after it the second of a pinch, until a reload.
+      const id = e.pointerId;
+      window.setTimeout(() => {
+        if (!pointersDown.current.has(id)) forgetPointer.current(id);
+      }, 0);
     };
     const touched = (e: TouchEvent) => {
       if (onKeys(e.target)) return;
@@ -7726,6 +7737,18 @@ export function App() {
     if (longRef.current?.id === e.pointerId) clearLong();
   };
 
+  /** The same for one that lifted where the canvas did not hear it. */
+  const forgetPointer = useRef((_: number) => {});
+  forgetPointer.current = (id: number) => {
+    pensRef.current.delete(id);
+    ignoredRef.current.delete(id);
+    if (longRef.current?.id === id) clearLong();
+    if (panDragRef.current?.pointerId === id) panDragRef.current = null;
+    if (!touchesRef.current.delete(id)) return;
+    tapsRef.current.spoil(id);
+    if (touchesRef.current.size < 2) pinchRef.current = null;
+  };
+
   const onHostPointerDown = (e: React.PointerEvent) => {
     if (rejectPalm(e)) return;
     trackTouch(e);
@@ -7879,6 +7902,10 @@ export function App() {
 
   const onHostPointerCancel = (e: React.PointerEvent) => {
     if (e.pointerType === "touch") tapsRef.current.spoil(e.pointerId);
+    // A press still held back never reached its tool, and now does not:
+    // let go a moment later, it filled or dropped text for a finger the
+    // system had taken, and counted that finger as down for good.
+    if (heldPress.current?.e.pointerId === e.pointerId) dropHeldPress();
     // A gesture the system took back is taken back: a finger's drag of a
     // handle cancelled half way left its size on the layer with no step
     // in the history, folded into whatever was done next.
@@ -9594,6 +9621,10 @@ export function App() {
   const onCanvasPointerMove = (e: React.PointerEvent) => {
     if (ignoredRef.current.has(e.pointerId)) return;
     if (pinchRef.current) return; // two fingers are the view's, not a tool's
+    // Nor is a pen or a mouse passing over with nothing pressed, while
+    // something else is: a pen hovering by the finger that was drawing
+    // put its own way across into the stroke.
+    if (pointersDown.current.size > 0 && !pointersDown.current.has(e.pointerId)) return;
     // A held press goes to the tool once the finger has moved off it.
     const held = heldPress.current;
     if (held && held.e.pointerId === e.pointerId) {
@@ -11709,6 +11740,8 @@ export function App() {
     where: "above" | "below" | "into";
   } | null>(null);
   const layerDragRef = useRef<{
+    /** The pointer that has the row. */
+    by: number;
     id: NodeId;
     startY: number;
     active: boolean;
@@ -11736,6 +11769,10 @@ export function App() {
     // row is a drag as ever, and the name is taken as it loses the focus
     // (refused while any name was open, the drag did nothing, unsaid).
     if (e.button !== 0 || renaming?.id === id || e.target instanceof HTMLInputElement) return;
+    // Nor by a second finger while the first has a row in hand: a thumb
+    // laid on another row took the drag over, and its row was moved.
+    const inHand = layerDragRef.current;
+    if (inHand?.lifted && inHand.by !== e.pointerId && pointersDown.current.has(inHand.by)) return;
     // A finger on the list is first of all scrolling it: the rows are
     // most of the list, and a swipe on one that reordered the layers
     // left a phone with no way down to the rest. Held still a moment, the
@@ -11743,6 +11780,7 @@ export function App() {
     // finger carries it, as a phone's own lists are reordered.
     const finger = e.pointerType === "touch";
     const drag: NonNullable<typeof layerDragRef.current> = {
+      by: e.pointerId,
       id,
       startY: e.clientY,
       active: false,
@@ -11802,8 +11840,7 @@ export function App() {
     };
     const onMove = (ev: PointerEvent) => {
       if (ev.pointerId !== theOne) return;
-      const drag = layerDragRef.current;
-      if (!drag) return;
+      if (layerDragRef.current !== drag) return;
       if (!drag.lifted) {
         // Moved before it lifted: a scroll, which is the browser's.
         if (Math.abs(ev.clientY - drag.startY) > 6) onCancel();
@@ -21250,7 +21287,12 @@ export function App() {
                     width:
                       spec.width > 0 ? spec.width + extra : Math.max(0, selLocal[2] - selLocal[0]),
                     paddingLeft: padBefore,
-                    paddingRight: spec.size - padBefore,
+                    // And room for a word longer than the wrap, which
+                    // runs past it on the page.
+                    paddingRight:
+                      spec.size -
+                      padBefore +
+                      (spec.width > 0 ? Math.max(0, selLocal[2] - selLocal[0] - spec.width) : 0),
                     height: selLocal[3] - selLocal[1] + spec.size,
                     fontFamily: `"${spec.font || "DejaVu Sans"}", sans-serif`,
                     // The document's size is the ascent-to-descent height;
@@ -21267,6 +21309,9 @@ export function App() {
                             ? "justify"
                             : "left",
                     whiteSpace: spec.width > 0 ? "pre-wrap" : "pre",
+                    // Such a word is whole here too: a textarea cuts one
+                    // in two of itself.
+                    overflowWrap: "normal",
                     // Each paragraph reads the way its first strong
                     // letter does, as the page lays it out: a line
                     // starting in Hebrew was set left to right here, and

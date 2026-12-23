@@ -3306,6 +3306,31 @@ fn as_doc(t: usvg::Transform) -> chitrakar_doc::Transform {
     }
 }
 
+/// Whether a region is one upright rectangle with everything the group
+/// draws inside it, its filter's reach and all: such a region cuts
+/// nothing of it.
+fn holds(region: &[Vec<[f32; 2]>], group: &usvg::Group) -> bool {
+    let [ring] = region else { return false };
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in ring {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    let at = |v: f32, edge: f32| (v - edge).abs() < 1e-3;
+    let upright = ring.len() == 4
+        && ring
+            .iter()
+            .all(|p| (at(p[0], x0) || at(p[0], x1)) && (at(p[1], y0) || at(p[1], y1)));
+    let drawn = group.abs_layer_bounding_box();
+    upright
+        && drawn.left() >= x0
+        && drawn.top() >= y0
+        && drawn.right() <= x1
+        && drawn.bottom() <= y1
+}
+
 /// `truth` is where `group` really stands when usvg's own word for it
 /// cannot be taken: inside a pattern whose units it has resolved, it
 /// wraps the contents in a group of its own and leaves everything under
@@ -3372,11 +3397,6 @@ fn walk(
         }
         _ => (None, None),
     };
-    let effected = fx.is_some()
-        && (draws_more_than_one(group)
-            || !place.effects.is_empty()
-            || group.opacity().get() < 1.0
-            || holds_a_filter(group));
     let opacity = if faded {
         opacity
     } else {
@@ -3421,6 +3441,17 @@ fn walk(
     if clip.as_ref().is_some_and(|c| c.is_empty()) {
         return;
     }
+    // One layer wearing effects and seen through a region that cuts them is
+    // a group too, for the region to go round (below): handed to the layer
+    // as its own mask, the region cut what cast the shadow, and the shadow
+    // of the cut shape ran out over the edge of the frame.
+    let effected = fx.is_some()
+        && (draws_more_than_one(group)
+            || !place.effects.is_empty()
+            || group.opacity().get() < 1.0
+            || holds_a_filter(group)
+            || soft_here.is_some()
+            || clip.as_ref().is_some_and(|c| !holds(c, group)));
     // A group kept for its effects, with an outline among them saying what
     // fade its layer had.
     // Or one made for a mask between an outline and its layer, which takes
@@ -3430,10 +3461,10 @@ fn walk(
     let (clip, within, opacity) =
         if soft_here.is_some() || faded || blended || isolating || effected {
             let at = truth.unwrap_or_else(|| group.abs_transform());
-            let mask = soft_here.and_then(|m| soft_mask(m, at, clip.as_ref(), got));
+            let mut mask = soft_here.and_then(|m| soft_mask(m, at, clip.as_ref(), got));
             // A group kept for its fade alone is still cut to its region, by
             // the region on each layer under it, which distributes.
-            let clip = if soft_here.is_some() { None } else { clip };
+            let mut clip = if soft_here.is_some() { None } else { clip };
             // But not over what effects grow: a reader cuts a group after
             // its filter, so an outline or a shadow ends at the region the
             // group is seen through, and on each layer the region cut only
@@ -3442,12 +3473,19 @@ fn walk(
             // (page 667 of the round trips). So a group kept for effects
             // under a region is cut by a group of its own round it, which
             // takes the blend too: with nothing else in it, bringing that
-            // down by the blend is bringing the group down by it.
-            let (clip, within, carried) = match (effected, clip) {
-                (true, Some(region)) => {
+            // down by the blend is bringing the group down by it. And so
+            // with a mask that fades, which a reader lays on after the
+            // filter too.
+            let cut = if effected {
+                clip.take().map(|region| mask_of(&region)).or(mask.take())
+            } else {
+                None
+            };
+            let (within, carried) = match cut {
+                Some(cut) => {
                     got.groups.push(ImportedGroup {
                         name: "Cut".to_string(),
-                        mask: Some(mask_of(&region)),
+                        mask: Some(cut),
                         opacity: 1.0,
                         blend: if mine != chitrakar_doc::BlendMode::Normal {
                             mine
@@ -3457,9 +3495,9 @@ fn walk(
                         effects: Vec::new(),
                         within,
                     });
-                    (None, Some(got.groups.len() - 1), true)
+                    (Some(got.groups.len() - 1), true)
                 }
-                (_, clip) => (clip, within, false),
+                None => (within, false),
             };
             got.groups.push(ImportedGroup {
                 name: if !group.id().is_empty() {
@@ -8592,6 +8630,46 @@ mod tests {
                 "file {n}: {off} pixels shadowed otherwise, the first {first:?}\n{svg}"
             );
         }
+    }
+
+    /// What a frame or a mask cuts, it cuts after the filter under it: the
+    /// shadow of one layer in a clipped group ends at the frame, as the
+    /// shadow of several did, and is cast by the whole of the layer.
+    #[test]
+    fn a_shadow_in_a_frame_ends_at_the_frame() {
+        let shape = r##"<rect x="30" y="18" width="24" height="20" fill="#c03030"/>"##;
+        for (n, body) in [
+            format!(r##"<g clip-path="url(#c)"><g filter="url(#f)">{shape}</g></g>"##),
+            format!(r##"<g clip-path="url(#c)" filter="url(#f)">{shape}</g>"##),
+            format!(r##"<g mask="url(#m)"><g filter="url(#f)">{shape}</g></g>"##),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><defs>
+<filter id="f" x="0" y="0" width="64" height="48" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feDropShadow dx="6" dy="6" stdDeviation="0" flood-color="#000"/></filter>
+<clipPath id="c"><rect x="8" y="8" width="34" height="24"/></clipPath>
+<mask id="m"><rect x="8" y="8" width="34" height="24" fill="#fff"/></mask></defs>{body}</svg>"##
+            );
+            let (off, _, first) = faded_bad(&svg);
+            assert!(
+                off <= 4,
+                "file {n}: {off} pixels otherwise, the first {first:?}"
+            );
+        }
+        // One the frame does not reach is a layer wearing its shadow.
+        let clear = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><defs>
+<filter id="f" x="28" y="16" width="34" height="30" filterUnits="userSpaceOnUse"><feDropShadow dx="2" dy="2" stdDeviation="0" flood-color="#000"/></filter>
+<clipPath id="c"><rect x="0" y="0" width="64" height="48"/></clipPath></defs><g clip-path="url(#c)"><g filter="url(#f)">{shape}</g></g></svg>"##
+        );
+        let imported = import_svg(clear.as_bytes()).unwrap();
+        assert!(
+            imported.groups.is_empty(),
+            "{} groups",
+            imported.groups.len()
+        );
     }
 
     /// A rule of many steps down over groups nested deep is read by trying

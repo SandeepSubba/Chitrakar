@@ -25842,6 +25842,105 @@ assert(
   assert((await feather.inputValue()) === "1.5", `Undo takes back one press of the feather (${await feather.inputValue()})`);
 }
 
+// 9eh. The hundred-and-twenty-second audit. A finger the system takes
+// back within a tenth of a second does nothing and leaves the next ones
+// heard; a pen lifted off the page is forgotten; a second finger on
+// another row leaves the row in hand alone; and a pen passing over a
+// finger's stroke is not in it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1180, height: 820 }, hasTouch: true });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const cdp = await ctx.newCDPSession(p);
+  const on = new Map();
+  const send = (type) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: [...on].map(([id, [x, y]]) => ({ id, x, y })) });
+  const down = (id, x, y) => (on.set(id, [x, y]), send("touchStart"));
+  const move = (id, x, y) => (on.set(id, [x, y]), send("touchMove"));
+  const up = (id) => (on.delete(id), send("touchEnd"));
+  const drag = async (from, to) => {
+    await down(1, ...from);
+    for (let i = 1; i <= 5; i++) await move(1, from[0] + ((to[0] - from[0]) * i) / 5, from[1] + ((to[1] - from[1]) * i) / 5);
+    await up(1);
+    await p.waitForTimeout(200);
+  };
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + x, r.y + y];
+  const count = () => p.locator(".layer-list li[data-id]").count();
+  const names = () => p.locator(".layer-list li[data-id] .layer-name").allTextContents();
+  const key = async (k) => {
+    await p.keyboard.press(k);
+    await p.waitForTimeout(100);
+  };
+  await key("r");
+  for (let i = 0; i < 4; i++) await drag(at(20 + i * 60, 20 + i * 30), at(80 + i * 60, 70 + i * 30));
+  assert((await count()) === 4, `a finger draws (${await count()} layers)`);
+  // Text, pressed and taken back by the system at fifty milliseconds.
+  await key("t");
+  await down(1, ...at(300, 300));
+  await p.waitForTimeout(40);
+  on.clear();
+  await send("touchCancel");
+  await p.waitForTimeout(400);
+  assert((await count()) === 4, "a press the system takes back drops no text");
+  await key("Escape");
+  await key("r");
+  await drag(at(300, 300), at(360, 360));
+  assert((await count()) === 5, "and the next finger draws");
+  // A pen pressed on the page and lifted on the panel, where the canvas
+  // never hears of it.
+  const pen = (type, x, y, sel) =>
+    p.evaluate(
+      ([type, x, y, sel]) =>
+        document.querySelector(sel).dispatchEvent(
+          new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 77, pointerType: "pen", clientX: x, clientY: y, buttons: type === "pointerdown" ? 1 : 0, pressure: 0.5 }),
+        ),
+      [type, x, y, sel],
+    );
+  await key("v");
+  await pen("pointerdown", ...at(450, 420), "#engine-canvas");
+  await pen("pointerup", 1100, 400, ".panel");
+  await p.waitForTimeout(100);
+  await key("Escape");
+  await key("r");
+  await drag(at(20, 300), at(80, 360));
+  const drawnAfterPen = await count();
+  // (A finger may pan once a pen has been used: turned off by nothing
+  // here, so the drawing is asked of whichever it does.)
+  const moved = await p.locator("#engine-page").boundingBox();
+  assert(
+    drawnAfterPen === 6 || Math.abs(moved.x - r.x) + Math.abs(moved.y - r.y) > 20,
+    "a finger is heard after a pen lifted off the page",
+  );
+  // The top row in one finger's hand, a thumb laid on the bottom one.
+  const before = await names();
+  const rows = await p.evaluate(() =>
+    [...document.querySelectorAll(".layer-list li[data-id]")].map((l) => {
+      const b = l.getBoundingClientRect();
+      return [b.x + b.width * 0.6, b.y + b.height / 2];
+    }),
+  );
+  await down(1, ...rows[0]);
+  await p.waitForTimeout(450);
+  await down(2, ...rows[before.length - 1]);
+  await p.waitForTimeout(450);
+  for (let i = 1; i <= 8; i++) {
+    await move(1, rows[0][0], rows[0][1] + ((rows[1][1] - rows[0][1] + 8) * i) / 8);
+    await p.waitForTimeout(15);
+  }
+  await up(1);
+  await p.waitForTimeout(200);
+  await up(2);
+  await p.waitForTimeout(300);
+  const after = await names();
+  assert(
+    after[0] === before[1] && after[1] === before[0] && after.at(-1) === before.at(-1),
+    `the row in hand is the one that moves (${before} -> ${after})`,
+  );
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

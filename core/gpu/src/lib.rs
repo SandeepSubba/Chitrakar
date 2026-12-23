@@ -3858,7 +3858,7 @@ fn gathered(
     let mixed_back = (matches!(node.kind, NodeKind::Artboard { .. })
         && turned_frame.is_none()
         && chitrakar_render::reads_backdrop(doc, child).ok()?
-        || copies_a_frame_in_place(doc, child, parent))
+        || chitrakar_render::copies_a_frame_in_place(doc, child, parent))
         && node.blend == BlendMode::Normal
         && effects_here.is_empty()
         && held_to.is_none()
@@ -7522,35 +7522,6 @@ fn faded_clone_copy(doc: &Document, id: NodeId) -> bool {
         }
     }
     false
-}
-
-/// A copy, with no stand-ins of its own, of a frame the reference draws
-/// where it stands (`frame_in_place`, asked in the space the copy puts
-/// the frame in). Faded or masked, the reference draws such a copy in
-/// place too and mixes it back by its fade and mask (its copy arm,
-/// `lays_a_frame_in_place`): on a surface of its own what the frame
-/// holds would have no page. Found as page 4512, a faded and masked copy
-/// of a frame holding a high pass, a third of full scale apart on a
-/// surface.
-fn copies_a_frame_in_place(doc: &Document, id: NodeId, parent: Transform) -> bool {
-    let Ok(node) = doc.node(id) else {
-        return false;
-    };
-    let NodeKind::Instance { of, .. } = &node.kind else {
-        return false;
-    };
-    if !chitrakar_render::copy_children(doc, id).is_ok_and(|parts| parts.is_empty()) {
-        return false;
-    }
-    let Some(back) = doc
-        .node(*of)
-        .ok()
-        .and_then(|o| chitrakar_render::invert(o.transform))
-    else {
-        return false;
-    };
-    let space = parent.compose(node.transform).compose(back);
-    chitrakar_render::frame_in_place(doc, *of, space).unwrap_or(false)
 }
 
 /// Whether a layer, or anything it holds or copies, is a path with a

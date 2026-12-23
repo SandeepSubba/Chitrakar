@@ -235,6 +235,17 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-second: fingers going dead until a reload, after
+     a press the system took back or a pen lifted off the page; a thumb on
+     another row moving the wrong layer; a pen's hover drawn into a
+     finger's stroke; the wand and Trim refusing a page of two plain
+     layers; a brushed mask's holes swelling as a box was deleted in a
+     stretched group; a mask's outline left off the page by a feather
+     slider brought home; a cable cloned out dab by dab shown and exported
+     with its patches missing; a copy of a blurred photograph drawn larger
+     wrong at the window's edge; an SVG frame's shadow running out of the
+     frame; a PDF from a browser losing its soft masks, and a PDF of a
+     blended layer in a faded frame coming out in other colours.
      The hundred-and-twenty-first: a look at another tab in the middle of
      a word closing the box typed in, the rest of the word going to the
      tools and Backspace to the layer; the caret a word out in half of
@@ -13554,6 +13565,52 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-second audit (December 2026).** Its check of
+  round 121: room to draw was asked for as an export's, with a surface and
+  a copy more than Trim, the wand and Merge use (`drawing_room`); a mask
+  going side by side with a region hidden was carried out to the page and
+  back, which a stretched or turned group does not give back whole (it
+  stays in its own space, a gradient's and a brush's alike); the panel's
+  feather works from the mask as the drag found it, and what it carried
+  past the page comes home with it (`carried_back`); a corner said twice
+  left the page's corner to fade (`without_repeats`), and a piece wholly
+  off the page stays put; the typing box counts the tracking after a
+  line's last letter, and keeps a word longer than the wrap whole; Stroke
+  to shape asks of every strength in a gradient, not its stops alone; a
+  Subtract whose border still shows is made. Limits: a gradient that dips
+  just under half strength keeps the fade on the group though nothing of
+  its outline would have moved; a box past all four sides fades where one
+  short of a side does not; a wrapped block with a bold stretch may break
+  its lines elsewhere in the typing box.
+  Its editing pass, photo compositing: a clone laid from what an earlier
+  one laid reads as far as both (`clone_reach`), and a copy drawn larger as
+  much further as it is larger (`copies_reach`), so windows, exports of a
+  part and repaints are given the room; a clip or a mask round one layer
+  with effects goes round them in an SVG brought in (`Cut`, as it did
+  round several). Limits: a clipped layer's own shadow, outline or inner
+  shadow is made in a PSD from the whole layer; merging a clip's base that
+  wears an inner shadow or a bevel moves what is clipped to it by a little
+  at its corners; an inner shadow on a faded layer makes its edge more
+  solid.
+  Its files pass, PDF: a blended layer in an upright frame that is faded
+  or masked meets the page, and what does so is written with what is under
+  it as one picture where no reader agrees on the group
+  (`reads_what_is_under`); a turned frame, and a copy with effects, are
+  groups of their own; a soft mask whose group names no colours is read as
+  RGB (`name_groups_colours`; a browser writes them so). Limits, all in
+  the reader's own drawing: a tiling pattern's opacity is passed over and
+  its step rounded to whole pixels, a box larger than its step or a step
+  below nought draws nothing, and a very large step calls the file
+  damaged; one mask form used twice with other settings is drawn the first
+  way; a page box of no size opens blank; the note does not name every
+  face stood in for.
+  Its interface pass, touch and pen: a held-back press the system takes
+  back is let go of; what lifts where the canvas does not hear it is
+  forgotten all the same (`forgetPointer`); a row in one finger's hand is
+  not taken over by another's; a pen or mouse passing over with nothing
+  pressed is no part of a drag. Limits: a browser that calls its own menu
+  in the middle of a finger's hold ends the hold; on a phone the develop
+  window's curve takes a swipe that begins on it.
   **A hundred-and-twenty-first audit (December 2026).** Its check of
   round 120: the frame a region inside out is combined in was kept as the
   region where nothing was left to be its hole (`framed_by_the_page`), and

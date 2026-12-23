@@ -151,7 +151,9 @@ pub fn glyphs_by_stretch(spec: &TextSpec) -> HashMap<String, std::collections::B
 /// fits, and the narrowest of its lines with what the next begins with.
 /// Between them a browser given the words breaks them the same, though it
 /// measures them a hair differently — which is what the box typed in over
-/// the block is set to. None for a block with no wrap.
+/// the block is set to. A browser counts the tracking after a line's last
+/// letter as part of the line, which the page does not, so it is counted
+/// in both. None for a block with no wrap.
 pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32)> {
     if spec.width <= 0.0 {
         return None;
@@ -185,7 +187,15 @@ pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32)> {
             most = most.min(over);
         }
     }
-    Some((least, most.max(spec.width)))
+    let after = tracking(spec, 1.0);
+    let least = (least + after).max(0.0);
+    let most = if most == f32::MAX {
+        // Nothing after to come up a line: as wide as the wrap or wider.
+        least.max(spec.width + after.max(0.0))
+    } else {
+        most + after
+    };
+    Some((least, most))
 }
 
 /// The stretches of a string each in one script, in order, as byte
@@ -5194,9 +5204,13 @@ mod tests {
             a: 1.0,
         };
         let words = "The quick brown fox jumps over the lazy dog, and then it sleeps for a well-earned while under the old oak tree.";
-        for width in (180..700).step_by(37) {
+        for (width, tracked) in (180..700)
+            .step_by(37)
+            .flat_map(|w| [(w, 0.0), (w, 0.05), (w, -0.02)])
+        {
             let mut spec = chitrakar_doc::TextSpec::new(words, 32.0, black.clone());
             spec.width = width as f32;
+            spec.letter_spacing = tracked;
             let breaks = |w: f32| {
                 let at = chitrakar_doc::TextSpec {
                     width: w,
@@ -5207,7 +5221,11 @@ mod tests {
                     .map(|l| l.1)
                     .collect::<Vec<_>>()
             };
+            // As a browser counts it, with the tracking after the last
+            // letter in the line.
+            let after = tracked * 32.0;
             let (least, most) = wrap_room(&spec).unwrap();
+            let (least, most) = (least - after, most - after);
             let own = breaks(spec.width);
             assert!(least <= spec.width && spec.width <= most, "{width}");
             assert_eq!(breaks(least + 0.5), own, "{width}: {least}");

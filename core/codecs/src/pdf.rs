@@ -813,6 +813,46 @@ fn works_on_what_is_under(doc: &Document, id: NodeId) -> bool {
         || chitrakar_render::copies_a_clone(doc, id)
 }
 
+/// Whether the engine draws a layer where it stands for what it holds or
+/// copies: an upright frame with a blended layer in it, a copy of one, or
+/// a copy of a blended layer that wears effects. On a surface of its own
+/// the blend has no page to meet. Held to a layer, or a copy with effects
+/// of its own, it is drawn on one all the same.
+fn lays_in_place(doc: &Document, id: NodeId) -> bool {
+    if doc.node(id).is_ok_and(|n| {
+        n.clipped || (matches!(n.kind, NodeKind::Instance { .. }) && !n.effects.is_empty())
+    }) {
+        return false;
+    }
+    let space = chitrakar_render::ancestor_space(doc, id);
+    if chitrakar_render::frame_in_place(doc, id, space).unwrap_or(false)
+        || chitrakar_render::copies_a_frame_in_place(doc, id, space)
+    {
+        return true;
+    }
+    let Ok(NodeKind::Instance { of, .. }) = doc.node(id).map(|n| &n.kind) else {
+        return false;
+    };
+    doc.node(*of)
+        .is_ok_and(|o| o.blend != BlendMode::Normal && !o.effects.is_empty())
+        && chitrakar_render::copy_children(doc, id).is_ok_and(|parts| parts.is_empty())
+}
+
+/// Whether a layer that has to go as pixels cannot go as pixels of its
+/// own, laid down by one blend: one drawn where it stands
+/// (`lays_in_place`), or one blended with several effects on a side, each
+/// of which meets the page by the blend in turn. What is under it goes
+/// into the picture with it.
+fn reads_what_is_under(doc: &Document, id: NodeId) -> bool {
+    lays_in_place(doc, id)
+        || doc.node(id).is_ok_and(|n| {
+            n.blend != BlendMode::Normal
+                && [false, true]
+                    .iter()
+                    .any(|&over| n.effects.iter().filter(|e| e.over() == over).count() > 1)
+        })
+}
+
 /// How many pixels out from what is painted an image's colour is carried
 /// into what is not (`bleed`): further than any reader's filter reaches
 /// over a picture oversampled four times for print.
@@ -974,7 +1014,9 @@ impl Page {
                 // of the three. Placed as pixels on its own, a clone had
                 // nothing under it to lift and laid nothing, and every PDF
                 // of a retouched page came out without the retouching.
-                _ if works_on_what_is_under(&self.doc, child) => {
+                _ if works_on_what_is_under(&self.doc, child)
+                    || (reads_what_is_under(&self.doc, child) && !self.is_live(child)?) =>
+                {
                     // Everything under it changes, so everything under it
                     // — what was drawn so far — becomes one picture.
                     pending.clear();
@@ -1033,7 +1075,11 @@ impl Page {
                 continue;
             }
             let node = self.doc.node(children[i])?;
-            if node.visible && node.opacity > 0.0 && works_on_what_is_under(&self.doc, children[i])
+            if node.visible
+                && node.opacity > 0.0
+                && (works_on_what_is_under(&self.doc, children[i])
+                    || (reads_what_is_under(&self.doc, children[i])
+                        && !self.is_live(children[i])?))
             {
                 last = Some(i + 1);
             }
@@ -1054,6 +1100,15 @@ impl Page {
     /// opacity, and every visible child live in turn), a placed image.
     fn is_live(&self, id: NodeId) -> Result<bool, PdfError> {
         let node = self.doc.node(id)?;
+        // Drawn where it stands and then mixed back by its fade or its mask
+        // (`lays_in_place`): in PDF a group that is not isolated, which
+        // Chrome's reader isolates all the same.
+        if node.blend == BlendMode::Normal
+            && (node.mask.is_some() || node.opacity < 1.0)
+            && lays_in_place(&self.doc, id)
+        {
+            return Ok(false);
+        }
         // A mask is a soft mask on a transparency group (`soft_mask`).
         // Effects go as a picture beside the layer, which stays live
         // (`effect_image`) — so long as each side's effects are one
@@ -1765,10 +1820,27 @@ impl Page {
         // straight in, and the original isolates itself.
         let holds_a_blend = match &node.kind {
             NodeKind::Group => chitrakar_render::reads_backdrop(&self.doc, id)?,
-            NodeKind::Instance { of, .. } if chitrakar_render::takes_stand_ins(&self.doc, *of) => {
-                let stand_ins = chitrakar_render::copy_children(&self.doc, id)?;
-                !stand_ins.is_empty()
-                    && chitrakar_render::any_reads_backdrop(&self.doc, &stand_ins)?
+            // A turned frame as a group; an upright one the engine draws
+            // where it stands, and its blends reach the page.
+            NodeKind::Artboard { .. } => {
+                chitrakar_render::reads_backdrop(&self.doc, id)? && !lays_in_place(&self.doc, id)
+            }
+            NodeKind::Instance { of, .. } => {
+                let stand_ins = if chitrakar_render::takes_stand_ins(&self.doc, *of) {
+                    chitrakar_render::copy_children(&self.doc, id)?
+                } else {
+                    Vec::new()
+                };
+                // And one with an effect of its own, which grows from the
+                // copy drawn apart, of a frame that is not.
+                (!stand_ins.is_empty()
+                    && chitrakar_render::any_reads_backdrop(&self.doc, &stand_ins)?)
+                    || (!node.effects.is_empty()
+                        && chitrakar_render::copies_a_frame_in_place(
+                            &self.doc,
+                            id,
+                            chitrakar_render::ancestor_space(&self.doc, id),
+                        ))
             }
             _ => false,
         };
@@ -3526,6 +3598,71 @@ mod tests {
     use super::*;
     use flate2::read::ZlibDecoder;
     use std::io::Read;
+
+    /// A blend in an upright frame reaches the page, however the frame is
+    /// faded or masked, and one in a turned frame does not — in every
+    /// reader: the first goes as a picture of the page under it where a
+    /// fade or a mask would have to mix it back, the second in a group.
+    #[test]
+    fn a_blend_in_a_frame_meets_what_the_page_has_it_meet() {
+        let made = |turned: bool, fade: f32| {
+            let mut doc = Document::new(120, 80, chitrakar_color::ColorMode::Rgb);
+            let rect = |w: f32, h: f32| VectorShape::Rect {
+                width: w,
+                height: h,
+                radius: 0.0,
+            };
+            add(
+                &mut doc,
+                shape("ground", rect(120.0, 80.0), Some(RED)),
+                [0.0, 0.0],
+            );
+            let mut frame = shape("frame", rect(1.0, 1.0), None);
+            frame.kind = NodeKind::Artboard {
+                width: 80.0,
+                height: 55.0,
+                background: None,
+                export_scale: 1.0,
+            };
+            frame.opacity = fade;
+            add(&mut doc, frame, [20.0, 12.0]);
+            let root = doc.root();
+            let frame = doc.children_of(root).unwrap()[1];
+            if turned {
+                let (s, c) = 0.02f32.sin_cos();
+                doc.apply(Command::SetTransform {
+                    id: frame,
+                    transform: Transform {
+                        a: c,
+                        b: s,
+                        c: -s,
+                        d: c,
+                        e: 20.0,
+                        f: 12.0,
+                    },
+                })
+                .unwrap();
+            }
+            let mut dark = shape("dark", rect(40.0, 30.0), Some(RED));
+            dark.blend = BlendMode::Multiply;
+            doc.apply(Command::AddNode {
+                parent: frame,
+                index: 0,
+                node: Box::new(dark),
+            })
+            .unwrap();
+            let pdf = export_pdf_document(&doc).unwrap();
+            let text = String::from_utf8_lossy(&pdf).to_string();
+            (
+                text.contains("/BM /Multiply"),
+                text.contains("/S /Transparency /I true"),
+                text.contains("/Subtype /Image"),
+            )
+        };
+        assert_eq!(made(false, 1.0), (true, false, false), "straight on");
+        assert_eq!(made(false, 0.9), (false, false, true), "faded: a picture");
+        assert_eq!(made(true, 1.0), (true, true, false), "turned: apart");
+    }
 
     /// A border inside as thick as the shape covers it all, as the
     /// engine draws it: the edge stroked twice as wide, cut to itself.

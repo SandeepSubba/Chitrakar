@@ -1618,6 +1618,114 @@ pub fn filter_reach(doc: &Document) -> u32 {
         // did, added plainly, wrapped round to almost nothing — a reach
         // too short by four billion pixels, or a panic in a debug build.
         .fold(0u32, u32::saturating_add)
+        .saturating_add(copies_reach(doc))
+}
+
+/// What the copies on the page add to [`filter_reach`], which counts what
+/// they copy where the original stands. One drawn larger reads further by
+/// as much as it is larger: a blurred photograph's copy three times its
+/// size was drawn with a third of the room it reads, and the window's edge
+/// showed in it. Copies of one original stand beside one another, so the
+/// largest speaks for them all; one whose filter works on what is under
+/// the copy itself is another filter on the page, and is added whole.
+fn copies_reach(doc: &Document) -> u32 {
+    // Each original with a copy, its own reach, and the most a copy adds.
+    let mut copied: Vec<(NodeId, u32, u32)> = Vec::new();
+    let mut sum = 0u32;
+    for (id, node) in doc.nodes() {
+        let NodeKind::Instance { of, .. } = &node.kind else {
+            continue;
+        };
+        let known = copied.iter().position(|(at, ..)| at == of);
+        let k = known.unwrap_or_else(|| {
+            let mut left = COPIES_WALKED;
+            let here = subtree_reach(doc, *of, Transform::default(), 0, &mut left);
+            copied.push((*of, here, 0));
+            copied.len() - 1
+        });
+        // Nothing in it reads past itself, at any size.
+        if copied[k].1 == 0 {
+            continue;
+        }
+        let Some(map) = copy_map(doc, *id) else {
+            continue;
+        };
+        let mut left = COPIES_WALKED;
+        let there = subtree_reach(doc, *of, map, 0, &mut left);
+        // A group works on what it holds; a filter, a clone or a frame on
+        // the page under it.
+        let mut at = *of;
+        while let Ok(NodeKind::Instance { of: next, .. }) = doc.node(at).map(|n| &n.kind) {
+            at = *next;
+        }
+        if !matches!(doc.node(at).map(|n| &n.kind), Ok(NodeKind::Group)) {
+            sum = sum.saturating_add(there);
+        } else {
+            copied[k].2 = copied[k].2.max(there.saturating_sub(copied[k].1));
+        }
+    }
+    copied
+        .iter()
+        .map(|(_, _, more)| *more)
+        .fold(sum, u32::saturating_add)
+}
+
+/// The most layers walked for one copy's reach: copies of groups of
+/// copies double at each step down.
+const COPIES_WALKED: usize = 4096;
+
+/// What a copy does to what it copies, from where the original stands on
+/// the page to where the copy draws it. None where the original's own
+/// place cannot be undone.
+fn copy_map(doc: &Document, id: NodeId) -> Option<Transform> {
+    let node = doc.node(id).ok()?;
+    let NodeKind::Instance { of, .. } = &node.kind else {
+        return None;
+    };
+    let master = doc.node(*of).ok()?;
+    let stands = ancestor_space(doc, *of).compose(master.transform);
+    Some(
+        ancestor_space(doc, id)
+            .compose(node.transform)
+            .compose(invert(stands)?),
+    )
+}
+
+/// The summed reach of a layer and everything under it, with a copy's
+/// original wherever there is a copy, drawn through `map`.
+fn subtree_reach(
+    doc: &Document,
+    at: NodeId,
+    map: Transform,
+    depth: usize,
+    left: &mut usize,
+) -> u32 {
+    if *left == 0 || depth > chitrakar_doc::MAX_DEPTH {
+        return u32::MAX;
+    }
+    *left -= 1;
+    let Ok(node) = doc.node(at) else { return 0 };
+    let own = match &node.kind {
+        NodeKind::Instance { of, .. } => match copy_map(doc, at) {
+            Some(inner) => subtree_reach(doc, *of, map.compose(inner), depth + 1, left),
+            None => 0,
+        },
+        _ => match node_reach(doc, at, node) {
+            0 => 0,
+            // Never less than at its own size: a copy drawn smaller asks no
+            // more, and what is asked is a whole number of pixels.
+            r => ((f64::from(r) * f64::from(max_scale(map).max(1.0)) - 0.01).ceil())
+                .min(f64::from(u32::MAX)) as u32,
+        },
+    };
+    doc.children_of(at)
+        .map(|c| {
+            c.iter()
+                .map(|&k| subtree_reach(doc, k, map, depth + 1, left))
+                .fold(0u32, u32::saturating_add)
+        })
+        .unwrap_or(0)
+        .saturating_add(own)
 }
 
 /// How far past the page's edge the filters read, drawing the page: as
@@ -1669,6 +1777,7 @@ pub fn reach_past_box(doc: &Document, [x0, y0, x1, y1]: [f32; 4]) -> u32 {
             _ => node_reach(doc, *id, node),
         })
         .fold(0u32, u32::saturating_add)
+        .saturating_add(copies_reach(doc))
 }
 
 /// How far, in pixels, the filters drawn *after* a layer read what it
@@ -1713,23 +1822,15 @@ pub fn reach_above(doc: &Document, id: NodeId) -> u32 {
                 // A copy draws what the original draws, so it reaches
                 // as far as everything the original holds.
                 let reach = match &node.kind {
-                    NodeKind::Instance { of: master, .. } => subtree_reach(doc, *master),
+                    NodeKind::Instance { .. } => {
+                        let mut left = COPIES_WALKED;
+                        subtree_reach(doc, at, Transform::default(), 0, &mut left)
+                    }
                     _ => node_reach(doc, at, node),
                 };
                 *sum = sum.saturating_add(reach);
             }
         }
-    }
-    fn subtree_reach(doc: &Document, at: NodeId) -> u32 {
-        let own = doc.node(at).map(|n| node_reach(doc, at, n)).unwrap_or(0);
-        doc.children_of(at)
-            .map(|c| {
-                c.iter()
-                    .map(|&k| subtree_reach(doc, k))
-                    .fold(0u32, u32::saturating_add)
-            })
-            .unwrap_or(0)
-            .saturating_add(own)
     }
     let (mut passed, mut sum) = (false, 0u32);
     walk(doc, doc.root(), id, &mut passed, &mut sum);
@@ -1743,6 +1844,51 @@ pub fn reach_above(doc: &Document, id: NodeId) -> u32 {
 fn measured_on(doc: &Document, id: NodeId) -> ((f32, f32), f32) {
     let (size, at) = filter_area(doc, id, ancestor_space(doc, id));
     (size, max_scale(at))
+}
+
+/// How far, in a clone layer's own space, its strokes read. Each lifts
+/// what is there when it is laid, which the strokes before it may have
+/// put there: a cable taken out a dab at a time, each dab from the last,
+/// reads as far as all their offsets together. By the longest offset
+/// alone, a window that held the second patch and not what the first was
+/// taken from drew the photograph as it was before either.
+fn clone_reach(strokes: &[chitrakar_doc::PaintStroke]) -> f32 {
+    // Where each lays, and how far what is there was brought from.
+    let mut laid: Vec<([f32; 4], f32)> = Vec::with_capacity(strokes.len());
+    let mut far = 0.0f32;
+    for s in strokes {
+        let Some([x0, y0, x1, y1]) = s.bounds() else {
+            continue;
+        };
+        let [sx, sy] = s.source;
+        let mut own = sx.abs().max(sy.abs());
+        // Round the source, a pixel or so more for where it is rounded to.
+        let mut from = [x0 + sx - 2.0, y0 + sy - 2.0, x1 + sx + 2.0, y1 + sy + 2.0];
+        if s.heal {
+            own += (x1 - x0).max(y1 - y0);
+            from = [
+                from[0].min(x0),
+                from[1].min(y0),
+                from[2].max(x1),
+                from[3].max(y1),
+            ];
+        }
+        let mut before = 0.0f32;
+        for (at, reach) in &laid {
+            if *reach > before
+                && at[0] < from[2]
+                && at[2] > from[0]
+                && at[1] < from[3]
+                && at[3] > from[1]
+            {
+                before = *reach;
+            }
+        }
+        let reach = own + before;
+        far = far.max(reach);
+        laid.push(([x0, y0, x1, y1], reach));
+    }
+    far
 }
 
 /// One layer's share of [`filter_reach`].
@@ -1761,18 +1907,7 @@ fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
         // the offset.
         NodeKind::Clone { strokes } => {
             let scale = max_scale(ancestor_space(doc, *id).compose(node.transform));
-            let far = strokes
-                .iter()
-                .map(|s| {
-                    let offset = s.source[0].abs().max(s.source[1].abs());
-                    let length = match s.bounds().filter(|_| s.heal) {
-                        Some([x0, y0, x1, y1]) => (x1 - x0).max(y1 - y0),
-                        None => 0.0,
-                    };
-                    offset + length
-                })
-                .fold(0.0f32, f32::max);
-            ((far * scale).ceil() as u32).saturating_add(1)
+            ((clone_reach(strokes) * scale).ceil() as u32).saturating_add(1)
         }
         // A block is the average of what it covers, so a change
         // anywhere in one changes the whole of it.
@@ -2637,6 +2772,31 @@ pub fn frame_in_place(doc: &Document, id: NodeId, parent: Transform) -> Result<b
         && t.c.abs() < 1e-6
         && Effect::blur_of(&node.effects) == 0.0
         && reads_in_place(doc, id, node.blend)?)
+}
+
+/// A copy, with no stand-ins of its own, of a frame the reference draws
+/// where it stands (`frame_in_place`, asked in the space the copy puts
+/// the frame in). Faded or masked, the reference draws such a copy in
+/// place too and mixes it back by its fade and mask (its copy arm,
+/// `lays_a_frame_in_place`): on a surface of its own what the frame
+/// holds would have no page. Found as page 4512, a faded and masked copy
+/// of a frame holding a high pass, a third of full scale apart on a
+/// surface.
+pub fn copies_a_frame_in_place(doc: &Document, id: NodeId, parent: Transform) -> bool {
+    let Ok(node) = doc.node(id) else {
+        return false;
+    };
+    let NodeKind::Instance { of, .. } = &node.kind else {
+        return false;
+    };
+    if !copy_children(doc, id).is_ok_and(|parts| parts.is_empty()) {
+        return false;
+    }
+    let Some(back) = doc.node(*of).ok().and_then(|o| invert(o.transform)) else {
+        return false;
+    };
+    let space = parent.compose(node.transform).compose(back);
+    frame_in_place(doc, *of, space).unwrap_or(false)
 }
 
 /// Whether a layer lets everything held to it through: an adjustment, a
@@ -24706,6 +24866,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A clone laid from what an earlier one laid reads as far as the two
+    /// together, and one laid from elsewhere no further than itself.
+    #[test]
+    fn a_clone_of_a_clone_reaches_as_far_as_both() {
+        let dab = |x: f32, source: [f32; 2], heal: bool| chitrakar_doc::PaintStroke {
+            points: vec![[x, 50.0]],
+            radii: vec![10.0],
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            softness: 0.0,
+            erase: false,
+            source,
+            heal,
+            clip: None,
+        };
+        let one = clone_reach(&[dab(100.0, [-60.0, 0.0], false)]);
+        assert_eq!(one, 60.0);
+        let chain = [
+            dab(100.0, [-60.0, 0.0], false),
+            dab(180.0, [-80.0, 0.0], false),
+        ];
+        assert_eq!(clone_reach(&chain), 140.0);
+        let apart = [
+            dab(100.0, [-60.0, 0.0], false),
+            dab(300.0, [-80.0, 0.0], false),
+        ];
+        assert_eq!(clone_reach(&apart), 80.0);
+        // A healing one averages what is under it too.
+        let healed = [
+            dab(100.0, [-60.0, 0.0], false),
+            dab(105.0, [0.0, 90.0], true),
+        ];
+        assert!(clone_reach(&healed) >= 170.0);
+    }
+
+    /// A copy drawn larger reads further, by as much as it is larger.
+    #[test]
+    fn a_larger_copy_reaches_further() {
+        let mut doc = Document::new(400, 300, ColorMode::Rgb);
+        let root = doc.root();
+        let add = |doc: &mut Document, parent, node: Node| {
+            let index = doc.children_of(parent).unwrap().len();
+            doc.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            *doc.children_of(parent).unwrap().last().unwrap()
+        };
+        let mut group = Node::filter("g", Filter::GaussianBlur { sigma: 1.0 });
+        group.kind = NodeKind::Group;
+        let group = add(&mut doc, root, group);
+        add(
+            &mut doc,
+            group,
+            Node::filter("soft", Filter::GaussianBlur { sigma: 5.0 }),
+        );
+        let alone = filter_reach(&doc);
+        let mut copy = Node::filter("copy", Filter::GaussianBlur { sigma: 1.0 });
+        copy.kind = NodeKind::Instance {
+            of: group,
+            replaces: Default::default(),
+        };
+        add(&mut doc, root, copy.clone());
+        assert_eq!(filter_reach(&doc), alone, "as large as its original");
+        copy.transform = Transform {
+            a: 3.0,
+            d: 3.0,
+            ..Transform::default()
+        };
+        add(&mut doc, root, copy);
+        assert_eq!(filter_reach(&doc), alone * 3);
     }
 
     /// Two filters that each reach as far as there is reach together
