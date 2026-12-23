@@ -461,7 +461,18 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // reader passes over (it reads no `@font-face`): this editor's own
         // SVGs carry their bold face that way, and bold text came back in
         // the regular weight.
-        for (family, face) in carried_faces(data) {
+        // Each name the text asks for as it writes it, since the reader
+        // looks for it letter for letter and a page is not told apart by
+        // its capitals: a face carried as "Inter" and asked for as "inter"
+        // was not found, and the text came in in the bundled face.
+        let written = families_written(data);
+        for CarriedFace {
+            family,
+            weight,
+            style,
+            bytes: face,
+        } in carried_faces(data)
+        {
             // Not a face whose glyphs open out past drawing: one carried
             // in a style sheet took the engine's memory to over a gigabyte
             // and the file came in as nothing.
@@ -474,20 +485,24 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
             if chitrakar_render::text::substitutes_past_reason(&face).is_some() {
                 continue;
             }
+            // Nor one with a letter of no outline and bytes left over that
+            // cannot be put right: the reader's own reader of outlines
+            // stops the engine on it.
+            let Some(face) = crate::subset::without_hollow_glyphs(face) else {
+                continue;
+            };
             let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
             fonts.load_font_data(face);
-            // Known by the name its rule gives it as well as its own: by
-            // its own alone, text in "Caladea-BoldItalic" came back in the
-            // bundled face, with no word.
+            // Known by the name, the weight and the lean its rule gives it,
+            // and not its own: by its own alone, text in
+            // "Caladea-BoldItalic" came back in the bundled face, with no
+            // word; and of a face given for the bold and again for the
+            // regular, each cut to its own letters, the first was used for
+            // both, and the letters it did not hold were gone.
             let Some(family) = family else { continue };
             let added: Vec<usvg::fontdb::FaceInfo> = fonts
                 .faces()
                 .filter(|f| !before.contains(&f.id))
-                .filter(|f| {
-                    !f.families
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case(&family))
-                })
                 .cloned()
                 .collect();
             // And by the name as written, escapes and all, which is how the
@@ -495,15 +510,24 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
             // `Say "Hi"` was known only unescaped, and its text came back
             // in the bundled face.
             let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
-            for mut info in added {
-                info.families =
-                    vec![(family.clone(), usvg::fontdb::Language::English_UnitedStates)];
-                if escaped != family {
-                    info.families.push((
-                        escaped.clone(),
-                        usvg::fontdb::Language::English_UnitedStates,
-                    ));
+            let mut names = vec![family.clone()];
+            if escaped != family {
+                names.push(escaped.clone());
+            }
+            for name in &written {
+                let is = |n: &str| name.to_lowercase() == n.to_lowercase();
+                if (is(&family) || is(&escaped)) && !names.contains(name) {
+                    names.push(name.clone());
                 }
+            }
+            for mut info in added {
+                fonts.remove_face(info.id);
+                info.families = names
+                    .iter()
+                    .map(|n| (n.clone(), usvg::fontdb::Language::English_UnitedStates))
+                    .collect();
+                info.weight = usvg::fontdb::Weight(weight);
+                info.style = style;
                 fonts.push_face_info(info);
             }
         }
@@ -528,7 +552,12 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // Only a face some text asks for by name: any face the file carries
     // was enough, and a letter of a span whose face lacked it came out as
     // a box where a face carried for nothing had it.
-    let asked = families_asked(data);
+    let asked: std::collections::HashSet<String> = families_written(data)
+        .iter()
+        .map(|n| n.to_lowercase())
+        .collect();
+    let rests: std::sync::Mutex<std::collections::HashMap<_, Option<usvg::fontdb::ID>>> =
+        Default::default();
     opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
         let elsewhere = db
             .faces()
@@ -545,10 +574,41 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 .unwrap_or(false)
             });
         if elsewhere {
-            None
-        } else {
-            fallback(c, used, db)
+            return None;
         }
+        // A letter the line's own face lacks is set from the bundled one
+        // with nothing in it but what that face lacks: a fallback that has
+        // every letter of the line is set in place of them all, and one
+        // tick put a whole line of Liberation Serif in DejaVu Sans. (Not a
+        // letter that joins its neighbours, which is shaped with them.)
+        let first = used.first().filter(|id| !bundled.contains(id));
+        if let Some(first) = first.filter(|_| chitrakar_render::text::stands_alone(c)) {
+            let mut rests = rests.lock().unwrap_or_else(|p| p.into_inner());
+            if !rests.contains_key(first) && rests.len() < 16 {
+                let made = db
+                    .with_face_data(*first, |data, index| {
+                        crate::subset::answering_only(
+                            FACE,
+                            chitrakar_render::text::characters_lacking(FACE, data, index),
+                        )
+                    })
+                    .flatten()
+                    .and_then(|rest| {
+                        let source = usvg::fontdb::Source::Binary(std::sync::Arc::new(rest));
+                        std::sync::Arc::make_mut(db)
+                            .load_font_source(source)
+                            .first()
+                            .copied()
+                    });
+                rests.insert(*first, made);
+            }
+            if let Some(Some(rest)) = rests.get(first) {
+                if !used.contains(rest) {
+                    return Some(*rest);
+                }
+            }
+        }
+        fallback(c, used, db)
     });
     opt.font_family = "DejaVu Sans".to_string();
     // A browser's size for text that says none, and for an `em`: the
@@ -1061,7 +1121,7 @@ fn without_urls(text: &str) -> String {
 /// bytes was handed to the font list, which asked for room for them all
 /// and stopped the engine. Held to a total, as everything a file asks
 /// for is.
-fn carried_faces(data: &[u8]) -> Vec<(Option<String>, Vec<u8>)> {
+fn carried_faces(data: &[u8]) -> Vec<CarriedFace> {
     const MOST: usize = 32 << 20;
     let Ok(text) = std::str::from_utf8(data) else {
         return Vec::new();
@@ -1086,10 +1146,62 @@ fn carried_faces(data: &[u8]) -> Vec<(Option<String>, Vec<u8>)> {
         let fits = tables.is_some_and(|n| n > 0 && 12 + 16 * n <= bytes.len());
         if single && fits && total + bytes.len() <= MOST {
             total += bytes.len();
-            out.push((face_family(text, &lower, range), bytes));
+            let (weight, style) = face_look(&lower, &range);
+            out.push(CarriedFace {
+                family: face_family(text, &lower, range),
+                weight,
+                style,
+                bytes,
+            });
         }
     }
     out
+}
+
+/// A face an SVG carries, and what its rule says of it.
+struct CarriedFace {
+    family: Option<String>,
+    weight: u16,
+    style: usvg::fontdb::Style,
+    bytes: Vec<u8>,
+}
+
+/// The weight and the lean the `@font-face` rule round `at` gives its
+/// face, a regular upright one where it says neither, as a style sheet
+/// reads it. Of a range of weights, the regular where it holds that.
+fn face_look(lower: &str, at: &std::ops::Range<usize>) -> (u16, usvg::fontdb::Style) {
+    let start = lower[..at.start].rfind("@font-face").unwrap_or(at.start);
+    let end = at.end + lower[at.end..].find('}').unwrap_or(lower.len() - at.end);
+    let said = unquoted(&entities_read(&format!(
+        "{};{}",
+        &lower[start..at.start],
+        &lower[at.end..end]
+    )));
+    let value = |property: &str| -> Option<String> {
+        said.split([';', '{']).find_map(|d| {
+            let (name, value) = d.split_once(':')?;
+            (name.trim() == property).then(|| value.trim().to_string())
+        })
+    };
+    let weights: Vec<u16> = value("font-weight")
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|w| match w {
+            "normal" => Some(400),
+            "bold" => Some(700),
+            n => n.parse::<f32>().ok().map(|n| n.clamp(1.0, 1000.0) as u16),
+        })
+        .collect();
+    let weight = match (weights.iter().min(), weights.iter().max()) {
+        (Some(a), Some(b)) => 400u16.clamp(*a, *b),
+        _ => 400,
+    };
+    let style = match value("font-style").as_deref() {
+        Some(s) if s.starts_with("italic") => usvg::fontdb::Style::Italic,
+        Some(s) if s.starts_with("oblique") => usvg::fontdb::Style::Oblique,
+        _ => usvg::fontdb::Style::Normal,
+    };
+    (weight, style)
 }
 
 /// The family the `@font-face` rule round `at` names its face — the name
@@ -1135,14 +1247,15 @@ fn face_family(text: &str, lower: &str, at: std::ops::Range<usize>) -> Option<St
 
 /// The families the file's text asks for by name, in its `font-family`
 /// attributes and style properties — not those its `@font-face` rules
-/// name, which name every face carried — lowercased, with each quoted name
-/// as it is written as well as unescaped.
-fn families_asked(data: &[u8]) -> std::collections::HashSet<String> {
+/// name, which name every face carried — as they are written, with each
+/// quoted name unescaped as well.
+fn families_written(data: &[u8]) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     let Ok(text) = std::str::from_utf8(data) else {
         return out;
     };
-    let lower = text.to_lowercase();
+    // (Letter for letter as long as the text it is looked for in.)
+    let lower = text.to_ascii_lowercase();
     let mut from = 0;
     while let Some(found) = lower[from..].find("font-family") {
         let at = from + found;
@@ -1153,7 +1266,7 @@ fn families_asked(data: &[u8]) -> std::collections::HashSet<String> {
                 continue;
             }
         }
-        let rest = lower[from..].trim_start();
+        let rest = text[from..].trim_start();
         let Some(rest) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
             continue;
         };
@@ -1173,7 +1286,7 @@ fn families_asked(data: &[u8]) -> std::collections::HashSet<String> {
     while let Some(found) = lower[from..].find("font") {
         let at = from + found;
         from = at + 4;
-        let rest = lower[from..].trim_start();
+        let rest = text[from..].trim_start();
         let Some(rest) = rest.strip_prefix(':') else {
             continue;
         };
@@ -7113,6 +7226,133 @@ mod tests {
             alone, beside,
             "the Hebrew is set as it was without the unused face"
         );
+    }
+
+    /// How far across text set in a carried face runs, in each of these
+    /// files: the furthest point of any of its outlines, and how many
+    /// outlines there are.
+    fn set_in(sheet: &str, text: &str) -> (f32, usize) {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="80"><style>{sheet}</style>{text}</svg>"#
+        );
+        let got = import_svg(svg.as_bytes()).unwrap();
+        let mut far = (0.0f32, 0);
+        for n in &got.shapes {
+            if let chitrakar_doc::NodeKind::Vector {
+                shape:
+                    chitrakar_doc::VectorShape::Path {
+                        points, subpaths, ..
+                    },
+                ..
+            } = &n.kind
+            {
+                far.1 += 1 + subpaths.len();
+                for p in points.iter().chain(subpaths.iter().flatten()) {
+                    far.0 = far
+                        .0
+                        .max(n.transform.a * p[0] + n.transform.c * p[1] + n.transform.e);
+                }
+            }
+        }
+        far
+    }
+
+    fn rule(name: &str, more: &str, face: &[u8]) -> String {
+        format!(
+            r#"@font-face{{font-family:"{name}";{more}src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
+            crate::svg::base64_for_tests(face)
+        )
+    }
+
+    /// A face carried once for the regular and again for the bold, each cut
+    /// to its own letters, sets each text in its own: the first was used
+    /// for both, and the letters it did not hold were gone.
+    #[test]
+    fn two_cuts_of_a_carried_face_each_set_their_own_text() {
+        let serif = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        let cut = |text: &str| {
+            let asked = chitrakar_render::text::glyphs_a_reader_may_ask(serif, text);
+            crate::subset::subset_ttf_for_web(serif, &asked).unwrap()
+        };
+        let sheet =
+            rule("Two", "", &cut("Sale")) + &rule("Two", "font-weight:bold;", &cut("Weekend"));
+        let words = r#"<text y="50" font-size="40" font-family="Two">Sale</text><text y="50" font-size="40" font-family="Two" font-weight="bold">Weekend</text>"#;
+        let whole = rule("Two", "", serif);
+        assert_eq!(set_in(&sheet, words), set_in(&whole, words));
+    }
+
+    /// A family's name is the same however it is capitalled, and a letter
+    /// its face lacks is the only one set in another.
+    #[test]
+    fn a_carried_face_is_found_in_any_case_and_kept_for_what_it_has() {
+        let mono = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        let text = |family: &str, said: &str| {
+            format!(r#"<text y="50" font-size="40" font-family="{family}">{said}</text>"#)
+        };
+        let sheet = rule("Fixed Face", "", mono);
+        let (own, _) = set_in(&sheet, &text("Fixed Face", "iiiiiiiiii"));
+        let (other, _) = set_in(&sheet, &text("fixed face", "iiiiiiiiii"));
+        let (bundled, _) = set_in(&sheet, &text("Nothing", "iiiiiiiiii"));
+        assert!(own > bundled * 1.5, "{own} against {bundled}");
+        assert_eq!(own, other);
+        // A character the monospaced face has no glyph for and the bundled
+        // one has.
+        let lacks = chitrakar_render::text::characters_lacking(FACE, mono, 0);
+        let c = lacks
+            .iter()
+            .filter_map(|(c, _)| char::from_u32(*c))
+            .find(|c| c.is_alphabetic())
+            .unwrap();
+        let (with, n) = set_in(&sheet, &text("Fixed Face", &format!("{c}iiiiiiiiii")));
+        assert!(with > own, "{c}: {with} against {own}");
+        assert!(
+            n > set_in(&sheet, &text("Fixed Face", " iiiiiiiiii")).1,
+            "{c} is drawn"
+        );
+    }
+
+    /// A carried face with a letter of no contours and bytes left over is
+    /// read: it stopped the engine.
+    #[test]
+    fn a_carried_face_with_a_hollow_letter_is_read() {
+        let asked = chitrakar_render::text::glyphs_a_reader_may_ask(FACE, "Ham");
+        let mut face = crate::subset::subset_ttf_for_web(FACE, &asked).unwrap();
+        // The "a" said to have no contours, its outline left behind.
+        let find = |face: &[u8], tag: &[u8; 4]| {
+            let n = u16::from_be_bytes([face[4], face[5]]) as usize;
+            (0..n)
+                .map(|i| &face[12 + i * 16..28 + i * 16])
+                .find(|r| &r[..4] == tag)
+                .map(|r| u32::from_be_bytes([r[8], r[9], r[10], r[11]]) as usize)
+                .unwrap()
+        };
+        let id = chitrakar_render::text::glyphs_a_reader_may_ask(FACE, "a");
+        let id = *id.first().unwrap() as usize;
+        let loca = find(&face, b"loca") + id * 4;
+        let at = u32::from_be_bytes(face[loca..loca + 4].try_into().unwrap()) as usize;
+        let at = find(&face, b"glyf") + at;
+        face[at..at + 2].copy_from_slice(&[0, 0]);
+        let text = r#"<text y="50" font-size="40" font-family="Hollow">Ham</text>"#;
+        let (far, _) = set_in(&rule("Hollow", "", &face), text);
+        assert!(far > 80.0, "the m is where it was: {far}");
+    }
+
+    #[test]
+    fn a_face_rules_weight_and_lean_are_read() {
+        use usvg::fontdb::Style;
+        let look = |more: &str| {
+            let sheet = rule("X;font-weight:900", more, b"").to_lowercase();
+            let at = sheet.find("data:").unwrap()..sheet.find(") format").unwrap();
+            face_look(&sheet, &at)
+        };
+        assert_eq!(look(""), (400, Style::Normal));
+        assert_eq!(look("font-weight:bold;"), (700, Style::Normal));
+        assert_eq!(look("font-weight: 100 900 ;"), (400, Style::Normal));
+        assert_eq!(
+            look("font-weight:500 900;font-style:oblique 10deg;"),
+            (500, Style::Oblique)
+        );
+        assert_eq!(look("font-style:italic;"), (400, Style::Italic));
     }
 
     /// A face a drawing carries in its style sheet is the face its text

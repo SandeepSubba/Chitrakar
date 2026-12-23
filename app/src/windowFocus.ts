@@ -314,6 +314,17 @@ export function keepPanelFocus(doc: Document = document): void {
   let chain: Element[] = [];
   /** Where the held stop was on screen, for finding the one nearest. */
   let where: [number, number] = [0, 0];
+  /** Whether it was last reached by a press, and when one was made. */
+  let pressed = false;
+  let pressAt = -Infinity;
+  doc.addEventListener(
+    "pointerdown",
+    () => {
+      pressAt = performance.now();
+      pressed = true;
+    },
+    true,
+  );
   const inMenu = (el: Element) => !!el.closest("[role=menu]");
   doc.addEventListener(
     "focusin",
@@ -330,6 +341,7 @@ export function keepPanelFocus(doc: Document = document): void {
         held = null;
       } else if (panel) {
         held = el;
+        pressed = performance.now() - pressAt <= 300;
         const r = el.getBoundingClientRect();
         where = [r.left + r.width / 2, r.top + r.height / 2];
         chain = [];
@@ -412,7 +424,14 @@ export function keepPanelFocus(doc: Document = document): void {
         return Math.abs(r.top + r.height / 2 - where[1]) * 4 + Math.abs(r.left + r.width / 2 - where[0]);
       };
       const nearest = stops.reduce((a, b) => (far(b) < far(a) ? b : a));
-      (picked ?? nearest).focus({ preventScroll: true });
+      const next = picked ?? nearest;
+      // A row is the keyboard's (`dataset.keys`) if what was lost was:
+      // handed on from one pressed with the pointer, the next Delete is
+      // nobody's, where it took the layer beside the one deleted.
+      if (next.matches("li[data-id]")) {
+        next.dataset.keys = (lost.matches("li[data-id]") ? lost.dataset.keys === "1" : !pressed) ? "1" : "";
+      }
+      next.focus({ preventScroll: true });
       return;
     }
   };

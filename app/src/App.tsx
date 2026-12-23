@@ -1297,9 +1297,27 @@ if (typeof document !== "undefined") {
  * going through the list) rather than pressed with the pointer. Chromium
  * matches `:focus-visible` on a pressed row as soon as any key is
  * pressed, Shift included, so Shift+arrow on a clicked row went through
- * the list instead of nudging the layer. */
+ * the list instead of nudging the layer.
+ *
+ * Kept on the row (`dataset.keys`) and as it was where the editor itself
+ * puts the focus back — after a rename, a menu, a move in the list, a row
+ * deleted beside it (`keepPanelFocus`, which hands it on). Taken for the
+ * keyboard's whenever no press had just been made, a second Delete took
+ * the next layer in the list, and the arrows left the picked one lying. */
 let pointerAt = -Infinity;
+/** When a key that carries the focus along was last pressed, and any
+ * other. */
+let walkedAt = -Infinity;
+let keyedAt = -Infinity;
 if (typeof document !== "undefined") {
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (/^(Tab|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(e.key)) walkedAt = performance.now();
+      else keyedAt = performance.now();
+    },
+    true,
+  );
   document.addEventListener(
     "pointerdown",
     (e) => {
@@ -1313,7 +1331,13 @@ if (typeof document !== "undefined") {
     "focusin",
     (e) => {
       const row = e.target instanceof HTMLElement && e.target.matches(".layer-list li[data-id]") ? e.target : null;
-      if (row) row.dataset.keys = performance.now() - pointerAt > 300 ? "1" : "";
+      if (!row) return;
+      const now = performance.now();
+      if (walkedAt > Math.max(pointerAt, keyedAt) && now - walkedAt <= 300) row.dataset.keys = "1";
+      else if (now - pointerAt <= 300) row.dataset.keys = "";
+      // Neither, and never reached before: the editor's own doing just
+      // after a press or a key, and a screen reader's otherwise.
+      else if (row.dataset.keys === undefined) row.dataset.keys = now - Math.max(pointerAt, keyedAt) > 1000 ? "1" : "";
     },
     true,
   );
@@ -8247,12 +8271,16 @@ export function App() {
   const layersInBand = (band: [number, number, number, number]): NodeId[] => {
     if (!session) return [];
     const [x0, y0, x1, y1] = band;
+    // With one shown on its own, only it, or nothing where it is inside a
+    // group: a band over the bare page picked what nobody could see, for
+    // an arrow or Delete.
+    const seen = seenLayers();
     return layers
       .filter(
         (l) =>
           l.depth === 0 &&
           !l.locked &&
-          l.visible &&
+          seen.has(l.id) &&
           l.kind !== "adjustment" &&
           l.kind !== "filter",
       )
@@ -11812,6 +11840,9 @@ export function App() {
      * to lift the row (`ROW_LIFT_MS`); till then moving is scrolling. A
      * mouse's or a pen's is lifted from the start. */
     lifted: boolean;
+    finger: boolean;
+    /** Takes the drag back, wherever it has got to. */
+    letGo: () => void;
     timer?: number;
   } | null>(null);
   const layerListRef = useRef<HTMLUListElement>(null);
@@ -11841,6 +11872,8 @@ export function App() {
     // finger carries it, as a phone's own lists are reordered.
     const finger = e.pointerType === "touch";
     const drag: NonNullable<typeof layerDragRef.current> = {
+      finger,
+      letGo: () => onCancel(),
       by: e.pointerId,
       id,
       startY: e.clientY,
@@ -12983,7 +13016,9 @@ export function App() {
   useEffect(() => {
     const arrived = (e: FocusEvent) => {
       const el = e.target instanceof HTMLElement ? e.target : null;
-      if (el?.matches(".layer-list li[data-id]")) reachedRow.current = Number(el.getAttribute("data-id"));
+      if (el?.matches(".layer-list li[data-id]") && el.dataset.keys === "1") {
+        reachedRow.current = Number(el.getAttribute("data-id"));
+      }
     };
     window.addEventListener("focusin", arrived);
     return () => window.removeEventListener("focusin", arrived);
@@ -16067,10 +16102,10 @@ export function App() {
    * longer opens — moved, deleted, a disk not there — is taken off the
    * recent list, since offering it again would only fail again. */
   /** Open a file by its path; whether a document of the editor's own
-   * opened from it. */
-  const openPath = async (path: string): Promise<boolean> => {
+   * opened from it, or `null` where the person would rather keep the page
+   * (`still`, asked at the press and again once it is read). */
+  const openPath = async (path: string, still = stillAsAsked()): Promise<boolean | null> => {
     let bytes: Uint8Array;
-    const still = stillAsAsked();
     try {
       bytes = await readPath(path);
     } catch (err) {
@@ -16080,7 +16115,7 @@ export function App() {
       if (/not found|no such file|cannot find|os error 2\b|os error 3\b/i.test(String(err))) forget(path);
       return false;
     }
-    if (!still()) return false;
+    if (!still()) return null;
     if (importKind(path, bytes.subarray(0, 1024)) !== "document") {
       openForeign(new File([bytes as BlobPart], baseName(path), { type: imageType(path) ?? "" }));
       return false;
@@ -16191,12 +16226,19 @@ export function App() {
   const stillAsAsked = () => {
     const live = liveSession.current;
     const at = live?.history_mark();
+    // What was half made at the press was asked about then.
+    const made = halfDrawn.current;
     return () =>
-      (liveSession.current === live && live?.history_mark() === at && !halfDrawn.current) || mayDiscardNow.current();
+      (liveSession.current === live &&
+        live?.history_mark() === at &&
+        (halfDrawn.current === "" || halfDrawn.current === made)) ||
+      mayDiscardNow.current();
   };
-  /** A path or a text block in the making, which is in no step yet. */
-  const halfDrawn = useRef(false);
-  halfDrawn.current = (tool === "Pen" && penPoints.length >= 2) || inlineText !== null;
+  /** A path or a text block in the making, which is in no step yet, by
+   * what there is of it; nothing where there is none. */
+  const halfDrawn = useRef("");
+  halfDrawn.current =
+    tool === "Pen" && penPoints.length >= 2 ? `path ${penPoints.length}` : inlineText !== null ? `text ${inlineText}` : "";
 
   const openFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -17265,6 +17307,7 @@ export function App() {
         // is asked about the same as by any other way in.
         if (!mayDiscard()) return;
       }
+      const still = stillAsAsked();
       // A document that would not open has said so and is let go of; the
       // next one dropped beside it is tried, where it was told it could
       // not open "one at a time" after nothing had. What came with them
@@ -17279,6 +17322,8 @@ export function App() {
         } catch (err) {
           alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
         }
+        // What was drawn while it was read is asked about, as Open asks.
+        if (bytes !== null && !still()) return;
         const all = bytes;
         opened = all !== null && (await saidOpening(doc.name, all.length, () => openDocumentBytes(all, doc.name)));
         if (!opened) {
@@ -17442,11 +17487,14 @@ export function App() {
       // Each document in turn until one opens: one that would not has
       // said so, and the next is not then told "one at a time".
       let at = "";
-      let opened = false;
+      let opened: boolean | null = false;
+      const still = stillAsAsked();
       for (const [p, k] of rest) {
         if (k !== "document") continue;
         at = p;
-        opened = await openPath(p);
+        opened = await openPath(p, still);
+        // Kept, and nothing that came beside it is opened over it either.
+        if (opened === null) return;
         rest = rest.filter(([q]) => q !== p);
         if (opened) break;
       }
@@ -21422,10 +21470,9 @@ export function App() {
                     // starting in Hebrew was set left to right here, and
                     // the caret and a selection stood over other letters.
                     unicodeBidi: "plaintext",
-                    // A justified paragraph's last line is set at the
-                    // left on the page, whichever way it reads; read
-                    // right to left here it went to the right.
-                    textAlignLast: spec.align === "Justify" && spec.width > 0 ? "left" : undefined,
+                    // A justified paragraph's last line sits where the
+                    // paragraph reads from, here as on the page.
+                    textAlignLast: spec.align === "Justify" && spec.width > 0 ? "start" : undefined,
                     fontStyle: spec.italic ? "italic" : "normal",
                     fontWeight: spec.bold ? "bold" : "normal",
                     caretColor: caret,
@@ -22416,6 +22463,18 @@ export function App() {
                 // not already among the picked, as the canvas does.
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  // With a row in hand it is one or the other, as on the
+                  // canvas: a finger held on, its row not carried anywhere
+                  // yet, is asking; and the other button pressed in the
+                  // middle of a drag takes the drag back. The menu opened
+                  // over a row that was still dropped behind it.
+                  const inHand = layerDragRef.current;
+                  if (inHand) {
+                    if (inHand.finger && inHand.active) return;
+                    inHand.letGo();
+                    // (A Mac's Ctrl-press is the left button's, and asks.)
+                    if (inHand.active || (!inHand.finger && e.button === 2)) return;
+                  }
                   if (!selectionSet.includes(l.id)) {
                     setSelected(l.id);
                     setMultiSel([]);

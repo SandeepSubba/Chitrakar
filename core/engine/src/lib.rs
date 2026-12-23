@@ -1104,6 +1104,9 @@ pub struct Session {
     /// The scale the window is drawn at and carried up from, where what it
     /// reads is more than can be drawn at its own (`Session::read_at`).
     read_at: Option<f32>,
+    /// The most pixels drawn for one frame of such a window; a test asks
+    /// for fewer.
+    far_pixels: f32,
     /// Whether any layer is held to the one below it — `held_bounds`
     /// has nothing to find in a document with none.
     has_held: bool,
@@ -1203,6 +1206,7 @@ impl Session {
             has_copies: false,
             reaches: false,
             read_at: None,
+            far_pixels: FAR_PIXELS_MOST,
             has_held: false,
         }
     }
@@ -14856,19 +14860,20 @@ impl Session {
     /// pixels, to come out as it is on the whole page: what the filters and
     /// clones read for it, and round that what the effects and the
     /// feathers do. In document units.
-    fn read_round(&self, clip: ClipRect, view: Transform) -> [f32; 4] {
+    fn read_round(
+        &self,
+        clip: ClipRect,
+        view: Transform,
+        showing: chitrakar_render::Showing,
+    ) -> [f32; 4] {
         let scale = view.a;
         let on = [
             (clip.x0 as f32 - view.e) / scale,
-            (clip.y0 as f32 - view.f) / scale,
+            (clip.y0 as f32 - view.f) / view.d,
             (clip.x1 as f32 - view.e) / scale,
-            (clip.y1 as f32 - view.f) / scale,
+            (clip.y1 as f32 - view.f) / view.d,
         ];
-        let read = if self.reaches {
-            chitrakar_render::read_for(&self.doc, on)
-        } else {
-            on
-        };
+        let read = chitrakar_render::read_for_showing(&self.doc, on, showing);
         let near = (chitrakar_render::effects_reach(&self.doc) * 2.0
             + chitrakar_render::softening_reach(&self.doc)
             + 2.0 / scale)
@@ -14894,7 +14899,7 @@ impl Session {
             return None;
         }
         // (An effect or a feather alone never asks for more than the margin.)
-        let [x0, y0, x1, y1] = self.read_round(full, view);
+        let [x0, y0, x1, y1] = self.read_round(full, view, self.showing);
         // No further than the margin always drawn, and nothing is lost.
         let past = PAST_THE_WINDOW as f32;
         let within = |v: f32, o: f32, end: u32| {
@@ -14910,7 +14915,7 @@ impl Session {
         }
         let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0) * scale * scale;
         let mut by = 1.0f32;
-        while area / (by * by) > FAR_PIXELS_MOST && by < 4096.0 {
+        while area / (by * by) > self.far_pixels && by < 4096.0 {
             by *= std::f32::consts::SQRT_2;
         }
         (by > 1.0).then_some(scale / by)
@@ -14920,12 +14925,33 @@ impl Session {
     /// the window: just what it reads is drawn, on whichever side that is,
     /// at the window's own scale or at `read_at` and carried up.
     fn repaint_far(&mut self, clip: ClipRect, view: Transform) -> Result<(), EngineError> {
+        self.scratch = None;
+        let Some(mut cache) = self.cache.take() else {
+            return Ok(());
+        };
+        let drawn = self.draw_far(&mut cache, clip, view, self.read_at, self.showing);
+        self.cache = Some(cache);
+        self.pixels_recomputed += drawn?;
+        Ok(())
+    }
+
+    /// `clip` of `out`, seen through `view`, drawn from all of the page it
+    /// reads, on whichever side that is: at the view's own scale, or at
+    /// `read_at` and carried up. The pixels it took.
+    fn draw_far(
+        &self,
+        out: &mut Surface,
+        clip: ClipRect,
+        view: Transform,
+        read_at: Option<f32>,
+        showing: chitrakar_render::Showing,
+    ) -> Result<u64, EngineError> {
         let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
         // Drawn smaller, on the page's own grid, so that each region of the
         // window finds the same pixels; and the page a whole number of them
         // each way, since a last one it half covers is see-through, and a
         // twirl reading past the edge drew that all along its rays.
-        let on = match self.read_at {
+        let on = match read_at {
             // (A hair under a whole number, which rounding up brings to it;
             // a hair over would be one more, empty.)
             Some(scale) => Transform {
@@ -14935,7 +14961,7 @@ impl Session {
             },
             None => view,
         };
-        let [x0, y0, x1, y1] = self.read_round(clip, view);
+        let [x0, y0, x1, y1] = self.read_round(clip, view, showing);
         let across = |v: f32| v * on.a + on.e;
         let down = |v: f32| v * on.d + on.f;
         let (rx, ry) = (across(x0).floor() as i64 - 1, down(y0).floor() as i64 - 1);
@@ -14943,7 +14969,6 @@ impl Session {
             (across(x1).ceil() as i64 + 1 - rx).max(1) as u32,
             (down(y1).ceil() as i64 + 1 - ry).max(1) as u32,
         );
-        self.scratch = None;
         let mut surface = Surface::new(sw, sh);
         let shifted = Transform::translation(-rx as f32, -ry as f32).compose(on);
         let compute = ClipRect {
@@ -14952,8 +14977,7 @@ impl Session {
             x1: sw,
             y1: sh,
         };
-        let showing = self.showing;
-        if self.read_at.is_none() {
+        if read_at.is_none() {
             let within = |v: u32, r: i64, most: u32| (v as i64 - r).clamp(0, most as i64) as u32;
             surface.wanted = Some(ClipRect {
                 x0: within(clip.x0, rx, sw),
@@ -14973,18 +14997,17 @@ impl Session {
                 showing,
             )?;
         }
-        let cache = self.cache.as_mut().unwrap();
-        let w = cache.width as i64;
+        let w = out.width as i64;
         let got = |x: i64, y: i64| -> chitrakar_color::LinearRgba {
             if x < 0 || y < 0 || x >= sw as i64 || y >= sh as i64 {
                 return chitrakar_color::LinearRgba::TRANSPARENT;
             }
             surface.pixels[(y * sw as i64 + x) as usize]
         };
-        if self.read_at.is_none() {
+        if read_at.is_none() {
             for y in clip.y0 as i64..clip.y1 as i64 {
                 for x in clip.x0 as i64..clip.x1 as i64 {
-                    cache.pixels[(y * w + x) as usize] = got(x - rx, y - ry);
+                    out.pixels[(y * w + x) as usize] = got(x - rx, y - ry);
                 }
             }
         } else {
@@ -14992,9 +15015,9 @@ impl Session {
             // clear, and its edge is not mixed with what is not there.
             let last = |side: f32| (side.round() as i64 - 1).max(0);
             let (lx, ly) = (last(pw * on.a), last(ph * on.d));
-            let from = |v: u32, o: f32, side: f32, by: f32, last: i64| {
-                let at = (v as f32 + 0.5 - o) / view.a;
-                let half = 0.5 / view.a;
+            let from = |v: u32, o: f32, k: f32, side: f32, by: f32, last: i64| {
+                let at = (v as f32 + 0.5 - o) / k;
+                let half = 0.5 / k;
                 if at + half <= 0.0 || at - half >= side {
                     return None;
                 }
@@ -15004,13 +15027,13 @@ impl Session {
                 Some((held(low as i64), held(low as i64 + 1), s - low))
             };
             let across: Vec<_> = (clip.x0..clip.x1)
-                .map(|x| from(x, view.e, pw, on.a, lx))
+                .map(|x| from(x, view.e, view.a, pw, on.a, lx))
                 .collect();
             for y in clip.y0..clip.y1 {
-                let down = from(y, view.f, ph, on.d, ly);
+                let down = from(y, view.f, view.d, ph, on.d, ly);
                 for (x, over) in (clip.x0..clip.x1).zip(&across) {
                     let i = (y as i64 * w + x as i64) as usize;
-                    cache.pixels[i] = match (down, over) {
+                    out.pixels[i] = match (down, over) {
                         (Some((y0, y1, fy)), Some((x0, x1, fx))) => {
                             let mix = |a: chitrakar_color::LinearRgba,
                                        b: chitrakar_color::LinearRgba,
@@ -15030,8 +15053,7 @@ impl Session {
                 }
             }
         }
-        self.pixels_recomputed += compute.area();
-        Ok(())
+        Ok(compute.area())
     }
 
     /// The frame as it is presented: `frame` brought up to date with the
@@ -16036,8 +16058,10 @@ impl Session {
                     | chitrakar_doc::Filter::Pixelate { .. } => 12,
                     _ => 0,
                 };
+                // Both at once: the larger of the two alone was counted,
+                // and a median behind a soft mask stopped the engine.
                 let soft = node.mask.as_ref().is_some_and(|m| m.feather > 0.0);
-                planes.max(if soft { 12 } else { 0 })
+                planes + if soft { 12 } else { 0 }
             }
             NodeKind::Instance { of, .. } => Self::works_in(doc, *of, depth + 1),
             _ => 0,
@@ -16343,6 +16367,54 @@ impl Session {
         // a softened mask the border crossed came out hard all along it,
         // the file unlike the screen — a part of the page along its
         // border, and the whole page along the page's edge.
+        // Each way by what fills the whole pixels it comes out at (see
+        // below).
+        let to = Transform {
+            a: pw as f32 / w,
+            d: ph as f32 / h,
+            e: -x * pw as f32 / w,
+            f: -y * ph as f32 / h,
+            ..Default::default()
+        };
+        // A part of the page that reads further than that room is drawn
+        // from all it reads, as the window over it is: held to the room, a
+        // clone from across a photograph stopped at a straight line in the
+        // file, and what it had covered showed.
+        if let Some([rx, ry, rw, rh]) = region {
+            let reach = chitrakar_render::reach_past_box(&self.doc, [rx, ry, rx + rw, ry + rh]);
+            if reach as f32 * scale > PAST_THE_WINDOW as f32 {
+                let full = ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: pw,
+                    y1: ph,
+                };
+                let everything = chitrakar_render::Showing::Everything;
+                let [x0, y0, x1, y1] = self.read_round(full, to, everything);
+                let deep = self.surfaces_deep() + self.part_of_page(pw, ph, scale);
+                let sharpen = self.output_sharpen > 0.0;
+                // Drawn smaller and carried up where there is no room for
+                // it at its own size, down to a quarter.
+                for by in [1.0, 1.42, 2.0, 2.83, 4.0f32] {
+                    let k = to.a / by;
+                    let (bw, bh) = (
+                        ((x1 - x0) * k).ceil().max(1.0) as u32 + 4,
+                        ((y1 - y0) * k).ceil().max(1.0) as u32 + 4,
+                    );
+                    if chitrakar_doc::canvas_fits(bw, bh)
+                        && Self::export_room(bw.max(pw), bh.max(ph), 0, sharpen, deep)
+                    {
+                        let mut surface = Surface::new(pw, ph);
+                        let read_at = (by > 1.0).then_some(k);
+                        self.draw_far(&mut surface, full, to, read_at, everything)?;
+                        return Ok(surface);
+                    }
+                }
+                return Err(EngineError::BadCommand(format!(
+                    "there is not enough memory left to make a picture of {pw} × {ph}; remove some layers, or make it smaller"
+                )));
+            }
+        }
         let past = self.export_past_at(scale, region);
         let (sw, sh) = (pw.saturating_add(2 * past), ph.saturating_add(2 * past));
         let past = if chitrakar_doc::canvas_fits(sw, sh) {
@@ -17795,33 +17867,26 @@ impl Session {
         // blur, a feathered edge, a shadow: drawn alone, a pixel at a
         // feathered edge had no neighbours to be softened by and picked
         // up the colour of one side or the other.
-        let reach = chitrakar_render::filter_reach(&self.doc) as f32
-            + chitrakar_render::effects_reach(&self.doc)
-            + chitrakar_render::softening_reach(&self.doc);
-        let pad = if reach.is_finite() {
-            reach.ceil().clamp(0.0, 1024.0) as u32
-        } else {
-            0
-        };
-        let side = 2 * pad + 1;
-        let mut surface = Surface::new(side, side);
+        // All of it, however far: held to a thousand pixels each way, the
+        // colour under a clone from further off was the one it covered.
+        // (From a smaller drawing where that is most of a big page.)
+        let mut one = Surface::new(1, 1);
         let clip = ClipRect {
             x0: 0,
             y0: 0,
-            x1: side,
-            y1: side,
+            x1: 1,
+            y1: 1,
         };
-        let at = Transform::translation(pad as f32 - x.floor(), pad as f32 - y.floor());
+        let at = Transform::translation(-x.floor(), -y.floor());
         // What the view shows: one layer on its own, or the picture before
         // its adjustments. Read off the whole page, the eyedropper picked
         // an inverted colour that was nowhere on the screen.
-        if self.showing != chitrakar_render::Showing::Everything {
-            chitrakar_render::render_showing_at(&self.doc, &mut surface, clip, at, self.showing)
-                .ok()?;
-        } else {
-            chitrakar_render::render_region_at(&self.doc, &mut surface, clip, at).ok()?;
-        }
-        Some(surface.get(pad, pad).to_srgb8())
+        let [x0, y0, x1, y1] = self.read_round(clip, at, self.showing);
+        let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+        let read_at = (area > FAR_PIXELS_MOST).then(|| (FAR_PIXELS_MOST / area).sqrt());
+        self.draw_far(&mut one, clip, at, read_at, self.showing)
+            .ok()?;
+        Some(one.get(0, 0).to_srgb8())
     }
 
     /// Topmost clickable node at a document-space point.
@@ -28794,6 +28859,9 @@ mod tests {
     fn a_wide_twirl_zoomed_in_is_the_page() {
         for (w, h, zoom, soft) in [(700u32, 500u32, 4.0f32, false), (1201, 899, 4.37, true)] {
             let mut s = Session::new(w, h, ColorMode::Rgb);
+            if soft {
+                s.far_pixels = 400_000.0;
+            }
             for (i, (x, y)) in [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)]
                 .into_iter()
                 .enumerate()
@@ -28899,6 +28967,77 @@ mod tests {
                 })
                 .unwrap();
             }
+        }
+    }
+
+    /// A part of the page exported, and a colour picked, have what a clone
+    /// brings there from a long way off.
+    #[test]
+    fn a_part_exported_has_what_was_cloned_from_far_off() {
+        let mut s = Session::new(1600, 120, ColorMode::Rgb);
+        let mut far = chitrakar_doc::Node::vector(
+            "far",
+            VectorShape::Rect {
+                width: 60.0,
+                height: 60.0,
+                radius: 0.0,
+            },
+        );
+        far.transform = Transform::translation(20.0, 30.0);
+        if let NodeKind::Vector { fill, .. } = &mut far.kind {
+            *fill = Some(AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            });
+        }
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(far),
+        })
+        .unwrap();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(chitrakar_doc::Node::clone_layer("retouch")),
+        })
+        .unwrap();
+        let clone = s.document().children_of(root).unwrap()[1];
+        s.apply(Command::AddStroke {
+            id: clone,
+            index: 0,
+            on_mask: false,
+            stroke: Box::new(chitrakar_doc::PaintStroke {
+                points: vec![[1500.0, 60.0]],
+                radii: vec![25.0],
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                softness: 0.0,
+                erase: false,
+                source: [-1450.0, 0.0],
+                heal: false,
+                clip: None,
+            }),
+        })
+        .unwrap();
+        assert_eq!(s.color_at(1500.0, 60.0), Some([255, 0, 0, 255]));
+        for scale in [1.0, 3.0] {
+            let part = s
+                .render_scaled(scale, Some([1450.0, 10.0, 100.0, 100.0]))
+                .unwrap();
+            let k = scale as u32;
+            assert_eq!((part.width, part.height), (100 * k, 100 * k));
+            let at = |x: u32, y: u32| part.get(x * k, y * k).to_srgb8();
+            assert_eq!(at(50, 50), [255, 0, 0, 255], "at {scale}");
+            assert_eq!(at(33, 50), [255, 0, 0, 255], "at {scale}");
+            assert_eq!(at(5, 5)[3], 0, "at {scale}");
         }
     }
 

@@ -79,7 +79,10 @@ fn covers(rings: &[Ring], p: Point) -> bool {
 /// Where two segments cross, as the parameter along each. Parallel or
 /// touching-at-an-endpoint pairs report nothing: an endpoint crossing is
 /// already a vertex, and splitting there would only make a zero-length
-/// fragment.
+/// fragment. How near an end is a share of the edge up to a length, and
+/// past that a distance under the nudge [`combine_or_nudge`] gives: a
+/// share of an edge across a page for print was wider than the nudge, and
+/// two boxes that long sharing their sides were never told apart.
 fn crossing(a0: Point, a1: Point, b0: Point, b1: Point) -> Option<(f32, f32)> {
     let (rx, ry) = (a1[0] - a0[0], a1[1] - a0[1]);
     let (sx, sy) = (b1[0] - b0[0], b1[1] - b0[1]);
@@ -90,12 +93,17 @@ fn crossing(a0: Point, a1: Point, b0: Point, b1: Point) -> Option<(f32, f32)> {
     let (qpx, qpy) = (b0[0] - a0[0], b0[1] - a0[1]);
     let t = (qpx * sy - qpy * sx) / denom;
     let u = (qpx * ry - qpy * rx) / denom;
-    const EPS: f32 = 1e-6;
-    if (EPS..=1.0 - EPS).contains(&t) && (EPS..=1.0 - EPS).contains(&u) {
+    let (at, au) = (end_share(rx, ry), end_share(sx, sy));
+    if (at..=1.0 - at).contains(&t) && (au..=1.0 - au).contains(&u) {
         Some((t, u))
     } else {
         None
     }
+}
+
+/// The share of an edge this long that is its end (see [`crossing`]).
+fn end_share(dx: f32, dy: f32) -> f32 {
+    (5e-4 / dx.hypot(dy).max(1e-6)).min(1e-6)
 }
 
 /// One ring's edges, each split at every crossing with `other`.
@@ -116,14 +124,62 @@ fn split_ring(ring: &Ring, other: &[Ring]) -> Vec<(Point, Point)> {
         cuts.push(1.0);
         cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
         let at = |t: f32| [a0[0] + (a1[0] - a0[0]) * t, a0[1] + (a1[1] - a0[1]) * t];
+        let least = end_share(a1[0] - a0[0], a1[1] - a0[1]);
         for w in cuts.windows(2) {
-            if w[1] - w[0] < 1e-6 {
+            if w[1] - w[0] < least {
                 continue;
             }
             out.push((at(w[0]), at(w[1])));
         }
     }
     out
+}
+
+/// Whether an edge of `a` runs along an edge of `b` for some way, the two
+/// nowhere further apart there than a weld.
+fn share_an_edge(a: &[Ring], b: &[Ring]) -> bool {
+    const APART: f64 = 2e-3;
+    const ALONG: f64 = 0.01;
+    let edges = |rings: &[Ring]| -> Vec<(Point, Point)> {
+        rings
+            .iter()
+            .flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()])))
+            .filter(|(p, q)| p != q)
+            .collect()
+    };
+    let mut ours = edges(a);
+    let least = |e: &(Point, Point)| e.0[0].min(e.1[0]);
+    let most = |e: &(Point, Point)| e.0[0].max(e.1[0]);
+    ours.sort_by(|p, q| least(p).total_cmp(&least(q)));
+    // The longest of them across, so that where to start looking is known.
+    let widest = ours.iter().map(|e| most(e) - least(e)).fold(0.0, f32::max);
+    edges(b).iter().any(|e| {
+        let (x0, x1) = (least(e) - 0.01, most(e) + 0.01);
+        let from = ours.partition_point(|o| least(o) < x0 - widest);
+        ours[from..].iter().take_while(|o| least(o) <= x1).any(|o| {
+            let d = |p: Point, q: Point| {
+                (
+                    f64::from(q[0]) - f64::from(p[0]),
+                    f64::from(q[1]) - f64::from(p[1]),
+                )
+            };
+            let r = d(o.0, o.1);
+            let len = r.0.hypot(r.1);
+            // Each end of the other, as along this one and off it.
+            let on = |p: Point| {
+                let v = d(o.0, p);
+                ((v.0 * r.0 + v.1 * r.1) / len, (v.1 * r.0 - v.0 * r.1) / len)
+            };
+            let (p, q) = (on(e.0), on(e.1));
+            let (p, q) = if p.0 <= q.0 { (p, q) } else { (q, p) };
+            let (lo, hi) = (p.0.max(0.0), q.0.min(len));
+            if hi - lo < ALONG {
+                return false;
+            }
+            let off = |t: f64| p.1 + (q.1 - p.1) * (t - p.0) / (q.0 - p.0);
+            off(lo).abs() <= APART && off(hi).abs() <= APART
+        })
+    })
 }
 
 /// Chain directed fragments into closed rings, following each fragment to
@@ -286,8 +342,48 @@ pub fn combine_or_nudge_traced(
             _ => Vec::new(),
         });
     }
-    if let Some(rings) = combine_traced(a, b, op, a_traced) {
-        return Some(rings);
+    // Far from the origin a coordinate is no finer than a weld, and the
+    // one crossing worked out from each of its two edges came out two
+    // points: a star past 8,192 could not be combined with anything. So
+    // the work is done about the shapes' own middle.
+    let most = |rings: &[Ring]| {
+        rings
+            .iter()
+            .flatten()
+            .flatten()
+            .fold(0.0f32, |m, v| m.max(v.abs()))
+    };
+    if most(a).max(most(b)) > 4096.0 {
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in a.iter().chain(b).flatten() {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        // A whole number, which is taken off exactly.
+        let mid = [0, 1].map(|k| (lo[k] / 2.0 + hi[k] / 2.0).round());
+        let by = |rings: &[Ring], way: f32| -> Vec<Ring> {
+            rings
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|p| [p[0] + mid[0] * way, p[1] + mid[1] * way])
+                        .collect()
+                })
+                .collect()
+        };
+        if mid.iter().all(|m| m.is_finite()) && mid.iter().any(|m| m.abs() > 1024.0) {
+            return combine_or_nudge_traced(&by(a, -1.0), &by(b, -1.0), op, a_traced)
+                .map(|rings| by(&rings, 1.0));
+        }
+    }
+    let given = combine_traced(a, b, op, a_traced);
+    // An answer with the two sharing an edge can have been traced down
+    // both sides of it, a seam or the frame of a corner taken away: that
+    // is asked nudged as well, and the fewest outlines are the answer.
+    if given.is_some() && (op == BoolOp::Exclude || !share_an_edge(a, b)) {
+        return given;
     }
     const NUDGE: f32 = 1.0 / 512.0;
     let moved_by = |dx: f32, dy: f32| -> Vec<Ring> {
@@ -341,7 +437,10 @@ pub fn combine_or_nudge_traced(
         }
         unslit(snapped)
     };
-    let mut found: Option<Vec<Ring>> = None;
+    let mut found = given;
+    if found.as_ref().is_some_and(|f| f.len() == 1) {
+        return found;
+    }
     for (dx, dy) in [
         (1.0, 1.0),
         (-1.0, -1.0),
@@ -1528,6 +1627,90 @@ mod tests {
 
     fn square(x: f32, y: f32, s: f32) -> Ring {
         vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]]
+    }
+
+    fn bar(x: f32, y: f32, w: f32, h: f32) -> Ring {
+        vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+    }
+
+    fn turned(ring: &Ring, degrees: f32) -> Ring {
+        let (s, c) = degrees.to_radians().sin_cos();
+        ring.iter()
+            .map(|p| [c * p[0] - s * p[1], s * p[0] + c * p[1]])
+            .collect()
+    }
+
+    /// Two boxes as wide as a page for print, sharing both side edges,
+    /// combine as two small ones do.
+    #[test]
+    fn long_shared_edges_combine() {
+        for wide in [1_000.0, 2_480.0, 9_000.0] {
+            let (page, band) = (bar(0.0, 0.0, wide, wide), bar(0.0, 700.0, wide, 90.0));
+            let run =
+                |op| combine_or_nudge(std::slice::from_ref(&page), std::slice::from_ref(&band), op);
+            let left = run(BoolOp::Subtract).expect("taken away");
+            assert_eq!(left.len(), 2, "{wide}: above and below");
+            assert_eq!(run(BoolOp::Intersect).map(|r| r.len()), Some(1));
+            assert_eq!(run(BoolOp::Union).map(|r| r.len()), Some(1));
+        }
+    }
+
+    /// An L of two boxes is one outline, and a corner taken out of a box
+    /// leaves one, whichever way round and however turned.
+    #[test]
+    fn an_l_and_a_cut_corner_are_one_outline() {
+        let tall = bar(0.0, 0.0, 30.0, 120.0);
+        let whole = bar(0.0, 0.0, 300.0, 300.0);
+        for degrees in [0.0, 15.0, 45.0, 90.0, 180.0] {
+            for y in [0.0, 60.0] {
+                for x in [30.0, -150.0] {
+                    let wide = bar(x, y, 150.0, 60.0);
+                    let got = combine_or_nudge(
+                        &[turned(&tall, degrees)],
+                        &[turned(&wide, degrees)],
+                        BoolOp::Union,
+                    )
+                    .unwrap();
+                    assert_eq!(got.len(), 1, "L at {x},{y} turned {degrees}");
+                }
+            }
+            for (x, y) in [(0.0, 0.0), (200.0, 0.0), (0.0, 200.0), (200.0, 200.0)] {
+                let got = combine_or_nudge(
+                    &[turned(&whole, degrees)],
+                    &[turned(&bar(x, y, 100.0, 100.0), degrees)],
+                    BoolOp::Subtract,
+                )
+                .unwrap();
+                assert_eq!(got.len(), 1, "corner {x},{y} turned {degrees}");
+            }
+        }
+    }
+
+    /// A star drawn in five clicks combines a long way out as it does at
+    /// the page's corner.
+    #[test]
+    fn a_star_far_from_the_corner_combines() {
+        let star = |x: f32, k: usize| -> Ring {
+            (0..5)
+                .map(|i| {
+                    let t = (i * 2) as f32 * 1.256_637 + k as f32 * 0.07;
+                    [
+                        x + 150.0 * t.cos() + k as f32 * 0.31,
+                        200.0 + 150.0 * t.sin(),
+                    ]
+                })
+                .collect()
+        };
+        for x in [200.0, 8_300.0, 20_000.0] {
+            for k in 0..12 {
+                let got = combine_or_nudge(
+                    &[star(x, k)],
+                    &[bar(x + 20.0, 120.0, 260.0, 90.0)],
+                    BoolOp::Union,
+                );
+                assert!(got.is_some(), "at {x}, turned {k}");
+            }
+        }
     }
 
     /// How much the rings actually cover, measured the way the renderer

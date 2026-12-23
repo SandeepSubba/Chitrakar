@@ -3063,6 +3063,46 @@ pub fn face_has_char(data: &[u8], index: u32, c: char) -> bool {
     rustybuzz::ttf_parser::Face::parse(data, index).is_ok_and(|f| f.glyph_index(c).is_some())
 }
 
+/// Whether a character is drawn the same whatever stands beside it, so
+/// that it can be taken from another face alone.
+pub fn stands_alone(c: char) -> bool {
+    use unicode_script::{Script, UnicodeScript};
+    matches!(
+        c.script(),
+        Script::Common
+            | Script::Latin
+            | Script::Greek
+            | Script::Cyrillic
+            | Script::Armenian
+            | Script::Georgian
+    )
+}
+
+/// The characters `font` has a glyph for and `other` has none, of those
+/// that stand alone, each with `font`'s glyph.
+pub fn characters_lacking(font: &[u8], other: &[u8], index: u32) -> Vec<(u32, u16)> {
+    let mut out = Vec::new();
+    let (Ok(own), Ok(other)) = (
+        rustybuzz::ttf_parser::Face::parse(font, 0),
+        rustybuzz::ttf_parser::Face::parse(other, index),
+    ) else {
+        return out;
+    };
+    for sub in own.tables().cmap.iter().flat_map(|c| c.subtables) {
+        if sub.is_unicode() {
+            sub.codepoints(|c| {
+                let Some(ch) = char::from_u32(c) else { return };
+                if let Some(g) = own.glyph_index(ch) {
+                    if stands_alone(ch) && other.glyph_index(ch).is_none() {
+                        out.push((c, g.0));
+                    }
+                }
+            });
+        }
+    }
+    out
+}
+
 pub fn is_presentation_form(c: char) -> bool {
     matches!(c as u32, 0xFB00..=0xFDFF | 0xFE70..=0xFEFF)
 }
@@ -3618,6 +3658,10 @@ pub struct SetLine {
     /// Where the line starts: the x its first glyph's origin lands on,
     /// given the alignment, a lean's room and a list's indent.
     pub x: f32,
+    /// Where in a line read left to right its writing turns to a script
+    /// that is shaped by rules of its own, or from one: the byte, and the
+    /// x its first glyph's origin lands on.
+    pub turns: Vec<(usize, f32)>,
     /// A list item's first line's marker.
     pub marker: Option<SetMarker>,
     /// Whether the line's paragraph reads right to left — its first
@@ -3655,6 +3699,50 @@ pub fn em_of(spec: &TextSpec) -> f32 {
     spec.size.max(0.1) * fonts.font.units_per_em().unwrap_or(1000.0) / fonts.font.height_unscaled()
 }
 
+/// [`SetLine::turns`]. None in a line with anything read right to left in
+/// it, whose places on the page are not in the order it is written.
+fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)> {
+    use unicode_script::{Script, UnicodeScript};
+    let (line, _) = &l.lines[line_no];
+    if line.is_ascii() || unicode_bidi::BidiInfo::new(line, None).has_rtl() {
+        return Vec::new();
+    }
+    let runs = script_runs(line);
+    let own_rules = |(a, b): &(usize, usize)| {
+        line[*a..*b].chars().any(|c| {
+            !matches!(
+                c.script(),
+                Script::Common
+                    | Script::Inherited
+                    | Script::Unknown
+                    | Script::Latin
+                    | Script::Greek
+                    | Script::Cyrillic
+                    | Script::Armenian
+                    | Script::Georgian
+                    | Script::Han
+                    | Script::Hiragana
+                    | Script::Katakana
+                    | Script::Bopomofo
+            )
+        })
+    };
+    if runs.len() < 2 || !runs.iter().any(own_rules) {
+        return Vec::new();
+    }
+    let (glyphs, start, _) = set_line(spec, l, line_no, 1.0);
+    runs.windows(2)
+        .filter(|w| own_rules(&w[0]) || own_rules(&w[1]))
+        .filter_map(|w| {
+            let at = w[1].0;
+            glyphs
+                .iter()
+                .find(|g| !g.marker && g.cluster == at)
+                .map(|g| (at, start + g.x))
+        })
+        .collect()
+}
+
 pub fn set(spec: &TextSpec) -> SetBlock {
     let l = layout(spec, 1.0);
     let fonts = fonts_for(spec);
@@ -3672,6 +3760,7 @@ pub fn set(spec: &TextSpec) -> SetBlock {
                 top: l.tops[k],
                 ascent: l.ascents[k],
                 x: line_start(spec, &l, k),
+                turns: script_turns(spec, &l, k),
                 marker: l.marks[k].as_ref().map(|m| SetMarker {
                     text: m.text.clone(),
                     x: line_start(spec, &l, k) - m.width - list_gap(spec, 1.0),

@@ -186,6 +186,124 @@ fn subset(font: &[u8], glyphs: &BTreeSet<u16>, web: bool) -> Option<Vec<u8>> {
     Some(write_sfnt(0x0001_0000, out_tables))
 }
 
+/// The face with every glyph of no contours said in no bytes past its
+/// header, or `None` where that cannot be said. Such a glyph with bytes
+/// left over — a space written as sixteen zeros — is drawn as nothing by
+/// every reader but the SVG reader's, which takes the first of them for a
+/// point the glyph does not have and stops the engine. What is left over
+/// is called instructions, which nothing here runs.
+pub fn without_hollow_glyphs(mut font: Vec<u8>) -> Option<Vec<u8>> {
+    // Where the glyphs are, and each glyph past its header that has none.
+    fn hollow(font: &[u8]) -> Option<Vec<(usize, usize)>> {
+        let tables = tables(font)?;
+        let table = |tag: &[u8; 4]| tables.iter().find(|(t, _)| t == tag).map(|(_, d)| *d);
+        let (Some(head), Some(loca), Some(glyf)) = (table(b"head"), table(b"loca"), table(b"glyf"))
+        else {
+            // Outlines of another kind.
+            return Some(Vec::new());
+        };
+        let base = glyf.as_ptr() as usize - font.as_ptr() as usize;
+        let long = u16_at(head, 50)? != 0;
+        let offset = |g: usize| {
+            if long {
+                u32_at(loca, g * 4).map(|v| v as usize)
+            } else {
+                u16_at(loca, g * 2).map(|v| v as usize * 2)
+            }
+        };
+        let count = loca.len() / if long { 4 } else { 2 };
+        let mut out = Vec::new();
+        for g in 0..count.saturating_sub(1) {
+            let (Some(a), Some(b)) = (offset(g), offset(g + 1)) else {
+                continue;
+            };
+            let Some(data) = glyf.get(a..b.max(a)) else {
+                continue;
+            };
+            if data.len() > 12 && u16_at(data, 0) == Some(0) {
+                let said = u16_at(data, 10)? as usize;
+                if data.len() - 12 > said {
+                    out.push((base + a, data.len()));
+                }
+            }
+        }
+        Some(out)
+    }
+    for (at, len) in hollow(&font)? {
+        let rest = u16::try_from(len - 12).ok()?;
+        font[at + 10..at + 12].copy_from_slice(&rest.to_be_bytes());
+    }
+    // Glyphs that lie over one another can undo each other's.
+    hollow(&font)?.is_empty().then_some(font)
+}
+
+/// `font` answering only for these characters, each with its glyph: a
+/// face to take a missing letter from and no other. `None` for none.
+pub fn answering_only(font: &[u8], mut pairs: Vec<(u32, u16)>) -> Option<Vec<u8>> {
+    pairs.sort_unstable();
+    pairs.dedup();
+    if pairs.is_empty() {
+        return None;
+    }
+    // One map of the whole of Unicode (format 12), a group a character.
+    let mut map = Vec::with_capacity(28 + pairs.len() * 12);
+    for v in [0u16, 1, 3, 10] {
+        map.extend_from_slice(&v.to_be_bytes());
+    }
+    map.extend_from_slice(&12u32.to_be_bytes());
+    for v in [12u16, 0] {
+        map.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [16 + pairs.len() as u32 * 12, 0, pairs.len() as u32] {
+        map.extend_from_slice(&v.to_be_bytes());
+    }
+    for (c, g) in pairs {
+        for v in [c, c, g as u32] {
+            map.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let version = u32_at(font, directory(font)?)?;
+    let tables = tables(font)?
+        .into_iter()
+        .map(|(tag, data)| {
+            (
+                tag,
+                if &tag == b"cmap" {
+                    std::mem::take(&mut map)
+                } else {
+                    data.to_vec()
+                },
+            )
+        })
+        .collect();
+    Some(write_sfnt(version, tables))
+}
+
+/// A face that cannot be cut down, held where it stands: a collection's
+/// first face, and of a face with axes the one it is with none of them
+/// moved, which is what the editor draws. Left its axes, a browser moved
+/// one whose lightest is its own to the regular weight.
+pub fn as_it_stands(font: &[u8]) -> Option<Vec<u8>> {
+    let alone = first_face(font);
+    let face = alone.as_deref().unwrap_or(font);
+    let all = tables(face)?;
+    if !all.iter().any(|(tag, _)| tag == b"fvar") {
+        return alone;
+    }
+    let version = u32_at(face, directory(face)?)?;
+    let kept = all
+        .into_iter()
+        .filter(|(tag, _)| {
+            ![
+                b"fvar", b"avar", b"gvar", b"cvar", b"HVAR", b"VVAR", b"MVAR", b"STAT",
+            ]
+            .contains(&tag)
+        })
+        .map(|(tag, data)| (tag, data.to_vec()))
+        .collect();
+    Some(write_sfnt(version, kept))
+}
+
 /// A collection's first face as a font of its own: a PDF's embedded font
 /// file holds one face, and a whole `.ttc` put there was nine megabytes
 /// for two lines and not a file the format allows. `None` for a file

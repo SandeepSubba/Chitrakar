@@ -139,7 +139,7 @@ fn carried_faces(doc: &Document) -> String {
         // Of a collection, its first face — the one drawn — and no more:
         // a whole .ttc made a file of 22 MB a browser would not load.
         let cut = crate::subset::subset_ttf_for_web(bytes, &glyphs)
-            .or_else(|| crate::subset::first_face(bytes));
+            .or_else(|| crate::subset::as_it_stands(bytes));
         let bytes = cut.as_deref().unwrap_or(bytes);
         let kind = if bytes.starts_with(b"OTTO") {
             "otf"
@@ -1442,7 +1442,8 @@ fn write_node(
                         // from the text element around them, and the x is
                         // given once so the pieces run on from each other.
                         let cuts = line_pieces(spec, set);
-                        let gap = if set.gap > 0.0 {
+                        let gap_on = set.gap > 0.0;
+                        let gap = if gap_on {
                             format!(r#" word-spacing="{:.4}""#, set.gap)
                         } else {
                             String::new()
@@ -1474,12 +1475,66 @@ fn write_node(
                                 r#"<tspan x="{middle:.2}" y="{y:.2}" text-anchor="middle">"#
                             );
                         }
-                        let last = cuts.len().saturating_sub(1);
-                        for (n, (piece, run)) in cuts.iter().enumerate() {
+                        // Cut again where the line changes to or from a
+                        // script with rules of its own, and said to start
+                        // there: a reader shapes what follows on by the
+                        // first script in it, and the Hindi after an
+                        // English word came out broken apart. And at a tab
+                        // in a line spread wide, which takes no share of
+                        // the spread on the page and is a space in SVG.
+                        let mut cuts_at: Vec<(&str, Option<usize>, Option<f32>, bool)> = Vec::new();
+                        let mut from = 0;
+                        for (piece, run) in &cuts {
+                            let (mut open, mut starts) = (0, None);
+                            for (i, c) in piece.char_indices() {
+                                let start = set
+                                    .turns
+                                    .iter()
+                                    .find(|(b, _)| *b == from + i && *b > 0)
+                                    .map(|(_, x)| *x);
+                                let tab = c == '\t' && gap_on;
+                                let after_tab = i > 0
+                                    && gap_on
+                                    && piece.as_bytes()[i - 1] == b'\t'
+                                    && c != '\t';
+                                if i > open
+                                    && (start.is_some()
+                                        || after_tab
+                                        || (tab && piece.as_bytes()[i - 1] != b'\t'))
+                                {
+                                    cuts_at.push((
+                                        &piece[open..i],
+                                        *run,
+                                        starts.take(),
+                                        gap_on && piece[open..i].starts_with('\t'),
+                                    ));
+                                    open = i;
+                                }
+                                if i == open {
+                                    starts = start.or(starts);
+                                }
+                            }
+                            cuts_at.push((
+                                &piece[open..],
+                                *run,
+                                starts,
+                                gap_on && piece[open..].starts_with('\t'),
+                            ));
+                            from += piece.len();
+                        }
+                        let last = cuts_at.len().saturating_sub(1);
+                        for (n, (piece, run, starts, tab)) in cuts_at.iter().enumerate() {
                             let at = if n == 0 && !set.rtl {
+                                format!(r#" x="{x:.2}" y="{y:.2}""#)
+                            } else if let Some(x) = starts.filter(|_| !set.rtl) {
                                 format!(r#" x="{x:.2}" y="{y:.2}""#)
                             } else {
                                 String::new()
+                            };
+                            let gap = if *tab {
+                                r#" word-spacing="0""#
+                            } else {
+                                gap.as_str()
                             };
                             let (open, close) = match (set.rtl, n == 0, n == last) {
                                 (true, a, b) => (
@@ -5368,6 +5423,36 @@ mod tests {
                 "at {x},{y} the file has {got:?} where the page has {want:?}"
             );
         }
+    }
+
+    /// A line that turns to a script with rules of its own says where, and
+    /// a tab in a line spread wide takes no share of the spread.
+    #[test]
+    fn a_line_is_cut_where_its_script_turns_and_at_its_tabs() {
+        let written = |text: &str, width: f32, align| {
+            let mut doc = Document::new(400, 200, ColorMode::Rgb);
+            let mut n = Node::text("t", chitrakar_doc::TextSpec::new(text, 20.0, RED));
+            if let NodeKind::Text(spec) = &mut n.kind {
+                spec.width = width;
+                spec.align = align;
+            }
+            place(&mut doc, n, [10.0, 10.0]);
+            export_svg(&doc).unwrap()
+        };
+        use chitrakar_doc::TextAlign;
+        let starts = |svg: &str| svg.matches("<tspan x=").count();
+        let lao = written("one \u{0EA5}\u{0EB2}\u{0EA7} two", 0.0, TextAlign::Left);
+        assert_eq!(starts(&lao), 3, "{lao}");
+        let greek = written("one \u{03B1}\u{03B2} two", 0.0, TextAlign::Left);
+        assert_eq!(starts(&greek), 1, "{greek}");
+        let spread = written(
+            "the quick\tbrown fox jumps over the lazy dog",
+            200.0,
+            TextAlign::Justify,
+        );
+        assert_eq!(spread.matches(r#"<tspan word-spacing="0">"#).count(), 1);
+        let loose = written("the quick\tbrown fox jumps", 0.0, TextAlign::Left);
+        assert!(!loose.contains("word-spacing"));
     }
 
     /// A faded copy of a blended layer blends as it does on the page: its

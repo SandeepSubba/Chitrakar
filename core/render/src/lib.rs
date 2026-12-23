@@ -1956,8 +1956,53 @@ enum Reader<'a> {
     /// holds and nothing under the copy: as far round, in its box.
     Apart(f32, Option<[f32; 4]>),
     /// A twirl or a pinch on the page: its circle, any of it from any of
-    /// it, and as far as the effects round it carry that.
-    Circle([f32; 4], f32),
+    /// it, and as far as the effects round it carry that; within a box
+    /// where its mask holds it to one; in a group, no further than what
+    /// the group holds under it; and where it reads each point from.
+    Circle([f32; 4], f32, Option<[f32; 4]>, Option<[f32; 4]>, Warp),
+}
+
+/// A twirl or a pinch as its middle, its reach and its turn or its power.
+enum Warp {
+    Twirl([f32; 2], f32, f32),
+    Pinch([f32; 2], f32, f32),
+}
+
+impl Warp {
+    /// The box that what shows in `on` is read from: that of where its
+    /// border is, since these move the plane about without tearing or
+    /// folding it, so what is inside the border is read from inside where
+    /// the border is. The whole circle was drawn for the least part of it,
+    /// and a window or a picked colour under a photograph's slightest twirl
+    /// cost nearly the whole photograph.
+    fn read_from(&self, on: &[f32; 4]) -> [f32; 4] {
+        const A_SIDE: usize = 256;
+        let source = |p: [f32; 2]| match *self {
+            Warp::Twirl(mid, reach, turn) => twirl_source(p, mid, reach, turn),
+            Warp::Pinch(mid, reach, power) => pinch_source(p, mid, reach, power),
+        };
+        let corners = [
+            [on[0], on[1]],
+            [on[2], on[1]],
+            [on[2], on[3]],
+            [on[0], on[3]],
+        ];
+        let mut all = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        // Between one place asked and the next it goes no further than
+        // about as far as they are apart.
+        let (mut gap, mut last) = (0.0f32, source(corners[0]));
+        for (k, a) in corners.iter().enumerate() {
+            let b = corners[(k + 1) % 4];
+            for i in 0..A_SIDE {
+                let t = (i + 1) as f32 / A_SIDE as f32;
+                let s = source([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                all = box_round(&all, &[s[0], s[1], s[0], s[1]]);
+                gap = gap.max((s[0] - last[0]).hypot(s[1] - last[1]));
+                last = s;
+            }
+        }
+        box_grown(&all, gap + 2.0)
+    }
 }
 
 /// How far the effects of the groups and frames `id` is in are drawn from
@@ -2048,18 +2093,55 @@ fn copy_works_in(doc: &Document, id: NodeId, reach: f32) -> Option<[f32; 4]> {
     None
 }
 
-/// Every such layer, the bottom one first.
-fn readers(doc: &Document) -> Vec<Reader<'_>> {
-    fn walk<'a>(doc: &'a Document, at: NodeId, depth: usize, out: &mut Vec<Reader<'a>>) {
+/// The box on the page of everything under `id` in the group it is in;
+/// none on the page itself, or where one of them has no box of its own.
+fn held_under(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
+    let parent = doc.parent_of(id).filter(|p| *p != doc.root())?;
+    let mut all: Option<[f32; 4]> = None;
+    for &under in doc.children_of(parent).ok()? {
+        if under == id {
+            break;
+        }
+        match node_bounds(doc, under).ok()? {
+            Bounds::Rect(x0, y0, x1, y1) => {
+                let b = [x0, y0, x1, y1];
+                all = Some(all.map_or(b, |a| box_round(&a, &b)));
+            }
+            Bounds::None => {}
+            Bounds::Everything => return None,
+        }
+    }
+    all
+}
+
+/// Every such layer that `showing` draws, the bottom one first.
+fn readers(doc: &Document, showing: Showing) -> Vec<Reader<'_>> {
+    fn walk<'a>(
+        doc: &'a Document,
+        kids: &[NodeId],
+        depth: usize,
+        showing: Showing,
+        out: &mut Vec<Reader<'a>>,
+    ) {
         if depth > chitrakar_doc::MAX_DEPTH {
             return;
         }
-        let Ok(kids) = doc.children_of(at) else {
-            return;
-        };
         for &id in kids {
             let Ok(node) = doc.node(id) else { continue };
-            walk(doc, id, depth + 1, out);
+            // One not drawn reads nothing: a twirl hidden by its eye left
+            // the window drawn small for all it would have read. (What a
+            // copy draws of a hidden layer is the copy's. And a layer
+            // shown alone is drawn whatever its eye says.)
+            let hidden = !node.visible || node.opacity <= 0.0;
+            if hidden && showing != Showing::Alone(id) {
+                continue;
+            }
+            if showing == Showing::Untouched && matches!(node.kind, NodeKind::Filter(_)) {
+                continue;
+            }
+            if let Ok(within) = doc.children_of(id) {
+                walk(doc, within, depth + 1, showing, out);
+            }
             let worn_box = || match node_bounds(doc, id) {
                 Ok(Bounds::Rect(x0, y0, x1, y1)) => Some([x0, y0, x1, y1]),
                 _ => None,
@@ -2077,15 +2159,33 @@ fn readers(doc: &Document) -> Vec<Reader<'_>> {
                         ));
                     }
                 }
+                // Turned by nothing, or pinched by it.
+                NodeKind::Filter(Filter::Twirl { degrees: by, .. })
+                | NodeKind::Filter(Filter::Pinch { amount: by, .. })
+                    if *by == 0.0 => {}
                 NodeKind::Filter(Filter::Twirl { radius, center, .. })
                 | NodeKind::Filter(Filter::Pinch { radius, center, .. })
                     if filter_area(doc, id, ancestor_space(doc, id)).1 == Transform::default() =>
                 {
                     let (area, _) = filter_area(doc, id, ancestor_space(doc, id));
                     let ([cx, cy], r) = warp_circle(*radius, *center, area);
+                    let warp = match &node.kind {
+                        NodeKind::Filter(Filter::Twirl { degrees, .. }) => {
+                            Warp::Twirl([cx, cy], r, twirl_turn(*degrees))
+                        }
+                        NodeKind::Filter(Filter::Pinch { amount, .. }) => {
+                            Warp::Pinch([cx, cy], r, pinch_power(*amount))
+                        }
+                        _ => continue,
+                    };
                     out.push(Reader::Circle(
                         [cx - r, cy - r, cx + r, cy + r],
                         worn_round(doc, id),
+                        node.mask
+                            .as_ref()
+                            .and_then(|m| mask_box(m, ancestor_space(doc, id))),
+                        held_under(doc, id),
+                        warp,
                     ));
                 }
                 NodeKind::Instance { .. } => {
@@ -2117,7 +2217,34 @@ fn readers(doc: &Document) -> Vec<Reader<'_>> {
         }
     }
     let mut out = Vec::new();
-    walk(doc, doc.root(), 0, &mut out);
+    // One layer alone is drawn with nothing but what is in it — unless it
+    // works on what is under it, or is cut by it.
+    let alone = match showing {
+        Showing::Alone(id) => doc
+            .node(id)
+            .is_ok_and(|n| {
+                !n.clipped
+                    && !matches!(
+                        n.kind,
+                        NodeKind::Clone { .. }
+                            | NodeKind::Filter(_)
+                            | NodeKind::Adjustment(_)
+                            | NodeKind::Instance { .. }
+                    )
+            })
+            .then_some(id),
+        _ => None,
+    };
+    match alone {
+        Some(id) => walk(doc, &[id], 0, showing, &mut out),
+        None => walk(
+            doc,
+            doc.children_of(doc.root()).unwrap_or(&[]),
+            0,
+            showing,
+            &mut out,
+        ),
+    }
     out
 }
 
@@ -2128,11 +2255,16 @@ fn readers(doc: &Document) -> Vec<Reader<'_>> {
 /// beside a face retouched with two hundred dabs was redrawn with the
 /// face and the room round it, every frame.
 pub fn read_for(doc: &Document, area: [f32; 4]) -> [f32; 4] {
+    read_for_showing(doc, area, Showing::Everything)
+}
+
+/// [`read_for`], where less than the page is shown.
+pub fn read_for_showing(doc: &Document, area: [f32; 4], showing: Showing) -> [f32; 4] {
     // What an effect or a feather makes of what is further off.
     let near = effects_reach(doc) * 2.0 + softening_reach(doc);
     let mut all = area;
     let mut apart = area;
-    for reader in readers(doc).iter().rev() {
+    for reader in readers(doc, showing).iter().rev() {
         let seen = box_grown(&all, near);
         match reader {
             Reader::Around(r, held, worn) => {
@@ -2151,9 +2283,21 @@ pub fn read_for(doc: &Document, area: [f32; 4]) -> [f32; 4] {
                     apart = box_round(&apart, &box_grown(&on, *r));
                 }
             }
-            Reader::Circle(c, _) => {
-                if boxes_meet(c, &seen) {
-                    all = out_to_circle(&all, c);
+            Reader::Circle(c, _, held, under, warp) => {
+                let shows = held.map_or(seen, |b| box_shared(&seen, &b));
+                if shows[0] < shows[2] && shows[1] < shows[3] && boxes_meet(c, &shows) {
+                    let most = out_to_circle(&all, c);
+                    // From inside the circle, and past what is drawn already
+                    // only on the sides the circle is: one that lies in the
+                    // page brings nothing from past it.
+                    let c = &box_grown(c, 2.0);
+                    let from = box_shared(&warp.read_from(&box_shared(&shows, c)), c);
+                    let from = box_shared(&from, &most);
+                    let from = under.map_or(from, |b| box_shared(&from, &box_grown(&b, 2.0)));
+                    // (Or nothing of the group's lies there to be brought.)
+                    if from[0] < from[2] && from[1] < from[3] {
+                        all = box_round(&all, &from);
+                    }
                 }
             }
             Reader::Strokes(strokes, t, back, _) => {
@@ -2183,7 +2327,7 @@ pub fn read_for(doc: &Document, area: [f32; 4]) -> [f32; 4] {
 /// filters and clones over it make of it, and those over them.
 pub fn touched_by(doc: &Document, area: [f32; 4]) -> [f32; 4] {
     let mut all = area;
-    for reader in &readers(doc) {
+    for reader in &readers(doc, Showing::Everything) {
         match reader {
             // Carried on as far as the shadow or the glow of a group round
             // it goes: what a masked blur made of a shape moved in a
@@ -2198,9 +2342,13 @@ pub fn touched_by(doc: &Document, area: [f32; 4]) -> [f32; 4] {
             // Nothing under it shows in it; a change to what it copies is
             // marked where the copy is (`copies_bounds`).
             Reader::Apart(..) => {}
-            Reader::Circle(c, worn) => {
+            Reader::Circle(c, worn, held, ..) => {
                 if boxes_meet(c, &all) {
-                    all = out_to_circle(&all, &box_grown(c, *worn));
+                    match held.map(|b| box_shared(c, &b)) {
+                        Some(b) if b[0] >= b[2] || b[1] >= b[3] => {}
+                        Some(b) => all = box_round(&all, &box_grown(&b, *worn)),
+                        None => all = out_to_circle(&all, &box_grown(c, *worn)),
+                    }
                 }
             }
             Reader::Strokes(strokes, t, back, worn) => {
@@ -33988,6 +34136,81 @@ mod tests {
         }
         let bare = page(false, emboss(180.0, 1.0), 1.0);
         assert!(bare.pixels.iter().all(|p| p.a == 0.0), "nothing covered");
+    }
+
+    /// A twirl over a page is read from where it turns what shows from and
+    /// no further; one not drawn, or that shows nowhere there, from nowhere.
+    #[test]
+    fn a_twirl_reads_what_it_turns_into_view_and_no_more() {
+        let page = |degrees: f32| {
+            let mut doc = Document::new(4000, 3000, ColorMode::Rgb);
+            let root = doc.root();
+            let twirl = Node::filter(
+                "twirl",
+                Filter::Twirl {
+                    degrees,
+                    radius: 1.0,
+                    center: [0.5, 0.5],
+                },
+            );
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(twirl),
+            })
+            .unwrap();
+            let id = doc.children_of(root).unwrap()[0];
+            (doc, id)
+        };
+        let window = [1500.0, 900.0, 1800.0, 1100.0];
+        let most = |b: [f32; 4]| (b[2] - b[0]) * (b[3] - b[1]);
+        let (mid, reach) = warp_circle(1.0, [0.5, 0.5], (4000.0, 3000.0));
+        for degrees in [20.0, 90.0, 360.0, -200.0] {
+            let (doc, _) = page(degrees);
+            let read = read_for(&doc, window);
+            for i in 0..=60 {
+                for j in 0..=40 {
+                    let p = [1500.0 + i as f32 * 5.0, 900.0 + j as f32 * 5.0];
+                    let s = twirl_source(p, mid, reach, twirl_turn(degrees));
+                    assert!(
+                        s[0] >= read[0] && s[0] <= read[2] && s[1] >= read[1] && s[1] <= read[3],
+                        "{degrees}: {p:?} is read from {s:?}, outside {read:?}"
+                    );
+                }
+            }
+            if degrees == 20.0 {
+                assert!(most(read) < 4.0 * most(window), "{read:?}");
+            }
+        }
+        // Hidden, faded to nothing, turned by nothing, or masked elsewhere.
+        assert_eq!(read_for(&page(0.0).0, window), window);
+        let (mut doc, id) = page(300.0);
+        doc.apply(Command::SetVisible { id, visible: false })
+            .unwrap();
+        assert_eq!(read_for(&doc, window), window);
+        doc.apply(Command::SetVisible { id, visible: true })
+            .unwrap();
+        assert_ne!(read_for(&doc, window), window);
+        doc.apply(Command::SetOpacity { id, opacity: 0.0 }).unwrap();
+        assert_eq!(read_for(&doc, window), window);
+        doc.apply(Command::SetOpacity { id, opacity: 1.0 }).unwrap();
+        doc.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(Mask {
+                kind: MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 200.0,
+                        height: 200.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(2600.0, 2000.0),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        assert_eq!(read_for(&doc, window), window);
     }
 
     /// Drawn small, an emboss still reads a pixel along its light: both

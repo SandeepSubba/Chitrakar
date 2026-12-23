@@ -235,6 +235,14 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-fifth: an SVG with a font that is allowed but
+     odd stopping the engine; letters gone, a face in other capitals not
+     found, and Hindi after English broken apart, from the editor's own SVGs;
+     two boxes as wide as a page for print not uniting, an L of two boxes
+     keeping its seam, a star far out combining with nothing; a hidden twirl
+     leaving a photograph soft; a part of the page exported with its
+     retouching cut off; a second Delete taking a layer nobody picked; a
+     file dropped on the page letting go of what was drawn as it was read.
      The hundred-and-twenty-fourth: a twirl zoomed in showing another picture
      than the one it exports; an emboss one flat grey at a small size, in the
      file too; a filter dragged or pasted out of a scaled group doubling; a
@@ -13585,6 +13593,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-fifth audit (December 2026).** Its check of
+  round 124: a filter not drawn, turned by nothing, or masked away from
+  what is seen reads nothing (`readers`, which is told what is shown), and
+  a twirl or a pinch reads just where it brings the window from, worked out
+  from the window's border (`Warp::read_from`), so a photograph under one is
+  seldom soft and drags up to four times faster; a part of the page
+  exported and a colour picked are drawn from all they read, as the window
+  is (`draw_far`), where both stopped at 1,024 pixels; a drop, a share and
+  several documents opened at once ask again as Open does, and a no keeps
+  the page whatever came with it (`takeFiles`, `openPath`); a band drawn
+  with one layer shown alone picks nothing unseen; what was half made at
+  the press is asked about once; a filter's own room and its soft mask's
+  are both counted (`works_in`). Limits: hiding region after region on a
+  layer much larger than its page takes seconds each past six deep; several
+  badges over a page-wide twirl make a PDF slow to write; Save pressed in a
+  second document while the first is still being written does nothing, with
+  the dot still lit; a shape being dragged out as a slow Open lands goes
+  into the document opened.
+  Its editing pass, paths and combining: how near an edge's end a crossing
+  is counted as the end is a distance on a long edge, under the nudge
+  (`end_share`); an answer traced with the two sharing an edge is asked
+  nudged as well and the fewest outlines are it (`share_an_edge`); shapes
+  far from the origin are combined about their own middle. Limits: one in
+  a few hundred subtractions along shared edges keeps an outline of no
+  width; Exclude keeps every outline, a copy's twice; Stroke to shape on a
+  layer enlarged many times shows the steps it was worked out in; two
+  turned shapes that only touch can intersect in an unseen sliver.
+  Its files pass, text and fonts: a carried face is known by the name,
+  weight and lean of its rule alone, in any capitals (`face_look`,
+  `families_written`); a letter it lacks is the only one taken from the
+  bundled face (`answering_only`); one whose glyphs of no outline have
+  bytes left over is put right first (`without_hollow_glyphs`); a face with
+  axes that cannot be cut down goes out as it stands (`as_it_stands`); a
+  line says where it turns to a script with rules of its own
+  (`SetLine::turns`), and a tab in a spread line takes no share; the typing
+  box sets a justified paragraph's last line where it reads from. Limits:
+  Hindi after English in an SVG from elsewhere; tracked text gains its
+  ligatures on the way back in; the faces of one SVG are read up to 32 MB,
+  the rest set in the bundled one unsaid.
+  Its interface pass, the Layers and Properties panels: a row is the
+  keyboard's only where a key walked to it, and stays as it was where the
+  editor puts the focus back (`dataset.keys`, `keepPanelFocus`); a row in
+  hand and its menu are one or the other. Limits: Ctrl+G in a number box
+  does nothing; a slider let go of by Escape takes hold again as the
+  pointer moves on.
   **A hundred-and-twenty-fourth audit (December 2026).** Its check of
   round 123: what a filter in a group makes goes on as far as the group's
   shadow does, and a copy of a group is read by nothing under it

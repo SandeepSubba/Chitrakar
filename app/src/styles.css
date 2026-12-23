@@ -3569,6 +3569,8 @@ button.fold:hover {
    the channel each draws, the one in hand filled. */
 .curve-channels {
   display: flex;
+  /* Selective colour's six, in a narrow panel. */
+  flex-wrap: wrap;
   gap: 4px;
   margin-bottom: 4px;
 }

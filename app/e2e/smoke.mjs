@@ -22202,6 +22202,26 @@ assert(
     slowAsked.length === 1 && (await slowName()) === "spring" && (await slowRows()) === slowBefore + 1,
     `drawn on while a file is read, the page is asked about first (${slowAsked.length} asked, ${await slowName()}, ${await slowRows()} rows)`,
   );
+  // Two opened together, and the first refused so: the second is not
+  // opened over what was kept.
+  slowAsked.length = 0;
+  slowAnswer = true;
+  const slowSteps = () => slow.locator(".history li:not(.history-start):not(.future)").count();
+  const slowStepsNow = await slowSteps();
+  await slow.evaluate((ps) => {
+    window.__shell.opened.push(...ps);
+    // Not waited for: it is done once they are open.
+    void window.__shell.emit("chitrakar://opened", null);
+  }, [autumn, spring]);
+  // Asked once before either is read to be opened, and then drawn on.
+  for (let i = 0; i < 60 && slowAsked.length === 0; i++) await slow.waitForTimeout(100);
+  slowAnswer = false;
+  await slowRect(360);
+  await slow.waitForTimeout(3200);
+  assert(
+    slowAsked.length === 2 && (await slow.locator(".unsaved-dot").count()) === 1 && (await slowSteps()) === slowStepsNow + 1,
+    `one refused, the one opened with it is not opened either (${slowAsked.length} asked, ${await slowSteps()} steps of ${slowStepsNow + 1})`,
+  );
   await slow.close();
   assert(shellErrors.length === 0, `nothing went wrong on the way (${shellErrors.join(" | ")})`);
   await shell.close();
@@ -23889,9 +23909,9 @@ assert(
   // The arrows on a row go through the list, and move nothing.
   const before = await steps();
   await rows.nth(0).focus();
-  // The keyboard's own focus: a key pressed first, as a person reaching
-  // the row by Tab would have.
-  await page.keyboard.press("Shift");
+  // The keyboard's own focus: come to by Tab, as a person would.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("ArrowDown");
   await page.waitForTimeout(150);
   const focused = await page.evaluate(() => document.activeElement?.textContent ?? "");
@@ -24200,6 +24220,8 @@ assert(
   await p.waitForTimeout(200);
   const topId = await rows.nth(0).getAttribute("data-id");
   await rows.nth(1).focus();
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("Shift+Tab");
   await p.keyboard.press("Delete");
   await p.waitForTimeout(300);
   assert((await rows.count()) === before - 1, "Delete on a row takes one layer");
@@ -26178,6 +26200,14 @@ assert(
   await p.mouse.up();
   await p.waitForTimeout(250);
   assert((await steps()) === n, "a layer not shown is not moved by a press on the bare page");
+  // Nor picked by a band drawn over it (the audit after).
+  await p.mouse.move(r.x + 340, r.y + 240);
+  await p.mouse.down();
+  await p.mouse.move(r.x + 470, r.y + 350, { steps: 5 });
+  await p.mouse.up();
+  await p.keyboard.press("ArrowRight");
+  await p.waitForTimeout(250);
+  assert((await steps()) === n, "nor by an arrow after a band over it");
   await p.locator(".panel ul li .visibility").last().click({ modifiers: ["Alt"] });
   await p.waitForTimeout(200);
   await p.mouse.click(r.x + 400, r.y + 290);
@@ -26198,6 +26228,82 @@ assert(
     return [g.x - c.x, g.y - c.y];
   });
   assert(at.every((v) => Math.abs(v - Math.round(v)) < 0.01), `a small page fitted is on whole pixels (${at})`);
+  await ctx.close();
+}
+
+// 9ek. The hundred-and-twenty-fifth audit. A layer's row pressed with the
+// mouse and deleted leaves the next row nobody's: a second Delete takes
+// nothing. After the row has moved in the list or been renamed the arrows
+// nudge its layer still. And the other button pressed while a row is in
+// hand takes the drag back rather than opening a menu over it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  for (const x of [40, 160, 280, 400]) {
+    await p.keyboard.press("r");
+    await p.mouse.move(r.x + x, r.y + 60);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x + 80, r.y + 120, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  }
+  await p.keyboard.press("v");
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const row = (n) => p.locator(`.panel ul li:has(.layer-name:text-is("${n}"))`);
+  const X = () => p.locator('input[aria-label="X position"]').inputValue();
+  await row("Rect 3").click();
+  await p.waitForTimeout(500);
+  const was = parseFloat(await X());
+  await p.keyboard.press("Control+[");
+  await p.waitForTimeout(500);
+  await p.keyboard.press("ArrowRight");
+  await p.waitForTimeout(250);
+  assert(Math.abs(parseFloat(await X()) - was - 1) < 0.02, `sent back, the layer is nudged still (${was} -> ${await X()})`);
+  await row("Rect 3").locator(".layer-name").dblclick();
+  await p.waitForTimeout(200);
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(500);
+  await p.keyboard.press("ArrowRight");
+  await p.waitForTimeout(250);
+  assert(Math.abs(parseFloat(await X()) - was - 2) < 0.02, `and after a rename let be (${was} -> ${await X()})`);
+  // A row carried, and the other button pressed.
+  const order = (await names()).join();
+  const from = await row("Rect 4").boundingBox();
+  const to = await row("Rect 1").boundingBox();
+  await p.mouse.move(from.x + 60, from.y + 10);
+  await p.mouse.down();
+  await p.mouse.move(to.x + 60, to.y + to.height - 3, { steps: 8 });
+  await p.mouse.down({ button: "right" });
+  await p.mouse.up({ button: "right" });
+  await p.waitForTimeout(150);
+  const menus = await p.locator('[role="menu"]').count();
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  assert(menus === 0 && (await names()).join() === order, `the drag is taken back and no menu opened (${menus}, ${await names()})`);
+  await row("Rect 2").click();
+  await p.waitForTimeout(500);
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(400);
+  const left = (await names()).length;
+  await p.keyboard.press("Delete");
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(300);
+  assert(left === 3 && (await names()).length === 3, `a second Delete takes nothing (${await names()})`);
+  // Come to by the keyboard, the rows are walked and deleted as before.
+  await p.keyboard.press("ArrowUp");
+  await row((await names())[0]).focus();
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("Shift+Tab");
+  await p.keyboard.press("ArrowDown");
+  const on = await p.evaluate(() => document.activeElement?.querySelector(".layer-name")?.textContent);
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(300);
+  const now = await names();
+  assert(on && now.length === 2 && !now.includes(on), `the keyboard's own row goes (${on}, ${now})`);
   await ctx.close();
 }
 
