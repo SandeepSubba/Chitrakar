@@ -318,7 +318,10 @@ export function typedRuns(
 /** Where in `before` one edit of a text box was, from the selection it
  * had before the edit (`[start, end)`) and the caret after it: what was
  * picked replaced, a character taken back before the caret or after it,
- * or text put in at it. `undefined` where the two texts do not agree
+ * or text put in, which ends at the caret: at the old one where it was
+ * typed, anywhere where it was dropped (a word dragged to a place before
+ * the caret read as a backspace, and took the bold of the word it was
+ * dropped before). `undefined` where the two texts do not agree
  * with that reading (a paste the browser reshaped, an undo), and the
  * edit is worked out from the texts alone. */
 export function editOf(
@@ -335,6 +338,8 @@ export function editOf(
     after.startsWith(before.slice(0, from)) &&
     after.endsWith(before.slice(to));
   if (s0 !== e0) return fits(s0, e0) ? [s0, e0] : undefined;
+  const put = caret - (after.length - before.length);
+  if (put < caret && fits(put, put)) return [put, put];
   if (caret < s0) return fits(caret, s0) ? [caret, s0] : undefined;
   if (caret === s0 && after.length < before.length) {
     const to = s0 + (before.length - after.length);

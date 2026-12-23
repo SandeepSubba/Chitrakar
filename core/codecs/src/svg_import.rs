@@ -2784,7 +2784,7 @@ fn effects_of(
     }
     // Half covered at full opacity is no fade at all.
     // What a shadow says of it is the opacity itself; an outline's edge is
-    // that and as much again as the layer's colours are see-through.
+    // half of it.
     let fade = page
         .whole
         .get()
@@ -3326,8 +3326,14 @@ impl Page {
                         }
                         // The exporter's hard edge for an outline.
                         TransferFunction::Linear { slope, intercept } if *slope >= 100.0 => {
-                            // Half way up the step is the edge.
-                            self.edge.set(Some((0.5 - intercept) / slope));
+                            // Half way up the step is the edge, and how
+                            // steep it is says how much of that is what
+                            // the layer holds (`export_svg`): the rest is
+                            // its opacity's.
+                            let holds = Some(slope - 1000.0)
+                                .filter(|h| *h > 1e-3 && *h < 0.9999)
+                                .unwrap_or(1.0);
+                            self.edge.set(Some((0.5 - intercept) / slope / holds));
                         }
                         // A shadow's spread: its coverage gained, which
                         // the reader holds at full as the engine does.
@@ -10280,6 +10286,56 @@ mod tests {
         // At full opacity there is no fade to give back.
         let svg = crate::export_svg(&outlined_card(1.0)).unwrap();
         assert_eq!(import_svg(svg.as_bytes()).unwrap().shapes[0].opacity, 1.0);
+    }
+
+    /// A faded group holding faded shapes comes back as faded as it was:
+    /// the edge its outline is written from is the group's opacity and what
+    /// it holds, and read as the opacity alone the group came in at a
+    /// quarter and what is in it at twice over.
+    #[test]
+    fn a_faded_groups_outline_over_faded_shapes_comes_back() {
+        for (held, within) in [(0.5f32, 0.5f32), (0.5, 0.75), (1.0, 0.4), (0.8, 1.0)] {
+            let mut doc = outlined_card(1.0);
+            let root = doc.root();
+            let card = doc.children_of(root).unwrap()[0];
+            let outline = doc.node(card).unwrap().effects.clone();
+            let group = doc.peek_next_id();
+            let mut held_by = Node::group("held");
+            held_by.opacity = held;
+            for cmd in [
+                Command::SetEffects {
+                    id: card,
+                    effects: Vec::new(),
+                },
+                Command::SetOpacity {
+                    id: card,
+                    opacity: within,
+                },
+                Command::AddNode {
+                    parent: root,
+                    index: 1,
+                    node: Box::new(held_by),
+                },
+                Command::MoveNode {
+                    id: card,
+                    parent: group,
+                    index: 0,
+                },
+                Command::SetEffects {
+                    id: group,
+                    effects: outline,
+                },
+            ] {
+                doc.apply(cmd).unwrap();
+            }
+            let back = brought_in(&crate::export_svg(&doc).unwrap(), 64, 48);
+            assert!(
+                back.nodes().all(|(_, n)| n.opacity <= 1.0),
+                "{held} over {within}: no layer more than solid"
+            );
+            let worst = worst_apart(&doc, &back);
+            assert!(worst < 0.02, "{held} over {within}: {worst}");
+        }
     }
 
     /// A group's effects over a layer with effects of its own come back,

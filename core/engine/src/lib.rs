@@ -1466,6 +1466,42 @@ impl Session {
         bounds
     }
 
+    /// The layers wearing an outline whose edge a change to one of `ids`
+    /// can move, and the most each can cover, which is what says where the
+    /// outline begins: that layer and what it stands in, and in a document
+    /// with live copies every one, since a copy stands anywhere. (Asked of
+    /// every layer at every command, an edit cost the whole document.)
+    fn outline_edges(&self, ids: [Option<NodeId>; 2]) -> Vec<(NodeId, f32)> {
+        let wears = |n: &Node| {
+            n.effects
+                .iter()
+                .any(|e| matches!(e, chitrakar_doc::Effect::Outline { .. }))
+        };
+        let mut found: Vec<NodeId> = Vec::new();
+        if self.has_copies {
+            found.extend(
+                self.doc
+                    .nodes()
+                    .filter(|(_, n)| wears(n))
+                    .map(|(id, _)| *id),
+            );
+        } else {
+            for id in ids {
+                let mut next = id;
+                while let Some(at) = next {
+                    if self.doc.node(at).is_ok_and(wears) && !found.contains(&at) {
+                        found.push(at);
+                    }
+                    next = self.doc.parent_of(at);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|id| (id, chitrakar_render::fullest_cover(&self.doc, id)))
+            .collect()
+    }
+
     fn mark_dirty(&mut self, bounds: Bounds) {
         let Some(clip) = bounds.to_clip(self.doc.meta.width, self.doc.meta.height) else {
             return;
@@ -1608,7 +1644,41 @@ impl Session {
             Command::RestoreSubtree { .. } | Command::Batch(_) => Told::Ask,
             _ => Told::Keep,
         };
+        let into = match &cmd {
+            Command::AddNode { parent, .. } | Command::MoveNode { parent, .. } => Some(*parent),
+            _ => None,
+        };
+        let edges = if batch {
+            Vec::new()
+        } else {
+            self.outline_edges([target, into])
+        };
         let inverse = self.doc.apply(cmd)?;
+        // An outline is drawn round what is half as covered as its layer
+        // can be, which a change to one thing in a group moves for all the
+        // rest of it: the other shapes kept an outline they no longer had
+        // until something else drew them again.
+        let mut moved = Bounds::None;
+        let now = if batch {
+            Vec::new()
+        } else {
+            let mut now = self.outline_edges([Self::command_target(&inverse), into]);
+            // And those it was taken out from under.
+            for (id, _) in &edges {
+                if self.doc.node(*id).is_ok() && now.iter().all(|(n, _)| n != id) {
+                    now.push((*id, chitrakar_render::fullest_cover(&self.doc, *id)));
+                }
+            }
+            now
+        };
+        for (id, fullest) in now {
+            if !edges.contains(&(id, fullest)) {
+                moved = moved
+                    .union(self.bounds_of_target(Some(id)))
+                    .union(self.copies_bounds(Some(id), false))
+                    .union(self.held_bounds(Some(id)));
+            }
+        }
         match held {
             Told::Keep => {}
             Told::Yes => self.has_held = true,
@@ -1650,7 +1720,7 @@ impl Session {
             // region by that reach rather than invalidating everything;
             // render_cached additionally computes a padded margin so the
             // reported region's own values are correct.
-            let mut bounds = pre.union(post);
+            let mut bounds = pre.union(post).union(moved);
             if self.reaches {
                 if let Bounds::Rect(x0, y0, x1, y1) = bounds {
                     let [x0, y0, x1, y1] =
@@ -15487,7 +15557,8 @@ impl Session {
                         walk.extend_from_slice(kids);
                     }
                 }
-                _ => records += 1,
+                Ok(_) => records += 1 + Self::effects_under(self.doc.node(id)?).count(),
+                Err(_) => records += 1,
             }
         }
         if records > i16::MAX as usize {
@@ -15536,7 +15607,7 @@ impl Session {
                 }
                 Ok(Bounds::None) => 0,
                 _ => page,
-            };
+            } * (1 + Self::effects_under(node).count() as u64);
         }
         // Fitted to what was measured through the Export window, which
         // holds the written file and its preview as well: three layers of
@@ -15652,10 +15723,30 @@ impl Session {
             // A live copy of an adjustment or a filter rewrites what is
             // under it as its original does: drawn alone, as a picture of
             // itself, it was nothing, and what it did was lost.
-            let applies = self.rewrites_under(id);
+            // As does a frame drawn where it stands for what in it reads the
+            // page: a blended layer in one with no ground met nothing, on a
+            // picture of the frame alone, and was laid down plain.
+            let lays_on_the_page = self.frame_reads_under(id);
+            let applies = self.rewrites_under(id) || lays_on_the_page;
+            // What a faded or a blended layer wears under it meets the page
+            // on its own there: the shadow shows through the card, and an
+            // outline is as strong as it says however faint what it is
+            // round. One opacity and one blend over both together made
+            // another picture of them, so each goes under it as a layer of
+            // its own. So does what a layer others are clipped to wears,
+            // since they are clipped to the layer and not to its shadow.
+            let blend = Self::drawn_blend(&self.doc, id)?;
+            let apart = !(applies || clipped && run_unclipped)
+                && (node.opacity < 1.0 || blend != chitrakar_doc::BlendMode::Normal || clipped_to)
+                && !self.lays_strokes(id)
+                && Self::effects_under(node).next().is_some();
             let (name, rgba) = if applies {
                 note(
-                    "adjustments and filters come as pictures of what is under them with them applied",
+                    if lays_on_the_page {
+                        "a frame whose layers blend with the page comes as a picture of what is under it with it"
+                    } else {
+                        "adjustments and filters come as pictures of what is under them with them applied"
+                    },
                     notes,
                 );
                 (format!("{} (applied)", node.name), self.psd_applied(id)?)
@@ -15692,11 +15783,44 @@ impl Session {
                         notes,
                     );
                 }
-                if !node.effects.is_empty() {
+                if node.effects.iter().any(|e| !(apart && Self::goes_under(e))) {
                     note("effects are part of the pixels", notes);
                 }
-                (node.name.clone(), self.psd_alone(id, !own_mask)?)
+                let px = if apart {
+                    self.psd_alone_without(id, true)?
+                } else {
+                    self.psd_alone(id, !own_mask)?
+                };
+                (node.name.clone(), px)
             };
+            if apart {
+                note(
+                    "a shadow or an outline of a layer that is faded, blended or clipped to comes as a layer of its own under it",
+                    notes,
+                );
+                for effect in Self::effects_under(node) {
+                    let px = self.with_room(|surface, at| {
+                        chitrakar_render::draw_effect_alone(
+                            &self.doc,
+                            id,
+                            effect,
+                            surface,
+                            at.compose(chitrakar_render::ancestor_space(&self.doc, id)),
+                        )?;
+                        Ok(())
+                    })?;
+                    let mut layer = PsdOutLayer::trimmed(
+                        &format!("{} ({})", node.name, effect.label().to_lowercase()),
+                        self.doc.meta.width,
+                        self.doc.meta.height,
+                        &px,
+                    );
+                    layer.blend = blend;
+                    layer.clipped = clipped;
+                    layer.visible = node.visible;
+                    out.push(PsdOutItem::Layer(layer));
+                }
+            }
             // The page fades a shape's fill and its border each as it
             // paints, so where the border lies over the fill the fade is
             // taken twice; Photoshop's opacity fades the layer once, over
@@ -15838,7 +15962,78 @@ impl Session {
     /// One layer drawn on its own at page size, shown and at its full
     /// strength in the normal way — the file carries those beside it.
     fn psd_alone(&self, id: NodeId, with_mask: bool) -> Result<Vec<u8>, EngineError> {
+        self.psd_drawn(self.doc.clone(), id, with_mask)
+    }
+
+    /// [`Session::psd_alone`] without the effects that go under it.
+    fn psd_alone_without(&self, id: NodeId, with_mask: bool) -> Result<Vec<u8>, EngineError> {
         let mut scratch = self.doc.clone();
+        let effects = self
+            .doc
+            .node(id)?
+            .effects
+            .iter()
+            .filter(|e| !Self::goes_under(e))
+            .cloned()
+            .collect();
+        scratch.apply(Command::SetEffects { id, effects })?;
+        self.psd_drawn(scratch, id, with_mask)
+    }
+
+    fn goes_under(effect: &chitrakar_doc::Effect) -> bool {
+        matches!(
+            effect,
+            chitrakar_doc::Effect::DropShadow { .. } | chitrakar_doc::Effect::Outline { .. }
+        ) && effect.draws()
+    }
+
+    /// The effects a layer wears that are laid down under it.
+    fn effects_under(node: &Node) -> impl Iterator<Item = &chitrakar_doc::Effect> {
+        node.effects.iter().filter(|e| Self::goes_under(e))
+    }
+
+    /// Whether a layer, or what it copies, is a clone's strokes, which are
+    /// what is under them and have no picture of their own.
+    fn lays_strokes(&self, id: NodeId) -> bool {
+        let mut at = id;
+        for _ in 0..16 {
+            match self.doc.node(at).map(|n| &n.kind) {
+                Ok(NodeKind::Clone { .. }) => return true,
+                Ok(NodeKind::Instance { of, .. }) => at = *of,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether a layer is a frame, or a copy of one, drawn where it stands
+    /// for what in it reads the page.
+    /// (Not one with a solid ground, which is all that is under them.)
+    fn frame_reads_under(&self, id: NodeId) -> bool {
+        let mut at = id;
+        for _ in 0..16 {
+            match self.doc.node(at).map(|n| &n.kind) {
+                Ok(NodeKind::Artboard { background, .. }) => {
+                    if background.as_ref().is_some_and(|c| c.alpha() >= 1.0) {
+                        return false;
+                    }
+                    break;
+                }
+                Ok(NodeKind::Instance { of, .. }) => at = *of,
+                _ => break,
+            }
+        }
+        let space = chitrakar_render::ancestor_space(&self.doc, id);
+        chitrakar_render::frame_in_place(&self.doc, id, space).unwrap_or(false)
+            || chitrakar_render::copies_a_frame_in_place(&self.doc, id, space)
+    }
+
+    fn psd_drawn(
+        &self,
+        mut scratch: chitrakar_doc::Document,
+        id: NodeId,
+        with_mask: bool,
+    ) -> Result<Vec<u8>, EngineError> {
         if !with_mask {
             scratch.apply(Command::SetMask { id, mask: None })?;
         }
@@ -15867,6 +16062,29 @@ impl Session {
         scratch: &chitrakar_doc::Document,
         id: Option<NodeId>,
     ) -> Result<Vec<u8>, EngineError> {
+        self.with_room(|surface, at| {
+            match id {
+                Some(id) => chitrakar_render::draw_alone(
+                    scratch,
+                    id,
+                    surface,
+                    at.compose(chitrakar_render::ancestor_space(scratch, id)),
+                )?,
+                None => {
+                    let whole = surface.full_clip();
+                    chitrakar_render::render_region_at(scratch, surface, whole, at)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A page-sized picture drawn by `draw` on a surface with room past
+    /// each side of the page, whose corner is where the transform puts it.
+    fn with_room(
+        &self,
+        draw: impl FnOnce(&mut Surface, Transform) -> Result<(), EngineError>,
+    ) -> Result<Vec<u8>, EngineError> {
         let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
         let past = self.export_past_at(1.0, None);
         let past = if chitrakar_doc::canvas_fits(pw + 2 * past, ph + 2 * past) {
@@ -15876,19 +16094,10 @@ impl Session {
         };
         let past = Self::room_past(pw, ph, past, false, self.surfaces_deep()).unwrap_or(0);
         let mut surface = Surface::new(pw + 2 * past, ph + 2 * past);
-        let at = Transform::translation(past as f32, past as f32);
-        match id {
-            Some(id) => chitrakar_render::draw_alone(
-                scratch,
-                id,
-                &mut surface,
-                at.compose(chitrakar_render::ancestor_space(scratch, id)),
-            )?,
-            None => {
-                let whole = surface.full_clip();
-                chitrakar_render::render_region_at(scratch, &mut surface, whole, at)?;
-            }
-        }
+        draw(
+            &mut surface,
+            Transform::translation(past as f32, past as f32),
+        )?;
         cut_back(&mut surface, past, pw, ph);
         Ok(surface.to_srgb8())
     }
@@ -17444,9 +17653,10 @@ impl Session {
         // Read from one large enough of its own where the one shown is
         // small, and that one left alone: put in its place, the next
         // Pick grey read the shown picture's coordinates in this one.
+        let shown = raw.shown_with.as_ref();
         match &raw.preview {
-            Some((longest, preview)) if *longest >= 512 => raw.photo.auto_white(preview),
-            _ => raw.photo.auto_white(&raw.photo.preview(512)),
+            Some((longest, preview)) if *longest >= 512 => raw.photo.auto_white(preview, shown),
+            _ => raw.photo.auto_white(&raw.photo.preview(512), shown),
         }
     }
 
@@ -45878,6 +46088,142 @@ mod tests {
         assert_eq!(copy.blend, chitrakar_doc::BlendMode::Multiply);
     }
 
+    /// The page a document makes and the page its Photoshop file makes,
+    /// opened again: how far apart they are where they are furthest, and
+    /// the names of the layers it was opened from.
+    fn psd_there_and_back(s: &Session) -> (f32, Vec<String>) {
+        let page = s.render().unwrap().pixels;
+        let bytes = s.export_psd().unwrap().0;
+        let names = chitrakar_codecs::psd::read_psd(&bytes)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| match i {
+                chitrakar_codecs::psd::PsdItem::Pixels(p) => p.name.clone(),
+                chitrakar_codecs::psd::PsdItem::Group { name, .. } => name.clone(),
+            })
+            .collect();
+        let mut back = Session::new(9, 9, ColorMode::Rgb);
+        back.place_psd(&bytes, "back.psd").unwrap();
+        let again = back.render().unwrap().pixels;
+        assert_eq!(page.len(), again.len());
+        let shown = chitrakar_color::linear_to_srgb;
+        let far = page
+            .iter()
+            .zip(&again)
+            .flat_map(|(a, b)| [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)])
+            .map(|(a, b)| (shown(a) - shown(b)).abs())
+            .fold(0.0, f32::max);
+        (far, names)
+    }
+
+    /// A shadow under a layer that is faded, blended or clipped to is no
+    /// part of what is faded, blended or clipped to: drawn into the layer's
+    /// pixels it showed through the layer, blended by its mode, and held
+    /// the layers clipped to it. It is a layer of its own in a PSD, under
+    /// the layer it is cast by.
+    #[test]
+    fn a_shadow_under_a_faded_layer_is_a_layer_of_its_own_in_a_psd() {
+        let srgb = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let shadow = chitrakar_doc::Effect::DropShadow {
+            dx: 6.0,
+            dy: 6.0,
+            blur: 2.0,
+            color: srgb(0.1, 0.1, 0.4),
+            opacity: 0.8,
+            spread: 0.0,
+        };
+        let outline = chitrakar_doc::Effect::Outline {
+            width: 5.0,
+            color: srgb(0.0, 0.5, 0.0),
+            opacity: 1.0,
+        };
+        for (what, effects) in [
+            ("shadow", vec![shadow.clone()]),
+            ("outline", vec![outline.clone()]),
+            ("both", vec![shadow, outline]),
+        ] {
+            for case in ["plain", "faded", "blended", "clipped to"] {
+                let mut s = Session::new(60, 60, ColorMode::Rgb);
+                let root = s.document().root();
+                let mut card = rect_of("Card", 24.0, 24.0, srgb(0.9, 0.4, 0.2));
+                card.transform = Transform::translation(16.0, 16.0);
+                card.effects = effects.clone();
+                match case {
+                    "faded" => card.opacity = 0.5,
+                    "blended" => card.blend = chitrakar_doc::BlendMode::Multiply,
+                    _ => {}
+                }
+                let ground = rect_of("Ground", 60.0, 60.0, srgb(0.8, 0.9, 0.7));
+                let mut nodes = vec![ground, card];
+                if case == "clipped to" {
+                    let mut held = rect_of("Held", 60.0, 30.0, srgb(0.2, 0.3, 0.9));
+                    held.clipped = true;
+                    nodes.push(held);
+                }
+                for (index, node) in nodes.into_iter().enumerate() {
+                    s.apply(Command::AddNode {
+                        parent: root,
+                        index,
+                        node,
+                    })
+                    .unwrap();
+                }
+                let (far, names) = psd_there_and_back(&s);
+                assert!(far < 0.02, "{what}, {case}: {far}");
+                let apart = names.iter().filter(|n| n.starts_with("Card (")).count();
+                let expect = if case == "plain" { 0 } else { effects.len() };
+                assert_eq!(apart, expect, "{what}, {case}: {names:?}");
+            }
+        }
+    }
+
+    /// A frame with no ground of its own shows what is under it on the
+    /// page, which what is in it is blended with; its picture in a PSD is
+    /// of the two together. One with a ground is a picture of itself.
+    #[test]
+    fn a_frame_with_no_ground_goes_into_a_psd_over_what_is_under_it() {
+        let srgb = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        for background in [None, Some(srgb(1.0, 1.0, 1.0))] {
+            let mut s = Session::new(60, 50, ColorMode::Rgb);
+            let root = s.document().root();
+            let mut frame = Node::group("Frame");
+            frame.kind = NodeKind::Artboard {
+                width: 40.0,
+                height: 30.0,
+                background: background.clone(),
+                export_scale: 1.0,
+            };
+            frame.transform = Transform::translation(10.0, 10.0);
+            for (index, node) in [
+                rect_of("Ground", 60.0, 50.0, srgb(0.9, 0.6, 0.2)),
+                Box::new(frame),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node,
+                })
+                .unwrap();
+            }
+            let frame = s.document().children_of(root).unwrap()[1];
+            let mut inside = rect_of("In", 20.0, 15.0, srgb(0.3, 0.7, 0.9));
+            inside.blend = chitrakar_doc::BlendMode::Multiply;
+            inside.transform = Transform::translation(5.0, 5.0);
+            s.apply(Command::AddNode {
+                parent: frame,
+                index: 0,
+                node: inside,
+            })
+            .unwrap();
+            let (far, _) = psd_there_and_back(&s);
+            assert!(far < 0.02, "{background:?}: {far}");
+        }
+    }
+
     /// An SVG larger than a page can be opens on the largest page that
     /// holds it, the drawing taken down to it, and says so: it opened on
     /// the page there was, mostly off it.
@@ -46815,6 +47161,62 @@ mod tests {
         let copy = session.make_instance(rect).unwrap();
         assert!(session.overridable(copy).is_empty());
         assert!(session.override_child(copy, 0).is_err());
+    }
+
+    /// An outline round a group begins at half of what the group can cover,
+    /// so making one shape in it solid moves the outline of the others: all
+    /// of the group is drawn again, not only the shape that changed.
+    #[test]
+    fn a_change_in_a_group_repaints_the_outline_round_the_rest_of_it() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let (a, b) = (
+            add_rect(&mut s, "near", 30.0, 30.0),
+            add_rect(&mut s, "far", 30.0, 30.0),
+        );
+        for (id, x) in [(a, 20.0), (b, 150.0)] {
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 30.0),
+            })
+            .unwrap();
+            s.apply(Command::SetOpacity { id, opacity: 0.3 }).unwrap();
+        }
+        let group = s.group_nodes(&[a, b], "Pair").unwrap();
+        s.apply(Command::SetEffects {
+            id: group,
+            effects: vec![chitrakar_doc::Effect::Outline {
+                width: 5.0,
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        let same = |s: &mut Session, said: &str| {
+            let kept = s.render_cached().unwrap().0.clone();
+            assert!(kept.pixels == s.render().unwrap().pixels, "{said}");
+            kept
+        };
+        let before = same(&mut s, "as it opens");
+        assert!(before.get(17, 45).a > 0.9, "the faint one has its outline");
+        s.apply(Command::SetOpacity {
+            id: b,
+            opacity: 1.0,
+        })
+        .unwrap();
+        same(&mut s, "one made solid");
+        s.undo().unwrap();
+        same(&mut s, "and undone");
+        s.apply(Command::SetVisible {
+            id: b,
+            visible: false,
+        })
+        .unwrap();
+        same(&mut s, "one hidden");
     }
 
     /// Changing the original repaints the copies too: they draw what it

@@ -274,6 +274,10 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
   check(JSON.stringify(editOf("abc", "ac", [2, 2], 1)) === "[1,2]", "backspace takes the one before");
   check(JSON.stringify(editOf("abc", "ac", [1, 1], 1)) === "[1,2]", "delete takes the one after");
   check(JSON.stringify(editOf("ac", "abc", [1, 1], 2)) === "[1,1]", "typing goes in at the caret");
+  // A word dropped before the caret, and after it, with the dropped word
+  // picked: put in where it lies, and not a backspace.
+  check(JSON.stringify(editOf("See best of theme", "See best of the theme", [16, 16], 16)) === "[12,12]", "a drop goes in where it lies");
+  check(JSON.stringify(editOf("aaa aaa aaa", "aaa aaa aaa aaa", [8, 8], 4)) === "[0,0]", "among words like it too");
   check(editOf("abc", "xyz", [1, 1], 2) === undefined, "and a change that is none of those is not read as one");
 }
 

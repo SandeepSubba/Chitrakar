@@ -6427,10 +6427,42 @@ pub fn wears_blur(node: &chitrakar_doc::Node) -> bool {
     Effect::blur_of(&node.effects) > 0.0
 }
 
+/// The most any pixel of a picture covers. Nearly every picture answers
+/// with its first pixels; one see-through all over is read to its end once
+/// and remembered, by the name its pixels gave it.
+fn fullest_pixel(id: &str, pic: &chitrakar_doc::Resource) -> f32 {
+    thread_local! {
+        static KEPT: std::cell::RefCell<std::collections::HashMap<(String, usize), f32>> =
+            std::cell::RefCell::default();
+    }
+    let name = (id.to_string(), pic.rgba8.as_ptr() as usize);
+    if let Some(most) = KEPT.with(|k| k.borrow().get(&name).copied()) {
+        return most;
+    }
+    let mut most = 0u8;
+    for px in pic.rgba8.chunks_exact(4) {
+        if px[3] > most {
+            most = px[3];
+            if most == 255 {
+                return 1.0;
+            }
+        }
+    }
+    let most = most as f32 / 255.0;
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() >= 256 {
+            k.clear();
+        }
+        k.insert(name, most);
+    });
+    most
+}
+
 /// The most a layer can cover a pixel before its own opacity, by what it
-/// says of itself: its colours' alphas, and its children's opacities. Read
-/// from the document and not from the pixels, which would answer one thing
-/// for a window and another for the page.
+/// says of itself: its colours' alphas, its picture's, and its children's
+/// opacities. Read from the document and not from the pixels drawn, which
+/// would answer one thing for a window and another for the page.
 pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
     fn walk(doc: &Document, id: NodeId, depth: usize, left: &mut usize) -> f32 {
         if depth > chitrakar_doc::MAX_DEPTH || *left == 0 {
@@ -6482,7 +6514,22 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
                 walk(doc, *of, depth + 1, left) * shows
             }
             NodeKind::Adjustment(_) | NodeKind::Filter(_) => 0.0,
-            NodeKind::Raster(_) | NodeKind::Paint { .. } | NodeKind::Clone { .. } => 1.0,
+            NodeKind::Raster(r) => doc
+                .resource(&r.resource_id)
+                .map_or(1.0, |pic| fullest_pixel(&r.resource_id, pic)),
+            // (What an eraser takes off covers nothing.)
+            NodeKind::Paint { strokes } => strokes
+                .iter()
+                .filter(|s| !s.erase)
+                .map(|s| s.color.alpha())
+                .fold(0.0, f32::max),
+            NodeKind::Clone { strokes } => {
+                if strokes.iter().any(|s| !s.erase) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         }
     }
     let mut left = 4096;
@@ -16317,6 +16364,39 @@ pub fn effect_pixels(
     Ok(effect_pixels_held(doc, id, over, scale)?
         .filter(|(_, used)| *used == scale.max(1e-3))
         .map(|(px, _)| px))
+}
+
+/// One of a layer's effects that go under it, on its own over `dst`, as
+/// the page lays it down before the layer: at the layer's opacity and from
+/// its silhouette, but with no blend, which is for whoever lays the picture
+/// down. `parent` takes the layer's parent space to the surface.
+pub fn draw_effect_alone(
+    doc: &Document,
+    id: NodeId,
+    effect: &Effect,
+    dst: &mut Surface,
+    parent: Transform,
+) -> Result<(), DocError> {
+    let node = doc.node(id)?;
+    let clip = dst.full_clip();
+    let mut layer = Surface::new(dst.width, dst.height);
+    render_child(doc, id, &mut layer, clip, parent, BlendMode::Normal, false)?;
+    wear_blur(&mut layer, (0, 0), clip, &node.effects, parent);
+    draw_effect(
+        dst,
+        &layer,
+        (0, 0),
+        doc,
+        effect,
+        parent,
+        clip,
+        clip,
+        BlendMode::Normal,
+        node.opacity,
+        (fullest_cover(doc, id), wears_blur(node)),
+        None,
+    );
+    Ok(())
 }
 
 /// The most pixels one picture of a layer's effects is worked out over:
@@ -33043,6 +33123,73 @@ mod tests {
                     (rim.r - middle.r).abs() < 1e-3 && (rim.a - middle.a).abs() < 1e-3,
                     "one thing under all of it, {said}: {rim:?} and {middle:?}"
                 );
+            }
+        }
+    }
+
+    /// And round a faint brush stroke and a faint picture: read as covering
+    /// all they lay, their outlines began at half of full cover, which they
+    /// never reach.
+    #[test]
+    fn an_outline_goes_round_a_faint_stroke_and_a_faint_picture() {
+        let outline = chitrakar_doc::Effect::Outline {
+            width: 4.0,
+            color: BLACK,
+            opacity: 1.0,
+        };
+        for alpha in [1.0f32, 0.45, 0.2] {
+            for picture in [false, true] {
+                let mut doc = Document::new(64, 64, ColorMode::Rgb);
+                let root = doc.root();
+                let a = (alpha * 255.0).round() as u8;
+                let mut node = if picture {
+                    let px = [200u8, 0, 0, a].repeat(30 * 30);
+                    let id = doc.add_resource(30, 30, px);
+                    let mut n = Node::raster(
+                        "pic",
+                        chitrakar_doc::RasterRef {
+                            resource_id: id,
+                            width: 30,
+                            height: 30,
+                            corners: None,
+                            develop: None,
+                        },
+                    );
+                    n.transform = Transform::translation(17.0, 17.0);
+                    n
+                } else {
+                    let stroke = chitrakar_doc::PaintStroke {
+                        points: vec![[32.0, 32.0]],
+                        radii: vec![15.0],
+                        color: AuthoredColor::Srgb {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: alpha,
+                        },
+                        softness: 0.0,
+                        erase: false,
+                        source: [0.0, 0.0],
+                        heal: false,
+                        clip: None,
+                    };
+                    let mut n = Node::paint("brushed");
+                    n.kind = NodeKind::Paint {
+                        strokes: vec![stroke],
+                    };
+                    n
+                };
+                node.effects = vec![outline.clone()];
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index: 0,
+                    node: Box::new(node),
+                })
+                .unwrap();
+                let s = render(&doc).unwrap();
+                let said = format!("{alpha}, a picture {picture}");
+                assert!(s.get(15, 32).a > 0.99, "a band outside, {said}");
+                assert_eq!(s.get(11, 32).a, 0.0, "as wide as it is, {said}");
             }
         }
     }

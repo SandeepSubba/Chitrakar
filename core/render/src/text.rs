@@ -175,12 +175,7 @@ pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32)> {
         let word = next
             .char_indices()
             .skip(1)
-            .find(|(i, c)| {
-                *c == ' '
-                    || ideographic(*c)
-                    || next[..*i].chars().next_back().is_some_and(ideographic)
-                    || breaks_between(&next[..*i], &next[*i..])
-            })
+            .find(|(i, c)| *c == ' ' || may_end_between(&next[..*i], &next[*i..]))
             .map_or(next.len(), |(i, _)| i);
         let over = line_width(&spec.text[*at..next_at + word], *at, spec, 1.0);
         if over > spec.width {
@@ -3671,8 +3666,8 @@ pub struct SetLine {
     /// given the alignment, a lean's room and a list's indent.
     pub x: f32,
     /// Where in a line read left to right its writing turns to a script
-    /// that is shaped by rules of its own, or from one: the byte, and the
-    /// x its first glyph's origin lands on.
+    /// that is shaped by rules of its own, or from one, and to italic or
+    /// from it: the byte, and the x its first glyph's origin lands on.
     pub turns: Vec<(usize, f32)>,
     /// A list item's first line's marker.
     pub marker: Option<SetMarker>,
@@ -3716,9 +3711,20 @@ pub fn em_of(spec: &TextSpec) -> f32 {
 fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)> {
     use unicode_script::{Script, UnicodeScript};
     let (line, _) = &l.lines[line_no];
-    if line.is_ascii() || unicode_bidi::BidiInfo::new(line, None).has_rtl() {
+    if !line.is_ascii() && unicode_bidi::BidiInfo::new(line, None).has_rtl() {
         return Vec::new();
     }
+    // The page leans a face's own letters, and shapes across the edge of
+    // an italic word as one: "Yes, *T*omato" keeps its kerning. To a reader
+    // the italic is another face, which it does not kern across, and the
+    // rest of the line stood several pixels out of its place, off its own
+    // underline.
+    let leans = |run: Option<usize>| spec.styling_under(run.map(|i| &spec.runs[i])).italic;
+    let mut at: Vec<usize> = pieces_in(spec, l.lines[line_no].1, line.len())
+        .windows(2)
+        .filter(|w| leans(w[0].2) != leans(w[1].2))
+        .map(|w| w[1].0)
+        .collect();
     let runs = script_runs(line);
     let own_rules = |(a, b): &(usize, usize)| {
         line[*a..*b].chars().any(|c| {
@@ -3739,14 +3745,21 @@ fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)
             )
         })
     };
-    if runs.len() < 2 || !runs.iter().any(own_rules) {
+    if runs.len() > 1 {
+        at.extend(
+            runs.windows(2)
+                .filter(|w| own_rules(&w[0]) || own_rules(&w[1]))
+                .map(|w| w[1].0),
+        );
+    }
+    if at.is_empty() {
         return Vec::new();
     }
+    at.sort_unstable();
+    at.dedup();
     let (glyphs, start, _) = set_line(spec, l, line_no, 1.0);
-    runs.windows(2)
-        .filter(|w| own_rules(&w[0]) || own_rules(&w[1]))
-        .filter_map(|w| {
-            let at = w[1].0;
+    at.into_iter()
+        .filter_map(|at| {
             glyphs
                 .iter()
                 .find(|g| !g.marker && g.cluster == at)
@@ -3956,15 +3969,7 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
             // Where a line may end inside this word: between letters,
             // beside a Chinese, Japanese or Korean character, as a browser
             // breaks them, and not where their punctuation forbids it.
-            let cut_at = |i: usize| {
-                let (before, after) = (&paragraph[..i], &paragraph[i..]);
-                (before.chars().next_back().is_some_and(ideographic)
-                    || after.chars().next().is_some_and(ideographic)
-                    || breaks_between(before, after))
-                    && may_break_before(before, after)
-                    && !after.chars().next().is_some_and(no_line_start)
-                    && !before.chars().next_back().is_some_and(no_line_end)
-            };
+            let cut_at = |i: usize| may_end_between(&paragraph[..i], &paragraph[i..]);
             // How much of the word from `from` goes in `room`: all of it,
             // or up to the furthest place it may end that fits, read off
             // a stretch of the word about twice as long as fits rather
@@ -4097,33 +4102,135 @@ fn breaking_space(c: char) -> bool {
         | '\u{205F}' | '\u{3000}')
 }
 
+/// Whether a line may end between `before` and `after` with no plain space
+/// there: beside Chinese, Japanese or Korean, or as [`breaks_between`]
+/// says, and nowhere their punctuation, a mark or a space forbids it.
+fn may_end_between(before: &str, after: &str) -> bool {
+    let (Some(last), Some(next)) = (before.chars().next_back(), after.chars().next()) else {
+        return false;
+    };
+    // (A space hangs on the line it follows, the ideographic one too.)
+    (ideographic(last) || ideographic(next) || breaks_between(before, after))
+        && !breaking_space(next)
+        && may_break_before(before, after)
+        && !no_line_start(next)
+        && !no_line_end(last)
+}
+
 /// Whether a line may end between `before` and `after` other than at a
-/// plain space or beside Chinese, Japanese or Korean: after another kind
-/// of space, after a soft hyphen, after a hyphen or dash between letters
-/// ("mother-in-law", "words—joined"), and before a dash after a letter.
-/// Set only at spaces, a column of en-spaced, dashed or hyphenated words
-/// ran far past its width.
+/// plain space or beside Chinese, Japanese or Korean, where a browser ends
+/// one: after another kind of space, after a soft hyphen, a hyphen, a dash,
+/// an ellipsis or a question mark ("mother-in-law", "words—joined",
+/// "wait…what"), before an em dash, and beside an emoji. The box typed in
+/// over a block breaks its lines so, and where the page broke them
+/// otherwise its caret stood in another word than the one it seemed to.
+/// (Measured of Chromium, sign by sign.)
 fn breaks_between(before: &str, after: &str) -> bool {
     let (Some(last), Some(next)) = (before.chars().next_back(), after.chars().next()) else {
         return false;
     };
-    let letter = |c: char| c.is_alphanumeric();
     if breaking_space(last) && !breaking_space(next) && next != ' ' {
         return true;
     }
     if last == '\u{00AD}' {
-        return letter(next);
+        return next.is_alphanumeric();
     }
-    // After a hyphen, not before a figure ("-5", "1990-2000" stay whole).
-    if matches!(last, '-' | '\u{2010}') {
-        let prev = before.chars().rev().nth(1);
-        return prev.is_some_and(letter) && letter(next) && !next.is_ascii_digit();
+    if last == ' ' || next == ' ' {
+        return false;
     }
-    // After an en or em dash, but never between two; and before an em
-    // dash, not an en dash, which joins what it stands between ("1990–
-    // 2000"): a line began "–2010", where a browser never starts one.
-    let dash = |c: char| matches!(c, '\u{2013}' | '\u{2014}');
-    (dash(last) && !dash(next) && next != ' ') || (next == '\u{2014}' && letter(last))
+    if last.is_ascii() && next.is_ascii() {
+        return match last {
+            // Not before a figure where it may be a minus ("-5"), which it
+            // is not after a letter or another figure ("555-1234").
+            '-' if next.is_ascii_digit() => {
+                let prev = before.chars().rev().nth(1);
+                prev.is_some_and(|c| c.is_ascii_alphanumeric())
+            }
+            '-' => !"!$),./:;?]}".contains(next),
+            '?' => !"!\"'),./:;?]}".contains(next),
+            '(' | '<' | '[' | '{' | '$' | '\'' | '/' | '@' | '^' | '_' | '`' => false,
+            _ => !last.is_ascii_alphanumeric() && "(<[{".contains(next),
+        };
+    }
+    // What no line begins with, whatever stands before it.
+    let quote = |c: char| "\"'“”‘’«»‹›„‚".contains(c);
+    let held = quote(next)
+        || no_line_start(next)
+        || "-/–\u{2010}\u{2011}\u{00A0}\u{202F}\u{2007}\u{00AD}\u{2060}\u{FEFF}".contains(next);
+    if held || quote(last) || no_line_end(last) {
+        return false;
+    }
+    if next == '\u{2014}' {
+        return last != '\u{2014}';
+    }
+    // The letter or picture a mark, a selector or a skin tone sits on.
+    let drawn = before.chars().rev().find(|c| !joins_the_last(*c));
+    let flag = |c: char| matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+    if flag(next) && drawn.is_some_and(flag) {
+        // A flag is two of these: between flags, and not inside one.
+        return before.chars().rev().take_while(|c| flag(*c)).count() % 2 == 0;
+    }
+    if emoji(next) {
+        return !"$+€№".contains(last);
+    }
+    if drawn.is_some_and(emoji) {
+        return next != '′';
+    }
+    match last {
+        '\u{2013}' | '\u{2014}' | '\u{2010}' | '…' | '-' | '?' | '!' => true,
+        // (Hebrew is written on after a slash.)
+        '/' => !matches!(next, '\u{0590}'..='\u{05FF}'),
+        _ => false,
+    }
+}
+
+/// The pictures a line may end on either side of, as a browser takes them:
+/// the emoji, and the few signs among the older symbols that go with them.
+fn emoji(c: char) -> bool {
+    matches!(c,
+        '\u{231A}'..='\u{231B}'
+        | '\u{23F0}'..='\u{23F3}'
+        | '\u{2600}'..='\u{2603}'
+        | '\u{2614}'..='\u{2615}'
+        | '\u{2618}'
+        | '\u{261A}'..='\u{261F}'
+        | '\u{2639}'..='\u{263B}'
+        | '\u{2668}'
+        | '\u{267F}'
+        | '\u{26BD}'..='\u{26C8}'
+        | '\u{26CD}'
+        | '\u{26CF}'..='\u{26D1}'
+        | '\u{26D3}'..='\u{26D4}'
+        | '\u{26D8}'..='\u{26D9}'
+        | '\u{26DC}'
+        | '\u{26DF}'..='\u{26E1}'
+        | '\u{26EA}'
+        | '\u{26F1}'..='\u{26F5}'
+        | '\u{26F7}'..='\u{26FA}'
+        | '\u{26FD}'..='\u{2704}'
+        | '\u{2708}'..='\u{270D}'
+        | '\u{2764}'
+        | '\u{1F000}'..='\u{1F0FF}'
+        | '\u{1F1AE}'..='\u{1F39B}'
+        | '\u{1F39E}'..='\u{1F3B4}'
+        | '\u{1F3B7}'..='\u{1F3BB}'
+        | '\u{1F3BD}'..='\u{1F49F}'
+        | '\u{1F4A1}'
+        | '\u{1F4A3}'
+        | '\u{1F4A5}'..='\u{1F4AE}'
+        | '\u{1F4B0}'
+        | '\u{1F4B3}'..='\u{1F4FF}'
+        | '\u{1F507}'..='\u{1F516}'
+        | '\u{1F525}'..='\u{1F531}'
+        | '\u{1F54A}'..='\u{1F5D3}'
+        | '\u{1F5DC}'..='\u{1F5F3}'
+        | '\u{1F5FA}'..='\u{1F64F}'
+        | '\u{1F680}'..='\u{1F6FF}'
+        | '\u{1F774}'..='\u{1F776}'
+        | '\u{1F77B}'..='\u{1F77F}'
+        | '\u{1F7D5}'..='\u{1F7FF}'
+        | '\u{1F90C}'..='\u{1F9FF}'
+        | '\u{1FA58}'..='\u{1FAFF}')
 }
 
 /// Where a line cut at `c` ends: before the one space it was cut after,
@@ -4244,33 +4351,37 @@ fn ideographic(c: char) -> bool {
         | '\u{20000}'..='\u{3FFFF}')
 }
 
+/// A mark that sits on the letter before it, a variation selector, a skin
+/// tone or a joiner.
+fn joins_the_last(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05BD}'
+        | '\u{0610}'..='\u{061A}'
+        | '\u{064B}'..='\u{065F}'
+        | '\u{0E31}'
+        | '\u{0E34}'..='\u{0E3A}'
+        | '\u{0E47}'..='\u{0E4E}'
+        | '\u{0900}'..='\u{0903}'
+        | '\u{093A}'..='\u{094F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{200C}'..='\u{200D}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{3099}'..='\u{309A}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FE20}'..='\u{FE2F}'
+        | '\u{1F3FB}'..='\u{1F3FF}'
+        | '\u{E0020}'..='\u{E007F}'
+        | '\u{E0100}'..='\u{E01EF}')
+}
+
 /// Whether a line may end between `before` and `after` inside a word:
 /// not before a mark that sits on the letter before it, a variation
 /// selector, a skin tone or a joiner, and not after a joiner.
 fn may_break_before(before: &str, after: &str) -> bool {
-    let joins = |c: char| {
-        matches!(c,
-            '\u{0300}'..='\u{036F}'
-            | '\u{0483}'..='\u{0489}'
-            | '\u{0591}'..='\u{05BD}'
-            | '\u{0610}'..='\u{061A}'
-            | '\u{064B}'..='\u{065F}'
-            | '\u{0E31}'
-            | '\u{0E34}'..='\u{0E3A}'
-            | '\u{0E47}'..='\u{0E4E}'
-            | '\u{0900}'..='\u{0903}'
-            | '\u{093A}'..='\u{094F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{200C}'..='\u{200D}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{3099}'..='\u{309A}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FE20}'..='\u{FE2F}'
-            | '\u{1F3FB}'..='\u{1F3FF}'
-            | '\u{E0020}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}')
-    };
+    let joins = joins_the_last;
     let next = after.chars().next();
     let last = before.chars().next_back();
     !(next.is_some_and(joins) || last == Some('\u{200D}'))
@@ -5458,8 +5569,7 @@ mod tests {
 
     /// A line may end after spaces other than the plain one, after a soft
     /// hyphen, and at hyphens and dashes between words, as a browser
-    /// breaks them; a figure range and a word with nowhere to end still
-    /// hold together.
+    /// breaks them; a word with nowhere to end still holds together.
     #[test]
     fn lines_end_at_other_spaces_hyphens_and_dashes() {
         let words = [
@@ -5488,10 +5598,61 @@ mod tests {
                 assert!(!line.starts_with('\u{2013}'), "at {width}: {line:?}");
             }
         }
-        for whole in ["1990-2000", "https://example.org/a/long/path"] {
-            let mut s = spec(whole, 24.0);
-            s.width = 40.0;
-            assert_eq!(lines_only(&s, 1.0), vec![whole.to_string()]);
+    }
+
+    /// Where a browser ends a line inside a word, and where it does not:
+    /// each of these is what Chromium makes of the word in a box too narrow
+    /// for any of it (the box typed in over the block, which has to break
+    /// it as the page does or its caret stands in another word).
+    #[test]
+    fn a_word_ends_a_line_where_a_browser_ends_one() {
+        for word in [
+            "and/or",
+            "why?|no",
+            "why?!",
+            "yes!no",
+            "(maybe)so",
+            "so(maybe)",
+            "(a)|(b)",
+            "http://ab.cd/ef/gh?|x=1&y=2",
+            "it's",
+            "US$5",
+            "well-|known",
+            "1990-|2000",
+            "555-|1234",
+            "-5",
+            "a-|5",
+            "(-5)",
+            "a|—|b",
+            "a–|b",
+            "1990–|2000",
+            "“q”x",
+            "«oui»x",
+            "—“q”",
+            "…|so",
+            "wait…|what",
+            "word…",
+            "word…,",
+            "a-|-|b",
+            "hello-",
+            "é-|è",
+            "été/|été",
+            "foo\u{2011}bar",
+            "😀|😀|😀",
+            "x|😀|y",
+            "👨‍👩‍👧|👍🏽",
+            "❤️|❤️",
+            "🇫🇷|🇩🇪|🇮🇳",
+            "«😀»",
+            "★★★",
+            "a→b",
+            "日|本|語",
+            "a|日|b",
+            "שלום-|עולם",
+        ] {
+            let mut s = spec(&word.replace('|', ""), 24.0);
+            s.width = 1.0;
+            assert_eq!(lines_only(&s, 1.0).join("|"), word);
         }
     }
 

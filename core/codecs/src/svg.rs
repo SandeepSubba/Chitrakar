@@ -1799,14 +1799,21 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 // Inside is where the layer is at least half as covered
                 // as its opacity lets it be — a step there, steep enough
                 // to be one at eight bits.
-                let edge = chitrakar_render::outline_edge(
-                    node.opacity,
-                    chitrakar_render::fullest_cover(doc, id),
-                );
+                let fullest = chitrakar_render::fullest_cover(doc, id);
+                let edge = chitrakar_render::outline_edge(node.opacity, fullest);
+                // How steep says how much of the edge is what the layer
+                // holds, not its opacity: read back, the two were taken
+                // for the one, and a group at a half holding shapes at a
+                // half came in at a quarter, its shapes at twice over.
+                let steep = if fullest < 1.0 {
+                    1000.0 + fullest
+                } else {
+                    1000.0
+                };
                 let _ = write!(
                     body,
-                    r#"<feComponentTransfer in="SourceAlpha" result="{name}i"><feFuncA type="linear" slope="1000" intercept="{}"/></feComponentTransfer>"#,
-                    0.5 - 1000.0 * edge,
+                    r#"<feComponentTransfer in="SourceAlpha" result="{name}i"><feFuncA type="linear" slope="{steep}" intercept="{}"/></feComponentTransfer>"#,
+                    0.5 - steep * edge,
                 );
                 // Grown by a circle, as the renderer grows it, where
                 // SVG's one dilation grows by a square: corners as far

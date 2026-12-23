@@ -293,8 +293,11 @@ pub fn along_known(ring: &[P], known: &[Known], tolerance: f32) -> Option<Fitted
     let mut i = 0;
     while segments.len() > 3 && i < segments.len() {
         let n = segments.len();
-        let [a, _, _, b] = segments[i];
-        if dist(a, b) >= STEP {
+        let [a, p, q, b] = segments[i];
+        // As long as it is, not as far as its ends are apart: a curve that
+        // goes out and comes back to where it began is no step, and taken
+        // for one a balloon went from its string.
+        if dist(a, p) + dist(p, q) + dist(q, b) >= STEP {
             i += 1;
             continue;
         }
@@ -686,6 +689,41 @@ mod tests {
             );
             // And no anchors in the middle of a side nobody drew.
             assert!(anchors.len() <= 8, "{tolerance}: {anchors:?}");
+        }
+    }
+
+    /// A curve that goes out and comes back to nearly where it began is a
+    /// loop of the shape, and not the step a nudge leaves: a balloon came
+    /// out of a combine as its string.
+    #[test]
+    fn a_loop_on_a_narrow_neck_is_kept() {
+        for gap in [0.03, 0.05, 0.2] {
+            let loop_ = [
+                [60.0, 60.0],
+                [60.0 - 90.0, -70.0],
+                [60.0 + gap + 90.0, -70.0],
+                [60.0 + gap, 60.0],
+            ];
+            let corners = [
+                loop_[3],
+                [90.0, 100.0],
+                [60.0, 120.0],
+                [30.0, 100.0],
+                loop_[0],
+            ];
+            let points: Vec<P> = (0..=200).map(|i| at_t(&loop_, i as f32 / 200.0)).collect();
+            let known = [Known {
+                curve: loop_,
+                points: points.clone(),
+            }];
+            let mut ring = points;
+            ring.extend(&corners[1..4]);
+            let (anchors, handles) = along_known(&ring, &known, 0.25).expect("said in its curves");
+            let top = drawn(&anchors, &handles, true)
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::MAX, f32::min);
+            assert!(top < -30.0, "a neck {gap} wide: the loop reaches {top}");
         }
     }
 

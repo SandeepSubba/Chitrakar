@@ -12470,7 +12470,11 @@ export function App() {
    * when the composing began. Each a step, one Undo after 日本 showed
    * にほん, then にほn, and so on back — text never written. */
   const composing = useRef<"no" | "begun" | "kept">("no");
-  const typeInlineText = (value: string, caret?: number) => {
+  /** A word taken out of its place by a drag inside the box, whose drop
+   * is the other half of the one step: undone by halves, the word was
+   * gone from the text until a second Undo. */
+  const draggedOut = useRef(false);
+  const typeInlineText = (value: string, caret?: number, how?: string) => {
     if (
       !inlineText ||
       !selectedKind ||
@@ -12482,7 +12486,9 @@ export function App() {
     // the placeholder was ("Text" typed over "Text" went on Escape).
     setInlineText({ ...inlineText, value, start: undefined });
     const was = selectedKind.Text;
-    if (composing.current !== "kept") {
+    const dropped = how === "insertFromDrop" && draggedOut.current;
+    draggedOut.current = how === "deleteByDrag";
+    if (composing.current !== "kept" && !dropped) {
       inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
       if (composing.current === "begun") composing.current = "kept";
     }
@@ -12509,6 +12515,7 @@ export function App() {
   /** One of the editor's own steps back (or on), as it stood. */
   const stepInline = (back: boolean) => {
     if (!inlineText || !selectedKind || typeof selectedKind !== "object" || !("Text" in selectedKind)) return;
+    draggedOut.current = false;
     const [from, to] = back ? [inlineBack, inlineOn] : [inlineOn, inlineBack];
     const step = from.current.pop();
     if (!step) return;
@@ -16350,10 +16357,18 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    const still = stillAsAsked();
     // Once the engine is there: a file chosen in the moments after the
-    // page appeared found it not yet started, and failed in its words.
-    Promise.all([file.arrayBuffer(), initEngine()]).then(async ([buf]) => {
+    // page appeared found it not yet started, and failed in its words. And
+    // after what was asked for before it: a draft being restored, or a new
+    // page, took the page while the file was read, and the file went
+    // without a word. What they leave is asked about then.
+    const waits = !liveSession.current;
+    const still = waits ? () => mayDiscardNow.current() : stillAsAsked();
+    const opened = whenStarted(file.name).then((ok) => (ok ? openFileNow.current(file, still) : undefined));
+    if (waits) starting.current = Promise.all([starting.current, opened]);
+  };
+  const openFileRead = (file: File, still: () => boolean): Promise<void> =>
+    file.arrayBuffer().then(async (buf) => {
       const bytes = new Uint8Array(buf);
       if (!still()) return;
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
@@ -16366,7 +16381,8 @@ export function App() {
       // by another program — was passed over without a word.
       alert(`Could not read ${file.name}: ${said(err)}`);
     });
-  };
+  const openFileNow = useRef(openFileRead);
+  openFileNow.current = openFileRead;
 
   /** A file being read that takes a while — a camera's raw file is
    * developed, a Photoshop file unpacked layer by layer — named in a
@@ -17451,28 +17467,25 @@ export function App() {
    * app, opened with it from a phone's files: a document opens, and
    * every picture is placed. */
   const takeFiles = (files: File[]) => {
+    // Before the engine is there, in its place among what else was asked
+    // for: a picture dropped after Restore or New was put on the page they
+    // were about to replace.
+    if (!liveSession.current) {
+      const took = whenStarted(files.map((f) => f.name).join(", ")).then((ok) => {
+        if (ok) takeFilesRef.current(files);
+        return placing.current;
+      });
+      starting.current = Promise.all([starting.current, took]);
+      return;
+    }
     // A file whose name says nothing — no extension, no type, as a share
     // or a download often leaves it — is asked by its first bytes, as
     // File › Open asks; one the editor cannot read is said, where it
     // used to be dropped without a word.
     void (async () => {
-      // A launch, a share or a drop in the first moments of the page waits
-      // for the engine to have started.
-      try {
-        await initEngine();
-      } catch {
-        return;
-      }
-      // And for the document to be made: the engine can be ready a
-      // moment before the page has a document, and a picture dropped
-      // then went nowhere without a word.
+      // The document made a moment ago, and this not yet told of it.
       if (!session) {
-        const until = Date.now() + 15000;
-        while (!liveSession.current && Date.now() < until) await nextPaint();
-        if (!liveSession.current) {
-          alert(`${files.map((f) => f.name).join(", ")} could not be taken: the editor did not finish starting.`);
-          return;
-        }
+        await nextPaint();
         await nextPaint();
         takeFilesRef.current(files);
         return;
@@ -21622,14 +21635,23 @@ export function App() {
                 breaksElsewhere = wide > most;
                 return Math.min(most - room, Math.max(least + room, wide)) - wide;
               })();
+              // A browser counts the tracking after a line's last letter,
+              // and the page does not: the box is wider by it, or, wrapped,
+              // where its width says where the lines break, set across.
+              const trail = spec.letter_spacing * spec.size;
+              const past = spec.width > 0 ? extra - trail : 0;
               const before =
-                padBefore + (spec.align === "Right" ? extra : spec.align === "Center" ? extra / 2 : 0);
+                padBefore + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
                 !(spec.runs ?? []).some((r) => r.size != null || r.baseline != null);
+              // The page puts a line's leading under it, and CSS half of it
+              // above: at a line height of two the caret stood half a line
+              // below its letters.
+              const lift = mirrored ? (spec.size * (spec.line_height - 1)) / 2 : 0;
               return (
                 <textarea
                   ref={inlineRef}
@@ -21650,9 +21672,8 @@ export function App() {
                     // one a whole size, and a wrapped block wrapped a size
                     // late, a line short of the page. The box is moved back
                     // by the padding before it, in the block's own space.
-                    transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * before) * z}, ${view.y + (t.f - t.b * before) * z})`,
-                    width:
-                      spec.width > 0 ? wide + extra : Math.max(0, selLocal[2] - selLocal[0]),
+                    transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * before - t.c * lift) * z}, ${view.y + (t.f - t.b * before - t.d * lift) * z})`,
+                    width: spec.width > 0 ? wide + extra : Math.max(0, across + trail),
                     paddingLeft: padBefore,
                     // And room for a word longer than the wrap, which
                     // runs past it on the page.
@@ -21660,13 +21681,15 @@ export function App() {
                       spec.size -
                       padBefore +
                       (spec.width > 0 ? Math.max(0, across - wide) : 0),
-                    height: selLocal[3] - selLocal[1] + spec.size,
+                    height: selLocal[3] - selLocal[1] + spec.size + Math.max(0, lift),
                     fontFamily: `"${spec.font || "DejaVu Sans"}", sans-serif`,
                     // The document's size is the ascent-to-descent height;
                     // CSS wants the em, which in these faces is 0.86 of it.
                     fontSize: spec.size * 0.86,
                     lineHeight: `${spec.size * spec.line_height}px`,
                     letterSpacing: spec.letter_spacing * spec.size,
+                    // A tab is a space on the page.
+                    tabSize: 1,
                     textAlign:
                       spec.align === "Center"
                         ? "center"
@@ -21697,7 +21720,11 @@ export function App() {
                     ...(mirrored ? {} : { color: caret, background: onColour(caret) }),
                   }}
                   onChange={(e) => {
-                    typeInlineText(e.target.value, e.target.selectionEnd);
+                    typeInlineText(
+                      e.target.value,
+                      e.target.selectionEnd,
+                      (e.nativeEvent as InputEvent).inputType,
+                    );
                     inlineSel.current = [e.target.selectionStart, e.target.selectionEnd];
                   }}
                   onCompositionStart={() => {
@@ -24749,6 +24776,15 @@ function RawDevelopDialog({
    * out from the picture's greys (`auto_white`), so it is this
    * photograph's own and not a preset's. Null where none could be read. */
   const [autoWhite, setAutoWhite] = useState<[number, number] | null | undefined>(undefined);
+  // With the lens's corrections or without, the colours it is read from
+  // are other ones (a DNG's gain map).
+  useEffect(() => setAutoWhite(undefined), [s.uncorrected]);
+  /** The settings and their steps as a finger came down on a slider: one
+   * that went on to scroll the window has set nothing. The slider put back
+   * where it was is not enough, being the setting rounded to the slider's
+   * own steps — and a light "As shot" had become a light of its own, given
+   * to every other raw by "Place all". */
+  const held = useRef<{ s: RawSettings; past: RawSettings[]; future: RawSettings[] } | null>(null);
   /** The light last chosen by name: Daylight and Flash are the same
    * light, so the settings alone cannot say which was chosen. */
   const [lightNamed, setLightNamed] = useState<string | null>(null);
@@ -24918,7 +24954,9 @@ function RawDevelopDialog({
       100,
       1,
     );
-  const pick = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  // On the click, not the press: a finger put down on the picture to
+  // scroll the window picked its grey from wherever it landed.
+  const pick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const c = e.currentTarget;
     const r = c.getBoundingClientRect();
     // The picture is fitted inside the canvas box, its proportions kept.
@@ -24956,6 +24994,24 @@ function RawDevelopDialog({
         role="dialog"
         aria-label="Develop"
         onPointerDown={(e) => e.stopPropagation()}
+        onPointerDownCapture={(e) => {
+          const slides = e.target instanceof HTMLInputElement && e.target.type === "range";
+          held.current =
+            slides && e.pointerType !== "mouse"
+              ? { s, past: [...past.current], future: [...future.current] }
+              : null;
+        }}
+        onPointerUpCapture={() => (held.current = null)}
+        onPointerCancelCapture={() => {
+          const was = held.current;
+          held.current = null;
+          if (!was) return;
+          past.current = was.past;
+          future.current = was.future;
+          recorded.current = was.s;
+          setS(was.s);
+          setSteps((n) => n + 1);
+        }}
       >
         <h2 className="develop-title">
           <span>
@@ -24982,7 +25038,7 @@ function RawDevelopDialog({
               <canvas
                 ref={canvas}
                 className={picking ? "picking" : undefined}
-                onPointerDown={pick}
+                onClick={pick}
                 aria-label="Developed picture"
                 data-before={before ? "" : undefined}
               />
@@ -25185,7 +25241,7 @@ function RawDevelopDialog({
               Tone curve like the camera's
             </label>
               </>,
-              <button type="button" onClick={auto} title="Exposure, highlights and shadows worked out from the picture">
+              <button type="button" onClick={auto} title="Exposure, highlights and shadows worked out from the picture; contrast, whites and blacks back to nought">
                 Auto
               </button>,
             )}
@@ -27220,6 +27276,8 @@ function CurveEditor({
     previewing: boolean;
     /** How far off the point's middle it was taken hold of. */
     off: [number, number];
+    /** The points as they were pressed, for a drag the system takes. */
+    from: [number, number][];
   } | null>(null);
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
   /** The point the keys move, counted along the curve from its left. */
@@ -27347,6 +27405,7 @@ function CurveEditor({
       index,
       points: next,
       previewing: moved || index < 0 || next.length > points.length,
+      from: points,
       off: [next[index][0] - raw[0], next[index][1] - raw[1]],
     };
     svgRef.current!.setPointerCapture(e.pointerId);
@@ -27375,6 +27434,16 @@ function CurveEditor({
     if (!drag || drag.id !== e.pointerId) return;
     dragging.current = null;
     if (drag.previewing) onGestureEnd();
+  };
+  // Taken by the system (a call, a palm): back to what it was, as a
+  // slider and a mask's knob go back.
+  const onPointerCancel = (e: React.PointerEvent) => {
+    const drag = dragging.current;
+    if (!drag || drag.id !== e.pointerId) return;
+    dragging.current = null;
+    if (!drag.previewing) return;
+    onEdit(drag.from, true);
+    onGestureEnd();
   };
   const onDoubleClick = (e: React.MouseEvent) => {
     const i = nearest(local(e));
@@ -27410,7 +27479,7 @@ function CurveEditor({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
+        onPointerCancel={onPointerCancel}
         onDoubleClick={onDoubleClick}
       >
         <Histogram bins={bins} channel={channel} width={SIZE} height={SIZE} />
@@ -27585,13 +27654,12 @@ function StopList({
             onBlur={onGestureEnd}
             aria-label={`${name} ${i + 1}`}
           />
-          <input
-            type="range"
+          <StretchRange
             min={0}
             max={1}
             step={0.01}
             value={stop.offset}
-            onChange={(e) => set(i, { offset: Number(e.target.value) })}
+            onValue={(offset) => set(i, { offset })}
             onPointerUp={onGestureEnd}
             onKeyUp={onGestureEnd}
             onBlur={onGestureEnd}
@@ -28292,7 +28360,10 @@ function KindProps({
       // works in. A black point set to where the picture starts has to
       // be read off the graph that says where that is, and linear light
       // puts the middle of a picture at a fifth of the way along.
-      const at = (v: number) => Math.round(toShown(v) * 100) / 100;
+      // Whole, the head rounding what it says: given in hundredths, a
+      // finger that scrolled the panel from one of these put the rounded
+      // point back, a step nobody made.
+      const at = toShown;
       return (
         <>
           {/* The tones the sliders are about to move, so the black and

@@ -235,6 +235,13 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-twenty-eighth: a scroll of the develop window from its
+     Temperature slider giving every raw the first one's light; Pick grey
+     wrong through a DNG's colour gain map; the caret in another word where a
+     line breaks at a number, an ellipsis or an emoji; the letters after an
+     italic word out of place in an SVG; a Photoshop file that would not
+     open, or came in without its borders or masked twice; an outline left
+     round what no longer had one, and gone round a faint brush stroke.
      The hundred-and-twenty-seventh: letters of an SVG's text gone where its
      fonts come in parts or in a list, or after one no font has; no crash
      draft while many photographs are placed, and the engine stopping among
@@ -13611,6 +13618,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-twenty-eighth audit (December 2026).** Its check of
+  round 127: a change to one thing in an outlined group draws all of the
+  group again, the outline's edge being measured from the most it can cover
+  (`outline_edges`); that edge goes into an SVG with how much of it is what
+  the layer holds, in the step's steepness, so a faded group of faded shapes
+  comes back as faded as it was; a brush stroke and a picture are as
+  covering as their colours and pixels (`fullest_pixel`); a curve that goes
+  out and comes back is no leftover step of a combine (`along_known`); a
+  file opened or dropped before the engine is there waits its turn after
+  Restore and New (`whenStarted`). Limits: a shape seen through a mask that
+  is nowhere more than half clear has no outline; a ligature or a joined
+  emoji among an SVG line's missing letters takes the others with it, as a
+  mark does.
+  Its editing pass, text on the canvas: a line ends inside a word where a
+  browser ends one, measured sign by sign (`breaks_between`,
+  `may_end_between`), so the box typed in breaks as the page does; an SVG
+  says where each italic stretch starts (`SetLine::turns`); a word dragged
+  within the box is put in where it was dropped (`editOf`), one step with
+  its going; a tab in the box is a space wide, its lines stand by the page's
+  at any line height, and tracked lines set right or centred too. Limits: a
+  styled word dragged elsewhere takes the look of its new place; bold runs,
+  not bold in the box, can still break its lines elsewhere; Thai is broken
+  between words by the box and not by the page.
+  Its files pass, Photoshop files both ways, against 676 files' own flat
+  pictures: a layer whose box is inside out is an empty one, where the file
+  was refused; a shape's pixels are not cut by its path again; a vector mask
+  drawn out as pixels is one mask, not two; a softened mask goes on past the
+  page's edge as it is there, and has its room wherever it is thinned; a
+  pixel and a vector mask are each softened by their own feather; the real
+  mask's box is read where Photoshop writes it. Going out, a shadow or an
+  outline under a faded, blended or clipped-to layer is a layer of its own
+  (`goes_under`), and a frame with no ground a picture of what is under it
+  with it. Limits: a shadow on a layer clipped to a shape with holes, or to
+  a faint one, is cast in the file by the whole layer; a layer with Blur
+  clipped to another is cut hard; "Transparency shapes layer" turned off
+  is not read; a layer clipped to a shape kept without its pixels clips to
+  what is under that; an empty see-through page comes back white.
+  Its interface pass, adjustments and the develop window: a touch that goes
+  on to scroll puts the develop window's settings and its steps back as they
+  were, and the panel's sliders their whole values (`held`, `StretchRange`);
+  Pick grey and Auto white balance read the colours past a DNG's gain maps
+  (`given_back`), and a grey is picked by a tap, not a touch; a curve's drag
+  the system takes goes back. Limits: a preset kept with a point added on a
+  straight curve never shows as in use; dragging a slider under a wide
+  Motion blur takes seconds a frame.
   **A hundred-and-twenty-seventh audit (December 2026).** Its check of
   round 126: what a letter's face lacks is taken from the next faces its
   text's own list gives, and the bundled one last, each cut down to what
@@ -16128,7 +16180,8 @@ without reading anything else.*
   unclipped). Limits: a 16-bit file of three 100-megapixel layers with
   its composite runs the engine out of memory; a vector mask of hundreds
   of thousands of knots takes minutes; a pixel mask under about 1500
-  pixels written with its real mask before its parameters is dropped;
+  pixels written with its real mask before its parameters is dropped
+  (read since round 128);
   duotone, multichannel and spot channels come in without a note.
   Its interface pass, undo and history: a raw file being developed —
   placed, or developed again — landed on whatever the history had become

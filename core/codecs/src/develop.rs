@@ -2032,6 +2032,26 @@ impl RawPhoto {
         self.white_of(self.as_shot)
     }
 
+    /// A preview's colours with what a DNG says its lens did to them given
+    /// back (`dng_shade`), as a development with `shown` has them: a map
+    /// of its own for each colour moves the light's colour with the place,
+    /// and a grey read before it was no grey after.
+    fn given_back<'p>(
+        &self,
+        preview: &'p RawPreview,
+        shown: Option<&RawDevelop>,
+    ) -> std::borrow::Cow<'p, [[f32; 3]]> {
+        let plain = RawDevelop::default();
+        let Some((frame, ops)) = self.dng_for(shown.unwrap_or(&plain)) else {
+            return (&preview.cam[..]).into();
+        };
+        let (w, h) = (preview.width, preview.height);
+        let mut cam = preview.cam.clone();
+        let scale = (self.width as f32 / w as f32, self.height as f32 / h as f32);
+        dng_shade(ops, frame, &mut cam, (0, h, 0, w), scale);
+        cam.into()
+    }
+
     /// The white balance that makes the colour at (`x`, `y`) of a preview
     /// grey: what is there, three by three, taken as the light's colour.
     ///
@@ -2063,10 +2083,11 @@ impl RawPhoto {
             }
             None => (x, y),
         };
+        let cam = self.given_back(preview, shown);
         let mut sum = [0f32; 3];
         for yy in y.saturating_sub(1)..(y + 2).min(preview.height) {
             for xx in x.saturating_sub(1)..(x + 2).min(preview.width) {
-                let c = preview.cam[yy * preview.width + xx];
+                let c = cam[yy * preview.width + xx];
                 for i in 0..3 {
                     sum[i] += c[i];
                 }
@@ -2092,17 +2113,14 @@ impl RawPhoto {
     /// made the same brightness and summed, are the light. Clipped and
     /// near-black pixels say nothing and are left out, and so are flat
     /// ones, which change too little to be read.
-    pub fn auto_white(&self, preview: &RawPreview) -> Option<[f32; 2]> {
+    pub fn auto_white(&self, preview: &RawPreview, shown: Option<&RawDevelop>) -> Option<[f32; 2]> {
         let (w, h) = (preview.width, preview.height);
         if w < 8 || h < 8 {
             return None;
         }
         let usable = |c: &[f32; 3]| c.iter().all(|&v| v > 0.003 && v < 0.95);
-        let logs: Vec<[f32; 3]> = preview
-            .cam
-            .iter()
-            .map(|c| c.map(|v| v.max(1e-6).ln()))
-            .collect();
+        let cam = self.given_back(preview, shown);
+        let logs: Vec<[f32; 3]> = cam.iter().map(|c| c.map(|v| v.max(1e-6).ln())).collect();
         let mut found: Vec<(f32, usize)> = Vec::new();
         for y in 1..h - 1 {
             for x in 1..w - 1 {
@@ -2132,7 +2150,7 @@ impl RawPhoto {
         found.select_nth_unstable_by(keep, |a, b| a.0.total_cmp(&b.0));
         let mut light = [0f32; 3];
         for &(_, i) in &found[..keep] {
-            let c = preview.cam[i];
+            let c = cam[i];
             let sum = c[0] + c[1] + c[2];
             for k in 0..3 {
                 light[k] += c[k] / sum;
@@ -4537,7 +4555,7 @@ mod tests {
             };
             let photo = clipped_photo(480, 480, [1.0; 3], scene);
             let preview = photo.preview(480);
-            let got = photo.auto_white(&preview).expect("a light found");
+            let got = photo.auto_white(&preview, None).expect("a light found");
             let gains = photo.gains_for(got[0], got[1]);
             let want = [light[1] / light[0], 1.0, light[1] / light[2]];
             for k in [0, 2] {
@@ -4549,7 +4567,7 @@ mod tests {
         }
         // A picture with nothing in it to read says nothing.
         let flat = clipped_photo(64, 64, [1.0; 3], |_, _| [0.3, 0.2, 0.1]);
-        assert_eq!(flat.auto_white(&flat.preview(64)), None);
+        assert_eq!(flat.auto_white(&flat.preview(64), None), None);
     }
 
     #[test]
@@ -4981,6 +4999,58 @@ mod tests {
             w[0] > w[2] + 10 && c[2] > c[0] + 10,
             "warm {w:?}, cool {c:?}"
         );
+    }
+
+    /// A grey is read as the picture shows it, through a DNG's own map for
+    /// each colour: read before the map, a grey card near the edge of a
+    /// drone's photograph turned the picture pink.
+    #[test]
+    fn picking_grey_reads_past_a_colour_gain_map() {
+        let photo = grey_card([0.8, 1.0, 0.6]);
+        let mapped = with_list3(
+            &photo,
+            vec![Op::Gain(GainMap {
+                top: 0,
+                left: 0,
+                bottom: photo.height,
+                right: photo.width,
+                plane: 0,
+                planes: 1,
+                row_pitch: 1,
+                col_pitch: 1,
+                points_v: 1,
+                points_h: 1,
+                spacing_v: 1.0,
+                spacing_h: 1.0,
+                origin_v: 0.0,
+                origin_h: 0.0,
+                map_planes: 1,
+                gains: vec![1.6],
+            })],
+        );
+        let preview = mapped.preview(16);
+        let on = RawDevelop::default();
+        let white = mapped.white_at(&preview, Some(&on), 3, 4).unwrap();
+        let [r, g, b] = px(
+            &mapped.develop(&RawDevelop {
+                white: Some(white),
+                ..Default::default()
+            }),
+            8,
+            8,
+        );
+        assert!(
+            r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3,
+            "{white:?} gives {r} {g} {b}"
+        );
+        // Shown without the lens's corrections, it is read without them.
+        let off = RawDevelop {
+            uncorrected: true,
+            ..Default::default()
+        };
+        let plain = mapped.white_at(&preview, Some(&off), 3, 4);
+        assert_eq!(plain, photo.white_at(&preview, None, 3, 4));
+        assert_ne!(plain.unwrap(), white);
     }
 
     #[test]

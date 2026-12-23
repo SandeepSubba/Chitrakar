@@ -17710,6 +17710,71 @@ assert(
   // The field keeps its keys to itself, Escape included.
   await page.click('[role=dialog][aria-label="Export"] .modal-actions button:text-is("Cancel")');
   await page.waitForTimeout(150);
+
+  // On a phone, a finger that scrolls the window from a slider sets
+  // nothing — the light stays the photograph's own, where the slider put
+  // back had made it one given to every other raw — and one that scrolls
+  // it from the photograph is no grey picked: a tap is.
+  {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 664 }, hasTouch: true });
+    const p = await ctx.newPage();
+    p.on("dialog", (d) => void d.accept());
+    await p.goto("http://localhost:8123/");
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(1000);
+    await p.setInputFiles('input[accept^="image/*,"]', { name: "card.dng", mimeType: "", buffer: card });
+    const w = p.locator('[role="dialog"][aria-label="Develop"]');
+    await w.waitFor();
+    await p.waitForTimeout(800);
+    const cdp = await ctx.newCDPSession(p);
+    const swipe = async (at, by) => {
+      const send = (type, y) =>
+        cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: at[0], y }] });
+      await send("touchStart", at[1]);
+      await p.waitForTimeout(60);
+      for (const k of [0.05, 0.12, 0.25, 0.4, 0.6, 0.8, 1]) {
+        await send("touchMove", at[1] + by * k);
+        await p.waitForTimeout(20);
+      }
+      await send("touchEnd");
+      await p.waitForTimeout(400);
+    };
+    const light = () => w.locator('select[aria-label="Light"]').inputValue();
+    const undo = w.locator('button:text-is("Undo")');
+    const top = () => p.evaluate(() => Math.max(...[...document.querySelectorAll("*")].map((e) => e.scrollTop)));
+    for (const label of ["Temperature", "Tint"]) {
+      const slider = w.locator(`input[type="range"][aria-label="${label}"]`);
+      await slider.scrollIntoViewIfNeeded();
+      const b = await slider.boundingBox();
+      const was = await top();
+      const down = b.y > 330;
+      await swipe([b.x + b.width * 0.7, b.y + b.height / 2], down ? -110 : 110);
+      assert(Math.abs((await top()) - was) > 20, `the window scrolls from ${label}`);
+      assert((await light()) === "As shot", `and the light is still as shot (${await light()})`);
+    }
+    assert((await undo.count()) === 0 || (await undo.isDisabled()), "with nothing to undo");
+    const grey = w.locator('button:text-is("Pick grey")');
+    await grey.scrollIntoViewIfNeeded();
+    await grey.tap();
+    const pic = w.locator('canvas[aria-label="Developed picture"]');
+    await pic.scrollIntoViewIfNeeded();
+    const c = await pic.boundingBox();
+    const mid = [c.x + c.width / 4, Math.max(c.y + c.height / 2, 60)];
+    await swipe(mid, mid[1] > 330 ? -90 : 90);
+    assert(
+      (await grey.getAttribute("aria-pressed")) === "true" && (await light()) === "As shot",
+      `a swipe over the photograph picks no grey (${await light()})`,
+    );
+    await pic.scrollIntoViewIfNeeded();
+    const d = await pic.boundingBox();
+    await p.touchscreen.tap(d.x + d.width / 4, d.y + d.height / 2);
+    await p.waitForTimeout(400);
+    assert(
+      (await grey.getAttribute("aria-pressed")) === "false" && (await light()) !== "As shot",
+      `and a tap does (${await light()})`,
+    );
+    await ctx.close();
+  }
 }
 
 // 9co. A Photoshop file with layers goes out of the Export window: each
@@ -20543,7 +20608,7 @@ assert(
     (await page.locator('[aria-label="Styles"] .style-chip').count()) === 0,
     "a fresh document has none",
   );
-  await page.locator('input[type="file"][accept*=".chitra"]').first().setInputFiles(saved);
+  await page.locator('input[accept^=".chitra,"]').first().setInputFiles(saved);
   await page.waitForTimeout(800);
   assert(
     (await page.locator('[aria-label="Styles"] .style-chip').count()) === 1,
@@ -26617,6 +26682,52 @@ assert(
   await p.locator('.modal button:text-is("Create")').click();
   await p.waitForTimeout(4000);
   assert(said.length === 1 && /not been saved/.test(said[0]), `New over a draft on its way back asks (${said})`);
+  await p.close();
+  // A file opened, or dropped, over a draft being restored comes after it:
+  // the one was let go of without a word, the other placed on the page the
+  // draft then took.
+  const dot = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  for (const how of ["opened", "dropped"]) {
+    p = await open(false);
+    await p.waitForTimeout(1000);
+    await draw(p, 40);
+    await p.waitForTimeout(2200);
+    await p.close();
+    p = await ctx.newPage();
+    await slow(p);
+    await p.goto("http://localhost:8123/", { waitUntil: "commit" });
+    await p.waitForSelector("#engine-canvas");
+    said.length = 0;
+    await p.locator('.recover button:text-is("Restore")').click();
+    if (how === "opened") {
+      await p
+        .locator('input[accept^=".chitra,"]')
+        .first()
+        .setInputFiles({ name: "dot.png", mimeType: "image/png", buffer: Buffer.from(dot, "base64") });
+    } else {
+      await p.evaluate((dot) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([Uint8Array.from(atob(dot), (c) => c.charCodeAt(0))], "dot.png", { type: "image/png" }));
+        document
+          .querySelector("#engine-canvas")
+          .dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }, dot);
+    }
+    await p.waitForTimeout(4500);
+    const there = await names(p);
+    if (how === "opened") {
+      assert(
+        there.join() === "dot.png" && said.length === 1 && /not been saved/.test(said[0]),
+        `a file opened over a draft on its way back asks, and opens (${there}; ${said})`,
+      );
+    } else {
+      assert(
+        there.length === 2 && there[0] === "dot.png" && said.length === 0,
+        `a file dropped then is placed on the draft (${there}; ${said})`,
+      );
+    }
+    await p.close();
+  }
   await ctx.close();
 }
 
@@ -26773,6 +26884,129 @@ assert(
   await Promise.race([again, p.waitForTimeout(6000)]);
   assert(said.some((m) => /engine stopped/.test(m)), `the engine stopping in the middle of a drop is said (${said})`);
   await ctx.close();
+}
+
+// 9ep. The hundred-and-twenty-eighth audit. A word dragged to another place
+// in the box typed in leaves the styling of the words round it alone, and
+// goes back in one Undo; a tab there is a space wide, as on the page; and
+// at a line height of two the box's lines lie over the page's.
+{
+  await newDocument(900, 600, "rgb");
+  await pickTool("Text");
+  const pg = await page.locator("#engine-page").boundingBox();
+  await page.mouse.click(pg.x + pg.width * 0.06, pg.y + pg.height * 0.2);
+  const box = page.locator("textarea.inline-text");
+  await box.waitFor();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("See the best of theme parks");
+  // "theme" picked, and made bold from the panel.
+  for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowLeft");
+  for (let i = 0; i < 5; i++) await page.keyboard.press("Shift+ArrowLeft");
+  await page.click('button[aria-label="Bold"]');
+  await page.waitForTimeout(250);
+  // The bold words, as the document has them: the page's own session, found
+  // among what its component keeps.
+  const runs = () =>
+    page.evaluate(() => {
+      const root = document.getElementById("root");
+      const start = root[Object.keys(root).find((k) => k.startsWith("__reactContainer"))];
+      const line = [start];
+      let session = null;
+      while (line.length > 0 && !session) {
+        const f = line.pop();
+        for (let h = f.memoizedState, n = 0; h && n < 2000 && !session; h = h.next, n++) {
+          if (typeof h.memoizedState?.selection_json === "function") session = h.memoizedState;
+        }
+        if (f.sibling) line.push(f.sibling);
+        if (f.child) line.push(f.child);
+      }
+      const layer = JSON.parse(session.layers_json()).find((l) => l.kind === "text");
+      const t = JSON.parse(session.kind_json(layer.id)).Text;
+      return t.runs.filter((r) => r.bold).map((r) => t.text.slice(r.start, r.end)).join("|");
+    });
+  await pickTool("Move");
+  await page.keyboard.press("Control+0");
+  await page.waitForTimeout(300);
+  const again = async () => {
+    const o = await page.locator(".sel-outline polygon").first().boundingBox();
+    await page.mouse.dblclick(o.x + 20, o.y + o.height / 3);
+    await box.waitFor();
+    await page.waitForTimeout(150);
+  };
+  await again();
+  const said = () => box.inputValue();
+  await page.keyboard.press("Control+Home");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
+  /** Where a letter of the box stands on the screen. */
+  const letter = (i) =>
+    page.evaluate((i) => {
+      const ta = document.querySelector("textarea.inline-text");
+      const cs = getComputedStyle(ta);
+      const d = document.createElement("div");
+      for (const k of ["fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "whiteSpace", "transform", "tabSize"])
+        d.style[k] = cs[k];
+      Object.assign(d.style, { position: "absolute", transformOrigin: "0 0", left: 0, top: 0 });
+      d.textContent = ta.value;
+      ta.parentElement.appendChild(d);
+      const range = document.createRange();
+      range.setStart(d.firstChild, i);
+      range.setEnd(d.firstChild, i + 1);
+      const r = range.getBoundingClientRect();
+      d.remove();
+      return [r.left, r.top + r.height / 2, r.width];
+    }, i);
+  const [from, to] = [await letter(5), await letter(16)];
+  await page.mouse.move(from[0] + 2, from[1]);
+  await page.mouse.down();
+  await page.waitForTimeout(60);
+  await page.mouse.move(from[0] + 14, from[1], { steps: 4 });
+  await page.mouse.move(to[0] + 1, to[1], { steps: 8 });
+  await page.waitForTimeout(80);
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  assert(
+    (await said()) === "See best of the theme parks" && (await runs()) === "theme",
+    `a word dragged before a bold one is not bold (${await said()}: ${await runs()})`,
+  );
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(150);
+  assert(
+    (await said()) === "See the best of theme parks" && (await runs()) === "theme",
+    `and one Undo puts it back where it was (${await said()}: ${await runs()})`,
+  );
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("a");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(150);
+  await again();
+  await box.evaluate((el) => {
+    el.focus();
+    el.select();
+    document.execCommand("insertText", false, "Name\tAge");
+  });
+  await page.waitForTimeout(150);
+  const tab = await letter(4);
+  const wide = await letter(5);
+  assert(tab[2] < wide[2] * 0.9, `a tab in the box is a space, not eight (${tab[2]} beside an A of ${wide[2]})`);
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(150);
+  const topOf = async () => {
+    await again();
+    const top = await box.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return r.top + (parseFloat(getComputedStyle(el).lineHeight) / 2) * (r.height / el.offsetHeight);
+    });
+    await page.keyboard.press("Control+Enter");
+    await page.waitForTimeout(150);
+    return top;
+  };
+  const single = await topOf();
+  await setSlider("Line height", 2);
+  await page.waitForTimeout(200);
+  const double = await topOf();
+  assert(Math.abs(double - single) < 4, `the first line's middle stays by its letters (${single}, then ${double})`);
+  await page.keyboard.press("Escape");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

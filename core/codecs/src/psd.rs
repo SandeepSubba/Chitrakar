@@ -373,6 +373,9 @@ struct Record {
     blend_if: bool,
     adjustment: bool,
     effects: bool,
+    /// Whether it is a fill, or a shape, which is one cut to a path: its
+    /// pixels are what it draws, path and border and all.
+    fills: bool,
     /// A shape or a fill: kept as a drawing, its pixels possibly not at all.
     drawn: bool,
     /// The pixel mask's Density (1 is all of it) and Feather (pixels).
@@ -694,7 +697,7 @@ fn mask_box_of(
             rec.bottom.max(b),
         )
     };
-    if group && default > 0 {
+    if group && (default > 0 || rec.density < 1.0) {
         x0 = x0.min(page.0);
         y0 = y0.min(page.1);
         x1 = x1.max(page.2);
@@ -862,31 +865,61 @@ fn read_layers(
         // vector mask's, which are laid on the two together here.
         let vfeather = rec.vector.as_ref().map_or(0.0, |v| v.feather);
         let feathered = rec.feather.max(vfeather);
-        if rec.feather > 0.0 && vfeather > 0.0 && rec.feather != vfeather {
-            lost.push(format!(
-                "the separate feathers of the pixel and vector masks of \"{}\" (both are softened by the larger)",
-                rec.name
-            ));
-        }
+        // Two masks softened each by its own are softened here, before they
+        // are laid on one another; the one mask they make is then sharp.
+        let each_its_own =
+            built_box.is_some() && rec.vector.is_some() && !rec.fills && rec.feather != vfeather;
+        let soften = |plane: &mut [f32], w: usize, h: usize, sigma: f32| {
+            if each_its_own && sigma > 0.01 && w > 0 && h > 0 {
+                chitrakar_render::blur::gaussian_blur_cover(
+                    plane,
+                    w as u32,
+                    chitrakar_render::ClipRect {
+                        x0: 0,
+                        y0: 0,
+                        x1: w as u32,
+                        y1: h as u32,
+                    },
+                    sigma,
+                    chitrakar_render::blur::Beyond::Edge,
+                );
+            }
+        };
         // Softened, a mask reads its edge from past it: grown by twice
         // the feather, so that what shows past its box is the mask's
         // default and not the nothing beyond the raster, which faded the
         // layer's own edges.
-        let margin = (2.0 * feathered).ceil().min(4000.0) as i32;
+        let margin = (if each_its_own { 3.0 } else { 2.0 } * feathered)
+            .ceil()
+            .min(4000.0) as i32;
         // The pixel mask as coverage over its box: the union of the layer
         // and the mask's own, the mask's default where it says nothing.
         let mut cover = match (mask_box, built_box) {
             (Some((t, l, b, rr, default, _)), Some((mut x0, mut y0, mut x1, mut y1))) => {
-                if default > 0 {
+                if default > 0 || rec.density < 1.0 || each_its_own {
                     (x0, y0, x1, y1) = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
                 }
+                // Past the page a mask goes on as it is at the page's edge,
+                // which is what Photoshop softens it with there: taken for
+                // its default, a mask painted out to the edge let the layer
+                // glow along it.
+                let on_page = |v: i32, most: u32| {
+                    if margin > 0 {
+                        v.clamp(0, most as i32 - 1)
+                    } else {
+                        v
+                    }
+                };
                 let (mw, mh) = ((x1 - x0) as usize, (y1 - y0) as usize);
                 let plane = get(mask_id).unwrap_or(&[]);
                 let (pw, _) = ((rr - l) as usize, (b - t) as usize);
                 let mut out = vec![0f32; mw * mh];
                 for y in 0..mh {
                     for x in 0..mw {
-                        let (dx, dy) = (x0 + x as i32 - l, y0 + y as i32 - t);
+                        let (dx, dy) = (
+                            on_page(x0 + x as i32, h.width) - l,
+                            on_page(y0 + y as i32, h.height) - t,
+                        );
                         out[y * mw + x] = if dx >= 0 && dy >= 0 && dx < rr - l && dy < b - t {
                             plane
                                 .get(dy as usize * pw + dx as usize)
@@ -903,6 +936,7 @@ fn read_layers(
                         *v = 1.0 - rec.density * (1.0 - v.clamp(0.0, 1.0));
                     }
                 }
+                soften(&mut out, mw, mh, rec.feather);
                 Some((x0, y0, mw, mh, out))
             }
             _ => None,
@@ -910,7 +944,14 @@ fn read_layers(
         // A vector mask cuts the layer as well: drawn over the pixel
         // mask's box, or the layer's own (a group's, the page), and
         // multiplied in.
-        if let (Some(v), false) = (&rec.vector, matches!(rec.section, Section::Closes)) {
+        // (Not a shape's or a fill's, whose pixels are what its path draws,
+        // border and all: cut to the path again, the half of a border
+        // outside it was gone, and every soft edge was twice as thin.)
+        let drawn_already = rec.fills && matches!(rec.section, Section::Pixels);
+        if let (Some(v), false) = (
+            &rec.vector,
+            matches!(rec.section, Section::Closes) || drawn_already,
+        ) {
             let (x0, y0, mw, mh, mut out) = cover.take().unwrap_or_else(|| {
                 let (x0, y0, x1, y1) = if matches!(rec.section, Section::Pixels) {
                     (rec.left, rec.top, rec.right, rec.bottom)
@@ -922,7 +963,8 @@ fn read_layers(
                 (x0, y0, mw, mh, vec![1.0; mw * mh])
             });
             if mw > 0 && mh > 0 {
-                let cut = v.coverage((h.width as f64, h.height as f64), x0, y0, mw, mh);
+                let mut cut = v.coverage((h.width as f64, h.height as f64), x0, y0, mw, mh);
+                soften(&mut cut, mw, mh, vfeather);
                 for (o, c) in out.iter_mut().zip(cut) {
                     *o *= c;
                 }
@@ -945,7 +987,7 @@ fn read_layers(
                 width: mw as u32,
                 height: mh as u32,
                 rgba,
-                feather: feathered,
+                feather: if each_its_own { 0.0 } else { feathered },
             }
         });
         // A group's record carries a mask the same way a layer's does,
@@ -982,11 +1024,35 @@ fn read_layers(
             continue;
         }
         group_masks.push(None);
-        let rgba = colour.layer_rgba(&get, w * hh);
+        let mut rgba = colour.layer_rgba(&get, w * hh);
+        let (mut left, mut top, mut w, mut hh) = (rec.left, rec.top, w, hh);
+        // A fill has no edge of its own, but its pixels are kept no further
+        // than its mask was painted: softened past there, the mask's fade
+        // was cut off half way along the fill's box.
+        let grown = area(top, left, rec.bottom, rec.right) as usize
+            + 2 * margin as usize * (w + hh + 2 * margin as usize);
+        if rec.fills
+            && rec.vector.is_none()
+            && mask.is_some()
+            && margin > 0
+            && grown as u64 <= chitrakar_doc::MAX_CANVAS_PIXELS
+        {
+            let m = margin as usize;
+            let (gw, gh) = (w + 2 * m, hh + 2 * m);
+            let mut out = Vec::with_capacity(gw * gh * 4);
+            for y in 0..gh {
+                let row = y.saturating_sub(m).min(hh - 1) * w;
+                for x in 0..gw {
+                    let i = (row + x.saturating_sub(m).min(w - 1)) * 4;
+                    out.extend_from_slice(&rgba[i..i + 4]);
+                }
+            }
+            (rgba, left, top, w, hh) = (out, left - margin, top - margin, gw, gh);
+        }
         pixels.push(Some(PsdPixels {
             name: rec.name.clone(),
-            left: rec.left,
-            top: rec.top,
+            left,
+            top,
             width: w as u32,
             height: hh as u32,
             rgba,
@@ -1217,15 +1283,11 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
 fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let top = r.i32()?;
     let left = r.i32()?;
-    let bottom = r.i32()?;
-    let right = r.i32()?;
-    // Worked in 64 bits: a box from one end of an i32 to the other
-    // wrapped, and passed.
-    if bottom < top || right < left {
-        return Err(bad(
-            "a layer's box is inside out (its bottom above its top)",
-        ));
-    }
+    // One inside out is a layer with nothing in it, which is how Photoshop
+    // itself writes some (0, 0, -1, 0 for an empty gradient fill): refused,
+    // one such layer cost the whole file.
+    let bottom = r.i32()?.max(top);
+    let right = r.i32()?.max(left);
     if area(top, left, bottom, right) > chitrakar_doc::MAX_CANVAS_PIXELS {
         return Err(bad("a layer larger than a page can be"));
     }
@@ -1252,16 +1314,18 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let mut real_mask = None;
     // The pixel mask's Density and Feather, then the vector mask's.
     let mut params = [1.0f32, 0.0, 1.0, 0.0];
+    let mut rendered = false;
     let mask = if n >= 18 {
         let (t, l, b, rr) = (m.i32()?, m.i32()?, m.i32()?, m.i32()?);
         let default = m.u8()?;
         let mflags = m.u8()?;
+        rendered = mflags & 8 != 0;
         // A layer with a vector mask as well keeps a second box: the
         // "real" user mask, whose pixels are channel -3. Its parameters
         // (densities and feathers) come before it by the format's own
-        // words, and after it as Photoshop writes some files (psd-tools
-        // and GIMP read it so): the first order is tried, and where it
-        // reads a box no layer could have, the second.
+        // words, and after it as Photoshop writes it (psd-tools and GIMP
+        // read it so): one order is tried, and where it reads a box no
+        // layer could have, the other.
         let read_params = |m: &mut R, into: &mut [f32; 4]| {
             if mflags & 0x10 == 0 {
                 return;
@@ -1307,13 +1371,29 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
             None => true,
         };
         let start = m.p;
-        read_params(&mut m, &mut params);
-        real_mask = read_real(&mut m);
+        // (Photoshop's own order first, where the layer has the second
+        // mask's channel at all: read the other way about, the parameters
+        // came out of the box and the box out of the parameters.)
+        let boxed_first =
+            mflags & 0x10 != 0 && m.left() >= 18 && channels.iter().any(|(id, _)| *id == -3);
+        if boxed_first {
+            real_mask = read_real(&mut m);
+            read_params(&mut m, &mut params);
+        } else {
+            read_params(&mut m, &mut params);
+            real_mask = read_real(&mut m);
+        }
         if mflags & 0x10 != 0 && !sane(&real_mask) {
             m.p = start;
-            let real = read_real(&mut m);
             let mut other = [1.0f32, 0.0, 1.0, 0.0];
-            read_params(&mut m, &mut other);
+            let real = if boxed_first {
+                read_params(&mut m, &mut other);
+                read_real(&mut m)
+            } else {
+                let real = read_real(&mut m);
+                read_params(&mut m, &mut other);
+                real
+            };
             if sane(&real) {
                 real_mask = real;
                 params = other;
@@ -1363,6 +1443,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let mut adjustment = false;
     let mut effects = false;
     let mut drawn = false;
+    let mut fills = false;
     let mut vector = None;
     let mut artboard = false;
     let mut group_blend: Option<[u8; 4]> = None;
@@ -1420,7 +1501,11 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
                     vector = VectorMask::read(&mut d);
                 }
             }
-            b"SoCo" | b"GdFl" | b"PtFl" | b"vogk" => drawn = true,
+            b"SoCo" | b"GdFl" | b"PtFl" | b"vscg" => {
+                drawn = true;
+                fills = true;
+            }
+            b"vogk" => drawn = true,
             b"artb" | b"artd" | b"abdd" => artboard = true,
             b"levl" | b"curv" | b"brit" | b"blnc" | b"hue2" | b"hue " | b"selc" | b"mixr"
             | b"grdm" | b"phfl" | b"expA" | b"vibA" | b"thrs" | b"post" | b"nvrt" | b"blwh"
@@ -1430,6 +1515,10 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     }
     let key = group_blend.unwrap_or(blend_key);
     let blend = blend_of(&key);
+    // The vector mask drawn out as pixels, which Photoshop writes beside it
+    // where it is softened or thinned: it is the one mask, and as a mask of
+    // its own it hid all that a thinned one lets through.
+    let mask = mask.filter(|_| !(rendered && vector.is_some()));
     Ok(Record {
         name,
         top,
@@ -1452,6 +1541,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
         adjustment,
         effects,
         drawn,
+        fills,
         density,
         feather,
         vector: vector.map(|mut v| {
@@ -2003,6 +2093,10 @@ pub mod sample {
         /// The mask's parameters (Density, Feather), as written after
         /// its flags: the byte saying which, then the values.
         pub mask_params: Vec<u8>,
+        /// Further flags of the mask's (8: drawn from the vector mask).
+        pub mask_flags: u8,
+        /// The "real" user mask, kept beside a vector mask's: channel -3.
+        pub real: Option<([i32; 4], u8, Vec<u8>)>,
         /// Further tagged blocks, written after the name.
         pub blocks: Vec<([u8; 4], Vec<u8>)>,
     }
@@ -2020,6 +2114,8 @@ pub mod sample {
             mask: None,
             rle: false,
             mask_params: Vec::new(),
+            mask_flags: 0,
+            real: None,
             blocks: Vec::new(),
         }
     }
@@ -2066,11 +2162,15 @@ pub mod sample {
                 let _ = mr;
                 chans.push((-2, mp.clone()));
             }
+            if let Some((_, _, mp)) = &l.real {
+                chans.push((-3, mp.clone()));
+            }
             info.extend_from_slice(&(chans.len() as u16).to_be_bytes());
             let mut chan_data = Vec::new();
             for (id, plane) in &chans {
-                let (cw, ch) = if *id == -2 {
-                    let [mt, ml, mb, mrr] = l.mask.as_ref().unwrap().0;
+                let (cw, ch) = if *id < -1 {
+                    let of = if *id == -2 { &l.mask } else { &l.real };
+                    let [mt, ml, mb, mrr] = of.as_ref().unwrap().0;
                     ((mrr - ml) as usize, (mb - mt) as usize)
                 } else {
                     (w, h)
@@ -2103,12 +2203,21 @@ pub mod sample {
             match &l.mask {
                 Some((mr, default, _)) => {
                     let params = &l.mask_params;
-                    extra.extend_from_slice(&(20 + params.len() as u32).to_be_bytes());
+                    let real = if l.real.is_some() { 18 } else { 0 };
+                    extra.extend_from_slice(&(20 + real + params.len() as u32).to_be_bytes());
                     for v in mr {
                         extra.extend_from_slice(&v.to_be_bytes());
                     }
                     extra.push(*default);
-                    extra.push(if params.is_empty() { 0 } else { 0x10 });
+                    extra.push(l.mask_flags | if params.is_empty() { 0 } else { 0x10 });
+                    // As Photoshop writes it: the box, then the parameters.
+                    if let Some((mr, default, _)) = &l.real {
+                        extra.push(0);
+                        extra.push(*default);
+                        for v in mr {
+                            extra.extend_from_slice(&v.to_be_bytes());
+                        }
+                    }
                     extra.extend_from_slice(params);
                     extra.extend_from_slice(&[0, 0]);
                 }
@@ -2496,6 +2605,140 @@ mod tests {
             at(0, 0),
             chitrakar_color::linear_to_srgb8(1.0 - 128.0 / 255.0)
         );
+    }
+
+    /// A layer whose box is inside out, which is how Photoshop writes some
+    /// with nothing in them, is one with nothing in it: the file opens.
+    #[test]
+    fn a_layer_with_its_box_inside_out_is_an_empty_one() {
+        let mut bytes = write(
+            4,
+            4,
+            &[
+                layer("Red", [0, 0, 4, 4], solid(4, 4, [255, 0, 0, 255])),
+                layer("Odd", [0, 0, 0, 0], vec![]),
+            ],
+            &solid(4, 4, [255, 0, 0, 255]),
+        );
+        // The second record's box: after the first one's name and end.
+        let name = bytes.windows(4).position(|w| w == b"\x03Red").unwrap();
+        let at = name + 4;
+        assert_eq!(bytes[at..at + 16], [0; 16]);
+        bytes[at + 8..at + 12].copy_from_slice(&(-1i32).to_be_bytes());
+        let f = read_psd(&bytes).unwrap();
+        assert!(f
+            .items
+            .iter()
+            .any(|i| matches!(i, PsdItem::Pixels(p) if p.name == "Red")));
+    }
+
+    /// The one layer of a file, a red one over all of a page 40 by 30.
+    fn of_one(change: impl FnOnce(&mut super::sample::Layer)) -> PsdPixels {
+        let mut l = layer("One", [0, 0, 30, 40], solid(40, 30, [255, 0, 0, 255]));
+        change(&mut l);
+        let f = read_psd(&write(40, 30, &[l], &solid(40, 30, [0, 0, 0, 255]))).unwrap();
+        assert!(f.lost.is_empty(), "{:?}", f.lost);
+        let Some(PsdItem::Pixels(p)) = f.items.into_iter().next() else {
+            panic!()
+        };
+        p
+    }
+
+    /// How much of the layer a mask shows at a pixel of the page.
+    fn shows(m: &PsdMask, x: i32, y: i32) -> f32 {
+        let at = (y - m.top) * m.width as i32 + (x - m.left);
+        chitrakar_color::srgb_to_linear(m.rgba[at as usize * 4] as f32 / 255.0)
+    }
+
+    /// A shape's pixels are what its path draws, border and all: the path
+    /// is not laid on them again, which took the outer half of the border.
+    #[test]
+    fn a_shapes_path_does_not_cut_its_own_pixels() {
+        for fill in [*b"SoCo", *b"vscg"] {
+            let p = of_one(|l| {
+                l.blocks.push((fill, vec![0; 8]));
+                l.blocks.push((
+                    *b"vmsk",
+                    vector_mask_of(40.0, 30.0, &[([5.0, 5.0, 20.0, 20.0], 1)]),
+                ));
+            });
+            assert!(p.mask.is_none(), "cut by the path it was drawn from");
+        }
+    }
+
+    /// Photoshop writes a softened or thinned vector mask out as pixels
+    /// too: that is the same mask, and not one more to lay on it.
+    #[test]
+    fn a_vector_mask_drawn_out_as_pixels_is_the_one_mask() {
+        let p = of_one(|l| {
+            l.blocks.push((
+                *b"vmsk",
+                vector_mask_of(40.0, 30.0, &[([10.0, 5.0, 30.0, 25.0], 1)]),
+            ));
+            // Its pixels: nothing outside the shape.
+            l.mask = Some(([5, 10, 25, 30], 0, vec![255; 400]));
+            l.mask_flags = 8;
+            l.mask_params = vec![4, 128];
+        });
+        let m = p.mask.as_ref().unwrap();
+        assert!((shows(m, 20, 15) - 1.0).abs() < 0.01);
+        assert!((shows(m, 2, 2) - 0.5).abs() < 0.01, "{}", shows(m, 2, 2));
+    }
+
+    /// A mask painted out to the page's edge goes on past it as it is
+    /// there: softened against its default instead, the layer showed along
+    /// the edge. And one thinned has its room round it whatever its default.
+    #[test]
+    fn a_softened_mask_goes_on_past_the_pages_edge() {
+        let mut params = vec![1 | 2, 255];
+        params.extend_from_slice(&3.0f64.to_be_bytes());
+        let p = of_one(|l| {
+            l.mask = Some(([0, 0, 30, 40], 255, vec![0; 1200]));
+            l.mask_params = params.clone();
+        });
+        let m = p.mask.as_ref().unwrap();
+        assert!((m.left, m.top) == (-6, -6), "{:?}", (m.left, m.top));
+        assert_eq!((shows(m, -6, -6), shows(m, 45, 35)), (0.0, 0.0));
+        params[1] = 102;
+        let p = of_one(|l| {
+            l.mask = Some(([10, 10, 20, 20], 0, vec![0; 100]));
+            l.mask_params = params;
+        });
+        let m = p.mask.as_ref().unwrap();
+        assert!((m.left, m.top) == (-6, -6), "{:?}", (m.left, m.top));
+        assert!((shows(m, -6, -6) - 0.6).abs() < 0.01);
+    }
+
+    /// A layer cut by a pixel mask and a path, each with a feather of its
+    /// own, has each softened by its own; and the box of the pixel mask is
+    /// read where Photoshop writes it, before the densities and feathers.
+    #[test]
+    fn a_pixel_and_a_vector_mask_are_softened_each_by_its_own() {
+        let p = of_one(|l| {
+            l.blocks.push((
+                *b"vmsk",
+                vector_mask_of(40.0, 30.0, &[([0.0, 0.0, 40.0, 15.0], 1)]),
+            ));
+            l.mask = Some(([0, 0, 30, 40], 0, vec![255; 1200]));
+            l.mask_flags = 8;
+            // The painted one: the left half.
+            let left = (0..1200).map(|i| if i % 40 < 20 { 255 } else { 0 });
+            l.real = Some(([0, 0, 30, 40], 0, left.collect()));
+            // The painted one's feather, 4; the path's, none.
+            let mut params = vec![2 | 8];
+            params.extend_from_slice(&4.0f64.to_be_bytes());
+            params.extend_from_slice(&0.0f64.to_be_bytes());
+            l.mask_params = params;
+        });
+        let m = p.mask.as_ref().unwrap();
+        assert_eq!(m.feather, 0.0, "softened already");
+        // Across the painted one's edge it fades, by the bell of its feather.
+        for (x, want) in [(20, 0.45), (24, 0.13), (15, 0.87), (3, 1.0)] {
+            let got = shows(m, x, 5);
+            assert!((got - want).abs() < 0.02, "{x}: {got}, not {want}");
+        }
+        // And across the path's it is sharp.
+        assert!(shows(m, 3, 14) > 0.98 && shows(m, 3, 15) < 0.02);
     }
 
     #[test]
