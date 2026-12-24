@@ -289,6 +289,21 @@ fn correct(raw: &mut rawler::RawImage, bytes: &[u8]) {
     if let (Some(name), RawPhotometricInterpretation::Cfa(c)) = (filter, &mut raw.photometric) {
         c.cfa = rawler::CFA::new(name);
     }
+    // A DNG says its filter's pattern from the corner of its active area,
+    // and rawler carries it to the sensor's corner the wrong way about. The
+    // same either way for a pattern that comes round every two sites, and
+    // not for an X-Trans, which comes round every six: one whose area began
+    // five rows down (an X-T3's, an X100V's) had red for blue.
+    if let (true, Some(area), RawPhotometricInterpretation::Cfa(c)) =
+        (is_dng(bytes), raw.active_area, &mut raw.photometric)
+    {
+        let (w, h) = (c.cfa.width.max(1), c.cfa.height.max(1));
+        let back = |far: usize, round: usize| (round - 2 * far % round) % round;
+        let (x, y) = (back(area.p.x, w), back(area.p.y, h));
+        if (x, y) != (0, 0) {
+            c.cfa = c.cfa.shift(x, y);
+        }
+    }
     // A Kodak's balance as shot is one of a table of presets in the
     // file's own directory (0xFE00), and which one the camera used is
     // tag 0xFA0D; rawler reads another table altogether, and gets
@@ -307,6 +322,25 @@ fn correct(raw: &mut rawler::RawImage, bytes: &[u8]) {
     if raw.cpp == 3 && raw.clean_make == "Canon" && raw.camera.mode.starts_with("sRaw") {
         raw.blacklevel = rawler::rawimage::BlackLevel::new(&[0u16; 3], 1, 1, 3);
     }
+}
+
+/// Whether a file is a DNG: a TIFF whose first directory says its version.
+fn is_dng(bytes: &[u8]) -> bool {
+    let little = match bytes.get(..4) {
+        Some([b'I', b'I', 42, 0]) => true,
+        Some([b'M', b'M', 0, 42]) => false,
+        _ => return false,
+    };
+    let read = |at: usize, n: usize| -> Option<usize> {
+        let b = bytes.get(at..at.checked_add(n)?)?;
+        Some(b.iter().enumerate().fold(0usize, |v, (i, &x)| {
+            let shift = if little { i } else { n - 1 - i } * 8;
+            v | (x as usize) << shift
+        }))
+    };
+    let Some(dir) = read(4, 4) else { return false };
+    let entries = read(dir, 2).unwrap_or(0);
+    (0..entries).any(|i| read(dir + 2 + 12 * i, 2) == Some(0xC612))
 }
 
 /// The balance a Kodak was set to, from its own directory: dcraw's
@@ -1085,6 +1119,75 @@ mod wasi {
 mod tests {
     use super::*;
     use chitrakar_codecs::develop::sample;
+
+    /// A DNG of a Fuji's sensor whose picture begins five rows down says its
+    /// filter's pattern from there: red is red, and blue blue.
+    #[test]
+    fn an_x_trans_dng_is_read_from_its_active_area() {
+        const X: [&[u8; 6]; 6] = [
+            b"GBGGRG", b"RGRBGB", b"GBGGRG", b"GRGGBG", b"BGBRGR", b"GRGGBG",
+        ];
+        const TOP: u32 = 5;
+        let site = |x: u32, y: u32| match X[(y % 6) as usize][(x % 6) as usize] {
+            b'R' => 0u8,
+            b'G' => 1,
+            _ => 2,
+        };
+        let (w, h) = (48u32, 48 + TOP);
+        let dng = sample::dng(w, h, 4095, [1.0; 3], |x, y| {
+            let colour = if x < w / 2 {
+                [0.7, 0.2, 0.05]
+            } else {
+                [0.05, 0.2, 0.7]
+            };
+            [colour[site(x, (y + 6 - TOP) % 6) as usize]; 3]
+        });
+        // The same directory, written again at the end with the pattern and
+        // the area an X-Trans has.
+        let at = |i: usize, n: usize| -> usize {
+            (0..n).fold(0, |v, k| v | (dng[i + k] as usize) << (8 * k))
+        };
+        let dir = at(4, 4);
+        let mut entries: Vec<[u8; 12]> = (0..at(dir, 2))
+            .map(|i| dng[dir + 2 + 12 * i..][..12].try_into().unwrap())
+            .collect();
+        let mut out = dng.clone();
+        let mut put = |tag: u16, kind: u16, count: u32, value: Vec<u8>| {
+            let mut e = [0u8; 12];
+            e[..2].copy_from_slice(&tag.to_le_bytes());
+            e[2..4].copy_from_slice(&kind.to_le_bytes());
+            e[4..8].copy_from_slice(&count.to_le_bytes());
+            if value.len() <= 4 {
+                e[8..8 + value.len()].copy_from_slice(&value);
+            } else {
+                e[8..].copy_from_slice(&(out.len() as u32).to_le_bytes());
+                out.extend_from_slice(&value);
+            }
+            entries.retain(|x| x[..2] != tag.to_le_bytes());
+            entries.push(e);
+        };
+        put(33421, 3, 2, vec![6, 0, 6, 0]);
+        let pattern = (0..6).flat_map(|y| (0..6).map(move |x| site(x, y)));
+        put(33422, 1, 36, pattern.collect());
+        let area = [TOP, 0, h, w].into_iter().flat_map(|v| v.to_le_bytes());
+        put(50829, 4, 4, area.collect());
+        entries.sort_by_key(|e| u16::from_le_bytes([e[0], e[1]]));
+        let new_dir = out.len() as u32;
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend(entries.iter().flatten());
+        out.extend_from_slice(&[0; 4]);
+        out[4..8].copy_from_slice(&new_dir.to_le_bytes());
+        assert!(is_dng(&out));
+        let photo = chitrakar_codecs::raw::unpack(&read(&out).unwrap()).unwrap();
+        assert_eq!(photo.size(), (48, 48));
+        let img = photo.develop(&chitrakar_doc::RawDevelop::default());
+        let px = |x: usize| &img.rgba8[(24 * 48 + x) * 4..][..3];
+        let (left, right) = (px(12), px(36));
+        assert!(
+            left[0] > left[2].saturating_add(60) && right[2] > right[0].saturating_add(60),
+            "red {left:?}, blue {right:?}"
+        );
+    }
 
     #[test]
     fn a_dng_read_here_unpacks_to_the_photograph_the_codecs_wrote() {

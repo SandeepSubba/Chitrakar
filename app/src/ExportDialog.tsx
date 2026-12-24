@@ -1105,16 +1105,12 @@ export function ExportDialog({
           <div className="row" role="group" aria-label="For the press">
             <label>
               Bleed
-              <input
-                type="number"
+              <NumberField
                 min={0}
                 max={25}
                 step={0.5}
                 value={prefs.pdfBleed}
-                onChange={(e) => {
-                  const mm = Number(e.target.value);
-                  if (Number.isFinite(mm)) setPrefs({ pdfBleed: Math.min(25, Math.max(0, mm)) });
-                }}
+                onValue={(mm) => setPrefs({ pdfBleed: mm })}
                 aria-label="Bleed"
               />
               <span className="hint">mm</span>

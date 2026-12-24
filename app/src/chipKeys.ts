@@ -4,6 +4,8 @@
  * double-click renames a comp) had no key, so nothing kept could be let
  * go of from the keyboard: Delete or Backspace on a focused chip
  * forgets it, and F2 renames it where it can be renamed. */
+import { confirmed } from "./ask";
+
 /** Chips that have the focus because they were pressed with the pointer,
  * not reached with a key. A press gives a button the focus with nothing
  * drawn round it, and Delete there forgot a recent colour or a kept
@@ -123,7 +125,7 @@ export function chipHold(name: string, forget: () => void) {
       timer = setTimeout(() => {
         timer = undefined;
         held = true;
-        if (confirm(`Forget "${name}"?`)) forget();
+        if (confirmed(`Forget "${name}"?`, forget)) forget();
       }, 550);
     },
     onPointerMove: (e: React.PointerEvent<HTMLElement>) => {

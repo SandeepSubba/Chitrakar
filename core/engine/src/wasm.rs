@@ -806,6 +806,14 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// Whether merging ("merge"), combining ("combine") or joining
+    /// ("join") these is refused, or does nothing: nothing to ask about
+    /// first.
+    pub fn takes_none(&self, doing: &str, ids: Vec<f64>) -> bool {
+        let ids: Vec<NodeId> = ids.into_iter().map(|i| NodeId(i as u64)).collect();
+        self.inner.takes_none(doing, &ids)
+    }
+
     /// Whether the last merge lost light brighter than white.
     pub fn merge_dimmed(&self) -> bool {
         self.inner.merge_dimmed()

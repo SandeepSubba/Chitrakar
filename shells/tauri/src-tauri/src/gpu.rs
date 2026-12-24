@@ -47,9 +47,7 @@ pub async fn gpu_picture(
     gpu: tauri::State<'_, Gpu>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("the picture must be sent as bytes".into());
-    };
+    let bytes = crate::files::sent(request.body())?.into_owned();
     let header = |name: &str| {
         request
             .headers()
@@ -64,7 +62,6 @@ pub async fn gpu_picture(
     let height: u32 = header("height")?
         .parse()
         .map_err(|_| "the height is not a number")?;
-    let bytes = bytes.clone();
     gpu.with(|p| p.give_picture(&id, width, height, bytes))
         .unwrap_or_else(|| Err("there is no graphics card to draw with".into()))
 }
@@ -75,9 +72,7 @@ pub async fn gpu_font(
     gpu: tauri::State<'_, Gpu>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("the face must be sent as bytes".into());
-    };
+    let bytes = crate::files::sent(request.body())?.into_owned();
     let name = request
         .headers()
         .get("name")
@@ -87,7 +82,6 @@ pub async fn gpu_font(
     let name = crate::files::path_from_header(name)?
         .to_string_lossy()
         .into_owned();
-    let bytes = bytes.clone();
     gpu.with(|p| p.give_font(&name, bytes))
         .unwrap_or_else(|| Err("there is no graphics card to draw with".into()))
 }

@@ -29,10 +29,8 @@ mod subject;
 /// where that is the difference between instant and a visible pause.
 #[tauri::command]
 fn subject_matte(png: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
-    let tauri::ipc::InvokeBody::Raw(page) = png.body() else {
-        return Err("the picture must be sent as bytes".into());
-    };
-    match subject::matte(page)? {
+    let page = files::sent(png.body())?;
+    match subject::matte(&page)? {
         // Encoded here rather than in the webview so the bytes never
         // cross as bytes.
         Some((bytes, width, height)) => {
@@ -191,9 +189,7 @@ async fn read_path(app: tauri::AppHandle, path: String) -> Result<tauri::ipc::Re
 /// or not at all.
 #[tauri::command]
 async fn write_path(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("the file must be sent as bytes".into());
-    };
+    let bytes = files::sent(request.body())?;
     let header = request
         .headers()
         .get("path")
@@ -213,10 +209,10 @@ async fn write_path(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> 
         return app
             .fs()
             .open(file, how)
-            .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+            .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()))
             .map_err(|e| format!("{address}: {e}"));
     }
-    files::write_whole(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    files::write_whole(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A path joined onto a folder, for the files of a many-file export.
@@ -277,8 +273,7 @@ fn opened_while_running(app: &tauri::AppHandle, event: tauri::RunEvent) {
     };
     let files: Vec<String> = urls
         .iter()
-        .filter_map(|u| u.to_file_path().ok())
-        .filter_map(|p| p.into_os_string().into_string().ok())
+        .filter_map(|u| files::opened(u, files::KEEP_FILE_ADDRESSES))
         .collect();
     if !files.is_empty() {
         app.state::<opening::Waiting>().add(files);

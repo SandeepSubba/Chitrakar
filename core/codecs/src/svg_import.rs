@@ -1870,11 +1870,15 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
 
 /// The file with a space a `<tspan>` begins with said before it, where the
 /// text before ends in none: the reader takes the space off a span whatever
-/// is before it, and `Hello<tspan> World</tspan>` came in as one word.
+/// is before it, and `Hello<tspan> World</tspan>` came in as one word. Not
+/// before a span with a place of its own, a new line of a label: the space
+/// was no part of the line before, which centred stood half of it aside.
 /// `None` where there is none such.
 fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
-    if !text.contains("tspan") {
+    // (A link in it is a span like any other.)
+    let linked = text.contains("<text") && text.contains("<a");
+    if !linked && !text.contains("tspan") {
         return None;
     }
     let options = usvg::roxmltree::ParsingOptions {
@@ -1884,6 +1888,14 @@ fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
     let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
     let blank = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
     let xml = "http://www.w3.org/XML/1998/namespace";
+    let not_shown = |a: usvg::roxmltree::Node| {
+        a.attribute("display").is_some_and(|v| v.trim() == "none")
+            || a.attribute("style").is_some_and(|css| {
+                css.split(';')
+                    .filter_map(|d| d.split_once(':'))
+                    .any(|(k, v)| k.trim() == "display" && v.trim() == "none")
+            })
+    };
     let mut at: Vec<usize> = Vec::new();
     for block in doc
         .descendants()
@@ -1908,7 +1920,22 @@ fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
                 .find_map(|a| a.attribute((xml, "space")))
                 .is_some_and(|v| v == "preserve");
             if let Some((above, ends_blank, end)) = before {
-                if depth > above && !ends_blank && !kept && said.starts_with(blank) {
+                let placed = node.ancestors().take_while(|a| *a != block).any(|a| {
+                    a.range().start >= end && (a.has_attribute("x") || a.has_attribute("y"))
+                });
+                // (Words not shown are read like any others, but a space is
+                // not theirs to have seen before them.)
+                let hidden = node
+                    .ancestors()
+                    .take_while(|a| *a != block)
+                    .any(|a| a.is_element() && not_shown(a));
+                if depth > above
+                    && !ends_blank
+                    && !kept
+                    && !placed
+                    && !hidden
+                    && said.starts_with(blank)
+                {
                     at.push(end);
                 }
             }
@@ -9591,6 +9618,10 @@ mod tests {
                 .as_deref(),
             Some("<text>a&amp; <tspan> b</tspan><title>x<tspan> y</tspan></title></text>")
         );
+        assert_eq!(
+            said("<text>See<a href=\"#x\"> this</a></text>").as_deref(),
+            Some("<text>See <a href=\"#x\"> this</a></text>")
+        );
         for as_it_is in [
             "<text>Hello <tspan> World</tspan></text>",
             "<text><tspan> World</tspan></text>",
@@ -9598,6 +9629,12 @@ mod tests {
             "<text><tspan>a</tspan><tspan> b</tspan></text>",
             "<text xml:space=\"preserve\">Hello<tspan> World</tspan></text>",
             "<g>tspan</g>",
+            // A line of its own, whose space is not the line's before.
+            "<text text-anchor=\"middle\">one<tspan x=\"9\" dy=\"4\"> two</tspan></text>",
+            "<text>one<tspan y=\"9\"><tspan>\n two</tspan></tspan></text>",
+            // Words nobody sees, and what follows them.
+            "<text>a<tspan display=\"none\"> b</tspan><tspan> c</tspan></text>",
+            "<text>a<tspan style=\"fill:red; display: none\"> b</tspan></text>",
         ] {
             assert_eq!(said(as_it_is), None, "{as_it_is}");
         }

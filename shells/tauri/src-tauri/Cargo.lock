@@ -619,14 +619,18 @@ dependencies = [
  "flate2",
  "image",
  "image-webp",
+ "jpeg-decoder",
  "rayon",
  "roxmltree",
  "serde",
  "serde_json",
+ "simplecss",
  "thiserror 2.0.20",
  "tiff",
  "usvg",
  "zip",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -693,6 +697,8 @@ dependencies = [
  "chitrakar-color",
  "chitrakar-doc",
  "rustybuzz",
+ "unicode-bidi",
+ "unicode-script",
 ]
 
 [[package]]

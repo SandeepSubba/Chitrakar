@@ -12,6 +12,7 @@
  * JPEGs, a few megabytes each, are kept until they are written together
  * — the downloads in a browser, one folder in the shell.
  */
+import { confirmed } from "./ask";
 import { whileHeld } from "./leaving";
 import { useEffect, useRef, useState } from "react";
 import { withDefaults, type DevelopPreset } from "./develop";
@@ -111,7 +112,10 @@ export function BatchDialog({
     const n = unwritten.current?.done.length ?? 0;
     if (
       n > 0 &&
-      !confirm(`${n} developed ${n === 1 ? "photograph has" : "photographs have"} not been written. Close and lose ${n === 1 ? "it" : "them"}?`)
+      !confirmed(
+        `${n} developed ${n === 1 ? "photograph has" : "photographs have"} not been written. Close and lose ${n === 1 ? "it" : "them"}?`,
+        onClose,
+      )
     )
       return;
     onClose();

@@ -6529,7 +6529,7 @@ pub fn outline_edge(layer_opacity: f32, fullest: f32) -> f32 {
 /// painted with a soft brush: a soft shape never half covered has crests all
 /// over it, which a thousandth of its cover makes and unmakes.
 pub fn hairline_share(doc: &Document, id: NodeId) -> f32 {
-    share_within(doc, id, 0).unwrap_or(HAIRLINE_SHARP)
+    share_within(doc, id, ancestor_space(doc, id), 0).unwrap_or(HAIRLINE_SHARP)
 }
 
 /// [`hairline_share`] of a layer that is as sharp as it is drawn, seen
@@ -6538,10 +6538,25 @@ const HAIRLINE_SHARP: f32 = 2.0 * OUTLINE_FAINT;
 const HAIRLINE_MASKED: f32 = 0.85;
 pub const HAIRLINE_NONE: f32 = 1.0;
 
+/// How thick a box `w` by `h` is once `at` has carried it.
+fn thickness(at: Transform, w: f32, h: f32) -> f32 {
+    let long = (w * at.a.hypot(at.b)).max(h * at.c.hypot(at.d));
+    if long > 0.0 {
+        w * h * (at.a * at.d - at.b * at.c).abs() / long
+    } else {
+        0.0
+    }
+}
+
+/// [`hairline_share`] of a layer whose parent's space is `space`.
 ///
 /// `None` for what has no line that thin in it — a plain rectangle, large
-/// type — which has no say in what a group of it and others is.
-fn share_within(doc: &Document, id: NodeId, depth: usize) -> Option<f32> {
+/// type, a solid picture — which has no say in what a group of it and
+/// others is. By its size on the page: a bar squashed to a line by its
+/// transform is a line. And a picture with anything see-through in it may
+/// be all lines, as one of small type is: held to have none, a group of it
+/// and a blurred layer lost the outline round it.
+fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> Option<f32> {
     let Ok(node) = doc.node(id) else {
         return None;
     };
@@ -6555,12 +6570,18 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> Option<f32> {
     if Effect::blur_of(&node.effects) > 0.0 {
         return Some(HAIRLINE_NONE);
     }
+    let at = space.compose(node.transform);
     // How thin a plain shape is; a path may be any thickness anywhere.
-    let thinnest = |shape: &VectorShape| match shape {
-        VectorShape::Rect { width, height, .. } => width.min(*height),
-        VectorShape::Ellipse { rx, ry } | VectorShape::Polygon { rx, ry, .. } => 2.0 * rx.min(*ry),
+    let thin_at = |at: Transform, shape: &VectorShape| match shape {
+        VectorShape::Rect { width, height, .. } => thickness(at, *width, *height),
+        VectorShape::Ellipse { rx, ry } | VectorShape::Polygon { rx, ry, .. } => {
+            thickness(at, 2.0 * rx, 2.0 * ry)
+        }
         VectorShape::Path { .. } => 0.0,
     };
+    let thinnest = |shape: &VectorShape| thin_at(at, shape);
+    // What a length of one comes to, at the least.
+    let least = thickness(at, 1.0, 1.0);
     const THICK: f32 = 3.0;
     let masked = node.mask.as_ref().is_some_and(|m| {
         m.feather > 0.0
@@ -6579,14 +6600,18 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> Option<f32> {
         NodeKind::Paint { strokes } | NodeKind::Clone { strokes } if soft(strokes) => {
             Some(HAIRLINE_NONE)
         }
-        NodeKind::Instance { of, .. } => share_within(doc, *of, depth + 1),
+        NodeKind::Instance { of, .. } => {
+            // Drawn where the copy stands, not where the original does.
+            let there = doc.node(*of).ok().and_then(|n| invert(n.transform));
+            share_within(doc, *of, there.map_or(at, |t| at.compose(t)), depth + 1)
+        }
         // A group is as sharp as the sharpest thing in it.
         NodeKind::Group => doc
             .children_of(id)
             .unwrap_or(&[])
             .iter()
             .filter(|k| doc.node(**k).is_ok_and(|n| n.visible))
-            .filter_map(|k| share_within(doc, *k, depth + 1))
+            .filter_map(|k| share_within(doc, *k, at, depth + 1))
             .reduce(f32::min),
         // A border less than half as covered as what it goes round is not
         // where the outline begins, which hugs what is inside it; and the
@@ -6617,23 +6642,61 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> Option<f32> {
             if thinnest(shape) >= THICK
                 && stroke
                     .as_ref()
-                    .is_none_or(|s| s.width <= 0.0 || s.width >= THICK) =>
+                    .is_none_or(|s| s.width <= 0.0 || s.width * least >= THICK) =>
         {
             None
         }
         // (A letter's thin strokes are about a fortieth of its size.)
         NodeKind::Text(text)
-            if text.size >= 60.0 && text.runs.iter().all(|r| r.size.is_none_or(|s| s >= 60.0)) =>
+            if text.size * least >= 60.0
+                && text
+                    .runs
+                    .iter()
+                    .all(|r| r.size.is_none_or(|s| s * least >= 60.0)) =>
         {
             None
         }
-        NodeKind::Raster(_) | NodeKind::Adjustment(_) | NodeKind::Filter(_) => None,
+        NodeKind::Raster(r)
+            if doc.resource(&r.resource_id).is_some_and(|pic| {
+                thickness(at, pic.width as f32, pic.height as f32) >= THICK
+                    && solid(&r.resource_id, pic)
+            }) =>
+        {
+            None
+        }
+        NodeKind::Adjustment(_) | NodeKind::Filter(_) => None,
         _ => Some(HAIRLINE_SHARP),
     };
+    // Cut to a line by a mask with an edge.
+    let inside = inside.or_else(|| {
+        let m = node.mask.as_ref().filter(|_| !masked)?;
+        let plain = matches!(&m.kind, MaskKind::Vector { shape, transform }
+            if !m.invert && thin_at(space.compose(*transform), shape) >= THICK);
+        (!plain).then_some(HAIRLINE_SHARP)
+    });
     match (masked, inside) {
         (true, inside) => Some(own.max(inside.unwrap_or(HAIRLINE_SHARP))),
         (false, inside) => inside,
     }
+}
+
+/// Whether a picture covers wholly everywhere. Read through once and
+/// remembered, as [`fullest_pixel`] is; one that does not is mostly told
+/// by its first pixels.
+fn solid(id: &str, pic: &chitrakar_doc::Resource) -> bool {
+    thread_local! {
+        static KEPT: std::cell::RefCell<std::collections::HashMap<(String, usize), bool>> =
+            std::cell::RefCell::default();
+    }
+    let name = (id.to_string(), pic.rgba8.as_ptr() as usize);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() >= 256 {
+            k.clear();
+        }
+        *k.entry(name)
+            .or_insert_with(|| pic.rgba8.chunks_exact(4).all(|px| px[3] == 255))
+    })
 }
 
 /// The most any pixel of a picture covers. Nearly every picture answers
@@ -31176,6 +31239,112 @@ mod tests {
     /// angle: near the axes the line drifts from row to row, a little
     /// higher beside each pixel the way it runs, and a rule that took any
     /// rise there for a slope broke the band into pieces.
+    /// A group is outlined round the thin lines in it whatever lies beside
+    /// them: a blurred layer has no line that thin, and says nothing of a
+    /// picture of them, a bar squashed to one, or one a mask leaves.
+    #[test]
+    fn a_blurred_layer_takes_no_outline_off_the_lines_beside_it() {
+        let ink = |r: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let bar = |w: f32, h: f32| {
+            let mut n = Node::vector(
+                "bar",
+                VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                *fill = Some(ink(0.0));
+            }
+            n
+        };
+        for how in ["picture", "squashed", "masked"] {
+            let mut doc = Document::new(200, 200, ColorMode::Rgb);
+            let line = match how {
+                "picture" => {
+                    let mut px = vec![0u8; 160 * 9 * 4];
+                    for x in 0..160 {
+                        px[(4 * 160 + x) * 4 + 3] = 110;
+                    }
+                    let id = doc.add_resource(160, 9, px);
+                    let mut n = Node::raster(
+                        "line",
+                        chitrakar_doc::RasterRef {
+                            resource_id: id,
+                            width: 160,
+                            height: 9,
+                            corners: None,
+                            develop: None,
+                        },
+                    );
+                    n.transform = Transform::translation(20.0, 40.0);
+                    n
+                }
+                "squashed" => {
+                    let mut n = bar(160.0, 10.0);
+                    n.transform = Transform {
+                        d: 0.04,
+                        ..Transform::translation(20.0, 44.3)
+                    };
+                    n
+                }
+                _ => {
+                    let mut n = bar(160.0, 40.0);
+                    n.transform = Transform::translation(20.0, 30.0);
+                    n.mask = Some(chitrakar_doc::Mask {
+                        kind: MaskKind::Vector {
+                            shape: VectorShape::Rect {
+                                width: 160.0,
+                                height: 0.4,
+                                radius: 0.0,
+                            },
+                            transform: Transform::translation(20.0, 44.3),
+                        },
+                        invert: false,
+                        feather: 0.0,
+                    });
+                    n
+                }
+            };
+            let mut soft = bar(60.0, 40.0);
+            soft.transform = Transform::translation(70.0, 130.0);
+            soft.effects = vec![Effect::Blur { sigma: 4.0 }];
+            let mut group = Node::group("both");
+            group.effects = vec![Effect::Outline {
+                width: 3.0,
+                color: ink(1.0),
+                opacity: 1.0,
+            }];
+            let root = doc.root();
+            let gid = doc.peek_next_id();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(group),
+            })
+            .unwrap();
+            for (i, n) in [soft, line].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent: gid,
+                    index: i,
+                    node: Box::new(n),
+                })
+                .unwrap();
+            }
+            let page = render(&doc).unwrap();
+            let red = (30..170)
+                .filter(|x| (38..52).any(|y| page.get(*x, y).r > 0.5))
+                .count();
+            assert_eq!(red, 140, "{how}: outlined all along");
+        }
+    }
+
     /// A star whose border is see-through wears its outline round the solid
     /// of it, and none on the border's sharp tips, which are no lines.
     #[test]

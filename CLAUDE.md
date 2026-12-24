@@ -103,6 +103,12 @@ browser or the shell; the shell's commands are in
 `shells/tauri/src-tauri/src/lib.rs`, and smoke block 9ca drives all of
 it through a stand-in bridge.
 
+Anything asked of the person (yes or no, a name) goes through
+`app/src/ask.ts`: the shell's dialog plugin replaces `window.confirm` with
+one that answers later, with a promise, which reads as a yes, and a Mac's
+web view has no `prompt`. In the shell the question is a window of the
+app's own, and the asker is called again once it is answered.
+
 The shell can also draw the page's frames on the graphics card
 (`prefs.gpuFrames`, off by default): `core/present` keeps a mirror of
 the document there, fed by `app/src/gpuFrames.ts` through the commands

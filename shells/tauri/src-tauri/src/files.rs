@@ -173,7 +173,7 @@ pub fn chosen(file: tauri_plugin_fs::FilePath) -> Result<String, String> {
 }
 
 /// Whether `file://` addresses are kept as addresses here: on iOS.
-const KEEP_FILE_ADDRESSES: bool = cfg!(target_os = "ios");
+pub const KEEP_FILE_ADDRESSES: bool = cfg!(target_os = "ios");
 
 /// [`chosen`], with whether this platform keeps `file://` addresses
 /// said outright, so both answers are tested on any machine.
@@ -195,6 +195,40 @@ pub fn chosen_on(file: tauri_plugin_fs::FilePath, keep_file: bool) -> Result<Str
 /// on iOS.
 pub fn is_address(name: &str) -> bool {
     is_address_on(name, KEEP_FILE_ADDRESSES)
+}
+
+/// The bytes a page sent as the body of a command. As bytes, wherever the
+/// page can send them so; Android's cannot, and sends a list of numbers:
+/// asked for bytes alone, nothing could be saved there.
+pub fn sent(body: &tauri::ipc::InvokeBody) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    use std::borrow::Cow;
+    match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(Cow::Borrowed(bytes)),
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(list)) => list
+            .iter()
+            .map(|v| v.as_u64().and_then(|v| u8::try_from(v).ok()))
+            .collect::<Option<Vec<u8>>>()
+            .map(Cow::Owned)
+            .ok_or_else(|| "what was sent is not bytes".to_string()),
+        _ => Err("this must be sent as bytes".to_string()),
+    }
+}
+
+/// What a file the system asks the app to open is called to the page: its
+/// path, or its address where it has none (an Android share) or where the
+/// system will only read it by that (iOS). Kept as paths alone, "Open
+/// with" on a phone brought up the app and opened nothing.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
+pub fn opened(address: &tauri::Url, keep_file: bool) -> Option<String> {
+    if address.scheme() == "file" && !keep_file {
+        return address
+            .to_file_path()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok();
+    }
+    Some(address.to_string())
 }
 
 /// [`is_address`], with the platform's answer about `file:` said outright.
@@ -327,6 +361,45 @@ fn has_extension(name: &str, ext: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// Bytes sent as bytes, and as the list of numbers Android's page sends
+    /// them as; and nothing else taken for them.
+    #[test]
+    fn what_a_page_sends_is_read_either_way() {
+        use tauri::ipc::InvokeBody;
+        let raw = InvokeBody::Raw(vec![80, 75, 3, 4]);
+        assert_eq!(sent(&raw).unwrap().as_ref(), [80, 75, 3, 4]);
+        let listed = InvokeBody::Json(serde_json::json!([80, 75, 3, 255]));
+        assert_eq!(sent(&listed).unwrap().as_ref(), [80, 75, 3, 255]);
+        for not in [
+            serde_json::json!([80, 256]),
+            serde_json::json!([80, "75"]),
+            serde_json::json!({ "path": "x" }),
+        ] {
+            assert!(sent(&InvokeBody::Json(not)).is_err());
+        }
+    }
+
+    /// A file asked for by its path is called that, and one that has only an
+    /// address, or that the system reads only by one, is called by it.
+    #[test]
+    fn an_opened_file_is_called_by_what_can_open_it() {
+        let shared: tauri::Url = "content://com.android.providers/document/msf%3A12"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            opened(&shared, false).unwrap(),
+            "content://com.android.providers/document/msf%3A12"
+        );
+        if cfg!(unix) {
+            let path: tauri::Url = "file:///tmp/a%20poster.chitra".parse().unwrap();
+            assert_eq!(opened(&path, false).unwrap(), "/tmp/a poster.chitra");
+            assert_eq!(
+                opened(&path, true).unwrap(),
+                "file:///tmp/a%20poster.chitra"
+            );
+        }
+    }
 
     #[test]
     fn a_content_address_is_kept_as_it_came_and_a_path_is_a_path() {

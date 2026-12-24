@@ -104,6 +104,10 @@ export async function setNativeMenu(
     "@tauri-apps/api/menu"
   );
 
+  // One "&" is a menu's own mark, for the letter after it, and is taken
+  // off: "Black & white" read "Black  white".
+  const said = (label: string) => label.replace(/&/g, "&&");
+
   const sep = () => PredefinedMenuItem.new({ item: "Separator" });
 
   // macOS expects the first submenu to be the application's own, and it
@@ -128,7 +132,17 @@ export async function setNativeMenu(
       PredefinedMenuItem.new({ item: "HideOthers" }),
       PredefinedMenuItem.new({ item: "ShowAll" }),
       sep(),
-      PredefinedMenuItem.new({ item: "Quit" }),
+      // The window asked to close, as its own button asks it, and not the
+      // system's own Quit: that ended the app where it stood, and work not
+      // yet saved went with it unasked.
+      MenuItem.new({
+        id: "quit",
+        text: `Quit ${appName}`,
+        accelerator: "CmdOrCtrl+Q",
+        action: () => {
+          void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().close());
+        },
+      }),
     ]),
   });
 
@@ -139,13 +153,13 @@ export async function setNativeMenu(
         e.kind === "sep"
           ? sep()
           : e.kind === "sub"
-            ? Submenu.new({ text: e.label, items: await rows(e.entries), enabled: !subIsDead(e) })
+            ? Submenu.new({ text: said(e.label), items: await rows(e.entries), enabled: !subIsDead(e) })
             : MenuItem.new({
                 id: e.id,
                 // The hint is the tick or the note the in-window row
                 // puts on its right; a native row has one column, so it
                 // rides along in the text.
-                text: e.hint && e.hint !== "✓" ? `${e.label} (${e.hint})` : e.hint ? `✓ ${e.label}` : e.label,
+                text: said(e.hint && e.hint !== "✓" ? `${e.label} (${e.hint})` : e.hint ? `✓ ${e.label}` : e.label),
                 enabled: !e.disabled,
                 action: () => dispatch(e.id),
               }),
@@ -153,7 +167,7 @@ export async function setNativeMenu(
     );
 
   const submenus = await Promise.all(
-    menus.map(async (m) => Submenu.new({ text: m.label, items: await rows(m.entries) })),
+    menus.map(async (m) => Submenu.new({ text: said(m.label), items: await rows(m.entries) })),
   );
 
   // A Window menu, so the window can be minimised and closed the way

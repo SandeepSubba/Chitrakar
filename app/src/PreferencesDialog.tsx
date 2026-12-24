@@ -22,6 +22,7 @@
  * which is not the document's size but the size the next one starts at.
  */
 
+import { confirmed } from "./ask";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NumberField } from "./NumberField";
 import { Icon, type IconName } from "./icons";
@@ -1072,18 +1073,21 @@ export function PreferencesDialog({
           <button
             className="mask-button"
             onClick={(e) => {
-              if (
-                window.confirm(
-                  "Put every setting back as it came? Your kept brushes, export setups, develop presets, recent files and colours and the watermark stay.",
-                )
-              ) {
+              const done = e.currentTarget.nextElementSibling;
+              const back = () => {
                 resetPrefs();
                 // The button greys itself out, having nothing left to put
                 // back, and the focus would fall out of the window: it
                 // goes to Done beside it.
-                const done = e.currentTarget.nextElementSibling;
                 if (done instanceof HTMLElement) done.focus();
-              }
+              };
+              if (
+                confirmed(
+                  "Put every setting back as it came? Your kept brushes, export setups, develop presets, recent files and colours and the watermark stay.",
+                  back,
+                )
+              )
+                back();
             }}
             disabled={
               JSON.stringify(prefs) === JSON.stringify(withSettingsReset(prefs))

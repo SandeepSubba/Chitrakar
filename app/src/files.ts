@@ -8,6 +8,7 @@
  * are in `shells/tauri/src-tauri/src/lib.rs`.
  */
 
+import { ask } from "./ask";
 import { isTauri, onMobile } from "./nativeMenu";
 
 /** One line of a panel's "files of type" list. */
@@ -217,7 +218,7 @@ export async function writeFiles(
   // A save panel asks before writing over a file; a folder has no
   // panel to ask, so this does — once, for all of them.
   const there = await call<string[]>("already_there", { paths });
-  if (there.length > 0 && !window.confirm(replacing(there))) return false;
+  if (there.length > 0 && !(await ask(replacing(there)))) return false;
   for (const [i, f] of files.entries()) await writePath(paths[i], f.make());
   return true;
 }

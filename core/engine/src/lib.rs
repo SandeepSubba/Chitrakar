@@ -3068,8 +3068,14 @@ impl Session {
         self.dimmed
     }
 
-    pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
-        self.dimmed = false;
+    /// What stands in the way of merging `ids`, asked before anything is
+    /// done; or their parent, its children and those of `ids` that show, in
+    /// their order — or the picture that is what merging it would make.
+    #[allow(clippy::type_complexity)]
+    fn merge_checks(
+        &self,
+        ids: &[NodeId],
+    ) -> Result<Result<(NodeId, Vec<NodeId>, Vec<NodeId>, NodeId), NodeId>, EngineError> {
         self.none_locked(&self.showing_of(ids), "merged")?;
         // A picture kept unread has no pixels to merge: merged, it came out
         // clear, and the next save lost what opening had promised to keep.
@@ -3124,9 +3130,33 @@ impl Session {
                 && t.f.fract() == 0.0
                 && chitrakar_render::ancestor_space(&self.doc, *only) == Transform::default()
             {
-                return Ok(*only);
+                return Ok(Err(*only));
             }
         }
+        Ok(Ok((parent, siblings, showing, top)))
+    }
+
+    /// Whether merging, combining or joining `ids` is refused, or does
+    /// nothing, as far as can be told before doing it: what is about to be
+    /// refused is not asked about first.
+    pub fn takes_none(&self, doing: &str, ids: &[NodeId]) -> bool {
+        match doing {
+            "merge" => !matches!(self.merge_checks(ids), Ok(Ok(_))),
+            "combine" => self.combine_checks(ids).is_err(),
+            "join" => match *ids {
+                [a, b] => self.join_checks(a, b).is_err(),
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+
+    pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
+        self.dimmed = false;
+        let (parent, siblings, showing, top) = match self.merge_checks(ids)? {
+            Ok(found) => found,
+            Err(as_it_is) => return Ok(as_it_is),
+        };
         // A scratch copy of the page with the layers gathered as Group
         // gathers them: their own group is what draws them together.
         let mut scratch = self.doc.clone();
@@ -4432,9 +4462,13 @@ impl Session {
         Ok(new_id)
     }
 
-    pub fn boolean_nodes(&mut self, ids: &[NodeId], op: &str) -> Result<NodeId, EngineError> {
-        let op = chitrakar_render::boolean::BoolOp::from_name(op)
-            .ok_or_else(|| EngineError::BadCommand(format!("unknown operation {op:?}")))?;
+    /// What stands in the way of combining `ids`; or those of them that
+    /// show, in their order, with their parent and its children.
+    #[allow(clippy::type_complexity)]
+    fn combine_checks(
+        &self,
+        ids: &[NodeId],
+    ) -> Result<(NodeId, Vec<NodeId>, Vec<NodeId>), EngineError> {
         if ids.len() < 2 {
             return Err(EngineError::BadCommand(
                 "combining needs at least two shapes".into(),
@@ -4471,6 +4505,40 @@ impl Session {
                 "combining needs at least two shapes that are showing".into(),
             ));
         }
+        for id in &ordered {
+            let node = self.doc.node(*id)?;
+            let NodeKind::Vector {
+                shape,
+                fill,
+                gradient,
+                ..
+            } = &node.kind
+            else {
+                return Err(EngineError::BadCommand(
+                    "only shapes can be combined".into(),
+                ));
+            };
+            // A curved line too, as a straight one is, and as the bucket and
+            // the gradient take one: an open path with no fill is its
+            // stroke, and combined it was the lens between its curve and
+            // its chord, cut out where only a line was drawn.
+            if matches!(shape, VectorShape::Path { closed: false, .. })
+                && fill.is_none()
+                && gradient.is_none()
+            {
+                return Err(EngineError::BadCommand(
+                    "a line covers nothing to combine — make its stroke a shape first (Stroke to shape)"
+                        .into(),
+                ));
+            }
+        }
+        Ok((parent, siblings, ordered))
+    }
+
+    pub fn boolean_nodes(&mut self, ids: &[NodeId], op: &str) -> Result<NodeId, EngineError> {
+        let op = chitrakar_render::boolean::BoolOp::from_name(op)
+            .ok_or_else(|| EngineError::BadCommand(format!("unknown operation {op:?}")))?;
+        let (parent, siblings, ordered) = self.combine_checks(ids)?;
         // Every operand's outline, carried into the space they all share —
         // at about the size it is seen. What counts as the same point there
         // is written for pixels: in a group twenty times its own size, a
@@ -4506,30 +4574,9 @@ impl Session {
         let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
         for id in &ordered {
             let node = self.doc.node(*id)?;
-            let NodeKind::Vector {
-                shape,
-                fill,
-                gradient,
-                ..
-            } = &node.kind
-            else {
-                return Err(EngineError::BadCommand(
-                    "only shapes can be combined".into(),
-                ));
+            let NodeKind::Vector { shape, .. } = &node.kind else {
+                continue;
             };
-            // A curved line too, as a straight one is, and as the bucket and
-            // the gradient take one: an open path with no fill is its
-            // stroke, and combined it was the lens between its curve and
-            // its chord, cut out where only a line was drawn.
-            if matches!(shape, VectorShape::Path { closed: false, .. })
-                && fill.is_none()
-                && gradient.is_none()
-            {
-                return Err(EngineError::BadCommand(
-                    "a line covers nothing to combine — make its stroke a shape first (Stroke to shape)"
-                        .into(),
-                ));
-            }
             let t = node.transform;
             let seen = chitrakar_render::ancestor_space(&self.doc, *id)
                 .compose(t)
@@ -4634,6 +4681,36 @@ impl Session {
                         )));
                     }
                 }
+            }
+        }
+        // Nor what a clip hides, where the layer clipped to is among them: a
+        // banner clipped to a badge and united with it stuck out past it.
+        for i in 1..ordered.len() {
+            if !self.doc.node(ordered[i])?.clipped {
+                continue;
+            }
+            let at = siblings
+                .iter()
+                .position(|s| *s == ordered[i])
+                .unwrap_or_default();
+            let base = siblings[..at]
+                .iter()
+                .rev()
+                .find(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
+                .and_then(|base| ordered.iter().position(|o| o == base));
+            let Some(base) = base.filter(|b| !rings[*b].is_empty()) else {
+                continue;
+            };
+            use chitrakar_render::boolean::{combine_or_nudge, BoolOp};
+            // (Left whole where the two cannot be told apart.)
+            if let Some(shown) = combine_or_nudge(&rings[i], &rings[base], BoolOp::Intersect) {
+                if shown.is_empty() {
+                    return Err(EngineError::BadCommand(format!(
+                        "“{}” shows nothing to combine: what it is clipped to hides all of it",
+                        self.doc.node(ordered[i])?.name
+                    )));
+                }
+                rings[i] = shown;
             }
         }
         // A line covers nothing to combine: said so, where a straight one
@@ -6592,31 +6669,20 @@ impl Session {
         // The frame it is going into, and whether it would be cut there.
         // One leaving its frame altogether goes back into it always: left on
         // the page, a panel lay over the label it had been under.
+        //
+        // Both by where the comp keeps what they are in: out of a group
+        // that has gone to another frame, onto that frame, it had changed
+        // no frame by where the group is now, and was left there as the
+        // comp took the group back; and one dragged into such a group went
+        // back with it, into a frame it was never in.
         let frame_of = |of: NodeId| {
             let mut at = Some(of);
-            while let Some(n) = at {
+            for _ in 0..chitrakar_doc::MAX_DEPTH {
+                let n = at?;
                 if let Ok(NodeKind::Artboard { width, height, .. }) =
                     self.doc.node(n).map(|n| &n.kind)
                 {
                     return Some((n, *width, *height));
-                }
-                at = self.doc.parent_of(n);
-            }
-            None
-        };
-        // The one it is leaving, by where the comp keeps what it is in: out
-        // of a group that has gone to another frame, onto that frame, it had
-        // changed no frame by where the group is now, and was left there as
-        // the comp took the group back.
-        let kept_in = || {
-            let mut at = Some(from);
-            for _ in 0..chitrakar_doc::MAX_DEPTH {
-                let n = at?;
-                if matches!(
-                    self.doc.node(n).map(|n| &n.kind),
-                    Ok(NodeKind::Artboard { .. })
-                ) {
-                    return Some(n);
                 }
                 at = self.comp_parent(comp, n);
             }
@@ -6624,7 +6690,7 @@ impl Session {
         };
         let cut = || -> Option<bool> {
             let into = frame_of(parent);
-            if let Some(f) = kept_in() {
+            if let Some((f, ..)) = frame_of(from) {
                 return Some(into.is_none_or(|(i, ..)| i != f));
             }
             let (frame, width, height) = into?;
@@ -8746,6 +8812,24 @@ impl Session {
         Ok((cmds, vec![id, new_id], "Cut the path"))
     }
 
+    /// What stands in the way of joining two paths, or closing one.
+    fn join_checks(&self, a: NodeId, b: NodeId) -> Result<(), EngineError> {
+        self.none_locked(&[a, b], "joined")?;
+        for id in [a, b] {
+            if self.open_path_parts(id)?.2 {
+                return Err(EngineError::BadCommand(
+                    "that path is closed already".into(),
+                ));
+            }
+        }
+        if self.doc.parent_of(a) != self.doc.parent_of(b) {
+            return Err(EngineError::BadCommand(
+                "the two paths have to be in the same group".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Join two open paths into one, at the two ends nearest each other:
     /// ends on the same spot become one anchor, ends apart are bridged by
     /// a straight segment. The first path's look is kept and the second
@@ -8753,7 +8837,7 @@ impl Session {
     /// one where they meet. One step in the history; the answer is the
     /// joined path's layer.
     pub fn join_paths(&mut self, a: NodeId, b: NodeId) -> Result<NodeId, EngineError> {
-        self.none_locked(&[a, b], "joined")?;
+        self.join_checks(a, b)?;
         // Within half a pixel of the page, two ends are the same place: in
         // the path's own units, the ends of one drawn twenty times its size
         // met from ten pixels apart, and an anchor went.
@@ -8765,12 +8849,7 @@ impl Session {
         } else {
             0.5
         };
-        let (pa, mut ha, closed_a, smooth, wa) = self.open_path_parts(a)?;
-        if closed_a {
-            return Err(EngineError::BadCommand(
-                "that path is closed already".into(),
-            ));
-        }
+        let (pa, mut ha, _, smooth, wa) = self.open_path_parts(a)?;
         let path = |points: Vec<[f32; 2]>, handles: Vec<[f32; 4]>, closed: bool| {
             chitrakar_doc::VectorShape::Path {
                 points,
@@ -8799,7 +8878,7 @@ impl Session {
             self.replace_path(a, path(pts, hs, true), ws, "Close the path")?;
             return Ok(a);
         }
-        let (pb, mut hb, closed_b, smooth_b, wb) = self.open_path_parts(b)?;
+        let (pb, mut hb, _, smooth_b, wb) = self.open_path_parts(b)?;
         // Each part's curves as the handles they are, so the joined path
         // draws both as they were: it kept the first's smoothing alone,
         // and a brush stroke joined to a pen line came out faceted, or
@@ -8821,16 +8900,6 @@ impl Session {
                 subpaths: Vec::new(),
             }
         };
-        if closed_b {
-            return Err(EngineError::BadCommand(
-                "that path is closed already".into(),
-            ));
-        }
-        if self.doc.parent_of(a) != self.doc.parent_of(b) {
-            return Err(EngineError::BadCommand(
-                "the two paths have to be in the same group".into(),
-            ));
-        }
         // The second path said in the first's own space.
         let (ta, tb) = (self.doc.node(a)?.transform, self.doc.node(b)?.transform);
         let back = chitrakar_render::invert(ta).ok_or_else(|| {
@@ -19374,8 +19443,31 @@ impl Session {
     /// more: no soft proof over it and no screen profile after it. Only
     /// then is a frame drawn elsewhere from the document alone the frame
     /// this would present.
+    ///
+    /// Nor with one layer shown on its own, or the page as it was before,
+    /// which the document does not say; nor with a filter that reads its
+    /// neighbours on a page that runs past the window, which is drawn here
+    /// with what it reads out there, and there without.
     pub fn frame_is_plain_srgb(&self) -> bool {
-        !self.soft_proof && self.display_cms.is_none()
+        if self.soft_proof
+            || self.display_cms.is_some()
+            || self.showing != chitrakar_render::Showing::Everything
+        {
+            return false;
+        }
+        let (w, h) = self.present_size();
+        let page = [
+            0.0,
+            0.0,
+            self.doc.meta.width as f32,
+            self.doc.meta.height as f32,
+        ];
+        let whole = matches!(
+            chitrakar_render::transformed_box(self.view_transform(), page),
+            Bounds::Rect(x0, y0, x1, y1)
+                if x0 >= 0.0 && y0 >= 0.0 && x1 <= w as f32 && y1 <= h as f32
+        );
+        whole || chitrakar_render::filter_reach(&self.doc) == 0
     }
 
     pub fn set_proofing(&mut self, proof: bool, gamut_warn: bool) -> Result<(), EngineError> {
@@ -34726,6 +34818,131 @@ mod tests {
             assert!(s.document().children_of(a).unwrap().contains(&cover));
             assert!(s.comp_showing("kept"));
         }
+    }
+
+    /// A layer dragged into a group that came from another frame goes back
+    /// to its own frame with the comp, and not to the group's.
+    #[test]
+    fn a_comp_keeps_a_layer_out_of_the_frame_its_new_group_goes_back_to() {
+        let mut s = Session::new(500, 200, ColorMode::Rgb);
+        let a = s.add_artboard("A", 0.0, 0.0, 200.0, 200.0, None).unwrap();
+        let b = s.add_artboard("B", 300.0, 0.0, 200.0, 200.0, None).unwrap();
+        let logo = add_rect(&mut s, "logo", 60.0, 60.0);
+        s.reparent(logo, a, 0).unwrap();
+        let title = add_rect(&mut s, "title", 60.0, 60.0);
+        s.reparent(title, b, 0).unwrap();
+        s.apply(Command::SetTransform {
+            id: title,
+            transform: Transform::translation(60.0, 110.0),
+        })
+        .unwrap();
+        let group = s.group_nodes(&[logo], "g").unwrap();
+        s.keep_comp("kept").unwrap();
+        let page = |s: &Session| chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        let was = page(&s);
+        s.reparent(group, b, 1).unwrap();
+        s.reparent(title, group, 1).unwrap();
+        s.apply_comp("kept").unwrap();
+        assert_eq!(s.document().parent_of(title), Some(b));
+        assert_eq!(s.document().parent_of(group), Some(a));
+        assert!(page(&s) == was);
+    }
+
+    /// What is about to be refused is told before anything is asked of it,
+    /// and what will be done is not.
+    #[test]
+    fn a_merge_a_combine_and_a_join_say_when_they_take_nothing() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 40.0, 40.0);
+        let b = add_rect(&mut s, "b", 40.0, 40.0);
+        let c = add_rect(&mut s, "c", 40.0, 40.0);
+        let photo = s.place_rendered(8, 8, vec![200; 256], "photo").unwrap();
+        let g = s.group_nodes(&[c], "g").unwrap();
+        assert!(!s.takes_none("merge", &[a, b]) && !s.takes_none("combine", &[a, b]));
+        assert!(!s.takes_none("merge", &[a, photo]) && s.takes_none("combine", &[a, photo]));
+        assert!(s.takes_none("merge", &[a, c]) && s.takes_none("combine", &[a, c]));
+        assert!(s.takes_none("join", &[a, b]), "closed shapes have no ends");
+        assert!(s.takes_none("merge", &[photo]), "pixels already");
+        assert!(!s.takes_none("merge", &[g]));
+        let mark = s.history_mark();
+        assert_eq!(s.merge_layers(&[photo]).unwrap(), photo);
+        assert_eq!(s.history_mark(), mark);
+    }
+
+    /// A shape clipped to another it is united with adds what shows of it,
+    /// as one masked to it does.
+    #[test]
+    fn a_combine_leaves_out_what_a_clip_hides() {
+        for (op, ink) in [
+            ("union", 10_000.0),
+            ("exclude", 8_000.0),
+            ("intersect", 2_000.0),
+        ] {
+            let mut s = Session::new(300, 200, ColorMode::Rgb);
+            let a = add_rect(&mut s, "badge", 100.0, 100.0);
+            let b = add_rect(&mut s, "banner", 150.0, 40.0);
+            for (id, x, y) in [(a, 50.0, 50.0), (b, 100.0, 80.0)] {
+                s.apply(Command::SetTransform {
+                    id,
+                    transform: Transform::translation(x, y),
+                })
+                .unwrap();
+            }
+            s.apply(Command::SetClipped {
+                id: b,
+                clipped: true,
+            })
+            .unwrap();
+            s.boolean_nodes(&[a, b], op).unwrap();
+            assert!((covered(&s) - ink).abs() < 20.0, "{op}: {}", covered(&s));
+        }
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        let a = add_rect(&mut s, "badge", 50.0, 50.0);
+        let b = add_rect(&mut s, "banner", 50.0, 50.0);
+        s.apply(Command::SetTransform {
+            id: b,
+            transform: Transform::translation(200.0, 0.0),
+        })
+        .unwrap();
+        s.apply(Command::SetClipped {
+            id: b,
+            clipped: true,
+        })
+        .unwrap();
+        let no = s.boolean_nodes(&[a, b], "union").unwrap_err().to_string();
+        assert!(no.contains("clipped"), "{no}");
+    }
+
+    /// A frame can be drawn elsewhere from the document alone only where it
+    /// is all the page there is: not with one layer shown on its own or the
+    /// work put away, nor with a blur at a window's edge.
+    #[test]
+    fn a_frame_from_the_document_alone_is_the_one_shown() {
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 60.0, 60.0);
+        s.set_viewport(1.0, 0.0, 0.0, 100, 100);
+        assert!(s.frame_is_plain_srgb());
+        s.set_untouched(true);
+        assert!(!s.frame_is_plain_srgb());
+        s.set_untouched(false);
+        s.set_solo(Some(a));
+        assert!(!s.frame_is_plain_srgb());
+        s.set_solo(None);
+        s.set_viewport(2.0, 0.0, 0.0, 100, 100);
+        assert!(s.frame_is_plain_srgb(), "nothing reads past the window");
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::filter(
+                "blur",
+                chitrakar_doc::Filter::GaussianBlur { sigma: 4.0 },
+            )),
+        })
+        .unwrap();
+        assert!(!s.frame_is_plain_srgb(), "a blur reads past the window");
+        s.set_viewport(1.0, 0.0, 0.0, 100, 100);
+        assert!(s.frame_is_plain_srgb());
     }
 
     /// An ellipse's outline is moved as far at its shoulders as at its ends;

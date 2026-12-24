@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-fifth: the desktop shell took every question as a
+     yes, and Quit asked none; a frame on the graphics card kept to the one the
+     page would draw; an X-Trans DNG's colours; an outline round thin lines in
+     a group; several layers dragged by what is in a group among them; and
+     1.234,5 typed where the comma is the decimal.
      The hundred-and-thirty-fourth: a drop that Simplify made vanish, curves
      kept by a combine of enlarged shapes, and spaces lost from an SVG's words.
      The hundred-and-thirty-third: photographs keeping their edges under a blur
@@ -13644,6 +13649,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-fifth audit (December 2026).** Its check of
+  round 134: a group of a blurred layer and anything thin — a picture of
+  lines, a bar squashed to one, one a mask leaves — keeps the outline round
+  the thin of it (`share_within`, by its size on the page); a label's second
+  line, a span with a place of its own, lends no space to the first, which
+  centred stood half of one aside, and a link in a text keeps the space it
+  begins with (`spaces_before_spans`); Delete with two layers picked is about
+  both and not an anchor of one; a layer dragged into a group that came from
+  another frame goes back to its own with a comp (`comp_layer_moved`). Limits:
+  High pass, Sharpen and Emboss in a frame turned askew are not merged as the
+  page has them along its edges; an ellipse offset is hundreds of straight
+  anchors until simplified; a tangle of hundreds of anchors enlarged many
+  times is refused by a combine, or takes the Knife seconds.
+  Its editing pass, arranging and transforming: layers picked together are
+  dragged, copied, taken out with Shift and right-clicked by anything in any
+  group or frame among them, not only the first picked's (`pickedAround`); a
+  marquee leads with the topmost layer, as Select all does; Reset corners
+  squares every picture picked and says when one is locked; a shape clipped to
+  another it is combined with adds what shows of it. Limits: a number typed
+  into a locked layer's X, W, R or Sk is dropped with no word; a moved
+  corner's pin can sit on a handle of the picture's box.
+  Its files pass, the shell and raws: in the shell the dialog plugin's
+  `confirm` answers later, so every question was a yes and a closed window
+  lost its work, and a Mac's web view has no `prompt`: questions are the app's
+  own window there (`app/src/ask.ts`), Quit closes the window and so asks, a
+  save reaches the disk on Android, whose bridge sends bytes as a list of
+  numbers, "Open with" works on a phone, and an "&" in a menu row is one. The
+  card's frame is not used with a layer shown alone, the work put away, or a
+  filter reading past the window's edge, and a bordered shape clipped to a
+  see-through one is drawn there once. An X-Trans DNG is read from its active
+  area's corner. Limits: a DNG packed in 10, 12 or 14 bits whose rows end
+  inside a byte develops as noise, and one of two-by-two black levels under
+  an odd active area a little off; a save into a folder that cannot be
+  written to fails though the file could be; the card's mirror keeps every
+  picture it was given; Open pressed twice opens two panels; quitting a Mac's
+  app from the Dock, or logging out, still ends it unasked.
+  Its interface pass, the menus: 1.234,5 and 1.234.567 are read as they are
+  meant where the comma is the decimal (`NumberField.tsx`); a paste after a
+  reload says nothing of another tab; Space evenly says when too few can be
+  moved apart, which it called locked; a merge, a combine and a join about to
+  be refused ask nothing of live copies first (`takes_none`). Limits: the
+  Offset, Simplify and Blend questions read 1.500 as one and a half whatever
+  the language; a flip of an adjustment alone is a step that changes nothing.
   **A hundred-and-thirty-fourth audit (December 2026).** Its check of
   round 133: a comp takes a layer back from a group since let go of, deleted
   or gone to another frame, into the nearest of what held it that stands

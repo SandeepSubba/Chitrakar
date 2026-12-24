@@ -3922,8 +3922,9 @@ fn gathered(
         // a mask: the mask is the layer's, taken once over the two, as the
         // reference renderer takes it (`a_shapes_mask_and_blend_are_taken_
         // once`). Folded into each paint, the stroke over the fill was
-        // masked twice where they overlap.
-        || (node.mask.is_some()
+        // masked twice where they overlap. And under a layer it is held to,
+        // where that is see-through.
+        || ((node.mask.is_some() || held_to.is_some())
             && matches!(
                 &node.kind,
                 NodeKind::Vector { fill, gradient, stroke: Some(_), .. }
@@ -22858,6 +22859,60 @@ mod tests {
                 "{blend:?}: in the shadow {g:?} against {r:?}"
             );
         }
+    }
+
+    /// A shape with a border, held to a layer that is see-through: its fill
+    /// and its border are one shape to what holds it, and not two laid one
+    /// over the other through it.
+    #[test]
+    fn a_bordered_shape_held_to_a_see_through_layer_is_held_once() {
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let rect = VectorShape::Rect {
+            width: 24.0,
+            height: 24.0,
+            radius: 0.0,
+        };
+        let mut doc = Document::new(48, 48, ColorMode::Rgb);
+        let base = add(
+            &mut doc,
+            filled("base", rect.clone(), RED),
+            Transform::translation(8.0, 8.0),
+        );
+        doc.apply(Command::SetOpacity {
+            id: base,
+            opacity: 0.4,
+        })
+        .unwrap();
+        let mut over = filled("over", rect, BLUE);
+        if let NodeKind::Vector { stroke, .. } = &mut over.kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: WHITE,
+                width: 8.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: Default::default(),
+                join: Default::default(),
+                align: None,
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+            });
+        }
+        let over = add(&mut doc, over, Transform::translation(12.0, 12.0));
+        doc.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        let mine = gpu.render(&doc).unwrap();
+        let reference = chitrakar_render::render(&doc).unwrap();
+        let (in_mean, in_worst, over, spot) = interiors(&mine, &reference);
+        assert!(
+            over == 0 && in_worst < 0.02,
+            "interiors {in_mean:.5} (worst {in_worst:.3} at {spot:?})"
+        );
     }
 
     /// A layer held to the one under it and casting a shadow, past the

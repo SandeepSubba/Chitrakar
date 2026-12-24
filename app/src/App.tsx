@@ -1,3 +1,4 @@
+import { ask, askFor, confirmed, isGranted } from "./ask";
 import { cloneElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Icon, IconName } from "./icons";
@@ -1077,6 +1078,24 @@ const THIS_TAB = Math.random().toString(36).slice(2);
 /** Whether this tab has copied layers this visit: only then has it a
  * copy that another tab's could have made stale. */
 let copiedHere = false;
+// Gone with the page, as the copy is: left behind, a paste after a reload
+// said the layers were in another tab, and there was no other.
+window.addEventListener("pagehide", () => {
+  try {
+    if (localStorage.getItem(COPIED_KEY) === THIS_TAB) localStorage.removeItem(COPIED_KEY);
+  } catch {
+    /* storage refused: there is no mark */
+  }
+});
+window.addEventListener("pageshow", (e) => {
+  // Kept whole by the browser and come back to, copy and all.
+  if (!e.persisted || !copiedHere) return;
+  try {
+    if (localStorage.getItem(COPIED_KEY) === null) localStorage.setItem(COPIED_KEY, THIS_TAB);
+  } catch {
+    /* as above */
+  }
+});
 /** Which of its reasons the eraser has said, this visit: each once.
  * One flag for all of them said nothing of a locked layer to someone
  * already told to pick one. */
@@ -5187,18 +5206,19 @@ export function App() {
    * how strongly. */
   /** The comp a press just showed, for a double-click to take back. */
   const compShownBy = useRef<{ name: string; at: number } | null>(null);
-  const keepComp = () => {
+  const keepComp = (typed?: unknown) => {
     if (!session) return;
     // A name no comp has: the count alone named the next one after a
     // comp forgotten, and accepting it wrote over that comp.
     const taken = new Set(comps.map((c) => c.name));
     let n = comps.length + 1;
     while (taken.has(`Comp ${n}`)) n++;
-    const name = window.prompt("Keep the page as it is now as:", `Comp ${n}`);
+    // (A press hands over its event; a name typed in the shell, itself.)
+    const name = typeof typed === "string" ? typed : askFor("Keep the page as it is now as:", `Comp ${n}`, keepComp);
     if (name === null) return;
     // A name already kept is asked about rather than written over without
     // a word, as Rename refuses it.
-    if (taken.has(name.trim()) && !window.confirm(`A comp called “${name.trim()}” is kept already. Keep the page as it is now in its place?`)) return;
+    if (taken.has(name.trim()) && !confirmed(`A comp called “${name.trim()}” is kept already. Keep the page as it is now in its place?`, () => keepComp(name))) return;
     try {
       session.keep_comp(name);
       refresh(session);
@@ -5225,9 +5245,9 @@ export function App() {
       alert(`Comp: ${said(err)}`);
     }
   };
-  const renameComp = (name: string) => {
+  const renameComp = (name: string, typed?: string) => {
     if (!session) return;
-    const to = window.prompt("Call the comp:", name);
+    const to = typed ?? askFor("Call the comp:", name, (said) => renameComp(name, said));
     if (to === null || to === name) return;
     try {
       session.rename_comp(name, to);
@@ -5237,17 +5257,17 @@ export function App() {
     }
   };
 
-  const keepSelection = () => {
+  const keepSelection = (typed?: unknown) => {
     if (!session) return;
     // A name of its own by default, as a comp and a style have: an empty
     // answer was an error from the engine.
     const taken = new Set(kept);
     let n = kept.length + 1;
     while (taken.has(`Region ${n}`)) n++;
-    const answer = window.prompt("Keep what is picked out as:", `Region ${n}`);
+    const answer = typeof typed === "string" ? typed : askFor("Keep what is picked out as:", `Region ${n}`, keepSelection);
     if (answer === null) return;
     const name = answer.trim() || `Region ${n}`;
-    if (taken.has(name) && !window.confirm(`A region called “${name}” is kept already. Keep what is picked out now in its place?`)) return;
+    if (taken.has(name) && !confirmed(`A region called “${name}” is kept already. Keep what is picked out now in its place?`, () => keepSelection(name))) return;
     try {
       session.keep_selection(name);
       refresh(session);
@@ -5668,7 +5688,9 @@ export function App() {
         taken.region === session.selection_json() &&
         taken.mask === JSON.stringify(selectedMask)
       ) &&
-      !window.confirm(`${selectedLayer?.name ?? "The layer"} already wears a mask. Replace it with the selection?`)
+      !confirmed(`${selectedLayer?.name ?? "The layer"} already wears a mask. Replace it with the selection?`, () =>
+        maskFromSelection(hide, deleting),
+      )
     )
       return;
     try {
@@ -7057,18 +7079,21 @@ export function App() {
     return [(t.d * dx - t.c * dy) / det, (t.a * dy - t.b * dx) / det];
   };
 
-  /** Is `id` inside the currently selected group? The layers list is
-   * depth-first, so a group's subtree is the run of rows after it with a
-   * greater depth. */
-  const inSelectedGroup = (id: NodeId) => {
-    if (selected === null || id === selected) return false;
-    const at = layers.findIndex((l) => l.id === selected);
-    if (at < 0 || !HOLDS_CHILDREN.has(layers[at].kind)) return false;
-    for (let i = at + 1; i < layers.length; i++) {
-      if (layers[i].depth <= layers[at].depth) break;
-      if (layers[i].id === id) return true;
+  /** The picked group or frame `id` is inside, the outermost of them, or
+   * `null`. Any that is picked, not only the first: two frames picked and
+   * dragged by the second's card had the card pulled out of its frame, and
+   * the picking let go of. */
+  const pickedAround = (id: NodeId): NodeId | null => {
+    let found: NodeId | null = null;
+    let up = layerAt(id)?.parent as NodeId | undefined;
+    // The root is its own parent, so bound the walk by the tree's depth.
+    for (let hops = 0; up !== undefined && hops <= layers.length; hops++) {
+      if (pickedSet.has(up)) found = up;
+      const next = layerAt(up)?.parent as NodeId | undefined;
+      if (next === up) break;
+      up = next;
     }
-    return false;
+    return found;
   };
 
   /** Whether `id` travels with `target` — it is the node itself, one of its
@@ -7543,8 +7568,8 @@ export function App() {
     if (session) {
       const [x, y] = docPoint({ clientX, clientY });
       const hit = session.hit_test(x, y);
-      if (hit !== undefined && !selectionSet.includes(hit)) {
-        setSelected(inSelectedGroup(hit) ? selected : hit);
+      if (hit !== undefined && !selectionSet.includes(hit) && pickedAround(hit) === null) {
+        setSelected(hit);
         setMultiSel([]);
       }
     }
@@ -9541,7 +9566,7 @@ export function App() {
       // ever reports leaves, so without this a group could be selected in
       // the panel and still not be draggable — you would grab whichever
       // child happened to be under the cursor.
-      let target = inSelectedGroup(hit) ? selected! : hit;
+      let target = pickedAround(hit) ?? hit;
       // Shift adds what was clicked to the selection and takes it out
       // again — the same thing shift does to a band dragged over the
       // canvas, and what every editor does with it. It is shift rather
@@ -10546,9 +10571,10 @@ export function App() {
           ...band.add,
           ...caught.filter((id) => !band.add.includes(id)),
         ];
-        // The topmost of them leads, so the panel and the properties
-        // follow the layer a second click would grab.
-        setSelected(picked.length > 0 ? picked[picked.length - 1] : null);
+        // The topmost of them leads (as the rows are listed), as Select
+        // all has it, so the panel and the properties follow the layer a
+        // second click would grab — or the one that led already, added to.
+        setSelected(picked[0] ?? null);
         setMultiSel(picked.length > 1 ? picked : []);
       }
       return;
@@ -10954,7 +10980,20 @@ export function App() {
   /** The picked picture's corners back on its rectangle. */
   const squareCorners = () => {
     if (!session || selected === null || !selCorners?.moved) return;
-    run(JSON.parse(session.corners_command(selected, new Float32Array(0))));
+    // Every picture picked, in one step: the first alone was squared, and
+    // the row went grey with the others as they were.
+    const cmds: Command[] = [];
+    let refused: unknown = null;
+    for (const id of selectionSet) {
+      if (layerAt(id)?.kind !== "raster") continue;
+      try {
+        cmds.push(JSON.parse(session.corners_command(id, new Float32Array(0))));
+      } catch (err) {
+        refused ??= err;
+      }
+    }
+    if (cmds.length > 0) run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
+    else if (refused !== null) alert(`Reset corners: ${said(refused)}`);
   };
 
   // Resize handles: drag scales the node, anchored at the opposite corner.
@@ -12850,7 +12889,16 @@ export function App() {
     // away, as in every drawing program — not the whole shape round it.
     // (Not one a row was named for, or the panel's own Delete layer.)
     const anchor = pickedAnchorRef.current;
-    if (!wholeLayer && only === undefined && tool === "Node" && session && anchor && anchor.id === selected) {
+    // Nor with another layer picked beside it: those are what is picked.
+    if (
+      !wholeLayer &&
+      only === undefined &&
+      tool === "Node" &&
+      session &&
+      anchor &&
+      anchor.id === selected &&
+      selectionSet.length < 2
+    ) {
       pickedAnchorRef.current = null;
       try {
         session.remove_anchor(anchor.id, anchor.idx);
@@ -12872,8 +12920,9 @@ export function App() {
     const followed = session.copies_left_empty(new Float64Array(ids));
     if (
       followed > 0 &&
-      !window.confirm(
+      !confirmed(
         `${followed === 1 ? "A live copy follows" : `${followed} live copies follow`} what is being deleted, and will show nothing. Delete it anyway?`,
+        () => deleteSelected(only, wholeLayer),
       )
     )
       return;
@@ -13163,7 +13212,7 @@ export function App() {
           // same, and the menu only *claims* a chord where it works
           // (`browserKeeps`).
           case "new":
-            if (mayDiscard()) setNewDocOpen(true);
+            newDocumentAsked();
             return;
           case "open":
             openDocument();
@@ -13358,8 +13407,14 @@ export function App() {
     const least = mode.startsWith("distribute") ? 2 : 1;
     if (!session) return;
     if (movableSelection.length < least) {
-      // Picked, but locked: said, where the press did nothing at all.
-      if (selectionSet.length >= least) alert("Align: the layers picked are locked, and a locked layer stays where it is.");
+      // Picked, but locked: said, where the press did nothing at all. Or
+      // too few with a box of their own, which is another thing.
+      if (selectionSet.length >= least)
+        alert(
+          selectionSet.some(heldByLock)
+            ? "Align: the layers picked are locked, and a locked layer stays where it is."
+            : "Align: spacing evenly takes two layers or more that can be moved apart — an adjustment has no edges, and what is in a picked group moves with the group.",
+        );
       return;
     }
     // What they line up with: each other, the page, or the key — the
@@ -13492,7 +13547,7 @@ export function App() {
   /** Whether to go on with something that takes `ids` away when live
    * copies follow them: they would show nothing, and only Delete and Cut
    * asked — ungrouping a component emptied every copy of it unsaid. */
-  const copiesAllow = (ids: NodeId[], doing: string, onlyThese = false): boolean => {
+  const copiesAllow = (ids: NodeId[], doing: string, again: () => void, onlyThese = false): boolean => {
     if (!session) return false;
     // Ungrouping takes away the group alone: what is in it stays, and so
     // do copies of it. Everything else takes what is inside too.
@@ -13501,8 +13556,9 @@ export function App() {
       : session.copies_left_empty(new Float64Array(ids));
     return (
       followed === 0 ||
-      window.confirm(
+      confirmed(
         `${followed === 1 ? "A live copy follows" : `${followed} live copies follow`} what ${doing} takes away, and will show nothing. Go on?`,
+        again,
       )
     );
   };
@@ -13513,7 +13569,9 @@ export function App() {
 
   const combineSelection = (op: string) => {
     if (!session || selectionSet.length < 2) return;
-    if (!copiesAllow(showingOf(selectionSet), "combining")) return;
+    // Nothing is asked about what is refused anyway.
+    const refused = session.takes_none("combine", new Float64Array(selectionSet));
+    if (!refused && !copiesAllow(showingOf(selectionSet), "combining", () => combineSelection(op))) return;
     try {
       const id = session.boolean_nodes(new Float64Array(selectionSet), op);
       setSelected(id);
@@ -13553,7 +13611,8 @@ export function App() {
     const [a, b] = [selectionSet[0], selectionSet[1] ?? selectionSet[0]];
     // The second path is taken into the first and goes: a live copy of it
     // would show nothing, and is asked about as Delete asks.
-    if (a !== b && !copiesAllow([b], "joining the paths", true)) return;
+    const refused = a !== b && session.takes_none("join", new Float64Array([a, b]));
+    if (a !== b && !refused && !copiesAllow([b], "joining the paths", joinPaths, true)) return;
     try {
       const id = session.join_paths(a, b);
       // And a join can turn a path round: the anchor picked is let go.
@@ -13627,7 +13686,7 @@ export function App() {
 
   /** The shapes between the two picked ones, as many as asked, in a
    * group between them; the group is picked after it. */
-  const blendSelection = () => {
+  const blendSelection = (given?: unknown) => {
     if (!session) return;
     if (selectionSet.length !== 2) {
       alert("Blend: pick exactly two shapes");
@@ -13642,7 +13701,8 @@ export function App() {
       alert("Blend: only shapes can be blended — a picture or a block of text cannot.");
       return;
     }
-    const answer = window.prompt("How many shapes between the two? (1 to 100)", "5");
+    const answer =
+      typeof given === "string" ? given : askFor("How many shapes between the two? (1 to 100)", "5", blendSelection);
     if (answer === null) return;
     const typed = typedNumber(answer);
     const steps = typed === null ? NaN : Math.round(typed);
@@ -13674,7 +13734,7 @@ export function App() {
     // Asked only of what has a stroke to make one of: a frame was asked
     // about its copies, and then refused.
     const lined = selectedKind && typeof selectedKind === "object" && "Vector" in selectedKind && selectedKind.Vector.stroke;
-    if (lined && !copiesAllow([selected], "making a shape of the stroke")) return;
+    if (lined && !copiesAllow([selected], "making a shape of the stroke", outlineStroke)) return;
     try {
       const id = session.outline_stroke(selected);
       setSelected(id);
@@ -13689,7 +13749,7 @@ export function App() {
    * a negative distance), put just above it — a sticker's border, a
    * keyline round a logo. Asked for in page pixels; the copy is picked
    * after it. */
-  const offsetPath = () => {
+  const offsetPath = (typed?: unknown) => {
     if (!session || selected === null) return;
     // Refused before the question, not after an answer it cannot use.
     if (!(typeof selectedKind === "object" && selectedKind !== null && "Vector" in selectedKind)) {
@@ -13700,10 +13760,10 @@ export function App() {
       alert("Offset path: a straight line has no outline to move — Stroke to shape makes its border a shape that has one.");
       return;
     }
-    const answer = window.prompt(
-      "Move the outline out by how many pixels? (A negative number moves it in.)",
-      "8",
-    );
+    const answer =
+      typeof typed === "string"
+        ? typed
+        : askFor("Move the outline out by how many pixels? (A negative number moves it in.)", "8", offsetPath);
     if (answer === null) return;
     const by = typedNumber(answer);
     if (by === 0) {
@@ -13761,7 +13821,7 @@ export function App() {
   /** Say the picked path in as few anchors as stay within a distance
    * of it — the step after outlining, offsetting or combining, which
    * leave hundreds of short steps nobody can reshape by hand. */
-  const simplifyPath = () => {
+  const simplifyPath = (typed?: unknown) => {
     if (!session || selected === null) return;
     if (!(typeof selectedKind === "object" && selectedKind !== null && "Vector" in selectedKind && "Path" in selectedKind.Vector.shape)) {
       alert("Simplify path: only a path has anchors to spare.");
@@ -13771,10 +13831,10 @@ export function App() {
       alert("Simplify path: a straight line has no anchors to spare.");
       return;
     }
-    const answer = window.prompt(
-      "How far may the simpler outline stray from this one, in pixels?",
-      "0.5",
-    );
+    const answer =
+      typeof typed === "string"
+        ? typed
+        : askFor("How far may the simpler outline stray from this one, in pixels?", "0.5", simplifyPath);
     if (answer === null) return;
     const tolerance = typedNumber(answer);
     if (tolerance === null || tolerance <= 0) {
@@ -13797,7 +13857,7 @@ export function App() {
    * reshaped. The group is picked after it. */
   const textToShapes = () => {
     if (!session || selected === null) return;
-    if (layerAt(selected)?.kind === "text" && !copiesAllow([selected], "turning the text into shapes")) return;
+    if (layerAt(selected)?.kind === "text" && !copiesAllow([selected], "turning the text into shapes", textToShapes)) return;
     try {
       const id = session.text_to_outlines(selected);
       setSelected(id);
@@ -13813,7 +13873,8 @@ export function App() {
    * be painted on. The picture is picked after it. */
   const mergeLayers = () => {
     if (!session || selectionSet.length === 0) return;
-    if (!copiesAllow(showingOf(selectionSet), "merging")) return;
+    const refused = session.takes_none("merge", new Float64Array(selectionSet));
+    if (!refused && !copiesAllow(showingOf(selectionSet), "merging", mergeLayers)) return;
     try {
       const before = session.history_mark();
       const id = session.merge_layers(new Float64Array(selectionSet));
@@ -14018,7 +14079,7 @@ export function App() {
     // The chord pressed over a layer that is not a group asks nothing:
     // an alert box saying so was a window to dismiss for a no-op.
     if (groups.length === 0) return;
-    if (!copiesAllow(groups, "ungrouping", true)) return;
+    if (!copiesAllow(groups, "ungrouping", ungroupSelection, true)) return;
     // What was in them stays picked, as Group leaves the group picked:
     // with nothing picked, the Duplicate or Delete that came next did
     // nothing. Layers picked beside the groups stay picked too.
@@ -15453,7 +15514,7 @@ export function App() {
     // one over it without a word, and the dodging was gone.
     if (
       selectedMask !== null &&
-      !window.confirm(`${selectedLayer.name} already wears a mask. Replace it with the new one?`)
+      !confirmed(`${selectedLayer.name} already wears a mask. Replace it with the new one?`, () => addMask(kind))
     )
       return;
     // A mask is written in the layer's parent space, so inscribe it in the
@@ -15553,7 +15614,7 @@ export function App() {
       alert(`${below.name} ${below.locked ? "is locked" : "is in a locked group"}, so its mask is left as it is.`);
       return;
     }
-    if (below.has_mask && !window.confirm(`${below.name} already wears a mask. Replace it with the shape?`)) return;
+    if (below.has_mask && !confirmed(`${below.name} already wears a mask. Replace it with the shape?`, maskWithSelectedShape)) return;
     // Named for what it did: "Multiple edits" said nothing.
     const masked: Command = {
       Batch: [
@@ -16389,7 +16450,7 @@ export function App() {
       if (/not found|no such file|cannot find|os error 2\b|os error 3\b/i.test(String(err))) forget(path);
       return false;
     }
-    if (!still()) return null;
+    if (!(await still())) return null;
     if (importKind(path, bytes.subarray(0, 1024)) !== "document") {
       openForeign(new File([bytes as BlobPart], baseName(path), { type: imageType(path) ?? "" }));
       return false;
@@ -16435,7 +16496,7 @@ export function App() {
   /** Open, the way the platform opens: the system's panel in the shell,
    * the browser's file input otherwise. */
   const openDocument = async () => {
-    if (!mayDiscard()) return;
+    if (!mayDiscard(() => void openDocument())) return;
     if (!isTauri()) {
       pick(openInputRef);
       return;
@@ -16465,20 +16526,28 @@ export function App() {
    * kept in the browser is a net for a crash, not for this: starting
    * another document overwrites it a breath later, so this is the only
    * moment at which anything can be said. */
-  const mayDiscard = () => {
+  const leavesBehind = "This document has changes that have not been saved. Opening another leaves them behind.";
+  const mayDiscard = (again: () => void): boolean => {
     // A path half drawn is put down first, whatever asks: from the bar's
     // buttons it was gone with nothing in the history to bring it back.
+    // (Once: asked again to be told yes, it was put down before.)
+    if (!isGranted(leavesBehind) && tool === "Pen" && penPoints.length >= 2) finishPath(false);
+    return !unsavedNow() || confirmed(leavesBehind, again);
+  };
+  /** The same, from what can wait for the answer. */
+  const mayDiscardAsked = (): boolean | Promise<boolean> => {
     if (tool === "Pen" && penPoints.length >= 2) finishPath(false);
-    return (
-      !unsavedNow() ||
-      window.confirm(
-        "This document has changes that have not been saved. Opening another leaves them behind.",
-      )
-    );
+    return !unsavedNow() || ask(leavesBehind);
+  };
+  const newDocumentAsked = () => {
+    if (mayDiscard(newDocumentAsked)) setNewDocOpen(true);
+  };
+  const openRecent = (path: string) => {
+    if (mayDiscard(() => openRecent(path))) void openPath(path);
   };
 
-  const mayDiscardNow = useRef(mayDiscard);
-  mayDiscardNow.current = mayDiscard;
+  const mayDiscardNow = useRef(mayDiscardAsked);
+  mayDiscardNow.current = mayDiscardAsked;
   /** To be asked once a file that is to take the page's place has been
    * read: whether it still may. What was on the page was asked about at
    * the press, and a big file, a slow disk or a cloud's folder leaves
@@ -16514,10 +16583,10 @@ export function App() {
     const opened = whenStarted(file.name).then((ok) => (ok ? openFileNow.current(file, still) : undefined));
     if (waits) starting.current = Promise.all([starting.current, opened]);
   };
-  const openFileRead = (file: File, still: () => boolean): Promise<void> =>
+  const openFileRead = (file: File, still: () => boolean | Promise<boolean>): Promise<void> =>
     file.arrayBuffer().then(async (buf) => {
       const bytes = new Uint8Array(buf);
-      if (!still()) return;
+      if (!(await still())) return;
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
         await saidOpening(file.name, bytes.length, () => openDocumentBytes(bytes, file.name));
       } else {
@@ -17498,7 +17567,7 @@ export function App() {
       return;
     }
     // Kept, and still offered.
-    if (!still()) {
+    if (!(await still())) {
       restoring.current = null;
       return;
     }
@@ -17717,7 +17786,7 @@ export function App() {
       if (at >= 0) {
         // Opening by dropping is still opening: what has not been saved
         // is asked about the same as by any other way in.
-        if (!mayDiscard()) return;
+        if (!(await mayDiscardAsked())) return;
       }
       const still = stillAsAsked();
       // A document that would not open has said so and is let go of; the
@@ -17735,7 +17804,7 @@ export function App() {
           alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
         }
         // What was drawn while it was read is asked about, as Open asks.
-        if (bytes !== null && !still()) return;
+        if (bytes !== null && !(await still())) return;
         const all = bytes;
         opened = all !== null && (await saidOpening(doc.name, all.length, () => openDocumentBytes(all, doc.name)));
         if (!opened) {
@@ -17897,7 +17966,7 @@ export function App() {
       if (rest.length === 0) return;
     }
     if (kinds.includes("document")) {
-      if (!mayDiscard()) return;
+      if (!(await mayDiscardAsked())) return;
       // Each document in turn until one opens: one that would not has
       // said so, and the next is not then told "one at a time".
       let at = "";
@@ -18100,12 +18169,10 @@ export function App() {
       // a window closed from its title bar never fires it — so without
       // this, the close box threw work away without a word.
       keep(
-        await getCurrentWindow().onCloseRequested((e) => {
+        await getCurrentWindow().onCloseRequested(async (e) => {
           if (
             unsavedRef.current &&
-            !window.confirm(
-              "This document has changes that have not been saved. Closing the window leaves them behind.",
-            )
+            !(await ask("This document has changes that have not been saved. Closing the window leaves them behind."))
           ) {
             e.preventDefault();
           }
@@ -18499,7 +18566,7 @@ export function App() {
           "newDoc",
           "New document…",
           () => {
-            if (mayDiscard()) setNewDocOpen(true);
+            newDocumentAsked();
           },
           isTauri() || !browserKeeps(chords.of["new"]) ? hint("new") : undefined,
         ),
@@ -18529,7 +18596,7 @@ export function App() {
                       "open",
                       twin ? `${name} — ${folderName(path)}` : name,
                       () => {
-                        if (mayDiscard()) openPath(path);
+                        openRecent(path);
                       },
                     );
                   }),
@@ -18648,7 +18715,7 @@ export function App() {
         // Mac's shell also has Settings on the application's own menu.
         item("tools", "brush", "Toolbar…", () => openPrefs("tools")),
         item("shortcuts", "text", "Keyboard shortcuts…", () => openPrefs("keys")),
-        item("prefs", "units", "Preferences…", () => openPrefs("general"), hint("preferences")),
+        item("prefs", "units", "Preferences…", () => setPrefsOpen(true), hint("preferences")),
       ],
     },
     {
@@ -19191,7 +19258,7 @@ export function App() {
             onClick={async () => {
               // In place of what is on the page, so what is there and
               // not saved is asked about first, as New and Open ask.
-              if (!mayDiscard()) return;
+              if (!(await mayDiscardAsked())) return;
               // What is asked for after it, before the engine is there,
               // waits for the draft to be on the page.
               let restored: () => void = () => {};
@@ -19374,7 +19441,7 @@ export function App() {
           <button
             className="chrome-button icon-only"
             onClick={() => {
-              if (mayDiscard()) setNewDocOpen(true);
+              newDocumentAsked();
             }}
             title="New document…"
             aria-label="New document"
@@ -25012,7 +25079,7 @@ function RawDevelopDialog({
         // With settings changed it asks first: a key pressed to put a
         // menu away threw a whole development out, its history with it.
         if (pickingRef.current) setPicking(false);
-        else if (!changedRef.current || window.confirm("Leave without placing it? The settings changed here will be lost.")) onCancel();
+        else if (!changedRef.current || confirmed("Leave without placing it? The settings changed here will be lost.", onCancel)) onCancel();
       }
       if (e.key === "\\" && !isTextEntry(e.target)) setBefore(true);
     };
@@ -25297,15 +25364,15 @@ function RawDevelopDialog({
                 className="preset setup add"
                 aria-label="Keep these settings"
                 title="Keep these settings by name, to give another photograph in one press"
-                onClick={() => {
+                onClick={function keepSettings(typed?: unknown) {
                   const taken = new Set(presets.map((p) => p.name));
                   let suggestion = "Preset 1";
                   for (let n = 2; taken.has(suggestion); n++) suggestion = `Preset ${n}`;
-                  const name = window.prompt("Keep these settings as:", suggestion)?.trim();
+                  const name = (typeof typed === "string" ? typed : askFor("Keep these settings as:", suggestion, keepSettings))?.trim();
                   if (!name) return;
                   // A name kept again is the new settings under it, once
                   // asked: the comps and regions ask the same.
-                  if (taken.has(name) && !window.confirm(`Settings called “${name}” are kept already. Keep these in their place?`)) return;
+                  if (taken.has(name) && !confirmed(`Settings called “${name}” are kept already. Keep these in their place?`, () => keepSettings(name))) return;
                   if (!taken.has(name) && presets.length >= KEPT_MOST) {
                     alert(macWords(`${KEPT_MOST} settings are kept, as many as are kept: forget one (alt-click or a long press) to keep these.`));
                     return;
@@ -26095,7 +26162,7 @@ function TraceDialog({
         setFailed(null);
       } catch (err) {
         setPreview(null);
-        setFailed(String(err));
+        setFailed(said(err));
       }
     }, 120);
     return () => {

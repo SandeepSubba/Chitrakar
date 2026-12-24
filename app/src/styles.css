@@ -667,6 +667,31 @@ body {
   background: var(--scrim);
 }
 
+/* A question of the app's own (`ask.ts`), over whatever window asked it. */
+.ask-scrim {
+  z-index: 80;
+}
+.modal.ask {
+  max-width: 26rem;
+}
+.modal.ask p {
+  margin: 0 0 0.6rem;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+.modal.ask input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 0.6rem;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.5rem;
+  font: inherit;
+  font-size: 0.85rem;
+}
+
 .modal {
   /* Never wider or taller than the window it is in. A dialog is centred
      on the scrim, so one taller than the screen hangs off *both* ends and

@@ -21571,6 +21571,18 @@ assert(
     else shellErrors.push(`dialog: ${d.message()}`);
     await (shellAnswer === "accept" ? d.accept() : d.dismiss());
   });
+  // The shell's own questions are windows of the app's: `confirm` there
+  // answers later, with a promise, and is stood in for so below. A
+  // question that went to it would be taken as a yes.
+  const answering = async (p, answer, errors) => {
+    await p.exposeFunction("__answerQuestion", (message, typed) => answer(message, typed));
+    await p.exposeFunction("__said", (message) => void errors.push(`message: ${message}`));
+  };
+  await answering(shell, (message, typed) => {
+    shellAsked = message;
+    return shellAnswer === "accept" ? (typed === null ? "" : shellTyped) : null;
+  }, shellErrors);
+  let shellTyped = "";
   // Seeded with files already on its disk and files the system has
   // asked it to open — a document double-clicked to start the app.
   const standInShell = (seed) => {
@@ -21594,6 +21606,25 @@ assert(
     // page — so whose frame is on the canvas can be told at a glance.
     const gpu = { adapter: null, answer: "paint", pictures: new Map(), synced: 0, frames: 0 };
     window.__shell = { fs, answers, calls, emit, opened, gpu, title: "", closed: false };
+    // What the shell's dialog plugin puts in every page.
+    window.alert = (message) => void window.__TAURI_INTERNALS__.invoke("plugin:dialog|message", { message }).catch(() => {});
+    window.confirm = async (message) => {
+      await window.__TAURI_INTERNALS__.invoke("plugin:dialog|confirm", { message });
+      return true;
+    };
+    window.prompt = () => null;
+    // The app's own question, answered as the test says it is.
+    new MutationObserver((changes) => {
+      for (const node of changes.flatMap((c) => [...c.addedNodes])) {
+        const box = node instanceof Element ? node.querySelector(".modal.ask") : null;
+        if (!box) continue;
+        const field = box.querySelector("input");
+        void window.__answerQuestion(box.querySelector("p").textContent, field?.value ?? null).then((said) => {
+          if (said !== null && field) field.value = said;
+          [...box.querySelectorAll("button")].find((b) => b.textContent === (said === null ? "Cancel" : "OK")).click();
+        });
+      }
+    }).observe(document, { childList: true, subtree: true });
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
       unregisterListener: (event, id) => {
         const at = listeners.findIndex((l) => l.event === event && l.id === id);
@@ -21629,6 +21660,10 @@ assert(
             return null;
           case "plugin:window|set_title":
             window.__shell.title = args.value;
+            return null;
+          case "plugin:dialog|message":
+          case "plugin:dialog|confirm":
+            void window.__said(args.message);
             return null;
           case "plugin:window|destroy":
             window.__shell.closed = true;
@@ -21954,6 +21989,24 @@ assert(
   );
   shellAnswer = "accept";
   assert(await closeWindow(), "and a yes closes it");
+  // A name is typed the same way: there is no `prompt` in a Mac's shell.
+  shellTyped = "Corner";
+  await shell.keyboard.press("Escape");
+  await shell.keyboard.press("m");
+  const corner = await shell.locator("#engine-page").boundingBox();
+  await shell.mouse.move(corner.x + 5, corner.y + 5);
+  await shell.mouse.down();
+  await shell.mouse.move(corner.x + 80, corner.y + 60, { steps: 4 });
+  await shell.mouse.up();
+  await shell.waitForTimeout(200);
+  await shell.click('button[aria-label="Keep what is picked"]');
+  await shell.waitForTimeout(300);
+  assert(
+    shellAsked.startsWith("Keep what is picked out as") && (await shell.locator('[aria-label="Kept region Corner"]').count()) === 1,
+    `a name is asked for and taken in the shell (${shellAsked})`,
+  );
+  await shell.keyboard.press("Control+z");
+  await shell.keyboard.press("Control+d");
   await shell.keyboard.press("Control+s");
   await shell.waitForTimeout(400);
   assert(
@@ -22096,6 +22149,10 @@ assert(
   const launched = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   const launchedErrors = [];
   launched.on("pageerror", (e) => launchedErrors.push(String(e)));
+  await answering(launched, (message) => {
+    launchedErrors.push(`question: ${message}`);
+    return "";
+  }, launchedErrors);
   launched.on("dialog", async (d) => {
     launchedErrors.push(`dialog: ${d.message()}`);
     await d.accept();
@@ -22234,6 +22291,10 @@ assert(
   const slow = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   const slowAsked = [];
   let slowAnswer = true;
+  await answering(slow, (message) => {
+    slowAsked.push(message);
+    return slowAnswer ? "" : null;
+  }, slowAsked);
   slow.on("dialog", async (d) => {
     slowAsked.push(d.message());
     await (slowAnswer ? d.accept() : d.dismiss());
@@ -27749,6 +27810,186 @@ assert(
   await p.keyboard.press("Escape");
   await p.waitForTimeout(150);
   assert((await names()).join() === before.join(), `a window opened lets go of the row in hand (${before} to ${await names()})`);
+  await ctx.close();
+}
+
+// 9ey. The hundred-and-thirty-fifth audit. Several layers picked are dragged,
+// copied and asked about by anything inside a group among them; a marquee and
+// Select all lead with the same layer; Delete with two picked is about both and
+// not an anchor of one; what is refused is not asked about first; a paste after
+// a reload says nothing of another tab; and 1.234,5 is that many where the
+// comma is the decimal.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, locale: "de-DE" });
+  const p = await ctx.newPage();
+  const told = [];
+  p.on("dialog", async (d) => {
+    told.push(`${d.type()}: ${d.message()}`);
+    await d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  let g = await p.locator("#engine-page").boundingBox();
+  const draw = async (x, y) => {
+    await p.keyboard.press("r");
+    await p.mouse.move(g.x + x, g.y + y);
+    await p.mouse.down();
+    await p.mouse.move(g.x + x + 70, g.y + y + 70, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(120);
+  };
+  const row = (name) => p.locator(".layer-list li", { has: p.locator(`.layer-name:text-is("${name}")`) });
+  const rename = async (name) => {
+    await p.locator(".layer-list li").first().locator(".layer-name").dblclick();
+    await p.keyboard.press("Control+a");
+    await p.keyboard.type(name);
+    await p.keyboard.press("Enter");
+    await p.waitForTimeout(80);
+  };
+  const row2 = async (menu, sub, label) => {
+    await p.click(`.menu-label:text-is("${menu}")`);
+    if (sub) await p.locator(`.menu-pop .menu-item.has-sub`, { has: p.locator(`.menu-item-label:text-is("${sub}")`) }).first().hover();
+    await p.waitForTimeout(150);
+    await p.locator(".menu-pop .menu-item", { has: p.locator(`.menu-item-label:text-is("${label}")`) }).last().click();
+    await p.waitForTimeout(200);
+  };
+  for (const [x, name] of [[40, "one"], [140, "two"], [300, "three"]]) {
+    await draw(x, 60);
+    await rename(name);
+  }
+  await row("one").click();
+  await row("two").click({ modifiers: [MOD] });
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(150);
+  await p.keyboard.press("Escape");
+  const names = () => p.locator(".layer-list li .layer-name").allTextContents();
+  const xOf = async (name) => {
+    await row(name).click();
+    await p.waitForTimeout(80);
+    return Number((await p.locator('input[aria-label="X position"]').inputValue()).replace(",", "."));
+  };
+  const list = await names();
+  assert(list.length === 4, `three shapes, two of them in a group (${list})`);
+  const group = list.find((n) => !["one", "two", "three"].includes(n));
+  const alone = "three";
+  const was = [await xOf(alone), await xOf(group)];
+  const dragBy = async (dx, mods = []) => {
+    for (const m of mods) await p.keyboard.down(m);
+    await p.mouse.move(g.x + 60, g.y + 90);
+    await p.mouse.down();
+    await p.mouse.move(g.x + 60 + dx / 2, g.y + 90, { steps: 3 });
+    await p.mouse.move(g.x + 60 + dx, g.y + 90, { steps: 3 });
+    await p.mouse.up();
+    for (const m of mods) await p.keyboard.up(m);
+    await p.waitForTimeout(200);
+  };
+  await row(alone).click();
+  await row(group).click({ modifiers: [MOD] });
+  await p.keyboard.press("v");
+  await dragBy(41);
+  const now = [await xOf(alone), await xOf(group)];
+  assert(
+    now[0] - was[0] > 20 && Math.abs(now[0] - was[0] - (now[1] - was[1])) < 0.1,
+    `dragged by a shape in the group picked second, both go (${was} to ${now})`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  // The canvas's menu there is about all that is picked.
+  await row(alone).click();
+  await row(group).click({ modifiers: [MOD] });
+  await p.mouse.click(g.x + 60, g.y + 90, { button: "right" });
+  await p.waitForTimeout(150);
+  await p.keyboard.press("Escape");
+  assert(
+    (await p.locator(".layer-list li.selected, .layer-list li.multi").count()) === 2,
+    "a right-click in the group keeps both picked",
+  );
+  // Shift takes the group out by what is in it.
+  await p.keyboard.down("Shift");
+  await p.mouse.click(g.x + 60, g.y + 90);
+  await p.keyboard.up("Shift");
+  await p.waitForTimeout(120);
+  assert((await p.locator(".layer-list li.selected, .layer-list li.multi").count()) === 1, "and Shift there takes the group out");
+
+  // Who leads, by a marquee and by Select all.
+  const leads = () => p.locator("text=/layer picked first/").first().textContent();
+  await p.keyboard.press("Escape");
+  await p.mouse.move(g.x + 5, g.y + 5);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 420, g.y + 300, { steps: 5 });
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  const byBand = await leads();
+  await p.keyboard.press("Control+a");
+  await p.waitForTimeout(150);
+  assert(byBand === (await leads()), `a marquee leads with the layer Select all does (${byBand})`);
+
+  // Spacing a group and what is in it: too few to space, and none locked.
+  await row(group).click();
+  await row("one").click({ modifiers: [MOD] });
+  await row("two").click({ modifiers: [MOD] });
+  told.length = 0;
+  await row2("Layer", "Align", "Space evenly across");
+  assert(
+    told.length === 1 && told[0].includes("two layers or more") && !told[0].includes("locked"),
+    `spacing what moves as one says so (${told})`,
+  );
+
+  // A live copy follows one that is about to be refused: only the refusal.
+  await row("one").click();
+  await row2("Edit", null, "Duplicate linked");
+  await row("one").first().click();
+  await row(alone).click({ modifiers: [MOD] });
+  told.length = 0;
+  await row2("Layer", null, "Merge layers");
+  assert(told.length === 1 && told[0].includes("share a parent"), `a merge refused asks nothing first (${told})`);
+
+  // An anchor pressed, then another layer picked beside it: Delete is both's.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("p");
+  for (const [dx, dy] of [[0, 0], [100, 0], [100, 100], [0, 0]]) {
+    await p.mouse.click(g.x + 60 + dx, g.y + 330 + dy);
+    await p.waitForTimeout(60);
+  }
+  await p.keyboard.press("Escape");
+  await p.locator(".layer-list li", { hasText: "Path" }).first().click();
+  await p.keyboard.press("a");
+  await p.waitForTimeout(100);
+  const a = await p.locator(".anchor").first().boundingBox();
+  await p.mouse.click(a.x + a.width / 2, a.y + a.height / 2);
+  const all = (await names()).length;
+  await row(alone).click({ modifiers: [MOD] });
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(200);
+  assert((await names()).length === all - 2, `Delete with two picked takes both (${all} to ${(await names()).length})`);
+
+  // Typed with both marks.
+  await row2("Page", null, "Canvas size…");
+  const wide = p.locator('input[aria-label="Canvas width"]');
+  await wide.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("1.234,5");
+  await p.keyboard.press("Tab");
+  assert((await wide.inputValue()) === "1234.5", `1.234,5 is typed as it is meant (${await wide.inputValue()})`);
+  await wide.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("1.234.567");
+  assert((await wide.inputValue()) === "1234567", `and so is 1.234.567 (${await wide.inputValue()})`);
+  await p.keyboard.press("Escape");
+
+  // Copied, and the page loaded again.
+  await row("one").first().click();
+  await p.keyboard.press("Control+c");
+  await p.waitForTimeout(150);
+  await p.reload();
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  told.length = 0;
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(1200);
+  assert(!told.some((t) => t.includes("another tab")), `a paste after a reload says nothing of another tab (${told})`);
   await ctx.close();
 }
 

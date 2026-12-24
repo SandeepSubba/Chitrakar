@@ -66,14 +66,25 @@ if (typeof document !== "undefined") {
           if (!marks.point) unpoint();
           marks = { commas: marks.commas + 1, point: true };
           plain = "";
+        } else if (one === "," && marks.commas === 0 && marks.point) {
+          // "1.234,5", where the comma is the decimal: the point was the
+          // thousands mark. Left in, the box took the first and dropped
+          // the second, and a page 1234.5 wide was made one pixel wide.
+          unpoint();
+          marks = { commas: 1, point: false };
+          plain = ".";
         } else if (one === ",") {
           marks = { commas: marks.commas + 1, point: marks.point };
           plain = ".";
-        } else if (one === "." && marks.commas > 0 && !marks.point && !commaDecimal) {
+        } else if (one === "." && marks.commas > 0 && !marks.point) {
           // "1,920.5": a point after a comma makes the comma thousands.
           unpoint();
           marks = { commas: 0, point: true };
           plain = ".";
+        } else if (one === "." && commaDecimal && marks.point && marks.commas === 0) {
+          // A second point: the first was a thousands mark, and so is this.
+          unpoint();
+          plain = "";
         } else {
           if (one === ".") marks.point = true;
           plain = one;
