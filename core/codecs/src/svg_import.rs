@@ -1825,19 +1825,15 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
                 changes.push((a.range_value(), escaped(&said)));
             }
         }
-        if node.is_text()
-            && node
-                .parent_element()
-                .is_some_and(|p| p.tag_name().name() == "style")
-        {
-            // Only text written as it reads: CDATA's marks, or an entity in
-            // it, are in the file and not in what it says.
-            let css = node.text().unwrap_or("");
-            let range = node.range();
-            let at = text[range.clone()]
-                .find(css)
-                .map(|k| range.start + k..range.start + k + css.len());
-            if let (Some(at), Some(said)) = (at, filters_in_css(css, &held)) {
+        // A style sheet as it is written, line endings, CDATA's marks and
+        // entities and all: looked for as it reads, a sheet saved on Windows
+        // was not found in the file, and nothing in it was put right.
+        if node.tag_name().name() == "style" {
+            let at = node.range();
+            if let Some(said) = text
+                .get(at.clone())
+                .and_then(|css| filters_in_css(css, &held))
+            {
                 changes.push((at, said));
             }
         }
@@ -1873,6 +1869,8 @@ fn filter_as_held(value: &str, held: &std::collections::HashSet<&str>) -> Option
             .trim_matches(['"', '\''])
             .trim();
         match name.strip_prefix('#') {
+            // Spelt with an entity, in a sheet read as it is written.
+            _ if name.contains('&') => out.push_str(&rest[at..at + end + 1]),
             Some(id) if held.contains(id) => {
                 out.push_str("url(#");
                 out.push_str(id);
@@ -9536,6 +9534,13 @@ mod tests {
         ] {
             assert!(two.contains(has), "{has}: {two}");
         }
+        // A sheet saved on Windows, in two pieces, with an entity in it.
+        let windows = said(&format!(
+            "{}{worn}<style>\r\n<![CDATA[.a{{filter:url(#x)}}\r\n]]><![CDATA[.b{{\r\nfilter:url(#y)}}]]></style><style>\r\n.g &gt; .c{{filter:url(#z)}}\r\n</style>",
+            shadow("f1")
+        ))
+        .unwrap();
+        assert_eq!(windows.matches("filter:none").count(), 3, "{windows}");
         // And one worn by a name in quotes is a shadow.
         let quoted = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48">{}<rect width="20" height="20" style='filter:url("#f1")'/></svg>"##,

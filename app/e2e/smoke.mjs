@@ -27344,6 +27344,209 @@ assert(
   await ctx.close();
 }
 
+// 9et. The hundred-and-thirty-second audit. A layer clipped to the one under
+// it stays so when both are dragged off a frame; Hide selection makes a mask
+// of a paint layer; and a crop's frame takes the ratio chosen after it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const drag = async (from, to) => {
+    await p.mouse.move(g.x + from[0], g.y + from[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + to[0], g.y + to[1], { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const seen = (x, y) =>
+    p.evaluate(
+      ([x, y]) => {
+        const el = document.getElementById("engine-canvas");
+        const r = el.getBoundingClientRect();
+        const k = el.width / r.width;
+        return [...el.getContext("2d").getImageData(Math.round((x - r.x) * k), Math.round((y - r.y) * k), 1, 1).data];
+      },
+      [g.x + x, g.y + y],
+    );
+  await p.click('button[aria-label="Frame"]');
+  await drag([20, 20], [260, 260]);
+  await p.keyboard.press("r");
+  await drag([40, 40], [120, 120]);
+  await p.keyboard.press("r");
+  await drag([80, 80], [200, 200]);
+  await p.click('button[aria-label="Clip to layer below"]');
+  await p.waitForTimeout(250);
+  assert((await seen(170, 170)).slice(0, 3).every((v) => v > 250), "the upper square is clipped to the lower");
+  await p.keyboard.press("v");
+  await p.locator(".panel ul li .layer-name", { hasText: "Rect 3" }).first().click();
+  await p.locator(".panel ul li .layer-name", { hasText: "Rect 2" }).first().click({ modifiers: ["Shift"] });
+  await p.waitForTimeout(150);
+  await drag([50, 50], [450, 90]);
+  const [inside, spill] = [await seen(500, 140), await seen(570, 210)];
+  assert(inside[3] > 200 && spill[3] === 0, `dragged off the frame together it still is (${inside} / ${spill})`);
+
+  await p.click('button[aria-label="Crop"]');
+  await drag([100, 300], [500, 400]);
+  const frame = () =>
+    p.evaluate(() => {
+      const r = document.querySelector(".crop-frame")?.getBoundingClientRect();
+      return r ? [r.width, r.height] : null;
+    });
+  await p.selectOption('select[aria-label="Crop ratio"]', "1:1");
+  await p.waitForTimeout(200);
+  const f = await frame();
+  assert(f && Math.abs(f[0] - f[1]) < 2 && f[1] > 90, `the frame drawn takes the ratio chosen (${f})`);
+  await p.keyboard.press("Escape");
+
+  await p.click('button[aria-label="Paint"]');
+  await drag([60, 350], [300, 350]);
+  await p.keyboard.press("m");
+  await drag([150, 320], [220, 380]);
+  await p.click('.menu-label:text-is("Layer")');
+  await p.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: "Mask" }).first().hover();
+  await p.locator('.menu-pop.sub[aria-label="Mask"] .menu-item', { hasText: "Hide selection" }).first().click();
+  await p.waitForTimeout(250);
+  const id = await p.locator(".panel ul li.selected").count();
+  assert((await seen(185, 350))[3] === 0 && id === 1, "Hide selection hides the paint there");
+  await p.click('.menu-label:text-is("Layer")');
+  await p.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: "Mask" }).first().hover();
+  await p.locator('.menu-pop.sub[aria-label="Mask"] .menu-item', { hasText: "Delete mask" }).first().click();
+  await p.waitForTimeout(250);
+  assert((await seen(185, 350))[3] > 200, "by a mask, and deleted it is back");
+  await ctx.close();
+}
+
+// 9eu. The hundred-and-thirty-second audit, its interface half. Ctrl+Enter on
+// the row the panel shows hands the panel to the next picked; a box whose
+// least is a fraction steps in whole steps; and a kept style's name reads on its own fill.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  for (const x of [30, 150]) {
+    await p.keyboard.press("r");
+    await p.mouse.move(g.x + x, g.y + 40);
+    await p.mouse.down();
+    await p.mouse.move(g.x + x + 90, g.y + 120, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  }
+  const rows = p.locator(".layer-list li");
+  const picked = () =>
+    rows.evaluateAll((all) => all.map((r) => (r.classList.contains("selected") ? "primary" : r.classList.contains("multi") ? "with" : "")));
+  await rows.nth(0).click();
+  await rows.nth(1).click({ modifiers: ["Control"] });
+  assert((await picked()).join() === "primary,with", `two rows picked (${await picked()})`);
+  await rows.nth(0).focus();
+  await p.keyboard.press("Control+Enter");
+  await p.waitForTimeout(100);
+  assert((await picked()).join() === ",primary", `Ctrl+Enter lets the first go, as Ctrl+click does (${await picked()})`);
+
+  await p.keyboard.press("Control+Comma");
+  const step = p.locator('[aria-label="Arrow key moves"]');
+  await step.waitFor();
+  await step.focus();
+  await p.keyboard.press("ArrowUp");
+  assert((await step.inputValue()) === "1.5", `one arrow's step on from 1 is 1.5 (${await step.inputValue()})`);
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("ArrowDown");
+  assert((await step.inputValue()) === "0.5", `and two back is a half (${await step.inputValue()})`);
+  await step.fill("0.1");
+  await p.keyboard.press("Tab");
+  assert((await step.inputValue()) === "0.1", "what may be typed is still as small as it was");
+  await step.fill("1");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+
+  // A style kept off a layer filled black, then one filled white.
+  const inks = [];
+  for (const [n, hex] of [["Style 1", "#000000"], ["Style 2", "#ffffff"]]) {
+    await p.locator('.layer-props input[aria-label="Fill color"]').fill(hex);
+    await p.waitForTimeout(150);
+    await p.click('button[aria-label="Keep as a style"]');
+    await p.waitForTimeout(200);
+    inks.push(await p.locator(`.style-chip[aria-label="Style ${n}"]`).evaluate((c) => getComputedStyle(c).color));
+  }
+  const light = inks.map((c) => Number(/\d+/.exec(c)[0]));
+  assert(light[0] > 200 && light[1] < 60, `a style's name is light on black and dark on white (${inks})`);
+  await ctx.close();
+}
+
+// 9ev. A document another is opened over is let go of: left to the browser,
+// the sixth large file of a visit found the engine's memory full of the five
+// before it. And one a file that cannot be read was opened over comes back
+// whole.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  await ctx.addInitScript(() => {
+    window.__memories = [];
+    const seen = (r) => {
+      const m = (r.instance ?? r).exports?.memory;
+      if (m) window.__memories.push(m);
+      return r;
+    };
+    for (const k of ["instantiate", "instantiateStreaming"]) {
+      const own = WebAssembly[k].bind(WebAssembly);
+      WebAssembly[k] = (...a) => own(...a).then(seen);
+    }
+  });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => {
+    said.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const picture = Buffer.from(
+    await p.evaluate(async () => {
+      const c = new OffscreenCanvas(2400, 1800);
+      const x = c.getContext("2d");
+      for (let i = 0; i < 24; i++) {
+        x.fillStyle = `hsl(${i * 15} 80% 50%)`;
+        x.fillRect(i * 100, 0, 100, 1800);
+      }
+      return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+    }),
+  );
+  await p.setInputFiles('input[accept^="image/*,"]', { name: "bands.png", mimeType: "image/png", buffer: picture });
+  await p.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 1);
+  const down = p.waitForEvent("download");
+  await p.keyboard.press("Control+s");
+  const file = readFileSync(await (await down).path());
+  const mem = () => p.evaluate(() => Math.max(...window.__memories.map((m) => m.buffer.byteLength)) / 1048576);
+  const open = async (name, buffer) => {
+    await p.locator('input[accept^=".chitra,"]').setInputFiles({ name, mimeType: "", buffer });
+    await p.waitForTimeout(350);
+  };
+  for (let i = 0; i < 3; i++) await open(`bands ${i}.chitra`, file);
+  const early = await mem();
+  for (let i = 3; i < 13; i++) await open(`bands ${i}.chitra`, file);
+  const late = await mem();
+  assert(early > 0 && late - early < 80, `ten more opens of a 16 MB picture take no more room (${early} to ${late} MB)`);
+  // Opened over by a file that is not a picture: it comes back, picture
+  // and all, and stays once the wait to let go is past.
+  await open("broken.png", Buffer.from("not a picture at all"));
+  await p.waitForTimeout(3600);
+  assert(
+    said.some((m) => /broken/.test(m)) && (await p.locator(".layer-list li .layer-name").allTextContents()).join().includes("bands"),
+    `the document a broken file was opened over is back (${said})`,
+  );
+  const px = await p.evaluate(() => {
+    const c = document.getElementById("engine-canvas");
+    return [...c.getContext("2d").getImageData(c.width >> 1, c.height >> 1, 1, 1).data];
+  });
+  assert(Math.max(...px.slice(0, 3)) - Math.min(...px.slice(0, 3)) > 100, `with its picture (${px})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

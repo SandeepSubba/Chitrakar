@@ -2776,6 +2776,7 @@ impl Session {
                                 opacity,
                                 transform: kept.transform.compose(back.compose(*placed)),
                                 home: kept.home,
+                                rank: kept.rank,
                             },
                         );
                     }
@@ -2875,6 +2876,7 @@ impl Session {
                         opacity,
                         transform: Transform::default(),
                         home: None,
+                        rank: out.layers[at].rank,
                     });
                 }
                 out
@@ -3370,8 +3372,10 @@ impl Session {
             .hypot(space.b)
             .max(space.c.hypot(space.d))
             .clamp(0.05, 16.0);
-        // The reach is in page pixels; the box is in the layers' space.
-        let spread = (chitrakar_render::filter_reach(&scratch) as f32)
+        // The reach is in page pixels; the box is in the layers' space. And
+        // of what is merged, not of all the page holds: with a twirl under
+        // it, a small rectangle came out a picture three times the page.
+        let spread = (chitrakar_render::reach_inside(&scratch, gathered) as f32)
             .min(self.doc.meta.width.max(self.doc.meta.height) as f32)
             / k;
         let (x0, y0, x1, y1) = (x0 - spread, y0 - spread, x1 + spread, y1 + spread);
@@ -6635,6 +6639,11 @@ impl Session {
             if let Ok(node) = self.doc.node(n) {
                 let kept = comp.layers.iter().find(|k| k.id == n);
                 chain.push(kept.map_or(node.transform, |k| k.transform));
+                // What has since gone elsewhere is shown where it was.
+                if let Some(home) = kept.and_then(|k| k.home).filter(|h| self.goes_home(n, *h)) {
+                    cur = Some(home);
+                    continue;
+                }
             }
             cur = self.doc.parent_of(n);
         }
@@ -11407,23 +11416,6 @@ impl Session {
                 self.doc.node(id)?.name
             )));
         }
-        // Off a paint layer it is rubbed out, as the eraser held to the
-        // region does it: hidden by a mask, the brush laid nothing there
-        // again, and nothing said why.
-        if hide && matches!(self.doc.node(id)?.kind, NodeKind::Paint { .. }) {
-            if let Some(stroke) = self.rubbed_out(id)? {
-                let index = self.stroke_count(id, false)?;
-                return self.apply_labeled(
-                    Command::AddStroke {
-                        id,
-                        index,
-                        stroke: Box::new(stroke),
-                        on_mask: false,
-                    },
-                    Some("Hide what is picked".into()),
-                );
-            }
-        }
         let how = if hide { Holding::Hide } else { Holding::Show };
         let existing = self.mask_to_add_to(id)?;
         let mask = self.selection_mask_of(id, how, picked, existing)?;
@@ -11438,6 +11430,30 @@ impl Session {
                 "Mask from selection".into()
             }),
         )
+    }
+
+    /// Take what of a layer is inside the region picked out off it, as
+    /// Delete does: hidden by its mask (`mask_from_selection`), and off a
+    /// paint layer rubbed out, as the eraser held to the region does it.
+    /// Hidden there, the brush laid nothing in the hole again, and nothing
+    /// said why.
+    pub fn delete_in_region(&mut self, id: NodeId) -> Result<(), EngineError> {
+        self.unlocked(id)?;
+        if matches!(self.doc.node(id)?.kind, NodeKind::Paint { .. }) && self.region_meets(id)? {
+            if let Some(stroke) = self.rubbed_out(id)? {
+                let index = self.stroke_count(id, false)?;
+                return self.apply_labeled(
+                    Command::AddStroke {
+                        id,
+                        index,
+                        stroke: Box::new(stroke),
+                        on_mask: false,
+                    },
+                    Some("Hide what is picked".into()),
+                );
+            }
+        }
+        self.mask_from_selection(id, true)
     }
 
     /// An eraser's dab over all the paint of a layer, held to the region
@@ -14214,6 +14230,13 @@ impl Session {
             return Err(EngineError::BadCommand("a comp needs a name".into()));
         }
         let root = self.doc.root();
+        // Where each lies among its fellows.
+        let ranks: std::collections::HashMap<NodeId, u32> = self
+            .doc
+            .nodes()
+            .filter_map(|(id, _)| self.doc.children_of(*id).ok())
+            .flat_map(|kids| kids.iter().zip(0u32..).map(|(kid, at)| (*kid, at)))
+            .collect();
         let mut layers: Vec<chitrakar_doc::CompLayer> = self
             .doc
             .nodes()
@@ -14224,6 +14247,7 @@ impl Session {
                 opacity: n.opacity,
                 transform: n.transform,
                 home: None,
+                rank: ranks.get(id).copied(),
             })
             .collect();
         // In order, so the same page kept twice is the same comp twice.
@@ -14280,6 +14304,12 @@ impl Session {
             Self::painter_order(&self.doc, self.doc.root(), &mut order);
         }
         let mut gone = Vec::new();
+        // Each parent's layers as those going back fill it.
+        let mut filled: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
+        let rank = |id: &NodeId| {
+            let kept = comp.layers.iter().find(|k| k.id == *id)?;
+            kept.rank
+        };
         for id in order.iter().rev() {
             let Some(kept) = comp.layers.iter().find(|k| k.id == *id) else {
                 continue;
@@ -14287,12 +14317,24 @@ impl Session {
             let Some(home) = kept.home.filter(|h| self.goes_home(*id, *h)) else {
                 continue;
             };
-            let (Ok(now), Ok(index)) = (
+            let (Ok(now), Ok(there)) = (
                 chitrakar_render::own_space(&self.doc, home),
-                self.doc.children_of(home).map(|c| c.len()),
+                self.doc.children_of(home),
             ) else {
                 continue;
             };
+            // Over the last of those the comp kept under it, and with no word
+            // of that over everything that is there: put at the top always, a
+            // panel came back over the label it lay under.
+            let inside = filled.entry(home).or_insert_with(|| there.to_vec());
+            let index = match kept.rank {
+                Some(mine) => inside
+                    .iter()
+                    .rposition(|k| rank(k).is_some_and(|r| r < mine))
+                    .map_or(0, |at| at + 1),
+                None => there.len().min(inside.len()),
+            };
+            inside.insert(index, *id);
             let was = chitrakar_render::ancestor_space(&self.doc, *id);
             let carry = chitrakar_render::invert(now).map_or(was, |back| back.compose(was));
             cmds.push(Command::MoveNode {
@@ -15151,6 +15193,11 @@ impl Session {
             // comp came back somewhere else once the group was let go.
             match comp.layers.iter().find(|g| g.id == id) {
                 Some(group) => {
+                    // Kept with the group in a frame it has since left, its
+                    // layers go back there on their own now.
+                    if kept.home.is_none() || kept.home == Some(parent) {
+                        kept.home = group.home;
+                    }
                     kept.transform = group.transform.compose(kept.transform);
                     kept.visible &= group.visible;
                     // And the fade it had there, where the group's is handed
@@ -18482,6 +18529,20 @@ impl Session {
                 }
             })
             .collect();
+        // And what is picked out, and the regions kept by name: a subject
+        // whose picture was damaged stayed in the list, picked nothing,
+        // and the next save dropped it for good.
+        let lost = |m: &chitrakar_doc::Mask| {
+            let mut any = false;
+            m.each_resource(&mut |id| any |= gone(id));
+            any
+        };
+        if doc.selection().is_some_and(lost) {
+            names.push("the picture of the selection".into());
+        }
+        for region in doc.regions().iter().filter(|r| lost(&r.mask)) {
+            names.push(format!("the picture of the kept region “{}”", region.name));
+        }
         names.sort();
         names.dedup();
         names
@@ -19354,21 +19415,8 @@ impl Session {
         // And a face a kept style sets text in, though no text is set in
         // it now: the style travels with the file, and given to text on
         // another machine it fell back to the default face.
-        for style in self.doc.styles() {
-            if let Some(look) = &style.look.text {
-                let mut spec = chitrakar_doc::TextSpec::new(
-                    "",
-                    look.size.max(1.0),
-                    chitrakar_color::AuthoredColor::Srgb {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    },
-                );
-                look.give(&mut spec);
-                names.extend(chitrakar_render::text::faces_used(&spec));
-            }
+        for spec in self.doc.styles().iter().filter_map(style_text) {
+            names.extend(chitrakar_render::text::faces_used(&spec));
         }
         names.sort();
         names.dedup();
@@ -19448,6 +19496,30 @@ impl Session {
                     )
                 })
         };
+        // Nor may a family's bold or italic text be drawn in a cut the
+        // file does not carry and this process happens to hold: made from
+        // "Brand" alone, its bold thickened, it was redrawn in the real
+        // "Brand Bold" of a file opened earlier — a line of another length
+        // — and saved that way.
+        let recut: std::collections::BTreeSet<String> = {
+            let carried = |name: &str| opened.fonts.iter().any(|(n, _)| n == name);
+            let mut asked = std::collections::HashSet::new();
+            let mut found = std::collections::BTreeSet::new();
+            let styles = opened.doc.styles().iter().filter_map(style_text);
+            let texts = opened.doc.nodes().filter_map(|(_, n)| match &n.kind {
+                NodeKind::Text(spec) => Some(spec.clone()),
+                _ => None,
+            });
+            for spec in texts.chain(styles) {
+                let plain = (spec.font.clone(), spec.bold, spec.italic);
+                if spec.runs.is_empty() && !asked.insert(plain) {
+                    continue;
+                }
+                found.extend(chitrakar_render::text::cut_elsewhere(&spec, &carried));
+            }
+            found.retain(|family| carried(family));
+            found
+        };
         let mut renamed: Vec<(String, String)> = Vec::new();
         for family in &families {
             let faces: Vec<&(String, Vec<u8>)> = opened
@@ -19455,7 +19527,7 @@ impl Session {
                 .iter()
                 .filter(|(name, _)| of_family(name, family))
                 .collect();
-            if !faces.iter().any(|(name, bytes)| differs(name, bytes)) {
+            if !faces.iter().any(|(name, bytes)| differs(name, bytes)) && !recut.contains(family) {
                 continue;
             }
             // A name of its own: not one a face here holds with other
@@ -19465,11 +19537,23 @@ impl Session {
             let taken_by_file = |name: &str| {
                 opened.fonts.iter().any(|(n, _)| n == name) || families.iter().any(|f| f == name)
             };
+            let more_cuts_here = |to: &str| {
+                recut.contains(family)
+                    && held_names.iter().any(|held| {
+                        held != to
+                            && of_family(held, to)
+                            && !faces
+                                .iter()
+                                .any(|(name, _)| held[to.len()..] == name[family.len()..])
+                    })
+            };
             let Some(to) = (2..1000).map(|n| format!("{family} {n}")).find(|to| {
                 faces.iter().all(|(name, bytes)| {
                     let name = format!("{to}{}", &name[family.len()..]);
                     !differs(&name, bytes) && !taken_by_file(&name)
                 }) && !taken_by_file(to)
+                    // Nor one with cuts here the file's does not have.
+                    && !more_cuts_here(to)
                     && !renamed.iter().any(|(_, t)| t == to)
             }) else {
                 continue;
@@ -19546,10 +19630,18 @@ impl Session {
         session.import_notes = renamed
             .iter()
             .map(|(from, to)| {
-                format!(
-                    "its font \"{from}\" is not the one already loaded under that name, \
-                     so it is kept as \"{to}\""
-                )
+                if recut.contains(from) {
+                    format!(
+                        "its font \"{from}\" has fewer cuts than the one already loaded under \
+                         that name, so it is kept as \"{to}\" and its bold and italic text \
+                         stay as they were"
+                    )
+                } else {
+                    format!(
+                        "its font \"{from}\" is not the one already loaded under that name, \
+                         so it is kept as \"{to}\""
+                    )
+                }
             })
             .collect();
         session
@@ -19568,23 +19660,37 @@ impl Session {
             .flat_map(|n| n.split('"').skip(1).step_by(2))
             .collect();
         let mut absent: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let missing = |name: &String| {
+            !name.is_empty()
+                && name != chitrakar_render::text::DEFAULT_FONT
+                && !said.contains(name.as_str())
+                && !has_font(name)
+        };
         for (_, node) in session.doc.nodes() {
             if let NodeKind::Text(spec) = &node.kind {
                 for name in std::iter::once(&spec.font)
                     .chain(spec.runs.iter().filter_map(|r| r.font.as_ref()))
                 {
-                    if !name.is_empty()
-                        && name != chitrakar_render::text::DEFAULT_FONT
-                        && !absent.contains(name)
-                        && !said.contains(name.as_str())
-                        && !has_font(name)
-                    {
+                    if !absent.contains(name) && missing(name) {
                         absent.insert(name.clone());
                     }
                 }
             }
         }
+        // And a kept style's, which text given it later would be set in.
+        let styled: std::collections::BTreeSet<String> = session
+            .doc
+            .styles()
+            .iter()
+            .filter_map(|s| s.look.text.as_ref().map(|t| t.font.clone()))
+            .filter(|name| !absent.contains(name) && missing(name))
+            .collect();
         drop(said);
+        for name in styled {
+            session.import_notes.push(format!(
+                "a kept style sets text in \"{name}\", a face this machine does not have and the file does not carry"
+            ));
+        }
         for name in absent {
             session.import_notes.push(format!(
                 "its text in \"{name}\", a face this machine does not have and the file does not carry, is shown in the bundled face"
@@ -19637,6 +19743,20 @@ impl Session {
         session.note_reach();
         Ok(session)
     }
+}
+
+/// A text block set as a kept style sets text, if it does.
+fn style_text(style: &chitrakar_doc::KeptStyle) -> Option<chitrakar_doc::TextSpec> {
+    let look = style.look.text.as_ref()?;
+    let ink = chitrakar_color::AuthoredColor::Srgb {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let mut spec = chitrakar_doc::TextSpec::new("", look.size.max(1.0), ink);
+    look.give(&mut spec);
+    Some(spec)
 }
 
 fn parse_command(json: &str) -> Result<Command, EngineError> {
@@ -34118,7 +34238,7 @@ mod tests {
             "replace",
         )
         .unwrap();
-        s.mask_from_selection(id, true).unwrap();
+        s.delete_in_region(id).unwrap();
         s.pick_none().unwrap();
         assert!(alpha(&s, 50, 30) < 0.01 && alpha(&s, 30, 30) > 0.99);
         assert!(s.document().node(id).unwrap().mask.is_none());
@@ -34177,6 +34297,127 @@ mod tests {
         s.apply_comp("left").unwrap();
         assert_eq!(stands(&s).0, Some(b));
         assert_eq!(s.document().parent_of(b), Some(root));
+    }
+
+    /// Put back in its frame by a comp, a layer goes under what lay over it;
+    /// and one whose group has gone to another frame and been let go of
+    /// there goes back all the same.
+    #[test]
+    fn a_comp_puts_a_layer_back_under_what_covered_it() {
+        let mut s = Session::new(500, 200, ColorMode::Rgb);
+        let a = s.add_artboard("A", 0.0, 0.0, 200.0, 200.0, None).unwrap();
+        let b = s.add_artboard("B", 300.0, 0.0, 200.0, 200.0, None).unwrap();
+        let mut inside = Vec::new();
+        for name in ["floor", "panel", "label"] {
+            let id = add_rect(&mut s, name, 40.0, 40.0);
+            s.reparent(id, a, inside.len()).unwrap();
+            inside.push(id);
+        }
+        s.keep_comp("left").unwrap();
+        let over_b = |s: &mut Session, id: NodeId| {
+            let index = s.document().children_of(b).unwrap().len();
+            s.reparent(id, b, index).unwrap();
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(20.0, 20.0),
+            })
+            .unwrap();
+        };
+        over_b(&mut s, inside[1]);
+        over_b(&mut s, inside[0]);
+        s.keep_comp("right").unwrap();
+        s.apply_comp("left").unwrap();
+        assert_eq!(s.document().children_of(a).unwrap(), &inside[..]);
+        assert!(s.comp_showing("left"));
+
+        // Grouped, taken over whole, and let go of there.
+        let group = s.group_nodes(&inside[..2], "g").unwrap();
+        s.keep_comp("grouped").unwrap();
+        over_b(&mut s, group);
+        s.keep_comp("over").unwrap();
+        s.ungroup_node(group).unwrap();
+        assert_eq!(s.document().parent_of(inside[0]), Some(b));
+        s.apply_comp("grouped").unwrap();
+        for id in &inside {
+            assert_eq!(s.document().parent_of(*id), Some(a));
+        }
+        s.apply_comp("over").unwrap();
+        assert_eq!(s.document().parent_of(inside[1]), Some(b));
+    }
+
+    /// A merge makes a picture of what is merged and its own reach, whatever
+    /// else on the page reads from far off.
+    #[test]
+    fn a_merge_is_as_large_as_what_it_merges() {
+        let mut s = Session::new(1000, 800, ColorMode::Rgb);
+        let root = s.document().root();
+        let twirl = chitrakar_doc::Node::filter(
+            "t",
+            chitrakar_doc::Filter::Twirl {
+                degrees: 90.0,
+                radius: 1.0,
+                center: [0.5, 0.5],
+            },
+        );
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(twirl),
+        })
+        .unwrap();
+        let ids = [
+            add_rect(&mut s, "a", 100.0, 60.0),
+            add_rect(&mut s, "b", 50.0, 90.0),
+        ];
+        let merged = s.merge_layers(&ids).unwrap();
+        let NodeKind::Raster(r) = &s.document().node(merged).unwrap().kind else {
+            panic!("a picture")
+        };
+        assert_eq!((r.width, r.height), (100, 90));
+    }
+
+    /// A page turned or mirrored takes a pinch, a twirl and a radial blur
+    /// with what they were put on, and back exactly.
+    #[test]
+    fn a_page_turned_or_mirrored_takes_a_filters_centre_with_it() {
+        let mut s = Session::new(600, 400, ColorMode::Rgb);
+        let root = s.document().root();
+        let twirl = chitrakar_doc::Filter::Twirl {
+            degrees: 90.0,
+            radius: 0.6,
+            center: [0.35, 0.3],
+        };
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(chitrakar_doc::Node::filter("t", twirl.clone())),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let filter = |s: &Session| match &s.document().node(id).unwrap().kind {
+            NodeKind::Filter(f) => f.clone(),
+            _ => panic!("a filter"),
+        };
+        for (cmd, want, way) in [
+            (Command::MirrorCanvas { across_x: true }, [0.65, 0.3], -90.0),
+            (Command::TurnCanvas { quarters: 1 }, [0.7, 0.35], 90.0),
+            (Command::TurnCanvas { quarters: 2 }, [0.65, 0.7], 90.0),
+        ] {
+            s.apply(cmd).unwrap();
+            let chitrakar_doc::Filter::Twirl {
+                degrees, center, ..
+            } = filter(&s)
+            else {
+                panic!("a twirl")
+            };
+            assert!((degrees - way).abs() < 1e-3, "{degrees}");
+            assert!(
+                (center[0] - want[0]).abs() < 1e-4 && (center[1] - want[1]).abs() < 1e-4,
+                "{center:?} for {want:?}"
+            );
+            s.undo().unwrap();
+            assert_eq!(filter(&s), twirl, "back to the bit");
+        }
     }
 
     /// A comp keeping a pinned layer at another size, turn or flip keeps its
@@ -49875,6 +50116,103 @@ mod tests {
                 .any(|n| n.contains("\"Pfx Sans\" is not")),
             "{:?}",
             session.import_notes()
+        );
+    }
+
+    /// A file made from "Brand" alone, its bold thickened from the upright,
+    /// opened where a "Brand Bold" is loaded as well: its bold stays as it
+    /// was saved, under a name of its own, rather than drawn in a cut the
+    /// file never had. A file that carries the cut keeps its names.
+    #[test]
+    fn a_files_bold_is_not_drawn_in_a_cut_it_does_not_carry() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        Session::register_font("Lone Brand", SERIF.to_vec()).unwrap();
+        let mut doc = chitrakar_doc::Document::new(400, 80, ColorMode::Rgb);
+        let root = doc.root();
+        let mut bold = text_in("Lone Brand");
+        if let NodeKind::Text(spec) = &mut bold.kind {
+            spec.bold = true;
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(bold),
+        })
+        .unwrap();
+        let one = chitrakar_codecs::save_chitra_with_fonts(&doc, &[("Lone Brand", SERIF)]).unwrap();
+        let both = chitrakar_codecs::save_chitra_with_fonts(
+            &doc,
+            &[("Lone Brand", SERIF), ("Lone Brand Bold", OBLIQUE)],
+        )
+        .unwrap();
+        let before = Session::load(&one).unwrap();
+        assert!(
+            before.import_notes().is_empty(),
+            "{:?}",
+            before.import_notes()
+        );
+        let page = |s: &Session| chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        let was = page(&before);
+        let two = Session::load(&both).unwrap();
+        assert!(two.import_notes().is_empty(), "{:?}", two.import_notes());
+        assert_eq!(two.fonts_used(), ["Lone Brand", "Lone Brand Bold"]);
+        assert_ne!(page(&two), was, "the real cut is another face");
+        for _ in 0..2 {
+            let again = Session::load(&one).unwrap();
+            assert_eq!(page(&again), was, "it opens as it was saved");
+            assert_eq!(again.fonts_used(), ["Lone Brand 2"]);
+            assert!(
+                again.import_notes()[0].contains("fewer cuts"),
+                "{:?}",
+                again.import_notes()
+            );
+        }
+    }
+
+    /// A region kept by name whose picture the file no longer holds is
+    /// said on opening, and so is a style set in a face nobody has.
+    #[test]
+    fn a_kept_region_without_its_picture_and_a_style_without_its_face_are_said() {
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        s.place_rendered(60, 40, [90u8, 120, 40, 255].repeat(2400), "photo")
+            .unwrap();
+        let grey: Vec<u8> = (0..2400u32)
+            .map(|i| if i % 60 > 20 && i % 60 < 40 { 255 } else { 0 })
+            .collect();
+        s.pick_matte(&grey, 60, 40, None, 0.0, "replace").unwrap();
+        s.keep_selection("Subject").unwrap();
+        s.apply(Command::SetSelection { selection: None }).unwrap();
+        assert!(s.missing_pictures().is_empty());
+        let mut held = Vec::new();
+        s.doc.regions()[0]
+            .mask
+            .each_resource(&mut |id| held.push(id.to_string()));
+        for id in held {
+            s.doc.remove_resource(&id);
+        }
+        assert_eq!(
+            s.missing_pictures(),
+            ["the picture of the kept region “Subject”"]
+        );
+
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        s.apply(Command::AddNode {
+            parent: s.doc.root(),
+            index: 0,
+            node: Box::new(text_in("Face Nobody Has")),
+        })
+        .unwrap();
+        let id = s.doc.children_of(s.doc.root()).unwrap()[0];
+        s.keep_style("Heading", id).unwrap();
+        s.apply(Command::RemoveNode { id }).unwrap();
+        let opened = Session::load(&s.save().unwrap()).unwrap();
+        assert_eq!(opened.import_notes().len(), 1);
+        assert!(
+            opened.import_notes()[0].contains("a kept style sets text in \"Face Nobody Has\""),
+            "{:?}",
+            opened.import_notes()
         );
     }
 

@@ -1016,6 +1016,13 @@ impl WasmSession {
         serde_json::to_string(&self.inner.selection()).unwrap_or_else(|_| "null".into())
     }
 
+    /// Take what of a layer is inside the region picked out off it.
+    pub fn delete_in_region(&mut self, id: f64) -> Result<(), JsError> {
+        self.inner
+            .delete_in_region(NodeId(id as u64))
+            .map_err(to_js)
+    }
+
     /// Give a layer the region picked out of the page as its mask, or —
     /// with `hide` — everything but that region, which is what deleting
     /// a selection means, done without cutting anything out.
@@ -1194,6 +1201,15 @@ impl WasmSession {
     /// it came where the page holds no photograph that said.
     pub fn jpeg_with_capture(&self, jpeg: &[u8]) -> Vec<u8> {
         self.inner.jpeg_with_capture(jpeg)
+    }
+
+    /// Let go of everything the document holds — its pictures, its
+    /// history, what was drawn of it — another having taken its place.
+    /// What is left is an empty page of one pixel, which answers every
+    /// call a page still holding on to it makes, where a session freed
+    /// would throw at them.
+    pub fn let_go(&mut self) {
+        self.inner = Session::new(1, 1, ColorMode::Rgb);
     }
 
     /// The page is one the person chose in the New window: the first

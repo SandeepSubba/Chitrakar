@@ -88,6 +88,33 @@ for (const [name, pts] of Object.entries(shapes)) {
     check(i > 0 && o > 0 && -(ix * ox + iy * oy) / (i * o) > 0.999, `a circle runs through anchor ${k}`);
   }
 }
+// Tight bends are bends, sampled close or far apart as a quick hand's are:
+// a small circle, a wave's crests, a row of loops.
+{
+  const curves = {
+    "a small circle": [(t) => [20 * Math.cos(t * 2 * Math.PI), 20 * Math.sin(t * 2 * Math.PI)], 1.3],
+    "a wave": [(t) => [440 * t, 30 * Math.sin(t * 8 * Math.PI)], 2],
+    loops: [(t) => [420 * t + 14 * Math.cos(t * 24 * Math.PI), 14 * Math.sin(t * 24 * Math.PI)], 2],
+  };
+  for (const [name, [f, most]] of Object.entries(curves)) {
+    for (const gap of [3, 9]) {
+      const fine = Array.from({ length: 6000 }, (_, i) => f(i / 5999));
+      const pts = [fine[0]];
+      for (const p of fine) if (Math.hypot(p[0] - pts.at(-1)[0], p[1] - pts.at(-1)[1]) >= gap) pts.push(p);
+      const whole = pts.map((p) => p.map(Math.round));
+      const path = brushPath(whole, [], 2, 9);
+      const off = furthest(fine.filter((_, i) => i % 4 === 0), path);
+      check(off <= most + (gap > 5 ? 0.9 : 0), `${name}, a sample each ${gap}: ${off.toFixed(2)} off the curve`);
+      let kinks = 0;
+      for (let k = 1; k + 1 < path.points.length; k++) {
+        const [ix, iy, ox, oy] = path.handles[k];
+        const [i, o] = [Math.hypot(ix, iy), Math.hypot(ox, oy)];
+        if (!(i > 0 && o > 0 && -(ix * ox + iy * oy) / (i * o) > 0.99)) kinks++;
+      }
+      check(kinks <= path.points.length / 20, `${name}, a sample each ${gap}: ${kinks} corners of ${path.points.length}`);
+    }
+  }
+}
 // The widths come with the anchors, and pressure keeps one of its own.
 {
   const pts = drawn([[0, 0], [400, 0]]);
@@ -101,10 +128,12 @@ let seed = 7;
 const rand = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
 for (let n = 0; n < 300; n++) {
   const corners = Array.from({ length: 2 + Math.floor(rand() * 7) }, () => [rand() * 400, rand() * 400]);
-  const pts = drawn(corners, 3 + rand() * 20).map(([x, y]) => [x + rand() - 0.5, y + rand() - 0.5]);
+  // (Between two samples far apart the curve may round out as an arc does.)
+  const gap = 3 + rand() * 20;
+  const pts = drawn(corners, gap).map(([x, y]) => [x + rand() - 0.5, y + rand() - 0.5]);
   const path = brushPath(pts, pts.map(() => rand()), 2, 8);
   const off = furthest(pts, path);
-  check(off <= 2.4 && path.handles.flat().every(Number.isFinite), `scribble ${n} strays ${off.toFixed(2)}`);
+  check(off <= Math.max(2.4, gap * 0.25) && path.handles.flat().every(Number.isFinite), `scribble ${n} strays ${off.toFixed(2)}`);
 }
 for (const pts of [[[5, 5]], [[5, 5], [5.01, 5]], [[5, 5], [5, 5], [5, 5]]]) {
   const path = brushPath(pts, [1], 2, 8);

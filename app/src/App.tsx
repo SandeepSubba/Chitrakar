@@ -1395,6 +1395,11 @@ function proofingTrouble(err: unknown): string {
  * stylesheet's own placing was cut away whole, since a rail that scrolls
  * sideways clips up and down too, and nothing behind the corner could
  * be reached. */
+/** Documents whose pictures and history have been let go of, another
+ * having been opened in their place: nothing is written from them, nor
+ * put back on the page. */
+const emptied = new WeakSet<WasmSession>();
+
 /** A slider stretched to take a value past its ends — a blur Resize page
  * carried to 160 — so a nudge moves it a step from where it is rather
  * than back to the end. The stretch holds while the slider is being
@@ -3170,6 +3175,64 @@ export function App() {
    * develop window opened on a document with nothing to develop. */
   const liveSession = useRef(session);
   liveSession.current = session;
+  /** The document an Open of another program's file replaced, kept until
+   * the file is read, to go back to if it cannot be. */
+  const openedOver = useRef<{
+    session: WasmSession;
+    name: string;
+    path: string | null;
+    savedAt: number;
+    proofing: boolean;
+    gamutWarn: boolean;
+    /** How it stood: its layers' numbering, what was picked, the view. */
+    counts: [number, number, number];
+    picked: [NodeId | null, NodeId[]];
+    view: View;
+  } | null>(null);
+  /** Documents another has taken the place of, until what they hold is
+   * let go of: left for the browser to collect, which does not count the
+   * engine's memory, the sixth large file opened in a visit found none
+   * and stopped the engine. */
+  const replaced = useRef(new Set<WasmSession>());
+  /** What is still being written from a document (a set of exports, its
+   * draft), which waits for that to end before it is let go of. */
+  const beingWritten = useRef(new Map<WasmSession, number>());
+  const letGoOfReplaced = useCallback((only?: WasmSession) => {
+    for (const s of only ? [only] : [...replaced.current]) {
+      if (s === liveSession.current) replaced.current.delete(s);
+      else if (replaced.current.has(s) && !beingWritten.current.has(s) && openedOver.current?.session !== s) {
+        replaced.current.delete(s);
+        emptied.add(s);
+        s.let_go();
+      }
+    }
+  }, []);
+  /** A document's place about to be taken by another's: the ones before
+   * it are let go of at once, for the room, and it a while after, unless
+   * a file that cannot be read may yet bring it back (`openedOver`). */
+  const willReplace = useCallback(() => {
+    letGoOfReplaced();
+    const old = liveSession.current;
+    return () => {
+      if (!old) return;
+      replaced.current.add(old);
+      if (openedOver.current?.session !== old) setTimeout(() => letGoOfReplaced(old), 3000);
+    };
+  }, [letGoOfReplaced]);
+  const whileWritten = async <T,>(s: WasmSession, work: Promise<T>): Promise<T> => {
+    const writing = beingWritten.current;
+    writing.set(s, (writing.get(s) ?? 0) + 1);
+    try {
+      return await work;
+    } finally {
+      const left = (writing.get(s) ?? 1) - 1;
+      if (left > 0) writing.set(s, left);
+      else {
+        writing.delete(s);
+        setTimeout(() => letGoOfReplaced(s), 3000);
+      }
+    }
+  };
   const [tool, setTool] = useState<Tool>("Move");
   const [fill, setFill] = useState("#6c8cff");
   /** The palette entry the colour in hand was taken from, if it was taken
@@ -4360,7 +4423,14 @@ export function App() {
           // begun while it goes.
           await moveOfferedOut();
         })
-        .then(() => putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []))
+        .then(() => {
+          // Another document opened meanwhile, and this one let go of.
+          if (emptied.has(session)) return;
+          return whileWritten(
+            session,
+            putDraft(session, () => draftRun.current === mine, notes, recoverableRef.current?.parts ?? []),
+          );
+        })
         .then(() => {
           if (draftRun.current === mine) draftOwed.current = null;
         })
@@ -4909,7 +4979,9 @@ export function App() {
     (useCmyk: boolean, width = DOC_WIDTH, height = DOC_HEIGHT, dpi = 72, chosen = false) => {
       // A document asked for is something done, and kept.
       untouchedStart.current = false;
+      const replace = willReplace();
       const s = guardSession(new WasmSession(width, height, useCmyk));
+      replace();
       // A page whose size was chosen in the New window is the page: a
       // photograph placed on it is placed, not opened in its place.
       if (chosen) s.keep_page();
@@ -4939,7 +5011,7 @@ export function App() {
       refresh(s);
       fitView();
     },
-    [refresh, fitView, fitSession, setDocumentSize],
+    [refresh, fitView, fitSession, setDocumentSize, willReplace],
   );
 
   /** Why the engine could not start, if it could not: said on the page
@@ -5569,8 +5641,10 @@ export function App() {
   };
   /** Hand the region to the picked layer as its mask. This is what a
    * selection is for in a non-destructive editor: nothing is cut out,
-   * the layer is simply held to the part of it that was picked. */
-  const maskFromSelection = (hide: boolean) => {
+   * the layer is simply held to the part of it that was picked.
+   * `deleting` for Delete and Cut, which rub paint out (`delete_in_region`)
+   * where Hide selection, a row about masks, makes one. */
+  const maskFromSelection = (hide: boolean, deleting = false) => {
     if (!session || selected === null) return;
     // Reveal puts the region in place of a mask already worn — the way a
     // mask taken out with Select › Layer's mask goes back. Any other
@@ -5592,7 +5666,8 @@ export function App() {
     )
       return;
     try {
-      session.mask_from_selection(selected, hide);
+      if (hide && deleting) session.delete_in_region(selected);
+      else session.mask_from_selection(selected, hide);
       refresh(session);
     } catch (err) {
       alert(`Mask: ${said(err)}`);
@@ -8574,6 +8649,31 @@ export function App() {
       }
       return true;
     };
+    // Put `ids`, of those in `from`, into another parent bottom first, as
+    // they lie (the list is topmost first). A base takes its clipped run
+    // with it (the engine's reparent), so what was in its run is already in
+    // — that run, as `from` holds it, and not whatever clipped layer comes
+    // next in the list: one clipped to a base left behind was taken for
+    // carried by a layer picked beside it. Moved by itself, a layer clipped
+    // to a base going with it was let go of, and flooded the page.
+    const upward = (ids: NodeId[], from: NodeId, into: NodeId, what: string) => {
+      const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
+      const beside = all.filter((l) => l.parent === from);
+      const carried = new Set<NodeId>();
+      for (const id of [...ids].sort((a, b) => (at.get(b) ?? 0) - (at.get(a) ?? 0))) {
+        if (carried.has(id)) continue;
+        if (!byId.get(id)?.clipped) {
+          const k = beside.findIndex((l) => l.id === id);
+          for (let j = k - 1; k >= 0 && j >= 0 && beside[j].clipped; j--) carried.add(beside[j].id as NodeId);
+        }
+        try {
+          s.reparent(id, into, s.child_count(into));
+          s.merge_last();
+        } catch (err) {
+          console.warn(what, err);
+        }
+      }
+    };
     // Layers that hold a clipped run — just made, or dragged — go into a
     // frame together or not at all, in their order: one at a time, a
     // pasted or dragged base went in and the layer clipped to it stayed
@@ -8588,29 +8688,7 @@ export function App() {
       const y1 = Math.max(...boxes.map((b) => b[1] + b[3]));
       const into = s.frame_under((x0 + x1) / 2, (y0 + y1) / 2, passing);
       if (into < 0 || !wholeIn([x0, y0, x1 - x0, y1 - y0], into as NodeId)) return;
-      // Bottom first, as they lie (the list is topmost first).
-      const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
-      const upward = [...together].sort((a, b) => (at.get(b) ?? 0) - (at.get(a) ?? 0));
-      // A base takes its clipped run with it (the engine's reparent), so
-      // what was in its run is already in — that run, as the page holds
-      // it, and not whatever clipped layer comes next in the list: one
-      // clipped to a base left on the page was taken for carried by a
-      // layer picked beside it, and stayed behind.
-      const onPage = all.filter((l) => l.parent === s.root_id);
-      const carried = new Set<NodeId>();
-      for (const id of upward) {
-        if (carried.has(id)) continue;
-        if (!byId.get(id)?.clipped) {
-          const k = onPage.findIndex((l) => l.id === id);
-          for (let j = k - 1; k >= 0 && j >= 0 && onPage[j].clipped; j--) carried.add(onPage[j].id as NodeId);
-        }
-        try {
-          s.reparent(id, into, s.child_count(into));
-          s.merge_last();
-        } catch (err) {
-          console.warn("into the frame:", err);
-        }
-      }
+      upward(together, s.root_id, into as NodeId, "into the frame:");
       return;
     }
     // And out of a frame the same way: a base and its clipped layers
@@ -8635,20 +8713,7 @@ export function App() {
       const under = s.frame_under((x0 + x1) / 2, (y0 + y1) / 2, passing);
       if (under === home) return;
       const into = under >= 0 && wholeIn([x0, y0, x1 - x0, y1 - y0], under as NodeId) ? (under as NodeId) : s.root_id;
-      // Topmost first, each put in under the last: the base taken out
-      // first left the layer clipped to it alone at the frame's foot for
-      // a step, and a clip with nothing under it is let go.
-      const at = new Map(all.map((l, i) => [l.id as NodeId, i]));
-      const downward = [...together].sort((a, b) => (at.get(a) ?? 0) - (at.get(b) ?? 0));
-      const index = s.child_count(into);
-      for (const id of downward) {
-        try {
-          s.reparent(id, into, index);
-          s.merge_last();
-        } catch (err) {
-          console.warn("out of the frame:", err);
-        }
-      }
+      upward(together, home, into, "out of the frame:");
       return;
     }
     // Bottom first, as they lie, since each goes in over the last: in the
@@ -13126,7 +13191,7 @@ export function App() {
         // key) and Copy read it: with two, the key hid the region on one
         // and the row deleted both.
         if (!row && aboutRegion()) {
-          maskFromSelection(true);
+          maskFromSelection(true, true);
           return;
         }
         deleteSelected();
@@ -13729,7 +13794,7 @@ export function App() {
       return;
     }
     if (!copySelected()) return;
-    if (region) maskFromSelection(true);
+    if (region) maskFromSelection(true, true);
     else {
       // What was copied is the layer, so the layer is what goes: with an
       // anchor picked, Delete took the anchor, and the path stayed after
@@ -15932,7 +15997,8 @@ export function App() {
    * named, and says so. Answers whether the file was actually made. */
   const saveMany = async (what: string, files: Outgoing[]): Promise<boolean> => {
     try {
-      return await writeFiles(what, files, docPath);
+      const writing = writeFiles(what, files, docPath);
+      return await (session ? whileWritten(session, writing) : writing);
     } catch (err) {
       alert(`${what} failed: ${said(err)}`);
       return false;
@@ -16169,7 +16235,9 @@ export function App() {
     parts?: Map<string, Uint8Array>,
   ): boolean => {
     try {
+      const replace = willReplace();
       const s = guardSession(guardCall(() => WasmSession.open(bytes)));
+      replace();
       // Its page is one somebody made, as one chosen in the New window is:
       // an empty poster saved with its guides and opened again took the
       // size of the first picture placed on it, guides left off the page.
@@ -16273,20 +16341,6 @@ export function App() {
    * The place waits for the new session to be the one in hand. It has
    * no file to save back to, so Save asks where, as a .chitra. */
   const pendingOpen = useRef<File | null>(null);
-  /** The document an Open of another program's file replaced, kept until
-   * the file is read, to go back to if it cannot be. */
-  const openedOver = useRef<{
-    session: WasmSession;
-    name: string;
-    path: string | null;
-    savedAt: number;
-    proofing: boolean;
-    gamutWarn: boolean;
-    /** How it stood: its layers' numbering, what was picked, the view. */
-    counts: [number, number, number];
-    picked: [NodeId | null, NodeId[]];
-    view: View;
-  } | null>(null);
   const openForeign = (file: File) => {
     pendingOpen.current = file;
     openedOver.current = session
@@ -16661,6 +16715,10 @@ export function App() {
             // A file that could not be read leaves the document it was
             // opened over, rather than an empty page named after it.
             const s = before.session;
+            // Another opened since the file was asked for has had this
+            // one let go of.
+            if (emptied.has(s)) return;
+            liveSession.current = s;
             setSession(s);
             setDocumentSize(s.width, s.height);
             setCmyk(s.cmyk);
@@ -18500,7 +18558,7 @@ export function App() {
             // As the key it shows: with a path half drawn, its last anchor
             // and never the picked layer.
             if (penMidPath) undo();
-            else if (aboutRegion()) maskFromSelection(true);
+            else if (aboutRegion()) maskFromSelection(true, true);
             else deleteSelected();
           },
           // A Mac's key for it is ⌫ (it sends Backspace, which deletes).
@@ -19035,7 +19093,7 @@ export function App() {
               {pdfDrawing.reading ? "Reading" : "Drawing"} {pdfDrawing.name}…
             </p>
             <div className="modal-actions">
-              <button type="button" onClick={() => pdfDrawing.stop()}>
+              <button className="mask-button" type="button" onClick={() => pdfDrawing.stop()}>
                 Stop
               </button>
             </div>
@@ -19777,7 +19835,7 @@ export function App() {
                   deleted whole. */}
               <MenuItem
                 icon="trash"
-                onClick={() => (penMidPath ? undo() : aboutRegion() ? maskFromSelection(true) : deleteSelected())}
+                onClick={() => (penMidPath ? undo() : aboutRegion() ? maskFromSelection(true, true) : deleteSelected())}
                 hint={onAMac() ? "⌫" : "Del"}
               >
                 Delete
@@ -19896,6 +19954,7 @@ export function App() {
             )}
             <div className="modal-actions">
               <button
+                className="mask-button"
                 onClick={() => {
                   // Stopping the download puts the window away once it
                   // has stopped.
@@ -19910,6 +19969,7 @@ export function App() {
                 Cancel
               </button>
               <button
+                className="mask-button"
                 disabled={subjectFetched !== null}
                 onClick={() => {
                   const id = subjectOffer;
@@ -19922,7 +19982,7 @@ export function App() {
                 Pick by colour
               </button>
               <button
-                className="primary"
+                className="mask-button primary"
                 disabled={subjectFetched !== null || subjectAskNoMore}
                 onClick={async () => {
                   const id = subjectOffer;
@@ -20668,7 +20728,19 @@ export function App() {
             <select
               className="tool-ratio"
               value={cropRatio}
-              onChange={(e) => setCropRatio(e.target.value)}
+              onChange={(e) => {
+                setCropRatio(e.target.value);
+                // A frame already drawn takes it: the largest of that ratio
+                // inside what is framed, about its middle. Left as it was, it
+                // showed one crop and Crop made another.
+                const ratio = cropRatioOf(e.target.value, docSize);
+                if (ratio)
+                  setCropFrame((f) => {
+                    if (!f || f[2] <= 0 || f[3] <= 0) return f;
+                    const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
+                    return [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
+                  });
+              }}
               onKeyDown={(e) => e.stopPropagation()}
               title="Hold the crop to a ratio"
               aria-label="Crop ratio"
@@ -20826,6 +20898,9 @@ export function App() {
                   style={{
                     background: st.look.fill ? colorToHex(st.look.fill) : "transparent",
                     borderColor: st.look.stroke ? colorToHex(st.look.stroke.color) : undefined,
+                    // Its name is written on its fill: in the panel's own
+                    // colour it could not be read on half of them.
+                    color: st.look.fill ? onColour(colorToHex(st.look.fill)) : undefined,
                   }}
                   title={macWords(`${st.name} — give this look to what is picked${
                     st.look.text
@@ -22710,7 +22785,14 @@ export function App() {
                     e.preventDefault();
                     e.stopPropagation();
                     if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                      if (l.id !== selected) {
+                      // As a click with them held: the primary let go of,
+                      // the next picked takes its place.
+                      if (l.id === selected) {
+                        if (multiSel.length > 0) {
+                          setSelected(multiSel[0]);
+                          setMultiSel(multiSel.slice(1));
+                        }
+                      } else {
                         setMultiSel((prev) =>
                           prev.includes(l.id) ? prev.filter((id) => id !== l.id) : [...prev, l.id],
                         );
@@ -25208,7 +25290,7 @@ function RawDevelopDialog({
               </select>
               <button
                 type="button"
-                className={picking ? "on" : undefined}
+                className={picking ? "mask-button on" : "mask-button"}
                 aria-pressed={picking}
                 onClick={() => setPicking((p) => !p)}
                 title="Click something in the picture that should be grey"
@@ -25277,7 +25359,7 @@ function RawDevelopDialog({
               Tone curve like the camera's
             </label>
               </>,
-              <button type="button" onClick={auto} title="Exposure, highlights and shadows worked out from the picture; contrast, whites and blacks back to nought">
+              <button className="mask-button" type="button" onClick={auto} title="Exposure, highlights and shadows worked out from the picture; contrast, whites and blacks back to nought">
                 Auto
               </button>,
             )}
@@ -25547,16 +25629,16 @@ function RawDevelopDialog({
           </p>
         )}
         <div className="modal-actions">
-          <button onClick={() => setS(RAW_DEFAULTS)}>Reset</button>
-          <button type="button" disabled={past.current.length === 0} onClick={() => undoRef.current()} title="Undo the last change here">
+          <button className="mask-button" onClick={() => setS(RAW_DEFAULTS)}>Reset</button>
+          <button className="mask-button" type="button" disabled={past.current.length === 0} onClick={() => undoRef.current()} title="Undo the last change here">
             Undo
           </button>
-          <button type="button" disabled={future.current.length === 0} onClick={() => redoRef.current()} title="Redo">
+          <button className="mask-button" type="button" disabled={future.current.length === 0} onClick={() => redoRef.current()} title="Redo">
             Redo
           </button>
           <button
             type="button"
-            className={before ? "on" : undefined}
+            className={before ? "mask-button on" : "mask-button"}
             aria-pressed={before}
             onPointerDown={() => setBefore(true)}
             onPointerUp={() => setBefore(false)}
@@ -25582,23 +25664,24 @@ function RawDevelopDialog({
             Before
           </button>
           <span className="spacer" />
-          <button onClick={onCancel} title={count ? "Leave this one out and go on to the next" : undefined}>
+          <button className="mask-button" onClick={onCancel} title={count ? "Leave this one out and go on to the next" : undefined}>
             {count && count[0] < count[1] ? "Skip" : "Cancel"}
           </button>
           {count && count[0] < count[1] && onStop && (
-            <button onClick={onStop} title="Leave this and every raw file still waiting out">
+            <button className="mask-button" onClick={onStop} title="Leave this and every raw file still waiting out">
               Skip all {count[1] - count[0] + 1}
             </button>
           )}
           {count && count[0] < count[1] && (
             <button
+              className="mask-button"
               onClick={() => onDone(s, true)}
               title="Place this and every raw file still waiting with these settings"
             >
               Place all {count[1] - count[0] + 1}
             </button>
           )}
-          <button className="primary" onClick={() => onDone(s)}>
+          <button className="mask-button primary" onClick={() => onDone(s)}>
             {action}
           </button>
         </div>
@@ -25734,8 +25817,8 @@ function PdfDialog({
           The page comes in as a picture: its text and shapes are drawn, not kept as layers.
         </p>
         <div className="modal-actions">
-          <button onClick={onCancel}>Cancel</button>
-          <button className="primary" disabled={!ok} onClick={go}>
+          <button className="mask-button" onClick={onCancel}>Cancel</button>
+          <button className="mask-button primary" disabled={!ok} onClick={go}>
             {opening ? "Open" : "Place"}
           </button>
         </div>
@@ -25797,8 +25880,8 @@ function StrokeDialog({
           </select>
         </label>
         <div className="modal-actions">
-          <button onClick={onCancel}>Cancel</button>
-          <button className="primary" disabled={!(width > 0)} onClick={() => onStroke(width, side)}>
+          <button className="mask-button" onClick={onCancel}>Cancel</button>
+          <button className="mask-button primary" disabled={!(width > 0)} onClick={() => onStroke(width, side)}>
             Stroke
           </button>
         </div>
@@ -29707,8 +29790,9 @@ function KindProps({
                 {curved ? (
                   <>
                     <p className="muted">
-                      Curve handles are set, so they define the shape. Drag them
-                      on the canvas; hold Alt to move one on its own.
+                      {macWords(
+                        "Curve handles are set, so they define the shape. Drag them on the canvas; hold Alt to move one on its own.",
+                      )}
                     </p>
                     <button
                       className="mask-button"

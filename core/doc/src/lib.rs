@@ -484,6 +484,10 @@ pub struct CompLayer {
     /// Absent, it is wherever it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<NodeId>,
+    /// How many layers lay under it in there: where it goes back in among
+    /// those the comp knows. Absent from a comp kept before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
 }
 
 /// One colour in the document's palette. Authored like any other colour,
@@ -1543,10 +1547,6 @@ impl Document {
         Ok(())
     }
 
-    fn map_page(&mut self, m: Transform, was: (u32, u32)) {
-        self.map_page_carrying(m, was, true)
-    }
-
     /// Whether a layer is inside a frame, at any depth.
     pub fn in_a_frame(&self, id: NodeId) -> bool {
         let mut up = self.parent_of(id);
@@ -1561,11 +1561,7 @@ impl Document {
         false
     }
 
-    /// `map_page`, with filters carried or not: a page turned or mirrored
-    /// leaves them as they are, since there and back has to come to the
-    /// same file to the byte and a share of a page mirrored twice comes
-    /// back a rounding off.
-    fn map_page_carrying(&mut self, m: Transform, was: (u32, u32), filters: bool) {
+    fn map_page(&mut self, m: Transform, was: (u32, u32)) {
         // The looks kept by name are in the page's terms (`Look::page`),
         // and go with the page as every layer's effects do: left as they
         // were, a style kept before the page was made twice the size gave
@@ -1592,25 +1588,23 @@ impl Document {
             (was.0 as f32, was.1 as f32),
             (self.meta.width as f32, self.meta.height as f32),
         );
-        if filters {
-            // Not one in a frame: its centre and reach are shares of the
-            // frame, which goes with the page whole, and its lengths are
-            // read through the frame. Rewritten as shares of the page, a
-            // twirl inside a frame moved off its middle as the page grew.
-            let framed: std::collections::HashSet<NodeId> = self
-                .nodes
-                .iter()
-                .filter(|(_, n)| matches!(n.kind, NodeKind::Filter(_)))
-                .map(|(id, _)| *id)
-                .filter(|id| self.in_a_frame(*id))
-                .collect();
-            for (id, node) in self.nodes.iter_mut() {
-                if framed.contains(id) {
-                    continue;
-                }
-                if let NodeKind::Filter(filter) = &mut node.kind {
-                    *filter = filter.carried_on_page(m, old, new, top.contains(id));
-                }
+        // Not one in a frame: its centre and reach are shares of the
+        // frame, which goes with the page whole, and its lengths are
+        // read through the frame. Rewritten as shares of the page, a
+        // twirl inside a frame moved off its middle as the page grew.
+        let framed: std::collections::HashSet<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n.kind, NodeKind::Filter(_)))
+            .map(|(id, _)| *id)
+            .filter(|id| self.in_a_frame(*id))
+            .collect();
+        for (id, node) in self.nodes.iter_mut() {
+            if framed.contains(id) {
+                continue;
+            }
+            if let NodeKind::Filter(filter) = &mut node.kind {
+                *filter = filter.carried_on_page(m, old, new, top.contains(id));
             }
         }
         for id in top {
@@ -2448,8 +2442,12 @@ impl Document {
                     }
                 };
                 self.page_map_fits(mirror)?;
-                self.map_page_carrying(mirror, same, false);
-                Ok(Command::MirrorCanvas { across_x })
+                let filters = self.filter_kinds();
+                self.map_page(mirror, same);
+                Ok(Self::with_filters_back(
+                    Command::MirrorCanvas { across_x },
+                    filters,
+                ))
             }
             Command::StraightenCanvas {
                 degrees,
@@ -2580,10 +2578,14 @@ impl Document {
                 if turns % 2 == 1 {
                     std::mem::swap(&mut self.meta.width, &mut self.meta.height);
                 }
-                self.map_page_carrying(turn, was, false);
-                Ok(Command::TurnCanvas {
-                    quarters: 4 - turns,
-                })
+                let filters = self.filter_kinds();
+                self.map_page(turn, was);
+                Ok(Self::with_filters_back(
+                    Command::TurnCanvas {
+                        quarters: 4 - turns,
+                    },
+                    filters,
+                ))
             }
             Command::ScaleCanvas {
                 factor,
@@ -3605,6 +3607,7 @@ mod tests {
                 opacity: 1.0,
                 transform: far,
                 home: None,
+                rank: None,
             }],
         }];
         assert_eq!(doc.hold_places_in_reason(), 0, "no layer is held");

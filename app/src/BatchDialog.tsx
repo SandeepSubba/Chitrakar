@@ -314,6 +314,7 @@ export function BatchDialog({
         <div className="modal-actions">
           {running ? (
             <button
+              className="mask-button"
               // It takes the place of the button pressed to start, which
               // went from under the focus: the focus goes to it rather
               // than to the page for the whole run.
@@ -330,9 +331,9 @@ export function BatchDialog({
             </button>
           ) : (
             <>
-              <button onClick={leave}>{failures.length > 0 ? "Close" : "Cancel"}</button>
+              <button className="mask-button" onClick={leave}>{failures.length > 0 ? "Close" : "Cancel"}</button>
               {(failures.length === 0 || unwritten.current !== null) && (
-                <button className="primary" onClick={() => void run()}>
+                <button className="mask-button primary" onClick={() => void run()}>
                   Export {files.length}
                 </button>
               )}

@@ -733,7 +733,7 @@ export function PreferencesDialog({
                         <label
                           className="row prefs-check prefs-tool"
                           key={t}
-                          title={fixed ? "The one tool the rail cannot do without" : TOOL_ABOUT[t]}
+                          title={fixed ? "The one tool the rail cannot do without" : macWords(TOOL_ABOUT[t])}
                         >
                           <input
                             type="checkbox"

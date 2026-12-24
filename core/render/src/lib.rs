@@ -1621,6 +1621,13 @@ pub fn filter_reach(doc: &Document) -> u32 {
         .saturating_add(copies_reach(doc))
 }
 
+/// [`filter_reach`] of one layer and what is inside it, and nothing else on
+/// the page: how far past itself it can carry what it draws.
+pub fn reach_inside(doc: &Document, id: NodeId) -> u32 {
+    let mut left = COPIES_WALKED;
+    subtree_reach(doc, id, Transform::default(), 0, &mut left)
+}
+
 /// What the copies on the page add to [`filter_reach`], which counts what
 /// they copy where the original stands. One drawn larger reads further by
 /// as much as it is larger: a blurred photograph's copy three times its

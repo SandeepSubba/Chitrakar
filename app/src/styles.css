@@ -850,6 +850,12 @@ body {
   font-weight: 600;
 }
 
+/* A window's answers stand together at its end: pushed off one another,
+   Cancel stood in the middle of the window by itself. */
+.modal-actions .mask-button {
+  margin-left: 0;
+}
+
 /* A button with nothing to do yet — Replace all with nothing found —
    is faded where it stands rather than turned the browser's grey. */
 .mask-button:disabled {
@@ -905,6 +911,14 @@ body {
 .align-bar .align-to {
   grid-column: 1 / -1;
   margin-top: 0.2rem;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.2rem;
+  font: inherit;
+  font-size: 0.8rem;
 }
 
 /* What the tool in hand can be told: a strip at the top left of the
@@ -1705,6 +1719,17 @@ body {
   gap: 0.5rem;
   font-size: 0.8rem;
 }
+/* The angle's box, dressed as the panel's fields are. */
+.straighten-panel .row input[type="number"] {
+  width: 5rem;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.2rem;
+  font: inherit;
+  font-size: 0.8rem;
+}
 .straighten-panel .modal-actions {
   position: static;
   background: none;
@@ -2320,7 +2345,6 @@ body {
   padding: 0 0.3rem;
   font-size: 0.68rem;
   color: var(--text);
-  text-shadow: 0 0 3px rgb(0 0 0 / 0.8);
   border-width: 2px;
 }
 
@@ -3229,6 +3253,10 @@ body {
   border: 1px solid currentColor;
   border-radius: 4px;
   padding: 0.1rem 0.6rem;
+  /* The bar's own size, which follows the interface's: left the
+     browser's, Restore stayed small beside larger words. */
+  font: inherit;
+  cursor: pointer;
 }
 
 .modal .row .hint {
@@ -3535,6 +3563,7 @@ button.fold:hover {
    rather than as the browser's grey slabs. (Only these, by name: a
    rule over every unnamed button in the panel also reached the
    alignment and channel buttons, which have looks of their own.) */
+.develop-settings button.auto-levels,
 .layer-props button.auto-levels {
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -3546,6 +3575,7 @@ button.fold:hover {
   cursor: pointer;
 }
 
+.develop-settings button.auto-levels:hover,
 .layer-props button.auto-levels:hover {
   background: color-mix(in srgb, var(--text) 10%, transparent);
 }
@@ -4656,6 +4686,19 @@ button.fold:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.develop-size,
+.develop-mixing button {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: none;
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+}
+.develop-size:hover,
+.develop-mixing button:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
 .develop-size {
   font-size: 0.72rem;
   font-weight: normal;
@@ -4808,9 +4851,18 @@ button.fold:hover {
 .develop-light {
   display: flex;
   gap: 0.4rem;
+  margin: 0.3rem 0;
 }
 .develop-light select {
   flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.2rem;
+  font: inherit;
+  font-size: 0.8rem;
 }
 .develop-light button.on {
   background: var(--accent);
@@ -5060,7 +5112,9 @@ button.fold:hover {
     forced-color-adjust: none;
   }
   .panel li.selected .layer-name,
-  .panel li.selected button {
+  .panel li.selected button,
+  .panel li.selected .visibility,
+  .panel li.selected .layer-kind-icon {
     color: HighlightText;
   }
   .panel li.multi {

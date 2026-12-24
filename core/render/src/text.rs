@@ -1642,6 +1642,36 @@ pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
     names
 }
 
+/// The families whose bold or italic, as a block sets them, would be
+/// drawn here in another cut than among the `carried` faces alone: a cut
+/// this process holds and the block's file does not.
+pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut families = Vec::new();
+    for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
+        let styling = spec.styling_under(run);
+        let base = styling.font.as_str();
+        if base.is_empty() || base == DEFAULT_FONT || families.iter().any(|f| f == base) {
+            continue;
+        }
+        let cuts: &[&str] = match (styling.bold, styling.italic) {
+            (true, true) => &["Bold Italic", "Bold Oblique", "Italic", "Oblique", "Bold"],
+            (true, false) => &["Bold"],
+            (false, true) => &["Italic", "Oblique"],
+            (false, false) => continue,
+        };
+        // The first cut there is, asked for in the order `setting` asks.
+        let first = |held: &dyn Fn(&str) -> bool| {
+            cuts.iter().position(|cut| {
+                base.ends_with(&format!(" {cut}")) || held(&format!("{base} {cut}"))
+            })
+        };
+        if first(carried) != first(&|name| carried(name) || has_font(name)) {
+            families.push(base.to_string());
+        }
+    }
+    families
+}
+
 /// The registered names a block draws with: the face it names, and the
 /// oblique twin an italic block is set in when one is registered — what
 /// a file has to carry for the block to read the same elsewhere.

@@ -2302,8 +2302,9 @@ impl Filter {
     /// grown to the right moved a twirl to the new middle, off the face it
     /// was turning. Lengths go by the map's scale (a blur on a page
     /// scaled to twice its size was half as strong), and a direction —
-    /// a smear's, a light's, a screen's — turns with it. (A page turned
-    /// or mirrored does not ask this: see `Document::map_page_carrying`.)
+    /// a smear's, a light's, a screen's — turns with it, on a page
+    /// turned or mirrored as on one straightened: a pinch on a face stayed
+    /// where the face had been.
     pub fn carried_on_page(
         &self,
         m: Transform,
@@ -2311,7 +2312,13 @@ impl Filter {
         (nw, nh): (f32, f32),
         top: bool,
     ) -> Filter {
-        let k = if top { m.max_scale() } else { 1.0 };
+        // Written to so many places: a share taken from one, or an angle
+        // worked round, is a rounding off what it was, and a page turned
+        // right and then left, the same work, was another file.
+        let written = |v: f32, places: f64| ((f64::from(v) * places).round() / places) as f32;
+        let share = |v: f32| written(v, 1e6);
+        let scale = |by: f32| if (by - 1.0).abs() < 1e-6 { 1.0 } else { by };
+        let k = if top { scale(m.max_scale()) } else { 1.0 };
         let mirrored = m.a * m.d - m.b * m.c < 0.0;
         // One inside a group reads its centre and reach in the group's
         // own space, against the page's size: the group's placement takes
@@ -2321,20 +2328,20 @@ impl Filter {
             let (x, y) = (c[0] * ow, c[1] * oh);
             if !top {
                 return [
-                    if nw > 0.0 { x / nw } else { c[0] },
-                    if nh > 0.0 { y / nh } else { c[1] },
+                    if nw > 0.0 { share(x / nw) } else { c[0] },
+                    if nh > 0.0 { share(y / nh) } else { c[1] },
                 ];
             }
             let (x, y) = (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f);
             [
-                if nw > 0.0 { x / nw } else { c[0] },
-                if nh > 0.0 { y / nh } else { c[1] },
+                if nw > 0.0 { share(x / nw) } else { c[0] },
+                if nh > 0.0 { share(y / nh) } else { c[1] },
             ]
         };
         let reach = |r: f32| -> f32 {
             let (was, now) = (ow.min(oh), nw.min(nh));
             if now > 0.0 {
-                r * was * k / now
+                share(r * was * k / now)
             } else {
                 r
             }
@@ -2350,7 +2357,7 @@ impl Filter {
             } else {
                 let d = y.atan2(x).to_degrees();
                 // Kept in the turn the slider reads, 0..360.
-                (d + 360.0) % 360.0
+                written((d + 360.0) % 360.0, 1e3) % 360.0
             }
         };
         let mut out = self.clone();
@@ -2374,7 +2381,7 @@ impl Filter {
                 // came out three times as long.
                 if top {
                     let (s, c) = degrees.to_radians().sin_cos();
-                    *distance *= (m.a * c + m.c * s).hypot(m.b * c + m.d * s);
+                    *distance *= scale((m.a * c + m.c * s).hypot(m.b * c + m.d * s));
                 }
                 *degrees = turned(*degrees);
             }

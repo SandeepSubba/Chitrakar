@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-second: a page turned with its vignette, a merge as
+     large as what it holds, large files opened one after another, and windows
+     that wear the app's own buttons.
      The hundred-and-thirty-first: a square drawn with the brush settling into
      a balloon; Heal laying black speckle from bright onto dark; paint that
      would not go back where some was deleted; layers dragged onto a frame
@@ -13637,6 +13640,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-second audit (December 2026).** Its check of
+  round 131: the vector Brush makes a corner only where the turn is a corner
+  at both distances it is measured at, so a tight curve keeps its handles
+  (`directions`); a merge is as large as what it merges, effects on what is
+  inside a group too (`reach_inside`); a comp puts a layer back under what
+  covered it (`CompLayer::rank`), and what a group held for it goes to its
+  members when the group is undone; layers clipped to one another stay so
+  dragged on or off a frame; a region hidden on a paint layer is a mask
+  again, and only Delete and Cut rub paint out; and the name of a filter in
+  a drawing's style sheet is read whatever its line endings
+  (`filters_as_held`). Limits: a comp that takes a layer back out of a frame
+  the page has since lost leaves it on the page; a layer pinned to a frame
+  and kept elsewhere by a comp does not follow that frame's resize; Delete
+  over a region on a Clone or Heal layer hides by a mask; three hundred
+  overlapping letters in a clip take some thirteen seconds.
+  Its editing pass, the page itself: a page turned or mirrored takes the
+  centre of a filter, a vignette's or a zoom blur's, with it
+  (`filter_kinds`); and a crop's frame takes the ratio chosen after it.
+  Limits: a frame with no ground of its own holding something that reads the
+  page changes when the page is turned; a Vignette or a Lens correction
+  inside a group stays where it was under Rotate; Straighten can leave a few
+  see-through pixels along the edge; with several layers picked, Text to
+  shapes, Stroke to shape, Offset and Picture to shapes do the first; Align
+  does nothing, and says nothing, for an adjustment.
+  Its files pass, the editor's own files, old and new: a document another is
+  opened over is let go of (`Session::let_go`, `letGoOfReplaced` in App.tsx)
+  once nothing is being written from it, where the sixth large file of a
+  visit stopped the engine; a file whose bold or italic was thickened or
+  leaned from the one face it carries is not redrawn in a cut a later file
+  brought (`cut_elsewhere`), its family kept under a name of its own and
+  said; and a kept region or a selection without its picture, and a kept
+  style in a face nobody has, are said on opening. Limits: strokes healed
+  before round 131 draw with today's Heal; on a tiny page with no ground, a
+  Heal beside a blur's faint tail differs by some levels between the first
+  frame and the next.
+  Its interface pass, the keyboard, Preferences and high contrast: a kept
+  style's name reads on its own fill; the windows' buttons and boxes are the
+  app's own, so they follow the interface's size and accent, and a window's
+  answers stand together at its end; an arrow in a number's box lands on
+  whole steps whatever its least is (`NumberField`); in high contrast a
+  picked row's eye and icon are seen; Ctrl or Shift with Enter on the row the
+  panel shows hands the panel on. Limits: a chord given to a menu row is the
+  browser's again while a window is open; the Keys page names two rows alike
+  where a menu does; settings the browser has no room for are lost without a
+  word.
   **A hundred-and-thirty-first audit (December 2026).** Its check of
   round 130: the colour in hand follows a palette entry only in the document
   it was taken in; which filters an SVG holds is asked of the file as parsed,

@@ -198,6 +198,20 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
     if (!Number.isFinite(v)) return null;
     return integer ? Math.round(v) : v;
   };
+  // The browser counts a box's steps from its least: a scale that may be
+  // as small as 0.001 went from 100 to 100.001 at a press of the arrow,
+  // and one from 0.1 by halves from 1 to 1.1. The box is told the first
+  // whole step at or over the least instead, so the arrows land on whole
+  // steps; what may be typed is still held to the least itself.
+  const by = rest.step === undefined ? 1 : Number(rest.step);
+  let least = min;
+  if (min !== undefined && by > 0) {
+    const steps = min / by;
+    if (Math.abs(steps - Math.round(steps)) > 1e-6) {
+      const whole = Number((Math.ceil(steps) * by).toPrecision(12));
+      if (max === undefined || whole <= max) least = whole;
+    }
+  }
   const settle = (text: string) => {
     setDraft(null);
     const v = read(text);
@@ -212,7 +226,7 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
     <input
       {...rest}
       type="number"
-      min={min}
+      min={least}
       max={max}
       value={draft ?? shown}
       onFocus={(e) => {

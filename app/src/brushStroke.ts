@@ -16,16 +16,19 @@ export interface BrushPath {
  * direction at a point is read over: a hand's wobble, not its turns. */
 export function brushPath(pts: Point[], widths: number[], tol: number, near: number): BrushPath {
   // Loosely first: the handles bend to what lies between.
-  const at = keptAnchors(simplifyStroke(pts, tol * 3), widths);
+  const at = keptAnchors(simplifyStroke(pts, tol * 2), widths);
+  const turns = new Map<number, number>();
   const handles = (kept: number[]): Handles[] => {
     const out = kept.map((): Handles => [0, 0, 0, 0]);
-    const ways = kept.map((i) => directions(pts, i, near));
+    const ways = kept.map((i) => directions(pts, i, near, turns));
     for (let k = 0; k + 1 < kept.length; k++) {
       const [a, b] = [pts[kept[k]], pts[kept[k + 1]]];
-      const long = Math.hypot(b[0] - a[0], b[1] - a[1]) / 3;
-      // Two samples side by side have only the straight between them.
-      if (kept[k + 1] - kept[k] < 2) continue;
       const [from, to] = [ways[k].out, ways[k + 1].into];
+      // As long as an arc turning so far would have them: a third of the
+      // way across for next to no turn, more for a tight one.
+      const turn = Math.min(Math.acos(Math.max(-1, Math.min(1, from[0] * to[0] + from[1] * to[1]))), 2.6);
+      const share = turn < 1e-3 ? 1 / 3 : ((2 / 3) * Math.tan(turn / 4)) / Math.sin(turn / 2);
+      const long = Math.hypot(b[0] - a[0], b[1] - a[1]) * share;
       out[k][2] = from[0] * long;
       out[k][3] = from[1] * long;
       out[k + 1][0] = -to[0] * long;
@@ -55,7 +58,7 @@ export function brushPath(pts: Point[], widths: number[], tol: number, near: num
     for (let k = 0; k < kept.length; k++) {
       next.push(kept[k]);
       if (k + 1 === kept.length || kept[k + 1] - kept[k] < 2) continue;
-      if (strays(pts, kept[k], kept[k + 1], hs[k], hs[k + 1], tol)) next.push(between(kept[k], kept[k + 1]));
+      if (strays(pts, kept[k], kept[k + 1], hs[k], hs[k + 1], tol * 0.75)) next.push(between(kept[k], kept[k + 1]));
     }
     if (next.length === kept.length) break;
     kept = next;
@@ -64,33 +67,64 @@ export function brushPath(pts: Point[], widths: number[], tol: number, near: num
   return { points: kept.map((i) => pts[i]), handles: hs, widths: kept.map((i) => widths[i] ?? 1) };
 }
 
+/** The unit vector from a point to the line at least `far` along it, back
+ * (-1) or on (1), the way the line runs; and where that is. */
+function toward(pts: Point[], i: number, step: 1 | -1, far: number): { way: Point; at: number } | null {
+  let j = i;
+  while (j + step >= 0 && j + step < pts.length) {
+    j += step;
+    const [dx, dy] = [pts[j][0] - pts[i][0], pts[j][1] - pts[i][1]];
+    const d = Math.hypot(dx, dy);
+    if (d >= far || ((j === 0 || j === pts.length - 1) && d > 1e-9)) return { way: [(dx / d) * step, (dy / d) * step], at: j };
+  }
+  return null;
+}
+
+/** How far a line turns at a point, in radians and one way or the other,
+ * read over `far` each side. */
+function turnAt(pts: Point[], i: number, far: number, known: Map<number, number>): number {
+  const had = known.get(i);
+  if (had !== undefined) return had;
+  const [a, b] = [toward(pts, i, -1, far), toward(pts, i, 1, far)];
+  const turn =
+    a && b
+      ? Math.atan2(a.way[0] * b.way[1] - a.way[1] * b.way[0], a.way[0] * b.way[0] + a.way[1] * b.way[1])
+      : 0;
+  known.set(i, turn);
+  return turn;
+}
+
 /** The way a line goes into a point and out of it, as unit vectors: one
  * way where it runs through, two where it turns a corner. */
-function directions(pts: Point[], i: number, near: number): { into: Point; out: Point } {
-  const toward = (step: 1 | -1): Point | null => {
-    let j = i;
-    while (j + step >= 0 && j + step < pts.length) {
-      j += step;
-      const [dx, dy] = [pts[j][0] - pts[i][0], pts[j][1] - pts[i][1]];
-      const d = Math.hypot(dx, dy);
-      if (d >= near || ((j === 0 || j === pts.length - 1) && d > 1e-9)) return [(dx / d) * step, (dy / d) * step];
-    }
-    return null;
-  };
-  const before = toward(-1);
-  const after = toward(1);
+function directions(pts: Point[], i: number, near: number, turns: Map<number, number>): { into: Point; out: Point } {
+  const before = toward(pts, i, -1, near);
+  const after = toward(pts, i, 1, near);
   if (!before || !after) {
-    const one = before ?? after ?? [0, 0];
+    const one = (before ?? after)?.way ?? [0, 0];
     return { into: one, out: one };
   }
-  // More than a third of a right angle of turn within so short a way is a
-  // corner, and is kept one.
-  if (before[0] * after[0] + before[1] * after[1] < CORNER) return { into: before, out: after };
-  const [x, y] = [before[0] + after[0], before[1] + after[1]];
+  // A corner turns here and hardly either side of here; a bend, however
+  // tight, turns as much a little further on. Told by how far it turns
+  // alone, the crest of a small wave was a point and a small loop a
+  // polygon. (A little further on the same way: a zigzag's next point
+  // turns the other.)
+  const short = near / 2;
+  const here = turnAt(pts, i, short, turns);
+  const over = before.way[0] * after.way[0] + before.way[1] * after.way[1];
+  if (Math.abs(here) > CORNER && over < Math.cos(CORNER)) {
+    const sign = Math.sign(here);
+    const beside = Math.max(turnAt(pts, before.at, short, turns) * sign, turnAt(pts, after.at, short, turns) * sign);
+    if (Math.abs(here) > 2.2 * beside) {
+      return { into: toward(pts, i, -1, short)!.way, out: toward(pts, i, 1, short)!.way };
+    }
+  }
+  const [x, y] = [before.way[0] + after.way[0], before.way[1] + after.way[1]];
   const d = Math.hypot(x, y);
+  if (d < 1e-6) return { into: before.way, out: after.way };
   return { into: [x / d, y / d], out: [x / d, y / d] };
 }
-const CORNER = Math.cos(Math.PI / 6);
+/** A turn less than this is no corner. */
+const CORNER = Math.PI / 4;
 
 /** Whether the curve between two anchors leaves the line drawn between
  * them by more than `tol`, either way about. */
