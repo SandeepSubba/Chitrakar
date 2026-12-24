@@ -1036,7 +1036,7 @@ pub struct Session {
     /// page size it was traced on: the ants read it on every refresh, and
     /// a brushed region of a few thousand points was traced again each
     /// time, seconds an edit.
-    traced: std::sync::Mutex<Option<Traced>>,
+    traced: std::sync::Mutex<Vec<Traced>>,
     /// Which document this is, for the clipboard: a layer's id means
     /// something only in the document it was made in.
     origin: u64,
@@ -1256,7 +1256,7 @@ impl Session {
             serials: 0,
             undo: Vec::new(),
             forgotten: 0,
-            traced: std::sync::Mutex::new(None),
+            traced: std::sync::Mutex::new(Vec::new()),
             redo: Vec::new(),
             cleared_redo: None,
             page_kept: false,
@@ -7958,19 +7958,10 @@ impl Session {
         // the frame's own pixels: counted without it, a frame of 4800
         // square with shadows in groups stopped the engine. Where the
         // margin is what does not fit, the frame is drawn to its edge.
-        // And drawn to its edge, the copy each layer whose effects reach
-        // past that is drawn on, wider again (`draw_with_room`), as an
-        // export of part of the page counts it (`part_of_page`): a frame of
-        // forty-eight megapixels with a shadow over its edge stopped the
-        // engine.
         let deep = 1 + self.surfaces_deep_of(id).saturating_sub(1) as u64;
-        let reaches = self.export_past(scale) > 0;
-        let needs = |past: u32, copies: bool| {
-            let per = 16 * (deep + if copies { 2 } else { 0 }) + 4;
-            (pw as u64 + 2 * past as u64)
-                .saturating_mul(ph as u64 + 2 * past as u64)
-                .saturating_mul(per)
-        };
+        let past = chitrakar_render::artboard_margin(&self.doc, id, scale);
+        let (w, h) = (pw as u64, ph as u64);
+        let drawn = |past: u64, rows: u64| (w + 2 * past).saturating_mul(rows + 2 * past);
         // Less what the document's pictures hold, and the smaller copies of
         // them the canvas draws from, a third as much again: a frame at 2×
         // over sixteen photographs stopped the engine where every other
@@ -7988,16 +7979,23 @@ impl Session {
         let fits = |bytes: u64| {
             bytes <= most && (held < 1_000_000_000 || chitrakar_render::can_have(bytes as usize))
         };
-        let (past, whole) = chitrakar_render::artboard_margin(&self.doc, id, scale);
-        use chitrakar_render::{FrameRoom, MARGIN_MOST};
+        use chitrakar_render::MARGIN_MOST;
         let density = |bytes| chitrakar_codecs::with_density(bytes, self.doc.meta.dpi * scale);
-        let at_once = (pw as u64 + 2 * past as u64) * (ph as u64 + 2 * past as u64) <= MARGIN_MOST;
-        // Too large to be drawn with its margin at once, a band at a time.
-        let band = (16 * deep + 4).saturating_mul(MARGIN_MOST.max(
-            // (No fewer than 256 rows of it.)
-            (pw as u64 + 2 * past as u64) * (256 + 2 * past as u64),
-        ));
-        if past > 0 && whole && !at_once && fits(8 * pw as u64 * ph as u64 + band) {
+        let room_for = |past: u32| {
+            let pixels = drawn(past as u64, h);
+            pixels <= MARGIN_MOST && fits((16 * deep + 4) * pixels)
+        };
+        // Too large to be drawn with its margin at once, a band at a time:
+        // where that is a few of them. With a shadow as wide as the frame
+        // each has hardly a row of its own, and it took two minutes.
+        let past_twice = 2 * past as u64;
+        let rows = (MARGIN_MOST / (w + past_twice)).saturating_sub(past_twice);
+        if past > 0
+            && !room_for(past)
+            && rows >= 256
+            && h.div_ceil(rows) <= 6
+            && fits((16 * deep + 4) * MARGIN_MOST + 8 * w * h)
+        {
             let Some((w, h, rgba8)) =
                 chitrakar_render::artboard_in_bands(&self.doc, id, scale, MARGIN_MOST)?
             else {
@@ -8007,18 +8005,21 @@ impl Session {
                 .map(density)
                 .map_err(|e| EngineError::BadCommand(e.to_string()));
         }
-        let room = if past > 0 && at_once && fits(needs(past, !whole)) {
-            FrameRoom::Past
-        } else if fits(needs(0, reaches)) {
-            FrameRoom::Copies
-        } else if fits(needs(0, false)) {
-            FrameRoom::Edge
+        // And else a thousand pixels past each side, which is all but the
+        // far end of a shadow cast in from outside the frame.
+        let some = past.min(1024);
+        let past = if room_for(past) {
+            past
+        } else if room_for(some) {
+            some
+        } else if fits((16 * deep + 4) * w * h) {
+            0
         } else {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory to make a picture of {pw} × {ph}; make it smaller"
             )));
         };
-        let Some(surface) = chitrakar_render::artboard_pixels_with(&self.doc, id, scale, room)?
+        let Some(surface) = chitrakar_render::artboard_pixels_with(&self.doc, id, scale, past)?
         else {
             return Err(EngineError::BadCommand("that layer is not a frame".into()));
         };
@@ -10959,11 +10960,15 @@ impl Session {
             // of picking out a layer's brushed mask before anything here
             // needed it.
             let (w, h) = (self.doc.meta.width, self.doc.meta.height);
-            if let Ok(kept) = self.traced.lock() {
-                if let Some((m, kw, kh, rings)) = kept.as_ref() {
-                    if (*kw, *kh) == (w, h) && m == mask {
-                        return Ok(rings.clone());
-                    }
+            if let Ok(mut kept) = self.traced.lock() {
+                if let Some(i) = kept
+                    .iter()
+                    .position(|(m, kw, kh, _)| (*kw, *kh) == (w, h) && m == mask)
+                {
+                    let hit = kept.remove(i);
+                    let rings = hit.3.clone();
+                    kept.push(hit);
+                    return Ok(rings);
                 }
             }
             let clip = chitrakar_render::ClipRect {
@@ -10991,8 +10996,17 @@ impl Session {
             };
             let inside: Vec<bool> = cover.iter().map(|c| *c >= line).collect();
             let rings = chitrakar_render::trace_pixels(&inside, w, h);
+            // The last dozen, so that two kept regions asked about in turn,
+            // as the Export window does, are each looked at once — and no
+            // more than some megabytes of them.
             if let Ok(mut kept) = self.traced.lock() {
-                *kept = Some((mask.clone(), w, h, rings.clone()));
+                kept.push((mask.clone(), w, h, rings.clone()));
+                let points = |t: &Traced| t.3.iter().map(Vec::len).sum::<usize>();
+                while kept.len() > 1
+                    && (kept.len() > 12 || kept.iter().map(points).sum::<usize>() > 2_000_000)
+                {
+                    kept.remove(0);
+                }
             }
             return Ok(rings);
         };
@@ -17624,8 +17638,9 @@ impl Session {
             (width as f32 / self.doc.meta.width.max(1) as f32)
                 .max(height as f32 / self.doc.meta.height.max(1) as f32)
         };
+        let (w, h) = (width as f32 / scale, height as f32 / scale);
         chitrakar_doc::canvas_fits(width, height)
-            && Self::room_past(
+            && (Self::room_past(
                 width,
                 height,
                 self.export_past(scale),
@@ -17633,6 +17648,9 @@ impl Session {
                 self.surfaces_deep() + self.part_of_page(width, height, scale),
             )
             .is_some()
+                || self
+                    .bands_for([0.0, 0.0, w, h], (width, height), scale, sharpening)
+                    .is_some())
     }
 
     /// The most room past an export's edge there is memory for, from
@@ -17885,13 +17903,16 @@ impl Session {
         // already holding twenty-six photographs, the export's surfaces
         // could not be had and the engine stopped. Asked for and let go,
         // the room is the allocator's to hand straight back.
-        let Some(past) = Self::room_past(
-            pw,
-            ph,
-            past,
-            self.output_sharpen > 0.0,
-            self.surfaces_deep() + self.part_of_page(pw, ph, scale),
-        ) else {
+        let sharpen = self.output_sharpen > 0.0;
+        let deep = self.surfaces_deep() + self.part_of_page(pw, ph, scale);
+        let had = Self::room_past(pw, ph, past, sharpen, deep);
+        // Without room for all of it at once, a band at a time.
+        if had.is_none_or(|had| had < past) {
+            if let Some(bands) = self.bands_for([x, y, w, h], (pw, ph), scale, sharpen) {
+                return self.drawn_in_bands((pw, ph), to, bands);
+            }
+        }
+        let Some(past) = had else {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory left to make a picture of {pw} × {ph}; remove some layers, or make it smaller"
             )));
@@ -17920,6 +17941,111 @@ impl Session {
         )?;
         cut_back(&mut surface, past, pw, ph);
         Ok(surface)
+    }
+
+    /// How an export of `[x, y, w, h]` of the page, `out` pixels, can be
+    /// drawn a band at a time: the room past each band's edges and the rows
+    /// in each. None where a band would have to read further than that room
+    /// (a clone's source, a twirl's circle), or where even so there is not
+    /// the memory for it.
+    ///
+    /// Memory let go of is in pieces: with the pictures of a page's text
+    /// kept above where an A2 poster was drawn, it could be exported once
+    /// and was refused from then on. A band asks for pieces a good deal
+    /// smaller than the page.
+    fn bands_for(
+        &self,
+        [x, y, w, h]: [f32; 4],
+        (pw, ph): (u32, u32),
+        scale: f32,
+        sharpening: bool,
+    ) -> Option<(u32, u32)> {
+        const ROWS_LEAST: u32 = 256;
+        const PIXELS: u32 = 12_000_000;
+        // A filter over a shadow reads as far again as the shadow is cast.
+        let near = chitrakar_render::laid_reach(&self.doc, self.doc.root()) * scale;
+        let mut past = 0u32;
+        for _ in 0..8 {
+            let across = pw + 2 * past;
+            let rows = (PIXELS / across)
+                .saturating_sub(2 * past)
+                .clamp(ROWS_LEAST, ph.max(ROWS_LEAST));
+            // As far as any band reads.
+            let mut reach = 0.0f32;
+            let mut from = 0;
+            while from < ph {
+                let to = (from + rows).min(ph);
+                let (top, foot) = (
+                    y + from as f32 * h / ph as f32,
+                    y + to as f32 * h / ph as f32,
+                );
+                let band = [x, top, x + w, foot];
+                reach = reach.max(chitrakar_render::reach_past_box(&self.doc, band) as f32 * scale);
+                from = to;
+            }
+            reach += near;
+            if !(reach.is_finite() && reach + 2.0 <= PAST_THE_WINDOW as f32) {
+                return None;
+            }
+            let wants = if reach > 0.0 {
+                reach.ceil() as u32 + 2
+            } else {
+                0
+            };
+            if wants > past {
+                past = wants;
+                continue;
+            }
+            let out = pw as usize * ph as usize;
+            let band = across as usize * (rows + 2 * past) as usize * 16;
+            let mut pieces = vec![out * 16, out * 4];
+            if sharpening {
+                pieces.push(out * 16);
+            }
+            pieces.extend(std::iter::repeat_n(band, 2 + self.surfaces_deep()));
+            return chitrakar_render::can_have_each(&pieces).then_some((past, rows));
+        }
+        None
+    }
+
+    /// An export drawn a band at a time (`bands_for`): `to` takes the page
+    /// to its pixels.
+    fn drawn_in_bands(
+        &self,
+        (pw, ph): (u32, u32),
+        to: Transform,
+        (past, rows): (u32, u32),
+    ) -> Result<Surface, EngineError> {
+        let mut out = Surface::new(pw, ph);
+        let mut from = 0;
+        while from < ph {
+            let foot = (from + rows).min(ph);
+            let mut band = Surface::new(pw + 2 * past, foot - from + 2 * past);
+            let whole = ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: band.width,
+                y1: band.height,
+            };
+            let at = Transform {
+                e: to.e + past as f32,
+                f: to.f + past as f32 - from as f32,
+                ..to
+            };
+            // (With all any layer in it reaches, no layer takes a wider
+            // copy of it for its own.)
+            chitrakar_render::with_its_own_room(|| {
+                chitrakar_render::render_region_at(&self.doc, &mut band, whole, at)
+            })?;
+            for row in from..foot {
+                let here = ((row - from + past) * band.width + past) as usize;
+                let there = (row * pw) as usize;
+                out.pixels[there..there + pw as usize]
+                    .copy_from_slice(&band.pixels[here..here + pw as usize]);
+            }
+            from = foot;
+        }
+        Ok(out)
     }
 
     /// Lay `mark` on what goes out, or nothing (`None`, or no text): for
@@ -33853,6 +33979,104 @@ mod tests {
         });
         assert!(session.merge_layers(&[hidden]).is_err());
         assert!(session.merge_layers(&[]).is_err());
+    }
+
+    /// A page there is no room to draw at once is exported a band at a
+    /// time, and is the same picture; a band that would have to read
+    /// further than its room is not tried.
+    #[test]
+    fn a_page_exported_in_bands_is_the_page_exported_at_once() {
+        let mut s = Session::new(200, 700, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut card = filled_rect("Card", 120.0, 500.0);
+        card.transform = Transform {
+            a: 0.9,
+            b: 0.3,
+            c: -0.3,
+            d: 0.9,
+            e: 140.0,
+            f: 60.0,
+        };
+        card.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: -30.0,
+            dy: 40.0,
+            blur: 9.0,
+            spread: 0.0,
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 0.7,
+        }];
+        let blur = chitrakar_doc::Filter::GaussianBlur { sigma: 4.0 };
+        let grain = chitrakar_doc::Filter::Noise {
+            amount: 0.4,
+            grain: 2.0,
+            mono: false,
+            seed: 7,
+        };
+        let corners = chitrakar_doc::Filter::Vignette {
+            amount: 0.6,
+            radius: 0.3,
+            softness: 0.5,
+        };
+        for (i, node) in [
+            card,
+            Box::new(Node::filter("Blur", blur)),
+            filled_rect("Off the edge", 40.0, 690.0),
+            Box::new(Node::filter("Grain", grain)),
+            Box::new(Node::filter("Corners", corners)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node,
+            })
+            .unwrap();
+        }
+        for scale in [1.0f32, 0.7] {
+            let once = s.drawn_with_room(scale, None).unwrap();
+            let size = (once.width, once.height);
+            let (past, _) = s
+                .bands_for([0.0, 0.0, 200.0, 700.0], size, scale, true)
+                .unwrap();
+            assert!(past > 0);
+            let to = Transform {
+                a: size.0 as f32 / 200.0,
+                d: size.1 as f32 / 700.0,
+                ..Default::default()
+            };
+            let bands = s.drawn_in_bands(size, to, (past, 53)).unwrap();
+            // As much as each covers: a pixel a 255th there may be rounded
+            // to nothing on one side.
+            let laid = |s: &Surface| -> Vec<[f32; 4]> {
+                s.pixels.iter().map(|p| [p.r, p.g, p.b, p.a]).collect()
+            };
+            let off = laid(&once)
+                .iter()
+                .flatten()
+                .zip(laid(&bands).iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(off < 0.004, "{off} apart at {scale}");
+        }
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 5,
+            node: Box::new(Node::filter(
+                "Far",
+                chitrakar_doc::Filter::GaussianBlur { sigma: 900.0 },
+            )),
+        })
+        .unwrap();
+        assert!(s
+            .bands_for([0.0, 0.0, 200.0, 700.0], (200, 700), 1.0, false)
+            .is_none());
     }
 
     #[test]

@@ -286,6 +286,9 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
              so its letters cannot be sized by it"
         ));
     }
+    if let Some(why) = outlines_missing(&bytes) {
+        return Err(why);
+    }
     if let Some(why) = rules_past_reason(&bytes) {
         return Err(why);
     }
@@ -317,6 +320,52 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
         .insert(name.to_string(), fonts);
     FACES_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// Why a face has no letters to draw, if it has none: a file cut short,
+/// whose tables say they go on past its end, or one that holds pictures of
+/// letters alone. Taken, all the text set in it was gone without a word.
+fn outlines_missing(bytes: &[u8]) -> Option<String> {
+    let be = |at: usize, n: usize| -> Option<usize> {
+        let b = bytes.get(at..at.checked_add(n)?)?;
+        Some(b.iter().fold(0, |v, b| v << 8 | *b as usize))
+    };
+    let dir = if bytes.starts_with(b"ttcf") {
+        be(12, 4)?
+    } else {
+        0
+    };
+    let (mut outlines, mut short) = (false, false);
+    for i in 0..be(dir + 4, 2)? {
+        let entry = dir + 12 + 16 * i;
+        let (Some(tag), Some(from), Some(long)) = (
+            bytes.get(entry..entry + 4),
+            be(entry + 8, 4),
+            be(entry + 12, 4),
+        ) else {
+            short = true;
+            break;
+        };
+        let drawn = matches!(tag, b"glyf" | b"CFF " | b"CFF2");
+        outlines |= drawn && long > 0;
+        // (The others a letter needs; one with a layout table cut off still
+        // draws, unshaped.)
+        if drawn
+            || matches!(
+                tag,
+                b"loca" | b"head" | b"hhea" | b"hmtx" | b"maxp" | b"cmap"
+            )
+        {
+            short |= from.checked_add(long).is_none_or(|end| end > bytes.len());
+        }
+    }
+    if short {
+        Some("this font file is cut short: part of its letters is missing".into())
+    } else if !outlines {
+        Some("this face has no outlines to draw its letters from".into())
+    } else {
+        None
+    }
 }
 
 /// The most pieces one glyph may be drawn from, all its composites
@@ -1579,7 +1628,8 @@ fn fonts_for(spec: &TextSpec) -> &'static Fonts {
 /// rasterizer has to supply itself because no registered face does.
 ///
 /// A face family is looked up by the suffixes type has always used —
-/// "… Bold", "… Italic", "… Bold Italic" — and whatever the family does
+/// "… Bold", "… Italic", "… Bold Italic", or "…-Bold" and
+/// "…-BoldItalic" as font files are named — and whatever the family does
 /// not answer for is synthesized: a lean for an italic with no oblique
 /// cut, a thickening for a bold with no bold cut. Asking for bold italic
 /// when only the italic is registered gets the italic face thickened,
@@ -1596,64 +1646,111 @@ struct Setting {
 }
 
 fn setting(spec: &TextSpec) -> Setting {
-    let (want_bold, want_italic) = (spec.bold, spec.italic);
-    if !want_bold && !want_italic {
-        return Setting {
-            fonts: upright_for(spec),
-            twin: None,
-            lean: false,
-            thicken: false,
-        };
-    }
-    // Most specific first: a family that has the cut asked for supplies
-    // both, one that has only half of it supplies that half.
-    let candidates: &[(&[&str], bool, bool)] = match (want_bold, want_italic) {
-        (true, true) => &[
-            (&["Bold Italic", "Bold Oblique"], false, false),
-            (&["Italic", "Oblique"], true, false),
-            (&["Bold"], false, true),
-        ],
-        (true, false) => &[(&["Bold"], false, false)],
-        (false, true) => &[(&["Italic", "Oblique"], false, false)],
-        (false, false) => &[],
-    };
-    for (suffixes, thicken, lean) in candidates {
-        if let Some(name) = twin_name(spec, suffixes) {
-            if let Some(fonts) = registry().read().ok().and_then(|r| r.get(&name).copied()) {
-                return Setting {
-                    fonts,
-                    twin: Some(name),
-                    lean: *lean,
-                    thicken: *thicken,
-                };
-            }
-        }
-    }
-    Setting {
+    let own = |lean: bool, thicken: bool| Setting {
         fonts: upright_for(spec),
         twin: None,
-        lean: want_italic,
-        thicken: want_bold,
+        lean,
+        thicken,
+    };
+    if !spec.bold && !spec.italic {
+        return own(false, false);
     }
-}
-
-/// The registered name of the block family's twin carrying one of
-/// `suffixes` — or the block's own face when it already is that twin, so
-/// a bold set directly in a bold face is not thickened a second time.
-fn twin_name(spec: &TextSpec, suffixes: &[&str]) -> Option<String> {
     let base = if spec.font.is_empty() {
         DEFAULT_FONT
     } else {
         spec.font.as_str()
     };
-    let registry = registry().read().ok()?;
-    if suffixes.iter().any(|s| base.ends_with(&format!(" {s}"))) {
-        return registry.contains_key(base).then(|| base.to_string());
+    // A block set directly in a bold face is not made bold a second time,
+    // and its italic is the family's bold italic. (Where that face is here:
+    // drawn in the bundled one, it is neither.)
+    let (_, has_bold, has_italic) = match registry().read() {
+        Ok(r) if r.contains_key(base) => cut_of(base),
+        _ => (base, false, false),
+    };
+    let (lean, thicken) = (spec.italic && !has_italic, spec.bold && !has_bold);
+    if !lean && !thicken {
+        return own(false, false);
     }
-    suffixes
-        .iter()
-        .map(|suffix| format!("{base} {suffix}"))
-        .find(|name| registry.contains_key(name))
+    let both = (spec.bold || has_bold) && (spec.italic || has_italic);
+    // Most specific first: a family that has the cut asked for supplies
+    // both, one that has only half of it supplies that half.
+    let candidates: &[(&[&str], bool, bool)] = match (both, thicken) {
+        (true, _) if has_bold || has_italic => &[(&["Bold Italic", "Bold Oblique"], false, false)],
+        (true, _) => &[
+            (&["Bold Italic", "Bold Oblique"], false, false),
+            (&["Italic", "Oblique"], true, false),
+            (&["Bold"], false, true),
+        ],
+        (false, true) => &[(&["Bold"], false, false)],
+        (false, false) => &[(&["Italic", "Oblique"], false, false)],
+    };
+    for (cuts, thicken, lean) in candidates {
+        if let Some((name, fonts)) = twin_of(base, cuts) {
+            return Setting {
+                fonts,
+                twin: Some(name),
+                lean: *lean,
+                thicken: *thicken,
+            };
+        }
+    }
+    own(lean, thicken)
+}
+
+/// A face's family, and whether its name says it is that family's bold and
+/// its italic: "Acme Bold Italic", and "Acme-BoldItalic" as the files a
+/// family is handed out in are named. "Acme-Regular" is "Acme", neither.
+fn cut_of(name: &str) -> (&str, bool, bool) {
+    const CUTS: [(&str, bool, bool); 8] = [
+        ("Bold Italic", true, true),
+        ("BoldItalic", true, true),
+        ("Bold Oblique", true, true),
+        ("BoldOblique", true, true),
+        ("Italic", false, true),
+        ("Oblique", false, true),
+        ("Bold", true, false),
+        ("Regular", false, false),
+    ];
+    for (cut, bold, italic) in CUTS {
+        let Some(stem) = name.strip_suffix(cut) else {
+            continue;
+        };
+        if let Some(stem) = stem.strip_suffix([' ', '-', '_']) {
+            if !stem.is_empty() {
+                return (stem, bold, italic);
+            }
+        }
+    }
+    (name, false, false)
+}
+
+/// The names a family's `cut` may go by, for a face of it called `base`.
+fn cut_names(base: &str, cut: &str) -> Vec<String> {
+    let run = cut.replace(' ', "");
+    let mut names = Vec::new();
+    for stem in [base, cut_of(base).0] {
+        for name in [
+            format!("{stem} {cut}"),
+            format!("{stem}-{run}"),
+            format!("{stem} {run}"),
+            format!("{stem}_{run}"),
+            // "Acme-SemiBold" and "Acme-SemiBoldItalic".
+            format!("{stem}{run}"),
+        ] {
+            if name != base && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// The registered twin of `base` carrying one of `cuts`, by its name.
+fn twin_of(base: &str, cuts: &[&str]) -> Option<(String, &'static Fonts)> {
+    let registry = registry().read().ok()?;
+    cuts.iter()
+        .flat_map(|cut| cut_names(base, cut))
+        .find_map(|name| registry.get(&name).copied().map(|fonts| (name, fonts)))
 }
 
 fn upright_for(spec: &TextSpec) -> &'static Fonts {
@@ -1686,8 +1783,7 @@ pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
             (false, true) => &["Italic", "Oblique"],
             (false, false) => &[],
         };
-        for cut in cuts {
-            let name = format!("{base} {cut}");
+        for name in cuts.iter().flat_map(|cut| cut_names(base, cut)) {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -1716,7 +1812,9 @@ pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<Str
         // The first cut there is, asked for in the order `setting` asks.
         let first = |held: &dyn Fn(&str) -> bool| {
             cuts.iter().position(|cut| {
-                base.ends_with(&format!(" {cut}")) || held(&format!("{base} {cut}"))
+                let (_, bold, italic) = cut_of(base);
+                (bold, italic) == (cut.contains("Bold"), *cut != "Bold")
+                    || cut_names(base, cut).iter().any(|name| held(name))
             })
         };
         if first(carried) != first(&|name| carried(name) || has_font(name)) {
@@ -6336,6 +6434,70 @@ mod tests {
             ["Weight Test", "Weight Test Bold"],
             "the twin has to travel with the file"
         );
+    }
+
+    /// The cuts of a family named as its files are: "Acme-Regular" is made
+    /// bold in "Acme-Bold", which is bold already, and its italic is
+    /// "Acme-BoldItalic".
+    #[test]
+    fn a_family_named_as_its_files_are_finds_its_cuts() {
+        const SANS: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        const BOLD: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSans-Bold.ttf");
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        register_font("Files-Regular", SANS.to_vec()).unwrap();
+        register_font("Files-Bold", BOLD.to_vec()).unwrap();
+        let set = |font: &str, bold: bool, italic: bool| {
+            let mut spec = spec("Heavy", 32.0);
+            spec.font = font.into();
+            (spec.bold, spec.italic) = (bold, italic);
+            let s = setting(&spec);
+            (s.twin, s.lean, s.thicken)
+        };
+        let twin = |name: &str| Some(name.to_string());
+        assert_eq!(
+            set("Files-Regular", true, false),
+            (twin("Files-Bold"), false, false)
+        );
+        assert_eq!(set("Files-Bold", true, false), (None, false, false));
+        // No bold italic yet: the bold, leaned.
+        assert_eq!(set("Files-Bold", false, true), (None, true, false));
+        assert_eq!(
+            set("Files-Regular", true, true),
+            (twin("Files-Bold"), true, false)
+        );
+        register_font("Files-BoldItalic", SERIF.to_vec()).unwrap();
+        for (font, bold, italic) in [
+            ("Files-Regular", true, true),
+            ("Files-Bold", false, true),
+            ("Files-Bold", true, true),
+        ] {
+            assert_eq!(
+                set(font, bold, italic),
+                (twin("Files-BoldItalic"), false, false),
+                "{font} {bold} {italic}"
+            );
+        }
+        // A family whose own name ends in none of these is what it is.
+        assert_eq!(cut_of("Acme"), ("Acme", false, false));
+        assert_eq!(
+            cut_of("Acme-SemiBold"),
+            ("Acme-SemiBold", false, false),
+            "nor is a semi-bold a bold"
+        );
+        assert_eq!(cut_of(" Bold"), (" Bold", false, false));
+    }
+
+    /// A font file cut short is refused, not taken and then drawn from as
+    /// though it held no letters.
+    #[test]
+    fn a_font_file_cut_short_is_refused() {
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        for part in [20, 50, 70] {
+            let cut = MONO[..MONO.len() * part / 100].to_vec();
+            assert!(register_font("Cut short", cut).is_err(), "{part}%");
+        }
+        assert!(!has_font("Cut short"));
+        register_font("Not cut short", MONO.to_vec()).unwrap();
     }
 
     /// Asked for both when the family has only the italic, the italic cut

@@ -831,6 +831,9 @@ const webLocks = (): Locks | null =>
  * longer: the page a reload replaces lets its lock go a little after the
  * new one starts, and the reloaded page is the same tab, whose draft is
  * in slot 0. Without locks (an older browser), every tab is slot 0. */
+/** Whether the browser would not have the places asked about at all, as
+ * where a site's data is blocked: not that they were taken. */
+let locksRefused = false;
 async function claimDraftSlot(): Promise<number> {
   const locks = webLocks();
   if (!locks) return 0;
@@ -846,7 +849,10 @@ async function claimDraftSlot(): Promise<number> {
           // Held for the life of the tab, or until it takes another.
           return new Promise<void>((release) => (ownSlotRelease = release));
         })
-        .catch(() => resolve(false));
+        .catch(() => {
+          locksRefused = true;
+          resolve(false);
+        });
     });
   // The slot this tab held before a reload, which the tab keeps (as it
   // keeps its session's storage), asked for first and a moment longer:
@@ -2216,6 +2222,18 @@ function straightLine(shape: VectorShape): boolean {
  * number as one moved the layer by the rounding. */
 function asGiven(el: HTMLInputElement): boolean {
   return el.value === el.defaultValue;
+}
+
+/** Whether each paragraph with words in it reads leftward, by its first
+ * letter, as the page and a browser both ask it. */
+function paragraphsLeftward(text: string): boolean[] {
+  return text
+    .split("\n")
+    .map((p) => /\p{L}/u.exec(p)?.[0])
+    .filter((c) => c !== undefined)
+    .map((c) =>
+      /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}\p{Script=Samaritan}\p{Script=Mandaic}\p{Script=Adlam}]/u.test(c),
+    );
 }
 
 function isTextEntry(target: EventTarget | null): boolean {
@@ -4474,7 +4492,9 @@ export function App() {
         setImportNotes({
           name: "This tab",
           notes: [
-            "no crash draft is kept here: all eight places for one are taken, by other tabs open and by drafts they are still offering back. Save this work, or answer those drafts or close another tab, and reload this one.",
+            locksRefused
+              ? "no crash draft is kept here: the browser is not letting this site store anything. Save this work as you go, or allow this site its data in the browser\u2019s settings and reload."
+              : "no crash draft is kept here: all eight places for one are taken, by other tabs open and by drafts they are still offering back. Save this work, or answer those drafts or close another tab, and reload this one.",
           ],
         });
       return n;
@@ -6235,9 +6255,12 @@ export function App() {
    * "Add text" in the middle of the view. */
   const dropText = (x: number, y: number) => {
     if (!session) return;
+    // A path half drawn goes in before it: put down after, by the change
+    // of tool, it was picked in the text's place and no box opened.
+    if (tool === "Pen" && penPoints.length >= 2) finishPath(false);
     bumpShapeCount();
     const place = placeAt(x, y);
-    const before = new Set(layers.map((l) => l.id));
+    const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
     try {
     run({
       AddNode: {
@@ -6288,7 +6311,7 @@ export function App() {
     if (added) {
       setSelected(added.id as NodeId);
       setMultiSel([]);
-      typeIntoNewText.current = true;
+      typeIntoNewText.current = added.id as NodeId;
       justDropped.current = { mark: session.history_mark(), at: performance.now(), pointer: null };
     }
   };
@@ -8108,7 +8131,9 @@ export function App() {
     if (was !== "Pen" || tool === "Pen") return;
     const kept = penKept.current;
     penKept.current = { pts: [], hs: [] };
-    if (kept.pts.length >= 2) finishPath(false, undefined, kept);
+    // (Not one the change of tool came with already put in: a text added
+    // from the menu put the path in twice, the second over the text.)
+    if (kept.pts.length >= 2 && putDown.current !== kept.pts) finishPath(false, undefined, kept);
   }, [tool]);
 
   const abandonGesture = () => {
@@ -8153,7 +8178,7 @@ export function App() {
       setInkFrom(acted.inkFrom);
     }
     if (session && dropUndone) {
-      typeIntoNewText.current = false;
+      typeIntoNewText.current = null;
       setInlineText(null);
       session.cancel_preview();
       session.take_back();
@@ -9282,13 +9307,21 @@ export function App() {
       // nothing and let the path go instead of putting an anchor there.
       if (
         selected !== null &&
-        !e.altKey &&
         selectedKind &&
         typeof selectedKind === "object" &&
         "Vector" in selectedKind &&
         "Path" in selectedKind.Vector.shape
       ) {
         try {
+          // With alt, the scissors (below), from either side as well.
+          if (e.altKey) {
+            const parts = session.cut_path_at(selected, x, y, 10 / view.zoom);
+            pickedAnchorRef.current = null;
+            setSelected(parts[parts.length - 1] ?? selected);
+            setMultiSel([]);
+            refresh(session);
+            return;
+          }
           // The anchor just put on is the one last taken hold of: what
           // Delete or a cut acts on next, and the indices after it moved.
           pickedAnchorRef.current = {
@@ -12177,8 +12210,9 @@ export function App() {
     };
   }, []);
 
-  /** Every text layer's block, read from the engine, beside its id. */
-  const textBlocks = (): { id: NodeId; spec: TextSpec }[] => {
+  /** Every text layer's block, read from the engine, beside its id: or
+   * those of the locked ones, which are only counted. */
+  const textBlocks = (locked = false): { id: NodeId; spec: TextSpec }[] => {
     if (!session) return [];
     const out: { id: NodeId; spec: TextSpec }[] = [];
     // Not a locked layer's, or one inside a locked group: a lock says the
@@ -12189,7 +12223,7 @@ export function App() {
       return false;
     };
     for (const l of layers) {
-      if (l.kind !== "text" || lockedHere(l)) continue;
+      if (l.kind !== "text" || lockedHere(l) !== locked) continue;
       try {
         const kind = JSON.parse(session.kind_json(l.id)) as NodeKind;
         if (typeof kind === "object" && "Text" in kind) out.push({ id: l.id as NodeId, spec: kind.Text });
@@ -12202,14 +12236,16 @@ export function App() {
 
   /** How many times the words are in the document's text, and in how
    * many layers, for the window to say before anything is replaced. */
-  const findInText = (find: string, opts: FindOptions): { matches: number; layers: number } => {
+  const findInText = (find: string, opts: FindOptions): { matches: number; layers: number; locked: number } => {
     let [matches, inLayers] = [0, 0];
     for (const { spec } of textBlocks()) {
       const n = matchesIn(spec.text, find, opts).length;
       matches += n;
       if (n > 0) inLayers += 1;
     }
-    return { matches, layers: inLayers };
+    const locked =
+      find.length === 0 ? 0 : textBlocks(true).filter(({ spec }) => matchesIn(spec.text, find, opts).length > 0).length;
+    return { matches, layers: inLayers, locked };
   };
 
   /** Every match in every text layer replaced, as one step of history,
@@ -12908,13 +12944,18 @@ export function App() {
   beginInlineRef.current = beginInlineText;
   /** A block just dropped by the Text tool, to open for typing once it
    * is the picked layer (the render after it was added). */
-  const typeIntoNewText = useRef(false);
+  const typeIntoNewText = useRef<NodeId | null>(null);
   useEffect(() => {
-    if (!typeIntoNewText.current) return;
+    const added = typeIntoNewText.current;
+    if (added === null) return;
+    // Not for a render from before the press, which can come after it on
+    // a busy page: it asked, found the layer picked before, and no box
+    // opened, and the words typed picked tools.
+    if (!layers.some((l) => l.id === added)) return;
     // Asked once, in the render after the block was added: if it is not
     // the picked layer then, nothing later is opened in its place.
-    typeIntoNewText.current = false;
-    if (selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) beginInlineText(true);
+    typeIntoNewText.current = null;
+    if (selected === added && selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) beginInlineText(true);
   });
   /** The on-canvas editor's selection as it was before the latest
    * keystroke, so the keystroke's edit is known exactly (`editOf`). */
@@ -13525,7 +13566,7 @@ export function App() {
         const one = layerAt(selectionSet[0]);
         if (one && !at?.closest(".layer-list, .comps, .palette, [role='menu']")) {
           e.preventDefault();
-          setRenaming({ id: one.id, value: one.name });
+          startRename(one);
           return;
         }
       }
@@ -13750,6 +13791,12 @@ export function App() {
         e.target instanceof HTMLSelectElement ||
         isTextEntry(e.target);
       if (!step || !session || inControl || aWindowIsUp()) {
+        return;
+      }
+      // Not while a stroke is being laid down, as no other key is: it moved
+      // the layer painted on, and split the stroke in two steps.
+      if (paintingRef.current || toolDragRef.current?.tool === "Brush") {
+        e.preventDefault();
         return;
       }
       // On a layer's row the arrows go through the list, as they do in
@@ -15110,6 +15157,22 @@ export function App() {
   const jumpHistory = (delta: number) => {
     if (!session || delta === 0) return;
     const fromList = !!document.activeElement?.closest(".history");
+    // A path half drawn is put down first, a step ahead of where the jump
+    // goes, as words being typed are. Left in hand, it was put down on the
+    // page of long ago by the next key, and every step since went with it.
+    // Where there are steps ahead already it is let go of: put down there
+    // it would take them.
+    if (tool === "Pen" && penPoints.length > 0) {
+      const steps = () => JSON.parse(session.history_json()) as { past: string[]; future: string[] };
+      const was = steps();
+      if (was.future.length === 0 && penPoints.length >= 2) {
+        finishPath(false);
+        delta -= steps().past.length - was.past.length;
+      }
+      setPenPoints([]);
+      setPenHandles([]);
+      penDragRef.current = null;
+    }
     session.jump(delta);
     // As an undo lets go of it: a jump back past an anchor put on left
     // its number standing, and Delete took a corner off the square. And of
@@ -18764,7 +18827,7 @@ export function App() {
           },
         });
       }
-    });
+    }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
   };
 
   /** A `.cube` file read into the document as a colour lookup's table,
@@ -18783,7 +18846,7 @@ export function App() {
       }
       if (lookupFor.current === "replace") setKind(kind, false);
       else putAdjustment(lookupFor.current === "only", "Colour lookup", kind);
-    });
+    }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
   };
 
   const loadIccProfile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -18820,7 +18883,7 @@ export function App() {
         setGamutWarn(false);
         alert(`The profile is loaded for the inks, but ${proofingTrouble(err)}`);
       }
-    });
+    }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
   };
 
   /** The screen's own profile. Everything shown is taken from sRGB to
@@ -18841,7 +18904,7 @@ export function App() {
       } catch (err) {
         alert(`Could not use monitor profile: ${said(err)}`);
       }
-    });
+    }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
   };
 
   const clearScreenProfile = () => {
@@ -22268,11 +22331,18 @@ export function App() {
                 widest !== undefined && widest > spec.width + 0.5 && (spec.align === "Center" || spec.align === "Right")
                   ? widest
                   : spec.width;
-              let breaksElsewhere = false;
+              // A justified paragraph that reads leftward ends at the block's
+              // right edge, which such a word puts further off: its lines
+              // are laid out that much further along. One of each kind has
+              // no one box, and is typed as what it is.
+              const leftward = spec.align === "Justify" && spec.width > 0 ? paragraphsLeftward(spec.text) : [];
+              const along =
+                widest !== undefined && leftward.includes(true) ? Math.max(0, widest - spec.width) : 0;
+              let breaksElsewhere = along > 0.5 && leftward.includes(false);
               const extra = (() => {
                 if (!(spec.width > 0) || most === undefined) return 0;
                 const room = Math.min(0.5 + spec.width * 0.002, (most - least) / 2);
-                breaksElsewhere = wide > spec.width && wide > most;
+                breaksElsewhere ||= wide > spec.width && wide > most;
                 return Math.min(most - room, Math.max(least + room, wide)) - wide;
               })();
               // A browser counts the tracking after a line's last letter,
@@ -22314,13 +22384,13 @@ export function App() {
                     // by the padding before it, in the block's own space.
                     transform: `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e - t.a * before - t.c * lift) * z}, ${view.y + (t.f - t.b * before - t.d * lift) * z})`,
                     width: spec.width > 0 ? wide + extra : Math.max(0, across + trail),
-                    paddingLeft: padBefore,
+                    paddingLeft: padBefore + along,
                     // And room for a word longer than the wrap, which
                     // runs past it on the page.
                     paddingRight:
                       spec.size -
                       padBefore +
-                      (spec.width > 0 ? Math.max(0, across - wide) : 0),
+                      (spec.width > 0 ? Math.max(0, across - wide - along) : 0),
                     height: selLocal[3] - selLocal[1] + spec.size + Math.max(0, lift),
                     fontFamily: `"${spec.font || "DejaVu Sans"}", sans-serif`,
                     // The document's size is the ascent-to-descent height;
@@ -23348,7 +23418,8 @@ export function App() {
                       !selectionSet.includes(l.id) && selectionSet.length === 1 && reachedRow.current !== l.id
                         ? layerAt(selectionSet[0])
                         : null;
-                    setRenaming(one ? { id: one.id, value: one.name } : { id: l.id, value: l.name });
+                    if (one) startRename(one);
+                    else setRenaming({ id: l.id, value: l.name });
                   }
                 }}
                 onPointerDown={(e) => onRowPointerDown(e, l.id)}
@@ -25036,7 +25107,7 @@ function FindReplaceDialog({
   onReplace,
   onCancel,
 }: {
-  count: (find: string, opts: FindOptions) => { matches: number; layers: number };
+  count: (find: string, opts: FindOptions) => { matches: number; layers: number; locked: number };
   onReplace: (find: string, replace: string, opts: FindOptions) => void;
   onCancel: () => void;
 }) {
@@ -25105,10 +25176,14 @@ function FindReplaceDialog({
         </label>
         <p className="found" aria-live="polite">
           {find.length === 0
-            ? "Every text layer is searched."
+            ? "Every text layer is searched but the locked ones, which are left as they are."
             : found.matches === 0
-              ? "Not found in any text layer."
-              : `${found.matches} found in ${found.layers} ${found.layers === 1 ? "layer" : "layers"}.`}
+              ? found.locked > 0
+                ? "Found only in locked text, which is left as it is."
+                : "Not found in any text layer."
+              : `${found.matches} found in ${found.layers} ${found.layers === 1 ? "layer" : "layers"}${
+                  found.locked > 0 ? `, and in ${found.locked} locked, left as ${found.locked === 1 ? "it is" : "they are"}` : ""
+                }.`}
         </p>
         <div className="modal-actions">
           <button className="mask-button" onClick={onCancel}>Cancel</button>
@@ -29517,11 +29592,16 @@ function KindProps({
                 : undefined;
               return (said ?? t.font ?? "") as string;
             };
-            const named = () => pickedFont().endsWith(" Bold");
+            // (Or by a file's name: "Acme-Bold" beside "Acme-Regular".)
+            const named = () => /.[ _-]Bold$/.test(pickedFont());
+            const regularOf = (font: string) => {
+              const family = font.replace(/[ _-]Bold$/, "");
+              return [family, `${family}-Regular`, `${family} Regular`, `${family}_Regular`].find((f) => fonts.includes(f));
+            };
             // A bold face added by itself has no regular to go back to:
             // taken off its name all the same, the text was set in the
             // bundled face, under a name nothing answers to.
-            const alone = () => named() && !fonts.includes(pickedFont().slice(0, -" Bold".length));
+            const alone = () => named() && regularOf(pickedFont()) === undefined;
             // Read afresh on the press rather than reusing what the last
             // render worked out: a selection can move between the two,
             // and then the answer is about the wrong stretch of text.
@@ -29540,12 +29620,12 @@ function KindProps({
                   onEdit(
                     bolded() && named()
                       ? selection()
-                        ? styled({ bold: false, font: pickedFont().slice(0, -" Bold".length) })
+                        ? styled({ bold: false, font: regularOf(pickedFont()) })
                         : {
                             Text: {
                               ...t,
                               bold: false,
-                              font: t.font.slice(0, -" Bold".length),
+                              font: regularOf(pickedFont()) ?? t.font,
                             },
                           }
                       : styled({ bold: !bolded() }),

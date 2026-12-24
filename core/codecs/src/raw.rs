@@ -243,7 +243,10 @@ pub fn unpack(packed: &[u8]) -> Result<RawPhoto, CodecError> {
             let n = cur.u32s(1)?[0] as usize;
             Ok(crate::opcodes::parse(cur.take(n)?))
         };
-        let (two, three) = (list()?, list()?);
+        let (two, mut three) = (list()?, list()?);
+        // Tones are put over the sensor's values, not the picture: kept
+        // here, a file with nothing of a lens's offered its corrections.
+        three.retain(|op| !matches!(op, crate::opcodes::Op::Tones(_)));
         if frame.width > 0 && frame.height > 0 {
             if !two.is_empty() {
                 crate::develop::mosaic_gains(&mut photo, &two, &frame);

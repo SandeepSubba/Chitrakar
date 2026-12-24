@@ -413,6 +413,13 @@ fn combine_nudged(a: &[Ring], b: &[Ring], op: BoolOp, a_traced: bool) -> Option<
         }
     }
     let given = combine_traced(a, b, op, a_traced);
+    // Only an answer that is the two combined, wherever it is looked at: a
+    // frame and a rectangle from its hole's corner to its own lost shared
+    // edges, and what was left closed up as one outline of the whole frame.
+    // (An exclusion's is the outlines kept whole.)
+    let clear = (reach_of(a).max(reach_of(b)) / 400.0).clamp(4.0 / 512.0, 0.75);
+    let right = |rings: &[Ring]| op == BoolOp::Exclude || agrees_clear(a, b, rings, op, clear);
+    let given = given.filter(|g| right(g));
     // An answer with the two sharing an edge can have been traced down
     // both sides of it, a seam or the frame of a corner taken away: that
     // is asked nudged as well, and the fewest outlines are the answer.
@@ -497,7 +504,7 @@ fn combine_nudged(a: &[Ring], b: &[Ring], op: BoolOp, a_traced: bool) -> Option<
             // Something before nothing, then the fewest.
             let rank = |r: &Vec<Ring>| (r.is_empty(), r.len());
             let fewer = found.as_ref().is_none_or(|f| rank(&rings) < rank(f));
-            if fewer {
+            if fewer && right(&rings) {
                 let one = rings.len() == 1;
                 found = Some(rings);
                 if one {
@@ -514,8 +521,11 @@ fn combine_nudged(a: &[Ring], b: &[Ring], op: BoolOp, a_traced: bool) -> Option<
         let nothing = leaves_nothing(a, b, op) || leaves_nothing(a, &moved_by(NUDGE, NUDGE), op);
         return nothing.then(Vec::new);
     };
-    // Thinner on average than two nudges.
-    Some(without_slivers(rings, 2.0 * NUDGE))
+    // Thinner on average than two nudges. (An outline that crosses itself
+    // can have two sides that cancel, and is no sliver: a shape of three
+    // united went with them.)
+    let slim = without_slivers(rings.clone(), 2.0 * NUDGE);
+    Some(if right(&slim) { slim } else { rings })
 }
 
 /// Where an answer worked out with a shape nudged is put back: the
@@ -888,8 +898,24 @@ pub fn without_slivers(rings: Vec<Ring>, thinnest: f32) -> Vec<Ring> {
 /// went wrong — rings judged inside out where one touches another — is
 /// caught here, for the caller to answer some other way.
 pub fn agrees(a: &[Ring], b: &[Ring], result: &[Ring], op: BoolOp) -> bool {
+    agrees_clear(a, b, result, op, 0.75)
+}
+
+/// The longer side of the box round some rings.
+fn reach_of(rings: &[Ring]) -> f32 {
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in rings.iter().flatten() {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0)
+}
+
+/// [`agrees`] at points `clear` of every edge.
+fn agrees_clear(a: &[Ring], b: &[Ring], result: &[Ring], op: BoolOp, clear: f32) -> bool {
     const SAMPLES: usize = 32;
-    const CLEAR: f32 = 0.75;
     let points = a.iter().chain(b).flatten();
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in points {
@@ -901,7 +927,7 @@ pub fn agrees(a: &[Ring], b: &[Ring], result: &[Ring], op: BoolOp) -> bool {
     if !(x0 < x1 && y0 < y1) {
         return true;
     }
-    // Inside (even-odd), and whether within `CLEAR` of an edge.
+    // Inside (even-odd), and whether within `clear` of an edge.
     let read = |p: [f32; 2], rings: &[Ring]| -> (bool, bool) {
         let (mut odd, mut near) = (false, false);
         for ring in rings {
@@ -922,7 +948,7 @@ pub fn agrees(a: &[Ring], b: &[Ring], result: &[Ring], op: BoolOp) -> bool {
                         0.0
                     };
                     let (cx, cy) = (s[0] + t * dx - p[0], s[1] + t * dy - p[1]);
-                    near = cx * cx + cy * cy <= CLEAR * CLEAR;
+                    near = cx * cx + cy * cy <= clear * clear;
                 }
             }
         }
@@ -1681,6 +1707,50 @@ mod tests {
 
     /// Two boxes as wide as a page for print, sharing both side edges,
     /// combine as two small ones do.
+    /// An answer is only one that is the two combined: a frame and a square
+    /// from its hole's corner to its own came out as the whole frame, its
+    /// hole filled; and a shape crossing itself was dropped from a union as
+    /// a sliver, its two halves cancelling.
+    #[test]
+    fn an_answer_is_the_two_combined() {
+        let frame = vec![square(0.0, 0.0, 100.0), square(20.0, 20.0, 60.0)];
+        let cut = vec![square(20.0, 20.0, 80.0)];
+        for (op, want) in [
+            (BoolOp::Subtract, 3600.0),
+            (BoolOp::Intersect, 2800.0),
+            (BoolOp::Union, 10_000.0),
+        ] {
+            let got = combine_or_nudge(&frame, &cut, op).unwrap();
+            assert!(agrees(&frame, &cut, &got, op), "{op:?}: {got:?}");
+            let covers: f32 = (0..100 * 100)
+                .filter(|i| {
+                    let p = [(i % 100) as f32 + 0.5, (i / 100) as f32 + 0.5];
+                    // Even-odd over every ring.
+                    got.iter()
+                        .flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()])))
+                        .filter(|(s, e)| {
+                            (s[1] > p[1]) != (e[1] > p[1])
+                                && p[0] < s[0] + (p[1] - s[1]) / (e[1] - s[1]) * (e[0] - s[0])
+                        })
+                        .count()
+                        % 2
+                        == 1
+                })
+                .count() as f32;
+            assert!((covers - want).abs() < 2.0, "{op:?} covers {covers}");
+        }
+        let crossed = vec![vec![
+            [120.0, 100.0],
+            [60.0, 180.0],
+            [100.0, 160.0],
+            [100.0, 180.0],
+            [100.0, 80.0],
+            [120.0, 80.0],
+        ]];
+        let got = combine_or_nudge(&frame, &crossed, BoolOp::Union).unwrap();
+        assert!(agrees(&frame, &crossed, &got, BoolOp::Union), "{got:?}");
+    }
+
     #[test]
     fn long_shared_edges_combine() {
         for wide in [1_000.0, 2_480.0, 9_000.0] {

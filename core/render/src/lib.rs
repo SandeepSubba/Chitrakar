@@ -7004,18 +7004,21 @@ pub fn can_have(bytes: usize) -> bool {
     // and a 45-megapixel photograph with a sharpen was refused with
     // the engine's 4 GB nearly empty.
     const PIECE: usize = 1 << 30;
-    let mut held: Vec<Vec<u8>> = Vec::new();
-    let mut left = bytes;
-    while left > 0 {
-        let take = left.min(PIECE);
+    let mut pieces = vec![PIECE; bytes / PIECE];
+    pieces.push(bytes % PIECE);
+    can_have_each(&pieces)
+}
+
+/// Whether memory can be had now for pieces of each of these sizes, all
+/// at once: what is free may be enough and in no one piece large enough.
+pub fn can_have_each(pieces: &[usize]) -> bool {
+    let mut held: Vec<Vec<u8>> = Vec::with_capacity(pieces.len());
+    pieces.iter().all(|bytes| {
         let mut piece: Vec<u8> = Vec::new();
-        if piece.try_reserve_exact(take).is_err() {
-            return false;
-        }
+        let had = piece.try_reserve_exact(*bytes).is_ok();
         held.push(piece);
-        left -= take;
-    }
-    true
+        had
+    })
 }
 
 /// How many surfaces a layer stacks down its deepest branch (see
@@ -16317,34 +16320,82 @@ pub fn artboard_pixels(
     id: NodeId,
     scale: f32,
 ) -> Result<Option<Surface>, DocError> {
-    artboard_pixels_with(doc, id, scale, FrameRoom::Past)
+    let past = artboard_margin(doc, id, scale).min(4096);
+    artboard_pixels_with(doc, id, scale, past)
 }
 
 /// The room a frame's export is drawn with past each side, in pixels
-/// (see [`artboard_pixels`]): what its effects, filters and feathers
-/// reach, held to 1024, and whether that is all they reach. Asked first
-/// by whoever counts the memory the drawing takes, since a margin of a
-/// thousand doubles the pixels of a frame of four.
-pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> (u32, bool) {
-    let Ok(node) = doc.node(id) else {
-        return (0, true);
-    };
-    let world = ancestor_space(doc, id).compose(node.transform);
-    let (sx, sy) = (
-        (world.a * world.a + world.b * world.b).sqrt(),
-        (world.c * world.c + world.d * world.d).sqrt(),
-    );
-    let reach = (filter_reach(doc) as f32)
-        .max(effects_reach(doc) * 2.0)
-        .max(softening_reach(doc))
-        * scale
-        * sx.max(sy);
-    if reach.is_finite() && reach > 0.0 {
-        let past = (reach.ceil() as u32).saturating_add(2);
-        (past.min(1024), past <= 1024)
+/// (see [`artboard_pixels`]): all that what is in it reaches — its filters,
+/// its effects and its feathers one over another, since a shadow under a
+/// blur is blurred as far again. Asked first by whoever counts the memory
+/// the drawing takes, since a margin of a thousand doubles the pixels of a
+/// frame of four.
+///
+/// Of the frame alone: a wide blur in another frame gave a poster beside it
+/// a margin no memory held.
+pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> u32 {
+    let reach = drawn_reach(doc, id) * scale;
+    if reach.is_nan() || reach <= 0.0 {
+        0
     } else {
-        (0, true)
+        (reach.ceil().min(1e6) as u32).saturating_add(2)
     }
+}
+
+/// How far, in document pixels, what a layer draws can depend on what lies
+/// beside it: the filters in it, its effects and its feathers, each as far
+/// again as the last.
+pub fn drawn_reach(doc: &Document, id: NodeId) -> f32 {
+    let mut left = COPIES_WALKED;
+    let filters = subtree_reach(doc, id, Transform::default(), 0, &mut left) as f32;
+    filters + laid_reach(doc, id)
+}
+
+/// [`drawn_reach`] of the effects and the feathers alone.
+pub fn laid_reach(doc: &Document, id: NodeId) -> f32 {
+    let mut left = COPIES_WALKED;
+    let effects = effects_down(doc, id, Transform::default(), 0, &mut left);
+    effects + softening_within(doc, id, ancestor_space(doc, id), 0)
+}
+
+/// How far a layer's effects and those of what it holds reach together,
+/// down the branch where that is most, in document pixels: a shadow of a
+/// group is cast by its children's shadows. A copy's are its original's,
+/// drawn through `map`; a clipped layer's are grown from a cut its base's
+/// own effects moved.
+fn effects_down(doc: &Document, at: NodeId, map: Transform, depth: usize, left: &mut usize) -> f32 {
+    if *left == 0 || depth > chitrakar_doc::MAX_DEPTH {
+        return f32::INFINITY;
+    }
+    *left -= 1;
+    let Ok(node) = doc.node(at) else { return 0.0 };
+    let own = if node.effects.is_empty() {
+        0.0
+    } else {
+        Effect::reach_of(&node.effects) * max_scale(map.compose(ancestor_space(doc, at)))
+    };
+    let mut most = match &node.kind {
+        NodeKind::Instance { of, .. } => match copy_map(doc, at) {
+            Some(inner) => effects_down(doc, *of, map.compose(inner), depth + 1, left),
+            None => 0.0,
+        },
+        _ => 0.0,
+    };
+    let mut base = 0.0f32;
+    for child in doc.children_of(at).unwrap_or_default() {
+        let Ok(kid) = doc.node(*child) else { continue };
+        if !kid.visible {
+            continue;
+        }
+        let reach = effects_down(doc, *child, map, depth + 1, left);
+        if kid.clipped {
+            most = most.max(base + reach);
+        } else {
+            base = reach;
+            most = most.max(reach);
+        }
+    }
+    own + most
 }
 
 /// How many pixels a frame and its margin are drawn on at once. Asked for
@@ -16359,9 +16410,8 @@ pub const MARGIN_MOST: u64 = 48_000_000;
 
 /// A frame as [`artboard_pixels`] draws it, as eight-bit colour, in bands
 /// of no more than `most` pixels with their margin (or of 256 rows, where
-/// the margin alone is more). For a frame nothing in which reaches past
-/// its margin ([`artboard_margin`]): what a band leaves out, the next to
-/// it has.
+/// the margin alone is more). Each has the whole
+/// margin ([`artboard_margin`]): what a band leaves out, the next to it has.
 pub fn artboard_in_bands(
     doc: &Document,
     id: NodeId,
@@ -16375,14 +16425,14 @@ pub fn artboard_in_bands(
         return Ok(None);
     }
     let (w, h) = (pw as u32, ph as u32);
-    let past = artboard_margin(doc, id, scale).0;
+    let past = artboard_margin(doc, id, scale);
     let rows = (most / (w as u64 + 2 * past as u64)).saturating_sub(2 * past as u64);
     let rows = rows.clamp(256, u32::MAX as u64) as u32;
     let mut out = Vec::with_capacity(w as usize * h as usize * 4);
     let mut from = 0;
     while from < h {
         let to = from.saturating_add(rows).min(h);
-        let Some(band) = artboard_rows(doc, id, scale, FrameRoom::Past, (from, to))? else {
+        let Some(band) = artboard_rows(doc, id, scale, past, (from, to))? else {
             return Ok(None);
         };
         out.extend(band.to_srgb8());
@@ -16391,28 +16441,16 @@ pub fn artboard_in_bands(
     Ok(Some((w, h, out)))
 }
 
-/// How much room a frame's export is drawn with (`artboard_pixels_with`),
-/// each taking less memory than the one before.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameRoom {
-    /// Past each side as far as anything in it reads (`artboard_margin`).
-    Past,
-    /// To the frame's edge, each layer whose effects reach past that drawn
-    /// on a wider copy of its own (`draw_with_room`).
-    Copies,
-    /// To its edge and no further: a shadow from past it falls short.
-    Edge,
-}
-
-/// [`artboard_pixels`] with less room, which is what an export falls back
-/// to when the margin would not fit in memory but the frame alone does.
+/// [`artboard_pixels`] drawn `past` pixels past each side: what an export
+/// falls back to when the whole margin would not fit in memory. A shadow
+/// cast into the frame from further off than that falls short.
 pub fn artboard_pixels_with(
     doc: &Document,
     id: NodeId,
     scale: f32,
-    room: FrameRoom,
+    past: u32,
 ) -> Result<Option<Surface>, DocError> {
-    artboard_rows(doc, id, scale, room, (0, u32::MAX))
+    artboard_rows(doc, id, scale, past, (0, u32::MAX))
 }
 
 /// Its rows `from..to` alone.
@@ -16420,7 +16458,7 @@ fn artboard_rows(
     doc: &Document,
     id: NodeId,
     scale: f32,
-    room: FrameRoom,
+    past: u32,
     (from, to): (u32, u32),
 ) -> Result<Option<Surface>, DocError> {
     let node = doc.node(id)?;
@@ -16447,11 +16485,6 @@ fn artboard_rows(
     // back: drawn to the frame's edge and no further, a feathered mask
     // meeting the edge was softened as if it carried on past it, full
     // to the last row where the canvas fades.
-    let (past, whole) = if room == FrameRoom::Past {
-        artboard_margin(doc, id, scale)
-    } else {
-        (0, room == FrameRoom::Edge)
-    };
     let (w, full) = (pw as u32, ph as u32);
     let to = to.min(full);
     let h = to.saturating_sub(from).max(1);
@@ -16481,15 +16514,8 @@ fn artboard_rows(
     // given, so undo that transform first: what is left is the frame in
     // its own space, blown up to the surface.
     // (Given its room here, it is not given it again for every layer that
-    // runs past it: each took a copy of the whole surface, wider still.
-    // Unless what it reaches is more than the room there is: a shadow cast
-    // far into a small frame drawn at 3× was left out.)
-    let mut draw = || render_layer(doc, id, &mut surface, clip, fit.compose(back), false);
-    if whole {
-        with_its_own_room(&mut draw)?;
-    } else {
-        draw()?;
-    }
+    // runs past it: each took a copy of the whole surface, wider still.)
+    with_its_own_room(|| render_layer(doc, id, &mut surface, clip, fit.compose(back), false))?;
     if past > 0 {
         // Each row moves only towards the start, so the surface is its
         // own cut.
@@ -21531,7 +21557,7 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(artboard_margin(&doc, board, 1.0).1);
+        assert!(artboard_margin(&doc, board, 1.0) > 0);
         let once = artboard_pixels(&doc, board, 1.0).unwrap().unwrap();
         let (w, h, bands) = artboard_in_bands(&doc, board, 1.0, 1).unwrap().unwrap();
         assert_eq!((w, h), (300, 1000));
@@ -21540,6 +21566,51 @@ mod tests {
         assert!(off <= Some(1), "{off:?} levels apart");
         let shadow = &bands[(500 * 300 + 40) * 4..][..3];
         assert!(shadow[1] < 180, "the shadow is there: {shadow:?}");
+    }
+
+    /// The margin a frame is exported with is what is in it, each reach
+    /// over the last, and nothing of a frame beside it.
+    #[test]
+    fn a_frames_margin_is_its_own() {
+        let mut doc = Document::new(400, 200, ColorMode::Rgb);
+        let one = artboard(&mut doc, 100.0, 100.0, (10.0, 10.0));
+        let two = artboard(&mut doc, 100.0, 100.0, (200.0, 10.0));
+        let blur = |sigma: f32| {
+            Box::new(Node::filter(
+                "blur",
+                chitrakar_doc::Filter::GaussianBlur { sigma },
+            ))
+        };
+        let mut add = |parent, index, node| {
+            doc.apply(Command::AddNode {
+                parent,
+                index,
+                node,
+            })
+            .unwrap();
+        };
+        add(two, 0, blur(300.0));
+        let mut card = filled_rect("card", 40.0, 40.0, RED);
+        card.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 30.0,
+            dy: 0.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: RED,
+            opacity: 1.0,
+        }];
+        add(one, 0, card);
+        let shadow = artboard_margin(&doc, one, 1.0);
+        assert!((30..60).contains(&shadow), "the shadow's: {shadow}");
+        assert_eq!(artboard_margin(&doc, one, 2.0) - 2, 2 * (shadow - 2));
+        doc.apply(Command::AddNode {
+            parent: one,
+            index: 1,
+            node: blur(10.0),
+        })
+        .unwrap();
+        let both = artboard_margin(&doc, one, 1.0);
+        assert!(both >= shadow + 20, "and the blur's over it: {both}");
     }
 
     /// The frame's box is the frame's, not its contents': a layer

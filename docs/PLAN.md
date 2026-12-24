@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fortieth: a Combine that is only given where it is the
+     shapes combined, a step back in the History that keeps what is ahead with
+     a path in hand, words typed that always have their box, an A2 poster
+     exported as often as asked, and a family's own bold found by its files'
+     names.
      The hundred-and-thirty-ninth: highlights recovered without a dark
      middle, lossy DNGs and DNGs of known cameras in their own colours, large
      frames exported a band at a time with every shadow, a clone's source
@@ -13666,6 +13671,47 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fortieth audit (December 2026).** Its check of
+  round 139: the margin a frame is exported with is all that what is in it
+  reaches, its filters, effects and feathers one over another, and of that
+  frame alone (`artboard_margin`, `drawn_reach`): given a thousand pixels and
+  each layer a copy besides, a 1920 × 1080 frame at 3× with a soft shadow
+  stopped the engine; and bands have it whole, so a blur over a shadow leaves
+  no seam between two. A leftward justified block is typed over its own
+  letters; tones in a DNG's third list, which are not a lens's, no longer
+  offer its corrections. Limits: a shadow cast into a frame from more than a
+  thousand pixels past its edge, where it would take more than six bands,
+  falls short; Trim and Crop to selection let go of the clone's source.
+  Its editing pass, drawing: Combine is given only where it is the shapes
+  combined, looked at across them (`agrees_clear` in `combine_nudged`): a
+  frame and a rectangle from its hole's corner to its own came out as the
+  whole frame, its hole filled, and a shape crossing itself was dropped from
+  a union as a sliver; and Blend walks each outline's corners as well as its
+  steps (`Walk::corners`), where they were cut off. Limits: a map of hundreds
+  of long roads drags at two or three frames a second; shapes under a pixel
+  across lose corners when they are combined; a thick stroke's miter or bevel
+  on a tight bend shows its facets.
+  Its files pass, the Export window, print and fonts: a page there is no room
+  to draw at once is drawn a band at a time (`bands_for`, `drawn_in_bands`),
+  so an A2 poster at 300 dpi is exported as often as asked, where the second
+  was refused; kept regions are looked at once for the window and not at every
+  press (`traced`, a dozen kept); bold and italic find a family's own cuts by
+  the names its files have, "Acme-Regular" and "Acme-Bold" (`cut_of`); a font
+  file cut short is refused (`outlines_missing`), where its text vanished; a
+  font, profile or table that cannot be read says so; and files shared have
+  names of their own. Limits: a version 4 press profile with 16-bit tables is
+  read a few levels off; photographs go into a PDF or an SVG without loss, and
+  make it large; a WebP says no resolution.
+  Its interface pass, every row and window: a path half drawn is put down, a
+  step ahead, before the History goes back, where it threw the later steps
+  away; the Text tool's box always opens (`typeIntoNewText` waits for the
+  render with its block); F2 brings out a row folded away, searched away or on
+  a panel put away; a browser that lets the site keep nothing is said to be
+  that; alt cuts a path from either side of its edge; Find says what it passes
+  over in locked text; and an arrow is not heard in the middle of a stroke.
+  Limits: a sum typed in Resize page is read up to its sign; a number typed
+  and not entered is let go of as the History is gone back in; a step for a
+  guide is named for the guides there are.
   **A hundred-and-thirty-ninth audit (December 2026).** Its check of
   round 138: a frame too large to be drawn with its margin at once is drawn a
   band at a time, each with the whole of it (`artboard_in_bands`), so a shadow

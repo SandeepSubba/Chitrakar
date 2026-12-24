@@ -227,13 +227,25 @@ export function ExportDialog({
   /** The names a file each is written for, when the area is one of the
    * two that write several: the regions, or the comps. */
   const many: string[] = area === "regions" ? keptRegions : area === "comps" ? keptComps : [];
+  const boxes = useMemo(
+    () => new Map<number, [number, number, number, number] | null>(),
+    // Nothing on the page changes while the window is over it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session, keptRegions.join("\u0000"), session.width, session.height],
+  );
   /** A kept region's box, worked out by encoding nothing: the engine
    * knows where it is, and the window only needs its size. Nothing for
    * a region that is not on the page. */
   const regionBox = (at: number): [number, number, number, number] | null => {
+    // Asked of the engine once: a region that is a matte is looked at
+    // over the whole page, and every render asked of each several times.
+    const had = boxes.get(at);
+    if (had !== undefined) return had;
     // The box the engine exports the region in, whichever the format.
     const b = session.region_export_box(at);
-    return b.length === 4 ? [0, 0, b[2], b[3]] : null;
+    const box: [number, number, number, number] | null = b.length === 4 ? [0, 0, b[2], b[3]] : null;
+    boxes.set(at, box);
+    return box;
   };
   /** Which of `many` are written: every comp, and every region that is
    * on the page. One off it used to stop the whole write at the first

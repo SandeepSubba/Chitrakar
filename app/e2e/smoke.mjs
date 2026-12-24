@@ -28756,6 +28756,127 @@ assert(
   await ctx.close();
 }
 
+// 9fd. The hundred-and-fortieth audit. A path half drawn is put down before
+// a row of the History is gone back to, and the steps ahead are kept; a text
+// added from the menu over one still opens for typing; F2 brings out a layer
+// folded away; alt cuts a path from outside its edge as from inside; Find
+// says when the words are in locked text; and a family named as its files
+// are is made bold in its own bold.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept(d.type() === "prompt" ? d.defaultValue() : undefined).catch(() => {}));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const drag = async (a, b) => {
+    await p.mouse.move(g.x + a[0], g.y + a[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + b[0], g.y + b[1], { steps: 5 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  };
+  const names = async () => (await p.locator(".panel ul li .layer-name").allTextContents()).join();
+  const menu = async (m, ...items) => {
+    await p.click(`nav.menubar .menu-label:text-is("${m}")`);
+    await p.waitForTimeout(100);
+    for (const [i, item] of items.entries()) {
+      const l = p.locator(".menu-item:visible").filter({ has: p.locator(`.menu-item-label:text-is("${item}")`) }).last();
+      if (i < items.length - 1) await l.hover();
+      else await l.click();
+      await p.waitForTimeout(200);
+    }
+  };
+  await p.keyboard.press("r");
+  await drag([40, 40], [120, 110]);
+  await p.keyboard.press("p");
+  await p.mouse.click(g.x + 200, g.y + 60);
+  await p.mouse.click(g.x + 280, g.y + 90);
+  await p.locator(".history button").first().click();
+  await p.waitForTimeout(200);
+  assert((await names()) === "", `the page is as it began (${await names()})`);
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  await p.locator(".history button").last().click();
+  await p.waitForTimeout(200);
+  const all = await names();
+  assert(/^Path \d+,Rect 1$/.test(all), `and the steps ahead are kept, the path among them (${all})`);
+
+  await p.keyboard.press("p");
+  await p.mouse.click(g.x + 200, g.y + 160);
+  await p.mouse.click(g.x + 280, g.y + 190);
+  await menu("Layer", "Add", "Text");
+  await p.waitForTimeout(250);
+  await p.keyboard.type("Hello");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  const texts = (await names()).split(",");
+  assert(texts.length === 4 && /Hello|Text/.test(texts[0]) && /^Path/.test(texts[1]), `a path goes in once, under the text (${texts})`);
+  await p.keyboard.press("Control+f");
+  await p.locator('input[aria-label="Find"]').fill("Hello");
+  assert(/^1 found in 1 layer\.$/.test(await p.locator(".found").textContent()), "what was typed is the text's");
+  await p.keyboard.press("Escape");
+  await p.locator(".layer-list li").first().click();
+  await p.locator('.layer-list li').first().locator('button[aria-label^="Lock"], button[title^="Lock"]').first().click();
+  await p.keyboard.press("Control+f");
+  await p.locator('input[aria-label="Find"]').fill("Hello");
+  assert(/locked/.test(await p.locator(".found").textContent()), "and locked, it is said to be");
+  await p.keyboard.press("Escape");
+
+  // F2 for a layer inside a folded group.
+  const row = (name) => p.locator(".layer-list li", { hasText: name }).first();
+  await row("Rect 1").click();
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(200);
+  await p.mouse.dblclick(g.x + 80, g.y + 75);
+  await p.waitForTimeout(200);
+  await row("Group").locator("button").first().click();
+  await p.waitForTimeout(150);
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.keyboard.press("F2");
+  await p.keyboard.type("Brought out");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(150);
+  assert(/Brought out/.test(await names()), `F2 brings out what is folded away (${await names()})`);
+
+  // The scissors from three pixels outside a closed path's edge.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("p");
+  for (const [x, y] of [[400, 300], [600, 300], [500, 450], [400, 300]]) await p.mouse.click(g.x + x, g.y + y);
+  await p.waitForTimeout(200);
+  await p.keyboard.press("a");
+  await p.mouse.click(g.x + 500, g.y + 350);
+  await p.waitForTimeout(500);
+  await p.keyboard.down("Alt");
+  await p.mouse.click(g.x + 460, g.y + 297);
+  await p.keyboard.up("Alt");
+  await p.waitForTimeout(200);
+  const last = await p.locator(".history button.current").textContent();
+  assert(/Cut/.test(last), `alt cuts a path from outside its edge (${last})`);
+
+  // "Acme-Regular" made bold is "Acme-Bold", not itself thickened.
+  const { readFileSync } = await import("node:fs");
+  await p.keyboard.press("Escape");
+  await menu("Layer", "Add", "Text");
+  await p.keyboard.type("Hamburg");
+  await p.keyboard.press("Escape");
+  const add = async (name, file) => {
+    await p.locator('input[accept=".ttf,.otf"]').setInputFiles({ name, mimeType: "font/ttf", buffer: readFileSync(`public/fonts/${file}`) });
+    await p.waitForTimeout(300);
+  };
+  const width = async () => parseFloat(await p.locator('input[aria-label="W size"]').inputValue());
+  await add("Acme-Bold.ttf", "DejaVuSans-Bold.ttf");
+  const bold = await width();
+  await add("Acme-Regular.ttf", "DejaVuSerif.ttf");
+  const regular = await width();
+  await p.click('button[aria-label="Bold"]');
+  await p.waitForTimeout(200);
+  const made = await width();
+  assert(Math.abs(made - bold) < 0.5 && Math.abs(regular - bold) > 5, `a family's own bold is used (${regular} -> ${made}, its bold ${bold})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

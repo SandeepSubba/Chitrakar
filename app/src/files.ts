@@ -318,6 +318,10 @@ export function forgetReadyShare(): void {
 }
 
 export async function shareFiles(title: string, files: Outgoing[]): Promise<boolean> {
+  // Named as they are when written: two regions whose names differ only in
+  // a slash went to the share sheet as two files of one name.
+  const named = distinctNames(files.map((f) => fileSafe(f.name)));
+  files = files.map((f, i) => ({ ...f, name: named[i] }));
   const key = files.map((f) => `${f.name}\u0000${f.type}`).join("\u0001");
   const kept = readyToShare?.key === key ? readyToShare.files : null;
   readyToShare = null;
