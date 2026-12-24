@@ -5997,6 +5997,29 @@ impl Session {
         Ok(group_id)
     }
 
+    /// Whether the lowest thing `id` draws is a clone layer, which reads
+    /// what is under `id` itself.
+    fn lifts_from_below(&self, mut id: NodeId) -> bool {
+        for _ in 0..chitrakar_doc::MAX_DEPTH {
+            let Ok(node) = self.doc.node(id) else { break };
+            let below = match &node.kind {
+                NodeKind::Clone { .. } => return true,
+                NodeKind::Instance { of, .. } => Some(*of),
+                NodeKind::Artboard { .. } => None,
+                _ => self.doc.children_of(id).ok().and_then(|kids| {
+                    kids.iter()
+                        .copied()
+                        .find(|k| self.doc.node(*k).is_ok_and(|n| n.visible))
+                }),
+            };
+            match below {
+                Some(next) => id = next,
+                None => break,
+            }
+        }
+        false
+    }
+
     /// Give one layer its own adjustment or filter: wrap the layer and the
     /// new node in a group, where the group's isolation confines what the
     /// node does to what the layer paints. That is the only machinery
@@ -6038,6 +6061,15 @@ impl Session {
                 }
                 _ => break,
             }
+        }
+        // Cloned and healed strokes copy what is under them, and in a group
+        // of their own with an adjustment there is nothing under them: the
+        // whole retouch went, and nothing was said.
+        if self.lifts_from_below(id) {
+            return Err(EngineError::BadCommand(format!(
+                "“{}” is cloned from what is under it, and an adjustment for it alone would leave it nothing to clone from: adjust the layer it is cloned from, or put the adjustment above both",
+                self.doc.node(id)?.name
+            )));
         }
         let index = self
             .doc
@@ -7934,7 +7966,7 @@ impl Session {
         let deep = 1 + self.surfaces_deep_of(id).saturating_sub(1) as u64;
         let reaches = self.export_past(scale) > 0;
         let needs = |past: u32, copies: bool| {
-            let per = 16 * (deep + if copies { 4 } else { 0 }) + 4;
+            let per = 16 * (deep + if copies { 2 } else { 0 }) + 4;
             (pw as u64 + 2 * past as u64)
                 .saturating_mul(ph as u64 + 2 * past as u64)
                 .saturating_mul(per)
@@ -7956,9 +7988,26 @@ impl Session {
         let fits = |bytes: u64| {
             bytes <= most && (held < 1_000_000_000 || chitrakar_render::can_have(bytes as usize))
         };
-        let past = chitrakar_render::artboard_margin(&self.doc, id, scale);
-        use chitrakar_render::FrameRoom;
-        let room = if past > 0 && fits(needs(past, false)) {
+        let (past, whole) = chitrakar_render::artboard_margin(&self.doc, id, scale);
+        use chitrakar_render::{FrameRoom, MARGIN_MOST};
+        let density = |bytes| chitrakar_codecs::with_density(bytes, self.doc.meta.dpi * scale);
+        let at_once = (pw as u64 + 2 * past as u64) * (ph as u64 + 2 * past as u64) <= MARGIN_MOST;
+        // Too large to be drawn with its margin at once, a band at a time.
+        let band = (16 * deep + 4).saturating_mul(MARGIN_MOST.max(
+            // (No fewer than 256 rows of it.)
+            (pw as u64 + 2 * past as u64) * (256 + 2 * past as u64),
+        ));
+        if past > 0 && whole && !at_once && fits(8 * pw as u64 * ph as u64 + band) {
+            let Some((w, h, rgba8)) =
+                chitrakar_render::artboard_in_bands(&self.doc, id, scale, MARGIN_MOST)?
+            else {
+                return Err(EngineError::BadCommand("that layer is not a frame".into()));
+            };
+            return chitrakar_codecs::encode_png(w, h, &rgba8)
+                .map(density)
+                .map_err(|e| EngineError::BadCommand(e.to_string()));
+        }
+        let room = if past > 0 && at_once && fits(needs(past, !whole)) {
             FrameRoom::Past
         } else if fits(needs(0, reaches)) {
             FrameRoom::Copies
@@ -7974,7 +8023,7 @@ impl Session {
             return Err(EngineError::BadCommand("that layer is not a frame".into()));
         };
         chitrakar_codecs::encode_png(surface.width, surface.height, &surface.to_srgb8())
-            .map(|bytes| chitrakar_codecs::with_density(bytes, self.doc.meta.dpi * scale))
+            .map(density)
             .map_err(|e| EngineError::BadCommand(e.to_string()))
     }
 
@@ -8059,13 +8108,23 @@ impl Session {
         };
         let radius = self.radius_in_layer(layer, on_mask, radius)?;
         let painting = self.painting.as_mut().expect("checked above");
-        if let Some(last) = painting.stroke.points.last() {
-            if (last[0] - lx).abs() < 0.01 && (last[1] - ly).abs() < 0.01 {
-                return Ok(());
+        let stroke = &mut painting.stroke;
+        match (stroke.points.last(), stroke.radii.last_mut()) {
+            (Some(last), Some(was))
+                if (last[0] - lx).abs() < 0.01 && (last[1] - ly).abs() < 0.01 =>
+            {
+                // But a pen pressed harder where it stands makes its dot
+                // larger: the first touch's, a third of it, was kept.
+                if radius <= *was {
+                    return Ok(());
+                }
+                *was = radius;
+            }
+            _ => {
+                stroke.points.push([lx, ly]);
+                stroke.radii.push(radius);
             }
         }
-        painting.stroke.points.push([lx, ly]);
-        painting.stroke.radii.push(radius);
         let stroke = Box::new(painting.stroke.clone());
         self.preview(Command::SetStroke {
             id: layer,
@@ -11497,6 +11556,10 @@ impl Session {
         // pieces, and no amount of spreading walks from one to the next.
         // Then every pixel that looks like it is picked, wherever it is,
         // and the tracer gives back as many rings as that comes to.
+        //
+        // The page is let go of before the region is traced: kept, the
+        // region stood above the hole it left, and a 45-megapixel
+        // photograph with a filter on it could not be exported after.
         let mut inside = vec![false; (w * h) as usize];
         if !touching {
             for y in 0..h {
@@ -11504,6 +11567,7 @@ impl Session {
                     inside[(y * w + x) as usize] = near(shown(page.get(x, y)));
                 }
             }
+            drop(page);
             let rings = chitrakar_render::trace_pixels(&inside, w, h);
             let Some(region) = Self::region_of(rings, 0.0) else {
                 return Err(EngineError::BadCommand("nothing there looks alike".into()));
@@ -11533,6 +11597,7 @@ impl Session {
                 queue.push((nx, ny));
             }
         }
+        drop(page);
         let rings = chitrakar_render::trace_pixels(&inside, w, h);
         let Some(region) = Self::region_of(rings, 0.0) else {
             return Err(EngineError::BadCommand("nothing there looks alike".into()));
@@ -12864,6 +12929,20 @@ impl Session {
         feather: f32,
         how: &str,
     ) -> Result<(), EngineError> {
+        // Kept as a copy made once all it was worked out with is let go
+        // of: the one traced stands above a hole the size of the page, and
+        // a large photograph could not be exported after it.
+        let region = self.subject_region(id, tolerance, feather)?;
+        self.pick_mask(region.clone(), how)
+    }
+
+    /// The region [`Self::pick_subject`] picks out.
+    fn subject_region(
+        &self,
+        id: NodeId,
+        tolerance: f32,
+        feather: f32,
+    ) -> Result<chitrakar_doc::Mask, EngineError> {
         let (w, h) = (self.doc.meta.width, self.doc.meta.height);
         let inside = self.layer_inside(id)?;
         let page = self.render_shown()?;
@@ -12936,6 +13015,8 @@ impl Session {
                 }
             }
         }
+        // As the Wand's is, before what is made of it is kept.
+        drop(page);
 
         // How deep into the picture a cell sits: 0 against the frame and
         // 1 in the middle. Only ever a last resort — a photograph is
@@ -13336,12 +13417,9 @@ impl Session {
         }
 
         let rings = chitrakar_render::trace_pixels(&subject, w, h);
-        let Some(region) = Self::region_of(rings, feather.max(0.0)) else {
-            return Err(EngineError::BadCommand(
-                "nothing here stands out from its background".into(),
-            ));
-        };
-        self.pick_mask(region, how)
+        Self::region_of(rings, feather.max(0.0)).ok_or_else(|| {
+            EngineError::BadCommand("nothing here stands out from its background".into())
+        })
     }
 
     /// Pick out what something else decided, handed over as a matte.
@@ -52479,6 +52557,45 @@ mod save_probe {
             "it laid down what its source shows"
         );
         assert_eq!(drawn.get(80, 40).a, 0.0, "and nothing where it did not go");
+
+        // An adjustment for the clone alone would leave it nothing to
+        // copy: refused in words, where the retouch went in silence.
+        let invert = || {
+            chitrakar_doc::Node::adjustment(
+                "invert",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            )
+        };
+        let steps = session.history_labels().0.len();
+        let said = session.adjust_node(layer, invert()).unwrap_err();
+        assert!(said.to_string().contains("cloned from"), "{said}");
+        assert_eq!(session.history_labels().0.len(), steps);
+        let copied = session.document().children_of(root).unwrap()[0];
+        session.adjust_node(copied, invert()).unwrap();
+    }
+
+    /// A pen pressed harder where it stands makes its dot larger, and
+    /// lifted lighter does not make it smaller.
+    #[test]
+    fn a_dot_pressed_harder_grows() {
+        let mut session = Session::new(60, 60, ColorMode::Rgb);
+        let layer = session.add_paint_layer("paint").unwrap();
+        let ink = chitrakar_color::AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        session
+            .paint_begin(layer, 30.0, 30.0, 2.0, ink, 0.0, false, false)
+            .unwrap();
+        for radius in [6.0, 12.0, 3.0] {
+            session.paint_extend(30.0, 30.0, radius).unwrap();
+        }
+        session.commit_preview();
+        let drawn = session.render().unwrap();
+        assert!(drawn.get(40, 30).a > 0.9, "as far as it was pressed");
+        assert_eq!(drawn.get(45, 30).a, 0.0);
     }
 
     /// A look taken from a layer that has nothing to paint with says

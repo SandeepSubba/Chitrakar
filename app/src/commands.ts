@@ -193,7 +193,9 @@ export function chordFromEvent(e: KeyboardEvent): string {
   const said = /^[a-z]$/.test(typed)
     ? typed
     : e.shiftKey
-      ? shifted[typed]
+      ? digit
+        ? undefined
+        : shifted[typed]
       : signs.includes(typed) && (!digit || typed === "=")
         ? typed
         : undefined;

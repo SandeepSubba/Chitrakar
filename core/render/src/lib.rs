@@ -16322,13 +16322,12 @@ pub fn artboard_pixels(
 
 /// The room a frame's export is drawn with past each side, in pixels
 /// (see [`artboard_pixels`]): what its effects, filters and feathers
-/// reach, held to 1024, and none on a frame whose margin would make it
-/// large. Asked first by whoever counts the memory the drawing takes,
-/// since a margin of a thousand doubles the pixels of a frame of four.
-pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> u32 {
-    let Ok(node) = doc.node(id) else { return 0 };
-    let Some((pw, ph)) = artboard_out_size(doc, id, scale) else {
-        return 0;
+/// reach, held to 1024, and whether that is all they reach. Asked first
+/// by whoever counts the memory the drawing takes, since a margin of a
+/// thousand doubles the pixels of a frame of four.
+pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> (u32, bool) {
+    let Ok(node) = doc.node(id) else {
+        return (0, true);
     };
     let world = ancestor_space(doc, id).compose(node.transform);
     let (sx, sy) = (
@@ -16340,28 +16339,56 @@ pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> u32 {
         .max(softening_reach(doc))
         * scale
         * sx.max(sy);
-    let past = if reach.is_finite() && reach > 0.0 {
-        ((reach.ceil() as u32).saturating_add(2)).min(1024)
+    if reach.is_finite() && reach > 0.0 {
+        let past = (reach.ceil() as u32).saturating_add(2);
+        (past.min(1024), past <= 1024)
     } else {
-        0
-    };
-    // Only on a frame of a size whose margin is cheap. Asked for blind,
-    // the margin on a frame ten thousand pixels square with a shadow
-    // stopped the engine; and asking first whether there was room grew
-    // the engine's memory to its ceiling to find out — memory a
-    // WebAssembly page never gives back — so the drawing after it found
-    // none, and frames of eight thousand that had exported stopped it.
-    // Past this many pixels a frame is drawn to its edge, as it was.
-    const MARGIN_MOST: u64 = 48_000_000;
-    let (w, h) = (
-        pw.min(u32::MAX as f32) as u64,
-        ph.min(u32::MAX as f32) as u64,
-    );
-    if (w + 2 * past as u64) * (h + 2 * past as u64) > MARGIN_MOST {
-        0
-    } else {
-        past
+        (0, true)
     }
+}
+
+/// How many pixels a frame and its margin are drawn on at once. Asked for
+/// blind, the margin on a frame ten thousand pixels square with a shadow
+/// stopped the engine; and asking first whether there was room grew the
+/// engine's memory to its ceiling to find out — memory a WebAssembly page
+/// never gives back — so the drawing after it found none. A larger frame
+/// is drawn a band at a time, each with the whole margin round it
+/// ([`artboard_in_bands`]); drawn to its edge instead, a shadow cast into
+/// it from a layer outside was left out.
+pub const MARGIN_MOST: u64 = 48_000_000;
+
+/// A frame as [`artboard_pixels`] draws it, as eight-bit colour, in bands
+/// of no more than `most` pixels with their margin (or of 256 rows, where
+/// the margin alone is more). For a frame nothing in which reaches past
+/// its margin ([`artboard_margin`]): what a band leaves out, the next to
+/// it has.
+pub fn artboard_in_bands(
+    doc: &Document,
+    id: NodeId,
+    scale: f32,
+    most: u64,
+) -> Result<Option<(u32, u32, Vec<u8>)>, DocError> {
+    let Some((pw, ph)) = artboard_out_size(doc, id, scale) else {
+        return Ok(None);
+    };
+    if !(pw.is_finite() && ph.is_finite() && chitrakar_doc::canvas_fits(pw as u32, ph as u32)) {
+        return Ok(None);
+    }
+    let (w, h) = (pw as u32, ph as u32);
+    let past = artboard_margin(doc, id, scale).0;
+    let rows = (most / (w as u64 + 2 * past as u64)).saturating_sub(2 * past as u64);
+    let rows = rows.clamp(256, u32::MAX as u64) as u32;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    let mut from = 0;
+    while from < h {
+        let to = from.saturating_add(rows).min(h);
+        let Some(band) = artboard_rows(doc, id, scale, FrameRoom::Past, (from, to))? else {
+            return Ok(None);
+        };
+        out.extend(band.to_srgb8());
+        from = to;
+    }
+    Ok(Some((w, h, out)))
 }
 
 /// How much room a frame's export is drawn with (`artboard_pixels_with`),
@@ -16384,6 +16411,17 @@ pub fn artboard_pixels_with(
     id: NodeId,
     scale: f32,
     room: FrameRoom,
+) -> Result<Option<Surface>, DocError> {
+    artboard_rows(doc, id, scale, room, (0, u32::MAX))
+}
+
+/// Its rows `from..to` alone.
+fn artboard_rows(
+    doc: &Document,
+    id: NodeId,
+    scale: f32,
+    room: FrameRoom,
+    (from, to): (u32, u32),
 ) -> Result<Option<Surface>, DocError> {
     let node = doc.node(id)?;
     let Some((width, height)) = frame_size(doc, id) else {
@@ -16409,12 +16447,14 @@ pub fn artboard_pixels_with(
     // back: drawn to the frame's edge and no further, a feathered mask
     // meeting the edge was softened as if it carried on past it, full
     // to the last row where the canvas fades.
-    let past = if room == FrameRoom::Past {
+    let (past, whole) = if room == FrameRoom::Past {
         artboard_margin(doc, id, scale)
     } else {
-        0
+        (0, room == FrameRoom::Edge)
     };
-    let (w, h) = (pw as u32, ph as u32);
+    let (w, full) = (pw as u32, ph as u32);
+    let to = to.min(full);
+    let h = to.saturating_sub(from).max(1);
     // At the frame's own scale, not stretched to whole pixels: a frame
     // 415.35 wide drawn into 415 was shrunk by a part in a thousand, and
     // every crisp hairline in it came out grey. What a fraction of a
@@ -16423,7 +16463,7 @@ pub fn artboard_pixels_with(
         a: sx * scale,
         d: sy * scale,
         e: past as f32,
-        f: past as f32,
+        f: past as f32 - from as f32,
         ..Default::default()
     };
     let Some(back) = invert(node.transform) else {
@@ -16433,17 +16473,19 @@ pub fn artboard_pixels_with(
     let clip = surface.full_clip();
     surface.page = (past > 0).then_some(ClipRect {
         x0: past,
-        y0: past,
+        y0: past.saturating_sub(from),
         x1: past + w,
-        y1: past + h,
+        y1: (past + full - from).min(h + 2 * past),
     });
     // `render_layer` composes the node's own transform onto what it is
     // given, so undo that transform first: what is left is the frame in
     // its own space, blown up to the surface.
     // (Given its room here, it is not given it again for every layer that
-    // runs past it: each took a copy of the whole surface, wider still.)
+    // runs past it: each took a copy of the whole surface, wider still.
+    // Unless what it reaches is more than the room there is: a shadow cast
+    // far into a small frame drawn at 3× was left out.)
     let mut draw = || render_layer(doc, id, &mut surface, clip, fit.compose(back), false);
-    if past > 0 || room == FrameRoom::Edge {
+    if whole {
         with_its_own_room(&mut draw)?;
     } else {
         draw()?;
@@ -17777,6 +17819,13 @@ pub enum Prepared {
     Level(f32),
     /// Levels' gamma as a power fetched once for the pass.
     Power(chitrakar_color::Exponent),
+    /// Posterize: where each band ends, in light, and what each is. Read
+    /// from a table of steps instead, the ones a band's end fell in the
+    /// middle of came out between two bands, a tenth tone in nine.
+    Bands {
+        edges: Vec<f32>,
+        tones: Vec<f32>,
+    },
 }
 
 /// A table of a per-channel function over the light in a channel, at
@@ -17875,11 +17924,12 @@ pub fn prepare(doc: &Document, adj: &Adjustment) -> Option<Prepared> {
         }
         Adjustment::Posterize { levels } => {
             let steps = posterize_steps(*levels);
-            let table = through_table(|v| posterize_channel(v, steps));
-            Some(Prepared::Through(
-                [table.clone(), table.clone(), table],
-                [0.0; 3],
-            ))
+            let light = |s: f32| chitrakar_color::srgb_to_linear(s / steps);
+            let n = steps as usize;
+            Some(Prepared::Bands {
+                edges: (0..n).map(|i| light(i as f32 + 0.5)).collect(),
+                tones: (0..=n).map(|i| light(i as f32)).collect(),
+            })
         }
         Adjustment::Threshold { level } => Some(Prepared::Level(chitrakar_color::srgb_to_linear(
             threshold_level(*level),
@@ -18662,7 +18712,10 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             }
         },
         Adjustment::Posterize { levels } => match ready {
-            Some(Prepared::Through(tables, over)) => through(tables, over, r, g, b),
+            Some(Prepared::Bands { edges, tones }) => {
+                let f = |v: f32| tones[edges.partition_point(|e| *e <= v)];
+                (f(r), f(g), f(b))
+            }
             _ => {
                 let steps = posterize_steps(*levels);
                 (
@@ -21415,6 +21468,78 @@ mod tests {
         let s = render(&doc).unwrap();
         assert_eq!(s.get(15, 15).to_srgb8(), [255, 255, 255, 255], "the ground");
         assert_eq!(s.get(40, 40).a, 0.0, "and only inside the frame");
+    }
+
+    /// Posterize leaves as many tones as it is asked for, a band's end
+    /// falling between two steps of any table or not.
+    #[test]
+    fn posterize_leaves_no_tone_between_its_bands() {
+        let doc = Document::new(4, 4, ColorMode::Rgb);
+        for levels in [2.0, 7.0, 9.0, 24.0, 32.0] {
+            let adj = Adjustment::Posterize { levels };
+            let ready = prepare(&doc, &adj);
+            let mut tones = std::collections::BTreeSet::new();
+            for g in 0..=255u8 {
+                let v = chitrakar_color::srgb_to_linear(g as f32 / 255.0);
+                let p = LinearRgba {
+                    r: v,
+                    g: v,
+                    b: v,
+                    a: 1.0,
+                };
+                let got = apply_adjustment(&adj, ready.as_ref(), p).to_srgb8()[0];
+                let plain = apply_adjustment(&adj, None, p).to_srgb8()[0];
+                assert_eq!(got, plain, "{g} at {levels}");
+                tones.insert(got);
+            }
+            assert_eq!(tones.len(), levels as usize);
+        }
+    }
+
+    /// A frame too large to be drawn with its margin at once is drawn a
+    /// band at a time, and is the same picture: a shadow cast in from a
+    /// layer past its edge, a blur across the joins, a feathered mask.
+    #[test]
+    fn a_frame_drawn_in_bands_is_the_frame_drawn_at_once() {
+        let mut doc = Document::new(400, 1200, ColorMode::Rgb);
+        let board = artboard(&mut doc, 300.0, 1000.0, (20.0, 30.0));
+        let mut parked = filled_rect("parked", 60.0, 700.0, RED);
+        parked.transform = Transform::translation(-61.0, 100.0);
+        parked.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 90.0,
+            dy: 13.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: RED,
+            opacity: 0.8,
+        }];
+        let mut leaned = filled_rect("leaned", 120.0, 800.0, RED);
+        leaned.transform = Transform {
+            a: 0.9,
+            b: 0.3,
+            c: -0.3,
+            d: 0.9,
+            e: 200.0,
+            f: 40.0,
+        };
+        let blur = Node::filter("blur", chitrakar_doc::Filter::GaussianBlur { sigma: 3.0 });
+        for (i, node) in [parked, leaned, Box::new(blur)].into_iter().enumerate() {
+            doc.apply(Command::AddNode {
+                parent: board,
+                index: i,
+                node,
+            })
+            .unwrap();
+        }
+        assert!(artboard_margin(&doc, board, 1.0).1);
+        let once = artboard_pixels(&doc, board, 1.0).unwrap().unwrap();
+        let (w, h, bands) = artboard_in_bands(&doc, board, 1.0, 1).unwrap().unwrap();
+        assert_eq!((w, h), (300, 1000));
+        let once = once.to_srgb8();
+        let off = once.iter().zip(&bands).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(1), "{off:?} levels apart");
+        let shadow = &bands[(500 * 300 + 40) * 4..][..3];
+        assert!(shadow[1] < 180, "the shadow is there: {shadow:?}");
     }
 
     /// The frame's box is the frame's, not its contents': a layer

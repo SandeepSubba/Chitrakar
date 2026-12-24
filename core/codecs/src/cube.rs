@@ -131,10 +131,16 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
                 ));
             }
             let plain = lo == [0.0; 3] && hi == [1.0; 3];
-            if plain && s <= MOST {
+            // Entries past black or white are held to them once read
+            // between, and the document keeps a table's entries held: two
+            // points at -0.5 and 1.5, held first, were a table that did
+            // nothing. Kept on a finer grid they are held where they cross.
+            // (One a hair past, as a table written in decimals has, is held.)
+            let past = rows.iter().flatten().any(|v| (v - 0.5).abs() > 0.502);
+            if plain && s <= MOST && !past {
                 (s, rows)
             } else {
-                let to = s.min(MOST);
+                let to = if past { MOST } else { s.min(MOST) };
                 (
                     to,
                     resample(to, |p| {
@@ -192,6 +198,27 @@ fn along(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
     use chitrakar_doc::lut::trilinear;
+
+    /// A table whose entries pass black and white is held to them where it
+    /// crosses them, not at its points: two points at -0.5 and 1.5 double
+    /// the contrast, and held first they did nothing.
+    #[test]
+    fn entries_past_black_and_white_are_held_after_they_are_read_between() {
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for i in 0..8 {
+            let v = |bit: usize| if i >> bit & 1 == 1 { 1.5 } else { -0.5 };
+            text += &format!("{} {} {}\n", v(0), v(1), v(2));
+        }
+        let cube = parse_cube(&text).unwrap();
+        let (w, h, bytes) = chitrakar_doc::lut::encode(cube.size, &cube.table);
+        let table = chitrakar_doc::lut::decode(cube.size, w, h, &bytes).unwrap();
+        for x in [0.1f32, 0.25, 0.4, 0.5, 0.7, 0.9] {
+            let want = ((x - 0.5) * 2.0 + 0.5).clamp(0.0, 1.0);
+            let got = trilinear(cube.size, &table, [x, 0.5, 0.5]);
+            assert!((got[0] - want).abs() < 0.01, "{x}: {got:?} for {want}");
+            assert!((got[1] - 0.5).abs() < 0.01);
+        }
+    }
 
     /// A 3D table written out the way a grading program writes one: red
     /// fastest, a title, comments, a keyword this does not know.

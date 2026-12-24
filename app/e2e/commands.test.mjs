@@ -229,6 +229,7 @@ check(!claimable("shift+mod+k"), "modifiers out of order are not a chord");
   check(pressed(";", "Comma") === "mod+;", "a French ; is ;");
   check(pressed("$", "BracketRight") === "mod+]", "and its $, where a US keyboard has ], stands for that");
   check(pressed("я", "KeyZ") === "mod+z", "a Cyrillic letter is the key it stands on");
+  check(pressed("?", "Digit7", { shiftKey: true }) === "mod+shift+7", "a Russian Shift+7 is the digit, whatever it prints");
   check(!repeatsWhileHeld("group") && !repeatsWhileHeld("keys-sheet") && repeatsWhileHeld("undo"), "only undo and its like go on held");
 }
 

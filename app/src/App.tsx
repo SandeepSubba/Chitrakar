@@ -3982,6 +3982,9 @@ export function App() {
   // opened or new, a page turned half round or mirrored: anchors traced on
   // a 1280 × 720 page were carried into the next 1280 × 720 file opened,
   // and Enter made a path there of points from the old one.
+  /** How far what is on the page moved, where the change of size about to
+   * be told only moved it (a crop, room put round it). */
+  const pageShifted = useRef<[number, number] | null>(null);
   const setDocumentSize = useCallback((w: number, h: number, fresh = false) => {
     const [ow, oh] = docSizeRef.current;
     docSizeRef.current = [w, h];
@@ -3997,7 +4000,15 @@ export function App() {
       setCropFrame(null);
       setPenPoints([]);
       setPenHandles([]);
+      // Nor is where a stroke ended, or the clone reads from, that place
+      // any more: cropped, the page moved under them, and a patch cloned
+      // came from as far beside where it was asked for.
+      strokeEnd.current = null;
+      brushEndRef.current = null;
+      const by = pageShifted.current;
+      setCloneFrom((from) => (from && by ? [from[0] + by[0], from[1] + by[1]] : null));
     }
+    pageShifted.current = null;
   }, []);
   const [newDocOpen, setNewDocOpen] = useState(false);
   /** The export window, and the preferences window. */
@@ -4486,8 +4497,13 @@ export function App() {
           setRecoverable(draft);
           // Another tab's, standing in this one's slot, is moved out now
           // and not at the first thing drawn: a page left while it went
-          // had no place to write what had been drawn.
-          if (draft.owner !== TAB_NAME) void moveOfferedOutRef.current?.().catch(() => {});
+          // had no place to write what had been drawn. While there are
+          // places to spare, that is: a tab offering one so holds two,
+          // and four such tabs left none for a fifth.
+          if (draft.owner !== TAB_NAME)
+            void slotsHeld()
+              .then((held) => (held.size * 2 <= DRAFT_SLOTS ? moveOfferedOutRef.current?.() : undefined))
+              .catch(() => {});
         }
         // A tab that was here before, and finds none of its own: asked of
         // the others, one of which may have taken it for a closed tab's.
@@ -8853,7 +8869,10 @@ export function App() {
   const settleIntoFrames = (s: WasmSession, made?: NodeId[]) => {
     const all = JSON.parse(s.layers_json()) as LayerInfo[];
     const byId = new Map(all.map((l) => [l.id as NodeId, l]));
-    const moved = made ?? (selectionSet.length > 0 ? selectionSet : selected !== null ? [selected] : []);
+    // Those the gesture moved, not all that are picked: a locked layer
+    // picked beside the one dragged was taken into the frame it lay over,
+    // and a layer picked with its group torn out of it.
+    const moved = made ?? movableSelection;
     // No frame anywhere: nothing to go into or come out of, and nothing
     // to ask a layer at a time.
     if (!all.some((l) => l.kind === "artboard")) return;
@@ -9554,7 +9573,7 @@ export function App() {
           erasing !== inverted,
           onMask,
         );
-        if (from) session.paint_extend(x, y, paintSize / 2);
+        if (from) session.paint_extend(x, y, (paintSize / 2) * pressed(e));
       } catch (err) {
         alert(`Paint: ${said(err)}`);
         return;
@@ -9978,6 +9997,7 @@ export function App() {
       alert(`Crop: ${said(err)}`);
       return;
     }
+    pageShifted.current = [-cx, -cy];
     setDocumentSize(cw, ch);
     refresh(session);
     fitView();
@@ -12310,6 +12330,7 @@ export function App() {
     if (!session) return;
     try {
       session.resize_canvas(w, h, dx, dy);
+      pageShifted.current = [dx, dy];
       setDocumentSize(session.width, session.height);
       refresh(session);
       fitView();
@@ -13496,6 +13517,17 @@ export function App() {
         e.preventDefault();
         applyCrop();
         return;
+      }
+      // The one layer picked is named wherever the keys are: a layer
+      // picked on the canvas could not be, short of finding its row.
+      if (!typing && e.key === "F2" && !aWindowIsUp() && selectionSet.length === 1 && !e.repeat) {
+        const at = e.target instanceof Element ? e.target : null;
+        const one = layerAt(selectionSet[0]);
+        if (one && !at?.closest(".layer-list, .comps, .palette, [role='menu']")) {
+          e.preventDefault();
+          setRenaming({ id: one.id, value: one.name });
+          return;
+        }
       }
       // On a palette's chip or its "+", Delete is the chip's to answer
       // (or nobody's): it went on to delete the picked layer, which the
@@ -15080,8 +15112,12 @@ export function App() {
     const fromList = !!document.activeElement?.closest(".history");
     session.jump(delta);
     // As an undo lets go of it: a jump back past an anchor put on left
-    // its number standing, and Delete took a corner off the square.
+    // its number standing, and Delete took a corner off the square. And of
+    // where the last stroke ended, and a crop frame drawn on a later page.
     pickedAnchorRef.current = null;
+    strokeEnd.current = null;
+    brushEndRef.current = null;
+    setCropFrame(null);
     // What was picked and is still there stays picked, as it does across
     // an undo: a jump of one row in the list let go of it, and an arrow
     // key straight after did nothing.
@@ -17375,6 +17411,13 @@ export function App() {
   // while it is up, and pressed, the development that followed was lost
   // to a reload with nothing said, six seconds of a big raw's.
   const finishDevelop = (given: RawSettings, all = false) => whileHeld(() => finishDevelopNow(given, all));
+  /** What the engine has to say of a raw just placed: one larger than a
+   * page can be was opened taken down, as a picture is, and only the
+   * picture said so. */
+  const sayRawNotes = (name: string) => {
+    const notes = JSON.parse(session?.import_notes() ?? "[]") as string[];
+    if (notes.length > 0) setImportNotes({ name, notes });
+  };
   const finishDevelopNow = async (given: RawSettings, all = false) => {
     const d = developing;
     setDeveloping(null);
@@ -17402,6 +17445,8 @@ export function App() {
       // session nobody is looking at, or lost without a word.
       if (liveSession.current !== session) {
         setImporting(null);
+        // With those still waiting to go into it, which went unnamed.
+        const waiting = [...left, ...rawQueue.current.filter((q) => q.into === session)].map((q) => q.name);
         rawQueue.current = rawQueue.current.filter((q) => q.into !== session);
         setRawWaiting(rawQueue.current.length);
         rawBusy.current = false;
@@ -17409,9 +17454,11 @@ export function App() {
         againBusy.current = false;
         if (rawQueue.current.length > 0) void openNextRawRef.current();
         alert(
-          d.layer === null
-            ? `${d.name} was not placed: the document it was going into was closed while it was developed.`
-            : `${d.name} was not developed again: its document was closed while it was developed.`,
+          d.layer !== null
+            ? `${d.name} was not developed again: its document was closed while it was developed.`
+            : waiting.length === 0
+              ? `${d.name} was not placed: the document it was going into was closed while it was developed.`
+              : `${[d.name, ...waiting].join(", ")} not placed: the document they were going into was closed while ${d.name} was developed.`,
         );
         return;
       }
@@ -17427,6 +17474,7 @@ export function App() {
             : session.place_raw(json),
           was,
         );
+        sayRawNotes(d.name);
         rawDone.current += 1;
         // Dropped on an empty page, the raw opens it, and the document
         // is named after it as a picture's is: it saved as untitled.
@@ -17482,6 +17530,7 @@ export function App() {
             : session.place_raw(own),
           was,
         );
+        sayRawNotes(next.name);
       } catch (err) {
         alert(`Could not develop ${next.name}: ${said(err)}`);
       } finally {
@@ -19463,11 +19512,14 @@ export function App() {
   // hears them first). A chord given to a menu row is the same.
   useEffect(() => {
     const onRepeat = (e: KeyboardEvent) => {
-      // A key held in a field is the field's: a letter a person gave a
-      // menu row typed once and then stopped, however long it was held.
-      if (!e.repeat || isTextEntry(e.target)) return;
+      if (!e.repeat) return;
       const chord = chordFromEvent(e);
       const fired = chords.byChord[chord];
+      // A key held in a field is the field's: a letter a person gave a
+      // menu row typed once and then stopped, however long it was held.
+      // But not a command that is heard there too: Save held with the
+      // caret in X wrote a dozen files.
+      if (isTextEntry(e.target) && !(fired && firesWhileTyping(fired) && !typesAlone(chord))) return;
       if ((fired && !repeatsWhileHeld(fired)) || chords.menuByChord[chord]) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -23290,8 +23342,12 @@ export function App() {
                     e.preventDefault();
                     e.stopPropagation();
                     // The one picked, where that is another: grouped, the
-                    // focus is on the row of what went into the group.
-                    const one = !selectionSet.includes(l.id) && selectionSet.length === 1 ? layerAt(selectionSet[0]) : null;
+                    // focus is on the row of what went into the group. Not
+                    // where the keys have gone on to this row since.
+                    const one =
+                      !selectionSet.includes(l.id) && selectionSet.length === 1 && reachedRow.current !== l.id
+                        ? layerAt(selectionSet[0])
+                        : null;
                     setRenaming(one ? { id: one.id, value: one.name } : { id: l.id, value: l.name });
                   }
                 }}
@@ -24582,6 +24638,7 @@ const keyHelp = (
           : `Nudge ${nudge[0]} px; shift for ${nudge[1]}. With nothing picked, move the view`,
       ],
       ["Drag a layer row", "Reorder, or drop into a group"],
+      ["F2", "Rename the picked layer"],
     ],
   ],
   [

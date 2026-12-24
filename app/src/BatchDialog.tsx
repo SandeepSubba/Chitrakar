@@ -46,7 +46,7 @@ export async function developToJpeg(
   file: BatchFile,
   settings: string,
   opts: { longEdge: number; quality: number; sharpen: number; cameraData: boolean; watermark: string },
-): Promise<Outgoing> {
+): Promise<Outgoing & { smaller: string | null }> {
   const raw = await file.read();
   const packed = await readRaw(raw);
   const temp = new WasmSession(1, 1, false);
@@ -58,6 +58,8 @@ export async function developToJpeg(
     const got = await developElsewhere(packed, file.name, settings, await lensProfileTexts());
     if (got) temp.place_raw_pixels(got.rgba, got.width, got.height, settings);
     else temp.place_raw(settings);
+    // One larger than a page can be was placed taken down to fit.
+    const taken = (JSON.parse(temp.import_notes()) as string[]).length > 0;
     temp.raw_close();
     const long = Math.max(temp.width, temp.height, 1);
     const scale = opts.longEdge > 0 ? Math.min(1, opts.longEdge / long) : 1;
@@ -67,7 +69,11 @@ export async function developToJpeg(
     if (opts.cameraData) bytes = temp.jpeg_with_capture(bytes);
     const base = file.name.replace(/\.[^.]+$/, "");
     const edge = opts.longEdge > 0 && scale < 1 ? `-${opts.longEdge}` : "";
-    return { name: `${base}${edge}.jpg`, type: "image/jpeg", make: () => bytes };
+    const smaller =
+      taken && scale === 1
+        ? `${file.name}: larger than a page can be, so it is written taken down to ${temp.width} × ${temp.height}`
+        : null;
+    return { name: `${base}${edge}.jpg`, type: "image/jpeg", make: () => bytes, smaller };
   } finally {
     temp.free();
   }
@@ -172,7 +178,9 @@ export function BatchDialog({
       }
       setRunning(`Developing ${i + 1} of ${files.length}: ${f.name}`);
       try {
-        done.push(await developToJpeg(f, settings, opts));
+        const { smaller, ...made } = await developToJpeg(f, settings, opts);
+        done.push(made);
+        if (smaller) failed.push(smaller);
       } catch (err) {
         // As Place says it, in words a person reads (`said`): the
         // reader's own ("subview_until_eof(): Offset … is behind EOF")

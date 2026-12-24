@@ -45,6 +45,8 @@ pub const PATTERN: usize = 48;
 
 /// Read a raw file and pack its mosaic.
 pub fn read(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let linear = grey_as_linear(bytes);
+    let bytes = linear.as_deref().unwrap_or(bytes);
     let source = rawler::rawsource::RawSource::new_from_slice(bytes);
     let mut raw = rawler::decode(&source, &rawler::decoders::RawDecodeParams::default())
         .map_err(|e| format!("camera raw: {e}"))?;
@@ -281,7 +283,10 @@ fn correct(raw: &mut rawler::RawImage, bytes: &[u8]) {
     // there, and the other two do not), and GRBG is the one layout that
     // makes white roses white — one sample, so a second would be worth
     // having; the Z990 beside it is BGGR as rawler says.
+    // A DNG of either says its own.
+    let dng = is_dng(bytes);
     let filter = match (raw.clean_make.as_str(), raw.clean_model.as_str()) {
+        _ if dng => None,
         ("Olympus", "E-10") => Some("RGGB"),
         ("Kodak", "EasyShare Z981") => Some("GRBG"),
         _ => None,
@@ -295,7 +300,7 @@ fn correct(raw: &mut rawler::RawImage, bytes: &[u8]) {
     // not for an X-Trans, which comes round every six: one whose area began
     // five rows down (an X-T3's, an X100V's) had red for blue.
     if let (true, Some(area), RawPhotometricInterpretation::Cfa(c)) =
-        (is_dng(bytes), raw.active_area, &mut raw.photometric)
+        (dng, raw.active_area, &mut raw.photometric)
     {
         let (w, h) = (c.cfa.width.max(1), c.cfa.height.max(1));
         let back = |far: usize, round: usize| (round - 2 * far % round) % round;
@@ -303,6 +308,9 @@ fn correct(raw: &mut rawler::RawImage, bytes: &[u8]) {
         if (x, y) != (0, 0) {
             c.cfa = c.cfa.shift(x, y);
         }
+    }
+    if dng {
+        read_as_dng(raw, bytes);
     }
     // A Kodak's balance as shot is one of a table of presets in the
     // file's own directory (0xFE00), and which one the camera used is
@@ -699,86 +707,317 @@ pub struct Extras {
     pub shot: Shot,
 }
 
+/// One entry of a TIFF's directory: its type, how many values, and where
+/// they are in the file (in the entry itself when they fit).
+#[derive(Clone, Copy)]
+struct Entry {
+    tag: u32,
+    ty: u32,
+    count: usize,
+    at: usize,
+}
+
+impl Entry {
+    /// How long one of its values is, in bytes.
+    fn size(&self) -> usize {
+        match self.ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            _ => 8,
+        }
+    }
+}
+
+/// A TIFF's directories, as far as this reads one for itself.
+struct Tiff<'a> {
+    bytes: &'a [u8],
+    little: bool,
+}
+
+impl<'a> Tiff<'a> {
+    fn of(bytes: &'a [u8]) -> Option<Self> {
+        let little = match bytes.get(..4)? {
+            [b'I', b'I', 42, 0] => true,
+            [b'M', b'M', 0, 42] => false,
+            _ => return None,
+        };
+        Some(Self { bytes, little })
+    }
+
+    fn read(&self, at: usize, n: usize) -> Option<u32> {
+        let b = self.bytes.get(at..at.checked_add(n)?)?;
+        Some(b.iter().enumerate().fold(0u32, |v, (i, &x)| {
+            let shift = if self.little { i } else { n - 1 - i } * 8;
+            v | (x as u32) << shift
+        }))
+    }
+
+    /// Every directory's entries: IFD0's chain, and those among SubIFDs.
+    /// IFD0 is the first.
+    fn dirs(&self) -> Vec<Vec<Entry>> {
+        let mut out = Vec::new();
+        let mut todo = vec![self.read(4, 4).unwrap_or(0) as usize];
+        let mut seen = Vec::new();
+        while let Some(dir) = todo.pop() {
+            if dir == 0 || seen.contains(&dir) || seen.len() > 64 {
+                continue;
+            }
+            seen.push(dir);
+            let Some(n) = self.read(dir, 2) else { continue };
+            let mut entries = Vec::new();
+            for i in 0..(n as usize).min(1024) {
+                let e = dir + 2 + 12 * i;
+                let (Some(tag), Some(ty), Some(count), Some(value)) = (
+                    self.read(e, 2),
+                    self.read(e + 2, 2),
+                    self.read(e + 4, 4),
+                    self.read(e + 8, 4),
+                ) else {
+                    break;
+                };
+                let mut entry = Entry {
+                    tag,
+                    ty,
+                    count: count as usize,
+                    at: e + 8,
+                };
+                if entry.size().saturating_mul(entry.count) > 4 {
+                    entry.at = value as usize;
+                }
+                if tag == 330 {
+                    for k in 0..entry.count {
+                        match self.read(entry.at.saturating_add(4 * k), 4) {
+                            Some(sub) => todo.push(sub as usize),
+                            None => break,
+                        }
+                    }
+                }
+                entries.push(entry);
+            }
+            if let Some(next) = self.read(dir + 2 + 12 * n as usize, 4) {
+                todo.push(next as usize);
+            }
+            out.push(entries);
+        }
+        out
+    }
+
+    /// An entry's value `i` as a whole number, or as a fraction.
+    fn fraction(&self, e: &Entry, i: usize) -> Option<(u32, u32)> {
+        if i >= e.count {
+            return None;
+        }
+        let at = e.at.checked_add(e.size().checked_mul(i)?)?;
+        match e.ty {
+            5 | 10 => Some((self.read(at, 4)?, self.read(at + 4, 4)?)),
+            1 | 3 | 4 | 13 => Some((self.read(at, e.size())?, 1)),
+            _ => None,
+        }
+    }
+
+    /// An entry's first `N` values, where it has them and each is a number.
+    fn numbers<const N: usize>(&self, e: &Entry) -> Option<[f32; N]> {
+        let mut out = [0.0; N];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = match self.fraction(e, i)? {
+                (n, d) if e.ty == 10 => n as i32 as f32 / d as i32 as f32,
+                (n, d) => n as f32 / d as f32,
+            };
+            if !slot.is_finite() {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether a directory is a full-size picture's (NewSubFileType 0, or
+    /// none) rather than a preview's.
+    fn full_size(&self, dir: &[Entry]) -> bool {
+        dir.iter()
+            .find(|e| e.tag == 254)
+            .is_none_or(|e| self.fraction(e, 0).is_some_and(|(v, _)| v == 0))
+    }
+}
+
 /// A DNG's opcode lists 2 and 3 (tags 51009 and 51022) as its raw
 /// picture's directory holds them: the full-size one (NewSubFileType 0),
 /// in IFD0's chain or among its SubIFDs. Empty where there are none.
 pub fn dng_opcodes(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let little = match bytes.get(..4) {
-        Some([b'I', b'I', 42, 0]) => true,
-        Some([b'M', b'M', 0, 42]) => false,
-        _ => return Default::default(),
+    let Some(tiff) = Tiff::of(bytes) else {
+        return Default::default();
     };
-    let read = |at: usize, n: usize| -> Option<u32> {
-        let b = bytes.get(at..at.checked_add(n)?)?;
-        Some(b.iter().enumerate().fold(0u32, |v, (i, &x)| {
-            let shift = if little { i } else { n - 1 - i } * 8;
-            v | (x as u32) << shift
-        }))
+    let list = |dir: &[Entry], tag: u32| {
+        dir.iter()
+            .rfind(|e| e.tag == tag)
+            .and_then(|e| bytes.get(e.at..e.at.checked_add(e.size().checked_mul(e.count)?)?))
+            .unwrap_or_default()
+            .to_vec()
     };
-    let size = |ty: u32| match ty {
-        1 | 2 | 6 | 7 => 1,
-        3 | 8 => 2,
-        4 | 9 | 11 | 13 => 4,
-        _ => 8,
-    };
-    let mut found = (Vec::new(), Vec::new());
-    let mut todo = vec![read(4, 4).unwrap_or(0) as usize];
-    let mut seen = Vec::new();
-    while let Some(dir) = todo.pop() {
-        if dir == 0 || seen.contains(&dir) || seen.len() > 64 {
-            continue;
-        }
-        seen.push(dir);
-        let Some(n) = read(dir, 2) else { continue };
-        let (mut primary, mut lists) = (true, (Vec::new(), Vec::new()));
-        for i in 0..(n as usize).min(1024) {
-            let e = dir + 2 + 12 * i;
-            let (Some(tag), Some(ty), Some(count), Some(value)) =
-                (read(e, 2), read(e + 2, 2), read(e + 4, 4), read(e + 8, 4))
-            else {
-                break;
+    tiff.dirs()
+        .iter()
+        .filter(|dir| tiff.full_size(dir))
+        .map(|dir| (list(dir, 51009), list(dir, 51022)))
+        .find(|(two, three)| !two.is_empty() || !three.is_empty())
+        .unwrap_or_default()
+}
+
+/// A DNG whose sensor has no filter over it, and says so as a plain grey
+/// picture does (BlackIsZero, no filter pattern), said as one already
+/// linear, which is what it is: rawler asks such a file for its pattern
+/// and gives up. `None` for any other.
+fn grey_as_linear(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !is_dng(bytes) {
+        return None;
+    }
+    let tiff = Tiff::of(bytes)?;
+    let dirs = tiff.dirs();
+    let photometric = dirs
+        .iter()
+        .filter(|dir| tiff.full_size(dir) && !dir.iter().any(|e| e.tag == 33422))
+        .find_map(|dir| {
+            let is = |tag: u32, v: u32| {
+                dir.iter()
+                    .any(|e| e.tag == tag && tiff.fraction(e, 0) == Some((v, 1)))
             };
-            let bytes_long = size(ty) * count as usize;
-            let at = if bytes_long <= 4 {
-                e + 8
-            } else {
-                value as usize
-            };
-            match tag {
-                254 => {
-                    primary = value == 0 || (bytes_long <= 4 && read(e + 8, size(ty)) == Some(0))
+            // One sample a site, more than eight bits of it: an eight-bit
+            // grey is somebody's preview.
+            (is(262, 1) && !is(258, 8) && !is(277, 3))
+                .then(|| dir.iter().find(|e| e.tag == 262 && e.ty == 3))
+                .flatten()
+        })?;
+    // Only where nothing in the file is a raw picture as rawler knows one.
+    if dirs
+        .iter()
+        .flatten()
+        .any(|e| e.tag == 262 && matches!(tiff.fraction(e, 0), Some((32803 | 34892, 1))))
+    {
+        return None;
+    }
+    let v = 34892u16;
+    let mut out = bytes.to_vec();
+    out.get_mut(photometric.at..photometric.at + 2)?
+        .copy_from_slice(&if tiff.little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        });
+    Some(out)
+}
+
+/// What a DNG says that rawler leaves out or loses: its analogue balance,
+/// laid on the matrices as the specification has it; the white it was
+/// taken under where that is given as a chromaticity, which rawler makes
+/// a balance of only for a matrix measured under D65; and the black level
+/// of a camera whose own files' black is not to be believed (a Canon
+/// 1000D's), which its DNGs' was thrown away with.
+fn read_as_dng(raw: &mut rawler::RawImage, bytes: &[u8]) {
+    let Some(tiff) = Tiff::of(bytes) else { return };
+    let dirs = tiff.dirs();
+    let Some(first) = dirs.first() else { return };
+    let entry = |tag: u32| first.iter().find(|e| e.tag == tag);
+    if let Some(gains) = entry(50727).and_then(|e| tiff.numbers::<3>(e)) {
+        if gains.iter().all(|g| *g > 0.0) {
+            for m in raw.color_matrix.values_mut() {
+                for (row, g) in m.chunks_mut(3).zip(gains) {
+                    row.iter_mut().for_each(|v| *v *= g);
                 }
-                330 => (0..count as usize).for_each(|k| {
-                    if let Some(sub) = read(at + 4 * k, 4) {
-                        todo.push(sub as usize);
-                    }
-                }),
-                51009 | 51022 => {
-                    let list = bytes
-                        .get(at..at.saturating_add(bytes_long))
-                        .unwrap_or_default()
-                        .to_vec();
-                    if tag == 51009 {
-                        lists.0 = list;
-                    } else {
-                        lists.1 = list;
-                    }
-                }
-                _ => {}
             }
         }
-        if let Some(next) = read(dir + 2 + 12 * n as usize, 4) {
-            todo.push(next as usize);
-        }
-        if primary
-            && (!lists.0.is_empty() || !lists.1.is_empty())
-            && found.0.is_empty()
-            && found.1.is_empty()
+    }
+    if entry(50728).is_none() {
+        if let Some(wb) = entry(50729)
+            .and_then(|e| tiff.numbers::<2>(e))
+            .and_then(|xy| balance_under(&raw.color_matrix, xy))
         {
-            found = lists;
+            raw.wb_coeffs = wb;
         }
     }
-    found
+    if raw.camera.find_hint("invalid_blacklevel") {
+        let black = dirs
+            .iter()
+            .filter(|dir| tiff.full_size(dir))
+            .find_map(|dir| {
+                let entry = |tag: u32| dir.iter().find(|e| e.tag == tag);
+                let e = entry(50714)?;
+                let [rows, cols] = entry(50713)
+                    .and_then(|e| tiff.numbers::<2>(e))
+                    .unwrap_or([1.0; 2])
+                    .map(|v| v as usize);
+                let count = rows.checked_mul(cols)?.checked_mul(raw.cpp)?;
+                if count == 0 || count != e.count || count > 4096 {
+                    return None;
+                }
+                let levels = (0..count)
+                    .map(|i| tiff.fraction(e, i))
+                    .map(|v| v.map(|(n, d)| rawler::formats::tiff::Rational { n, d }))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(rawler::rawimage::BlackLevel::new(
+                    &levels, cols, rows, raw.cpp,
+                ))
+            });
+        if let Some(black) = black {
+            raw.blacklevel = black;
+        }
+    }
+}
+
+/// The balance that makes a light of chromaticity `xy` neutral, through a
+/// camera's matrices blended for that light.
+fn balance_under(
+    matrices: &std::collections::HashMap<rawler::imgop::xyz::Illuminant, Vec<f32>>,
+    [x, y]: [f32; 2],
+) -> Option<[f32; 4]> {
+    if !(x > 0.0 && y > 0.0 && x + y <= 1.0) {
+        return None;
+    }
+    let (lights, blend) = blender(matrices)?;
+    let m = blend(kelvin_at(x, y).unwrap_or(lights[1]));
+    let xyz = [x / y, 1.0, (1.0 - x - y) / y];
+    let mut wb = [f32::NAN; 4];
+    for (c, slot) in wb.iter_mut().enumerate().take(3) {
+        let v: f32 = (0..3).map(|k| m[c * 3 + k] * xyz[k]).sum();
+        if !(v.is_finite() && v > 1e-6) {
+            return None;
+        }
+        *slot = 1.0 / v;
+    }
+    let green = wb[1];
+    Some(wb.map(|v| v / green))
+}
+
+/// The temperature of a light from its chromaticity (McCamy's).
+fn kelvin_at(x: f32, y: f32) -> Option<f32> {
+    let n = (x - 0.3320) / (0.1858 - y);
+    let t = (449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33).clamp(2000.0, 25_000.0);
+    t.is_finite().then_some(t)
+}
+
+/// The warmest and coolest lights a camera was measured under, and its
+/// matrix for a light between them: the two blended by the reciprocal of
+/// the temperature. One alone is itself whatever the light.
+#[allow(clippy::type_complexity)]
+fn blender(
+    matrices: &std::collections::HashMap<rawler::imgop::xyz::Illuminant, Vec<f32>>,
+) -> Option<([f32; 2], impl Fn(f32) -> Vec<f32> + '_)> {
+    let mut lights: Vec<(f32, &Vec<f32>)> = matrices
+        .iter()
+        .filter(|(_, m)| m.len() >= 9)
+        .map(|(l, m)| (kelvin_of(l), m))
+        .collect();
+    lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (&(warm, mw), &(cool, mc)) = (lights.first()?, lights.last()?);
+    Some(([warm, cool], move |t: f32| {
+        let g = if cool - warm < 100.0 {
+            0.0
+        } else {
+            ((1.0 / t - 1.0 / cool) / (1.0 / warm - 1.0 / cool)).clamp(0.0, 1.0)
+        };
+        mw.iter()
+            .zip(mc.iter())
+            .map(|(a, b)| g * a + (1.0 - g) * b)
+            .collect()
+    }))
 }
 
 /// A lens's corrections, as the camera wrote them for this photograph:
@@ -804,25 +1043,12 @@ fn as_shot_matrix(
     matrices: &std::collections::HashMap<rawler::imgop::xyz::Illuminant, Vec<f32>>,
     wb: &[f32; 4],
 ) -> Option<Vec<f32>> {
-    let mut lights: Vec<(f32, &Vec<f32>)> = matrices
-        .iter()
-        .filter(|(_, m)| m.len() >= 9)
-        .map(|(l, m)| (kelvin_of(l), m))
-        .collect();
-    lights.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (&(warm, mw), &(cool, mc)) = (lights.first()?, lights.last()?);
+    let ([warm, cool], blend) = blender(matrices)?;
     if cool - warm < 100.0 || !wb[..3].iter().all(|v| v.is_finite() && *v > 0.0) {
         return None;
     }
     // What a grey reads as, in the camera's colours.
     let neutral = [wb[1] / wb[0], 1.0, wb[1] / wb[2]];
-    let blend = |t: f32| -> Vec<f32> {
-        let g = ((1.0 / t - 1.0 / cool) / (1.0 / warm - 1.0 / cool)).clamp(0.0, 1.0);
-        mw.iter()
-            .zip(mc.iter())
-            .map(|(a, b)| g * a + (1.0 - g) * b)
-            .collect()
-    };
     let mut t = 5000.0f32;
     for _ in 0..24 {
         let m = blend(t);
@@ -835,13 +1061,7 @@ fn as_shot_matrix(
             return None;
         }
         let (x, y) = (xyz[0] / sum, xyz[1] / sum);
-        // McCamy's temperature from chromaticity.
-        let n = (x - 0.3320) / (0.1858 - y);
-        let next =
-            (449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33).clamp(2000.0, 25_000.0);
-        if !next.is_finite() {
-            return None;
-        }
+        let next = kelvin_at(x, y)?;
         if (next - t).abs() < 1.0 {
             t = next;
             break;
@@ -914,7 +1134,10 @@ fn misread(raw: &rawler::RawImage) -> Result<(), String> {
     let Some(&white) = whites.iter().max() else {
         return Ok(());
     };
-    let past = white as f32 * 1.1;
+    // Nor past the sensor's own top: a DNG may say white stands below it
+    // (14893 of fourteen bits' 16383), and its blown skies are above.
+    let top = (white as u64 + 1).next_power_of_two() as f32 - 1.0;
+    let past = (white as f32 * 1.1).max(top);
     let (mut over, mut seen) = (0usize, 0usize);
     let mut count = |v: f32| {
         seen += 1;
@@ -1642,6 +1865,148 @@ mod tests {
             let _ = dng_opcodes(&f[..end]);
         }
         assert_eq!(dng_opcodes(b"not a tiff"), (vec![], vec![]));
+    }
+
+    /// A sample DNG with entries of its first directory taken out and
+    /// others put in, the directory written afresh at the file's end.
+    fn retagged(dng: &[u8], out: &[u16], put: &[(u16, u16, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut f = dng.to_vec();
+        let word = |at: usize| u16::from_le_bytes([dng[at], dng[at + 1]]);
+        let mut entries: Vec<(u16, Vec<u8>)> = (0..word(8) as usize)
+            .map(|i| dng[10 + 12 * i..22 + 12 * i].to_vec())
+            .map(|e| (u16::from_le_bytes([e[0], e[1]]), e))
+            .filter(|(tag, _)| !out.contains(tag) && !put.iter().any(|p| p.0 == *tag))
+            .collect();
+        for (tag, ty, count, value) in put {
+            let mut e = [tag.to_le_bytes(), ty.to_le_bytes()].concat();
+            e.extend(count.to_le_bytes());
+            if value.len() <= 4 {
+                e.extend(value);
+                e.resize(12, 0);
+            } else {
+                e.extend((f.len() as u32).to_le_bytes());
+                f.extend(value);
+            }
+            entries.push((*tag, e));
+        }
+        entries.sort_by_key(|(tag, _)| *tag);
+        let at = f.len() as u32;
+        f[4..8].copy_from_slice(&at.to_le_bytes());
+        f.extend((entries.len() as u16).to_le_bytes());
+        entries.iter().for_each(|(_, e)| f.extend(e));
+        f.extend([0; 4]);
+        f
+    }
+
+    fn rationals(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|v| [(v * 1e6) as u32, 1_000_000].map(u32::to_le_bytes).concat())
+            .collect()
+    }
+
+    /// The middle of a photograph, as it is developed.
+    fn middle(dng: &[u8]) -> [u8; 3] {
+        let photo = chitrakar_codecs::raw::unpack(&read(dng).unwrap()).unwrap();
+        let img = photo.develop(&chitrakar_doc::RawDevelop::default());
+        let at = (img.height / 2 * img.width + img.width / 2) as usize * 4;
+        img.rgba8[at..at + 3].try_into().unwrap()
+    }
+
+    /// A white given as a chromaticity is the light's, whatever light the
+    /// matrix was measured under, and through the analogue balance where
+    /// there is one: a grey card under tungsten is grey.
+    #[test]
+    fn a_dng_s_white_may_be_a_chromaticity() {
+        let (x, y) = (0.4476f32, 0.4074);
+        let xyz = [x / y, 1.0, (1.0 - x - y) / y];
+        let m = [
+            [3.2405, -1.5371, -0.4985],
+            [-0.9693, 1.876, 0.0416],
+            [0.0556, -0.204, 1.0572],
+        ];
+        let seen = m.map(|r: [f32; 3]| (0..3).map(|k| r[k] * xyz[k]).sum::<f32>());
+        for (light, gains) in [
+            (21u16, [1.0f32; 3]),
+            (20, [1.0; 3]),
+            (17, [1.0; 3]),
+            (17, [0.8, 1.0, 1.6]),
+        ] {
+            let seen = [0, 1, 2].map(|i| seen[i] * gains[i]);
+            let most = seen.iter().copied().fold(0.0, f32::max);
+            let dng = sample::dng(32, 16, 4095, seen.map(|v| v / most), |_, _| [0.4; 3]);
+            let dng = retagged(
+                &dng,
+                &[50728],
+                &[
+                    (50729, 5, 2, rationals(&[x, y])),
+                    (50727, 5, 3, rationals(&gains)),
+                    (50778, 3, 1, light.to_le_bytes().to_vec()),
+                ],
+            );
+            let p = middle(&dng);
+            assert!(
+                p[0].abs_diff(p[1]) <= 3 && p[1].abs_diff(p[2]) <= 3,
+                "a light of {light}: {p:?}"
+            );
+        }
+    }
+
+    /// A DNG says its own filter and black, whichever camera it is of:
+    /// what is put right for a camera's own files is not for its DNGs.
+    #[test]
+    fn a_known_camera_s_dng_is_read_as_it_says() {
+        let card = |_: u32, _: u32| [0.6, 0.2, 0.2];
+        let plain = sample::dng(32, 16, 4095, [1.0; 3], card);
+        let want = middle(&plain);
+        assert!(want[0] > want[1] + 40, "{want:?}");
+        for (make, model) in [
+            (
+                "EASTMAN KODAK COMPANY",
+                "KODAK EASYSHARE Z981 DIGITAL CAMERA",
+            ),
+            ("Kodak", "EasyShare Z981"),
+            ("OLYMPUS CORPORATION", "E-10"),
+            ("Olympus", "E-10"),
+        ] {
+            let text = |s: &str| [s.as_bytes(), b"\0"].concat();
+            let (make, model) = (text(make), text(model));
+            let named = retagged(
+                &plain,
+                &[],
+                &[
+                    (271, 2, make.len() as u32, make.clone()),
+                    (272, 2, model.len() as u32, model.clone()),
+                ],
+            );
+            assert_eq!(middle(&named), want, "{model:?}");
+        }
+        // A black of its own on a Canon 1000D's: said to be nought by its
+        // white alone, it was kept as nought.
+        let canon = |s: &str| [s.as_bytes(), b"\0"].concat();
+        let (make, model) = (canon("Canon"), canon("Canon EOS 1000D"));
+        let dark = retagged(
+            &plain,
+            &[],
+            &[
+                (271, 2, make.len() as u32, make),
+                (272, 2, model.len() as u32, model),
+                (50714, 3, 1, 700u16.to_le_bytes().to_vec()),
+            ],
+        );
+        let same = retagged(&plain, &[], &[(50714, 3, 1, 700u16.to_le_bytes().to_vec())]);
+        assert_eq!(middle(&dark), middle(&same));
+        assert!(middle(&dark)[1] < want[1]);
+    }
+
+    /// A sensor with no filter over it, its DNG saying BlackIsZero.
+    #[test]
+    fn a_grey_sensor_s_dng_is_read() {
+        let dng = sample::dng(32, 16, 4095, [1.0; 3], |_, _| [0.4; 3]);
+        let grey = retagged(&dng, &[33421, 33422], &[(262, 3, 1, vec![1, 0])]);
+        assert_eq!(middle(&grey), middle(&dng));
+        // Its white said below the sensor's top, a blown sky above it.
+        let high = retagged(&dng, &[], &[(50717, 4, 1, 1200u32.to_le_bytes().to_vec())]);
+        assert!(read(&high).is_ok());
     }
 
     #[test]

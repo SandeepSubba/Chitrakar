@@ -28629,6 +28629,133 @@ assert(
   await ctx.close();
 }
 
+// 9fc. The hundred-and-thirty-ninth audit. F2 names the row the keys have
+// reached, and the layer picked on the canvas; Save held in a number's box
+// writes one file; a locked layer picked beside the one dragged stays out of
+// the frame it lies over; what a clone reads from goes with a page cropped;
+// a stroke stepped back past in the History is not drawn on from; and an
+// adjustment for a retouch alone is refused in words.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => {
+    said.push(d.message());
+    void d.accept(d.type() === "prompt" ? d.defaultValue() : undefined).catch(() => {});
+  });
+  let saves = 0;
+  p.on("download", () => saves++);
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  let g = await p.locator("#engine-page").boundingBox();
+  const drag = async (a, b) => {
+    await p.mouse.move(g.x + a[0], g.y + a[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + b[0], g.y + b[1], { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  };
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const row = (name) => p.locator(".layer-list li", { hasText: name }).first();
+  for (const x of [40, 160, 280]) {
+    await p.keyboard.press("r");
+    await drag([x, 40], [x + 80, 110]);
+  }
+  await p.keyboard.press("v");
+  await row("Rect 3").click();
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("Shift+Tab");
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("F2");
+  await p.keyboard.type("Reached");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(150);
+  assert((await names()).join() === "Rect 3,Rect 2,Reached", `F2 names the row reached (${await names()})`);
+  await p.mouse.click(g.x + 200, g.y + 75);
+  await p.waitForTimeout(150);
+  await p.keyboard.press("F2");
+  await p.keyboard.type("Clicked");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(150);
+  assert((await names()).join() === "Rect 3,Clicked,Reached", `and the layer picked on the canvas (${await names()})`);
+
+  await p.locator('input[aria-label="X position"]').focus();
+  const cdp = await ctx.newCDPSession(p);
+  for (let i = 0; i < 8; i++) {
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "s", code: "KeyS", windowsVirtualKeyCode: 83, modifiers: 2, autoRepeat: i > 0 });
+    await p.waitForTimeout(i ? 30 : 200);
+  }
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "s", code: "KeyS", windowsVirtualKeyCode: 83 });
+  await p.waitForTimeout(1500);
+  assert(saves === 1, `Save held with the caret in a box saves once (${saves} files)`);
+  await p.evaluate(() => document.activeElement?.blur());
+
+  // A frame round the first shape's place, under it; the shape locked.
+  await p.keyboard.press("f");
+  await drag([20, 20], [150, 200]);
+  await p.keyboard.press("v");
+  const kids = () =>
+    p.evaluate(() => [...document.querySelectorAll(".layer-list li")].map((l) => `${l.getAttribute("aria-level") ?? ""}${l.querySelector(".layer-name")?.textContent}`));
+  assert((await names()).length === 4, `a frame is there (${await names()})`);
+  await row("Reached").click();
+  await row("Reached").locator('button[aria-label^="Lock"], button[title^="Lock"]').first().click();
+  await p.waitForTimeout(150);
+  const before = await kids();
+  await row("Rect 3").click();
+  await row("Reached").click({ modifiers: ["Control"] });
+  await p.waitForTimeout(100);
+  await drag([320, 75], [350, 95]);
+  await p.waitForTimeout(150);
+  assert((await kids()).join() === before.join(), `a locked layer picked too stays where it is (${before} -> ${await kids()})`);
+
+  // Two strokes, the History stepped back past the second, and a
+  // shift-click: a dot, not a line from the stroke taken back.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("b");
+  await drag([500, 300], [540, 300]);
+  await drag([700, 500], [740, 500]);
+  await p.locator(".history button").nth(-2).click();
+  await p.waitForTimeout(200);
+  await p.keyboard.down("Shift");
+  await p.mouse.click(g.x + 500, g.y + 400);
+  await p.keyboard.up("Shift");
+  await p.waitForTimeout(250);
+  const px = (x, y) =>
+    p.evaluate(
+      ([x, y]) => {
+        const c = document.querySelector("#engine-canvas");
+        const r = c.getBoundingClientRect();
+        const d = c.getContext("2d").getImageData(Math.round(((x - r.x) * c.width) / r.width), Math.round(((y - r.y) * c.height) / r.height), 1, 1).data;
+        return [...d];
+      },
+      [x, y],
+    );
+  const mid = await px(g.x + 620, g.y + 450);
+  const bare = await px(g.x + 640, g.y + 560);
+  assert(mid.join() === bare.join(), `no line is drawn from a stroke stepped back past (${mid} against ${bare})`);
+
+  // The clone's source, set on the third shape, and the page cropped.
+  await p.keyboard.press("s");
+  await p.keyboard.down("Alt");
+  await p.mouse.click(g.x + 345, g.y + 90);
+  await p.keyboard.up("Alt");
+  await p.keyboard.press("c");
+  await drag([100, 10], [600, 450]);
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(400);
+  g = await p.locator("#engine-page").boundingBox();
+  const k = g.width / 500;
+  await p.keyboard.press("s");
+  await drag([400 * k, 200 * k], [410 * k, 200 * k]);
+  await p.waitForTimeout(300);
+  const from = await px(g.x + 245 * k, g.y + 80 * k);
+  const laid = await px(g.x + 400 * k, g.y + 200 * k);
+  assert(from.join() === laid.join() && from.join() !== bare.join(), `a clone reads what it was pointed at after a crop (${from} -> ${laid})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

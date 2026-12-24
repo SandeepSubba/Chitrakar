@@ -5,8 +5,9 @@
 //! and list 3 on the picture once it is red, green and blue: a radial
 //! vignette, a gain map, and a warp that puts the lens's distortion and
 //! colour fringes right. Each is read here, big-endian as the format
-//! has it; what this does not do (bad-pixel lists, tables, deltas) is
-//! left out rather than half done, as an optional opcode would be.
+//! has it; what this does not do (bad-pixel lists, deltas) is left out
+//! rather than half done, as an optional opcode would be. A table or a
+//! polynomial in list 2 is how a lossy DNG's eight bits are to be read.
 //!
 //! Every position an opcode speaks of is in the DNG's active area, while
 //! a developed photograph is its default crop of it: [`Frame`] says
@@ -82,10 +83,63 @@ impl GainMap {
     }
 }
 
+/// What a tone becomes: a polynomial's terms, the constant first, or a
+/// table read by the tone as sixteen bits, its last entry serving the rest.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tones {
+    Polynomial(Vec<f32>),
+    Table(Vec<u16>),
+}
+
+impl Tones {
+    /// What `v`, nought to one, becomes, held to nought and one.
+    pub fn at(&self, v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        match self {
+            Self::Polynomial(k) => k.iter().rev().fold(0.0, |sum, k| sum * v + k),
+            Self::Table(t) => {
+                let i = (v * 65535.0 + 0.5) as usize;
+                t.get(i).or(t.last()).map_or(v, |&t| t as f32 / 65535.0)
+            }
+        }
+        .clamp(0.0, 1.0)
+    }
+}
+
+/// Tones put over the sites of `plane..plane + planes` of the rectangle
+/// that fall on its pitch: the square law a lossy DNG's eight bits are
+/// written under is undone by one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToneMap {
+    pub top: usize,
+    pub left: usize,
+    pub bottom: usize,
+    pub right: usize,
+    pub plane: usize,
+    pub planes: usize,
+    pub row_pitch: usize,
+    pub col_pitch: usize,
+    pub tones: Tones,
+}
+
+impl ToneMap {
+    /// Whether the site at `row`, `col` of the area is one it is for.
+    #[inline]
+    pub fn covers(&self, row: usize, col: usize) -> bool {
+        row >= self.top
+            && row < self.bottom
+            && col >= self.left
+            && col < self.right
+            && (row - self.top).is_multiple_of(self.row_pitch)
+            && (col - self.left).is_multiple_of(self.col_pitch)
+    }
+}
+
 /// One opcode this reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     Gain(GainMap),
+    Tones(ToneMap),
     /// Light lifted by `1 + k0 r² + k1 r⁴ + k2 r⁶ + k3 r⁸ + k4 r¹⁰`, `r`
     /// from the centre (a fraction of the area) to the farthest corner.
     Vignette {
@@ -164,6 +218,44 @@ pub fn parse(list: &[u8]) -> Vec<Op> {
                     k: [p.f64()?, p.f64()?, p.f64()?, p.f64()?, p.f64()?],
                     centre: [p.f64()?, p.f64()?],
                 })
+            })(),
+            7 | 8 => (|| {
+                let mut u = || p.u32().map(|v| v as usize);
+                let (top, left, bottom, right) = (u()?, u()?, u()?, u()?);
+                let (plane, planes, row_pitch, col_pitch) = (u()?, u()?, u()?, u()?);
+                let n = u()?;
+                if row_pitch == 0 || col_pitch == 0 || planes == 0 {
+                    return None;
+                }
+                let tones = if id == 7 {
+                    if !(1..=65536).contains(&n) {
+                        return None;
+                    }
+                    let table = p.bytes(2 * n)?;
+                    Tones::Table(
+                        table
+                            .chunks_exact(2)
+                            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                            .collect(),
+                    )
+                } else {
+                    // The specification's highest is eight.
+                    if n > 8 {
+                        return None;
+                    }
+                    Tones::Polynomial((0..=n).map(|_| p.f64()).collect::<Option<_>>()?)
+                };
+                Some(Op::Tones(ToneMap {
+                    top,
+                    left,
+                    bottom,
+                    right,
+                    plane,
+                    planes,
+                    row_pitch,
+                    col_pitch,
+                    tones,
+                }))
             })(),
             9 => (|| {
                 let mut u = || p.u32().map(|v| v as usize);
@@ -265,6 +357,39 @@ pub(crate) mod tests {
             p.extend(g.to_be_bytes());
         }
         p
+    }
+
+    #[test]
+    fn a_table_or_a_polynomial_over_the_tones_is_read() {
+        let area = |planes: u32| {
+            [0u32, 0, 10, 20, 0, planes, 1, 1]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let square = [area(3), 2u32.to_be_bytes().to_vec(), f64s(&[0.0, 0.0, 1.0])].concat();
+        let table = [
+            area(1),
+            2u32.to_be_bytes().to_vec(),
+            0u16.to_be_bytes().to_vec(),
+            32768u16.to_be_bytes().to_vec(),
+        ]
+        .concat();
+        // Too long a polynomial, and one with a number that is not one.
+        let long = [area(1), 9u32.to_be_bytes().to_vec(), f64s(&[1.0; 10])].concat();
+        let wild = [area(1), 0u32.to_be_bytes().to_vec(), f64s(&[f64::NAN])].concat();
+        let bytes = list(&[(8, square), (7, table), (8, long), (8, wild)]);
+        let ops = parse(&bytes);
+        let [Op::Tones(p), Op::Tones(t)] = &ops[..] else {
+            panic!("{ops:?}")
+        };
+        assert!((p.tones.at(0.5) - 0.25).abs() < 1e-6 && p.tones.at(3.0) == 1.0);
+        assert!(p.covers(9, 19) && !p.covers(10, 0) && !p.covers(0, 20));
+        assert_eq!(t.tones.at(0.0), 0.0);
+        assert!((t.tones.at(0.5) - 0.5).abs() < 1e-4 && (t.tones.at(1.0) - 0.5).abs() < 1e-4);
+        for end in 0..bytes.len() {
+            assert!(parse(&bytes[..end]).len() <= 2);
+        }
     }
 
     #[test]

@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-ninth: highlights recovered without a dark
+     middle, lossy DNGs and DNGs of known cameras in their own colours, large
+     frames exported a band at a time with every shadow, a clone's source
+     that goes with a crop, and locked layers left where they lie by a drag.
      The hundred-and-thirty-eighth: a PSD that stopped the engine, chords by
      the key that prints them on any layout, a held Enter pressed once, text
      justified to its own width, greys that stay grey under a Saturation
@@ -13662,6 +13666,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-ninth audit (December 2026).** Its check of
+  round 138: a frame too large to be drawn with its margin at once is drawn a
+  band at a time, each with the whole of it (`artboard_in_bands`), so a shadow
+  cast in from a layer past its edge is there at any size, in a gigabyte where
+  it was one and a half; one reaching past the margin a small frame has at 4×
+  is given its own room again; a leftward justified paragraph with a word too
+  long for it ends every line at one edge; F2 on a row the keys have reached
+  names that row; Save, Export and Duplicate held with the caret in a box are
+  pressed once; Shift+7 on a Russian keyboard is a 7; and tabs offering one
+  another's drafts leave places for more tabs. Limits: with a PDF's window up,
+  a second file opened is let go of when the first is; a PNG that has lost
+  five to eleven bytes of its end is refused, though every pixel is there; a
+  copy of a layer whose fill was put away takes the default colour.
+  Its editing pass, photographs: the Wand and Subject let go of the page they
+  read before what they pick is kept, so a 45-megapixel photograph with a
+  filter on it can still be exported; the clone's source, and where the last
+  stroke ended, go with a page cropped or given room and are let go of when it
+  is turned or mirrored; Adjust › Only on a clone or heal layer is refused in
+  words, where the whole retouch went (`lifts_from_below`); a pen pressed
+  harder where it stands makes its dot larger, and its shift-click line is as
+  wide as it is pressed; Posterize leaves as many tones as it was asked for
+  (`Prepared::Bands`); and a .cube table with entries past black and white is
+  held to them where it crosses them. Limits: a source set after a page was
+  mirrored stays where it was when the mirroring is undone; .cube files with
+  commas, lower-case keywords or old Mac line ends are refused.
+  Its files pass, raws: Whites pulled down never draws brighter light darker
+  (a lamp was a grey ring round a dark middle); a lossy DNG's tables and
+  polynomials are read (`opcodes::Tones`), where it came in washed out; a DNG
+  whose white is a chromaticity is balanced for it under any matrix, through
+  its analogue balance (`read_as_dng`); what is put right for a known camera's
+  own files is not done to its DNGs; a DNG saying white below its sensor's
+  top, and one of a sensor with no filter, open; a raw larger than a page says
+  so, in the batch as well; and every raw waiting is named when its document
+  is closed. Limits: colour grading at Blending 0 with its luminances at
+  opposite ends can still turn tones about; a press profile missing from a
+  .chitra is not said, since nothing in the file says it had one; a DNG's
+  black deltas are not read.
+  Its interface pass, a long day in a large document: a drag settles only what
+  it moved into frames, so a locked layer picked beside it stays put and a
+  layer picked with its group stays in it; a step back in the History lets go
+  of a stroke's end and a waiting crop, as undo does; and F2 names the layer
+  picked on the canvas. Limits: the arrows can move the view off the page; the
+  wheel only zooms, so a trackpad has no two-finger pan.
   **A hundred-and-thirty-eighth audit (December 2026).** Its check of
   round 137: a damaged document opened while a PDF's or a raw's window
   stands is refused with the work under the window kept (`nothingComesBack`),

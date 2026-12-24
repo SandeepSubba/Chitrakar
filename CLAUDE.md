@@ -409,7 +409,7 @@ demosaic of its own (`x_trans_region`, judged by the ignored
 `demosaic_against_truth`); a Fuji's RAF carries its lens's corrections,
 which `core/rawin` reads (`fuji_lens`), and a DNG its opcodes
 (`dng_opcodes`; `core/codecs/src/opcodes.rs`: gain maps, a vignette, a
-warp), which develop applies unless `RawDevelop::uncorrected` says not
+warp, and the tables a lossy DNG's eight bits are read through), which develop applies unless `RawDevelop::uncorrected` says not
 to (a DNG's list 2, the sensor's shading, always). A file with none of
 its own (a Canon's) is looked up by the lens it names in lensfun's
 profiles (`core/codecs/src/lensfun.rs`, given by `Session::add_lens_profiles`):

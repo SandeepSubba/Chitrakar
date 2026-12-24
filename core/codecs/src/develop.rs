@@ -612,10 +612,30 @@ fn dng_shade(
 
 /// A DNG's opcode list 2 on a photograph's sensor values: each gain map
 /// multiplying the sites it is for (a phone's lens shading, a map for
-/// each colour of the filter), positions taken in the active area.
+/// each colour of the filter), and each table or polynomial put over them
+/// (how a lossy DNG's eight bits are read), positions taken in the active
+/// area.
 pub(crate) fn mosaic_gains(photo: &mut RawPhoto, ops: &[Op], frame: &Frame) {
     let (w, h, cpp) = (photo.width, photo.height, photo.cpp);
     for op in ops {
+        if let Op::Tones(map) = op {
+            // What each value a sample can have becomes, worked out once.
+            let lut: Vec<u16> = (0..=u16::MAX)
+                .map(|v| (map.tones.at(v as f32 / WHITE) * WHITE + 0.5) as u16)
+                .collect();
+            for y in 0..h {
+                for x in 0..w {
+                    if !map.covers(y + frame.top, x + frame.left) {
+                        continue;
+                    }
+                    for plane in map.plane..(map.plane + map.planes).min(cpp) {
+                        let v = &mut photo.data[(y * w + x) * cpp + plane];
+                        *v = lut[*v as usize];
+                    }
+                }
+            }
+            continue;
+        }
         let Op::Gain(map) = op else { continue };
         for plane in map.plane..(map.plane + map.planes).min(cpp) {
             let p = plane - map.plane;
@@ -2877,7 +2897,13 @@ impl Look {
             // square of how high a tone is — the middle moves a little,
             // the shadows not at all. (It was a stretch of the whole
             // range, so taking the whites down took the photograph down.)
-            if self.whites != 0.0 && v > 0.0 {
+            if self.whites < 0.0 && v > 1.0 {
+                // Past white on along the slope it has there: the cube
+                // turned back a little over white, and a lamp with the
+                // whites taken down was a grey ring round a dark middle.
+                let k = -self.whites * 0.3;
+                v = 1.0 - k + (1.0 - 3.0 * k) * (v - 1.0);
+            } else if self.whites != 0.0 && v > 0.0 {
                 v *= 1.0 + self.whites * 0.3 * v.min(1.5) * v.min(1.5);
             }
             // Blacks: where black stops — pulled down, the darkest tones
@@ -5104,6 +5130,53 @@ mod tests {
         });
         let (light, mid) = (px(&back, 24, 8)[1], px(&back, 8, 8)[1]);
         assert!(light < 250 && light > mid, "light {light}, mid {mid}");
+    }
+
+    #[test]
+    fn whites_pulled_down_never_draw_brighter_light_darker() {
+        let packed = sample::packed(300, 8, 4095, [1.0; 3], |x, _| [x as f32 / 299.0; 3]);
+        let photo = crate::raw::unpack(&packed).unwrap();
+        for whites in [-100.0, -75.0, -50.0, 100.0] {
+            for exposure in [0.0, 1.0, 3.0] {
+                let img = photo.develop(&RawDevelop {
+                    curve: true,
+                    exposure,
+                    whites,
+                    ..Default::default()
+                });
+                for x in 4..295 {
+                    let (a, b) = (luma(&img, x, 4), luma(&img, x + 1, 4));
+                    assert!(b >= a - 1.01, "{whites} at {exposure}: {a} then {b} at {x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lossy_dng_s_square_law_is_undone_on_the_sensor_s_values() {
+        let packed = sample::packed(8, 8, 4095, [1.0; 3], |_, _| [0.5; 3]);
+        let mut photo = crate::raw::unpack(&packed).unwrap();
+        let before = photo.data[0] as f32 / WHITE;
+        let map = [Op::Tones(crate::opcodes::ToneMap {
+            top: 0,
+            left: 4,
+            bottom: 8,
+            right: 8,
+            plane: 0,
+            planes: 1,
+            row_pitch: 1,
+            col_pitch: 1,
+            tones: crate::opcodes::Tones::Polynomial(vec![0.0, 0.0, 1.0]),
+        })];
+        let frame = Frame {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 8,
+        };
+        mosaic_gains(&mut photo, &map, &frame);
+        assert!((photo.data[3] as f32 / WHITE - before).abs() < 1e-3);
+        assert!((photo.data[4] as f32 / WHITE - before * before).abs() < 1e-3);
     }
 
     #[test]

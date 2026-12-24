@@ -2583,13 +2583,15 @@ fn line_start(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
             // right, where it was left on the left.
             chitrakar_doc::TextAlign::Justify => {
                 let (line, at) = &l.lines[line_no];
-                let leftward = word_gap(spec, l, line_no) == 0.0
-                    && matches!(
-                        unicode_bidi::get_base_direction(paragraph_of(spec, *at, line)),
-                        unicode_bidi::Direction::Rtl
-                    );
+                let leftward = matches!(
+                    unicode_bidi::get_base_direction(paragraph_of(spec, *at, line)),
+                    unicode_bidi::Direction::Rtl
+                );
                 if leftward {
-                    slack
+                    // Of a line spread, what is left of the block past the
+                    // width it was spread to: a word too long makes the block
+                    // wider than that, and the lines end where it does.
+                    slack - word_gap(spec, l, line_no) * spread_spaces(line) as f32
                 } else {
                     0.0
                 }
@@ -5574,6 +5576,34 @@ mod tests {
                 assert_eq!(breaks(most - 0.5), own, "{width}: {most}");
                 assert_ne!(breaks(most + 0.5), own, "{width}: over {most}");
             }
+        }
+    }
+
+    /// And in a paragraph that reads leftward every line ends at the one
+    /// right edge, the long word running out to the left of it.
+    #[test]
+    fn a_long_word_does_not_step_a_leftward_blocks_edge() {
+        let black = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let long = "שלום".repeat(7);
+        let words = format!("שלום עולם טוב מאד לכל מי שקורא {long} עוד מילה טובה אחת ועוד");
+        let mut spec = chitrakar_doc::TextSpec::new(&words, 48.0, black);
+        spec.width = 330.0;
+        spec.align = chitrakar_doc::TextAlign::Justify;
+        let set = set(&spec);
+        assert!(set.width > 390.0, "the word runs past: {}", set.width);
+        let ends: Vec<f32> = set
+            .lines
+            .iter()
+            .map(|l| l.x + l.width + l.gap * spread_spaces(&l.text) as f32)
+            .collect();
+        assert!(ends.len() > 3, "{ends:?}");
+        for e in &ends {
+            assert!((e - ends[0]).abs() < 0.5, "{ends:?}");
         }
     }
 
