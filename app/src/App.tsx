@@ -3783,6 +3783,12 @@ export function App() {
   useEffect(() => setInkFrom(null), [session]);
   /** The document's palette, re-read whenever the document changes. */
   const [swatches, setSwatches] = useState<Swatch[]>([]);
+  // The entry in hand changed — undone, redone, or given another colour —
+  // the well shows what it means now, which is what is drawn with it.
+  useEffect(() => {
+    const entry = inkFrom ? swatches.find((w) => w.name === inkFrom) : undefined;
+    if (entry) setFill(colorToHex(entry.color));
+  }, [swatches]);
   /** The looks kept by name in the document, beside the palette. */
   const [styles, setStyles] = useState<KeptStyle[]>([]);
   /** Four runs of 256 counts — red, green, blue, luminance — of what the
@@ -5144,6 +5150,12 @@ export function App() {
       refresh(session);
       return;
     }
+    // A colour picked in a well, or a slider moved, whose focus goes with
+    // the panel it is in: the well was taken off the page without being
+    // told, and its colour was left a preview with no step — thrown away by
+    // an undo, or taken into the next edit's.
+    const at = document.activeElement;
+    if (at instanceof HTMLInputElement && (at.type === "color" || at.type === "range")) at.blur();
     setSelected(null);
     setMultiSel([]);
   }, [session, refresh]);
@@ -10108,7 +10120,9 @@ export function App() {
     }
     const drag = toolDragRef.current;
     if (!drag) return;
-    if (drag.tool !== "Move") drag.moved ||= !tapDrifts(e);
+    // (A brush's stroke has moved once it has a second point: a mouse that
+    // slipped a pixel in a click left neither a dot nor a stroke.)
+    if (drag.tool !== "Move" && drag.tool !== "Brush") drag.moved ||= !tapDrifts(e);
     [drag.lastX, drag.lastY] = docPoint(e);
     // A shape being drawn catches the same lines a layer being moved
     // does. Shift wins over them outright: it asks for an exact shape,
@@ -10190,8 +10204,7 @@ export function App() {
       if (toolNow.current !== "Crop") return;
       // The frame where it is being dragged, on the page; the overlay
       // carries it to the screen.
-      setCropFrame(cropBox(drag));
-      drag.moved = true;
+      if (drag.moved) setCropFrame(cropBox(drag));
       return;
     }
 
@@ -24871,8 +24884,10 @@ function RawDevelopDialog({
     setLightNamed(null);
     setS((o) => ({ ...o, white: undefined }));
   };
+  /** Auto's answer still stands for the settings as they are. */
+  const autoStands = autoWhiteFor.current === !!s.uncorrected;
   const light =
-    autoWhite && s.white && s.white[0] === autoWhite[0] && s.white[1] === autoWhite[1]
+    autoWhite && autoStands && s.white && s.white[0] === autoWhite[0] && s.white[1] === autoWhite[1]
       ? "Auto"
       : named && s.white && s.white[0] === named[0] && s.white[1] === named[1]
         ? lightNamed!
@@ -25237,12 +25252,12 @@ function RawDevelopDialog({
                   setS((o) => ({ ...o, white: w ?? (e.target.value === "Custom" ? white : undefined) }));
                 }}
                 aria-label="Light"
-                title={autoWhite === null ? "Auto found too little in this photograph to go by" : undefined}
+                title={autoWhite === null && autoStands ? "Auto found too little in this photograph to go by" : undefined}
               >
                 {LIGHTS.slice(0, 1).map(([n]) => (
                   <option key={n}>{n}</option>
                 ))}
-                <option disabled={autoWhite === null}>Auto</option>
+                <option disabled={autoWhite === null && autoStands}>Auto</option>
                 {LIGHTS.slice(1).map(([n]) => (
                   <option key={n}>{n}</option>
                 ))}

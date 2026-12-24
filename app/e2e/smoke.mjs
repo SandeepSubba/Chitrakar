@@ -17683,12 +17683,41 @@ assert(
   );
   await page.evaluate(() => (HTMLAnchorElement.prototype.click = window.__click));
   page.on("download", onDownload);
-  await batchWin.locator('button:text-is("Export 2")').click();
+  // Double-clicked near its foot, where "Stop after this one" comes up
+  // under the second press: both are written all the same.
+  {
+    const b = await batchWin.locator('button:text-is("Export 2")').boundingBox();
+    await page.mouse.dblclick(b.x + b.width / 2, b.y + b.height - 4, { delay: 20 });
+  }
   await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="Batch export"]'), null, { timeout: 60000 });
   await page.waitForTimeout(500);
   page.off("download", onDownload);
   const names = downloads.map((d) => d.suggestedFilename()).sort();
   assert(names.join() === "card-1-32.jpg,card-2-32.jpg", `a JPEG each, named for its long edge (${names})`);
+  // On a phone the develop window opens at its top, and a tap on the
+  // picture leaves it where it is: it scrolled under the finger, and Pick
+  // grey read another place than the one tapped.
+  {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true });
+    const p = await ctx.newPage();
+    p.on("dialog", (d) => void d.accept());
+    await p.goto("http://localhost:8123/");
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(1000);
+    await p.setInputFiles('input[accept^="image/*,"]', { name: "card.dng", mimeType: "", buffer: card });
+    const w = p.locator('[role="dialog"][aria-label="Develop"]');
+    await w.waitFor();
+    await p.waitForTimeout(700);
+    const top = () => w.evaluate((el) => el.scrollTop);
+    assert((await top()) === 0, `the develop window opens at its top on a phone (${await top()})`);
+    await w.evaluate((el) => (el.scrollTop = 60));
+    await p.waitForTimeout(100);
+    const shown = await w.locator('canvas[aria-label="Developed picture"]').boundingBox();
+    await p.touchscreen.tap(shown.x + shown.width / 2, shown.y + shown.height / 2);
+    await p.waitForTimeout(300);
+    assert((await top()) === 60, `and stays put under a tap on the picture (${await top()})`);
+    await ctx.close();
+  }
   // The size a JPEG says it is, in its frame header.
   const jpegSize = (b) => {
     for (let i = 2; i + 9 < b.length; ) {
@@ -27135,6 +27164,80 @@ assert(
     seen = await shows();
   }
   assert(seen, "swipes on the list bring it");
+  await ctx.close();
+}
+
+// 9er. The hundred-and-thirtieth audit. A brush's click that slips a pixel
+// leaves a dot; a tap that drifts with Crop frames nothing; a colour picked
+// in a well is its own step when the layer is let go of with the focus
+// still on the well; and the colour in hand follows the palette entry it
+// stands for through an undo.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, hasTouch: true });
+  const p = await ctx.newPage();
+  await p.addInitScript(() => localStorage.setItem("chitrakar:prefs", JSON.stringify({ finger: "draw" })));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const rows = () => p.locator(".panel ul li[data-id]").count();
+  const steps = () => p.locator(".history li:not(.history-start):not(.future)").count();
+  const drag = async (from, to) => {
+    await p.mouse.move(g.x + from[0], g.y + from[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + to[0], g.y + to[1]);
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  await p.click('button[aria-label="Brush"]');
+  await drag([100, 100], [101, 101]);
+  assert((await rows()) === 1, `a click that slips a pixel leaves a dot (${await rows()})`);
+
+  await p.click('button[aria-label="Crop"]');
+  const cdp = await ctx.newCDPSession(p);
+  const touch = (type, x, y) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }] });
+  const framed = () => p.locator('button:text-is("Crop")').count();
+  const slip = async (dx, dy) => {
+    await touch("touchStart", g.x + 200, g.y + 200);
+    for (let i = 1; i <= 4; i++) await touch("touchMove", g.x + 200 + (dx * i) / 4, g.y + 200 + (dy * i) / 4);
+    await touch("touchEnd");
+    await p.waitForTimeout(200);
+  };
+  await slip(4, 3);
+  assert((await framed()) === 0, "a tap that drifts frames nothing to crop");
+  await slip(60, 40);
+  assert((await framed()) > 0, "and a drag does");
+  await p.keyboard.press("Escape");
+
+  await p.keyboard.press("r");
+  await drag([200, 150], [300, 230]);
+  await p.keyboard.press("v");
+  await p.locator(".panel ul li .layer-name").first().click();
+  await p.waitForTimeout(150);
+  const before = await steps();
+  const paint = p.locator('input[aria-label="Fill color"]');
+  await paint.focus();
+  await paint.fill("#123456");
+  await p.waitForTimeout(100);
+  await p.keyboard.press("Control+d");
+  await p.waitForTimeout(250);
+  assert((await steps()) === before + 1, `a colour let go of with Ctrl+D is a step (${before} → ${await steps()})`);
+
+  const well = p.locator('input[aria-label="Fill colour"]');
+  await well.fill("#ff0000");
+  await p.click('button[aria-label="Add to the palette"]');
+  await p.waitForTimeout(150);
+  await well.fill("#0000ff");
+  const entry = p.locator('button[aria-label^="Colour Swatch 1"]');
+  await entry.click({ modifiers: ["Shift"] });
+  await p.waitForTimeout(150);
+  await entry.click();
+  await p.waitForTimeout(150);
+  assert((await well.inputValue()) === "#0000ff", `the entry changed is in hand (${await well.inputValue()})`);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  assert((await well.inputValue()) === "#ff0000", `and undone, the well shows what it is again (${await well.inputValue()})`);
   await ctx.close();
 }
 

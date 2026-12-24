@@ -1474,7 +1474,7 @@ impl Session {
     /// outline begins: that layer and what it stands in, and in a document
     /// with live copies every one, since a copy stands anywhere. (Asked of
     /// every layer at every command, an edit cost the whole document.)
-    fn outline_edges(&self, ids: [Option<NodeId>; 2]) -> Vec<(NodeId, f32)> {
+    fn outline_edges(&self, ids: [Option<NodeId>; 2]) -> Vec<(NodeId, [f32; 2])> {
         let wears = |n: &Node| {
             n.effects
                 .iter()
@@ -1501,8 +1501,17 @@ impl Session {
         }
         found
             .into_iter()
-            .map(|id| (id, chitrakar_render::fullest_cover(&self.doc, id)))
+            .map(|id| (id, self.outline_edge(id)))
             .collect()
+    }
+
+    /// Where a layer's outline begins: the most it covers, and the least of
+    /// that a line in it thinner than a pixel does.
+    fn outline_edge(&self, id: NodeId) -> [f32; 2] {
+        [
+            chitrakar_render::fullest_cover(&self.doc, id),
+            chitrakar_render::hairline_share(&self.doc, id),
+        ]
     }
 
     fn mark_dirty(&mut self, bounds: Bounds) {
@@ -1669,13 +1678,13 @@ impl Session {
             // And those it was taken out from under.
             for (id, _) in &edges {
                 if self.doc.node(*id).is_ok() && now.iter().all(|(n, _)| n != id) {
-                    now.push((*id, chitrakar_render::fullest_cover(&self.doc, *id)));
+                    now.push((*id, self.outline_edge(*id)));
                 }
             }
             now
         };
-        for (id, fullest) in now {
-            if !edges.contains(&(id, fullest)) {
+        for (id, edge) in now {
+            if !edges.contains(&(id, edge)) {
                 moved = moved
                     .union(self.bounds_of_target(Some(id)))
                     .union(self.copies_bounds(Some(id), false))
@@ -3381,10 +3390,11 @@ impl Session {
             && !Self::drawing_room(
                 w,
                 h,
-                // (And one more for what an effect works in: a page of 40
-                // megapixels with two large shadows was let through and
-                // stopped the engine.)
-                1 + chitrakar_render::surfaces_down(&scratch, gathered, 1),
+                // (And one more for what an effect works in, where there is
+                // one: a page of 40 megapixels with two large shadows was
+                // let through and stopped the engine.)
+                usize::from(scratch.nodes().any(|(_, n)| !n.effects.is_empty()))
+                    + chitrakar_render::surfaces_down(&scratch, gathered, 1),
                 Self::works_in(&scratch, gathered, 0),
             )
         {
@@ -13772,6 +13782,8 @@ impl Session {
                 // to another kind it went to the other side.
                 let stroke = stroke.clone().map(|mut s| {
                     s.align = Some(chitrakar_doc::stroke_align(shape, &s));
+                    // A swell is the line's own, a width an anchor.
+                    s.widths = Vec::new();
                     s
                 });
                 (fill.clone(), stroke, gradient.clone())
@@ -14231,13 +14243,22 @@ impl Session {
             };
             let node = self.doc.node(id)?;
             match &node.kind {
-                chitrakar_doc::NodeKind::Vector { shape, .. } if paints => {
+                chitrakar_doc::NodeKind::Vector {
+                    shape, stroke: own, ..
+                } if paints => {
+                    // The line's own swell stays with it: another's, of as
+                    // many widths as that had anchors, drew a pen's line at
+                    // one width from end to end.
+                    let mut stroke = style.stroke.clone();
+                    if let Some(s) = &mut stroke {
+                        s.widths = own.as_ref().map_or(Vec::new(), |o| o.widths.clone());
+                    }
                     cmds.push(Command::SetKind {
                         id,
                         kind: Box::new(chitrakar_doc::NodeKind::Vector {
                             shape: shape.clone(),
                             fill: style.fill.clone(),
-                            stroke: style.stroke.clone(),
+                            stroke,
                             gradient: style.gradient.clone(),
                         }),
                     });
@@ -37814,6 +37835,61 @@ mod tests {
             assert_eq!(follows(&s, id), None, "follows nothing");
         }
         assert!((red_of(&s, b) - 0.6).abs() < 1e-6, "and keeps the look");
+    }
+
+    /// A style given to a line whose width swells along it leaves the swell:
+    /// it is that line's own, a width to a point, and another's was laid
+    /// over it.
+    #[test]
+    fn a_style_leaves_a_line_its_own_swell() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let line = |s: &mut Session, widths: Vec<f32>| {
+            let mut node = Node::vector(
+                "l",
+                chitrakar_doc::VectorShape::Path {
+                    points: (0..widths.len()).map(|i| [i as f32 * 10.0, 0.0]).collect(),
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { stroke, .. } = &mut node.kind {
+                *stroke = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "color": { "Srgb": { "r": 0.5, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                        "width": widths[0] * 4.0,
+                        "widths": widths,
+                    }))
+                    .unwrap(),
+                );
+            }
+            let parent = s.document().root();
+            let index = s.document().children_of(parent).unwrap().len();
+            s.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            s.document().children_of(parent).unwrap()[index]
+        };
+        let a = line(&mut s, vec![1.0, 0.5, 0.2]);
+        let b = line(&mut s, vec![0.3, 0.9, 1.0, 0.4, 0.7]);
+        s.keep_style("ink", a).unwrap();
+        s.apply_style("ink", &[b]).unwrap();
+        let NodeKind::Vector {
+            stroke: Some(st), ..
+        } = &s.document().node(b).unwrap().kind
+        else {
+            panic!("still a line")
+        };
+        assert_eq!(st.width, 4.0, "the style's width");
+        assert_eq!(
+            st.widths,
+            vec![0.3, 0.9, 1.0, 0.4, 0.7],
+            "and its own swell"
+        );
     }
 
     /// A style kept off a block of text keeps how it is set, and given to

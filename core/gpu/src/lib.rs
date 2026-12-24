@@ -3506,11 +3506,14 @@ fn gathered(
             Some(_) => 1.0,
             None => chitrakar_render::fullest_cover(doc, child),
         };
-        let soft_worn = chitrakar_doc::Effect::blur_of(effects_here) > 0.0
-            || chitrakar_render::fades(doc, child);
+        let share = if chitrakar_doc::Effect::blur_of(effects_here) > 0.0 {
+            chitrakar_render::HAIRLINE_NONE
+        } else {
+            chitrakar_render::hairline_share(doc, child)
+        };
         let shadings: Vec<Shading> = effects_here
             .iter()
-            .map(|e| effect_of(doc, e, fx_parent, worn_opacity, (fullest, soft_worn)))
+            .map(|e| effect_of(doc, e, fx_parent, worn_opacity, (fullest, share)))
             .collect::<Option<Vec<_>>>()?
             .into_iter()
             .flatten()
@@ -5243,10 +5246,9 @@ fn gathered(
                     None => ([0.0, 0.0], [0.0; 3]),
                 };
                 let said = match s.spread {
-                    // (A 3 for a layer out of focus, which has no hairlines.)
-                    Spread::Band { inside, soft, .. } => {
-                        [if soft { 3.0 } else { 2.0 }, inside, cut[0], cut[1]]
-                    }
+                    // (And past the 2, how covered the middle of a line
+                    // thinner than a pixel must be to count as inside.)
+                    Spread::Band { inside, share, .. } => [2.0 + share, inside, cut[0], cut[1]],
                     _ => [if s.invert { 1.0 } else { 0.0 }, s.whole, cut[0], cut[1]],
                 };
                 // A bevel's field is heights: the silhouette in white,
@@ -7504,8 +7506,8 @@ enum Spread {
     /// band. Two passes, since the exact Euclidean transform separates —
     /// one down each column, one along each row. `inside` is the
     /// coverage at which a pixel counts as part of the silhouette.
-    /// `soft` for a layer out of focus, which has no hairlines.
-    Band { width: f32, inside: f32, soft: bool },
+    /// `share` is the least of that a hairline's middle covers.
+    Band { width: f32, inside: f32, share: f32 },
 }
 
 /// A copy of a clone layer through any number of copies, none of them
@@ -7701,7 +7703,7 @@ fn effect_of(
     effect: &chitrakar_doc::Effect,
     parent: Transform,
     layer_opacity: f32,
-    (fullest, soft): (f32, bool),
+    (fullest, share): (f32, f32),
 ) -> Option<Vec<Shading>> {
     use chitrakar_doc::Effect as E;
     let scale = parent.max_scale();
@@ -7868,7 +7870,7 @@ fn effect_of(
                 spread: Spread::Band {
                     width: w,
                     inside: chitrakar_render::outline_edge(layer_opacity, fullest),
-                    soft,
+                    share,
                 },
                 offset: [0.0; 2],
                 gain: [1.0, 0.0],

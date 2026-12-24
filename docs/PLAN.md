@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirtieth: a click with the brush that slips a pixel
+     painting nothing; Pick grey on a phone reading another place than the one
+     tapped; a grey layer in Color leaving colour in a brightened photograph; two
+     large photographs refused a merge there was room for; an SVG clipped by a
+     halftone holding the page for minutes; and a drawing inside an SVG losing
+     its clips, masks, patterns and shadows.
      The hundred-and-twenty-ninth: a PDF of two photographs with soft shadows
      stopping the engine; Screen and Overlay darkening a photograph
      brightened past white; a pen whose lift an alert took leaving the page
@@ -13625,6 +13631,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirtieth audit (December 2026).** Its check of
+  round 129 found seven of that round's changes wrong: a brush's click that
+  slips is a dot again; what a page has past white is kept under Hue,
+  Saturation and Color as light, not a channel at a time, which was colour
+  (`and_past_white`, and the shader's `blended`); a line thinner than a pixel
+  under a mask that fades has its outline where it is six sevenths of an
+  edge, not nowhere (`hairline_share`), and a change that moves that draws
+  the group again (`outline_edge`); a drifting tap with Crop frames nothing;
+  a merge asks for an effect's room only where there is an effect; and Auto
+  light stands only for the lens corrections it was found with
+  (`autoStands`). Limits: a one-pixel rule lying over two rows of
+  them is outlined at 100% only where such a mask shows more than about six
+  sevenths of it, and small type loses a few pixels of its outline; a merge over a page that hides the difference can still say it
+  came out darker; a page starts a line with an en dash after a Chinese or
+  Japanese character, which a browser does not; a PDF's soft mask whose group
+  names neither its type nor its colours is passed over.
+  Its editing pass, colours and lines: a border as thick as its round shape
+  goes into an SVG as a colour over the whole (`covered`), since Chromium
+  strokes a tight curve by an outline that turns inside out; a style given to
+  a line leaves its swell; a colour in a well with the focus is a step before
+  the layer is let go of; the colour in hand follows its palette entry
+  through an undo. Limit: an inner shadow or a bevel on a faded layer is
+  fainter in a Photoshop file than on the page.
+  Its files pass, SVG both ways, against Chromium, resvg and librsvg: the
+  pieces of a clip or a mask are joined a cluster at a time and by halves
+  (`joined`); a clip or a mask on what is inside one cuts it
+  (`collect_clip`); a drawing carried as a picture is walked with where it
+  stands as the truth, so everything in it goes with its shapes, and ends at
+  its edge; a fade or a blend on the element that wears a shadow is a group
+  round the two, and so is a fade on a filled shape with a line round it
+  (`holds_a_lined_shape`); a shape that comes in as several layers wears its
+  effects as a group; a filter the file does not hold is none
+  (`without_lost_filters`); a pattern on text is laid where the text stands,
+  on its lines too. Limits: a layer that blends and wears a shadow or an
+  outline shows it through itself on the page, and in its SVG lies over it; a
+  shadow cut by a filter's own region comes in whole; a background on the
+  root, attribute selectors on part of a value and shapes sized in CSS are
+  not read; a photograph goes into an SVG as a PNG, once a layer.
+  Its interface pass, developing: a window that has the focus itself is not
+  scrolled clear of its own buttons, nor anything while it is pressed
+  (`clearOfButtons`); and a double-click on the batch's Export no longer
+  stops it. Limits: Auto tone does not count a DNG's vignette; a develop
+  window sized by its corner opens at its own size the next time.
   **A hundred-and-twenty-ninth audit (December 2026).** Its check of
   round 128: a Levels point is in hundredths as its slider steps, with the
   whole of it beside for a finger that only scrolled (`exact`); a PSD counts

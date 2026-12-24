@@ -3012,7 +3012,7 @@ fn lit_apart(
             here(clip),
             BlendMode::Normal,
             node.opacity,
-            (1.0, false),
+            (1.0, HAIRLINE_SHARP),
             held,
         );
     }
@@ -3904,7 +3904,7 @@ fn lay_clone(
             clip,
             blend,
             node.opacity,
-            (1.0, false),
+            (1.0, HAIRLINE_SHARP),
             cover,
         );
     }
@@ -3925,7 +3925,7 @@ fn lay_clone(
             clip,
             blend,
             node.opacity,
-            (1.0, false),
+            (1.0, HAIRLINE_SHARP),
             cover,
         );
     }
@@ -3996,7 +3996,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
-                        (1.0, false),
+                        (1.0, HAIRLINE_SHARP),
                         None,
                     );
                 }
@@ -4013,7 +4013,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
-                        (1.0, false),
+                        (1.0, HAIRLINE_SHARP),
                         None,
                     );
                 }
@@ -4942,7 +4942,7 @@ fn draw_effected(
         } else {
             1.0
         };
-        let soft = fades(doc, child);
+        let soft = hairline_share(doc, child);
         for effect in node.effects.iter().filter(|e| !e.over()) {
             draw_effect(
                 dst,
@@ -6068,7 +6068,7 @@ fn draw_effect(
     clip: ClipRect,
     blend: BlendMode,
     layer_opacity: f32,
-    (fullest, soft): (f32, bool),
+    (fullest, share): (f32, f32),
     held: Option<&Cover>,
 ) {
     let scale = parent.max_scale();
@@ -6203,7 +6203,7 @@ fn draw_effect(
                 layer_clip,
                 w,
                 outline_edge(layer_opacity, fullest),
-                !soft,
+                share,
             );
             stamp(
                 dst,
@@ -6437,28 +6437,44 @@ pub fn outline_edge(layer_opacity: f32, fullest: f32) -> f32 {
     0.5 * (layer_opacity * fullest).max(1e-3)
 }
 
-/// Whether a layer fades of itself — out of focus, painted with a soft
-/// brush, or seen through a mask that is neither shown nor hidden — and so
-/// has no hairlines to outline: a soft shape never half covered has crests
-/// all over it, which a thousandth of its cover makes and unmakes; and
+/// The least a line thinner than a pixel must cover to have an outline
+/// begin at its middle, as a share of the cover an outline begins at.
+///
+/// More for a layer seen through a mask that is neither shown nor hidden:
 /// where a graduated mask has a shape at a third, its rim and the tips of
 /// its letters are smoothed into crests, which were outlined at one zoom,
-/// left bare at another, and left as loose dots in a PDF.
-pub fn fades(doc: &Document, id: NodeId) -> bool {
-    fades_within(doc, id, 0)
+/// left bare at another, and left as loose dots in a PDF. (No crest at all
+/// was counted there once, and a rule a pixel wide lying over two rows of
+/// them, half covered in each, had no outline though the mask showed nearly
+/// all of it.)
+///
+/// And one, which is no line at all, where a layer is out of focus or
+/// painted with a soft brush: a soft shape never half covered has crests all
+/// over it, which a thousandth of its cover makes and unmakes.
+pub fn hairline_share(doc: &Document, id: NodeId) -> f32 {
+    share_within(doc, id, 0)
 }
 
-fn fades_within(doc: &Document, id: NodeId, depth: usize) -> bool {
+/// [`hairline_share`] of a layer that is as sharp as it is drawn, seen
+/// through a mask that fades, and out of focus.
+const HAIRLINE_SHARP: f32 = 2.0 * OUTLINE_FAINT;
+const HAIRLINE_MASKED: f32 = 0.85;
+pub const HAIRLINE_NONE: f32 = 1.0;
+
+fn share_within(doc: &Document, id: NodeId, depth: usize) -> f32 {
     let Ok(node) = doc.node(id) else {
-        return false;
+        return HAIRLINE_SHARP;
     };
     if depth > chitrakar_doc::MAX_DEPTH {
-        return false;
+        return HAIRLINE_SHARP;
     }
     use chitrakar_doc::MaskKind;
     let soft = |strokes: &[chitrakar_doc::PaintStroke]| {
         strokes.iter().any(|s| s.softness > 0.0 && !s.erase)
     };
+    if Effect::blur_of(&node.effects) > 0.0 {
+        return HAIRLINE_NONE;
+    }
     let masked = node.mask.as_ref().is_some_and(|m| {
         m.feather > 0.0
             || match &m.kind {
@@ -6467,22 +6483,26 @@ fn fades_within(doc: &Document, id: NodeId, depth: usize) -> bool {
                 MaskKind::Painted { strokes } => strokes.iter().any(|s| s.softness > 0.0),
             }
     });
-    let painted = match &node.kind {
-        NodeKind::Paint { strokes } | NodeKind::Clone { strokes } => soft(strokes),
-        NodeKind::Instance { of, .. } => fades_within(doc, *of, depth + 1),
-        // A group is as sharp as the sharpest thing in it.
-        NodeKind::Group => {
-            let mut shown = doc
-                .children_of(id)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|k| doc.node(**k).is_ok_and(|n| n.visible))
-                .peekable();
-            shown.peek().is_some() && shown.all(|k| fades_within(doc, *k, depth + 1))
-        }
-        _ => false,
+    let own = if masked {
+        HAIRLINE_MASKED
+    } else {
+        HAIRLINE_SHARP
     };
-    masked || painted || Effect::blur_of(&node.effects) > 0.0
+    let inside = match &node.kind {
+        NodeKind::Paint { strokes } | NodeKind::Clone { strokes } if soft(strokes) => HAIRLINE_NONE,
+        NodeKind::Instance { of, .. } => share_within(doc, *of, depth + 1),
+        // A group is as sharp as the sharpest thing in it.
+        NodeKind::Group => doc
+            .children_of(id)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|k| doc.node(**k).is_ok_and(|n| n.visible))
+            .map(|k| share_within(doc, *k, depth + 1))
+            .reduce(f32::min)
+            .unwrap_or(HAIRLINE_SHARP),
+        _ => HAIRLINE_SHARP,
+    };
+    own.max(inside)
 }
 
 /// The most any pixel of a picture covers. Nearly every picture answers
@@ -6681,7 +6701,7 @@ fn outline_band(
     clip: ClipRect,
     width: f32,
     edge: f32,
-    thin: bool,
+    share: f32,
 ) -> Vec<f32> {
     let (w, h) = ((clip.x1 - clip.x0) as usize, (clip.y1 - clip.y0) as usize);
     let mut inside = vec![false; w * h];
@@ -6697,14 +6717,13 @@ fn outline_band(
         layer.pixels[at_in(origin, layer.width, x as u32, y as u32)].a
     };
     // From half covered in, which is what `outline_edge` says.
-    let faint = OUTLINE_FAINT * 2.0 * edge;
+    let faint = share * edge;
     for y in 0..h {
         for x in 0..w {
             let (px, py) = ((x as u32 + clip.x0) as i64, (y as u32 + clip.y0) as i64);
             let a = cover_at(px, py);
             inside[y * w + x] = a >= edge
-                || (thin
-                    && a > faint
+                || (a > faint
                     && ridge(
                         a,
                         [-1, 1, -2, 2].map(|d| cover_at(px + d, py)),
@@ -7052,15 +7071,23 @@ fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba 
         // top, but for Luminosity, whose light is the layer's.)
         BlendMode::Hue => non_separable(src, dst, |s, d| {
             let b = d.map(|v| v.min(1.0));
-            and_past_white(set_lum(set_sat(s.map(|v| v.min(1.0)), sat(b)), lum(b)), d)
+            and_past_white(
+                set_lum(set_sat(s.map(|v| v.min(1.0)), sat(b)), lum(b)),
+                d,
+                b,
+            )
         }),
         BlendMode::Saturation => non_separable(src, dst, |s, d| {
             let b = d.map(|v| v.min(1.0));
-            and_past_white(set_lum(set_sat(b, sat(s.map(|v| v.min(1.0)))), lum(b)), d)
+            and_past_white(
+                set_lum(set_sat(b, sat(s.map(|v| v.min(1.0)))), lum(b)),
+                d,
+                b,
+            )
         }),
         BlendMode::Color => non_separable(src, dst, |s, d| {
             let b = d.map(|v| v.min(1.0));
-            and_past_white(set_lum(s.map(|v| v.min(1.0)), lum(b)), d)
+            and_past_white(set_lum(s.map(|v| v.min(1.0)), lum(b)), d, b)
         }),
         BlendMode::Luminosity => non_separable(src, dst, |s, b| {
             set_lum(b.map(|v| v.min(1.0)), lum(s.map(|v| v.min(1.0))))
@@ -7371,12 +7398,16 @@ fn separable(src: LinearRgba, dst: LinearRgba, f: impl Fn(f32, f32) -> f32) -> L
     }
 }
 
-/// The same compositing, for a blend that reads all three channels at
-/// once rather than one at a time.
-fn and_past_white(blended: [f32; 3], d: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| blended[i] + (d[i] - 1.0).max(0.0))
+/// What the page has past white kept on top of a blend that takes its
+/// light, as light: each channel's own, a brightened orange was still pink
+/// under a grey layer in Color, which leaves no colour.
+fn and_past_white(blended: [f32; 3], d: [f32; 3], white: [f32; 3]) -> [f32; 3] {
+    let past = lum(d) - lum(white);
+    blended.map(|v| v + past)
 }
 
+/// The same compositing, for a blend that reads all three channels at
+/// once rather than one at a time.
 fn non_separable(
     src: LinearRgba,
     dst: LinearRgba,
@@ -16564,7 +16595,7 @@ pub fn draw_effect_alone(
         clip,
         BlendMode::Normal,
         node.opacity,
-        (fullest_cover(doc, id), fades(doc, id)),
+        (fullest_cover(doc, id), hairline_share(doc, id)),
         None,
     );
     Ok(())
@@ -16652,7 +16683,7 @@ pub fn effect_pixels_held(
             whole,
             BlendMode::Normal,
             node.opacity,
-            (fullest_cover(doc, id), fades(doc, id)),
+            (fullest_cover(doc, id), hairline_share(doc, id)),
             None,
         );
     }
@@ -33362,6 +33393,76 @@ mod tests {
                 assert!(s.get(15, 32).a > 0.99, "a band outside, {said}");
                 assert_eq!(s.get(11, 32).a, 0.0, "as wide as it is, {said}");
             }
+        }
+    }
+
+    /// A grey layer in Color takes all the colour out of a page brightened
+    /// past white, whatever each of its channels had past it.
+    #[test]
+    fn a_grey_layer_in_color_leaves_none_past_white() {
+        let page = LinearRgba {
+            r: 2.4,
+            g: 0.7,
+            b: 0.1,
+            a: 1.0,
+        };
+        let grey = LinearRgba {
+            r: 0.2,
+            g: 0.2,
+            b: 0.2,
+            a: 1.0,
+        };
+        for mode in [BlendMode::Color, BlendMode::Saturation, BlendMode::Hue] {
+            let got = blend_pixel(grey, page, mode);
+            assert!(
+                (got.r - got.g).abs() < 1e-3 && (got.g - got.b).abs() < 1e-3,
+                "{mode:?}: {got:?}"
+            );
+            let bright = blend_pixel(
+                grey,
+                LinearRgba {
+                    r: 3.0,
+                    g: 3.0,
+                    b: 3.0,
+                    a: 1.0,
+                },
+                mode,
+            );
+            assert!(bright.r > 2.9, "and its light is kept: {bright:?}");
+        }
+    }
+
+    /// A rule a pixel wide lying over two rows of them, half covered in
+    /// each, is outlined under a graduated mask that shows nearly all of it.
+    #[test]
+    fn a_hairline_under_a_graduated_mask_keeps_its_outline() {
+        let mut doc = Document::new(120, 40, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = filled_rect("rule", 100.0, 1.0, RED);
+        node.transform = Transform::translation(10.0, 19.5);
+        node.mask = Some(Mask {
+            kind: MaskKind::Gradient {
+                radial: false,
+                from: [0.0, 0.0],
+                to: [800.0, 0.0],
+            },
+            invert: false,
+            feather: 0.0,
+        });
+        node.effects = vec![chitrakar_doc::Effect::Outline {
+            width: 4.0,
+            color: BLACK,
+            opacity: 1.0,
+        }];
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node,
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        for x in 12..108 {
+            assert!(page.get(x, 17).a > 0.9, "at {x}: {:?}", page.get(x, 17));
         }
     }
 

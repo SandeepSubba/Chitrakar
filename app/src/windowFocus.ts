@@ -106,7 +106,11 @@ export function watchWindowFocus(doc: Document = document): void {
   const clearOfButtons = (el: HTMLElement) => {
     const win = el.closest(MODAL);
     const buttons = win?.querySelector(".modal-actions");
-    if (!win || !(buttons instanceof HTMLElement) || buttons.contains(el)) return;
+    // The window itself has the focus on a touch screen, and what holds the
+    // buttons reaches below them by its nature: the develop window opened
+    // scrolled down, and scrolled again under every tap on the picture, so
+    // Pick grey read another place than the one tapped.
+    if (!win || !(buttons instanceof HTMLElement) || buttons.contains(el) || el.contains(buttons)) return;
     if (getComputedStyle(buttons).position !== "sticky") return;
     let scroller = buttons.parentElement;
     while (scroller && scroller !== win.parentElement && scroller.scrollHeight <= scroller.clientHeight) {
@@ -127,6 +131,26 @@ export function watchWindowFocus(doc: Document = document): void {
   // four tools nobody could see — Enter on one changed the tool unseen.
   let backwards = false;
   let tabbedAt = -Infinity;
+  // While a pointer is down nothing is moved from under it: what it
+  // pressed was seen, and a grading wheel slid away mid-press.
+  // (A finger's press gives the focus just after it has lifted.)
+  // Only what the press itself lands on: a window opened by a click takes
+  // the focus as the press ends, on a field that may lie under its buttons.
+  let pressedTill = -Infinity;
+  let pressed: Element | null = null;
+  doc.addEventListener(
+    "pointerdown",
+    (e) => {
+      pressedTill = Infinity;
+      pressed = e.target instanceof Element ? e.target : null;
+    },
+    true,
+  );
+  const underPress = (el: HTMLElement, at: number) =>
+    at <= pressedTill && !!pressed && (el.contains(pressed) || !!pressed.closest("label")?.contains(el));
+  for (const over of ["pointerup", "pointercancel", "dragend"]) {
+    doc.addEventListener(over, (e) => (pressedTill = e.timeStamp + 400), true);
+  }
   doc.addEventListener(
     "keydown",
     (e) => {
@@ -174,7 +198,7 @@ export function watchWindowFocus(doc: Document = document): void {
     (e) => {
       const el = e.target;
       if (el instanceof HTMLElement && e.timeStamp - tabbedAt < 300) pastTheSheet(el);
-      if (el instanceof HTMLElement && el.closest(MODAL)) {
+      if (el instanceof HTMLElement && el.closest(MODAL) && !underPress(el, e.timeStamp)) {
         clearOfButtons(el);
         doc.defaultView?.requestAnimationFrame(() => {
           if (doc.activeElement === el) clearOfButtons(el);

@@ -844,14 +844,55 @@ fn write_node(
                         let r = clamp(*radius, *width, *height);
                         match inner {
                             None => {
-                                let _ = writeln!(
-                                    out,
-                                    r#"{pad}<rect width="{width}" height="{height}"{}{common}{paint}/>"#,
-                                    round(r)
-                                );
+                                // A line across a rounded edge, reaching
+                                // from both sides to the middle.
+                                let across = stroke
+                                    .as_ref()
+                                    .filter(|s| s.width >= width.min(*height) && !dashed);
+                                if let (Some(line), true, true) =
+                                    (across, r > 0.0, tapered.is_none())
+                                {
+                                    let paint = paint_attrs(
+                                        doc,
+                                        fill.as_ref(),
+                                        None,
+                                        gradient.as_ref(),
+                                        child,
+                                        defs,
+                                        false,
+                                        fade,
+                                    );
+                                    let shape = format!(
+                                        r#"rect width="{width}" height="{height}"{}"#,
+                                        round(r)
+                                    );
+                                    covered(
+                                        doc,
+                                        &pad,
+                                        &shape,
+                                        &common,
+                                        &paint,
+                                        line,
+                                        width.min(*height),
+                                        child,
+                                        defs,
+                                        fade,
+                                        out,
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        r#"{pad}<rect width="{width}" height="{height}"{}{common}{paint}/>"#,
+                                        round(r)
+                                    );
+                                }
                             }
                             Some(band) => {
                                 let (iw, ih) = (width - offset * 2.0, height - offset * 2.0);
+                                let covers = !dashed
+                                    && offset > 0.0
+                                    && r > 0.0
+                                    && band.width * 2.0 >= width.min(*height);
                                 let line = paint_attrs(
                                     doc,
                                     None,
@@ -868,7 +909,7 @@ fn write_node(
                                     r#"{pad}  <rect width="{width}" height="{height}"{}{paint}/>"#,
                                     round(r)
                                 );
-                                if iw > 0.0 && ih > 0.0 {
+                                if iw > 0.0 && ih > 0.0 && !covers {
                                     // A corner rounded no wider than half
                                     // the band: the band moved in has a
                                     // square corner, whose outer edge
@@ -894,37 +935,25 @@ fn write_node(
                                 } else if offset > 0.0 {
                                     // A band inside as wide as the shorter
                                     // side covers the whole shape, as the
-                                    // engine draws it: written as the
-                                    // shape's own edge, stroked twice as
-                                    // wide and cut to the shape. Moved in,
-                                    // it had nothing left to stroke, and
-                                    // the file showed the fill alone.
-                                    let name = fresh_def_id(defs, &format!("inside{}", child.0));
-                                    let _ = writeln!(
-                                        defs,
-                                        r#"<clipPath id="{name}"><rect width="{width}" height="{height}"{}/></clipPath>"#,
-                                        round(r)
-                                    );
-                                    // Solid, as the engine draws a band
-                                    // with nothing left inside it.
-                                    let doubled = chitrakar_doc::Stroke {
-                                        width: band.width * 2.0,
-                                        dash: Vec::new(),
-                                        ..band.clone()
-                                    };
+                                    // engine draws it: the shape in the
+                                    // band's colour. (Written as its own
+                                    // edge stroked twice as wide and cut to
+                                    // it, a round corner's inner side turned
+                                    // inside out in Chromium, and the fill
+                                    // showed through the middle.)
                                     let whole = paint_attrs(
                                         doc,
+                                        Some(&band.color),
                                         None,
-                                        Some(&doubled),
                                         None,
                                         child,
                                         defs,
-                                        dashed,
+                                        false,
                                         fade,
                                     );
                                     let _ = writeln!(
                                         out,
-                                        r#"{pad}  <rect width="{width}" height="{height}"{}{whole} clip-path="url(#{name})"/>"#,
+                                        r#"{pad}  <rect width="{width}" height="{height}"{}{whole}/>"#,
                                         round(r)
                                     );
                                 }
@@ -934,10 +963,41 @@ fn write_node(
                     }
                     VectorShape::Ellipse { rx, ry } => match inner {
                         None => {
-                            let _ = writeln!(
-                                out,
-                                r#"{pad}<ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{common}{paint}/>"#
-                            );
+                            let across = stroke
+                                .as_ref()
+                                .filter(|s| s.width >= 2.0 * rx.min(*ry) && !dashed);
+                            if let (Some(line), true) = (across, tapered.is_none()) {
+                                let paint = paint_attrs(
+                                    doc,
+                                    fill.as_ref(),
+                                    None,
+                                    gradient.as_ref(),
+                                    child,
+                                    defs,
+                                    false,
+                                    fade,
+                                );
+                                let shape =
+                                    format!(r#"ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}""#);
+                                covered(
+                                    doc,
+                                    &pad,
+                                    &shape,
+                                    &common,
+                                    &paint,
+                                    line,
+                                    2.0 * rx.min(*ry),
+                                    child,
+                                    defs,
+                                    fade,
+                                    out,
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    r#"{pad}<ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{common}{paint}/>"#
+                                );
+                            }
                         }
                         Some(band) => {
                             let (ix, iy) = (rx - offset, ry - offset);
@@ -948,7 +1008,11 @@ fn write_node(
                                 out,
                                 r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{paint}/>"#
                             );
-                            if ix > 0.0 && iy > 0.0 {
+                            // (Covered once the band is as wide as the
+                            // shorter radius, before there is nothing left
+                            // to move it in to; dashed, only then.)
+                            let covers = !dashed && offset > 0.0 && band.width >= rx.min(*ry);
+                            if ix > 0.0 && iy > 0.0 && !covers {
                                 let _ = writeln!(
                                     out,
                                     r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{ix}" ry="{iy}"{line}/>"#
@@ -956,29 +1020,19 @@ fn write_node(
                             } else if offset > 0.0 {
                                 // As a rect's: a band inside as wide as
                                 // the shorter radius covers it all.
-                                let name = fresh_def_id(defs, &format!("inside{}", child.0));
-                                let _ = writeln!(
-                                    defs,
-                                    r#"<clipPath id="{name}"><ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"/></clipPath>"#
-                                );
-                                let doubled = chitrakar_doc::Stroke {
-                                    width: band.width * 2.0,
-                                    dash: Vec::new(),
-                                    ..band.clone()
-                                };
                                 let whole = paint_attrs(
                                     doc,
+                                    Some(&band.color),
                                     None,
-                                    Some(&doubled),
                                     None,
                                     child,
                                     defs,
-                                    dashed,
+                                    false,
                                     fade,
                                 );
                                 let _ = writeln!(
                                     out,
-                                    r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{whole} clip-path="url(#{name})"/>"#
+                                    r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{whole}/>"#
                                 );
                             }
                             let _ = writeln!(out, "{pad}</g>");
@@ -2253,6 +2307,67 @@ fn common_attrs(node: &chitrakar_doc::Node) -> String {
         }
     }
     s
+}
+
+/// A round shape whose line, lying across its edge, reaches from every side
+/// to the middle: the shape's own paint, and over it the shape again filled
+/// and stroked in the line's colour, the two faded as one. Its line alone is
+/// what Chromium strokes by a second outline moved in by half the line,
+/// which past the middle turns inside out: the fill showed there. So does
+/// the line past the far side, when it is wider than twice the shape, which
+/// leaves a ring: thinner lines are laid under it until the last meets the
+/// shape.
+#[allow(clippy::too_many_arguments)]
+fn covered(
+    doc: &Document,
+    pad: &str,
+    shape: &str,
+    common: &str,
+    paint: &str,
+    line: &chitrakar_doc::Stroke,
+    // The shape's shorter side.
+    least: f32,
+    id: NodeId,
+    defs: &mut String,
+    fade: f32,
+    out: &mut String,
+) {
+    let mut solid = line.clone();
+    solid.color = line.color.with_alpha(1.0);
+    let over = paint_attrs(
+        doc,
+        Some(&solid.color),
+        Some(&solid),
+        None,
+        id,
+        defs,
+        true,
+        1.0,
+    );
+    let seen = line.color.alpha() * fade;
+    let through = if seen < 1.0 {
+        format!(r#" opacity="{seen}""#)
+    } else {
+        String::new()
+    };
+    let _ = writeln!(out, "{pad}<g{common}>");
+    let _ = writeln!(out, "{pad}  <{shape}{paint}/>");
+    let mut thinner = line.width - 2.0 * least;
+    if thinner <= 0.0 {
+        let _ = writeln!(out, "{pad}  <{shape}{over}{through}/>");
+    } else {
+        // Each reaches in past the one before; a shape next to nothing
+        // under a huge line needs no more than these.
+        let step = (1.9 * least).max(thinner / 24.0);
+        let _ = writeln!(out, "{pad}  <g{over}{through}>");
+        let _ = writeln!(out, "{pad}    <{shape}/>");
+        while thinner > 0.0 {
+            let _ = writeln!(out, r#"{pad}    <{shape} stroke-width="{thinner}"/>"#);
+            thinner -= step;
+        }
+        let _ = writeln!(out, "{pad}  </g>");
+    }
+    let _ = writeln!(out, "{pad}</g>");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3651,10 +3766,7 @@ mod tests {
             })
             .unwrap();
             let svg = export_svg(&doc).unwrap();
-            assert!(
-                svg.contains(r#"stroke-width="60""#) && svg.contains("clip-path"),
-                "{svg}"
-            );
+            assert!(svg.contains(r##"fill="#ff0000"/>"##), "{svg}");
         }
     }
 
@@ -7966,6 +8078,69 @@ mod tests {
             .iter()
             .map(|s| (s.offset, chitrakar_render::resolve_color(doc, &s.color)))
             .collect()
+    }
+
+    /// A round shape's border as thick as the shape reaches its middle in
+    /// the file as on the page: written as a colour over the whole, since a
+    /// reader strokes a tight curve by an outline that turns inside out.
+    #[test]
+    fn a_border_as_thick_as_its_shape_covers_it() {
+        use chitrakar_doc::{Command, Document, Node, NodeKind, Transform, VectorShape};
+        for shape in [
+            VectorShape::Ellipse { rx: 20.0, ry: 14.0 },
+            VectorShape::Rect {
+                width: 40.0,
+                height: 28.0,
+                radius: 9.0,
+            },
+        ] {
+            for (align, width) in [
+                (None, 30.0f32),
+                (None, 90.0),
+                (Some("Inside"), 15.0),
+                (Some("Inside"), 40.0),
+            ] {
+                let mut doc = Document::new(160, 150, chitrakar_color::ColorMode::Rgb);
+                let mut node = Node::vector("r", shape.clone());
+                let NodeKind::Vector { fill, stroke, .. } = &mut node.kind else {
+                    unreachable!()
+                };
+                *fill = Some(AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.8,
+                    b: 0.0,
+                    a: 1.0,
+                });
+                *stroke = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "color": { "Srgb": { "r": 0.8, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                        "width": width,
+                        "align": align,
+                    }))
+                    .unwrap(),
+                );
+                node.transform = Transform::translation(60.0, 60.0);
+                doc.apply(Command::AddNode {
+                    parent: doc.root(),
+                    index: 0,
+                    node: Box::new(node),
+                })
+                .unwrap();
+                let svg = export_svg(&doc).unwrap();
+                assert!(
+                    !svg.contains("clip-path="),
+                    "nothing for a reader to turn over: {svg}"
+                );
+                let (ours, theirs) = (chitrakar_render::render(&doc).unwrap(), resvg_pixels(&doc));
+                let off = (0..160 * 150)
+                    .filter(|&i| {
+                        let (o, t) = (ours.pixels[i].to_srgb8(), &theirs[i * 4..i * 4 + 4]);
+                        (0..4).any(|k| (o[k] as i32 * o[3] as i32 / 255 - t[k] as i32).abs() > 90)
+                    })
+                    .count();
+                assert!(off <= 12, "{align:?} {width}: {off} pixels otherwise");
+            }
+        }
     }
 
     /// Rings that start off their centre leave with their focus, and a

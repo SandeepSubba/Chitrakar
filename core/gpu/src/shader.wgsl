@@ -920,6 +920,7 @@ fn blended(mode: i32, layer: vec3f, page: vec3f) -> vec3f {
         case 1: { kept = s * past; }
         case 8: { kept = min(2.0 * s, one) * past; }
         case 10, 11: { kept = (one - s) * past; }
+        case 12, 13, 14: { kept = vec3f(w3c_lum(past)); }
         case 15: { kept = vec3f(0.0); }
         default: {}
     }
@@ -2309,14 +2310,15 @@ fn fs_field(in: ImageOut) -> @location(0) vec4f {
     // Or the middle of a line thinner than a pixel, which is never half
     // covered anywhere: the CPU renderer's `ridge`, read off the same
     // pixels with the same share of the composite taken, the same least
-    // coverage (0.4 of the half that is an edge, which is the CPU's 0.2
-    // of the layer's opacity) and the same margin (0.08 of that).
+    // coverage (a share of the half that is an edge, which is what
+    // `params.x` is past two: the CPU's `hairline_share`) and the same
+    // margin (0.08 of that).
     if in.params.x >= 2.0 {
         let size = vec2i(textureDimensions(image));
         let here = vec2i(floor(in.uv * vec2f(size)));
         let c = field_cover(here, size, in.alpha);
-        let faint = 0.4 * in.params.y;
-        let thin = in.params.x == 2.0 && c > faint
+        let faint = (in.params.x - 2.0) * in.params.y;
+        let thin = c > faint
             && ridge(
                 c,
                 vec4f(

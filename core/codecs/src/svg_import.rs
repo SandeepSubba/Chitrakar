@@ -372,6 +372,16 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    // A filter that is not in the file is no filter, as browsers read it;
+    // the reader here leaves out whatever wears one.
+    let unfiltered;
+    let data = match without_lost_filters(data) {
+        Some(q) => {
+            unfiltered = q;
+            &unfiltered[..]
+        }
+        None => data,
+    };
     let mut opt = usvg::Options::default();
     // A picture the file holds that is stored on its side (a camera's
     // JPEG with Orientation 5 to 8) is handed to the reader upright:
@@ -1772,6 +1782,59 @@ fn times_drawn(property: &str, node: usvg::roxmltree::Node) -> usize {
     }
 }
 
+/// The file with every filter named that it does not hold taken off what
+/// wears it, or `None` where there is none.
+fn without_lost_filters(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    if !text.contains("filter") || !text.contains("url(") {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut from = 0;
+    let mut kept = 0;
+    while let Some(at) = text[from..].find("url(") {
+        let start = from + at;
+        from = start + 4;
+        // What it is said of: an attribute's or a property's name behind it.
+        let before = text[..start].trim_end_matches(['"', '\'', ' ', '\n', '\t']);
+        let Some(said) = before.strip_suffix(['=', ':']) else {
+            continue;
+        };
+        let said = said.trim_end();
+        let name = said
+            .strip_suffix("filter")
+            .filter(|rest| !rest.ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_'));
+        let Some(end) = text[start..].find(')').map(|e| start + e) else {
+            break;
+        };
+        let id = text[start + 4..end].trim_matches(['"', '\'', ' ']);
+        let id = id.trim_start_matches("&quot;").trim_end_matches("&quot;");
+        let (Some(id), true) = (id.strip_prefix('#'), name.is_some()) else {
+            continue;
+        };
+        let held = text.match_indices(id).any(|(i, _)| {
+            let quoted = matches!(text[i + id.len()..].chars().next(), Some('"' | '\''));
+            quoted
+                && text[..i]
+                    .strip_suffix(['"', '\''])
+                    .map(str::trim_end)
+                    .and_then(|b| b.strip_suffix('='))
+                    .is_some_and(|b| b.trim_end().ends_with("id"))
+        });
+        if held || id.is_empty() {
+            continue;
+        }
+        let out = out.get_or_insert_with(String::new);
+        out.push_str(&text[kept..start]);
+        out.push_str("none");
+        kept = end + 1;
+        from = kept;
+    }
+    let mut out = out?;
+    out.push_str(&text[kept..]);
+    Some(out.into_bytes())
+}
+
 /// A style sheet with its comments taken out: a comment in a selector
 /// ("/*x*/.a") was read as part of an element's name, and the rule was
 /// counted as reaching nothing while every shape it named drew the clip.
@@ -2342,8 +2405,91 @@ fn numbers_in(text: &str) -> impl Iterator<Item = f64> + '_ {
 /// group or shape that is faded; anything with an effect or a stroke on
 /// it — each of those is grey somewhere, and a region would be wrong
 /// about it in the direction of showing too much.
-fn mask_rings(group: &usvg::Group) -> Option<Vec<Vec<[f32; 2]>>> {
-    mask_region(group.mask()?, group.abs_transform())
+fn mask_rings(group: &usvg::Group, truth: Option<usvg::Transform>) -> Option<Vec<Vec<[f32; 2]>>> {
+    mask_region(
+        group.mask()?,
+        truth.unwrap_or_else(|| group.abs_transform()),
+    )
+}
+
+/// Whether a mask is a region and nothing more: what is drawn in it, and
+/// the mask on it as well. (A grey mask on a white one was let go of, and
+/// the layer showed whole where it was faded.)
+fn is_region(m: &usvg::Mask) -> bool {
+    region_only(m.root(), m.kind()) && m.mask().is_none_or(is_region)
+}
+
+/// Regions as one that shows wherever any of them does. Pieces that do not
+/// reach each other are only put side by side, and those that do are joined
+/// by halves: joined one after another into all that came before, a clip of
+/// ten thousand halftone dots held the page for minutes.
+fn joined(pieces: Vec<Vec<Vec<[f32; 2]>>>) -> Vec<Vec<[f32; 2]>> {
+    use chitrakar_render::boolean::{combine_or_nudge, BoolOp};
+    type Region = Vec<Vec<[f32; 2]>>;
+    fn halves(pieces: &[Region]) -> Region {
+        match pieces {
+            [] => Vec::new(),
+            [one] => one.clone(),
+            _ => {
+                let (a, b) = pieces.split_at(pieces.len() / 2);
+                let (mut a, b) = (halves(a), halves(b));
+                match combine_or_nudge(&a, &b, BoolOp::Union) {
+                    Some(joined) => joined,
+                    None => {
+                        a.extend(b);
+                        a
+                    }
+                }
+            }
+        }
+    }
+    let boxes: Vec<[f32; 4]> = pieces
+        .iter()
+        .map(|piece| {
+            piece
+                .iter()
+                .flatten()
+                .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
+                    [
+                        b[0].min(p[0]),
+                        b[1].min(p[1]),
+                        b[2].max(p[0]),
+                        b[3].max(p[1]),
+                    ]
+                })
+        })
+        .collect();
+    // Which cluster each piece is in, swept across by their left edges.
+    let mut owner: Vec<usize> = (0..pieces.len()).collect();
+    fn root(owner: &mut [usize], mut i: usize) -> usize {
+        while owner[i] != i {
+            owner[i] = owner[owner[i]];
+            i = owner[i];
+        }
+        i
+    }
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by(|&i, &j| boxes[i][0].total_cmp(&boxes[j][0]));
+    for (k, &i) in order.iter().enumerate() {
+        for &j in &order[k + 1..] {
+            if boxes[j][0] > boxes[i][2] {
+                break;
+            }
+            if boxes[i][1] <= boxes[j][3] && boxes[j][1] <= boxes[i][3] {
+                let (a, b) = (root(&mut owner, i), root(&mut owner, j));
+                owner[a] = b;
+            }
+        }
+    }
+    let mut clusters: std::collections::BTreeMap<usize, Vec<Region>> = Default::default();
+    // In the sweep's order, so that the halves are neighbours.
+    for i in order {
+        clusters
+            .entry(root(&mut owner, i))
+            .or_default()
+            .push(pieces[i].clone());
+    }
+    clusters.into_values().flat_map(|c| halves(&c)).collect()
 }
 
 /// One mask's region placed by `at`, the referring group's placement, and
@@ -2353,26 +2499,16 @@ fn mask_rings(group: &usvg::Group) -> Option<Vec<Vec<[f32; 2]>>> {
 /// the same space as the first. It used to be looked for on the mask's
 /// *contents* instead, where usvg never puts it, so it was never applied.
 fn mask_region(m: &usvg::Mask, at: usvg::Transform) -> Option<Vec<Vec<[f32; 2]>>> {
-    if !region_only(m.root(), m.kind()) {
+    if !is_region(m) {
         return None;
     }
     let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
-    collect_clip(m.root(), &mut rings);
+    collect_clip(m.root(), true, &mut rings);
     // Nothing drawn in it lets nothing through.
     if rings.is_empty() {
         return Some(Vec::new());
     }
-    let mut acc = rings.remove(0);
-    for next in rings {
-        match chitrakar_render::boolean::combine_or_nudge(
-            &acc,
-            &next,
-            chitrakar_render::boolean::BoolOp::Union,
-        ) {
-            Some(joined) => acc = joined,
-            None => acc.extend(next),
-        }
-    }
+    let mut acc = joined(rings);
     // A mask has a region of its own outside which it lets nothing
     // through, whatever is drawn in it.
     let r = m.rect();
@@ -2415,7 +2551,10 @@ fn placed(rings: Vec<Vec<[f32; 2]>>, t: usvg::Transform) -> Vec<Vec<[f32; 2]>> {
 /// Whether everything in a mask is fully showing, so its coverage is a
 /// yes or a no rather than a shade.
 fn region_only(group: &usvg::Group, kind: usvg::MaskType) -> bool {
-    if group.opacity().get() < 1.0 || !group.filters().is_empty() {
+    if group.opacity().get() < 1.0
+        || !group.filters().is_empty()
+        || group.mask().is_some_and(|m| !is_region(m))
+    {
         return false;
     }
     group.children().iter().all(|child| match child {
@@ -2497,8 +2636,11 @@ fn rect_of(rings: &[Vec<[f32; 2]>]) -> Option<[f32; 4]> {
 /// nesting on the clip itself and a clip referring to another clip are
 /// all resolved by then as well; a clip *on* the clip path narrows it,
 /// which is an intersection like any other.
-fn clip_rings(group: &usvg::Group) -> Option<Vec<Vec<[f32; 2]>>> {
-    clip_region(group.clip_path()?, clip_placement(group))
+fn clip_rings(group: &usvg::Group, truth: Option<usvg::Transform>) -> Option<Vec<Vec<[f32; 2]>>> {
+    clip_region(
+        group.clip_path()?,
+        truth.unwrap_or_else(|| clip_placement(group)),
+    )
 }
 
 /// Where a clipped group truly stands. The group usvg makes for a
@@ -2531,24 +2673,14 @@ fn clip_placement(group: &usvg::Group) -> usvg::Transform {
 /// let through everything the first one did.
 fn clip_region(cp: &usvg::ClipPath, at: usvg::Transform) -> Option<Vec<Vec<[f32; 2]>>> {
     let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
-    collect_clip(cp.root(), &mut rings);
+    collect_clip(cp.root(), false, &mut rings);
     // A clip path with no outlines in it shows nothing.
     if rings.is_empty() {
         return Some(Vec::new());
     }
     // The outlines of a clip path show where *any* of them covers, which
     // is their union — not the even-odd of one compound shape.
-    let mut acc = rings.remove(0);
-    for next in rings {
-        match chitrakar_render::boolean::combine_or_nudge(
-            &acc,
-            &next,
-            chitrakar_render::boolean::BoolOp::Union,
-        ) {
-            Some(joined) => acc = joined,
-            None => acc.extend(next),
-        }
-    }
+    let mut acc = joined(rings);
     // The clip path's own `transform` goes inside the group's placement.
     acc = placed(acc, at.pre_concat(cp.transform()));
     // And a clip on the clip path narrows what it lets through.
@@ -2564,10 +2696,31 @@ fn clip_region(cp: &usvg::ClipPath, at: usvg::Transform) -> Option<Vec<Vec<[f32;
 /// fills it. Every ring used to be a region of its own and the lot unioned,
 /// so a box with a shape cut out of it (the band an outside border is
 /// cut from) covered the shape as well.
-fn collect_clip(group: &usvg::Group, out: &mut Vec<Vec<Vec<[f32; 2]>>>) {
+///
+/// A group inside seen through a clip path of its own — or, in a mask
+/// (`masks`), through a mask — is cut by it, as a shape in one can be: it
+/// was let through whole. What is not shown lets nothing through.
+fn collect_clip(group: &usvg::Group, masks: bool, out: &mut Vec<Vec<Vec<[f32; 2]>>>) {
     for child in group.children() {
         match child {
-            usvg::Node::Group(g) => collect_clip(g, out),
+            usvg::Node::Group(g) => {
+                let clip = clip_rings(g, None);
+                let mask = if masks { mask_rings(g, None) } else { None };
+                if clip.is_none() && mask.is_none() {
+                    collect_clip(g, masks, out);
+                    continue;
+                }
+                let mut pieces = Vec::new();
+                collect_clip(g, masks, &mut pieces);
+                let mut region = joined(pieces);
+                for by in [clip, mask].into_iter().flatten() {
+                    region = narrowed(region, by).unwrap_or_default();
+                }
+                if !region.is_empty() {
+                    out.push(region);
+                }
+            }
+            usvg::Node::Path(p) if !p.is_visible() => {}
             usvg::Node::Path(p) => {
                 let rings: Vec<Vec<[f32; 2]>> = rings_of(p)
                     .into_iter()
@@ -2594,7 +2747,7 @@ fn collect_clip(group: &usvg::Group, out: &mut Vec<Vec<Vec<[f32; 2]>>>) {
             }
             // A clip path holds outlines; usvg has already dropped
             // anything else, and text in one arrives as outlines.
-            usvg::Node::Text(t) => collect_clip(t.flattened(), out),
+            usvg::Node::Text(t) => collect_clip(t.flattened(), masks, out),
             usvg::Node::Image(_) => {}
         }
     }
@@ -3407,11 +3560,19 @@ struct Shaped {
     spread: f32,
 }
 
+/// Whether a filter is one this editor's exporter wrote for a layer's
+/// effects (`svg::effect_filter`), which it names so.
+fn written_here(id: &str) -> bool {
+    id.strip_prefix("effects")
+        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Whether anything under a group comes down by a blend of its own,
 /// which usvg says on a group around it.
 fn holds_a_blend(group: &usvg::Group) -> bool {
     group.children().iter().any(|child| match child {
         usvg::Node::Group(g) => g.blend_mode() != usvg::BlendMode::Normal || holds_a_blend(g),
+        usvg::Node::Image(i) => carried(i).is_some_and(holds_a_blend),
         _ => false,
     })
 }
@@ -3455,7 +3616,29 @@ fn unfade(node: &mut chitrakar_doc::Node, fade: f32) {
 fn holds_a_filter(group: &usvg::Group) -> bool {
     group.children().iter().any(|child| match child {
         usvg::Node::Group(g) => !g.filters().is_empty() || holds_a_filter(g),
+        usvg::Node::Image(i) => carried(i).is_some_and(holds_a_filter),
         _ => false,
+    })
+}
+
+/// What a picture that is a drawing holds.
+fn carried(img: &usvg::Image) -> Option<&usvg::Group> {
+    match img.kind() {
+        usvg::ImageKind::SVG(tree) => Some(tree.root()),
+        _ => None,
+    }
+}
+
+/// Whether anything under a group is filled and has a line round it. The
+/// line lies half over the fill, and a shape here lays the two down one
+/// after the other: a fade over both is not a fade of each, which let the
+/// fill show through the line's inner half.
+fn holds_a_lined_shape(group: &usvg::Group) -> bool {
+    group.children().iter().any(|child| match child {
+        usvg::Node::Group(g) => holds_a_lined_shape(g),
+        usvg::Node::Path(p) => p.is_visible() && p.fill().is_some() && p.stroke().is_some(),
+        usvg::Node::Image(i) => carried(i).is_some_and(holds_a_lined_shape),
+        usvg::Node::Text(_) => false,
     })
 }
 
@@ -3479,7 +3662,10 @@ fn draws_more_than_one(group: &usvg::Group) -> bool {
                     };
                     *n += 1 + usize::from(split);
                 }
-                usvg::Node::Image(i) if i.is_visible() => *n += 1,
+                usvg::Node::Image(i) if i.is_visible() => match carried(i) {
+                    Some(root) => count(root, n),
+                    None => *n += 1,
+                },
                 // A block of text comes in as an outline a glyph, so it
                 // is more than one layer whatever it says: faded, or
                 // casting a shadow, it does so as one.
@@ -3507,8 +3693,8 @@ struct Place {
     /// opacity, out of the paint it was folded into.
     fade: Option<f32>,
     /// Inside a text, whose outlines are in the text's own space and are
-    /// placed by the text (`walk`).
-    text: bool,
+    /// placed by the text (`walk`): where that text stands.
+    text: Option<usvg::Transform>,
 }
 
 /// A blend as the document says it; the two lists are the same sixteen.
@@ -3549,7 +3735,7 @@ fn as_doc(t: usvg::Transform) -> chitrakar_doc::Transform {
 /// Whether a region is one upright rectangle with everything the group
 /// draws inside it, its filter's reach and all: such a region cuts
 /// nothing of it.
-fn holds(region: &[Vec<[f32; 2]>], group: &usvg::Group) -> bool {
+fn holds(region: &[Vec<[f32; 2]>], group: &usvg::Group, fix: Option<usvg::Transform>) -> bool {
     let [ring] = region else { return false };
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in ring {
@@ -3564,6 +3750,9 @@ fn holds(region: &[Vec<[f32; 2]>], group: &usvg::Group) -> bool {
             .iter()
             .all(|p| (at(p[0], x0) || at(p[0], x1)) && (at(p[1], y0) || at(p[1], y1)));
     let drawn = group.abs_layer_bounding_box();
+    let Some(drawn) = fix.map_or(Some(drawn), |f| drawn.transform(f)) else {
+        return false;
+    };
     upright
         && drawn.left() >= x0
         && drawn.top() >= y0
@@ -3591,35 +3780,8 @@ fn walk(
     let within = place.within;
     // What a layer standing at `said` is out by: the truth over what usvg
     // said, which a path and a text both take from the group they are in.
-    let fix = |said: usvg::Transform| {
-        let truth = truth?;
-        Some(as_doc(truth.pre_concat(said.invert()?)))
-    };
-    // A fade on a group with one layer under it is that layer's own, and
-    // goes into its colours as it always has; on more than one it is the
-    // group's (`ImportedGroup`), and what is under it starts unfaded.
-    // Nor is it the layer's where a filter stands between the two: folded
-    // into the paint it was under the filter, whose outline came in at full
-    // strength round a faded shape, and whose shadow showed through it.
-    let faded =
-        group.opacity().get() < 1.0 && (draws_more_than_one(group) || holds_a_filter(group));
-    // A blend is the same: on one layer it is that layer's, and on more
-    // than one it is how what they make together comes down. (`mix-blend-
-    // mode`, which this editor's own exporter writes, came back Normal.)
-    let mine = blend_of(group.blend_mode());
-    // It is carried down to a lone layer only where nothing under the
-    // group blends as well: two blends, one inside the other, are two
-    // steps, and one layer can wear only one of them.
-    let blended = mine != chitrakar_doc::BlendMode::Normal
-        && (draws_more_than_one(group) || holds_a_blend(group));
-    // And a group that is isolated — `isolation:isolate`, which this
-    // editor's exporter writes on a group whose layers blend, or a fade,
-    // a clip or a mask, which isolate in every reader — with a blend
-    // inside it keeps the blend inside it: flattened, the blend would
-    // reach everything under the group.
-    // With one layer in it as much as with several: the blend of one
-    // layer alone, flattened, reached through to the backdrop.
-    let isolating = group.should_isolate() && holds_a_blend(group);
+    let moved = |said: usvg::Transform| Some(truth?.pre_concat(said.invert()?));
+    let fix = |said: usvg::Transform| moved(said).map(as_doc);
     // A filter that is a shadow, an outline or an inner shadow comes in as
     // the engine's own effects (`effects_of`); on one layer they are that
     // layer's, and on more — or faded, since a fade takes the shadow with
@@ -3637,6 +3799,36 @@ fn walk(
         }
         _ => (None, None),
     };
+    // A fade on a group with one layer under it is that layer's own, and
+    // goes into its colours as it always has; on more than one it is the
+    // group's (`ImportedGroup`), and what is under it starts unfaded.
+    // Nor is it the layer's where a filter stands between the two: folded
+    // into the paint it was under the filter, whose outline came in at full
+    // strength round a faded shape, and whose shadow showed through it.
+    // Nor where the one layer is a filled shape with a line round it, nor
+    // where the element has the fade and the filter both.
+    let faded = group.opacity().get() < 1.0
+        && (fx.is_some()
+            || draws_more_than_one(group)
+            || holds_a_filter(group)
+            || holds_a_lined_shape(group));
+    // A blend is the same: on one layer it is that layer's, and on more
+    // than one it is how what they make together comes down. (`mix-blend-
+    // mode`, which this editor's own exporter writes, came back Normal.)
+    let mine = blend_of(group.blend_mode());
+    // It is carried down to a lone layer only where nothing under the
+    // group blends as well: two blends, one inside the other, are two
+    // steps, and one layer can wear only one of them.
+    let blended = mine != chitrakar_doc::BlendMode::Normal
+        && (draws_more_than_one(group) || holds_a_blend(group));
+    // And a group that is isolated — `isolation:isolate`, which this
+    // editor's exporter writes on a group whose layers blend, or a fade,
+    // a clip or a mask, which isolate in every reader — with a blend
+    // inside it keeps the blend inside it: flattened, the blend would
+    // reach everything under the group.
+    // With one layer in it as much as with several: the blend of one
+    // layer alone, flattened, reached through to the backdrop.
+    let isolating = group.should_isolate() && holds_a_blend(group);
     let opacity = if faded {
         opacity
     } else {
@@ -3661,12 +3853,12 @@ fn walk(
     // a frame standing wholly outside the frame it sits in — hidden on the
     // page — came back whole. Only what cannot be traced keeps the inner
     // region, as before.
-    let masked = mask_rings(group);
+    let masked = mask_rings(group, truth);
     let soft_here = match (group.mask(), &masked) {
         (Some(m), None) => Some(m),
         _ => None,
     };
-    let here = match (clip_rings(group), masked) {
+    let here = match (clip_rings(group, truth), masked) {
         (None, None) => None,
         (Some(only), None) | (None, Some(only)) => Some(only),
         (Some(a), Some(b)) => narrowed(b, a),
@@ -3681,6 +3873,14 @@ fn walk(
     if clip.as_ref().is_some_and(|c| c.is_empty()) {
         return;
     }
+    // A blend on the same element as a shadow brings down the two as one:
+    // the shadow lies under the layer and is hidden by it. A layer here
+    // lays its shadow by the blend and then itself, so the shadow showed
+    // through a multiplied shape. (Not in a file this editor wrote, whose
+    // layers blend that way.)
+    let blend_over_effects = mine != chitrakar_doc::BlendMode::Normal
+        && fx.as_ref().is_some_and(|fx| fx.iter().any(|e| !e.over()))
+        && !group.filters().iter().any(|f| written_here(f.id()));
     // One layer wearing effects and seen through a region that cuts them is
     // a group too, for the region to go round (below): handed to the layer
     // as its own mask, the region cut what cast the shadow, and the shadow
@@ -3691,7 +3891,10 @@ fn walk(
             || group.opacity().get() < 1.0
             || holds_a_filter(group)
             || soft_here.is_some()
-            || clip.as_ref().is_some_and(|c| !holds(c, group)));
+            || blend_over_effects
+            || clip
+                .as_ref()
+                .is_some_and(|c| !holds(c, group, moved(group.abs_transform()))));
     // A group kept for its effects, with an outline among them saying what
     // fade its layer had.
     // Or one made for a mask between an outline and its layer, which takes
@@ -3721,12 +3924,26 @@ fn walk(
             } else {
                 None
             };
+            // And the element's own fade, and its blend over a shadow of
+            // its own: a reader lays both on what the filter made, and on
+            // one group with the effects the shadow showed through it.
+            let over = effected && (faded || blend_over_effects);
             let (within, carried) = match cut {
-                Some(cut) => {
+                cut if cut.is_some() || over => {
                     got.groups.push(ImportedGroup {
-                        name: "Cut".to_string(),
-                        mask: Some(cut),
-                        opacity: 1.0,
+                        name: if cut.is_some() {
+                            "Cut".to_string()
+                        } else if faded {
+                            "Faded".to_string()
+                        } else {
+                            "Blended".to_string()
+                        },
+                        mask: cut,
+                        opacity: if effected && faded {
+                            group.opacity().get()
+                        } else {
+                            1.0
+                        },
                         blend: if mine != chitrakar_doc::BlendMode::Normal {
                             mine
                         } else {
@@ -3737,7 +3954,7 @@ fn walk(
                     });
                     (Some(got.groups.len() - 1), true)
                 }
-                None => (within, false),
+                _ => (within, false),
             };
             got.groups.push(ImportedGroup {
                 name: if !group.id().is_empty() {
@@ -3757,7 +3974,7 @@ fn walk(
                 // What was folded on the way down comes onto the group too,
                 // and the fade its outline says its layer had, which the
                 // paint under it was carrying (`effects_of`).
-                opacity: if faded {
+                opacity: if faded && !carried {
                     opacity * group.opacity().get()
                 } else {
                     opacity
@@ -3828,12 +4045,13 @@ fn walk(
                     // A pattern fill comes in as a picture under the rest
                     // of the path (`pattern_picture`); a path with nothing
                     // else to it is that picture alone.
+                    let stands = place.text.or(truth).unwrap_or_else(|| p.abs_transform());
                     let patterned = match p.fill().map(|f| (f, f.paint())) {
                         Some((f, usvg::Paint::Pattern(pattern))) => {
                             let alpha = f.opacity().get() * opacity;
                             let below = got.shapes.len();
                             if let Some(mut pic) =
-                                pattern_picture(p, pattern, alpha, clip, below, None)
+                                pattern_picture(p, pattern, stands, alpha, clip, below, None)
                             {
                                 pic.within = within;
                                 pic.blend = place.blend;
@@ -3848,12 +4066,12 @@ fn walk(
                     // seen through the stroke's outline, above the fill: it
                     // came in as nothing at all.
                     let pattern_stroke = match p.stroke().map(|s| (s, s.paint())) {
-                        Some((s, usvg::Paint::Pattern(pattern))) if !place.text => {
+                        Some((s, usvg::Paint::Pattern(pattern))) => {
                             let alpha = s.opacity().get() * opacity;
                             let below =
                                 got.shapes.len() + usize::from(p.fill().is_some() && !patterned);
-                            if let Some(mut pic) = stroke_rings(p, s).and_then(|rings| {
-                                pattern_picture(p, pattern, alpha, clip, below, Some(rings))
+                            if let Some(mut pic) = stroke_rings(p, s, stands).and_then(|rings| {
+                                pattern_picture(p, pattern, stands, alpha, clip, below, Some(rings))
                             }) {
                                 pic.within = within;
                                 pic.blend = place.blend;
@@ -3872,23 +4090,30 @@ fn walk(
                     if (patterned || pattern_stroke) && !fill_left && !stroke_left {
                         continue;
                     }
-                    let said = if place.text {
+                    let said = if place.text.is_some() {
                         usvg::Transform::default()
                     } else {
                         p.abs_transform()
                     };
-                    let fixed = if place.text { None } else { fix(said) };
+                    let shift = if place.text.is_some() {
+                        None
+                    } else {
+                        moved(said)
+                    };
+                    let fixed = shift.map(as_doc);
                     // A shape wholly inside a rectangular clip is not cut
                     // by it, and wears nothing: a Figma frame's or a chart's
                     // axes' clip worn by each of two thousand points made
                     // every frame work out two thousand masks over the
                     // whole page, half a minute a zoom.
-                    let uncut = fixed.is_none()
-                        && place.effects.is_empty()
+                    let uncut = place.effects.is_empty()
                         && clip
                             .and_then(|c| rect_of(c))
                             .is_some_and(|[x0, y0, x1, y1]| {
                                 let b = p.abs_stroke_bounding_box();
+                                let Some(b) = shift.map_or(Some(b), |f| b.transform(f)) else {
+                                    return false;
+                                };
                                 b.left() >= x0
                                     && b.top() >= y0
                                     && b.right() <= x1
@@ -3896,6 +4121,34 @@ fn walk(
                             });
                     let painted = shapes_of(p, said, opacity);
                     let pieces = painted.pieces;
+                    // Several layers from one shape cast one shadow, and
+                    // come down by one blend, as a group: from the first of
+                    // them alone, a shape's shadow missed what its line
+                    // added.
+                    let as_one = painted.nodes.len() > 1
+                        && (!place.effects.is_empty()
+                            || place.blend != chitrakar_doc::BlendMode::Normal);
+                    let plain = Place {
+                        within: Some(got.groups.len()),
+                        ..Place::default()
+                    };
+                    let (within, place, uncut) = if as_one {
+                        got.groups.push(ImportedGroup {
+                            name: if p.id().is_empty() {
+                                "Path".to_string()
+                            } else {
+                                p.id().to_string()
+                            },
+                            mask: if uncut { None } else { worn.clone() },
+                            opacity: place.fade.unwrap_or(1.0),
+                            blend: place.blend,
+                            effects: place.effects.clone(),
+                            within,
+                        });
+                        (plain.within, &plain, true)
+                    } else {
+                        (within, &place, uncut)
+                    };
                     for (k, mut node) in painted.nodes.into_iter().enumerate() {
                         let mask = if uncut { None } else { worn.clone() };
                         // The pieces of one stroke go into a group of
@@ -3913,11 +4166,7 @@ fn walk(
                                         mask: mask.clone(),
                                         opacity: fade,
                                         blend: place.blend,
-                                        effects: if k == 0 {
-                                            place.effects.clone()
-                                        } else {
-                                            Vec::new()
-                                        },
+                                        effects: place.effects.clone(),
                                         within,
                                     });
                                 }
@@ -3928,14 +4177,10 @@ fn walk(
                         if inside.is_none() {
                             node.mask = mask;
                             node.blend = place.blend;
-                            // A path that came in as a fill and a stroke
-                            // over it casts its shadow once, from the first.
-                            if k == 0 {
-                                if let Some(fade) = place.fade {
-                                    unfade(&mut node, fade);
-                                }
-                                node.effects = place.effects.clone();
+                            if let Some(fade) = place.fade {
+                                unfade(&mut node, fade);
                             }
+                            node.effects = place.effects.clone();
                         }
                         if let Some(f) = fixed {
                             node.transform = f.compose(node.transform);
@@ -3970,8 +4215,10 @@ fn walk(
                 // read through what each said, the newer glyphs were
                 // placed twice, a turned caption turned again.
                 let before = got.shapes.len();
+                let a = t.abs_transform();
+                let stands = moved(a).map_or(a, |f| f.pre_concat(a));
                 let inside = Place {
-                    text: true,
+                    text: Some(stands),
                     ..place.clone()
                 };
                 walk(t.flattened(), opacity, clip, inside, None, got);
@@ -3984,11 +4231,7 @@ fn walk(
                         }
                     }
                 }
-                let a = t.abs_transform();
-                let placed = match fix(a) {
-                    Some(f) => f.compose(as_doc(a)),
-                    None => as_doc(a),
-                };
+                let placed = as_doc(stands);
                 for node in &mut got.shapes[before..] {
                     node.transform = placed.compose(node.transform);
                 }
@@ -4009,19 +4252,58 @@ fn walk(
                     // is walked inside is in that canvas. It came in at the
                     // page's corner at its own size, wherever it was put.
                     usvg::ImageKind::SVG(tree) => {
-                        let (shapes, pics) = (got.shapes.len(), got.pics.len());
-                        walk(tree.root(), opacity, clip, place.clone(), None, got);
+                        //
+                        // Walked with where it stands as the truth, so its
+                        // clips, masks, patterns and shadows go with its
+                        // shapes: the shapes alone were moved, and a logo's
+                        // clip stayed at the page's corner.
                         let a = img.abs_transform();
-                        let placed = match fix(a) {
-                            Some(f) => f.compose(as_doc(a)),
-                            None => as_doc(a),
+                        let stands = moved(a).map_or(a, |f| f.pre_concat(a));
+                        // It ends at its own edge, as a picture does.
+                        let (size, drawn) = (tree.size(), tree.root().abs_layer_bounding_box());
+                        let spills = drawn.left() < -0.01
+                            || drawn.top() < -0.01
+                            || drawn.right() > size.width() + 0.01
+                            || drawn.bottom() > size.height() + 0.01;
+                        let edge = spills
+                            .then(|| size.to_non_zero_rect(0.0, 0.0))
+                            .map(|r| vec![rect_ring(r, stands)]);
+                        let cut = match (edge, clip) {
+                            (Some(edge), Some(c)) => narrowed(edge, c.clone()),
+                            (Some(edge), None) => Some(edge),
+                            (None, c) => c.cloned(),
                         };
-                        for node in &mut got.shapes[shapes..] {
-                            node.transform = placed.compose(node.transform);
+                        if cut.as_ref().is_some_and(|c| c.is_empty()) {
+                            continue;
                         }
-                        for pic in &mut got.pics[pics..] {
-                            pic.transform = placed.compose(pic.transform);
+                        // And what blends in it meets nothing outside it.
+                        let mut inside = place.clone();
+                        if holds_a_blend(tree.root()) {
+                            got.groups.push(ImportedGroup {
+                                name: if img.id().is_empty() {
+                                    "Group".to_string()
+                                } else {
+                                    img.id().to_string()
+                                },
+                                mask: None,
+                                opacity: place.fade.unwrap_or(1.0),
+                                blend: place.blend,
+                                effects: place.effects.clone(),
+                                within,
+                            });
+                            inside = Place {
+                                within: Some(got.groups.len() - 1),
+                                ..Place::default()
+                            };
                         }
+                        walk(
+                            tree.root(),
+                            opacity,
+                            cut.as_ref(),
+                            inside,
+                            Some(stands),
+                            got,
+                        );
                     }
                     kind => {
                         if let Some(mut pic) = picture_of(img, kind, opacity, got.shapes.len()) {
@@ -4325,6 +4607,9 @@ const PATTERN_MOST: f32 = 16_000_000.0;
 fn pattern_picture(
     path: &usvg::Path,
     pattern: &usvg::Pattern,
+    // Where the path stands, which is not always where it says it does
+    // (`walk`).
+    abs: usvg::Transform,
     opacity: f32,
     clip: Option<&Vec<Vec<[f32; 2]>>>,
     below: usize,
@@ -4332,10 +4617,9 @@ fn pattern_picture(
     // fill unless said (a stroke's outline, for a pattern stroke).
     through: Option<Vec<Vec<[f32; 2]>>>,
 ) -> Option<ImportedImage> {
-    let abs = path.abs_transform();
     let mut outline: Vec<Vec<[f32; 2]>> = match through {
         Some(rings) => rings.into_iter().filter(|r| r.len() >= 3).collect(),
-        None => as_even_odd(path, rings_of(path), 1.0)
+        None => as_even_odd(path, rings_in(path, abs), 1.0)
             .iter()
             .map(Ring::flattened)
             .filter(|r| r.len() >= 3)
@@ -5552,8 +5836,11 @@ fn shapes_painted(
 }
 
 /// The outline a path's stroke covers, in the page's space.
-fn stroke_rings(path: &usvg::Path, s: &usvg::Stroke) -> Option<Vec<Vec<[f32; 2]>>> {
-    let abs = path.abs_transform();
+fn stroke_rings(
+    path: &usvg::Path,
+    s: &usvg::Stroke,
+    abs: usvg::Transform,
+) -> Option<Vec<Vec<[f32; 2]>>> {
     let mut rings = rings_in(path, abs);
     if rings.is_empty() {
         return None;
@@ -8991,6 +9278,99 @@ mod tests {
             "one layer, no group"
         );
         assert_eq!(faded_bad(&one).0, 0);
+    }
+
+    /// A fade or a blend on the element that wears a shadow is over the two
+    /// together, and a fade on a shape with a line round it over both; a
+    /// shape that comes in as several layers casts one shadow; and a filter
+    /// the file does not hold is no filter. Each as a reader draws it.
+    #[test]
+    fn a_fade_goes_over_what_the_element_makes() {
+        let head = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><filter id="f" x="-50%" y="-50%" width="200%" height="200%"><feDropShadow dx="7" dy="6" stdDeviation="0" flood-color="#208020"/></filter><linearGradient id="g"><stop stop-color="#d02020"/><stop offset="1" stop-color="#2040d0"/></linearGradient>"##;
+        for (n, body) in [
+            r##"<rect x="8" y="6" width="36" height="30" fill="#d02020" opacity="0.5" filter="url(#f)"/>"##,
+            r##"<g opacity="0.5" filter="url(#f)"><rect x="8" y="6" width="36" height="30" fill="#d02020"/></g>"##,
+            r##"<rect x="10" y="10" width="40" height="28" fill="#d02020" stroke="#2040d0" stroke-width="10" opacity="0.5"/>"##,
+            r##"<rect x="12" y="10" width="34" height="24" fill="none" stroke="url(#g)" stroke-width="8" filter="url(#f)"/>"##,
+            r##"<rect x="12" y="10" width="34" height="24" fill="#e0c020" stroke="url(#g)" stroke-width="8" filter="url(#f)"/>"##,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let svg = format!("{head}{body}</svg>");
+            let (off, asked, first) = faded_bad(&svg);
+            assert!(asked > 1500, "file {n}: asked of enough of it ({asked})");
+            assert!(off <= 2, "file {n}: {off} pixels otherwise, the first {first:?}");
+        }
+        let lost = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="30" height="30" fill="red" filter="url(#n)"/><rect x="32" width="30" height="30" fill="red" style="opacity:1;filter: url('#n')"/></svg>"##;
+        assert_eq!(import_svg(lost.as_bytes()).unwrap().shapes.len(), 2);
+        assert!(without_lost_filters(
+            head.replace("<linear", "<g filter=\"url(#f)\"/><linear")
+                .as_bytes()
+        )
+        .is_none());
+    }
+
+    /// A shape inside a clip path or a mask can be cut by one of its own,
+    /// and a picture that is a drawing brings its clips, masks, patterns and
+    /// shadows with it, and ends at its own edge.
+    #[test]
+    fn what_cuts_a_clip_and_a_carried_drawing_comes_in() {
+        let head = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48">"##;
+        let carried = |inner: &str| {
+            let said = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">{inner}</svg>"##
+            );
+            let said = said
+                .replace('#', "%23")
+                .replace('"', "'")
+                .replace('<', "%3C")
+                .replace('>', "%3E");
+            format!(
+                r##"<image x="18" y="4" width="40" height="40" href="data:image/svg+xml,{said}"/>"##
+            )
+        };
+        let half = r##"<clipPath id="h"><rect width="32" height="48"/></clipPath>"##;
+        for (n, body) in [
+            format!(r##"{half}<clipPath id="c"><rect x="8" y="8" width="48" height="30" clip-path="url(#h)"/></clipPath><rect width="64" height="48" fill="#d02020" clip-path="url(#c)"/>"##),
+            format!(r##"{half}<mask id="c"><rect x="8" y="8" width="48" height="30" fill="#fff" clip-path="url(#h)"/></mask><rect width="64" height="48" fill="#d02020" mask="url(#c)"/>"##),
+            carried(r##"<clipPath id="k"><circle cx="20" cy="20" r="14"/></clipPath><rect width="40" height="40" fill="#d02020" clip-path="url(#k)"/>"##),
+            carried(r##"<mask id="k"><circle cx="20" cy="20" r="14" fill="#fff"/></mask><rect width="40" height="40" fill="#d02020" mask="url(#k)"/>"##),
+            carried(r##"<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse"><rect width="10" height="20" fill="#d02020"/></pattern><rect width="40" height="40" fill="url(#p)"/>"##),
+            carried(r##"<filter id="s" x="-50%" y="-50%" width="200%" height="200%"><feDropShadow dx="8" dy="8" stdDeviation="0" flood-color="#2040d0"/></filter><rect x="4" y="4" width="20" height="20" fill="#d02020" filter="url(#s)"/>"##),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (off, asked, first) = faded_bad(&format!("{head}{body}</svg>"));
+            assert!(asked > 1500, "file {n}: asked of enough of it ({asked})");
+            assert!(off <= 2, "file {n}: {off} pixels otherwise, the first {first:?}");
+        }
+        // (The reader the tests ask lets a drawing spill out of its picture;
+        // a browser does not.)
+        let spilt = format!(
+            "{head}{}</svg>",
+            carried(r##"<rect x="-20" y="-20" width="200" height="40" fill="#d02020"/>"##)
+        );
+        let page = chitrakar_render::render(&brought_in(&spilt, 64, 48)).unwrap();
+        assert!(
+            page.get(30, 10).a > 0.99 && page.get(10, 10).a < 0.01 && page.get(61, 10).a < 0.01
+        );
+    }
+
+    /// A clip of thousands of pieces is joined in the time it takes to look
+    /// at them, not a piece at a time into all of the ones before it.
+    #[test]
+    fn a_halftone_of_a_clip_comes_in_at_once() {
+        let dots: String = (0..6000)
+            .map(|i| format!(r##"<circle cx="{}" cy="{}" r="0.4"/>"##, i % 80, i / 80))
+            .collect();
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><clipPath id="c">{dots}</clipPath><rect width="80" height="80" clip-path="url(#c)"/></svg>"##
+        );
+        let from = std::time::Instant::now();
+        assert_eq!(import_svg(svg.as_bytes()).unwrap().shapes.len(), 1);
+        assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
     }
 
     /// A blend comes in as the file says it — a layer's own where the

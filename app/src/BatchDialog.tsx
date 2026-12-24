@@ -320,7 +320,11 @@ export function BatchDialog({
               ref={(el) => {
                 if (el && (document.activeElement === document.body || document.activeElement === null)) el.focus();
               }}
-              onClick={() => (stop.current = true)}
+              // Nor is a double-click on Export its press: this button
+              // comes up under the second half of one.
+              onClick={(e) => {
+                if (e.detail < 2) stop.current = true;
+              }}
             >
               Stop after this one
             </button>
