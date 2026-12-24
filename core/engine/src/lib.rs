@@ -3378,6 +3378,7 @@ impl Session {
         let spread = (chitrakar_render::reach_inside(&scratch, gathered) as f32)
             .min(self.doc.meta.width.max(self.doc.meta.height) as f32)
             / k;
+        let inked = [x0, y0, x1, y1];
         let (x0, y0, x1, y1) = (x0 - spread, y0 - spread, x1 + spread, y1 + spread);
         // On whole pixels of that grid, so the picture's pixels are the
         // ones that were drawn rather than those resampled half a pixel
@@ -3409,6 +3410,50 @@ impl Session {
             )));
         }
         let mut surface = Surface::new(w, h);
+        // A filter repeats the page's edge past it, on the page, and has to
+        // here: blurred with the emptiness round it, a photograph that
+        // filled the page came out of a merge with its edges faded. Not on
+        // a side what is merged runs off the page, where it is all of it
+        // that is filtered, or moving the picture brought in what was not.
+        if let Some(back) = chitrakar_render::invert(space) {
+            let (area, frame) =
+                chitrakar_render::filter_area(&scratch, gathered, Transform::default());
+            let at = if scratch.in_a_frame(gathered) {
+                frame
+            } else {
+                back
+            };
+            if let chitrakar_render::Bounds::Rect(px0, py0, px1, py1) =
+                chitrakar_render::transformed_box(at, [0.0, 0.0, area.0, area.1])
+            {
+                let on = |v: f32, from: f32, most: u32| {
+                    (((v - from) * k).round().max(0.0) as u32).min(most)
+                };
+                let slack = 1.0 / k;
+                surface.page = Some(ClipRect {
+                    x0: if inked[0] < px0 - slack {
+                        0
+                    } else {
+                        on(px0, x0, w)
+                    },
+                    y0: if inked[1] < py0 - slack {
+                        0
+                    } else {
+                        on(py0, y0, h)
+                    },
+                    x1: if inked[2] > px1 + slack {
+                        w
+                    } else {
+                        on(px1, x0, w)
+                    },
+                    y1: if inked[3] > py1 + slack {
+                        h
+                    } else {
+                        on(py1, y0, h)
+                    },
+                });
+            }
+        }
         chitrakar_render::draw_alone(
             &scratch,
             gathered,
@@ -6530,6 +6575,8 @@ impl Session {
         let now = self.comp_space(comp, parent);
         let by = chitrakar_render::invert(now).map_or(carry, |back| back.compose(was));
         // The frame it is going into, and whether it would be cut there.
+        // One leaving its frame altogether goes back into it always: left on
+        // the page, a panel lay over the label it had been under.
         let frame_of = |of: NodeId| {
             let mut at = Some(of);
             while let Some(n) = at {
@@ -6543,10 +6590,11 @@ impl Session {
             None
         };
         let cut = || -> Option<bool> {
-            let (frame, width, height) = frame_of(parent)?;
-            if frame_of(from).is_some_and(|(f, ..)| f == frame) {
-                return None;
+            let into = frame_of(parent);
+            if let Some((f, ..)) = frame_of(from) {
+                return Some(into.is_none_or(|(i, ..)| i != f));
             }
+            let (frame, width, height) = into?;
             let Bounds::Rect(x0, y0, x1, y1) =
                 chitrakar_render::occupied_bounds_in_parent_space(&self.doc, kept.id).ok()?
             else {
@@ -6881,6 +6929,31 @@ impl Session {
                 kind: Box::new(NodeKind::Instance { of: *of, replaces }),
             });
         }
+        // What a comp would have put back into one of these is kept where
+        // it stood on the page instead: with nowhere to go back to, it was
+        // passed over, and stayed wherever it had been taken since.
+        let mut lost: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        for id in &ids {
+            let mut held = Vec::new();
+            Self::painter_order(&self.doc, *id, &mut held);
+            lost.extend(held);
+        }
+        cmds.extend(self.comps_carried(|comp, kept| {
+            let Some(home) = kept.home.filter(|h| lost.contains(h)) else {
+                return;
+            };
+            let Some(parent) = self.doc.parent_of(kept.id) else {
+                return;
+            };
+            if lost.contains(&kept.id) {
+                return;
+            }
+            let was = self.comp_space(comp, home);
+            if let Some(back) = chitrakar_render::invert(self.comp_space(comp, parent)) {
+                kept.transform = back.compose(was).compose(kept.transform);
+            }
+            kept.home = None;
+        }));
         let label = match ids.as_slice() {
             [one] => format!("Delete {}", self.doc.node(*one)?.name),
             many => format!("Delete {} layers", many.len()),
@@ -14230,13 +14303,12 @@ impl Session {
             return Err(EngineError::BadCommand("a comp needs a name".into()));
         }
         let root = self.doc.root();
-        // Where each lies among its fellows.
-        let ranks: std::collections::HashMap<NodeId, u32> = self
-            .doc
-            .nodes()
-            .filter_map(|(id, _)| self.doc.children_of(*id).ok())
-            .flat_map(|kids| kids.iter().zip(0u32..).map(|(kid, at)| (*kid, at)))
-            .collect();
+        // Where each lies in the page's whole stack, not among its fellows
+        // alone: a group let go of since, or a layer from another frame,
+        // has to be told apart from what is in the frame now.
+        let mut order = Vec::new();
+        Self::painter_order(&self.doc, root, &mut order);
+        let ranks: std::collections::HashMap<NodeId, u32> = order.into_iter().zip(0u32..).collect();
         let mut layers: Vec<chitrakar_doc::CompLayer> = self
             .doc
             .nodes()
@@ -14303,13 +14375,28 @@ impl Session {
         if comp.layers.iter().any(|k| k.home.is_some()) {
             Self::painter_order(&self.doc, self.doc.root(), &mut order);
         }
-        let mut gone = Vec::new();
+        let mut gone: Vec<(NodeId, NodeId, Transform)> = Vec::new();
         // Each parent's layers as those going back fill it.
         let mut filled: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
-        let rank = |id: &NodeId| {
-            let kept = comp.layers.iter().find(|k| k.id == *id)?;
-            kept.rank
+        let ranks: std::collections::HashMap<NodeId, u32> = comp
+            .layers
+            .iter()
+            .filter_map(|k| Some((k.id, k.rank?)))
+            .collect();
+        // A group made since is as high as the highest of what it holds.
+        let rank = |id: NodeId| {
+            ranks.get(&id).copied().or_else(|| {
+                let mut held = Vec::new();
+                Self::painter_order(&self.doc, id, &mut held);
+                held.iter().filter_map(|k| ranks.get(k).copied()).max()
+            })
         };
+        let mut going: std::collections::HashSet<NodeId> = comp
+            .layers
+            .iter()
+            .filter(|k| k.home.is_some_and(|h| self.goes_home(k.id, h)))
+            .map(|k| k.id)
+            .collect();
         for id in order.iter().rev() {
             let Some(kept) = comp.layers.iter().find(|k| k.id == *id) else {
                 continue;
@@ -14325,16 +14412,29 @@ impl Session {
             };
             // Over the last of those the comp kept under it, and with no word
             // of that over everything that is there: put at the top always, a
-            // panel came back over the label it lay under.
+            // panel came back over the label it lay under. (Not over one that
+            // is about to go back somewhere else itself.)
             let inside = filled.entry(home).or_insert_with(|| there.to_vec());
             let index = match kept.rank {
                 Some(mine) => inside
                     .iter()
-                    .rposition(|k| rank(k).is_some_and(|r| r < mine))
+                    .rposition(|k| !going.contains(k) && rank(*k).is_some_and(|r| r < mine))
                     .map_or(0, |at| at + 1),
-                None => there.len().min(inside.len()),
+                None => inside
+                    .iter()
+                    .filter(|k| gone.iter().all(|(g, ..)| g != *k))
+                    .count(),
             };
             inside.insert(index, *id);
+            going.remove(id);
+            // Nor counted any more where it has been: two layers that had
+            // changed places between frames put one of them a place too high.
+            if let Some(from) = self.doc.parent_of(*id) {
+                filled
+                    .entry(from)
+                    .or_insert_with(|| self.doc.children_of(from).unwrap_or(&[]).to_vec())
+                    .retain(|k| k != id);
+            }
             let was = chitrakar_render::ancestor_space(&self.doc, *id);
             let carry = chitrakar_render::invert(now).map_or(was, |back| back.compose(was));
             cmds.push(Command::MoveNode {
@@ -15570,15 +15670,25 @@ impl Session {
             x1: sw,
             y1: sh,
         };
-        if read_at.is_none() {
-            let within = |v: u32, r: i64, most: u32| (v as i64 - r).clamp(0, most as i64) as u32;
-            surface.wanted = Some(ClipRect {
-                x0: within(clip.x0, rx, sw),
-                y0: within(clip.y0, ry, sh),
-                x1: within(clip.x1, rx, sw),
-                y1: within(clip.y1, ry, sh),
-            });
-        }
+        // A filter is worked out for what the window shows and no more:
+        // drawn smaller, over all that was read, a radial blur zoomed in
+        // held the page twenty seconds a frame.
+        let within = |v: i64, r: i64, most: u32| (v - r).clamp(0, most as i64) as u32;
+        // Where an edge of the window is on what is drawn, `past` it by the
+        // pixel either side that is read to carry one up.
+        let edge = |v: u32, off: f32, by: f32, to: f32, past: i64| match read_at {
+            Some(_) => {
+                let at = (v as f32 - off) / by * to;
+                (if past < 0 { at.floor() } else { at.ceil() }) as i64 + past
+            }
+            None => v as i64,
+        };
+        surface.wanted = Some(ClipRect {
+            x0: within(edge(clip.x0, view.e, view.a, on.a, -2), rx, sw),
+            y0: within(edge(clip.y0, view.f, view.d, on.d, -2), ry, sh),
+            x1: within(edge(clip.x1, view.e, view.a, on.a, 2), rx, sw),
+            y1: within(edge(clip.y1, view.f, view.d, on.d, 2), ry, sh),
+        });
         if showing == chitrakar_render::Showing::Everything {
             chitrakar_render::render_region_at(&self.doc, &mut surface, compute, shifted)?;
         } else {
@@ -16588,6 +16698,13 @@ impl Session {
         };
         let past = Self::room_past(pw, ph, past, false, self.surfaces_deep()).unwrap_or(0);
         let mut surface = Surface::new(pw + 2 * past, ph + 2 * past);
+        // The page is where the picture ends for a filter, not the room.
+        surface.page = Some(ClipRect {
+            x0: past,
+            y0: past,
+            x1: past + pw,
+            y1: past + ph,
+        });
         draw(
             &mut surface,
             Transform::translation(past as f32, past as f32),
@@ -34343,6 +34460,133 @@ mod tests {
         }
         s.apply_comp("over").unwrap();
         assert_eq!(s.document().parent_of(inside[1]), Some(b));
+    }
+
+    /// A photograph that fills the page, merged with a blur, keeps its edges:
+    /// the blur repeats the page's edge there as it does on the page. In a
+    /// group with a shadow in it and in a frame it fills as well.
+    #[test]
+    fn a_merged_or_grouped_blur_keeps_the_pages_edge() {
+        for (framed, shadowed) in [(false, false), (false, true), (true, false)] {
+            let mut s = Session::new(80, 60, ColorMode::Rgb);
+            let parent = if framed {
+                s.add_artboard("f", 10.0, 5.0, 60.0, 50.0, None).unwrap()
+            } else {
+                s.document().root()
+            };
+            let (w, h) = if framed { (60.0, 50.0) } else { (80.0, 60.0) };
+            let photo = add_rect(&mut s, "photo", w, h);
+            if framed {
+                s.reparent(photo, parent, 0).unwrap();
+                s.apply(Command::SetTransform {
+                    id: photo,
+                    transform: Transform::default(),
+                })
+                .unwrap();
+            }
+            s.apply(Command::AddNode {
+                parent,
+                index: 1,
+                node: Box::new(chitrakar_doc::Node::filter(
+                    "b",
+                    chitrakar_doc::Filter::GaussianBlur { sigma: 3.0 },
+                )),
+            })
+            .unwrap();
+            let blur = s.document().children_of(parent).unwrap()[1];
+            let was = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+            let same = |s: &Session, what: &str| {
+                let now = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+                let worst = was
+                    .iter()
+                    .zip(&now)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(worst <= 2, "{what}, framed {framed}: {worst} levels off");
+            };
+            if shadowed {
+                let group = s.group_nodes(&[photo, blur], "g").unwrap();
+                let small = add_rect(&mut s, "badge", 4.0, 4.0);
+                s.reparent(small, group, 0).unwrap();
+                s.apply(Command::SetEffects {
+                    id: small,
+                    effects: vec![chitrakar_doc::Effect::DropShadow {
+                        dx: 3.0,
+                        dy: 3.0,
+                        blur: 4.0,
+                        color: chitrakar_color::AuthoredColor::Srgb {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                        opacity: 0.6,
+                        spread: 0.0,
+                    }],
+                })
+                .unwrap();
+                same(&s, "grouped");
+                continue;
+            }
+            s.merge_layers(&[photo, blur]).unwrap();
+            same(&s, "merged");
+        }
+    }
+
+    /// Two layers that change places between frames, a group let go of in
+    /// place, and a panel left on the page: a comp puts each back where it
+    /// lay in the stack; and a layer whose frame is gone where it stood.
+    #[test]
+    fn a_comp_puts_the_stack_back_across_frames() {
+        let mut s = Session::new(500, 200, ColorMode::Rgb);
+        let root = s.document().root();
+        let b = s.add_artboard("B", 300.0, 0.0, 200.0, 200.0, None).unwrap();
+        let a = s.add_artboard("A", 0.0, 0.0, 200.0, 200.0, None).unwrap();
+        let put = |s: &mut Session, name: &str, into: NodeId| {
+            let id = add_rect(s, name, 40.0, 40.0);
+            let at = s.document().children_of(into).unwrap().len();
+            s.reparent(id, into, at).unwrap();
+            id
+        };
+        let [a1, x, a2] = ["a1", "x", "a2"].map(|n| put(&mut s, n, a));
+        let y = put(&mut s, "y", b);
+        s.keep_comp("one").unwrap();
+        s.reparent(x, b, 1).unwrap();
+        s.reparent(y, a, 0).unwrap();
+        s.apply_comp("one").unwrap();
+        assert_eq!(s.document().children_of(a).unwrap(), [a1, x, a2]);
+        assert_eq!(s.document().children_of(b).unwrap(), [y]);
+
+        let group = s.group_nodes(&[x, a2], "g").unwrap();
+        s.keep_comp("grouped").unwrap();
+        s.ungroup_node(group).unwrap();
+        for id in [x, a2] {
+            s.reparent(id, b, 1).unwrap();
+        }
+        s.apply_comp("grouped").unwrap();
+        assert_eq!(s.document().children_of(a).unwrap(), [a1, x, a2]);
+
+        // Out on the bare page, under nothing.
+        let top = s.document().children_of(root).unwrap().len();
+        s.reparent(a1, root, top).unwrap();
+        s.apply_comp("one").unwrap();
+        assert_eq!(s.document().children_of(a).unwrap(), [a1, x, a2]);
+        assert!(s.comp_showing("one"));
+
+        // And with the frame it was in deleted since, it is put where the
+        // comp had it on the page.
+        let stood = chitrakar_render::ancestor_space(s.document(), a1)
+            .compose(s.document().node(a1).unwrap().transform);
+        s.reparent(a1, root, top).unwrap();
+        s.apply(Command::SetTransform {
+            id: a1,
+            transform: Transform::translation(120.0, 90.0),
+        })
+        .unwrap();
+        s.delete_layers(&[a]).unwrap();
+        s.apply_comp("one").unwrap();
+        assert_eq!(s.document().node(a1).unwrap().transform, stood);
     }
 
     /// A merge makes a picture of what is merged and its own reach, whatever

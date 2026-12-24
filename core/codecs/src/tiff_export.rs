@@ -61,7 +61,13 @@ pub fn export_cmyk_tiff(
     let mut out = Cursor::new(Vec::new());
     {
         let mut encoder = TiffEncoder::new(&mut out)?;
-        let mut image = encoder.new_image::<colortype::CMYK8>(width, height)?;
+        // Packed without loss, as the RGB one is: an A4 page at 300 dots an
+        // inch came to 35 MB of mostly paper.
+        let mut image = encoder.new_image_with_compression::<colortype::CMYK8, _>(
+            width,
+            height,
+            tiff::encoder::compression::Lzw,
+        )?;
         image
             .encoder()
             .write_tag(Tag::Unknown(TAG_ICC_PROFILE), icc)?;

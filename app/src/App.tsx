@@ -4570,6 +4570,8 @@ export function App() {
   const [cropFrame, setCropFrame] = useState<
     [number, number, number, number] | null
   >(null);
+  /** The frame as it was drawn, and as the ratio chosen since shows it. */
+  const cropRefit = useRef<Record<"drawn" | "shown", [number, number, number, number]> | null>(null);
   /** The rail's own Crop button, and whether all of it is in sight: in a
    * window shorter than the rail it sat below the window's foot, and
    * nothing on screen said how to take the frame. Out of sight, the
@@ -5823,18 +5825,28 @@ export function App() {
     cropEditRef.current !== null;
   useEffect(() => {
     const down = (e: PointerEvent) => {
-      handleWobble.current =
-        e.pointerType === "mouse" ? null : { id: e.pointerId, x: e.clientX, y: e.clientY, free: false };
+      handleWobble.current = { id: e.pointerId, x: e.clientX, y: e.clientY, free: false };
     };
     const move = (e: PointerEvent) => {
       const w = handleWobble.current;
       if (!w || w.free || e.pointerId !== w.id) return;
-      const wobble = e.pointerType === "touch" ? TOUCH_SLOP : 4;
+      const mouse = e.pointerType === "mouse";
+      const wobble = e.pointerType === "touch" ? TOUCH_SLOP : mouse ? 2 : 4;
       if (Math.hypot(e.clientX - w.x, e.clientY - w.y) > wobble) {
         w.free = true;
         return;
       }
-      if (handleHeldRef.current()) e.stopPropagation();
+      // A mouse slips a pixel in a click too: with a guide or an edge
+      // within the snap distance the layer clicked leapt to it, and a
+      // corner clicked resized it. A layer, a region or a corner held by
+      // one waits those two pixels; what catches on nothing does not.
+      const held = mouse
+        ? handleDragRef.current !== null ||
+          rotateDragRef.current !== null ||
+          (toolDragRef.current?.tool === "Move" && toolDragRef.current.target !== undefined) ||
+          !!toolDragRef.current?.region
+        : handleHeldRef.current();
+      if (held) e.stopPropagation();
     };
     const up = (e: PointerEvent) => {
       if (handleWobble.current?.id === e.pointerId) handleWobble.current = null;
@@ -7173,6 +7185,9 @@ export function App() {
     return seen;
   };
 
+  /** Whether the grid is drawn at a zoom: four of the screen's pixels a
+   * square, at the least. */
+  const gridShows = (zoom: number) => grid > 0 && grid * zoom >= 4;
   const snapTargets = (moving: NodeId[]): [number[], number[]] => {
     const xs = snapLines(0, docSize[0]);
     const ys = snapLines(0, docSize[1]);
@@ -7184,8 +7199,11 @@ export function App() {
     }
     // So is a grid. Its lines are listed rather than solved for, which
     // costs nothing at the sizes a grid is worth having and keeps every
-    // kind of line the same kind of thing to the snapping.
-    if (grid > 0 && docSize[0] / grid + docSize[1] / grid < 4000) {
+    // kind of line the same kind of thing to the snapping. Not one too
+    // fine to be drawn, which is not there to be caught on any more than
+    // a hidden guide is: an icon's grid left on, a photograph caught it
+    // wherever it was put and never the guide it was brought to.
+    if (gridShows(view.zoom) && docSize[0] / grid + docSize[1] / grid < 4000) {
       for (let x = 0; x <= docSize[0]; x += grid) xs.push(x);
       for (let y = 0; y <= docSize[1]; y += grid) ys.push(y);
     }
@@ -8784,7 +8802,7 @@ export function App() {
    * where it began: a tap inside a region carried it three pixels, and one
    * beside it, meant to let it go, picked a speck. */
   const tapDrifts = (e: React.PointerEvent): boolean =>
-    handleWobble.current?.id === e.pointerId && !handleWobble.current.free;
+    e.pointerType !== "mouse" && handleWobble.current?.id === e.pointerId && !handleWobble.current.free;
   const onCanvasPointerDown = (e: React.PointerEvent) => {
     if (rejectPalm(e)) {
       e.stopPropagation();
@@ -9664,7 +9682,10 @@ export function App() {
     if (ratio !== null && cw >= 1 && ch >= 1) {
       const room = terms ? Math.floor(Math.min((dw - cx) / terms[0], (dh - cy) / terms[1])) : 0;
       const times = terms ? Math.min(room, Math.max(1, Math.round(cw / terms[0]))) : 0;
-      if (terms && times >= 1) {
+      // Only where that is the frame, give or take what whole pixels ask:
+      // held to a phone screenshot's 195 by 422, a frame 647 wide became
+      // 585, and to a page's own 1001 by 701 the crop took nothing off.
+      if (terms && times >= 1 && Math.abs(times * terms[0] - cw) <= Math.max(8, cw / 100)) {
         cw = times * terms[0];
         ch = times * terms[1];
       } else {
@@ -9818,7 +9839,9 @@ export function App() {
     const onAlt = (e: KeyboardEvent) => {
       if (e.key !== "Alt") return;
       const at = lastClient.current;
-      if (e.type === "keyup" || !at) {
+      // Nor in the middle of a drag, where Alt has another meaning (about
+      // the middle, a copy): the distances came up over it and stayed.
+      if (e.type === "keyup" || !at || toolDragRef.current || handleHeldRef.current()) {
         setMeasures((m) => (m ? null : m));
         return;
       }
@@ -10729,13 +10752,24 @@ export function App() {
       // and it goes under everything already there so it does not cover
       // loose layers. White ground, which is what a page is.
       bumpCount(frameCount);
+      // On whole pixels, by whichever end lies nearer one — the end that
+      // caught a line: place and size rounded apart, a frame begun on half
+      // a pixel at 200% ended one past the guide it was drawn to.
+      const whole = (at: number, len: number): [number, number] => {
+        const n = Math.max(1, Math.round(len));
+        const end = at + len;
+        const far = Math.abs(end - Math.round(end)) < Math.abs(at - Math.round(at)) - 1e-6;
+        return [far ? Math.round(end) - n : Math.round(at), n];
+      };
+      const [left, wide] = whole(x0, w);
+      const [top, tall] = whole(y0, h);
       try {
         const id = session.add_artboard(
           `Frame ${frameCount.current}`,
-          Math.round(x0),
-          Math.round(y0),
-          Math.max(1, Math.round(w)),
-          Math.max(1, Math.round(h)),
+          left,
+          top,
+          wide,
+          tall,
           JSON.stringify(hexColor("#ffffff")),
         );
         setSelected(id);
@@ -19595,6 +19629,15 @@ export function App() {
               // is no longer anything: left set, leaving the box zoomed
               // to the rounded number shown (75 for 74.95%).
               if (e.key === "Escape") delete e.currentTarget.dataset.typed;
+              // Enter takes the zoom and hands the keys back to the canvas:
+              // kept in the box, the next tool's letter emptied it and
+              // changed no tool.
+              if (e.key === "Enter") {
+                e.stopPropagation();
+                e.preventDefault();
+                e.currentTarget.blur();
+                return;
+              }
               fieldKeys(e);
             }}
             onBlur={(e) => {
@@ -20732,14 +20775,19 @@ export function App() {
                 setCropRatio(e.target.value);
                 // A frame already drawn takes it: the largest of that ratio
                 // inside what is framed, about its middle. Left as it was, it
-                // showed one crop and Crop made another.
+                // showed one crop and Crop made another. Inside the frame as
+                // it was drawn, not as the last ratio tried left it: each
+                // tried cut it down further, to a stamp by the end of the list.
+                if (!cropFrame || cropFrame[2] <= 0 || cropFrame[3] <= 0) return;
+                const f = cropRefit.current?.shown === cropFrame ? cropRefit.current.drawn : cropFrame;
                 const ratio = cropRatioOf(e.target.value, docSize);
-                if (ratio)
-                  setCropFrame((f) => {
-                    if (!f || f[2] <= 0 || f[3] <= 0) return f;
-                    const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
-                    return [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
-                  });
+                let shown = f;
+                if (ratio) {
+                  const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
+                  shown = [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
+                }
+                cropRefit.current = { drawn: f, shown };
+                setCropFrame(shown);
               }}
               onKeyDown={(e) => e.stopPropagation()}
               title="Hold the crop to a ratio"
@@ -21216,7 +21264,7 @@ export function App() {
               {/* Only the lines the page has room for at this zoom: a
                   grid finer than the screen can draw is a grey wash, and
                   a grey wash is not a grid. */}
-              {grid * view.zoom >= 4 &&
+              {gridShows(view.zoom) &&
                 (() => {
                   const lines = [];
                   for (let x = 0; x <= docSize[0]; x += grid) {

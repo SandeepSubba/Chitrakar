@@ -2770,6 +2770,7 @@ impl GpuRenderer {
             height,
             pixels,
             wanted: None,
+            page: None,
         }
     }
 }
@@ -9014,6 +9015,119 @@ mod tests {
     /// — each held to the one under it in the copy's list (`Run`). It was
     /// handed back while the reference learnt to hold them, which was a
     /// copy with stand-ins on 24 of the random pages.
+    /// A blur stops at the page's edge, and not at the room a shadow or a
+    /// feathered mask is given past it: in a group with either in it, and
+    /// on a page with a shadow running off, as the reference has it — or the
+    /// page is handed back.
+    #[test]
+    fn a_filter_stops_at_the_pages_edge_and_not_at_the_room_past_it() {
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let ink = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        let shadow = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 4.0,
+            dy: 4.0,
+            blur: 3.0,
+            color: ink(0.0, 0.0, 0.0),
+            opacity: 0.8,
+            spread: 0.0,
+        }];
+        let mut drawn = 0;
+        for grouped in [true, false] {
+            for dress in 0..4 {
+                let mut doc = Document::new(80, 60, ColorMode::Rgb);
+                let root = doc.root();
+                let parent = if grouped {
+                    add(&mut doc, Box::new(Node::group("g")), Transform::default())
+                } else {
+                    root
+                };
+                let put = |doc: &mut Document, node: Box<Node>| {
+                    let index = doc.children_of(parent).unwrap().len();
+                    doc.apply(Command::AddNode {
+                        parent,
+                        index,
+                        node,
+                    })
+                    .unwrap();
+                    doc.children_of(parent).unwrap()[index]
+                };
+                put(
+                    &mut doc,
+                    filled("photo", rect(80.0, 60.0), ink(0.2, 0.7, 0.5)),
+                );
+                let badge = put(
+                    &mut doc,
+                    filled("badge", rect(30.0, 20.0), ink(0.9, 0.8, 0.1)),
+                );
+                doc.apply(Command::SetTransform {
+                    id: badge,
+                    transform: Transform::translation(-6.0, 45.0),
+                })
+                .unwrap();
+                let blur = put(
+                    &mut doc,
+                    Box::new(Node::filter(
+                        "blur",
+                        chitrakar_doc::Filter::GaussianBlur { sigma: 3.0 },
+                    )),
+                );
+                match dress {
+                    1 => doc
+                        .apply(Command::SetEffects {
+                            id: badge,
+                            effects: shadow.clone(),
+                        })
+                        .map(|_| ()),
+                    2 => doc
+                        .apply(Command::SetMask {
+                            id: blur,
+                            mask: Some(Box::new(chitrakar_doc::Mask {
+                                kind: chitrakar_doc::MaskKind::Vector {
+                                    shape: VectorShape::Ellipse { rx: 15.0, ry: 12.0 },
+                                    transform: Transform::translation(25.0, 15.0),
+                                },
+                                invert: true,
+                                feather: 4.0,
+                            })),
+                        })
+                        .map(|_| ()),
+                    3 if grouped => doc
+                        .apply(Command::SetEffects {
+                            id: parent,
+                            effects: shadow.clone(),
+                        })
+                        .map(|_| ()),
+                    _ => Ok(()),
+                }
+                .unwrap();
+                let theirs = chitrakar_render::render(&doc).unwrap();
+                for at in [(79, 5), (40, 0)] {
+                    assert!(
+                        theirs.get(at.0, at.1).a > 0.999,
+                        "solid to the edge at {at:?}, grouped {grouped}, dress {dress}"
+                    );
+                }
+                let Some(mine) = gpu.render(&doc) else {
+                    continue;
+                };
+                drawn += 1;
+                let (mean, worst) = difference(&mine, &theirs);
+                assert!(
+                    mean < 0.002 && worst < 0.03,
+                    "grouped {grouped}, dress {dress}: mean {mean:.5}, worst {worst:.4}"
+                );
+            }
+        }
+        assert!(drawn > 0, "none was drawn here");
+    }
+
     #[test]
     fn a_copys_stand_ins_hold_the_layers_above_them_here_too() {
         let Some(gpu) = gpu_or_skip() else {

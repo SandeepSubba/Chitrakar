@@ -27547,6 +27547,101 @@ assert(
   await ctx.close();
 }
 
+// 9ew. The hundred-and-thirty-third audit. A click on a layer that slips a
+// pixel moves nothing, though the page's edge is within the snap distance; a
+// crop's frame takes each ratio from the frame as it was drawn, and Free gives
+// that back; Enter in the zoom box hands the keys back to the tools; and a grid
+// too fine to be drawn catches nothing.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  await ctx.addInitScript(() => {
+    if (!sessionStorage.getItem("seeded")) {
+      sessionStorage.setItem("seeded", "1");
+      localStorage.setItem("chitrakar:prefs", JSON.stringify({ grid: 4 }));
+    }
+  });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const zoom = g.width / 1280;
+  const held = async (from, to, key) => {
+    if (key) await p.keyboard.down(key);
+    await p.mouse.move(g.x + from[0], g.y + from[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + to[0], g.y + to[1], { steps: 5 });
+    await p.mouse.up();
+    if (key) await p.keyboard.up(key);
+    await p.waitForTimeout(150);
+  };
+  await p.keyboard.press("r");
+  await held([4, 60], [150, 190], "Control");
+  await p.keyboard.press("v");
+  const box = () =>
+    Promise.all(["X position", "Y position", "W size", "H size"].map(async (n) => Number(await p.locator(`input[aria-label="${n}"]`).inputValue())));
+  const was = await box();
+  assert(was[0] > 3 && was[0] < 9, `drawn just off the page's edge (${was})`);
+  const [mx, my] = [Math.round(g.x + 80), Math.round(g.y + 120)];
+  await p.mouse.move(mx, my);
+  await p.mouse.down();
+  await p.mouse.move(mx + 1, my);
+  await p.mouse.up();
+  await p.waitForTimeout(100);
+  assert((await box()).join() === was.join(), `a click that slips a pixel leaves the layer where it was (${was} to ${await box()})`);
+  // And carried on past it, it goes with the pointer and catches the edge.
+  await p.mouse.move(mx, my);
+  await p.mouse.down();
+  await p.mouse.move(mx + 6, my);
+  await p.mouse.move(mx - 3, my);
+  await p.mouse.up();
+  await p.waitForTimeout(100);
+  assert(Math.abs((await box())[0]) < 0.01, `dragged, it catches the page's edge (${await box()})`);
+
+  // Four of the page's pixels a square is under three of the screen's here.
+  assert(4 * zoom < 4, `the grid is too fine to be drawn (${zoom})`);
+  await p.mouse.move(mx, my);
+  await p.mouse.down();
+  await p.mouse.move(mx + 60, my + 41, { steps: 3 });
+  const lines = await p.locator(".snap-overlay line").count();
+  await p.mouse.up();
+  await p.waitForTimeout(100);
+  const left = (await box())[0];
+  assert(lines === 0 && Math.abs(left - was[0] - 60 / zoom) < 8, `and nothing of it is caught (${lines} lines, at ${left})`);
+
+  await p.keyboard.press("c");
+  await held([100, 50], [500, 350], "Control");
+  const frame = () => p.locator(".crop-frame").boundingBox();
+  const drawn = await frame();
+  const ratio = p.locator('select[aria-label="Crop ratio"]');
+  for (const r of ["1:1", "9:16", "16:9"]) {
+    await ratio.selectOption(r);
+    await p.waitForTimeout(80);
+  }
+  const wide = await frame();
+  assert(
+    Math.abs(wide.width - drawn.width) < 2 && Math.abs(wide.height - (drawn.width * 9) / 16) < 2,
+    `16:9 is as wide as the frame drawn, whatever was tried before it (${drawn.width} to ${wide.width} by ${wide.height})`,
+  );
+  await ratio.selectOption("Free");
+  await p.waitForTimeout(80);
+  const free = await frame();
+  assert(Math.abs(free.height - drawn.height) < 1, `and Free is the frame as drawn (${free.height}, ${drawn.height})`);
+  await p.keyboard.press("Escape");
+
+  await p.locator('input[aria-label="Zoom"]').fill("100");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(150);
+  await p.keyboard.press("v");
+  await p.waitForTimeout(80);
+  assert(
+    (await p.locator('button[aria-label^="Move"][aria-pressed="true"]').count()) === 1 &&
+      (await p.locator('input[aria-label="Zoom"]').inputValue()) === "100",
+    "after a zoom is typed, a tool's letter picks the tool",
+  );
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

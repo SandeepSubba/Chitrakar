@@ -211,6 +211,19 @@ pub struct PrintMarks {
     pub crop_marks: bool,
 }
 
+/// The box `t` carries `b` into.
+fn carried(t: Transform, b: [f32; 4]) -> [f32; 4] {
+    let c = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+        .map(|[x, y]| [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]);
+    let of = |k: usize, f: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(f).unwrap_or(0.0);
+    [
+        of(0, f32::min),
+        of(1, f32::min),
+        of(0, f32::max),
+        of(1, f32::max),
+    ]
+}
+
 impl PrintMarks {
     /// The bleed as it is used: nothing below nothing, and nothing for
     /// what is not a number.
@@ -1204,18 +1217,6 @@ impl Page {
     /// there is nothing; a file saying an extreme number asked for more than
     /// there is memory for.
     fn read_round(&self, doc: &Document, on: [f32; 4]) -> [f32; 4] {
-        fn carried(t: Transform, b: [f32; 4]) -> [f32; 4] {
-            let c = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
-                .map(|[x, y]| [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]);
-            let of =
-                |k: usize, f: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(f).unwrap_or(0.0);
-            [
-                of(0, f32::min),
-                of(1, f32::min),
-                of(0, f32::max),
-                of(1, f32::max),
-            ]
-        }
         let near = ((chitrakar_render::effects_reach(doc) * 2.0
             + chitrakar_render::softening_reach(doc))
             * self.view.max_scale())
@@ -1265,6 +1266,20 @@ impl Page {
         let (left, top) = (room(x0 - read[0]), room(y0 - read[1]));
         let (sw, sh) = (w + left + room(read[2] - x1), h + top + room(read[3] - y1));
         let mut surface = chitrakar_render::Surface::new(sw, sh);
+        // Where the picture ends, for a filter that repeats its edge.
+        let [px0, py0, px1, py1] = carried(
+            self.view,
+            [0.0, 0.0, alone.meta.width as f32, alone.meta.height as f32],
+        );
+        let on = |v: f32, from: f32, lead: u32, most: u32| {
+            (((v - from) * over + lead as f32).round().max(0.0) as u32).min(most)
+        };
+        surface.page = Some(chitrakar_render::ClipRect {
+            x0: on(px0.min(0.0), x0, left, sw),
+            y0: on(py0.min(0.0), y0, top, sh),
+            x1: on(px1.max(self.size[0]), x0, left, sw),
+            y1: on(py1.max(self.size[1]), y0, top, sh),
+        });
         chitrakar_render::render_past_the_page_at(
             &alone,
             &mut surface,
@@ -1442,6 +1457,38 @@ impl Page {
         Ok(alone)
     }
 
+    /// On which sides of the trim — left, top, right, bottom — something
+    /// the page draws runs past it, whatever its shadows reach.
+    fn runs_past(&self, doc: &Document) -> [bool; 4] {
+        let mut past = [false; 4];
+        let mut todo = vec![doc.root()];
+        while let Some(id) = todo.pop() {
+            let Ok(node) = doc.node(id) else { continue };
+            if !node.visible {
+                continue;
+            }
+            match node.kind {
+                NodeKind::Group | NodeKind::Artboard { .. } => {
+                    todo.extend(doc.children_of(id).unwrap_or(&[]));
+                }
+                NodeKind::Adjustment(_) | NodeKind::Filter(_) => {}
+                _ => {
+                    let Ok(chitrakar_render::Bounds::Rect(x0, y0, x1, y1)) =
+                        chitrakar_render::node_visual_bounds(doc, id)
+                    else {
+                        continue;
+                    };
+                    let [x0, y0, x1, y1] = carried(self.view, [x0, y0, x1, y1]);
+                    past[0] |= x0 < -0.5;
+                    past[1] |= y0 < -0.5;
+                    past[2] |= x1 > self.size[0] + 0.5;
+                    past[3] |= y1 > self.size[1] + 0.5;
+                }
+            }
+        }
+        past
+    }
+
     /// The page's view undone, for what is placed in the page's own pixels.
     fn page_back(&self) -> String {
         match chitrakar_render::invert(self.view) {
@@ -1585,6 +1632,28 @@ impl Page {
             x1: full_w as u32,
             y1: full_h as u32,
         };
+        // The page, and the bleed, is where the picture ends for a filter:
+        // the room round it was blurred in, and a photograph under a blur
+        // came out with white edges once anything on the page had a shadow.
+        // The bleed only on a side the artwork runs into it: a photograph
+        // that ends at the trim ends there.
+        // (Its last pixels only where it covers them whole.)
+        let past = self.runs_past(&alone);
+        let near = |past: bool| if past { 0.0 } else { (bleed * over).ceil() };
+        let far = |past: bool, all: usize, size: f32| {
+            if past {
+                all as f32
+            } else {
+                ((bleed + size) * over + 1e-3).floor()
+            }
+        };
+        let at = |v: f32| (room as f32 + v) as u32;
+        surface.page = (room > 0 || bleed > 0.0).then_some(chitrakar_render::ClipRect {
+            x0: at(near(past[0])),
+            y0: at(near(past[1])),
+            x1: at(far(past[2], w, self.size[0])),
+            y1: at(far(past[3], h, self.size[1])),
+        });
         let mut draw =
             || chitrakar_render::render_past_the_page_at(&alone, &mut surface, whole, view);
         if room > 0 {
@@ -9047,6 +9116,111 @@ mod tests {
             worst.1,
             worst.2
         );
+    }
+
+    /// A page filled to its edges and blurred is solid to them: the room a
+    /// shadow is worked out over, and the bleed past artwork that ends at
+    /// the trim, are not the picture's to be blurred in. Artwork that runs
+    /// into the bleed is blurred there too.
+    #[test]
+    fn a_blur_over_the_page_ends_at_its_edge() {
+        let ink = |r: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.5,
+            b: 0.2,
+            a: 1.0,
+        };
+        let rect = |name: &str, w: f32, h: f32, r: f32| {
+            let mut n = chitrakar_doc::Node::vector(
+                name,
+                VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                *fill = Some(ink(r));
+            }
+            n
+        };
+        for (bleed, runs) in [(0.0, false), (3.0, false), (3.0, true)] {
+            let mut doc = Document::new(90, 60, chitrakar_color::ColorMode::Rgb);
+            let root = doc.root();
+            let mut photo = if runs {
+                rect("photo", 200.0, 200.0, 0.1)
+            } else {
+                rect("photo", 90.0, 60.0, 0.1)
+            };
+            if runs {
+                photo.transform = Transform::translation(-50.0, -50.0);
+            }
+            let mut badge = rect("badge", 20.0, 10.0, 0.9);
+            badge.transform = Transform::translation(30.0, 20.0);
+            badge.effects = vec![chitrakar_doc::Effect::DropShadow {
+                dx: 2.0,
+                dy: 2.0,
+                blur: 3.0,
+                color: ink(0.0),
+                opacity: 0.8,
+                spread: 0.0,
+            }];
+            let blur = chitrakar_doc::Node::filter(
+                "b",
+                chitrakar_doc::Filter::GaussianBlur { sigma: 4.0 },
+            );
+            for (index, node) in [photo, blur, badge].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            let marks = PrintMarks {
+                bleed,
+                ..PrintMarks::default()
+            };
+            let pdf = export_pdf_document_marked(&doc, marks).unwrap();
+            // The first soft mask is the blurred picture's, if it has one.
+            let at = |what: &[u8], from: usize| {
+                pdf[from..]
+                    .windows(what.len())
+                    .position(|w| w == what)
+                    .map(|p| p + from)
+            };
+            let Some(image) = at(b"/DeviceGray", 0) else {
+                continue;
+            };
+            let start = at(b"stream\n", image).unwrap() + 7;
+            let head = String::from_utf8_lossy(&pdf[image.saturating_sub(120)..start]).to_string();
+            let side = |name: &str| -> usize {
+                let v = &head[head.rfind(name).unwrap() + name.len()..];
+                v.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let (w, h) = (side("/Width"), side("/Height"));
+            // The badge's shadow, where the picture under it has none.
+            if (w as f32) < h as f32 * 1.35 {
+                continue;
+            }
+            let mut alpha = Vec::new();
+            ZlibDecoder::new(&pdf[start..])
+                .read_to_end(&mut alpha)
+                .unwrap();
+            let least = alpha[(h / 2) * w + 8..(h / 2) * w + w - 8]
+                .iter()
+                .min()
+                .unwrap();
+            assert!(
+                *least >= 250,
+                "bleed {bleed}, runs past {runs}: as little as {least} across {w} by {h}"
+            );
+        }
     }
 
     /// Every content stream in a PDF, inflated and joined: a form's

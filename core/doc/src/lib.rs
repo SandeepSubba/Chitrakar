@@ -484,8 +484,8 @@ pub struct CompLayer {
     /// Absent, it is wherever it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<NodeId>,
-    /// How many layers lay under it in there: where it goes back in among
-    /// those the comp knows. Absent from a comp kept before this was.
+    /// How many layers lay under it in the whole page's stack: where it
+    /// goes back in among those the comp knows. Absent from a comp kept before this was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<u32>,
 }

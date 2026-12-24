@@ -92,6 +92,14 @@ pub struct Surface {
     /// surface is wanted, which is what a surface made for a layer of its
     /// own is given, so nothing inside one is trimmed.
     pub wanted: Option<ClipRect>,
+    /// Where the picture ends on the surface — the page's edge, or that of
+    /// the frame being drawn — when the surface goes on past it: the room a
+    /// feathered mask or a shadow is given to be worked out over. A filter
+    /// repeats the picture's edge past it and leaves the room alone: taken
+    /// for more of the picture, the room's emptiness was blurred in, and a
+    /// photograph's edges faded under a blur in a group with a feathered
+    /// mask in it. `None` where the surface ends with the picture.
+    pub page: Option<ClipRect>,
 }
 
 impl Surface {
@@ -100,6 +108,7 @@ impl Surface {
             width,
             height,
             wanted: None,
+            page: None,
             // Counted as sizes rather than as two `u32`s multiplied: a
             // pair whose product does not fit one is a panic in a debug
             // build and, worse, a small buffer with big dimensions
@@ -2732,7 +2741,10 @@ fn region_at(
     if inside.is_empty() {
         return Ok(());
     }
-    drawn(doc, surface, inside, view, showing)?;
+    surface.page = Some(page);
+    let done = drawn(doc, surface, inside, view, showing);
+    surface.page = None;
+    done?;
     // Turned, the page is not the box it was rounded out to above, and the
     // corners of that box are off the page: its edge is cut per pixel, as
     // a turned frame's is. Only the box was cut, so a clone layer turned
@@ -4574,6 +4586,35 @@ pub fn room_within(width: u32, height: u32, budget: u64) -> u32 {
     m.max(0.0).floor() as u32
 }
 
+/// Where the picture ends (`Surface::page`) on a surface that stands for
+/// `area` of the one it ends on at `page`.
+fn page_within(page: Option<ClipRect>, area: ClipRect) -> Option<ClipRect> {
+    page.map(|p| {
+        let shown = p.intersect(area);
+        if shown.is_empty() {
+            return ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            };
+        }
+        shift_clip(shown, (area.x0, area.y0))
+    })
+}
+
+/// `draw` with the picture ending at `edge` while it lasts.
+fn within_page<R>(
+    dst: &mut Surface,
+    edge: Option<ClipRect>,
+    draw: impl FnOnce(&mut Surface) -> R,
+) -> R {
+    let had = std::mem::replace(&mut dst.page, edge);
+    let out = draw(dst);
+    dst.page = had;
+    out
+}
+
 /// [`draw_effected`] on a page widened by `m` pixels all round, so a layer
 /// running past the page is on the surface its effects are grown from as
 /// far as they reach (see there). The page's pixels under the region are
@@ -4608,6 +4649,7 @@ fn draw_with_room(
         wide.pixels[to..to + dw].copy_from_slice(&dst.pixels[from..from + dw]);
     }
     wide.wanted = dst.wanted.map(shift);
+    wide.page = Some(shift(dst.page.unwrap_or(dst.full_clip())));
     let out = Transform::translation(m as f32, m as f32).compose(parent);
     // What the layer is held to, over the wider page. The cut the run
     // took was taken on the page, and ends at its edge: a layer held to
@@ -4877,6 +4919,7 @@ fn draw_effected(
         let origin = (layer_clip.x0, layer_clip.y0);
         let window = Transform::translation(-(origin.0 as f32), -(origin.1 as f32));
         let mut layer = Surface::new(layer_clip.x1 - origin.0, layer_clip.y1 - origin.1);
+        layer.page = page_within(dst.page, layer_clip);
         // What is wanted of it is what is wanted of the page, as far
         // past that as its effects and softening reach — they read the
         // silhouette — in the layer's own coordinates; so a filter inside
@@ -5365,6 +5408,7 @@ fn render_child(
                     y1: draw_clip.y1 - oy,
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
+                sub.page = page_within(dst.page, draw_clip);
                 if stand_ins.is_empty() {
                     render_layer(doc, *of, &mut sub, inner, window.compose(space), bare)?;
                 } else {
@@ -5405,6 +5449,8 @@ fn render_child(
                     x1: (fx1.round().max(0.0) as u32).min(dst.width),
                     y1: (fy1.round().max(0.0) as u32).min(dst.height),
                 };
+                // The frame's edge is where the picture ends for what is in it.
+                let edge = Some(board.intersect(dst.page.unwrap_or(board)));
                 let ground = background.as_ref().map(|c| resolve_color(doc, c));
                 let upright = t.b.abs() < 1e-6 && t.c.abs() < 1e-6;
                 let plain =
@@ -5423,7 +5469,9 @@ fn render_child(
                         fill_region(dst, inside, color, blend);
                     }
                     return held_inside(dst, inside, doc, child, parent, |dst| {
-                        render_group(doc, child, dst, inside, t, bare)
+                        within_page(dst, edge, |dst| {
+                            render_group(doc, child, dst, inside, t, bare)
+                        })
                     });
                 }
                 // Upright and faded or masked, but brought down by Normal,
@@ -5493,6 +5541,7 @@ fn render_child(
                             y1: area.y1 - area.y0,
                         };
                         let mut sub = Surface::new(inner.x1, inner.y1);
+                        sub.page = page_within(edge, area);
                         let window = Transform::translation(-(area.x0 as f32), -(area.y0 as f32));
                         if let Some(color) = ground {
                             let under = shift_clip(area.intersect(board), (area.x0, area.y0));
@@ -5511,7 +5560,9 @@ fn render_child(
                         fill_region(dst, inside, color, BlendMode::Normal);
                     }
                     held_inside(dst, inside, doc, child, parent, |dst| {
-                        render_group(doc, child, dst, inside, t, bare)
+                        within_page(dst, edge, |dst| {
+                            render_group(doc, child, dst, inside, t, bare)
+                        })
                     })?;
                     for y in inside.y0..inside.y1 {
                         for x in inside.x0..inside.x1 {
@@ -5569,6 +5620,16 @@ fn render_child(
                     y1: sub_clip.y1 - oy,
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
+                sub.page = page_within(
+                    if upright {
+                        edge
+                    } else {
+                        frame
+                            .to_clip(dst.width, dst.height)
+                            .map(|b| b.intersect(dst.page.unwrap_or(b)))
+                    },
+                    sub_clip,
+                );
                 let shifted = window.compose(t);
                 if let Some(color) = ground {
                     // Over the whole window, not just the frame: the cut
@@ -5720,6 +5781,7 @@ fn render_child(
                     y1: draw_clip.y1 - oy,
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
+                sub.page = page_within(dst.page, draw_clip);
                 // What is wanted of it is what is wanted of the page, in
                 // the window's coordinates, so a filter inside the group
                 // is worked out for the window too; the softening that
@@ -6021,6 +6083,12 @@ fn render_child(
                     Some(wanted) => wanted.grown(reach, dst.width, dst.height).intersect(clip),
                     None => clip,
                 };
+                // To the picture's edge, and not over the room past it.
+                let edge = dst.page.unwrap_or(clip);
+                let (clip, write) = (clip.intersect(edge), write.intersect(edge));
+                if clip.is_empty() {
+                    return Ok(());
+                }
                 let area = filter_area(doc, child, parent);
                 apply_filter(
                     doc,
@@ -6507,6 +6575,29 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> f32 {
             .map(|k| share_within(doc, *k, depth + 1))
             .reduce(f32::min)
             .unwrap_or(HAIRLINE_SHARP),
+        // A border less than half as covered as what it goes round is not
+        // where the outline begins, which hugs what is inside it; and the
+        // sharp tips of one, a pixel wide, are no lines: counted, a star with
+        // a see-through border wore a ball of its outline on every point.
+        NodeKind::Vector {
+            fill,
+            gradient,
+            stroke: Some(s),
+            ..
+        } if s.width > 0.0
+            && s.color.alpha()
+                < 0.5
+                    * match gradient {
+                        Some(g) => g
+                            .stops()
+                            .iter()
+                            .map(|s| s.color.alpha())
+                            .fold(0.0, f32::max),
+                        None => fill.as_ref().map_or(0.0, |c| c.alpha()),
+                    } =>
+        {
+            HAIRLINE_NONE
+        }
         _ => HAIRLINE_SHARP,
     };
     own.max(inside)
@@ -15766,6 +15857,12 @@ pub fn artboard_pixels_with(
     };
     let mut surface = Surface::new(w + 2 * past, h + 2 * past);
     let clip = surface.full_clip();
+    surface.page = (past > 0).then_some(ClipRect {
+        x0: past,
+        y0: past,
+        x1: past + w,
+        y1: past + h,
+    });
     // `render_layer` composes the node's own transform onto what it is
     // given, so undo that transform first: what is left is the frame in
     // its own space, blown up to the surface.
@@ -15784,6 +15881,7 @@ pub fn artboard_pixels_with(
         surface.width = w;
         surface.height = h;
         surface.wanted = None;
+        surface.page = None;
     }
     Ok(Some(surface))
 }
@@ -31017,6 +31115,66 @@ mod tests {
     /// angle: near the axes the line drifts from row to row, a little
     /// higher beside each pixel the way it runs, and a rule that took any
     /// rise there for a slope broke the band into pieces.
+    /// A star whose border is see-through wears its outline round the solid
+    /// of it, and none on the border's sharp tips, which are no lines.
+    #[test]
+    fn a_see_through_border_wears_no_outline_on_its_tips() {
+        let mut doc = Document::new(200, 200, ColorMode::Rgb);
+        let ink = |r: f32, a: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b: 0.0,
+            a,
+        };
+        let mut star = Node::vector(
+            "star",
+            VectorShape::Polygon {
+                rx: 60.0,
+                ry: 60.0,
+                points: 5,
+                inner: 0.5,
+                corner: 0.0,
+            },
+        );
+        star.transform = Transform::translation(40.0, 40.0);
+        if let NodeKind::Vector { fill, stroke, .. } = &mut star.kind {
+            *fill = Some(ink(0.0, 1.0));
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: ink(0.5, 0.4),
+                width: 10.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: Default::default(),
+                join: Default::default(),
+                align: None,
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+            });
+        }
+        star.effects = vec![Effect::Outline {
+            width: 3.0,
+            color: ink(1.0, 1.0),
+            opacity: 1.0,
+        }];
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(star),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        // Over the fill's top point, at (100, 40), past the outline's reach.
+        for y in 0..34 {
+            for x in 80..120 {
+                let p = page.get(x, y);
+                assert!(p.a < 0.5, "outlined at {x},{y}: {}", p.a);
+            }
+        }
+        assert!(page.get(100, 38).a > 0.9, "and it is round the fill");
+    }
+
     #[test]
     fn an_outline_round_a_hairline_is_unbroken_at_shallow_angles() {
         for deg in [5.0f32, 10.0, 15.0, 75.0, 80.0, 85.0] {

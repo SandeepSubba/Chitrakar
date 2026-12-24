@@ -64,6 +64,23 @@ export function brushPath(pts: Point[], widths: number[], tol: number, near: num
     kept = next;
     hs = handles(kept);
   }
+  // And none that is not needed: added while others were being, an anchor
+  // the curve would pass as near without only makes the stroke harder to
+  // edit. A corner stays, and what a width needs.
+  for (let pass = 0; pass < 8; pass++) {
+    const had = kept.length;
+    for (let k = 1; k + 1 < kept.length; k++) {
+      const [lo, mid, hi] = [kept[k - 1], kept[k], kept[k + 1]];
+      const way = directions(pts, mid, near, turns);
+      if (way.into !== way.out && way.into[0] * way.out[0] + way.into[1] * way.out[1] < 0.999) continue;
+      if (keptAnchors([lo, hi], widths).length > 2) continue;
+      const [a, b] = handles([lo, hi]);
+      if (strays(pts, lo, hi, a, b, tol * 0.6)) continue;
+      kept = [...kept.slice(0, k), ...kept.slice(k + 1)];
+    }
+    if (kept.length === had) break;
+  }
+  hs = handles(kept);
   return { points: kept.map((i) => pts[i]), handles: hs, widths: kept.map((i) => widths[i] ?? 1) };
 }
 

@@ -235,6 +235,8 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-third: photographs keeping their edges under a blur
+     in a group and in a PDF, clicks that slip a pixel, and comps in order.
      The hundred-and-thirty-second: a page turned with its vignette, a merge as
      large as what it holds, large files opened one after another, and windows
      that wear the app's own buttons.
@@ -13640,6 +13642,40 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-third audit (December 2026).** Its check of
+  round 132: a comp keeps where each layer lies in the whole page's stack, so
+  a group undone since, or two layers that changed places between frames, go
+  back in order, a layer taken off its frame goes back into it, and one whose
+  frame is deleted is put where it stood on the page (`CompLayer::rank`,
+  `comp_layer_moved`); the crop takes each ratio from the frame as drawn, and
+  a page's own odd ratio crops to the frame shown (`cropRefit`, `applyCrop`);
+  the vector Brush lets go of anchors the curve passes near without. Limits:
+  a shape a few pixels across drawn fast has rounded corners; Ripple and
+  Halftone begin their pattern at the page's corner, so a turned page changes
+  it; an SVG whose whole style sheet is an entity of its document type is
+  refused where it names a filter it has lost.
+  Its editing pass, adjustments and filters on photographs: a filter ends at
+  the page's edge, or its frame's, and not at the room a feathered mask or a
+  shadow is given past it (`Surface::page`), so a blurred background in a
+  group, in a PDF and after a merge keeps its edges; a filter zoomed in on is
+  worked out for what the window shows, a radial blur at 300% in one second
+  where it took twenty (`draw_far`). Limits: Auto levels on a layer that
+  wears a mask reads the whole page once the selection is let go of; a merge
+  under clips and masks at the page's edge is still some levels off.
+  Its files pass, one document through every format, against MuPDF, poppler,
+  Chromium and psd-tools: the photograph's faded edges above, found from this
+  side too, in the PDF with bleed (`runs_past`) and in the layered PSD
+  (`with_room`); a see-through border's sharp tips wear no ball of outline
+  (`hairline_share`); the CMYK TIFF is packed as the RGB one is. Limits: a
+  blur over the whole page fades at its edge in an SVG; layers held to a
+  bottom layer that is itself flagged clipped, which only a file can say, are
+  drawn whole in an SVG; a frame's bevel goes out with its bleed.
+  Its interface pass, the canvas, guides and snapping: a click that slips two
+  pixels moves and resizes nothing (`handleWobble`); a grid too fine to be
+  drawn catches nothing (`gridShows`); a frame drawn to a line at 200% ends on
+  it; Enter in the zoom box hands the keys back to the tools; Alt held in a
+  drag shows no distances. Limit: a picture moved at Fit lands on part of a
+  pixel, and is softened by it in the export.
   **A hundred-and-thirty-second audit (December 2026).** Its check of
   round 131: the vector Brush makes a corner only where the turn is a corner
   at both distances it is measured at, so a tight curve keeps its handles
