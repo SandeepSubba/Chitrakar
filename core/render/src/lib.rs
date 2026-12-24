@@ -5620,8 +5620,10 @@ fn render_child(
                     y1: sub_clip.y1 - oy,
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
+                // (Turned a quarter, its edges are whole pixels as well.)
+                let quarter = t.a.abs() < 1e-4 * max_scale(t) && t.d.abs() < 1e-4 * max_scale(t);
                 sub.page = page_within(
-                    if upright {
+                    if upright || quarter {
                         edge
                     } else {
                         frame
@@ -6527,7 +6529,7 @@ pub fn outline_edge(layer_opacity: f32, fullest: f32) -> f32 {
 /// painted with a soft brush: a soft shape never half covered has crests all
 /// over it, which a thousandth of its cover makes and unmakes.
 pub fn hairline_share(doc: &Document, id: NodeId) -> f32 {
-    share_within(doc, id, 0)
+    share_within(doc, id, 0).unwrap_or(HAIRLINE_SHARP)
 }
 
 /// [`hairline_share`] of a layer that is as sharp as it is drawn, seen
@@ -6536,20 +6538,30 @@ const HAIRLINE_SHARP: f32 = 2.0 * OUTLINE_FAINT;
 const HAIRLINE_MASKED: f32 = 0.85;
 pub const HAIRLINE_NONE: f32 = 1.0;
 
-fn share_within(doc: &Document, id: NodeId, depth: usize) -> f32 {
+///
+/// `None` for what has no line that thin in it — a plain rectangle, large
+/// type — which has no say in what a group of it and others is.
+fn share_within(doc: &Document, id: NodeId, depth: usize) -> Option<f32> {
     let Ok(node) = doc.node(id) else {
-        return HAIRLINE_SHARP;
+        return None;
     };
     if depth > chitrakar_doc::MAX_DEPTH {
-        return HAIRLINE_SHARP;
+        return None;
     }
     use chitrakar_doc::MaskKind;
     let soft = |strokes: &[chitrakar_doc::PaintStroke]| {
         strokes.iter().any(|s| s.softness > 0.0 && !s.erase)
     };
     if Effect::blur_of(&node.effects) > 0.0 {
-        return HAIRLINE_NONE;
+        return Some(HAIRLINE_NONE);
     }
+    // How thin a plain shape is; a path may be any thickness anywhere.
+    let thinnest = |shape: &VectorShape| match shape {
+        VectorShape::Rect { width, height, .. } => width.min(*height),
+        VectorShape::Ellipse { rx, ry } | VectorShape::Polygon { rx, ry, .. } => 2.0 * rx.min(*ry),
+        VectorShape::Path { .. } => 0.0,
+    };
+    const THICK: f32 = 3.0;
     let masked = node.mask.as_ref().is_some_and(|m| {
         m.feather > 0.0
             || match &m.kind {
@@ -6564,7 +6576,9 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> f32 {
         HAIRLINE_SHARP
     };
     let inside = match &node.kind {
-        NodeKind::Paint { strokes } | NodeKind::Clone { strokes } if soft(strokes) => HAIRLINE_NONE,
+        NodeKind::Paint { strokes } | NodeKind::Clone { strokes } if soft(strokes) => {
+            Some(HAIRLINE_NONE)
+        }
         NodeKind::Instance { of, .. } => share_within(doc, *of, depth + 1),
         // A group is as sharp as the sharpest thing in it.
         NodeKind::Group => doc
@@ -6572,19 +6586,20 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> f32 {
             .unwrap_or(&[])
             .iter()
             .filter(|k| doc.node(**k).is_ok_and(|n| n.visible))
-            .map(|k| share_within(doc, *k, depth + 1))
-            .reduce(f32::min)
-            .unwrap_or(HAIRLINE_SHARP),
+            .filter_map(|k| share_within(doc, *k, depth + 1))
+            .reduce(f32::min),
         // A border less than half as covered as what it goes round is not
         // where the outline begins, which hugs what is inside it; and the
         // sharp tips of one, a pixel wide, are no lines: counted, a star with
         // a see-through border wore a ball of its outline on every point.
         NodeKind::Vector {
+            shape,
             fill,
             gradient,
             stroke: Some(s),
-            ..
         } if s.width > 0.0
+            // (Not of a rule thinner than a pixel, which is all line.)
+            && !matches!(shape, VectorShape::Rect { .. } if thinnest(shape) < THICK)
             && s.color.alpha()
                 < 0.5
                     * match gradient {
@@ -6596,11 +6611,29 @@ fn share_within(doc: &Document, id: NodeId, depth: usize) -> f32 {
                         None => fill.as_ref().map_or(0.0, |c| c.alpha()),
                     } =>
         {
-            HAIRLINE_NONE
+            Some(HAIRLINE_NONE)
         }
-        _ => HAIRLINE_SHARP,
+        NodeKind::Vector { shape, stroke, .. }
+            if thinnest(shape) >= THICK
+                && stroke
+                    .as_ref()
+                    .is_none_or(|s| s.width <= 0.0 || s.width >= THICK) =>
+        {
+            None
+        }
+        // (A letter's thin strokes are about a fortieth of its size.)
+        NodeKind::Text(text)
+            if text.size >= 60.0 && text.runs.iter().all(|r| r.size.is_none_or(|s| s >= 60.0)) =>
+        {
+            None
+        }
+        NodeKind::Raster(_) | NodeKind::Adjustment(_) | NodeKind::Filter(_) => None,
+        _ => Some(HAIRLINE_SHARP),
     };
-    own.max(inside)
+    match (masked, inside) {
+        (true, inside) => Some(own.max(inside.unwrap_or(HAIRLINE_SHARP))),
+        (false, inside) => inside,
+    }
 }
 
 /// The most any pixel of a picture covers. Nearly every picture answers
@@ -7784,8 +7817,13 @@ pub const FLATTEN_STEPS: usize = 12;
 /// is the segment's own, from its own points, so the outline, its widths
 /// and an SVG brought in all divide it alike.
 pub fn curve_steps(a: [f32; 2], c1: [f32; 2], c2: [f32; 2], b: [f32; 2]) -> usize {
+    curve_steps_at(a, c1, c2, b, 1.0)
+}
+
+/// [`curve_steps`] for a curve seen `scale` times its own size.
+fn curve_steps_at(a: [f32; 2], c1: [f32; 2], c2: [f32; 2], b: [f32; 2], scale: f32) -> usize {
     let d = |p: [f32; 2], q: [f32; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
-    let length = d(a, c1) + d(c1, c2) + d(c2, b);
+    let length = (d(a, c1) + d(c1, c2) + d(c2, b)) * scale.max(1.0);
     if !length.is_finite() {
         return FLATTEN_STEPS;
     }
@@ -7809,7 +7847,16 @@ fn spline_controls(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2]) -> ([
 /// it had taken half of one. `bezier` reads the handles; otherwise the
 /// curve is the smooth spline through the anchors. The outline and the
 /// widths along it both count with this, so a width sits at its point.
-fn path_steps(points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool, bezier: bool) -> Vec<usize> {
+///
+/// `scale` is how many times its own size the path is seen at, for an
+/// outline to be worked on: one drawn at its own size is one.
+fn path_steps(
+    points: &[[f32; 2]],
+    handles: &[[f32; 4]],
+    closed: bool,
+    bezier: bool,
+    scale: f32,
+) -> Vec<usize> {
     let n = points.len();
     if n < 2 {
         return Vec::new();
@@ -7827,17 +7874,18 @@ fn path_steps(points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool, bezier: b
             let j = (i + 1) % n;
             if bezier {
                 let (a, b) = (points[i], points[j]);
-                curve_steps(
+                curve_steps_at(
                     a,
                     [a[0] + handles[i][2], a[1] + handles[i][3]],
                     [b[0] + handles[j][0], b[1] + handles[j][1]],
                     b,
+                    scale,
                 )
             } else {
                 let k = i as isize;
                 let (p0, p1, p2, p3) = (get(k - 1), get(k), get(k + 1), get(k + 2));
                 let (c1, c2) = spline_controls(p0, p1, p2, p3);
-                curve_steps(p1, c1, c2, p2)
+                curve_steps_at(p1, c1, c2, p2, scale)
             }
         })
         .collect();
@@ -7895,6 +7943,11 @@ pub fn smooth_handles(points: &[[f32; 2]], closed: bool) -> Vec<[f32; 4]> {
 /// Everything else (and paths already polyline) borrows unchanged. Call once
 /// per operation, not per pixel.
 fn flatten_shape(shape: &VectorShape) -> std::borrow::Cow<'_, VectorShape> {
+    flatten_shape_at(shape, 1.0)
+}
+
+/// [`flatten_shape`] for a shape seen `scale` times its own size.
+fn flatten_shape_at(shape: &VectorShape, scale: f32) -> std::borrow::Cow<'_, VectorShape> {
     use std::borrow::Cow;
     // A polygon flattens to the path through its corners — and, when
     // its corners are rounded, through the arcs that round them, which
@@ -7903,7 +7956,7 @@ fn flatten_shape(shape: &VectorShape) -> std::borrow::Cow<'_, VectorShape> {
     // short of the arcs that bulge past them, and a layer drawn on a
     // surface of its own lost the sliver past it (seed 656).
     if let Some(path) = shape.as_path() {
-        return Cow::Owned(flatten_shape(&path).into_owned());
+        return Cow::Owned(flatten_shape_at(&path, scale).into_owned());
     }
     let VectorShape::Path {
         points,
@@ -7918,7 +7971,7 @@ fn flatten_shape(shape: &VectorShape) -> std::borrow::Cow<'_, VectorShape> {
     let n = points.len();
     let curved = handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
     if curved && n >= 2 {
-        let all = path_steps(points, handles, *closed, true);
+        let all = path_steps(points, handles, *closed, true, scale);
         let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
         for (i, &steps) in all.iter().enumerate() {
             let j = (i + 1) % n;
@@ -7960,7 +8013,7 @@ fn flatten_shape(shape: &VectorShape) -> std::borrow::Cow<'_, VectorShape> {
             points[i.clamp(0, n as isize - 1) as usize]
         }
     };
-    let all = path_steps(points, &[], *closed, false);
+    let all = path_steps(points, &[], *closed, false, scale);
     let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
     for (i, &steps) in all.iter().enumerate() {
         let (p0, p1, p2) = (get(i as isize - 1), get(i as isize), get(i as isize + 1));
@@ -8454,7 +8507,10 @@ pub fn shape_rings_at(shape: &VectorShape, scale: f32) -> Vec<Vec<[f32; 2]>> {
             vec![ring]
         }
         VectorShape::Path { .. } => {
-            let flat = flatten_shape(shape);
+            // In steps for the size it is seen at, as the circle is: a drop
+            // drawn small and enlarged was walked in steps half a pixel off
+            // its curve, and a combine said them all as straight sides.
+            let flat = flatten_shape_at(shape, scale);
             let VectorShape::Path {
                 points, subpaths, ..
             } = flat.as_ref()
@@ -8473,6 +8529,11 @@ pub fn shape_rings_at(shape: &VectorShape, scale: f32) -> Vec<Vec<[f32; 2]>> {
 /// with the points it gives for it: what an outline cut from it is said
 /// again in (`fit::along_known`). None for one all of straight sides.
 pub fn shape_curves_at(shape: &VectorShape, scale: f32) -> Vec<fit::Known> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.min(1e4)
+    } else {
+        1.0
+    };
     if let Some(path) = shape.as_path() {
         return shape_curves_at(&path, scale);
     }
@@ -8536,7 +8597,7 @@ pub fn shape_curves_at(shape: &VectorShape, scale: f32) -> Vec<fit::Known> {
                 made = smooth_handles(points, *closed);
                 &made
             };
-            path_steps(points, handles, *closed, curved)
+            path_steps(points, handles, *closed, curved, scale)
                 .iter()
                 .enumerate()
                 .map(|(i, &steps)| {
@@ -8605,7 +8666,7 @@ fn flatten_widths(shape: &VectorShape, widths: &[f32]) -> Vec<f32> {
     // Each segment in as many steps as its outline is flattened in
     // (`path_steps`), so a width still sits at its point.
     let bezier = handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
-    let all = path_steps(points, handles, *closed, bezier);
+    let all = path_steps(points, handles, *closed, bezier, 1.0);
     let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
     for (i, &steps) in all.iter().enumerate() {
         let j = (i + 1) % n;
@@ -31173,6 +31234,56 @@ mod tests {
             }
         }
         assert!(page.get(100, 38).a > 0.9, "and it is round the fill");
+
+        // Nor in a group with a plain rectangle, the group outlined.
+        let star = doc.children_of(root).unwrap()[0];
+        let worn = std::mem::take(&mut doc.node(star).unwrap().effects.clone());
+        doc.apply(Command::SetEffects {
+            id: star,
+            effects: Vec::new(),
+        })
+        .unwrap();
+        let mut group = Node::group("g");
+        group.effects = worn;
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(group),
+        })
+        .unwrap();
+        let group = doc.children_of(root).unwrap()[0];
+        let mut plain = Node::vector(
+            "plain",
+            VectorShape::Rect {
+                width: 20.0,
+                height: 20.0,
+                radius: 0.0,
+            },
+        );
+        plain.transform = Transform::translation(10.0, 170.0);
+        if let NodeKind::Vector { fill, .. } = &mut plain.kind {
+            *fill = Some(ink(0.2, 1.0));
+        }
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 0,
+            node: Box::new(plain),
+        })
+        .unwrap();
+        doc.apply(Command::MoveNode {
+            id: star,
+            parent: group,
+            index: 1,
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        for y in 0..34 {
+            for x in 80..120 {
+                let p = page.get(x, y);
+                assert!(p.a < 0.5, "in a group, outlined at {x},{y}: {}", p.a);
+            }
+        }
+        assert!(page.get(100, 38).a > 0.9 && page.get(8, 180).a > 0.9);
     }
 
     #[test]

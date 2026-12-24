@@ -235,6 +235,8 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-fourth: a drop that Simplify made vanish, curves
+     kept by a combine of enlarged shapes, and spaces lost from an SVG's words.
      The hundred-and-thirty-third: photographs keeping their edges under a blur
      in a group and in a PDF, clicks that slip a pixel, and comps in order.
      The hundred-and-thirty-second: a page turned with its vignette, a merge as
@@ -13642,6 +13644,39 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-fourth audit (December 2026).** Its check of
+  round 133: a comp takes a layer back from a group since let go of, deleted
+  or gone to another frame, into the nearest of what held it that stands
+  (`comp_parent`, `delete_layers`, `ungroup_node`); a merge in a frame turned
+  askew keeps the page's look, and a frame turned a quarter ends a filter at
+  its own edge; a see-through border wears no balls of outline beside other
+  layers in a group either, and a rule thinner than a pixel with one keeps
+  its outline (`share_within`). Limits: layers restacked inside one frame are
+  not put back in order by a comp; a frame turned askew fades what fills it at
+  its edges under a blur.
+  Its editing pass, paths and the Pen: a drop simplified to one curve is said
+  in two, where it was one anchor and drew nothing (`fit_curves`); a path is
+  walked in steps for the size it is seen at (`shape_rings_at`), so a combine,
+  an offset or a blend of one enlarged keeps its curves; an ellipse's outline
+  is moved evenly all round; an anchor pressed is let go of as another layer
+  is picked, and the panel's Delete selected layer is always the layer's.
+  Limits: dragging an arc's handle beside a straight side bends the side
+  without Alt; a second press on the Pen's last anchor lays another on it.
+  Its files pass, text and fonts: a space a `<tspan>` begins with is kept
+  (`spaces_before_spans`); a face with a rule that points at a list that is not
+  there is refused, where the shaper stopped the engine (`rules_past_reason`);
+  Bold on a bold face added without its regular leaves the face. Limits: a
+  face a browser refuses (no `OS/2` table, an old character map) goes into an
+  SVG as it is and is set there in another; a right-to-left line that ends in
+  a space stands that space over in an SVG; a bitmap emoji face draws nothing;
+  `text-transform` and `white-space` in an SVG's styles are passed over.
+  Its interface pass, the Layers and Properties panels: a field, a name or a
+  colour not yet settled is settled before a slider pressed on its track
+  moves, so each is a step of its own; Star depth is said to a hundredth, and
+  leaves no preview behind; a layer's row in hand is let go of by any command
+  or window; a search in Find layers ends with its document. Limits: with
+  several picked whose first is whole, pressing the opacity's far end does
+  nothing; what is picked after an undo varies.
   **A hundred-and-thirty-third audit (December 2026).** Its check of
   round 132: a comp keeps where each layer lies in the whole page's stack, so
   a group undone since, or two layers that changed places between frames, go

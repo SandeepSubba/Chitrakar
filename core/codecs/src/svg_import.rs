@@ -382,6 +382,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    let spaced;
+    let data = match spaces_before_spans(data) {
+        Some(q) => {
+            spaced = q;
+            &spaced[..]
+        }
+        None => data,
+    };
     let mut opt = usvg::Options::default();
     // A picture the file holds that is stored on its side (a camera's
     // JPEG with Orientation 5 to 8) is handed to the reader upright:
@@ -435,6 +443,10 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
             }
             // Its lost filters taken off, as the file's own are.
             let data = match filters_as_held(&data) {
+                Some(put_right) => std::sync::Arc::new(put_right),
+                None => data,
+            };
+            let data = match spaces_before_spans(&data) {
                 Some(put_right) => std::sync::Arc::new(put_right),
                 None => data,
             };
@@ -1851,6 +1863,68 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
         out.push_str(&text[kept..at.start]);
         out.push_str(&said);
         kept = at.end;
+    }
+    out.push_str(&text[kept..]);
+    Some(out.into_bytes())
+}
+
+/// The file with a space a `<tspan>` begins with said before it, where the
+/// text before ends in none: the reader takes the space off a span whatever
+/// is before it, and `Hello<tspan> World</tspan>` came in as one word.
+/// `None` where there is none such.
+fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    if !text.contains("tspan") {
+        return None;
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    let blank = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let xml = "http://www.w3.org/XML/1998/namespace";
+    let mut at: Vec<usize> = Vec::new();
+    for block in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "text")
+    {
+        // The words before, how deep they stand, and where they end.
+        let mut before: Option<(usize, bool, usize)> = None;
+        for node in block.descendants().filter(|n| n.is_text()) {
+            let said = node.text().unwrap_or("");
+            let within = node.ancestors().take_while(|a| *a != block);
+            if said.is_empty()
+                || within.clone().any(|a| {
+                    a.is_element()
+                        && !matches!(a.tag_name().name(), "tspan" | "textPath" | "a" | "tref")
+                })
+            {
+                continue;
+            }
+            let depth = within.count();
+            let kept = node
+                .ancestors()
+                .find_map(|a| a.attribute((xml, "space")))
+                .is_some_and(|v| v == "preserve");
+            if let Some((above, ends_blank, end)) = before {
+                if depth > above && !ends_blank && !kept && said.starts_with(blank) {
+                    at.push(end);
+                }
+            }
+            before = Some((depth, said.ends_with(blank), node.range().end));
+        }
+    }
+    if at.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + at.len());
+    let mut kept = 0;
+    at.sort_unstable();
+    for end in at {
+        out.push_str(text.get(kept..end)?);
+        out.push(' ');
+        kept = end;
     }
     out.push_str(&text[kept..]);
     Some(out.into_bytes())
@@ -9489,6 +9563,44 @@ mod tests {
                 .as_bytes()
         )
         .is_none());
+    }
+
+    /// A space a span begins with is said before it where the words before
+    /// end in none, for the reader takes it off the span; and nowhere else.
+    #[test]
+    fn a_span_that_begins_with_a_space_keeps_it() {
+        let said = |body: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48">{body}</svg>"##
+            );
+            spaces_before_spans(svg.as_bytes()).map(|b| {
+                let b = String::from_utf8(b).unwrap();
+                b[b.find("48\">").unwrap() + 4..b.rfind("</svg>").unwrap()].to_string()
+            })
+        };
+        assert_eq!(
+            said("<text>Hello<tspan> World</tspan></text>").as_deref(),
+            Some("<text>Hello <tspan> World</tspan></text>")
+        );
+        assert_eq!(
+            said("<text>one<tspan> two<tspan>\nthree</tspan></tspan> four</text>").as_deref(),
+            Some("<text>one <tspan> two <tspan>\nthree</tspan></tspan> four</text>")
+        );
+        assert_eq!(
+            said("<text>a&amp;<tspan> b</tspan><title>x<tspan> y</tspan></title></text>")
+                .as_deref(),
+            Some("<text>a&amp; <tspan> b</tspan><title>x<tspan> y</tspan></title></text>")
+        );
+        for as_it_is in [
+            "<text>Hello <tspan> World</tspan></text>",
+            "<text><tspan> World</tspan></text>",
+            "<text>Hello<tspan>World</tspan> x</text>",
+            "<text><tspan>a</tspan><tspan> b</tspan></text>",
+            "<text xml:space=\"preserve\">Hello<tspan> World</tspan></text>",
+            "<g>tspan</g>",
+        ] {
+            assert_eq!(said(as_it_is), None, "{as_it_is}");
+        }
     }
 
     /// Which filters a file holds is asked of the file as it is parsed: an id

@@ -3423,7 +3423,16 @@ impl Session {
             } else {
                 back
             };
-            if let chitrakar_render::Bounds::Rect(px0, py0, px1, py1) =
+            // Only where the page or the frame lies square on the page: one
+            // turned ends for a filter at the upright box round it, which is
+            // none of the picture's edges.
+            let square = |t: Transform| {
+                let most = t.max_scale() * 1e-4;
+                (t.b.abs() <= most && t.c.abs() <= most) || (t.a.abs() <= most && t.d.abs() <= most)
+            };
+            if !(square(space) && square(space.compose(at))) {
+                // (Blurred with what is round it, as it was.)
+            } else if let chitrakar_render::Bounds::Rect(px0, py0, px1, py1) =
                 chitrakar_render::transformed_box(at, [0.0, 0.0, area.0, area.1])
             {
                 let on = |v: f32, from: f32, most: u32| {
@@ -4141,7 +4150,13 @@ impl Session {
         let drawn_as = matches!(
             shape,
             VectorShape::Path { .. } | VectorShape::Polygon { .. }
-        ) && (scale - 1.0).abs() > 1e-3;
+        ) && (scale - 1.0).abs() > 1e-3
+            // Nor is an ellipse moved evenly by adding to both its radii:
+            // one 20 by 200 moved out 40 was 31 away at its shoulders.
+            || matches!(
+                shape,
+                VectorShape::Ellipse { rx, ry } if (rx - ry).abs() > 1e-3 * rx.max(*ry)
+            );
         let uneven = most.is_finite() && least > 1e-6 && (drawn_as || (most - least) > most * 1e-4);
         let rings = if uneven {
             let det = seen.a * seen.d - seen.b * seen.c;
@@ -6589,9 +6604,27 @@ impl Session {
             }
             None
         };
+        // The one it is leaving, by where the comp keeps what it is in: out
+        // of a group that has gone to another frame, onto that frame, it had
+        // changed no frame by where the group is now, and was left there as
+        // the comp took the group back.
+        let kept_in = || {
+            let mut at = Some(from);
+            for _ in 0..chitrakar_doc::MAX_DEPTH {
+                let n = at?;
+                if matches!(
+                    self.doc.node(n).map(|n| &n.kind),
+                    Ok(NodeKind::Artboard { .. })
+                ) {
+                    return Some(n);
+                }
+                at = self.comp_parent(comp, n);
+            }
+            None
+        };
         let cut = || -> Option<bool> {
             let into = frame_of(parent);
-            if let Some((f, ..)) = frame_of(from) {
+            if let Some(f) = kept_in() {
                 return Some(into.is_none_or(|(i, ..)| i != f));
             }
             let (frame, width, height) = into?;
@@ -6675,6 +6708,17 @@ impl Session {
             }
         }
         Ok(cmds)
+    }
+
+    /// What a layer is in as `comp` would show it: what the comp puts it
+    /// back into, or what it is in.
+    fn comp_parent(&self, comp: &chitrakar_doc::LayerComp, id: NodeId) -> Option<NodeId> {
+        comp.layers
+            .iter()
+            .find(|k| k.id == id)
+            .and_then(|k| k.home)
+            .filter(|h| self.goes_home(id, *h))
+            .or_else(|| self.doc.parent_of(id))
     }
 
     /// The space a layer inside `of` is written in, as `comp` would show
@@ -6948,11 +6992,22 @@ impl Session {
             if lost.contains(&kept.id) {
                 return;
             }
+            // Into what that was in, and so on up, where that stands: a
+            // group deleted out of a frame took the layer's way back into
+            // the frame with it.
+            let mut stands = self.comp_parent(comp, home);
+            for _ in 0..chitrakar_doc::MAX_DEPTH {
+                match stands {
+                    Some(n) if lost.contains(&n) => stands = self.comp_parent(comp, n),
+                    _ => break,
+                }
+            }
+            let stands = stands.unwrap_or(parent);
             let was = self.comp_space(comp, home);
-            if let Some(back) = chitrakar_render::invert(self.comp_space(comp, parent)) {
+            if let Some(back) = chitrakar_render::invert(self.comp_space(comp, stands)) {
                 kept.transform = back.compose(was).compose(kept.transform);
             }
-            kept.home = None;
+            kept.home = (stands != parent).then_some(stands);
         }));
         let label = match ids.as_slice() {
             [one] => format!("Delete {}", self.doc.node(*one)?.name),
@@ -15295,7 +15350,10 @@ impl Session {
                 Some(group) => {
                     // Kept with the group in a frame it has since left, its
                     // layers go back there on their own now.
-                    if kept.home.is_none() || kept.home == Some(parent) {
+                    // (Where the group never left, one that has left it goes
+                    // back into what it was in: let go of, its place in there
+                    // was read as one on the page.)
+                    if (kept.home.is_none() || kept.home == Some(parent)) && group.home.is_some() {
                         kept.home = group.home;
                     }
                     kept.transform = group.transform.compose(kept.transform);
@@ -34467,10 +34525,32 @@ mod tests {
     /// group with a shadow in it and in a frame it fills as well.
     #[test]
     fn a_merged_or_grouped_blur_keeps_the_pages_edge() {
-        for (framed, shadowed) in [(false, false), (false, true), (true, false)] {
+        for (framed, shadowed, turned) in [
+            (false, false, 0.0f32),
+            (false, true, 0.0),
+            (true, false, 0.0),
+            (true, false, 90.0),
+            (true, false, 15.0),
+        ] {
             let mut s = Session::new(80, 60, ColorMode::Rgb);
             let parent = if framed {
-                s.add_artboard("f", 10.0, 5.0, 60.0, 50.0, None).unwrap()
+                let frame = s.add_artboard("f", 10.0, 5.0, 60.0, 50.0, None).unwrap();
+                if turned != 0.0 {
+                    let (sin, cos) = turned.to_radians().sin_cos();
+                    s.apply(Command::SetTransform {
+                        id: frame,
+                        transform: Transform {
+                            a: cos,
+                            b: sin,
+                            c: -sin,
+                            d: cos,
+                            e: 62.0,
+                            f: 0.0,
+                        },
+                    })
+                    .unwrap();
+                }
+                frame
             } else {
                 s.document().root()
             };
@@ -34503,7 +34583,12 @@ mod tests {
                     .map(|(a, b)| a.abs_diff(*b))
                     .max()
                     .unwrap();
-                assert!(worst <= 2, "{what}, framed {framed}: {worst} levels off");
+                // (Turned askew, the merged picture is drawn between pixels.)
+                let most = if turned == 15.0 { 40 } else { 2 };
+                assert!(
+                    worst <= most,
+                    "{what}, framed {framed} turned {turned}: {worst} levels off"
+                );
             };
             if shadowed {
                 let group = s.group_nodes(&[photo, blur], "g").unwrap();
@@ -34587,6 +34672,178 @@ mod tests {
         s.delete_layers(&[a]).unwrap();
         s.apply_comp("one").unwrap();
         assert_eq!(s.document().node(a1).unwrap().transform, stood);
+    }
+
+    /// A layer taken out of a group in a frame goes back where the comp had
+    /// it with the group since let go of, deleted, or gone to another frame.
+    #[test]
+    fn a_comp_takes_a_layer_back_from_a_group_since_gone() {
+        for (how, onto_page) in [
+            ("ungrouped", true),
+            ("ungrouped", false),
+            ("deleted", true),
+            ("deleted", false),
+            ("moved", false),
+        ] {
+            let mut s = Session::new(500, 200, ColorMode::Rgb);
+            let root = s.document().root();
+            let b = s.add_artboard("B", 300.0, 0.0, 200.0, 200.0, None).unwrap();
+            let a = s.add_artboard("A", 0.0, 0.0, 200.0, 200.0, None).unwrap();
+            let mut put = |name: &str| {
+                let id = add_rect(&mut s, name, 40.0, 40.0);
+                let at = s.document().children_of(a).unwrap().len();
+                s.reparent(id, a, at).unwrap();
+                id
+            };
+            let [panel, label, cover] = ["panel", "label", "cover"].map(&mut put);
+            let held: &[NodeId] = if how == "deleted" {
+                &[label]
+            } else {
+                &[panel, label]
+            };
+            let group = s.group_nodes(held, "g").unwrap();
+            s.apply(Command::SetTransform {
+                id: group,
+                transform: Transform::translation(50.0, 30.0),
+            })
+            .unwrap();
+            s.keep_comp("kept").unwrap();
+            let page = |s: &Session| chitrakar_render::render(s.document()).unwrap().to_srgb8();
+            let was = page(&s);
+            if how == "moved" {
+                s.reparent(group, b, 0).unwrap();
+            }
+            let into = if onto_page { root } else { b };
+            let top = s.document().children_of(into).unwrap().len();
+            s.reparent(label, into, top).unwrap();
+            match how {
+                "ungrouped" => s.ungroup_node(group).unwrap(),
+                "deleted" => s.delete_layers(&[group]).unwrap(),
+                _ => {}
+            }
+            s.apply_comp("kept").unwrap();
+            assert!(page(&s) == was, "{how}, onto the page {onto_page}");
+            assert!(s.document().children_of(a).unwrap().contains(&cover));
+            assert!(s.comp_showing("kept"));
+        }
+    }
+
+    /// An ellipse's outline is moved as far at its shoulders as at its ends;
+    /// a drop simplified to one curve keeps two anchors and is still there;
+    /// and a drop enlarged and combined keeps its curves.
+    #[test]
+    fn outlines_moved_simplified_and_combined_stay_curves() {
+        let drop = |tip: f32, size: f32| VectorShape::Path {
+            points: vec![
+                [size / 2.0, 0.0],
+                [size, tip],
+                [size / 2.0, tip + size / 2.0],
+                [0.0, tip],
+            ],
+            closed: true,
+            smooth: false,
+            handles: vec![
+                [0.0; 4],
+                [0.0, -size * 0.3, 0.0, size * 0.27],
+                [size * 0.27, 0.0, -size * 0.27, 0.0],
+                [0.0, size * 0.27, 0.0, -size * 0.3],
+            ],
+            subpaths: Vec::new(),
+        };
+        let put = |s: &mut Session, shape: VectorShape, at: Transform| {
+            let mut node = Node::vector("shape", shape);
+            node.transform = at;
+            if let NodeKind::Vector { fill, .. } = &mut node.kind {
+                *fill = Some(chitrakar_color::AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                });
+            }
+            let root = s.document().root();
+            let index = s.document().children_of(root).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            s.document().children_of(root).unwrap()[index]
+        };
+        let mut s = Session::new(500, 500, ColorMode::Rgb);
+        let ellipse = put(
+            &mut s,
+            VectorShape::Ellipse {
+                rx: 10.0,
+                ry: 100.0,
+            },
+            Transform::translation(240.0, 150.0),
+        );
+        let moved = s.offset_path(ellipse, 40.0).unwrap();
+        let node = s.document().node(moved).unwrap().clone();
+        let NodeKind::Vector {
+            shape: VectorShape::Path { points, .. },
+            ..
+        } = &node.kind
+        else {
+            panic!("a path")
+        };
+        for p in points {
+            let (x, y) = (
+                p[0] + node.transform.e - 250.0,
+                p[1] + node.transform.f - 250.0,
+            );
+            let away = (0..3600)
+                .map(|i| (i as f32 / 3600.0 * std::f32::consts::TAU).sin_cos())
+                .map(|(sin, cos)| (x - 10.0 * cos).hypot(y - 100.0 * sin))
+                .fold(f32::MAX, f32::min);
+            assert!((away - 40.0).abs() < 0.8, "{away} away at {x}, {y}");
+        }
+
+        let small = put(&mut s, drop(25.0, 30.0), Transform::translation(20.0, 20.0));
+        let (_, after) = s.simplify_path(small, 2.0).unwrap();
+        assert!(after >= 2, "{after} anchors left");
+        let page = chitrakar_render::render(s.document()).unwrap();
+        assert!(page.get(35, 45).a > 0.9, "and it is still drawn");
+
+        let mut s = Session::new(500, 500, ColorMode::Rgb);
+        let big = put(
+            &mut s,
+            drop(80.0, 100.0),
+            Transform {
+                a: 2.5,
+                d: 2.5,
+                e: 100.0,
+                f: 50.0,
+                ..Default::default()
+            },
+        );
+        let bar = put(
+            &mut s,
+            VectorShape::Rect {
+                width: 400.0,
+                height: 30.0,
+                radius: 0.0,
+            },
+            Transform::translation(40.0, 330.0),
+        );
+        let made = s.boolean_nodes(&[big, bar], "union").unwrap();
+        let NodeKind::Vector {
+            shape: VectorShape::Path {
+                points, handles, ..
+            },
+            ..
+        } = &s.document().node(made).unwrap().kind
+        else {
+            panic!("a path")
+        };
+        assert!(
+            points.len() < 14 && handles.iter().flatten().any(|v| v.abs() > 1.0),
+            "{} anchors, {} with handles",
+            points.len(),
+            handles.len()
+        );
     }
 
     /// A merge makes a picture of what is merged and its own reach, whatever

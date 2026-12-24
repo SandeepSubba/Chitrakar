@@ -93,6 +93,12 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
             fit_stretch(&stretch, &stretch_own, start, end, tolerance, &mut segments);
         }
     }
+    // A drop, all of it one curve from its tip back to its tip, is said in
+    // two: a path of one anchor is no outline, and draws nothing.
+    if let (true, [only]) = (closed, segments.as_slice()) {
+        let (first, second) = halved(*only);
+        segments = vec![first, second];
+    }
     // Each segment's start is an anchor; its handles are the offsets of
     // its two control points from the anchors either side.
     let count = segments.len();
@@ -120,6 +126,15 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
         handles.clear();
     }
     (anchors, handles)
+}
+
+/// The two halves of a cubic, which lie on it exactly.
+fn halved([a, b, c, d]: [P; 4]) -> ([P; 4], [P; 4]) {
+    let mid = |p: P, q: P| [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+    let (ab, bc, cd) = (mid(a, b), mid(b, c), mid(c, d));
+    let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+    let on = mid(abc, bcd);
+    ([a, ab, abc, on], [on, bcd, cd, d])
 }
 
 /// A curve an outline was drawn with, and the points it was flattened to,

@@ -4997,6 +4997,10 @@ export function App() {
       setSelected(null);
       setMultiSel([]);
       setRenaming(null);
+      // Nor what was looked for in the last one's layers: the first shape
+      // drawn had no row, under "No layer matches".
+      setLayerQuery("");
+      setLayerKind("");
       setHasIcc(false);
       setProofing(false);
       setGamutWarn(false);
@@ -11837,6 +11841,20 @@ export function App() {
   endGestureRef.current = endGesture;
   useEffect(() => {
     const down = (e: PointerEvent) => {
+      // And a slider pressed on its track moves before the field that has
+      // the focus hears it is left: a number or words typed there, or a
+      // colour picked, went into the slider's step or cut it in two. What
+      // is pending there is settled first.
+      const on = document.activeElement;
+      if (
+        e.target instanceof HTMLInputElement &&
+        e.target.type === "range" &&
+        on !== e.target &&
+        (on instanceof HTMLInputElement || on instanceof HTMLTextAreaElement || on instanceof HTMLSelectElement) &&
+        !e.target.closest(".modal, .straighten-panel")
+      ) {
+        on.blur();
+      }
       if (effectGesture.current === null) return;
       if ((e.target as Element | null)?.closest?.(".effect")) return;
       endGestureRef.current();
@@ -12121,8 +12139,15 @@ export function App() {
     // before the drag, and the release still dropped the row.
     const onKey = (ev: KeyboardEvent) => {
       if (!drag.active) return;
+      if (["Shift", "Control", "Alt", "Meta"].includes(ev.key)) return;
       const fired = chordsRef.current.byChord[chordFromEvent(ev)];
-      if (ev.key !== "Escape" && fired !== "undo" && fired !== "redo") return;
+      // Any other key lets go of it too, and then does what it does: Group
+      // or Delete changed the list under the row, and the release dropped it
+      // by where the others had been; a window opened, and it went on behind.
+      if (ev.key !== "Escape" && fired !== "undo" && fired !== "redo") {
+        onCancel();
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       onCancel();
@@ -12820,11 +12845,12 @@ export function App() {
    * entry. Only the primary used to, which made Delete with three
    * layers picked take one away and leave the picking in a state that
    * matched nothing on the canvas. */
-  const deleteSelected = (only?: NodeId) => {
+  const deleteSelected = (only?: NodeId, wholeLayer = false) => {
     // With the node tool, an anchor taken hold of is what Delete takes
     // away, as in every drawing program — not the whole shape round it.
+    // (Not one a row was named for, or the panel's own Delete layer.)
     const anchor = pickedAnchorRef.current;
-    if (tool === "Node" && session && anchor && anchor.id === selected) {
+    if (!wholeLayer && only === undefined && tool === "Node" && session && anchor && anchor.id === selected) {
       pickedAnchorRef.current = null;
       try {
         session.remove_anchor(anchor.id, anchor.idx);
@@ -14033,6 +14059,11 @@ export function App() {
   useEffect(() => {
     if (tool !== "Node") pickedAnchorRef.current = null;
   }, [tool]);
+  // Nor past another layer picked: come back to, the layer lost a corner to
+  // Delete that had been pressed before the other was.
+  useEffect(() => {
+    if (pickedAnchorRef.current && pickedAnchorRef.current.id !== selected) pickedAnchorRef.current = null;
+  }, [selected]);
 
   const anchorDragRef = useRef<{
     idx: number;
@@ -16311,6 +16342,8 @@ export function App() {
       setSelected(null);
       setMultiSel([]);
       setRenaming(null);
+      setLayerQuery("");
+      setLayerKind("");
       setHasIcc(s.has_cmyk_profile);
       setProofing(false);
       setGamutWarn(false);
@@ -22688,7 +22721,7 @@ export function App() {
                 <Icon name="duplicate" size={16} />
               </button>
               <button
-                onClick={() => deleteSelected()}
+                onClick={() => deleteSelected(undefined, true)}
                 disabled={selected === null}
                 title={`Delete selected layer (${onAMac() ? "⌫" : "Del"})`}
                 aria-label="Delete selected layer"
@@ -28995,6 +29028,10 @@ function KindProps({
               return (said ?? t.font ?? "") as string;
             };
             const named = () => pickedFont().endsWith(" Bold");
+            // A bold face added by itself has no regular to go back to:
+            // taken off its name all the same, the text was set in the
+            // bundled face, under a name nothing answers to.
+            const alone = () => named() && !fonts.includes(pickedFont().slice(0, -" Bold".length));
             // Read afresh on the press rather than reusing what the last
             // render worked out: a selection can move between the two,
             // and then the answer is about the wrong stretch of text.
@@ -29002,10 +29039,14 @@ function KindProps({
             return (
               <button
                 className={bolded() ? "active" : undefined}
-                title="Bold"
+                title={alone() ? "Bold — this face is bold itself, and its regular one is not here" : "Bold"}
                 aria-label="Bold"
                 aria-pressed={bolded()}
-                onClick={() =>
+                onClick={() => {
+                  if (alone()) {
+                    if (isOn("bold")) onEdit(styled({ bold: false }), false);
+                    return;
+                  }
                   onEdit(
                     bolded() && named()
                       ? selection()
@@ -29019,8 +29060,8 @@ function KindProps({
                           }
                       : styled({ bold: !bolded() }),
                     false,
-                  )
-                }
+                  );
+                }}
               >
                 <strong>B</strong>
               </button>
@@ -29760,8 +29801,10 @@ function KindProps({
                   patch({ shape: { Polygon: { ...poly, points: Math.round(n) } } }),
                 )}
                 {/* One is a polygon; under it, every other corner comes in
-                    towards the middle and it is a star. */}
-                {slider("Star depth", 1 - poly.inner, 0, 0.95, 0.01, (d) =>
+                    towards the middle and it is a star. (Rounded: 0.32 came
+                    out of the taking away a hair short, the browser moved
+                    the thumb on to it, and that was an edit of its own.) */}
+                {slider("Star depth", Math.round((1 - poly.inner) * 1000) / 1000, 0, 0.95, 0.01, (d) =>
                   patch({ shape: { Polygon: { ...poly, inner: 1 - d } } }),
                 )}
                 {/* Live, as a rectangle's is: each corner an arc, as far

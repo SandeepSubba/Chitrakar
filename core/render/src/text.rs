@@ -394,6 +394,46 @@ pub fn rules_past_reason(bytes: &[u8]) -> Option<String> {
         };
         1 + covered().unwrap_or(0)
     };
+    // Whether every glyph list a rule that looks at its neighbours names is
+    // there: the shaper takes each to be, and one that pointed nowhere
+    // stopped the engine at the first letter it was asked about.
+    let points_nowhere = |sub: usize, kind: usize, placing: bool| -> bool {
+        let list = |at: usize| -> Option<()> {
+            let of = be16(at)?;
+            let on = sub.checked_add(of)?;
+            let each = match (of, be16(on)?) {
+                (0, _) => return None,
+                (_, 1) => 2,
+                (_, 2) => 6,
+                _ => return None,
+            };
+            let end = on + 4 + be16(on + 2)? * each;
+            (end <= bytes.len()).then_some(())
+        };
+        // `n` lists from `at`: where they end, or nothing where one is not
+        // there.
+        let lists = |at: usize, n: usize| -> Option<usize> {
+            for i in 0..n {
+                list(at + i * 2)?;
+            }
+            Some(at + n * 2)
+        };
+        let counted = |at: usize| lists(at + 2, be16(at)?);
+        let kind = if placing {
+            kind.saturating_sub(2)
+        } else {
+            kind
+        };
+        let read = || -> Option<()> {
+            match (kind, be16(sub)?) {
+                (5, 3) => lists(sub + 6, be16(sub + 2)?).map(|_| ()),
+                (6, 3) => counted(counted(counted(sub + 2)?)?).map(|_| ()),
+                (8, 1) if !placing => counted(counted(sub + 4)?).map(|_| ()),
+                _ => Some(()),
+            }
+        };
+        sub < bytes.len() && read().is_none()
+    };
     let dir = if bytes.starts_with(b"ttcf") {
         be32(12)?
     } else {
@@ -401,12 +441,14 @@ pub fn rules_past_reason(bytes: &[u8]) -> Option<String> {
     };
     for i in 0..be16(dir.checked_add(4)?)? {
         let record = dir + 12 + i * 16;
+        let placing = bytes.get(record..record + 4) == Some(b"GPOS");
         let extension = match bytes.get(record..record + 4)? {
             b"GSUB" => 7,
             b"GPOS" => 9,
             _ => continue,
         };
         let mut read = 0usize;
+        let mut nowhere = false;
         let mut table = || -> Option<()> {
             let at = be32(record + 8)?;
             let rules = at.checked_add(be16(at + 8)?)?;
@@ -421,10 +463,16 @@ pub fn rules_past_reason(bytes: &[u8]) -> Option<String> {
                     let Some(mut sub) = be16(rule + 6 + t * 2).map(|o| rule + o) else {
                         break;
                     };
+                    let mut kind = kind;
                     if kind == extension {
-                        if let Some(far) = be32(sub + 4) {
+                        if let (Some(of), Some(far)) = (be16(sub + 2), be32(sub + 4)) {
+                            kind = of;
                             sub = sub.saturating_add(far);
                         }
+                    }
+                    if points_nowhere(sub, kind, placing) {
+                        nowhere = true;
+                        return None;
                     }
                     read += if sub < bytes.len() { cost(sub) } else { 1 };
                     if read > RULES_MOST {
@@ -435,6 +483,9 @@ pub fn rules_past_reason(bytes: &[u8]) -> Option<String> {
             Some(())
         };
         table();
+        if nowhere {
+            return Some("a rule for its letters points at a list that is not there".to_string());
+        }
         if read > RULES_MOST {
             return Some("this face has more rules for its letters than can be read".to_string());
         }
@@ -6823,6 +6874,41 @@ mod tests {
         face.extend((gsub.len() as u32).to_be_bytes());
         face.extend(gsub);
         assert!(rules_past_reason(&face).is_some());
+    }
+
+    /// A face with a rule that looks at its neighbours by a list that is not
+    /// there is refused: the shaper took it to be, and stopped the engine.
+    #[test]
+    fn a_face_whose_rule_points_nowhere_is_refused() {
+        let face = |kind: u8, sub: &[u8]| {
+            // One rule of one table, straight and through an extension.
+            let mut gsub = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 1, 0, 4];
+            gsub.extend([0, kind, 0, 0, 0, 1, 0, 8]);
+            gsub.extend(sub);
+            let mut face = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            face.extend(b"GSUB");
+            face.extend([0; 4]);
+            face.extend(28u32.to_be_bytes());
+            face.extend((gsub.len() as u32).to_be_bytes());
+            face.extend(gsub);
+            face
+        };
+        // A chain of one glyph before, one of its own, none after, whose
+        // lists are one of a single glyph at `at`.
+        let chain = |before: u8| {
+            let mut sub = vec![0, 3, 0, 1, 0, before, 0, 1, 0, 14, 0, 0, 0, 0];
+            sub.extend([0, 1, 0, 1, 0, 36]);
+            sub
+        };
+        assert!(rules_past_reason(&face(6, &chain(14))).is_none());
+        assert!(rules_past_reason(&face(6, &chain(0))).is_some(), "nought");
+        assert!(
+            rules_past_reason(&face(6, &chain(200))).is_some(),
+            "past the end"
+        );
+        let mut far = vec![0, 1, 0, 6, 0, 0, 0, 8];
+        far.extend(chain(0));
+        assert!(rules_past_reason(&face(7, &far)).is_some(), "by extension");
     }
 
     #[test]

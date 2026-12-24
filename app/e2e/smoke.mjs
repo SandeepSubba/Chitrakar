@@ -27642,6 +27642,116 @@ assert(
   await ctx.close();
 }
 
+// 9ex. The hundred-and-thirty-fourth audit. Delete is the layer's once another
+// has been picked since an anchor was pressed, and the panel's Delete layer is
+// always; Bold pressed on a bold face added by itself leaves the face; and what
+// is typed and not entered is a step of its own before a slider's.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const draw = async (x) => {
+    await p.keyboard.press("p");
+    for (const [dx, dy] of [[0, 0], [120, 0], [120, 120], [0, 120], [0, 0]]) {
+      await p.mouse.click(g.x + x + dx, g.y + 60 + dy);
+      await p.waitForTimeout(60);
+    }
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(100);
+  };
+  await draw(40);
+  await draw(260);
+  const rows = p.locator(".layer-list li");
+  assert((await rows.count()) === 2, `two paths drawn (${await rows.count()})`);
+  const press = async () => {
+    await rows.nth(1).click();
+    await p.keyboard.press("a");
+    await p.waitForTimeout(100);
+    const a = await p.locator(".anchor").first().boundingBox();
+    await p.mouse.click(a.x + a.width / 2, a.y + a.height / 2);
+    await p.waitForTimeout(100);
+  };
+  await press();
+  await rows.nth(0).click();
+  await rows.nth(1).click();
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(150);
+  assert((await rows.count()) === 1, "with another picked between, Delete takes the layer and not a corner of it");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  await press();
+  await p.click('button[aria-label="Delete selected layer"]');
+  await p.waitForTimeout(150);
+  assert((await rows.count()) === 1, "and Delete selected layer takes the layer with an anchor just pressed");
+
+  await p.locator('input[accept=".ttf,.otf"]').setInputFiles({
+    name: "Acme Bold.ttf",
+    mimeType: "",
+    buffer: readFileSync("public/fonts/DejaVuSerif.ttf"),
+  });
+  await p.waitForTimeout(400);
+  await p.keyboard.press("t");
+  await p.mouse.click(g.x + 100, g.y + 300);
+  await p.waitForTimeout(200);
+  await p.keyboard.type("Sale");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  const face = p.locator("#text-font");
+  await face.selectOption("Acme Bold");
+  await p.waitForTimeout(150);
+  const bold = p.locator('button[aria-label="Bold"]');
+  assert((await bold.getAttribute("aria-pressed")) === "true", "a bold face reads as bold");
+  await bold.click();
+  await p.waitForTimeout(150);
+  assert((await face.inputValue()) === "Acme Bold", `and with no regular to go to, Bold leaves it (${await face.inputValue()})`);
+
+  // A number typed and not entered, then a slider pressed on its track: two
+  // steps, the number's and the slider's.
+  await p.keyboard.press("v");
+  await rows.last().click();
+  const x = p.locator('input[aria-label="X position"]');
+  const was = await x.inputValue();
+  await x.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("77");
+  const fade = p.locator('input[aria-label="Layer opacity"]');
+  const track = await fade.boundingBox();
+  await p.mouse.move(track.x + track.width * 0.25, track.y + track.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(track.x + track.width * 0.5, track.y + track.height / 2, { steps: 3 });
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  assert((await x.inputValue()) === "77" && Number(await fade.inputValue()) < 0.7, "the number and the slider both take");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  assert(
+    (await fade.inputValue()) === "1" && (await x.inputValue()) === "77",
+    `one undo takes back the slider and only it (${await fade.inputValue()}, ${await x.inputValue()})`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  assert((await x.inputValue()) === was, `and the next the number (${await x.inputValue()}, ${was})`);
+
+  // A row in hand is let go of by a command, which then does what it does.
+  const names = () => p.locator(".layer-list li .layer-name").allTextContents();
+  const before = await names();
+  const from = await rows.last().boundingBox();
+  const to = await rows.first().boundingBox();
+  await p.mouse.move(from.x + 120, from.y + from.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(to.x + 120, to.y + 3, { steps: 6 });
+  await p.keyboard.press("Control+Comma");
+  await p.waitForTimeout(200);
+  await p.mouse.up();
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  assert((await names()).join() === before.join(), `a window opened lets go of the row in hand (${before} to ${await names()})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no
