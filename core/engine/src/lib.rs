@@ -1213,29 +1213,41 @@ enum Told {
     Ask,
 }
 
-/// Whether an outline was traced round pixels: right angles all the way,
-/// near half its sides a single pixel long. A box, or several boxes picked
-/// one after another, has right angles too, and long sides.
-fn traced_from_pixels(shape: &VectorShape) -> bool {
+/// Whether an outline was traced round pixels, whose steps a line `width`
+/// wide is wider than: right angles all the way, near half its sides as
+/// short as the shortest of them, a pixel's side (however the region has
+/// been turned or enlarged since). A box, or several boxes picked one after
+/// another, has right angles too, and long sides.
+fn traced_from_pixels(shape: &VectorShape, width: f32) -> bool {
     let VectorShape::Path {
         points, subpaths, ..
     } = shape
     else {
         return false;
     };
-    let (mut sides, mut single) = (0usize, 0usize);
+    let mut lengths = Vec::new();
     for ring in std::iter::once(points).chain(subpaths) {
-        for (i, a) in ring.iter().enumerate() {
-            let b = ring[(i + 1) % ring.len()];
-            let (dx, dy) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
-            if dx > 1e-3 && dy > 1e-3 {
+        let n = ring.len();
+        let side = |i: usize| {
+            let (a, b) = (ring[i % n], ring[(i + 1) % n]);
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        for i in 0..n {
+            let (s, t) = (side(i), side(i + 1));
+            let (long, next) = (s[0].hypot(s[1]), t[0].hypot(t[1]));
+            // Straight on, or square to it.
+            let along = (s[0] * t[0] + s[1] * t[1]).abs();
+            let across = (s[0] * t[1] - s[1] * t[0]).abs();
+            if along.min(across) > 0.02 * long * next {
                 return false;
             }
-            sides += 1;
-            single += usize::from((dx + dy - 1.0).abs() < 1e-3);
+            lengths.push(long);
         }
     }
-    sides >= 16 && single * 5 >= sides * 2
+    let step = lengths.iter().copied().fold(f32::MAX, f32::min);
+    let single = lengths.iter().filter(|l| **l <= step * 1.05).count();
+    let sides = lengths.len();
+    step < width && sides >= 16 && single * 5 >= sides * 2
 }
 
 impl Session {
@@ -8015,9 +8027,9 @@ impl Session {
         // each has hardly a row of its own, and it took two minutes.
         // Bands of more pixels where the margin leaves the least of them few
         // rows; and where even those are too many, with less of the margin,
-        // half of it at the least, which is all of a shadow but its faint
-        // far end. (Given up at six bands, the shadows of a large poster
-        // were cut off at its edge.)
+        // all but the faint far end of a blur (`artboard_margin_least`).
+        // (Given up at six bands, the shadows of a large poster were cut
+        // off at its edge.)
         let banded = |past: u32| {
             [MARGIN_MOST, 64_000_000, 80_000_000]
                 .into_iter()
@@ -8031,7 +8043,14 @@ impl Session {
                 .map(|most| (past, most))
         };
         let bands = (past > 0 && !room_for(past))
-            .then(|| [past, past / 4 * 3, past / 2].into_iter().find_map(banded))
+            .then(|| {
+                [
+                    past,
+                    chitrakar_render::artboard_margin_least(&self.doc, id, scale),
+                ]
+                .into_iter()
+                .find_map(banded)
+            })
             .flatten();
         if let Some((past, most)) = bands {
             let Some((w, h, rgba8)) =
@@ -14459,7 +14478,7 @@ impl Session {
         // round every step of it stands off a slanted edge by its corners:
         // ten pixels were fourteen at 45 degrees. Round, it is as far from
         // the edge all along.
-        let join = if traced_from_pixels(&outline) {
+        let join = if traced_from_pixels(&outline, width) {
             chitrakar_doc::StrokeJoin::Round
         } else {
             chitrakar_doc::StrokeJoin::Miter
@@ -17409,7 +17428,12 @@ impl Session {
             // What an export asks for is more than one layer alone takes;
             // but the surface and its copies there must be, or the engine
             // stops (a Photoshop file of a page of photographs).
-            None if chitrakar_render::can_have(pw as usize * ph as usize * 36) => 0,
+            None if chitrakar_render::can_have(
+                pw as usize * ph as usize * if self.surfaces_deep() > 0 { 36 } else { 20 },
+            ) =>
+            {
+                0
+            }
             None => {
                 return Err(EngineError::BadCommand(
                     "there is not enough memory left to draw its layers one by one".into(),
@@ -24044,6 +24068,79 @@ mod tests {
             stroke.as_ref().unwrap().join,
             chitrakar_doc::StrokeJoin::Round
         );
+    }
+
+    /// A copy of something wearing a shadow is drawn again where it was and
+    /// where it is, not over the whole page — and all of it is, whatever the
+    /// size of what it copies.
+    #[test]
+    fn a_copy_of_a_shadowed_layer_repaints_no_more_than_itself() {
+        let mut s = Session::new(600, 400, ColorMode::Rgb);
+        let card = add_rect(&mut s, "card", 200.0, 100.0);
+        // The original small on the page, so its shadow is long by its own
+        // measure and the copy, at its full size, draws it longer yet.
+        s.apply(Command::SetTransform {
+            id: card,
+            transform: Transform {
+                a: 0.25,
+                d: 0.25,
+                e: 20.0,
+                f: 20.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        s.apply(Command::SetEffects {
+            id: card,
+            effects: vec![chitrakar_doc::Effect::DropShadow {
+                dx: 6.0,
+                dy: 8.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        let copy = s.make_instance(card).unwrap();
+        s.apply(Command::SetTransform {
+            id: copy,
+            transform: Transform {
+                a: 0.5,
+                d: 0.5,
+                e: 300.0,
+                f: 200.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        s.render_cached().unwrap();
+        s.apply(Command::SetTransform {
+            id: copy,
+            transform: Transform {
+                a: 0.5,
+                d: 0.5,
+                e: 304.0,
+                f: 203.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        s.render_cached().unwrap();
+        let again: u64 = s.last_repainted().iter().map(|c| c.area()).sum();
+        assert!(again < 600 * 400 / 6, "{again}: {:?}", s.last_repainted());
+        let whole = s.render().unwrap();
+        // The shadow is there, twice as far off as the original's.
+        assert!(whole.get(410, 262).a > 0.7, "{:?}", whole.get(410, 262));
+        let part = s.render_cached().unwrap().0;
+        for (at, (a, b)) in part.pixels.iter().zip(&whole.pixels).enumerate() {
+            assert!((a.a - b.a).abs() < 0.01, "{},{}", at % 600, at / 600);
+        }
     }
 
     fn filled_rect(name: &str, w: f32, h: f32) -> Box<Node> {

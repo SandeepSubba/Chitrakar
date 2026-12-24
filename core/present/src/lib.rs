@@ -162,6 +162,9 @@ impl Presenter {
             f: y,
             ..Default::default()
         };
+        if !reads_no_further(doc, view, (width, height)) {
+            return None;
+        }
         chitrakar_render::pyramid::next_frame();
         let surface = self.gpu.render_view(doc, view, (width, height))?;
         Some(surface.to_srgb8())
@@ -179,8 +182,24 @@ impl Presenter {
             f: y,
             ..Default::default()
         };
-        self.gpu.draws_view(doc, view, (width, height))
+        reads_no_further(doc, view, (width, height))
+            && self.gpu.draws_view(doc, view, (width, height))
     }
+}
+
+/// Whether a window onto the page holds all that what is seen in it is made
+/// from. The backend draws the window and nothing past it, so where it shows
+/// a part of a page a blur, a ripple or a clone read nothing over its edge:
+/// a band along the window went pale, and a retouch lifted from what was
+/// scrolled out of sight came in white. The processor draws those, with the
+/// room they read in.
+fn reads_no_further(doc: &Document, view: Transform, (width, height): (u32, u32)) -> bool {
+    let (w, h) = (doc.meta.width as f32, doc.meta.height as f32);
+    let whole = view.e >= 0.0
+        && view.f >= 0.0
+        && view.e + w * view.a <= width as f32
+        && view.f + h * view.d <= height as f32;
+    whole || chitrakar_render::filter_reach(doc) == 0
 }
 
 #[cfg(test)]

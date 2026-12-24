@@ -55,59 +55,6 @@ fn bad(what: impl std::fmt::Display) -> PdfError {
     PdfError(format!("PDF: {what}"))
 }
 
-/// Transparency groups written without the colour space they are mixed in
-/// — which a file may leave out, and Chrome's "Save as PDF" does — given
-/// one, in place of their `/Type /Group`, which says nothing and is as
-/// long. `hayro` drops a soft mask whose group names none, whole: text
-/// filled with a gradient came in as a solid bar, unsaid. The mask itself
-/// is read for its lightness or its alpha whatever the space, which is
-/// asked only for a mask's own background (`/BC`): a file with one is left
-/// alone, not knowing how many numbers it gives.
-fn name_groups_colours(bytes: &mut [u8]) {
-    const WITHIN: usize = 256;
-    let space = |b: &[u8]| b.iter().take_while(|c| c.is_ascii_whitespace()).count();
-    let find = |b: &[u8], what: &[u8]| b.windows(what.len()).position(|w| w == what);
-    let mut found = Vec::new();
-    let mut at = 0;
-    while let Some(next) = bytes[at..].iter().position(|&c| c == b'/') {
-        let from = at + next;
-        at = from + 1;
-        let rest = &bytes[from..bytes.len().min(from + WITHIN)];
-        if rest.starts_with(b"/BC") && rest[3 + space(&rest[3..])..].starts_with(b"[") {
-            return;
-        }
-        let Some(dict) = rest
-            .strip_prefix(b"/Group")
-            .and_then(|r| r[space(r)..].strip_prefix(b"<<"))
-        else {
-            continue;
-        };
-        let Some(end) = find(dict, b">>") else {
-            continue;
-        };
-        let inside = &dict[..end];
-        if find(inside, b"<<").is_some()
-            || find(inside, b"/CS").is_some()
-            || find(inside, b"/Transparency").is_none()
-        {
-            continue;
-        }
-        let Some(kind) = find(inside, b"/Type") else {
-            continue;
-        };
-        let gap = space(&inside[kind + 5..]);
-        if inside[kind + 5 + gap..].starts_with(b"/Group") {
-            let dict_at = from + rest.len() - dict.len();
-            found.push((dict_at + kind, 5 + gap + 6));
-        }
-    }
-    for (start, len) in found {
-        let named = b"/CS /RGB";
-        bytes[start..start + len].fill(b' ');
-        bytes[start..start + named.len()].copy_from_slice(named);
-    }
-}
-
 fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
     if !is_pdf(bytes) {
         // An Illustrator file from before Illustrator 9 is PostScript.
@@ -117,9 +64,7 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
             bad("not a PDF")
         });
     }
-    let mut bytes = bytes.to_vec();
-    name_groups_colours(&mut bytes);
-    Pdf::new(bytes).map_err(|e| match e {
+    Pdf::new(bytes.to_vec()).map_err(|e| match e {
         hayro::hayro_syntax::LoadPdfError::Decryption(_) => bad("protected by a password"),
         hayro::hayro_syntax::LoadPdfError::Invalid => bad("could not be read"),
     })
@@ -1031,27 +976,34 @@ mod tests {
         let page = "/M gs 1 0 0 rg 0 0 200 100 re f";
         // White on the left half only: that half shows.
         let mask = "1 1 1 rg 0 0 100 100 re f";
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /ExtGState << /M << /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> >> >> >> >>".to_string(),
-            format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
-            format!(
-                "<< /Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group <</Type /Group\n/S /Transparency\n/I true>> /Length {} >>\nstream\n{mask}\nendstream",
-                mask.len()
-            ),
-        ];
-        let pdf = pdf_of(&objects);
-        let drawn = render_pdf_page(&pdf, 0, 72.0).unwrap();
-        let at = |x: usize| drawn.rgba8[(50 * drawn.width as usize + x) * 4 + 3];
-        assert!(at(50) > 250 && at(150) < 5, "{} {}", at(50), at(150));
-        // The same length, and one that names its space untouched.
-        let mut named = pdf.clone();
-        name_groups_colours(&mut named);
-        assert_eq!(named.len(), pdf.len());
-        let mut again = named.clone();
-        name_groups_colours(&mut again);
-        assert_eq!(named, again);
+        // However the group is written: with its kind and without, spelt
+        // out in the form or somewhere else in the file, and with a form
+        // field's border colour (`/BC`) beside it.
+        for group in [
+            "<</Type /Group\n/S /Transparency\n/I true>>",
+            "<</S /Transparency>>",
+            "6 0 R",
+        ] {
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /ExtGState << /M << /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> >> >> >> >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
+                format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group {group} /Length {} >>\nstream\n{mask}\nendstream",
+                    mask.len()
+                ),
+                "<< /S /Transparency /MK << /BC [0 0 0] >> >>".to_string(),
+            ];
+            let drawn = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+            let at = |x: usize| drawn.rgba8[(50 * drawn.width as usize + x) * 4 + 3];
+            assert!(
+                at(50) > 250 && at(150) < 5,
+                "{group}: {} {}",
+                at(50),
+                at(150)
+            );
+        }
     }
 
     /// A PDF written by hand: one page, 200 × 100 points, a red square

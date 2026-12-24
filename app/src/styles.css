@@ -4609,6 +4609,14 @@ button.fold:hover {
   color: var(--on-accent);
 }
 
+/* One over another on a phone held sideways, where there is room beside the
+   page and none below it. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .held-keys {
+    flex-direction: column;
+  }
+}
+
 @media (max-width: 640px), (max-height: 500px) {
   .held-keys {
     left: 10px;

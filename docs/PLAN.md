@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-second: pages of live copies with shadows drawn as
+     quickly as any, masks and see-through groups from other programs' SVGs,
+     PDFs of thousands of masked layers, and a phone whose own keys and sheet
+     keep off what is being worked on.
      The hundred-and-forty-first: words typed in the panel counted as work not
      yet saved, crash drafts of any size kept, an editor that comes back after
      its host answered with the wrong file, regions and layers that rest on
@@ -13675,6 +13679,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-second audit (December 2026).** Its check of
+  round 141: a frame drawn a band at a time with less than its margin gives up
+  only the faint end of a blur, never how far a shadow is thrown
+  (`artboard_margin_least`), where a shadow thrown far came out in stripes; a
+  Photoshop file is refused for want of memory only where one plain layer could
+  not be drawn (`with_room`); something previewed and put back leaves no dot of
+  unsaved work (`keptPreview`); a line round a traced region is even after the
+  region is turned or enlarged as well; and paint held to a softened region is
+  picked with the region read once and not for every stroke. Limits: a box
+  added to a region traced from pixels has its corners rounded by a line round
+  the two; three quick presses on purpose on a chip or a bin take one away; a
+  shadow thrown past a thousand pixels in a poster too large for its margin is
+  cut at the frame's edge, or the export refused.
+  Its editing pass, effects and live copies: a copy of something wearing an
+  effect is drawn and drawn again over as far as the effects reach
+  (`copied_effects_reach`, each carried through the transforms between), where
+  it was the whole page, a surface that size for each: twenty-four copies of a
+  badge took two seconds a frame, and take a seventh of one, as the badges
+  themselves do. On the graphics card, a window onto part of a page holding a
+  filter or a clone that reads its neighbours is the processor's to draw
+  (`reads_no_further`), and so is a frame hanging off it that casts the shadow
+  of a layer with an effect of its own. Limits: Add effect with several layers
+  picked gives it to the first; a line's copy wearing an effect is still drawn
+  as reaching everywhere; a slanted hairline's outline under a gradient mask
+  ends a few pixels further on on the card.
+  Its files pass, SVG and PDF: a gradient in the box of what it fills, inside
+  a mask or a pattern that two things wear, is carried onto that box here
+  (`left_in_box_units`; the reader leaves it a unit long, and the layers
+  vanished); a mask whose contents are recoloured by a filter, which is how
+  Cairo and all that write through it say a see-through group, is read through
+  that filter (`whitened`); the groups of a PDF share one list of what they draw
+  with, where each held a copy and three thousand masked layers stopped the
+  engine; and a PDF's soft mask whose group names no colour space masks
+  whatever else the file holds. Limits: a pattern in box units inside a mask
+  worn twice; Cairo's other filters, which lay one picture over another
+  (`feImage`); a shadow written as an unnamed blur merged under its source; a
+  blur of two different widths comes in even; a gradient's `fr` and
+  `paint-order` on text come in without a word said of them.
+  Its interface pass, phone and tablet: words typed on the canvas keep clear of
+  the Layers sheet and of the panel at the side (`inSight`), as of the keyboard;
+  the page is fitted clear of the held keys (`fittedIn`), which stand one over
+  another on a phone held sideways; and a crop's own buttons stay in sight
+  however far in it is zoomed. Limits: Gradient, Fill, Knife and Node dragged on
+  a photograph do nothing and do not say so; with the browser's text at twice
+  its size the bar is wider than a phone.
   **A hundred-and-forty-first audit (December 2026).** Its check of
   round 140: the look taken across every combined outline goes an edge
   at a time and not a point at a time (`Looked`), so two hundred discs are
@@ -14525,7 +14574,8 @@ without reading anything else.*
   it as one picture where no reader agrees on the group
   (`reads_what_is_under`); a turned frame, and a copy with effects, are
   groups of their own; a soft mask whose group names no colours is read as
-  RGB (`name_groups_colours`; a browser writes them so). Limits, all in
+  RGB (a browser writes them so; since round 142 by the renderer's own
+  `SoftMask`). Limits, all in
   the reader's own drawing: a tiling pattern's opacity is passed over and
   its step rounded to whole pixels, a box larger than its step or a step
   below nought draws nothing, and a very large step calls the file

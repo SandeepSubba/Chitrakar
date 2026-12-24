@@ -86,10 +86,22 @@ impl<'a> SoftMask<'a> {
         let obj_id = dict.get_ref(G)?.into();
         let group_stream = dict.get::<Stream<'_>>(G)?;
         let group = FormXObject::new(&group_stream)?;
-        let cs = ColorSpace::new(
-            group.dict.get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS)?,
-            &context.interpreter_cache.object_cache,
-        )?;
+        // Chitrakar: a mask whose group names no colour space, as Chrome
+        // writes them, is a mask all the same, where it was dropped whole.
+        // The space is asked only for the mask's own background, whose
+        // numbers say which it is by how many they are.
+        let named = group
+            .dict
+            .get::<Dict<'_>>(GROUP)
+            .and_then(|g| g.get::<Object<'_>>(CS))
+            .and_then(|cs| ColorSpace::new(cs, &context.interpreter_cache.object_cache));
+        let cs = named.unwrap_or_else(|| {
+            match dict.get::<ColorComponents>(BC).map_or(1, |c| c.len()) {
+                3 => ColorSpace::device_rgb(),
+                4 => ColorSpace::device_cmyk(),
+                _ => ColorSpace::device_gray(),
+            }
+        });
         let transfer_function = dict
             .get::<Object<'_>>(TR)
             .and_then(|o| Function::new(&o))

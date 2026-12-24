@@ -1269,13 +1269,6 @@ fn bounds_in_parent_space_inner(
                 None => Bounds::None,
             }
         }
-        // A copy of something with an effect in it reaches past the box
-        // of what it copies, and by how much is a question in three
-        // spaces at once; the whole page is the answer, as it is for a
-        // copy of an adjustment.
-        NodeKind::Instance { of, .. } if effects && copy_reaches_out(doc, id, *of) => {
-            Bounds::Everything
-        }
         // A copy of a group holding an adjustment or a filter is drawn as
         // reaching everywhere, as it always was (a filter can spread past
         // the box of what the group draws); its own box, for its handles
@@ -1291,12 +1284,24 @@ fn bounds_in_parent_space_inner(
                 // A copy of text draws its letters' ink past the box as
                 // the text does (`text::ink_overhang`): repainted over
                 // the box alone, a J's hook was cut flat on the copy.
-                let over = copied_reach(doc, *of);
-                transformed_local_bounds(
-                    node.transform,
-                    (x0 - over, y0 - over, x1 + over, y1 + over),
-                )
+                // And past it as far as the effects in what it copies.
+                let worn = if effects {
+                    copied_effects_reach(doc, id, *of)
+                } else {
+                    0.0
+                };
+                let over = copied_reach(doc, *of) + worn;
+                if over.is_finite() {
+                    transformed_local_bounds(
+                        node.transform,
+                        (x0 - over, y0 - over, x1 + over, y1 + over),
+                    )
+                } else {
+                    Bounds::Everything
+                }
             }
+            // A line, say, wearing a shadow: no box to grow.
+            _ if effects && copy_reaches_out(doc, id, *of) => Bounds::Everything,
             // No box means one of two things and they are opposite. The
             // original may be *gone*, and then the copy draws nothing and
             // occupies nothing. Or the original may be a change to what is
@@ -1368,6 +1373,50 @@ fn quad_box(q: [[f32; 2]; 4]) -> [f32; 4] {
 /// Groups report document space, because a group's own transform is not
 /// applied to its children (their transforms are absolute), so its local
 /// space and the document's are the same one.
+/// How far past its own box a copy draws for the effects inside what it
+/// copies, in the copy's own space: each carried out through the transforms
+/// between it and there, one inside another adding to it. The page was the
+/// answer once, and every edit of a page of copied badges with shadows drew
+/// all of it again, a surface the page's size for each.
+fn copied_effects_reach(doc: &Document, instance: NodeId, of: NodeId) -> f32 {
+    /// Of `id` and everything in it, in the space it stands in; `scale` is
+    /// what carries that space's lengths to those of the copy.
+    fn reach(doc: &Document, id: NodeId, left: u32) -> f32 {
+        let Ok(node) = doc.node(id) else { return 0.0 };
+        let inner = doc
+            .children_of(id)
+            .unwrap_or_default()
+            .iter()
+            .map(|&k| reach(doc, k, left))
+            .fold(0.0f32, f32::max);
+        let copied = match &node.kind {
+            NodeKind::Instance { of, .. } if left > 0 => {
+                reach(doc, *of, left - 1) * undone(doc, *of)
+            }
+            NodeKind::Instance { .. } => f32::INFINITY,
+            _ => 0.0,
+        };
+        Effect::reach_of(&node.effects) + max_scale(node.transform) * inner.max(copied)
+    }
+    /// What an original's own placement, undone, makes of a length.
+    fn undone(doc: &Document, of: NodeId) -> f32 {
+        doc.node(of)
+            .ok()
+            .and_then(|n| invert(n.transform))
+            .map_or(f32::INFINITY, max_scale)
+    }
+    if !copy_reaches_out(doc, instance, of) {
+        return 0.0;
+    }
+    const LINKS: u32 = 16;
+    let master = reach(doc, of, LINKS) * undone(doc, of);
+    doc.children_of(instance)
+        .unwrap_or_default()
+        .iter()
+        .map(|&k| reach(doc, k, LINKS))
+        .fold(master, f32::max)
+}
+
 /// Whether `of` is a shape that draws a line with no box of its own (a
 /// level or upright straight line), which a copy of it draws too.
 fn copies_a_line(doc: &Document, of: NodeId) -> bool {
@@ -1385,12 +1434,7 @@ fn copies_a_line(doc: &Document, of: NodeId) -> bool {
 /// that shadow cut off at the group's contents — a shadow on the original
 /// and none on the copy, from a layer that is meant to be the same layer.
 ///
-/// The answer here is deliberately coarse: a copy of something that
-/// reaches out is given the whole page to paint in, the same answer a copy
-/// of an adjustment or a filter already gets. Working out how far, exactly,
-/// would mean carrying reaches written in three different spaces through
-/// the one a copy draws in, and a copy of a subtree with effects in it is
-/// rare enough that the page is a cheaper answer than a wrong one.
+/// How far is [`copied_effects_reach`]'s to say.
 fn copy_reaches_out(doc: &Document, instance: NodeId, of: NodeId) -> bool {
     /// `left` is how many links deep this may still follow. A copy of a
     /// copy is collapsed to a copy of the original when one is made here,
@@ -1477,34 +1521,9 @@ pub fn copy_drawn_bounds(doc: &Document, id: NodeId) -> Option<Bounds> {
     if holds_a_change(doc, *of) || !copy_reaches_out(doc, id, *of) {
         return None;
     }
-    /// How far `id`'s effects and everything inside it reach, in the
-    /// space `id` is placed in. A copy's original is drawn in the copy's
-    /// own space, so its own placement is not part of it.
-    fn reach(doc: &Document, id: NodeId, placed: bool, left: u32) -> f32 {
-        let Ok(node) = doc.node(id) else {
-            return 0.0;
-        };
-        let scale = if placed {
-            node.transform.max_scale()
-        } else {
-            1.0
-        };
-        let mut inner = doc
-            .children_of(id)
-            .map(|kids| {
-                kids.iter()
-                    .map(|&k| reach(doc, k, true, left))
-                    .fold(0.0f32, f32::max)
-            })
-            .unwrap_or(0.0);
-        if let NodeKind::Instance { of, .. } = &node.kind {
-            if left > 0 {
-                inner = inner.max(reach(doc, *of, false, left - 1));
-            }
-        }
-        Effect::reach_of(&node.effects) + scale * inner
-    }
-    let pad = reach(doc, id, true, 16) * ancestor_space(doc, id).max_scale();
+    let pad = (Effect::reach_of(&node.effects)
+        + max_scale(node.transform) * copied_effects_reach(doc, id, *of))
+        * ancestor_space(doc, id).max_scale();
     match visual_box(doc, id, ancestor_space(doc, id)).ok()? {
         Bounds::Rect(x0, y0, x1, y1) if pad.is_finite() => {
             Some(Bounds::Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad))
@@ -5310,17 +5329,24 @@ fn render_child(
                 // stands in for one of the original's layers with a
                 // different one, what it covers is its own.
                 let extent = match local_bounds_of(doc, child)? {
-                    // …unless something it copies reaches past its own
-                    // box, in which case so does the copy.
-                    Some(_) if copy_reaches_out(doc, child, *of) || holds_a_change(doc, *of) => {
-                        Bounds::Everything
-                    }
+                    // …unless what it copies holds a change, which
+                    // reaches as far as it likes.
+                    Some(_) if holds_a_change(doc, *of) => Bounds::Everything,
                     // A copy of text draws its letters' ink past the box
                     // as the text does (`text::ink_overhang`): cut to the
                     // box, a descender under tight lines was cut off.
                     Some([x0, y0, x1, y1]) => {
-                        let over = copied_reach(doc, *of);
-                        transformed_local_bounds(t, (x0 - over, y0 - over, x1 + over, y1 + over))
+                        // And past it as far as the effects in what it
+                        // copies reach, as a layer's own do.
+                        let over = copied_reach(doc, *of) + copied_effects_reach(doc, child, *of);
+                        if over.is_finite() {
+                            transformed_local_bounds(
+                                t,
+                                (x0 - over, y0 - over, x1 + over, y1 + over),
+                            )
+                        } else {
+                            Bounds::Everything
+                        }
                     }
                     // A copy of an adjustment or a filter reaches as far
                     // as the original would.
@@ -16342,6 +16368,24 @@ pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> u32 {
     }
 }
 
+/// The least of its margin a frame may be drawn with where the whole of it
+/// is more than there is room for: all a shadow is moved by, and its blur
+/// but for the last faint quarter. Given half of the whole, a shadow cast
+/// further off than that was gone from every band its layer was not in.
+pub fn artboard_margin_least(doc: &Document, id: NodeId, scale: f32) -> u32 {
+    let mut left = COPIES_WALKED;
+    let whole = effects_down(doc, id, Transform::default(), 0, &mut left, 1.0);
+    let mut left = COPIES_WALKED;
+    let near = effects_down(doc, id, Transform::default(), 0, &mut left, 0.75);
+    let faint = (whole - near) * scale;
+    let margin = artboard_margin(doc, id, scale);
+    if faint.is_finite() && faint > 0.0 {
+        margin.saturating_sub(faint as u32)
+    } else {
+        margin
+    }
+}
+
 /// How far, in document pixels, what a layer draws can depend on what lies
 /// beside it: the filters in it, its effects and its feathers, each as far
 /// again as the last.
@@ -16354,7 +16398,7 @@ pub fn drawn_reach(doc: &Document, id: NodeId) -> f32 {
 /// [`drawn_reach`] of the effects and the feathers alone.
 pub fn laid_reach(doc: &Document, id: NodeId) -> f32 {
     let mut left = COPIES_WALKED;
-    let effects = effects_down(doc, id, Transform::default(), 0, &mut left);
+    let effects = effects_down(doc, id, Transform::default(), 0, &mut left, 1.0);
     effects + softening_within(doc, id, ancestor_space(doc, id), 0)
 }
 
@@ -16362,8 +16406,15 @@ pub fn laid_reach(doc: &Document, id: NodeId) -> f32 {
 /// down the branch where that is most, in document pixels: a shadow of a
 /// group is cast by its children's shadows. A copy's are its original's,
 /// drawn through `map`; a clipped layer's are grown from a cut its base's
-/// own effects moved.
-fn effects_down(doc: &Document, at: NodeId, map: Transform, depth: usize, left: &mut usize) -> f32 {
+/// own effects moved. Their blurs taken as `blurred` of what they are.
+fn effects_down(
+    doc: &Document,
+    at: NodeId,
+    map: Transform,
+    depth: usize,
+    left: &mut usize,
+    blurred: f32,
+) -> f32 {
     if *left == 0 || depth > chitrakar_doc::MAX_DEPTH {
         return f32::INFINITY;
     }
@@ -16372,11 +16423,21 @@ fn effects_down(doc: &Document, at: NodeId, map: Transform, depth: usize, left: 
     let own = if node.effects.is_empty() {
         0.0
     } else {
-        Effect::reach_of(&node.effects) * max_scale(map.compose(ancestor_space(doc, at)))
+        let mut effects = node.effects.clone();
+        for e in &mut effects {
+            match e {
+                Effect::DropShadow { blur, .. } | Effect::InnerShadow { blur, .. } => {
+                    *blur *= blurred;
+                }
+                Effect::Blur { sigma } => *sigma *= blurred,
+                _ => {}
+            }
+        }
+        Effect::reach_of(&effects) * max_scale(map.compose(ancestor_space(doc, at)))
     };
     let mut most = match &node.kind {
         NodeKind::Instance { of, .. } => match copy_map(doc, at) {
-            Some(inner) => effects_down(doc, *of, map.compose(inner), depth + 1, left),
+            Some(inner) => effects_down(doc, *of, map.compose(inner), depth + 1, left, blurred),
             None => 0.0,
         },
         _ => 0.0,
@@ -16387,7 +16448,7 @@ fn effects_down(doc: &Document, at: NodeId, map: Transform, depth: usize, left: 
         if !kid.visible {
             continue;
         }
-        let reach = effects_down(doc, *child, map, depth + 1, left);
+        let reach = effects_down(doc, *child, map, depth + 1, left, blurred);
         if kid.clipped {
             most = most.max(base + reach);
         } else {
@@ -19135,6 +19196,10 @@ fn hit_child(
                     // held stroke would have run could not be dragged: the
                     // paint, showing nothing there, went instead.
                     let mut left = 0.0f32;
+                    // A region read for one stroke is read for the next that
+                    // was held to it, as those painted one after another are:
+                    // softened, it is a millisecond each time.
+                    let mut last: Option<(&chitrakar_doc::Mask, f32)> = None;
                     for s in strokes {
                         if s.erase && left <= 0.0 {
                             continue;
@@ -19142,7 +19207,15 @@ fn hit_child(
                         let mut laid = stroke_coverage(s, band, lx, ly);
                         if laid > 0.0 {
                             if let Some(held) = s.clip.as_deref() {
-                                laid *= mask_at_point(doc, held, t, x, y).unwrap_or(1.0);
+                                laid *= match last {
+                                    Some((m, through)) if m == held => through,
+                                    _ => {
+                                        let through =
+                                            mask_at_point(doc, held, t, x, y).unwrap_or(1.0);
+                                        last = Some((held, through));
+                                        through
+                                    }
+                                };
                             }
                         }
                         left = if s.erase {

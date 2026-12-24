@@ -3570,6 +3570,10 @@ impl Page {
             }
             resources.push_str(" >>");
         }
+        // Said once and pointed at: written out in every group, a page of
+        // three thousand masked layers was gigabytes of nothing but the
+        // names of them all, and stopped the engine.
+        let resources = self.push(format!("<<{resources} >>").as_bytes());
         // Each transparency group: what it draws, in the space it is laid
         // down in, sharing the page's resources. Isolated — what is inside
         // meets only what is inside, then the whole meets the page — and
@@ -3590,7 +3594,7 @@ impl Page {
             self.objects[obj - 1] = stream_object(
                 &format!(
                     "<< /Type /XObject /Subtype /Form /BBox [-100000 -100000 100000 100000] \
-                     /Group << {group} >> /Resources <<{resources} >> /Filter /FlateDecode"
+                     /Group << {group} >> /Resources {resources} 0 R /Filter /FlateDecode"
                 ),
                 &deflate(inner.as_bytes())?,
             );
@@ -3706,7 +3710,7 @@ impl Page {
             let page = self.push(
                 format!(
                     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.3} {page_h:.3}]{boxes} \
-                     /Resources <<{resources} >>{blends} /Contents {stream} 0 R >>"
+                     /Resources {resources} 0 R{blends} /Contents {stream} 0 R >>"
                 )
                 .as_bytes(),
             );
@@ -7695,6 +7699,36 @@ mod tests {
             at(9, 9)
         );
         assert!(at(27, 9) > 0.98, "the opaque one after it: {}", at(27, 9));
+    }
+
+    /// What the groups of a page draw with is said once: twice the masked
+    /// layers are about twice the file, not four times it.
+    #[test]
+    fn masked_layers_do_not_each_name_all_the_rest() {
+        let size = |n: usize| {
+            let mut doc = Document::new(400, 400, chitrakar_color::ColorMode::Rgb);
+            for i in 0..n {
+                let square = VectorShape::Rect {
+                    width: 12.0,
+                    height: 12.0,
+                    radius: 0.0,
+                };
+                let mut node = shape("square", square, Some(BLUE));
+                let (x, y) = ((i % 20) as f32 * 20.0, (i / 20) as f32 * 20.0);
+                node.mask = Some(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Ellipse { rx: 6.0, ry: 6.0 },
+                        transform: Transform::translation(x, y),
+                    },
+                    invert: false,
+                    feather: 2.0,
+                });
+                add(&mut doc, node, [x, y]);
+            }
+            export_pdf_document(&doc).unwrap().len()
+        };
+        let (one, two) = (size(100), size(200));
+        assert!(two < one * 5 / 2, "{one} and {two}");
     }
 
     /// A masked layer goes live, the mask a soft mask on it as one

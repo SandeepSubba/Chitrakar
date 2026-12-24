@@ -29082,6 +29082,101 @@ assert(
   await ctx.close();
 }
 
+// 9ff. The hundred-and-forty-second audit. A letter typed in the panel and
+// taken back leaves no dot of unsaved work; and on a phone, words typed on
+// the canvas keep clear of the Layers sheet as it comes up, a phone held
+// sideways has every corner of the page fitted clear of the held keys, and
+// a crop's own two buttons stay on the screen however far in it is zoomed.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept().catch(() => {}));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("t");
+  await p.mouse.click(g.x + 60, g.y + 60);
+  await p.waitForTimeout(400);
+  await p.keyboard.type("First");
+  await p.keyboard.press("Escape");
+  await Promise.all([p.waitForEvent("download"), p.keyboard.press("Control+s")]);
+  await p.waitForTimeout(400);
+  const asks = () =>
+    p.evaluate(() => {
+      const e = new Event("beforeunload", { cancelable: true });
+      return !window.dispatchEvent(e);
+    });
+  assert(!(await asks()), "saved, leaving asks nothing");
+  await p.locator('textarea[aria-label="Text content"]').click();
+  await p.keyboard.press("End");
+  await p.keyboard.type("x");
+  await p.waitForTimeout(150);
+  assert(await asks(), "a letter more in the panel's box is asked about");
+  await p.keyboard.press("Backspace");
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.waitForTimeout(200);
+  assert(!(await asks()), "taken back, nothing is");
+  await ctx.close();
+
+  const phone = async (width, height) => {
+    const c = await browser.newContext({ viewport: { width, height }, hasTouch: true, isMobile: true });
+    const q = await c.newPage();
+    q.on("dialog", (d) => void d.accept().catch(() => {}));
+    await q.goto("http://localhost:8123/");
+    await q.waitForSelector("#engine-canvas");
+    await q.waitForTimeout(1200);
+    return q;
+  };
+  const box = (q, sel) => q.locator(sel).first().boundingBox();
+  // Upright: words low on the page, then the sheet.
+  let q = await phone(390, 844);
+  const page = await box(q, "#engine-page");
+  await q.locator('.toolbar button[aria-label="Text"]').first().click();
+  await q.touchscreen.tap(page.x + 60, page.y + page.height - 40);
+  await q.waitForTimeout(400);
+  await q.keyboard.type("Summer");
+  await q.locator('button[aria-label="Layers panel"]').evaluate((b) => b.click());
+  await q.waitForTimeout(600);
+  const typed = await box(q, ".inline-text");
+  const sheet = await box(q, ".panel.overlay");
+  assert(
+    typed && sheet && typed.y + typed.height <= sheet.y + 1,
+    `words being typed come up clear of the sheet (${typed && Math.round(typed.y + typed.height)} over ${sheet && Math.round(sheet.y)})`,
+  );
+  await q.context().close();
+
+  // Sideways: the fitted page's bottom-left corner, and a crop zoomed into.
+  q = await phone(740, 360);
+  const fitted = await box(q, "#engine-page");
+  const keys = await box(q, ".held-keys");
+  const [cx, cy] = [fitted.x, fitted.y + fitted.height];
+  assert(
+    cx - 10 >= keys.x + keys.width || cy + 10 <= keys.y,
+    `the page's corner is clear of the held keys (${Math.round(cx)},${Math.round(cy)} by ${Math.round(keys.x + keys.width)},${Math.round(keys.y)})`,
+  );
+  await q.locator('.toolbar button[aria-label="Crop"]').first().evaluate((b) => b.click());
+  await q.mouse.move(fitted.x + 10, fitted.y + 10);
+  await q.mouse.down();
+  await q.mouse.move(fitted.x + fitted.width - 10, fitted.y + fitted.height - 10, { steps: 5 });
+  await q.mouse.up();
+  await q.waitForTimeout(300);
+  await q.mouse.move(fitted.x + 10, fitted.y + 10);
+  for (let i = 0; i < 6; i++) {
+    await q.keyboard.down("Control");
+    await q.mouse.wheel(0, -300);
+    await q.keyboard.up("Control");
+    await q.waitForTimeout(60);
+  }
+  await q.waitForTimeout(300);
+  const pair = await box(q, ".crop-commit-float");
+  assert(
+    pair && pair.y >= 0 && pair.y + pair.height <= 360 && pair.x >= 0 && pair.x + pair.width <= 740,
+    `a crop zoomed into keeps its buttons in sight (${JSON.stringify(pair)})`,
+  );
+  await q.context().close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

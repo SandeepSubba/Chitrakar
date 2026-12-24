@@ -3009,6 +3009,67 @@ interface HandleDrag {
   start?: [number, number];
 }
 
+/** What of the canvas's box is in sight between `left` and `right` across
+ * it, on the screen: above an on-screen keyboard, the rail along a phone's
+ * foot, the held keys and the Layers sheet, and left of the panel where it
+ * is laid over the canvas. All of them stand over the canvas, whose own box
+ * runs on underneath. */
+function inSight(room: DOMRect, left: number, right: number): { bottom: number; right: number } {
+  const seen = window.visualViewport;
+  let bottom = Math.min(room.bottom, seen ? seen.offsetTop + seen.height : window.innerHeight);
+  let side = Math.min(room.right, seen ? seen.offsetLeft + seen.width : window.innerWidth);
+  // The panel first: a sheet across a phone's foot, or a column at the side
+  // of a tablet's.
+  const panel = document.querySelector(".panel.overlay")?.getBoundingClientRect();
+  if (panel && panel.width > 0 && panel.height > 0) {
+    if (panel.left <= room.left + 1 && panel.top > room.top + 60) bottom = Math.min(bottom, panel.top);
+    else if (panel.left > room.left + 60) side = Math.min(side, panel.left);
+  }
+  // On a phone the rail lies along the bottom, over the canvas.
+  const rail = document.querySelector(".toolbar");
+  const railBox = rail?.getBoundingClientRect();
+  if (
+    rail &&
+    railBox &&
+    getComputedStyle(rail).flexDirection === "row" &&
+    railBox.top > room.top &&
+    railBox.top < bottom
+  )
+    bottom = railBox.top;
+  // And the held keys, drawn over the canvas's foot: the words came
+  // up clear of the rail and stayed under Shift, which took the taps.
+  const keys = document.querySelector(".held-keys")?.getBoundingClientRect();
+  if (keys && keys.right > left && keys.left < right && keys.top > room.top && keys.top < bottom) bottom = keys.top;
+  return { bottom, right: side };
+}
+
+/** The page fitted in the canvas's box: its zoom before any limit, and the
+ * middle it is laid on. In the whole of the box; or, where the held keys a
+ * touch screen has would lie over the page, in what is beside them or above
+ * them, whichever shows it larger. They covered a corner of the photograph
+ * just opened on a phone held sideways, and neither the crop frame nor the
+ * picture could be taken by it. */
+function fittedIn(host: HTMLElement, w: number, h: number): { zoom: number; cx: number; cy: number } {
+  const [W, H] = [host.clientWidth, host.clientHeight];
+  const within = (x0: number, y0: number, x1: number, y1: number) => ({
+    zoom: Math.min((x1 - x0) / w, (y1 - y0) / h) * 0.9,
+    cx: (x0 + x1) / 2,
+    cy: (y0 + y1) / 2,
+  });
+  const whole = within(0, 0, W, H);
+  const keys = document.querySelector(".held-keys")?.getBoundingClientRect();
+  if (!keys || keys.width <= 0) return whole;
+  const at = host.getBoundingClientRect();
+  const [right, top] = [keys.right - at.left, keys.top - at.top];
+  // A handle's reach past the page's corner.
+  const reach = 14;
+  const clear = (f: typeof whole) =>
+    f.cx - (w * f.zoom) / 2 - reach >= right || f.cy + (h * f.zoom) / 2 + reach <= top;
+  if (clear(whole) || right > W || top <= 0) return whole;
+  const [beside, above] = [within(right, 0, W, H), within(0, 0, W, top)];
+  return beside.zoom > above.zoom ? beside : above;
+}
+
 /** The same region, carried `dx, dy` across the page — or null for one
  * this cannot move.
  *
@@ -4443,6 +4504,19 @@ export function App() {
   const recoverableRef = useRef<Draft | null>(null);
   recoverableRef.current = recoverable;
   const [saveTick, setSaveTick] = useState(0);
+  const [, setSettled] = useState(0);
+  /** Keep what is being previewed, and say whether it changed anything.
+   * Where it did not — a letter typed and taken back, a colour moved and
+   * put back — there is no step and nothing to draw again but what was
+   * said of it while it stood: the dot of unsaved work stayed lit, and
+   * closing the page asked about nothing. */
+  const keptPreview = (s: WasmSession | null): boolean => {
+    if (!s) return false;
+    const was = s.previewing();
+    const kept = s.commit_preview();
+    if (was && !kept) setSettled((n) => n + 1);
+    return kept;
+  };
   /** What this document is called: the name it was opened under, or the
    * one typed in the bar. Every save and every export is named after it,
    * so a file keeps its name through a session. */
@@ -5207,11 +5281,11 @@ export function App() {
     const host = hostRef.current;
     if (!host || host.clientWidth === 0 || host.clientHeight === 0) return;
     const d = window.devicePixelRatio || 1;
-    const zoom = Math.min(host.clientWidth / w, host.clientHeight / h) * 0.9;
+    const { zoom, cx, cy } = fittedIn(host, w, h);
     s.set_viewport(
       zoom * d,
-      onDevicePixel((host.clientWidth - w * zoom) / 2) * d,
-      onDevicePixel((host.clientHeight - h * zoom) / 2) * d,
+      onDevicePixel(cx - (w * zoom) / 2) * d,
+      onDevicePixel(cy - (h * zoom) / 2) * d,
       Math.round(host.clientWidth * d),
       Math.round(host.clientHeight * d),
     );
@@ -5222,11 +5296,12 @@ export function App() {
     if (!host) return;
     // Held to the zoom's own range: a one-pixel page fitted at 73980%
     // was then "zoomed in" to 800% and shrank.
+    const fit = fittedIn(host, docSizeRef.current[0], docSizeRef.current[1]);
     const zoom = Math.min(
       MAX_ZOOM,
       Math.max(
         minZoom(),
-        Math.min(host.clientWidth / docSizeRef.current[0], host.clientHeight / docSizeRef.current[1]) * 0.9,
+        fit.zoom,
       ),
     );
     setView({
@@ -5234,8 +5309,8 @@ export function App() {
       // On whole pixels of the screen, as every other way to a zoom
       // leaves it: an icon fitted at 800% sat on half of one, every edge
       // of it soft.
-      x: onDevicePixel((host.clientWidth - docSizeRef.current[0] * zoom) / 2),
-      y: onDevicePixel((host.clientHeight - docSizeRef.current[1] * zoom) / 2),
+      x: onDevicePixel(fit.cx - (docSizeRef.current[0] * zoom) / 2),
+      y: onDevicePixel(fit.cy - (docSizeRef.current[1] * zoom) / 2),
     });
   }, []);
 
@@ -9189,7 +9264,7 @@ export function App() {
     // the page never heard it — ends here, as the one step it was: a
     // press elsewhere left it a preview, and undo threw it away.
     else if (session.previewing() && !toolDragRef.current && pointersDown.current.size <= 1) {
-      if (session.commit_preview()) refresh(session);
+      if (session && keptPreview(session)) refresh(session);
     }
     // A finger alone on the page, held still, is asking for the menu a
     // mouse's right button opens. Not while painting, where a finger held
@@ -10877,7 +10952,7 @@ export function App() {
         refresh(session);
         return;
       }
-      if (session.commit_preview()) refresh(session);
+      if (session && keptPreview(session)) refresh(session);
       return;
     }
     const level = levelRef.current;
@@ -10943,7 +11018,7 @@ export function App() {
     if (!drag || !session) return;
 
     if (drag.region) {
-      if (drag.moved && session.commit_preview()) refresh(session);
+      if (drag.moved && keptPreview(session)) refresh(session);
       else session.cancel_preview();
       return;
     }
@@ -11007,7 +11082,7 @@ export function App() {
 
     if (drag.tool === "Move") {
       // The document already holds the previewed position; seal the gesture.
-      if (drag.moved && session.commit_preview()) {
+      if (drag.moved && keptPreview(session)) {
         if (drag.duplicated) session.merge_last();
         settleIntoFrames(session);
         refresh(session);
@@ -11332,7 +11407,7 @@ export function App() {
   };
   const onWarpUp = () => {
     warpDragRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
   /** The picked picture's corners back on its rectangle. */
   const squareCorners = () => {
@@ -11795,7 +11870,7 @@ export function App() {
     handleDragRef.current = null;
     setGuides({ x: [], y: [] });
     setSpacing([]);
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   const ADJUSTMENT_PRESETS: Record<string, { name: string; kind: NodeKind }> = {
@@ -12227,7 +12302,7 @@ export function App() {
     // Ended here as the focus left a colour well, a turn previewed by
     // Straighten was kept while its window still stood, and its Cancel
     // undid nothing.
-    if (session?.previewing() && session.commit_preview()) refresh(session);
+    if (session?.previewing() && keptPreview(session)) refresh(session);
   };
   // A press anywhere but an effect's own controls finishes its gesture:
   // the canvas keeps the focus where it was, so a colour picked in a well
@@ -12827,24 +12902,7 @@ export function App() {
         left: drawn.left + owed.x,
         right: drawn.right + owed.x,
       };
-      const seen = window.visualViewport;
-      let bottom = Math.min(room.bottom, seen ? seen.offsetTop + seen.height : window.innerHeight);
-      // On a phone the rail lies along the bottom, over the canvas.
-      const rail = document.querySelector(".toolbar");
-      const railBox = rail?.getBoundingClientRect();
-      if (
-        rail &&
-        railBox &&
-        getComputedStyle(rail).flexDirection === "row" &&
-        railBox.top > room.top &&
-        railBox.top < bottom
-      )
-        bottom = railBox.top;
-      // And the held keys, drawn over the canvas's foot: the words came
-      // up clear of the rail and stayed under Shift, which took the taps.
-      const keys = document.querySelector(".held-keys")?.getBoundingClientRect();
-      if (keys && keys.right > box.left && keys.left < box.right && keys.top > room.top && keys.top < bottom)
-        bottom = keys.top;
+      const { bottom, right } = inSight(room, box.left, box.right);
       const top = room.top;
       const margin = 12;
       // A block taller than the room cannot be shown whole: the line the
@@ -12932,7 +12990,6 @@ export function App() {
       // And sideways: a long caption ran past a phone's edge with the
       // caret off screen. Its end is kept in sight, and its start when
       // it is wider than the canvas.
-      const right = Math.min(room.right, seen ? seen.offsetLeft + seen.width : window.innerWidth);
       // A box wider than the room keeps the caret in sight, as a box
       // taller does: a long line, or a tall block turned a quarter, kept
       // its start in view and the caret ran off the right.
@@ -12965,6 +13022,9 @@ export function App() {
     const box = inlineRef.current;
     const grown = box && typeof ResizeObserver !== "undefined" ? new ResizeObserver(settle) : null;
     if (box) grown?.observe(box);
+    // And as the Layers sheet comes up over it, or the panel at its side.
+    const panel = document.querySelector(".panel");
+    if (panel) grown?.observe(panel);
     // And as the caret moves without the words changing — arrows, Home,
     // End, a click — in a block taller than the room.
     box?.addEventListener("keyup", settle);
@@ -14657,7 +14717,7 @@ export function App() {
 
   const onAnchorPointerUp = () => {
     anchorDragRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   /** Curve-handle editing. Same capture-at-drag-start discipline as
@@ -14823,7 +14883,7 @@ export function App() {
 
   const onRotatePointerUp = () => {
     rotateDragRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   /** The angle the picked layer is turned by, in degrees. Read off its
@@ -15084,7 +15144,7 @@ export function App() {
 
   const onGradHandleUp = () => {
     gradDragRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   /** Mask editing on the canvas. An ellipse mask is the box
@@ -15174,7 +15234,7 @@ export function App() {
 
   const onMaskHandleUp = () => {
     maskDragRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   /** A gradient mask's two points, dragged on the canvas: either end on
@@ -15206,14 +15266,14 @@ export function App() {
   };
   const onGradMaskUp = () => {
     gradMaskRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   const onCurveHandleUp = () => {
     handleDragRef.current = null;
     // Let go of, or Ctrl+Z after it would take it for a drag still held.
     curveDragRef.current = null;
-    if (session?.commit_preview()) refresh(session);
+    if (session && keptPreview(session)) refresh(session);
   };
 
   const jumpHistory = (delta: number) => {
@@ -18585,7 +18645,7 @@ export function App() {
       // let go of.
       if (pointersDown.current.size > 0) return;
       orphaned = false;
-      if (s.previewing() && s.commit_preview()) refresh(s);
+      if (s.previewing() && keptPreview(s)) refresh(s);
     };
     const lost = (e: PointerEvent) => {
       const t = e.target;
@@ -20706,7 +20766,7 @@ export function App() {
             // The window's own preview, which only its Apply keeps (a
             // panel's gesture ending no longer does).
             effectGesture.current = null;
-            if (session?.commit_preview()) refresh(session);
+            if (session && keptPreview(session)) refresh(session);
           }}
         />
       )}
@@ -22032,14 +22092,21 @@ export function App() {
                 const [fw, fh] = [cropFrame[2] * view.zoom, cropFrame[3] * view.zoom];
                 const tall = 56;
                 const gap = 14;
+                const left = Math.min(Math.max(fx + fw / 2, 100), Math.max(100, viewport[0] - 100));
+                // And in sight, whatever of the frame is: zoomed in to place
+                // a corner, its middle was off the screen and the pair with
+                // it, and nothing there took the crop or dropped it.
+                const room = hostRef.current?.getBoundingClientRect();
+                const foot = room
+                  ? inSight(room, room.left + left - 100, room.left + left + 100).bottom - room.top
+                  : viewport[1];
                 const top =
-                  fy + fh + gap + tall <= viewport[1]
+                  fy + fh + gap + tall <= foot
                     ? fy + fh + gap
                     : fy - gap - tall >= 0
                       ? fy - gap - tall
                       : fy + fh / 2 - tall / 2;
-                const left = Math.min(Math.max(fx + fw / 2, 100), Math.max(100, viewport[0] - 100));
-                return { top, left };
+                return { top: Math.max(8, Math.min(top, foot - tall - 8)), left };
               })()}
             >
               <button type="button" className="tool-commit" onClick={() => setCropFrame(null)}>
@@ -24584,16 +24651,16 @@ export function App() {
                       })
                     }
                     onPointerUp={() => {
-                      if (session?.commit_preview()) refresh(session);
+                      if (session && keptPreview(session)) refresh(session);
                     }}
                     // A step a key, as every other slider's: held till the
                     // focus left, six presses were one, and Undo lost them.
                     onKeyUp={() => {
-                      if (session?.commit_preview()) refresh(session);
+                      if (session && keptPreview(session)) refresh(session);
                     }}
                     onBlur={() => {
                       // Its own drag's preview, not a window's held beside it.
-                      if (session?.previewing() && session.commit_preview()) refresh(session);
+                      if (session?.previewing() && keptPreview(session)) refresh(session);
                     }}
                   />
                   <span className="num">

@@ -225,3 +225,31 @@ fn a_presenter_can_be_held_by_a_shell() {
     fn sendable<T: Send>() {}
     sendable::<Presenter>();
 }
+
+/// A window onto part of a page with a blur on it is the engine's to draw:
+/// the backend draws the window alone, and has nothing past it to blur.
+#[test]
+fn a_part_of_a_page_that_reads_past_the_window_is_handed_back() {
+    let Some(mut p) = presenter() else { return };
+    let (mut s, picture, px) = page();
+    p.sync(&serde_json::to_string(s.document()).unwrap())
+        .unwrap();
+    p.give_picture(&picture, 40, 30, px).unwrap();
+    assert!(p.draws(2.0, -40.0, -30.0, 100, 80), "a plain page is drawn");
+    let root = s.document().root();
+    let index = s.document().children_of(root).unwrap().len();
+    s.apply(Command::AddNode {
+        parent: root,
+        index,
+        node: Box::new(Node::filter(
+            "blur",
+            chitrakar_doc::Filter::GaussianBlur { sigma: 4.0 },
+        )),
+    })
+    .unwrap();
+    p.sync(&serde_json::to_string(s.document()).unwrap())
+        .unwrap();
+    assert!(p.draws(1.0, 0.0, 0.0, 120, 90), "all of it in the window");
+    assert!(!p.draws(2.0, -40.0, -30.0, 100, 80));
+    assert!(p.frame(2.0, -40.0, -30.0, 100, 80).is_none());
+}

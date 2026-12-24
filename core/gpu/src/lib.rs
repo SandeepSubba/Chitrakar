@@ -3097,10 +3097,10 @@ fn with_room(doc: &Document, view: Transform, size: (u32, u32)) -> Option<(Trans
         id: NodeId,
         space: Transform,
         size: (u32, u32),
-        room: &mut u32,
+        room: &mut Option<u32>,
         depth: usize,
     ) {
-        if depth >= chitrakar_doc::MAX_DEPTH {
+        if room.is_none() || depth >= chitrakar_doc::MAX_DEPTH {
             return;
         }
         let Ok(node) = doc.node(id) else {
@@ -3142,9 +3142,18 @@ fn with_room(doc: &Document, view: Transform, size: (u32, u32)) -> Option<(Trans
         };
         if drawn > 0.0 && past() {
             let within = chitrakar_render::effects_within(doc, id, space, 0);
+            // A frame hanging off it, casting the shadow of a layer inside
+            // that wears an effect itself: that layer's own is cut at the
+            // frame's edge before the shadow is grown, which is not drawn
+            // here as the processor draws it — the shadow was missing. Left
+            // to the processor.
+            if within > 0.0 && matches!(node.kind, NodeKind::Artboard { .. }) {
+                *room = None;
+                return;
+            }
             let m = (drawn * space.max_scale() + within).ceil();
             if m.is_finite() && m > 0.0 {
-                *room = (*room).max((m as u32).min(size.0.max(size.1)));
+                *room = room.map(|r| r.max((m as u32).min(size.0.max(size.1))));
             }
         }
         let inner = space.compose(node.transform);
@@ -3176,10 +3185,11 @@ fn with_room(doc: &Document, view: Transform, size: (u32, u32)) -> Option<(Trans
             }
         }
     }
-    let mut room = 0u32;
+    let mut room = Some(0u32);
     for &child in doc.children_of(doc.root()).unwrap_or(&[]) {
         walk(doc, child, view, size, &mut room, 0);
     }
+    let room = room?;
     if room == 0 {
         return Some((view, size));
     }

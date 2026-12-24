@@ -5223,6 +5223,84 @@ fn rect_ring(r: usvg::NonZeroRect, at: usvg::Transform) -> Vec<[f32; 2]> {
     .remove(0)
 }
 
+/// Colours read again through a filter's one table of numbers
+/// (`feColorMatrix`), on the values a screen shows or in light.
+struct Recolour {
+    by: [f32; 20],
+    in_light: bool,
+}
+
+impl Recolour {
+    fn of(&self, px: [f32; 4]) -> [f32; 4] {
+        let lit = |v: f32| match self.in_light {
+            true if v <= 0.04045 => v / 12.92,
+            true => ((v + 0.055) / 1.055).powf(2.4),
+            false => v,
+        };
+        let shown = |v: f32| match self.in_light {
+            true if v <= 0.003_130_8 => v * 12.92,
+            true => 1.055 * v.powf(1.0 / 2.4) - 0.055,
+            false => v,
+        };
+        let from = [lit(px[0]), lit(px[1]), lit(px[2]), px[3], 1.0];
+        let row = |k: usize| {
+            (0..5)
+                .map(|i| self.by[k * 5 + i] * from[i])
+                .sum::<f32>()
+                .clamp(0.0, 1.0)
+        };
+        [shown(row(0)), shown(row(1)), shown(row(2)), row(3)]
+    }
+}
+
+/// Where all a mask holds is under one filter that only recolours it: the
+/// box it works in, the space that box is said in, and the colours. Cairo
+/// says every see-through group so, and with it every PDF that Inkscape or
+/// `pdftocairo` writes out again: as a black sheet half there, turned white
+/// by such a filter. Passed over, as filters the editor has no effect for
+/// are, the sheet stayed black and hid all it was worn by.
+fn whitened(root: &usvg::Group) -> Option<(usvg::NonZeroRect, usvg::Transform, Recolour)> {
+    use usvg::filter::{ColorInterpolation, ColorMatrixKind, Input, Kind};
+    let mut at = root;
+    while at.filters().is_empty() {
+        let plain = at.opacity().get() == 1.0 && at.mask().is_none() && at.clip_path().is_none();
+        match at.children() {
+            [usvg::Node::Group(only)] if plain => at = only,
+            _ => return None,
+        }
+    }
+    if at.opacity().get() != 1.0 || at.mask().is_some() || at.clip_path().is_some() {
+        return None;
+    }
+    let [filter] = at.filters() else { return None };
+    let [step] = filter.primitives() else {
+        return None;
+    };
+    let Kind::ColorMatrix(m) = step.kind() else {
+        return None;
+    };
+    if *m.input() != Input::SourceGraphic {
+        return None;
+    }
+    let by = match m.kind() {
+        ColorMatrixKind::Matrix(v) => v.as_slice().try_into().ok()?,
+        ColorMatrixKind::LuminanceToAlpha => {
+            let mut by = [0.0; 20];
+            by[15..18].copy_from_slice(&[0.2125, 0.7154, 0.0721]);
+            by
+        }
+        _ => return None,
+    };
+    Some((
+        filter.rect(),
+        at.abs_transform(),
+        Recolour {
+            by,
+            in_light: step.color_interpolation() == ColorInterpolation::LinearRGB,
+        },
+    ))
+}
+
 /// One mask's coverage multiplied into `cover`, a `w`×`h` grid that
 /// `grid` carries the document onto; and the mask on it, if any.
 fn mask_cover(
@@ -5234,6 +5312,7 @@ fn mask_cover(
     cover: &mut [f32],
 ) -> Option<()> {
     let seen = grid.pre_concat(at);
+    let left = FILTERS_LEFT.with(|n| n.get());
     let drawn = draw_coverage(w, h, |doc| {
         // Its contents, in the space of the group wearing it — usvg's
         // word for where they stand is no better here than in a pattern.
@@ -5262,11 +5341,37 @@ fn mask_cover(
         cmds
     })?;
     let luminance = m.kind() == usvg::MaskType::Luminance;
-    for (c, px) in cover.iter_mut().zip(&drawn.pixels) {
-        let [r, g, b, a] = px.to_srgb8();
-        let a = a as f32 / 255.0;
+    let recolour = whitened(m.root());
+    if recolour.is_some() {
+        FILTERS_LEFT.with(|n| n.set(left));
+    }
+    let within = recolour
+        .as_ref()
+        .and_then(|r| Some((r.0, seen.pre_concat(r.1).invert()?)));
+    for (at, (c, px)) in cover.iter_mut().zip(&drawn.pixels).enumerate() {
+        let [r, g, b, a] = px.to_srgb8().map(|v| v as f32 / 255.0);
+        let [r, g, b, a] = match (&recolour, &within) {
+            (Some((_, _, by)), Some((rect, back))) => {
+                let mut p = usvg::tiny_skia_path::Point::from_xy(
+                    (at as u32 % w) as f32 + 0.5,
+                    (at as u32 / w) as f32 + 0.5,
+                );
+                back.map_point(&mut p);
+                // Past the filter's own box there is nothing.
+                if p.x < rect.left()
+                    || p.y < rect.top()
+                    || p.x > rect.right()
+                    || p.y > rect.bottom()
+                {
+                    [0.0; 4]
+                } else {
+                    by.of([r, g, b, a])
+                }
+            }
+            _ => [r, g, b, a],
+        };
         *c *= if luminance {
-            (0.2125 * r as f32 + 0.7154 * g as f32 + 0.0721 * b as f32) / 255.0 * a
+            (0.2125 * r + 0.7154 * g + 0.0721 * b) * a
         } else {
             a
         };
@@ -6063,17 +6168,40 @@ fn stops_of(stops: &[usvg::Stop], alpha: f32) -> Vec<GradientStop> {
         .collect()
 }
 
+/// Whether a gradient is still said in the box of what it fills. The
+/// reader carries each onto its shape's box as it reads the file — except
+/// inside a mask or a pattern that two or more things wear, which it no
+/// longer dares touch: its ramp was then a pixel long in the page's corner,
+/// and layers wearing a faded mask between them vanished. The units are not
+/// the reader's to show, but it says them when asked what it holds.
+fn left_in_box_units(paint: &usvg::Paint) -> bool {
+    let said = match paint {
+        usvg::Paint::LinearGradient(g) => format!("{g:?}"),
+        usvg::Paint::RadialGradient(g) => format!("{g:?}"),
+        _ => return false,
+    };
+    said.contains("units: ObjectBoundingBox")
+}
+
 /// A gradient in the shape's own box, 0..1 on each axis: usvg's is in
 /// user space, so its ends go through the path's transform and the
 /// gradient's own, then into the box the shape covers.
 fn gradient_of(
     paint: &usvg::Paint,
+    own: Option<usvg::NonZeroRect>,
     abs: usvg::Transform,
     bbox: [f32; 4],
     alpha: f32,
 ) -> Option<Gradient> {
     let (bw, bh) = ((bbox[2] - bbox[0]).max(1e-6), (bbox[3] - bbox[1]).max(1e-6));
+    // Carried onto the box of what it fills, where the reader left it in
+    // box units (`left_in_box_units`).
+    let placed = |t: usvg::Transform| match own.filter(|_| left_in_box_units(paint)) {
+        Some(own) => t.post_concat(usvg::Transform::from_bbox(own)),
+        None => t,
+    };
     let norm = |t: usvg::Transform, x: f32, y: f32| -> [f32; 2] {
+        let t = placed(t);
         let mut p = usvg::tiny_skia_path::Point::from_xy(x, y);
         t.map_point(&mut p);
         abs.map_point(&mut p);
@@ -6094,7 +6222,7 @@ fn gradient_of(
         // that is runs from `q1` along `B a / |B a|²`.
         usvg::Paint::LinearGradient(g) => {
             let from = norm(g.transform(), g.x1(), g.y1());
-            let m = abs.pre_concat(g.transform());
+            let m = abs.pre_concat(placed(g.transform()));
             let det = m.sx * m.sy - m.kx * m.ky;
             let d = [g.x2() - g.x1(), g.y2() - g.y1()];
             let dd = d[0] * d[0] + d[1] * d[1];
@@ -6131,7 +6259,7 @@ fn gradient_of(
         // file's on a square, and an ellipse on anything else.
         usvg::Paint::RadialGradient(g) => {
             let center = norm(g.transform(), g.cx(), g.cy());
-            let m = abs.pre_concat(g.transform());
+            let m = abs.pre_concat(placed(g.transform()));
             let det = m.sx * m.sy - m.kx * m.ky;
             let r = g.r().get();
             if det.abs() < 1e-12 || r <= 0.0 {
@@ -6160,6 +6288,11 @@ fn gradient_of(
         }
         _ => None,
     }
+}
+
+/// The box a path's paint is said in where it is said in box units.
+fn box_of(path: &usvg::Path) -> Option<usvg::NonZeroRect> {
+    path.bounding_box().to_non_zero_rect()
 }
 
 /// What a file's gradient does past its ends, said the engine's way.
@@ -6371,7 +6504,7 @@ fn shapes_in(path: &usvg::Path, t: usvg::Transform, opacity: f32) -> Painted {
                 } = &mut band.kind
                 {
                     let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
-                    *gradient = gradient_of(s.paint(), t, [x0, y0, x1, y1], 1.0);
+                    *gradient = gradient_of(s.paint(), box_of(path), t, [x0, y0, x1, y1], 1.0);
                     *fill = solid_of(s.paint(), 1.0);
                 }
                 *line = band;
@@ -6464,7 +6597,7 @@ fn painted_stroke(path: &usvg::Path, t: usvg::Transform, opacity: f32, out: &mut
     } = &mut band.kind
     {
         let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
-        *gradient = gradient_of(s.paint(), t, [x0, y0, x1, y1], alpha);
+        *gradient = gradient_of(s.paint(), box_of(path), t, [x0, y0, x1, y1], alpha);
         *fill = solid_of(s.paint(), alpha);
     }
     out.insert(at + 1, band);
@@ -6664,7 +6797,7 @@ fn shape_of(
         *fill = None;
         if let Some(f) = path.fill() {
             let alpha = f.opacity().get() * opacity;
-            *gradient = gradient_of(f.paint(), t, bbox, alpha);
+            *gradient = gradient_of(f.paint(), box_of(path), t, bbox, alpha);
             *fill = solid_of(f.paint(), alpha);
         }
         *stroke = path.stroke().and_then(|s| {
@@ -7443,6 +7576,67 @@ mod tests {
             handles.iter().any(|h| h.iter().any(|v| v.abs() > 1.0)),
             "circles nowhere near each other keep their curves"
         );
+    }
+
+    /// A faded mask worn by two layers fades both as it fades one: its
+    /// gradient, in the box of what it fills, was left a unit long.
+    #[test]
+    fn a_mask_worn_twice_keeps_its_gradient() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+            <defs>
+              <linearGradient id="g"><stop offset="0" stop-color="white"/>
+                <stop offset="1" stop-color="black"/></linearGradient>
+              <radialGradient id="r"><stop offset="0" stop-color="white"/>
+                <stop offset="1" stop-color="black"/></radialGradient>
+              <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="200">
+                <rect width="200" height="120" fill="url(#g)"/>
+                <rect y="120" width="200" height="80" fill="url(#r)"/></mask></defs>
+            <rect width="200" height="40" fill="red" mask="url(#m)"/>
+            <rect y="60" width="200" height="40" fill="blue" mask="url(#m)"/>
+            <rect y="120" width="200" height="80" fill="lime" mask="url(#m)"/></svg>"##;
+        let drawn = chitrakar_render::render(&brought_in(svg, 200, 200)).unwrap();
+        for y in [20, 80] {
+            let [left, middle, right] = [20, 100, 180].map(|x| drawn.get(x, y).a);
+            assert!(
+                left > 0.85 && (middle - 0.5).abs() < 0.05 && right < 0.15,
+                "row {y}: {left} {middle} {right}"
+            );
+        }
+        let [centre, edge] = [[100, 160], [4, 124]].map(|[x, y]| drawn.get(x, y).a);
+        assert!(centre > 0.95 && edge < 0.05, "{centre} {edge}");
+    }
+
+    /// Cairo's see-through group: a mask of a black sheet, half there, that
+    /// a filter turns white. And its other two, the sheet's holes and its
+    /// lightness taken for what shows.
+    #[test]
+    fn a_mask_recoloured_by_its_filter_lets_through_what_it_says() {
+        let through = |values: &str, fill: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>
+                <filter id="f" x="0%" y="0%" width="100%" height="100%">
+                  <feColorMatrix color-interpolation-filters="sRGB" values="{values}"/></filter>
+                <mask id="m"><g filter="url(#f)">
+                  <rect x="-10" y="-10" width="120" height="120" {fill}/></g></mask></defs>
+                <g mask="url(#m)"><rect width="60" height="100" fill="red"/>
+                  <rect x="60" width="40" height="100" fill="blue"/></g></svg>"##
+            );
+            let got = import_svg(svg.as_bytes()).unwrap();
+            assert!(got.notes.is_empty(), "{:?}", got.notes);
+            let drawn = chitrakar_render::render(&brought_in(&svg, 100, 100)).unwrap();
+            assert_eq!(drawn.get(20, 50).a, drawn.get(80, 50).a);
+            drawn.get(20, 50).a
+        };
+        let white = "0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 ";
+        let quarter = r#"fill="black" fill-opacity="0.25""#;
+        for (row, fill, want) in [
+            ("0 0 0 1 0", quarter, 0.25),
+            ("0 0 0 -1 1", quarter, 0.75),
+            ("0.2126 0.7152 0.0722 0 0", r##"fill="#808080""##, 0.5),
+        ] {
+            let got = through(&format!("{white}{row}"), fill);
+            assert!((got - want).abs() < 0.01, "{row}: {got}");
+        }
     }
 
     /// What a clip path hides stays hidden.
