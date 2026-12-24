@@ -364,15 +364,38 @@ fn ellipse_moved(rx: f32, ry: f32, t: Transform, by: f32) -> Option<Vec<[f32; 2]
     if area.abs() < 1e-9 || !area.is_finite() {
         return None;
     }
-    let walk = |k: usize| {
-        let (sin, cos) = (k as f64 / 512.0 * std::f64::consts::TAU).sin_cos();
+    let walk = |at: f64| {
+        let (sin, cos) = at.sin_cos();
         let to = |x: f64, y: f64| [a * x + c * y, b * x + d * y];
         // The point, and which way and how fast the outline runs there.
         (to(rx + rx * cos, ry + ry * sin), to(-rx * sin, ry * cos))
     };
-    let mut ring = Vec::with_capacity(512);
-    for k in 0..512 {
-        let (p, v) = walk(k);
+    // As far apart as the outline runs straight: a thin one turns all but
+    // right round within a step at either tip, and moved out it had a flat
+    // end there where the page wants a round one.
+    let mut steps: Vec<f64> = Vec::with_capacity(512);
+    let step = std::f64::consts::TAU / 256.0;
+    let turn = |m: f64, n: f64| {
+        let ((_, v), (_, w)) = (walk(m), walk(n));
+        (v[0] * w[1] - v[1] * w[0])
+            .atan2(v[0] * w[0] + v[1] * w[1])
+            .abs()
+    };
+    for k in 0..256 {
+        let mut open = vec![(k as f64 * step, (k + 1) as f64 * step, 0)];
+        while let Some((m, n, deep)) = open.pop() {
+            if deep < 30 && (deep < 1 || turn(m, n) > 0.025) {
+                let half = (m + n) / 2.0;
+                open.push((half, n, deep + 1));
+                open.push((m, half, deep + 1));
+            } else {
+                steps.push(m);
+            }
+        }
+    }
+    let mut ring = Vec::with_capacity(steps.len());
+    for at in steps {
+        let (p, v) = walk(at);
         let fast = v[0].hypot(v[1]);
         // How round it is there: `|v|³` over what `v` sweeps, which on an
         // ellipse is its area everywhere.
@@ -1579,6 +1602,45 @@ impl Session {
         ]
     }
 
+    /// The frames a change to one of `ids` can turn from one drawn on a
+    /// surface of its own to one drawn where it stands, or back, and which
+    /// each is: what it wears lands on all of it one way and on what it
+    /// covers the other. (Only those wearing or masked or faded, which for a
+    /// plain one is the same picture; every one where there are copies, as
+    /// `outline_edges` asks.)
+    fn frames_in_place(&self, ids: [Option<NodeId>; 2]) -> Vec<(NodeId, bool)> {
+        let told = |n: &Node| {
+            matches!(n.kind, NodeKind::Artboard { .. })
+                && (!n.effects.is_empty()
+                    || n.mask.is_some()
+                    || n.opacity < 1.0
+                    || n.blend != chitrakar_doc::BlendMode::Normal)
+        };
+        let mut found: Vec<NodeId> = Vec::new();
+        if self.has_copies {
+            found.extend(self.doc.nodes().filter(|(_, n)| told(n)).map(|(id, _)| *id));
+        } else {
+            for id in ids {
+                let mut next = id;
+                while let Some(at) = next {
+                    if self.doc.node(at).is_ok_and(told) && !found.contains(&at) {
+                        found.push(at);
+                    }
+                    next = self.doc.parent_of(at);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|id| (id, self.frame_in_place(id)))
+            .collect()
+    }
+
+    fn frame_in_place(&self, id: NodeId) -> bool {
+        let space = chitrakar_render::ancestor_space(&self.doc, id);
+        chitrakar_render::frame_in_place(&self.doc, id, space).unwrap_or(false)
+    }
+
     fn mark_dirty(&mut self, bounds: Bounds) {
         let Some(clip) = bounds.to_clip(self.doc.meta.width, self.doc.meta.height) else {
             return;
@@ -1722,13 +1784,20 @@ impl Session {
             _ => Told::Keep,
         };
         let into = match &cmd {
-            Command::AddNode { parent, .. } | Command::MoveNode { parent, .. } => Some(*parent),
+            Command::AddNode { parent, .. }
+            | Command::MoveNode { parent, .. }
+            | Command::RestoreSubtree { parent, .. } => Some(*parent),
             _ => None,
         };
         let edges = if batch {
             Vec::new()
         } else {
             self.outline_edges([target, into])
+        };
+        let frames = if batch {
+            Vec::new()
+        } else {
+            self.frames_in_place([target, into])
         };
         let inverse = self.doc.apply(cmd)?;
         // An outline is drawn round what is half as covered as its layer
@@ -1748,13 +1817,21 @@ impl Session {
             }
             now
         };
-        for (id, edge) in now {
-            if !edges.contains(&(id, edge)) {
-                moved = moved
-                    .union(self.bounds_of_target(Some(id)))
-                    .union(self.copies_bounds(Some(id), false))
-                    .union(self.held_bounds(Some(id)));
-            }
+        let turned = frames
+            .into_iter()
+            .filter(|(id, was)| self.doc.node(*id).is_ok() && self.frame_in_place(*id) != *was)
+            .map(|(id, _)| id);
+        let redrawn: Vec<NodeId> = now
+            .into_iter()
+            .filter(|edge| !edges.contains(edge))
+            .map(|(id, _)| id)
+            .chain(turned)
+            .collect();
+        for id in redrawn {
+            moved = moved
+                .union(self.bounds_of_target(Some(id)))
+                .union(self.copies_bounds(Some(id), false))
+                .union(self.held_bounds(Some(id)));
         }
         match held {
             Told::Keep => {}
@@ -3523,7 +3600,7 @@ impl Session {
             };
             // Only where that lies square on the picture. A frame that does
             // not has its edges repeated by the filter itself, here as on
-            // the page (`askew_frame`); the page seen from a turned group
+            // the page (`Surface::slant`); the page seen from a turned group
             // ends for a filter at the upright box round it, which is none
             // of the picture's edges.
             let square = |t: Transform| {
@@ -3532,7 +3609,17 @@ impl Session {
             };
             let ends = square(at) && (scratch.in_a_frame(gathered) || square(space));
             if !ends {
-                // (Blurred with what is round it, as it was.)
+                // (Otherwise blurred with what is round it, as it was.)
+                if scratch.in_a_frame(gathered) && chitrakar_render::askew(frame) {
+                    let laid = Transform {
+                        a: k,
+                        d: k,
+                        e: -x0 * k,
+                        f: -y0 * k,
+                        ..Default::default()
+                    };
+                    surface.slant = Some((area, laid.compose(frame)));
+                }
             } else if let chitrakar_render::Bounds::Rect(px0, py0, px1, py1) =
                 chitrakar_render::transformed_box(at, [0.0, 0.0, area.0, area.1])
             {
@@ -4836,13 +4923,33 @@ impl Session {
                 Some(at) => rings[at].clone(),
                 None => {
                     let under = self.doc.node(base)?;
-                    let NodeKind::Vector { shape, .. } = &under.kind else {
+                    let NodeKind::Vector {
+                        shape,
+                        fill,
+                        gradient,
+                        ..
+                    } = &under.kind
+                    else {
                         return Err(EngineError::BadCommand(format!(
                             "“{}” is clipped to “{}”, which has no outline to cut it to: unclip it first, or merge the layers instead",
                             self.doc.node(ordered[i])?.name,
                             under.name
                         )));
                     };
+                    // By its outline it would show what its mask hides, or,
+                    // where only its border is painted, what is inside that.
+                    if under.mask.is_some() || (fill.is_none() && gradient.is_none()) {
+                        return Err(EngineError::BadCommand(format!(
+                            "“{}” is clipped to “{}”, which {}: unclip it first, or merge the layers instead",
+                            self.doc.node(ordered[i])?.name,
+                            under.name,
+                            if under.mask.is_some() {
+                                "is masked"
+                            } else {
+                                "is only a border"
+                            }
+                        )));
+                    }
                     let t = under.transform;
                     let seen = chitrakar_render::ancestor_space(&self.doc, base)
                         .compose(t)
@@ -6819,9 +6926,14 @@ impl Session {
         parent: NodeId,
         carry: Transform,
     ) {
+        let masked = self.doc.node(kept.id).is_ok_and(|n| n.mask.is_some());
+        let still = Transform::default();
         if let Some(home) = kept.home {
             if home == parent {
                 kept.home = None;
+            }
+            if kept.mask.is_some() {
+                kept.mask_went(carry, still);
             }
             return;
         }
@@ -6877,9 +6989,15 @@ impl Session {
         };
         if cut() == Some(true) {
             kept.home = Some(from);
+            // Its mask by where it lies about the layer, not by where the
+            // two spaces are when it goes back: with its frame moved since,
+            // the layer went home and its mask did not.
+            if masked {
+                kept.mask_went(carry, still);
+            }
         } else {
             kept.transform = by.compose(kept.transform);
-            if self.doc.node(kept.id).is_ok_and(|n| n.mask.is_some()) {
+            if masked {
                 kept.mask_went(carry, by);
             }
         }
@@ -7238,10 +7356,14 @@ impl Session {
             }
             let stands = stands.unwrap_or(parent);
             let was = self.comp_space(comp, home);
-            if let Some(back) = chitrakar_render::invert(self.comp_space(comp, stands)) {
-                kept.transform = back.compose(was).compose(kept.transform);
-            }
             kept.home = (stands != parent).then_some(stands);
+            if let Some(back) = chitrakar_render::invert(self.comp_space(comp, stands)) {
+                let by = back.compose(was);
+                kept.transform = by.compose(kept.transform);
+                if kept.mask.is_some() {
+                    kept.mask_went(Transform::default(), by);
+                }
+            }
         }));
         let label = match ids.as_slice() {
             [one] => format!("Delete {}", self.doc.node(*one)?.name),
@@ -14675,6 +14797,7 @@ impl Session {
             Self::painter_order(&self.doc, self.doc.root(), &mut order);
         }
         let mut gone: Vec<(NodeId, NodeId, Transform)> = Vec::new();
+        let mut remasked: Vec<(NodeId, Transform)> = Vec::new();
         // Each parent's layers as those going back fill it.
         let mut filled: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
         let ranks: std::collections::HashMap<NodeId, u32> = comp
@@ -14746,8 +14869,20 @@ impl Session {
                     .unwrap_or_default(),
             );
             gone.push((*id, home, carry));
+            // Its mask to where the comp kept it, which is where going back
+            // carries it only while what it was in stands where it did.
+            if let (Some(by), Ok(Some(mask))) =
+                (kept.mask, self.doc.node(*id).map(|n| n.mask.as_ref()))
+            {
+                cmds.push(Command::SetMask {
+                    id: *id,
+                    mask: Some(Box::new(mask.carried_between(by, was, now))),
+                });
+                if let Some(back) = chitrakar_render::invert(carry) {
+                    remasked.push((*id, by.compose(back)));
+                }
+            }
         }
-        let mut remasked: Vec<(NodeId, Transform)> = Vec::new();
         for kept in &comp.layers {
             let Ok(node) = self.doc.node(kept.id) else {
                 continue;
@@ -14776,7 +14911,7 @@ impl Session {
                 });
             }
             // Its mask with it, where that has been taken elsewhere since.
-            // (Not of one going home, whose mask goes with it above.)
+            // (Not of one going home, whose mask is put there above.)
             if let (Some(by), Some(mask), None) = (kept.mask, &node.mask, kept.home) {
                 let space = chitrakar_render::ancestor_space(&self.doc, kept.id);
                 cmds.push(Command::SetMask {
@@ -15621,14 +15756,28 @@ impl Session {
         // children themselves are given above. A comp kept before the
         // group was made knows nothing to carry by.
         cmds.extend(self.comps_carried(|comp, kept| {
+            // How far its mask goes with the group let go of: not at all,
+            // where it had left the group already.
+            let own = children.contains(&kept.id);
+            let went = if own { group_t } else { Transform::default() };
             match kept.home {
                 // Kept in the group being let go of, though since gone from
                 // it: in what the group was in, now.
                 Some(home) if home == id => kept.home = Some(parent),
-                Some(_) => return,
-                None if !children.contains(&kept.id) => return,
+                Some(_) => {
+                    if own && kept.mask.is_some() {
+                        kept.mask_went(went, Transform::default());
+                    }
+                    return;
+                }
+                None if !own => return,
                 None => {}
             }
+            let masked = if own {
+                self.doc.node(kept.id).is_ok_and(|n| n.mask.is_some())
+            } else {
+                kept.mask.is_some()
+            };
             // A comp that does not keep the group shows it where it
             // stands, so its children are carried by that: left in the
             // group's space, a layer dragged into a group made after the
@@ -15644,8 +15793,8 @@ impl Session {
                         kept.home = group.home;
                     }
                     kept.transform = group.transform.compose(kept.transform);
-                    if self.doc.node(kept.id).is_ok_and(|n| n.mask.is_some()) {
-                        kept.mask_went(group_t, group.transform);
+                    if masked {
+                        kept.mask_went(went, group.transform);
                     }
                     kept.visible &= group.visible;
                     // And the fade it had there, where the group's is handed
@@ -15656,8 +15805,8 @@ impl Session {
                 }
                 None => {
                     kept.transform = group_t.compose(kept.transform);
-                    if kept.mask.is_some() {
-                        kept.mask_went(group_t, group_t);
+                    if masked && (kept.mask.is_some() || !own) {
+                        kept.mask_went(went, group_t);
                     }
                     if hand_fade {
                         kept.opacity *= group_fade;
@@ -35288,6 +35437,202 @@ mod tests {
         }
         s.undo().unwrap();
         assert!(page(&s) == before);
+    }
+
+    /// A masked layer kept in one frame by a comp, dragged to another and
+    /// its own frame moved, goes home with its mask about it.
+    #[test]
+    fn a_layer_goes_home_with_its_mask_though_its_frame_moved() {
+        let mut s = Session::new(700, 300, ColorMode::Rgb);
+        let a = s.add_artboard("A", 10.0, 10.0, 200.0, 200.0, None).unwrap();
+        let b = s
+            .add_artboard("B", 240.0, 10.0, 200.0, 200.0, None)
+            .unwrap();
+        let pic = add_rect(&mut s, "pic", 100.0, 100.0);
+        s.reparent(pic, a, 0).unwrap();
+        s.apply(Command::SetTransform {
+            id: pic,
+            transform: Transform::translation(40.0, 40.0),
+        })
+        .unwrap();
+        s.apply(Command::SetMask {
+            id: pic,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Ellipse { rx: 40.0, ry: 40.0 },
+                    transform: Transform::translation(50.0, 50.0),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let mask_at = |s: &Session| {
+            let node = s.document().node(pic).unwrap();
+            match &node.mask.as_ref().unwrap().kind {
+                chitrakar_doc::MaskKind::Vector { transform, .. } => [transform.e, transform.f],
+                other => panic!("{other:?}"),
+            }
+        };
+        s.keep_comp("k").unwrap();
+        s.reparent(pic, b, 0).unwrap();
+        s.apply(Command::SetTransform {
+            id: a,
+            transform: Transform::translation(470.0, 60.0),
+        })
+        .unwrap();
+        s.keep_comp("away").unwrap();
+        let away = mask_at(&s);
+        for _ in 0..2 {
+            s.apply_comp("k").unwrap();
+            assert_eq!(s.document().parent_of(pic), Some(a));
+            let [x, y] = mask_at(&s);
+            assert!(
+                (x - 50.0).abs() < 0.01 && (y - 50.0).abs() < 0.01,
+                "{x},{y}"
+            );
+            assert!(s.comp_showing("k"));
+            s.apply_comp("away").unwrap();
+            let [x, y] = mask_at(&s);
+            assert!(
+                (x - away[0]).abs() < 0.01 && (y - away[1]).abs() < 0.01,
+                "{x},{y}"
+            );
+        }
+    }
+
+    /// What a shape is clipped to but not picked is masked, or only a
+    /// border: the two cannot be combined by its outline, and it is said.
+    #[test]
+    fn a_shape_clipped_to_a_masked_one_is_not_combined_unsaid() {
+        for masked in [true, false] {
+            let mut s = Session::new(300, 200, ColorMode::Rgb);
+            let square = add_rect(&mut s, "square", 60.0, 60.0);
+            let badge = add_rect(&mut s, "badge", 120.0, 120.0);
+            let banner = add_rect(&mut s, "banner", 200.0, 30.0);
+            s.apply(Command::SetClipped {
+                id: banner,
+                clipped: true,
+            })
+            .unwrap();
+            if masked {
+                s.apply(Command::SetMask {
+                    id: badge,
+                    mask: Some(Box::new(chitrakar_doc::Mask {
+                        kind: chitrakar_doc::MaskKind::Vector {
+                            shape: VectorShape::Ellipse { rx: 30.0, ry: 30.0 },
+                            transform: Transform::default(),
+                        },
+                        invert: false,
+                        feather: 0.0,
+                    })),
+                })
+                .unwrap();
+            } else {
+                let mut kind = s.document().node(badge).unwrap().kind.clone();
+                if let NodeKind::Vector { fill, stroke, .. } = &mut kind {
+                    *stroke = fill.take().map(|color| chitrakar_doc::Stroke {
+                        color,
+                        width: 4.0,
+                        widths: Vec::new(),
+                        dash: Vec::new(),
+                        dash_offset: 0.0,
+                        cap: chitrakar_doc::StrokeCap::Butt,
+                        join: chitrakar_doc::StrokeJoin::Miter,
+                        align: None,
+                        start_marker: Default::default(),
+                        end_marker: Default::default(),
+                    });
+                }
+                s.apply(Command::SetKind {
+                    id: badge,
+                    kind: Box::new(kind),
+                })
+                .unwrap();
+            }
+            let said = s
+                .boolean_nodes(&[square, banner], "union")
+                .unwrap_err()
+                .to_string();
+            let why = if masked { "is masked" } else { "only a border" };
+            assert!(said.contains(why), "{said}");
+        }
+    }
+
+    /// The offset of a thin ellipse is round at its tips: every point of it
+    /// is as far from the ellipse as it was moved.
+    #[test]
+    fn a_thin_ellipse_moved_out_has_round_ends() {
+        for (rx, ry, by) in [
+            (60.0f32, 1.0f32, 30.0f32),
+            (1.0, 80.0, 35.0),
+            (50.0, 40.0, 10.0),
+        ] {
+            let ring = ellipse_moved(rx, ry, Transform::default(), by).unwrap();
+            assert!(ring.len() < 2000, "{} points", ring.len());
+            for (i, p) in ring.iter().enumerate() {
+                let q = ring[(i + 1) % ring.len()];
+                let mid = [(p[0] + q[0]) / 2.0 - rx, (p[1] + q[1]) / 2.0 - ry];
+                let far = (0..20000)
+                    .map(|k| {
+                        let (sin, cos) = (k as f32 / 20000.0 * std::f32::consts::TAU).sin_cos();
+                        (rx * cos - mid[0]).hypot(ry * sin - mid[1])
+                    })
+                    .fold(f32::MAX, f32::min);
+                assert!((far - by).abs() < 0.05, "{rx} by {ry}: {far} at {mid:?}");
+            }
+        }
+    }
+
+    /// A blend put on a layer in a frame wearing a colour overlay turns the
+    /// whole frame from one way of drawing to the other, and all of it is
+    /// drawn again.
+    #[test]
+    fn a_blend_inside_a_frame_with_an_overlay_repaints_the_frame() {
+        let mut s = Session::new(200, 150, ColorMode::Rgb);
+        add_rect(&mut s, "ground", 200.0, 150.0);
+        let white: chitrakar_color::AuthoredColor =
+            serde_json::from_str(r#"{"Srgb":{"r":1.0,"g":1.0,"b":1.0,"a":1.0}}"#).unwrap();
+        let red: chitrakar_color::AuthoredColor =
+            serde_json::from_str(r#"{"Srgb":{"r":1.0,"g":0.0,"b":0.0,"a":1.0}}"#).unwrap();
+        let frame = s
+            .add_artboard("card", 30.0, 20.0, 140.0, 110.0, Some(white))
+            .unwrap();
+        s.apply(Command::SetEffects {
+            id: frame,
+            effects: vec![chitrakar_doc::Effect::ColorOverlay {
+                color: red,
+                opacity: 0.5,
+            }],
+        })
+        .unwrap();
+        let rect = add_rect(&mut s, "rect", 50.0, 50.0);
+        s.reparent(rect, frame, 0).unwrap();
+        let _ = s.render();
+        for blend in [
+            chitrakar_doc::BlendMode::Multiply,
+            chitrakar_doc::BlendMode::Normal,
+        ] {
+            s.apply(Command::SetBlendMode { id: rect, blend }).unwrap();
+            let shown = s.render().unwrap().to_srgb8();
+            let fresh = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+            assert!(shown == fresh, "the frame is repainted for {blend:?}");
+        }
+        // And taken away and brought back, blended.
+        s.apply(Command::SetBlendMode {
+            id: rect,
+            blend: chitrakar_doc::BlendMode::Multiply,
+        })
+        .unwrap();
+        s.apply(Command::RemoveNode { id: rect }).unwrap();
+        for back in [false, true] {
+            if back {
+                s.undo().unwrap();
+            }
+            let shown = s.render().unwrap().to_srgb8();
+            let fresh = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+            assert!(shown == fresh, "and as it goes and comes: {back}");
+        }
     }
 
     /// A layer dragged into a group that came from another frame goes back

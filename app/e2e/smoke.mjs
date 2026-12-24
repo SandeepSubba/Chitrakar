@@ -1576,9 +1576,11 @@ assert(px[3] === 255 && px[0] < 80, `stroke band painted (got ${px})`);
 {
   // Dark and opaque: bare canvas is transparent, and a transparent pixel
   // reads zero on every channel, which "dark" alone would take for ink.
+  // (Half way from the fill: the pixel the edge itself crosses is part of
+  // each, and either side of it is what is asked.)
   const band = async (x) => {
     const px = await canvasPixel(x, 400);
-    return px[3] > 200 && px[0] < 80;
+    return px[3] > 200 && px[0] < 150;
   };
   const across = async () => [await band(296), await band(298), await band(302)];
   const side = async (which) => {
@@ -3236,7 +3238,7 @@ assert(
   assert(
     await page.evaluate(() => {
       const el = document.activeElement;
-      const added = [...document.querySelectorAll(".effects .effect")].pop();
+      const added = document.querySelector(".effects .effect");
       if (!el || !added?.contains(el)) return false;
       const r = el.getBoundingClientRect();
       return r.top >= 0 && r.bottom <= window.innerHeight;
@@ -3308,20 +3310,21 @@ assert(
   // picture from one over it, so the stack can be rearranged.
   const stackOrder = () =>
     page.$$eval(".effect .effect-head span", (els) => els.map((e) => e.textContent));
+  // Topmost first, as the layers are listed.
   assert(
-    (await stackOrder()).join() === "Outline,Inner shadow",
+    (await stackOrder()).join() === "Inner shadow,Outline",
     `the stack lists them in order (${await stackOrder()})`,
   );
   await page.click('button[aria-label="Move Outline up"]');
   await page.waitForTimeout(300);
   assert(
-    (await stackOrder()).join() === "Inner shadow,Outline",
+    (await stackOrder()).join() === "Outline,Inner shadow",
     `moving one up rearranged the stack (${await stackOrder()})`,
   );
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
   assert(
-    (await stackOrder()).join() === "Outline,Inner shadow",
+    (await stackOrder()).join() === "Inner shadow,Outline",
     "and the rearrangement undoes",
   );
   await page.click('button[aria-label="Remove Outline"]');
@@ -3381,7 +3384,7 @@ assert(
   const rim = await canvasPixel(497, 200);
   const middle = await canvasPixel(300, 200);
   assert(
-    (await stackOrder()).join() === "Outer glow,Inner glow" && rim[0] > middle[0] + 40,
+    (await stackOrder()).join() === "Inner glow,Outer glow" && rim[0] > middle[0] + 40,
     `an inner glow lights the shape's own edge (${rim} against ${middle})`,
   );
   const unchoked = rim[0];
@@ -25209,7 +25212,96 @@ assert(
     (await p.locator(".panel ul li .layer-name").allTextContents()).join() === "Rect 1",
     "a PDF looked at for a while and let go of gives the page back as it was",
   );
+  // And one opened while the first one's window stands is opened over the
+  // work too, not over the empty page put up for the first.
+  for (const name of ["two.pdf", "three.pdf"]) {
+    await p.locator('input[accept^=".chitra,"]').setInputFiles({ name, mimeType: "application/pdf", buffer: Buffer.from(pdf) });
+    await p.waitForSelector('[role=dialog]', { timeout: 15000 });
+    await p.waitForTimeout(1500);
+  }
+  for (let i = 0; i < 3 && (await p.locator("[role=dialog]").count()); i++) {
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(500);
+  }
+  assert(
+    (await p.locator(".panel ul li .layer-name").allTextContents()).join() === "Rect 1",
+    "nor is it lost under two of them",
+  );
   await ctx.close();
+}
+
+// 9cv4. Three tabs with work, opened again one after another: each offers
+// its own, and taking it back leaves the others' where they are. A tab that
+// had another's slot wrote its own work there, over the other's. And one
+// that comes back to nothing of its own, drawn on while it asks the others,
+// keeps what is drawn.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const go = async (p) => {
+    await p.goto("http://localhost:8123/");
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(700);
+  };
+  const draw = async (p, key) => {
+    const r = await p.locator("#engine-page").boundingBox();
+    await p.keyboard.press(key);
+    await p.mouse.move(r.x + 40, r.y + 40);
+    await p.mouse.down();
+    await p.mouse.move(r.x + 120, r.y + 100, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(100);
+  };
+  const names = async (p) => (await p.locator(".panel ul li .layer-name").allTextContents()).join();
+  const tabs = [];
+  for (const [key, name] of [["r", "Rect 1"], ["e", "Ellipse 1"], ["l", "Line 1"]]) {
+    const p = await ctx.newPage();
+    p.on("dialog", (d) => d.accept());
+    await go(p);
+    await p.waitForTimeout(700);
+    await draw(p, key);
+    await p.waitForTimeout(2200);
+    tabs.push({ p, name: (await names(p)) || name });
+  }
+  for (const { p } of tabs) await p.goto("about:blank");
+  for (const k of [1, 0, 2]) {
+    const { p, name } = tabs[k];
+    await go(p);
+    await p.waitForSelector(".recover", { timeout: 8000 });
+    await p.waitForTimeout(1500);
+    const said = await p.locator(".recover:not(.import-notes)").textContent();
+    assert(said.includes("last session"), `tab ${k + 1} is offered its own (${said})`);
+    await p.click(".recover >> text=Restore");
+    await p.waitForTimeout(1800);
+    assert((await names(p)) === name, `and has it back (${await names(p)}, was ${name})`);
+  }
+  await ctx.close();
+
+  const again = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const t = await again.newPage();
+  t.on("dialog", (d) => d.accept());
+  await go(t);
+  await t.goto("about:blank");
+  const y = await again.newPage();
+  y.on("dialog", (d) => d.accept());
+  await go(y);
+  await y.waitForTimeout(700);
+  await draw(y, "e");
+  await y.waitForTimeout(2200);
+  await y.close();
+  await t.goto("http://localhost:8123/");
+  await t.waitForSelector(".recover");
+  await draw(t, "r");
+  await t.waitForTimeout(150);
+  await t.reload();
+  await t.waitForSelector(".recover");
+  const back = [];
+  for (let i = 0; i < 2; i++) {
+    await t.click(".recover >> text=Restore");
+    await t.waitForTimeout(1500);
+    back.push(await names(t));
+  }
+  assert(back.sort().join(" and ") === "Ellipse 1 and Rect 1", `what was drawn while it asked is kept, and the closed tab's too (${back.join(" and ")})`);
+  await again.close();
 }
 
 // 9da. The seventeenth audit, of the whole editor. A reload wrote its empty
@@ -28158,6 +28250,17 @@ assert(
     "and Escape after leaves the colour chosen",
   );
 
+  // Fill unticked and ticked again is the fill it had.
+  const fillBox = p.locator('input[aria-label="Fill enabled"]');
+  await fillBox.uncheck();
+  await p.waitForTimeout(100);
+  await fillBox.check();
+  await p.waitForTimeout(100);
+  assert(
+    (await p.locator('input[aria-label="Fill color"]').inputValue()) === "#00ff00",
+    "Fill ticked again brings back the colour it had",
+  );
+
   // Turned, with a ramp: its angle at the slider's near end.
   const turn = p.locator('input[aria-label="Angle"]');
   await turn.fill("45");
@@ -28263,6 +28366,115 @@ assert(
   }
   assert(following === 0, `Detach lets go of both (${following} still following)`);
   await ctx.close();
+}
+
+// 9fa. The hundred-and-thirty-seventh audit. A marquee held square is
+// square; undo lets a crop frame go before it takes a step; several pictures
+// are placed together; and on a touch screen a press after typing lands
+// where it is pressed, though the keyboard was still composing the word and
+// the box had scrolled away.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const steps = () => p.locator(".history li:not(.history-start):not(.future)").count();
+  const off = [];
+  for (let i = 0; i < 8; i++) {
+    await p.keyboard.press("m");
+    await p.mouse.move(g.x + 40 + i * 7.3, g.y + 30 + i * 5.7);
+    await p.mouse.down();
+    await p.keyboard.down("Shift");
+    await p.mouse.move(g.x + 140 + i * 11.7, g.y + 90, { steps: 3 });
+    await p.mouse.up();
+    await p.keyboard.up("Shift");
+    await p.waitForTimeout(80);
+    const [w, h] = await p.locator(".ants").first().evaluate((el) => {
+      const b = el.getBBox();
+      return [b.width, b.height];
+    });
+    if (Math.abs(w - h) > 0.05) off.push(`${w}×${h}`);
+    await p.keyboard.press("Control+d");
+  }
+  assert(off.length === 0, `a marquee held square is square (${off.join(", ") || "8 of 8"})`);
+
+  const png = async (ink) =>
+    Buffer.from(
+      await p.evaluate((ink) => {
+        const c = document.createElement("canvas");
+        [c.width, c.height] = [400, 300];
+        const g = c.getContext("2d");
+        g.fillStyle = ink;
+        g.fillRect(0, 0, 400, 300);
+        return c.toDataURL("image/png").split(",")[1];
+      }, ink),
+      "base64",
+    );
+  await p.setInputFiles('input[accept^="image/*,"]', [
+    { name: "one.png", mimeType: "image/png", buffer: await png("#c00000") },
+    { name: "two.png", mimeType: "image/png", buffer: await png("#0000c0") },
+  ]);
+  await p.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 2, null, { timeout: 8000 });
+  assert(true, "two pictures picked in Place are both placed");
+  const before = await steps();
+  await p.keyboard.press("c");
+  const b = await p.locator("#engine-page").boundingBox();
+  await p.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.2);
+  await p.mouse.down();
+  await p.mouse.move(b.x + b.width * 0.7, b.y + b.height * 0.7, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  const handles = () => p.locator(".crop-handle").count();
+  assert((await handles()) > 0, "a crop frame is drawn");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  assert((await handles()) === 0 && (await steps()) === before, `undo lets go of the frame and takes no step (${await steps()} of ${before})`);
+  await ctx.close();
+
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  await phone.addInitScript(() => localStorage.setItem("chitrakar:prefs", JSON.stringify({ recentColors: ["#ff0000", "#00aa00", "#0000ff"] })));
+  const q = await phone.newPage();
+  q.on("dialog", (d) => d.accept());
+  await q.goto("http://localhost:8123/");
+  await q.waitForSelector("#engine-canvas");
+  await q.waitForTimeout(1200);
+  const cdp = await phone.newCDPSession(q);
+  const tap = async (x, y) => {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await q.waitForTimeout(50);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await q.waitForTimeout(300);
+  };
+  const chip = await q.locator('button[aria-label="Recent colour #0000ff"]').first().boundingBox();
+  assert(chip.width >= 24 && chip.height >= 24, `a colour used lately is large enough for a finger (${chip.width}×${chip.height})`);
+  const at = await q.locator("#engine-page").boundingBox();
+  await q.locator('.toolbar button[aria-label="Text"]').first().click();
+  await tap(at.x + 30, at.y + 60);
+  await cdp.send("Input.insertText", { text: "Fourth" });
+  await tap(300, 100);
+  await q.locator('button[aria-label="Layers panel"]').click();
+  const box = q.locator('textarea[aria-label="Text content"]');
+  await box.click();
+  await q.setViewportSize({ width: 390, height: 544 });
+  await q.waitForTimeout(400);
+  await q.keyboard.press("Control+a");
+  for (let i = 1; i <= 5; i++) {
+    await cdp.send("Input.imeSetComposition", { text: "Panel".slice(0, i), selectionStart: i, selectionEnd: i });
+    await q.waitForTimeout(40);
+  }
+  const bold = q.locator('button[aria-label="Bold"]').first();
+  await bold.evaluate((e) => e.scrollIntoView({ block: "center" }));
+  await q.waitForTimeout(400);
+  const [hid, to] = [await box.boundingBox(), await bold.boundingBox()];
+  await tap(to.x + to.width / 2, to.y + to.height / 2);
+  assert(
+    (await bold.getAttribute("aria-pressed")) === "true" && (await box.inputValue()) === "Panel",
+    `a press lands with a word still composing in a box scrolled away (${Math.round(hid.y)}, ${await bold.getAttribute("aria-pressed")}, ${await box.inputValue()})`,
+  );
+  await phone.close();
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

@@ -390,6 +390,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    let measured;
+    let data = match sizes_as_meant(data) {
+        Some(q) => {
+            measured = q;
+            &measured[..]
+        }
+        None => data,
+    };
     let mut opt = usvg::Options::default();
     // A picture the file holds that is stored on its side (a camera's
     // JPEG with Orientation 5 to 8) is handed to the reader upright:
@@ -447,6 +455,10 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 None => data,
             };
             let data = match spaces_before_spans(&data) {
+                Some(put_right) => std::sync::Arc::new(put_right),
+                None => data,
+            };
+            let data = match sizes_as_meant(&data) {
                 Some(put_right) => std::sync::Arc::new(put_right),
                 None => data,
             };
@@ -917,6 +929,23 @@ fn left_out(data: &[u8]) -> Vec<String> {
                 said.push('\n');
             }
         }
+    }
+    let clips = ["polygon(", "circle(", "ellipse(", "inset(", "path("];
+    let clipped_by_shape = |css: &str| {
+        css.split("clip-path").skip(1).any(|rest| {
+            let value = rest.trim_start_matches([' ', ':']);
+            clips.iter().any(|f| value.starts_with(f))
+        })
+    };
+    let by_attribute = doc
+        .descendants()
+        .filter_map(|n| n.attribute("clip-path"))
+        .any(|v| clips.iter().any(|f| v.trim_start().starts_with(f)));
+    if by_attribute || clipped_by_shape(&said) {
+        notes.push(
+            "what is cut to a shape written in CSS (clip-path: circle(), polygon()…) comes in whole"
+                .into(),
+        );
     }
     if modern_colours(&said) {
         notes.push(
@@ -1955,6 +1984,285 @@ fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
     }
     out.push_str(&text[kept..]);
     Some(out.into_bytes())
+}
+
+/// The file with sizes said as the reader takes them: a symbol's own width
+/// and height given to a use of it that has none (it took the page's, and an
+/// icon forty-eight wide filled it); a use's percentages in units (it takes
+/// a symbol's of the size it has just worked out, a half of a half); a
+/// shape's geometry written in its style, which it passes over; and dashes
+/// a shape measures by a length of its own (`pathLength`, as every ring
+/// chart does), by the length it is. `None` where there is none of it.
+fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let uses = text.contains("<symbol") || text.contains(":symbol");
+    let measured = text.contains("pathLength");
+    let styled = text.contains("style");
+    if !uses && !measured && !styled {
+        return None;
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    type N<'a, 'b> = usvg::roxmltree::Node<'a, 'b>;
+    let number = |v: &str| {
+        let v = v.trim();
+        let v = v.strip_suffix("px").unwrap_or(v);
+        v.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+    };
+    let styles = |node: N| -> Vec<(String, String)> {
+        node.attribute("style")
+            .unwrap_or("")
+            .split(';')
+            .filter_map(|d| d.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect()
+    };
+    let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // An attribute given a value, in its place or after the element's name.
+    let mut say = |node: N, name: &str, value: &str| {
+        let value = value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        if let Some(a) = node.attributes().find(|a| a.name() == name) {
+            changes.push((a.range_value(), value));
+            return;
+        }
+        let start = node.range().start;
+        let Some(tag) = text.get(start..).filter(|t| t.starts_with('<')) else {
+            return;
+        };
+        let Some(end) = tag.find(|c: char| c.is_whitespace() || c == '/' || c == '>') else {
+            return;
+        };
+        changes.push((start + end..start + end, format!(" {name}=\"{value}\"")));
+    };
+    let symbols: std::collections::HashMap<&str, N> = doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "symbol")
+        .filter_map(|n| Some((n.attribute("id")?, n)))
+        .collect();
+    let root = doc.root_element();
+    // The page in its own units, which a percentage is of.
+    let page: Option<[f64; 2]> = match root.attribute("viewBox") {
+        Some(v) => {
+            let v: Vec<f64> = v
+                .split([' ', ',', '\n', '\t'])
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            (v.len() == 4).then(|| [v[2], v[3]])
+        }
+        None => root
+            .attribute("width")
+            .and_then(number)
+            .zip(root.attribute("height").and_then(number))
+            .map(|(w, h)| [w, h]),
+    };
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let kind = node.tag_name().name();
+        if kind == "use" {
+            let href = node
+                .attribute(("http://www.w3.org/1999/xlink", "href"))
+                .or_else(|| node.attribute("href"))
+                .and_then(|h| h.trim().strip_prefix('#'));
+            let Some(symbol) = href.and_then(|h| symbols.get(h)) else {
+                continue;
+            };
+            let on_the_page = node
+                .ancestors()
+                .skip(1)
+                .find(|a| matches!(a.tag_name().name(), "svg" | "symbol"))
+                == Some(root);
+            for (name, across) in [("x", 0), ("y", 1), ("width", 0), ("height", 1)] {
+                let own = node.attribute(name);
+                let sized = matches!(name, "width" | "height");
+                let value = match own {
+                    Some(v) => v,
+                    None if sized => match symbol.attribute(name) {
+                        Some(v) if v.trim() != "100%" && v.trim() != "auto" => v,
+                        _ => continue,
+                    },
+                    None => continue,
+                };
+                let part = value
+                    .trim()
+                    .strip_suffix('%')
+                    .and_then(|p| p.trim().parse::<f64>().ok());
+                match (part, page) {
+                    // (All of it is what it takes with nothing said, and
+                    // reads right.)
+                    (Some(part), _) if sized && part == 100.0 => {}
+                    (Some(part), Some(page)) if on_the_page => {
+                        say(node, name, &format!("{}", part / 100.0 * page[across]));
+                    }
+                    (None, _) if own.is_none() => say(node, name, value),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let takes: &[&str] = match kind {
+            "rect" => &["x", "y", "width", "height", "rx", "ry"],
+            "image" => &["x", "y", "width", "height"],
+            "circle" => &["cx", "cy", "r"],
+            "ellipse" => &["cx", "cy", "rx", "ry"],
+            "path" => &["d"],
+            "line" | "polyline" | "polygon" => &[],
+            _ => continue,
+        };
+        let own = styles(node);
+        let declared = |name: &str| {
+            own.iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.trim_end_matches("!important").trim().to_string())
+        };
+        let mut geometry: std::collections::HashMap<&str, String> = Default::default();
+        for &name in takes {
+            let Some(value) = declared(name) else {
+                continue;
+            };
+            let value = if name == "d" {
+                let inner = value
+                    .strip_prefix("path(")
+                    .and_then(|v| v.strip_suffix(')'))
+                    .map(|v| v.trim().trim_matches(['"', '\'']).to_string());
+                match inner {
+                    Some(d) => d,
+                    None => continue,
+                }
+            } else if number(&value).is_some()
+                || value
+                    .strip_suffix('%')
+                    .is_some_and(|p| p.trim().parse::<f64>().is_ok())
+            {
+                value
+            } else {
+                continue;
+            };
+            say(node, name, &value);
+            geometry.insert(name, value);
+        }
+        let Some(said) = node
+            .attribute("pathLength")
+            .and_then(number)
+            .filter(|l| *l > 0.0)
+        else {
+            continue;
+        };
+        let at = |name: &str| {
+            geometry
+                .get(name)
+                .map(String::as_str)
+                .or_else(|| node.attribute(name))
+        };
+        let Some(length) = outline_length(
+            kind,
+            &|name| at(name).and_then(number),
+            at("d"),
+            at("points"),
+        ) else {
+            continue;
+        };
+        let k = length / said;
+        // As it is given: by its style, its attribute, or what it is in.
+        let given = |name: &str| {
+            node.ancestors().find_map(|a| {
+                styles(a)
+                    .into_iter()
+                    .rev()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v)
+                    .or_else(|| a.attribute(name).map(str::to_string))
+            })
+        };
+        let scaled = |v: &str| -> Option<String> {
+            let parts: Option<Vec<String>> = v
+                .split([' ', ',', '\n', '\t'])
+                .filter(|p| !p.is_empty())
+                .map(|p| number(p).map(|n| format!("{}", n * k)))
+                .collect();
+            parts.filter(|p| !p.is_empty()).map(|p| p.join(","))
+        };
+        let Some(dashes) = given("stroke-dasharray").and_then(|v| scaled(&v)) else {
+            continue;
+        };
+        let mut style = node.attribute("style").unwrap_or("").trim().to_string();
+        if !style.is_empty() && !style.ends_with(';') {
+            style.push(';');
+        }
+        style.push_str(&format!("stroke-dasharray:{dashes}"));
+        if let Some(offset) = given("stroke-dashoffset").and_then(|v| scaled(&v)) {
+            style.push_str(&format!(";stroke-dashoffset:{offset}"));
+        }
+        say(node, "style", &style);
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    changes.sort_by_key(|(at, _)| at.start);
+    let mut out = String::with_capacity(text.len());
+    let mut kept = 0;
+    for (at, said) in changes {
+        if at.start < kept {
+            continue;
+        }
+        out.push_str(text.get(kept..at.start)?);
+        out.push_str(&said);
+        kept = at.end;
+    }
+    out.push_str(&text[kept..]);
+    Some(out.into_bytes())
+}
+
+/// How long the outline of a shape a file writes is, in its own units.
+fn outline_length(
+    kind: &str,
+    size: &dyn Fn(&str) -> Option<f64>,
+    d: Option<&str>,
+    points: Option<&str>,
+) -> Option<f64> {
+    use kurbo::Shape;
+    const FINE: f64 = 1e-3;
+    let length = match kind {
+        "circle" => std::f64::consts::TAU * size("r")?,
+        "ellipse" => {
+            kurbo::Ellipse::new((0.0, 0.0), (size("rx")?, size("ry")?), 0.0).perimeter(FINE)
+        }
+        "rect" => {
+            let (w, h) = (size("width")?, size("height")?);
+            let (rx, ry) = (size("rx"), size("ry"));
+            let rx = rx.or(ry).unwrap_or(0.0).clamp(0.0, w / 2.0);
+            let ry = size("ry").or(size("rx")).unwrap_or(0.0).clamp(0.0, h / 2.0);
+            let corners = if rx > 0.0 && ry > 0.0 {
+                kurbo::Ellipse::new((0.0, 0.0), (rx, ry), 0.0).perimeter(FINE)
+            } else {
+                2.0 * (rx + ry) * 2.0
+            };
+            2.0 * (w - 2.0 * rx) + 2.0 * (h - 2.0 * ry) + corners
+        }
+        "line" => {
+            let of = |n: &str| size(n).unwrap_or(0.0);
+            (of("x2") - of("x1")).hypot(of("y2") - of("y1"))
+        }
+        "polyline" | "polygon" => {
+            let n: Vec<f64> = path_numbers(points?).collect();
+            let mut at: Vec<[f64; 2]> = n.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+            if kind == "polygon" {
+                at.push(*at.first()?);
+            }
+            at.windows(2)
+                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                .sum()
+        }
+        "path" => kurbo::BezPath::from_svg(d?).ok()?.perimeter(FINE),
+        _ => return None,
+    };
+    (length.is_finite() && length > 0.0).then_some(length)
 }
 
 /// A `filter`'s value with what it names that is not `held` left out, and
@@ -3207,6 +3515,84 @@ fn effects_of(
     Some((out, fade))
 }
 
+/// Whether what a filter is laid on is seen in what it makes: its picture
+/// read anywhere, or its shape where it stands. Sketch draws a shadow as a
+/// copy of the shape, in black, under a filter that gives back the shadow
+/// alone, and a paper's grain is a rectangle under nothing but noise: with
+/// the filter passed over, the black copy came in over the drawing.
+fn shows_its_source(filter: &usvg::filter::Filter) -> bool {
+    use usvg::filter::{CompositeOperator as Op, Input, Kind, Primitive};
+    // Whether an input goes back to what the filter is laid on.
+    fn reads(prims: &[Primitive], at: usize, input: &Input, depth: usize) -> bool {
+        match input {
+            Input::SourceGraphic | Input::SourceAlpha => true,
+            Input::Reference(name) => prims[..at]
+                .iter()
+                .rposition(|p| p.result() == name)
+                .is_some_and(|k| {
+                    depth > 16
+                        || inputs(prims[k].kind())
+                            .into_iter()
+                            .any(|i| reads(prims, k, i, depth + 1))
+                }),
+        }
+    }
+    type Seen = std::collections::HashSet<(usize, bool)>;
+    fn walk(prims: &[Primitive], at: usize, moved: bool, seen: &mut Seen) -> bool {
+        let kind = prims[at].kind();
+        // Moved or softened, or taken out of itself moved, its shape is a
+        // shadow and not the shape.
+        let moved = moved
+            || match kind {
+                Kind::GaussianBlur(_) | Kind::Offset(_) | Kind::Morphology(_) => true,
+                Kind::Composite(k) => match k.operator() {
+                    Op::Out | Op::Xor => true,
+                    Op::In => reads(prims, at, k.input1(), 0) && reads(prims, at, k.input2(), 0),
+                    Op::Arithmetic { k1, k2, k3, .. } => k1.min(k2).min(k3) < 0.0,
+                    _ => false,
+                },
+                _ => false,
+            };
+        if !seen.insert((at, moved)) {
+            return false;
+        }
+        let read = match kind {
+            Kind::Composite(k) if k.operator() == Op::Out => vec![k.input1()],
+            _ => inputs(kind),
+        };
+        read.into_iter().any(|input| match input {
+            Input::SourceGraphic => true,
+            Input::SourceAlpha => !moved,
+            // (The latest of that name before the one that reads it.)
+            Input::Reference(name) => prims[..at]
+                .iter()
+                .rposition(|p| p.result() == name)
+                .is_some_and(|k| walk(prims, k, moved, seen)),
+        })
+    }
+    fn inputs(kind: &Kind) -> Vec<&Input> {
+        match kind {
+            Kind::Blend(k) => vec![k.input1(), k.input2()],
+            Kind::Composite(k) => vec![k.input1(), k.input2()],
+            Kind::DisplacementMap(k) => vec![k.input1(), k.input2()],
+            Kind::ColorMatrix(k) => vec![k.input()],
+            Kind::ComponentTransfer(k) => vec![k.input()],
+            Kind::ConvolveMatrix(k) => vec![k.input()],
+            Kind::DiffuseLighting(k) => vec![k.input()],
+            Kind::DropShadow(k) => vec![k.input()],
+            Kind::GaussianBlur(k) => vec![k.input()],
+            Kind::Morphology(k) => vec![k.input()],
+            Kind::Offset(k) => vec![k.input()],
+            Kind::SpecularLighting(k) => vec![k.input()],
+            Kind::Tile(k) => vec![k.input()],
+            Kind::Merge(k) => k.inputs().iter().collect(),
+            Kind::Flood(_) | Kind::Image(_) | Kind::Turbulence(_) => Vec::new(),
+        }
+    }
+    let prims = filter.primitives();
+    prims.is_empty() || walk(prims, prims.len() - 1, false, &mut Seen::new())
+}
+
 /// A design tool's chain of blends (Sketch's, Figma's): the source blended
 /// in over its shadows, each shadow blended in over the ones before it
 /// down to nothing, and inner shadows blended in over the source in turn,
@@ -4067,6 +4453,11 @@ fn walk(
         // nothing to say; one not read at all is said.
         Some(None) => {
             FILTERS_LEFT.with(|n| n.set(n.get() + 1));
+            // What it is laid on stands only for its shape: as it is, it is
+            // no part of the picture.
+            if !group.filters().iter().all(|f| shows_its_source(f)) {
+                return;
+            }
             (None, None)
         }
         _ => (None, None),
@@ -11291,5 +11682,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A filter not read that shows nothing of what it is laid on takes that
+    /// with it: a shadow drawn by a black copy of the shape, a sheet of
+    /// noise. One that shows it leaves it, and either is said.
+    #[test]
+    fn what_a_lost_filter_stands_for_is_not_drawn() {
+        let layers = |filter: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><filter id="f">{filter}</filter><rect width="30" height="30" fill="red"/><rect id="black" width="40" height="40" filter="url(#f)"/></svg>"##
+            );
+            let doc = brought_in(&svg, 64, 48);
+            let said = import_svg(svg.as_bytes()).unwrap().notes.len();
+            (doc.children_of(doc.root()).unwrap().len(), said)
+        };
+        let noise = r#"<feTurbulence baseFrequency=".8"/><feColorMatrix values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .15 0"/>"#;
+        let cast = r#"<feOffset dy="2" in="SourceAlpha" result="o"/><feGaussianBlur stdDeviation="2" in="o" result="b"/><feComposite in="b" in2="SourceAlpha" operator="out"/><feColorMatrix values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .5 0"/>"#;
+        let lit = r#"<feTurbulence baseFrequency=".1" result="t"/><feDisplacementMap in="SourceGraphic" in2="t" scale="4"/>"#;
+        let painted =
+            r#"<feFlood flood-color="blue"/><feComposite in2="SourceAlpha" operator="in"/>"#;
+        let inner = r#"<feGaussianBlur stdDeviation="4" in="SourceAlpha" result="a"/><feOffset dy="3" in="a" result="b"/><feComposite in="b" in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="c"/><feColorMatrix values="0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 .8 0" in="c"/>"#;
+        for (filter, left) in [(noise, 1), (cast, 1), (inner, 1), (lit, 2), (painted, 2)] {
+            let (layers, said) = layers(filter);
+            assert_eq!(layers, left, "{filter}");
+            assert_eq!(said, 1, "{filter}");
+        }
+    }
+
+    /// Sizes a file says in ways the reader does not take: a symbol's own, a
+    /// use's in percent, a shape's in its style, and dashes measured by a
+    /// length the shape is said to have.
+    #[test]
+    fn sizes_are_taken_as_a_file_means_them() {
+        let page = |body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">{body}</svg>"##
+            )
+        };
+        let boxed = |body: &str| -> [f32; 4] {
+            let doc = brought_in(&page(body), 200, 100);
+            let all = doc
+                .nodes()
+                .map(|(id, _)| *id)
+                .filter(|id| *id != doc.root());
+            let mut out = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for id in all {
+                if let Ok(chitrakar_render::Bounds::Rect(x0, y0, x1, y1)) =
+                    chitrakar_render::node_bounds(&doc, id)
+                {
+                    out = [
+                        out[0].min(x0),
+                        out[1].min(y0),
+                        out[2].max(x1),
+                        out[3].max(y1),
+                    ];
+                }
+            }
+            out
+        };
+        let near = |body: &str, want: [f32; 4]| {
+            let got = boxed(body);
+            let off = got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(off < 1.6, "{body}: {got:?}, want {want:?}");
+        };
+        let icon = r##"<symbol id="i" viewBox="0 0 10 10" width="20" height="20"><path d="M0 0H10V10H0Z"/></symbol>"##;
+        near(
+            &format!(r##"{icon}<use href="#i" x="5"/>"##),
+            [5.0, 0.0, 25.0, 20.0],
+        );
+        near(
+            &format!(r##"{icon}<use href="#i" x="25%" width="50%" height="50%"/>"##),
+            [75.0, 0.0, 125.0, 50.0],
+        );
+        near(
+            r##"<circle style="cx:50px;cy:40px;r:20px" cx="1"/>"##,
+            [30.0, 20.0, 70.0, 60.0],
+        );
+        let ring = sizes_as_meant(
+            page(r##"<g stroke-dasharray="25 75"><circle r="50" pathLength="100"/></g><path pathLength="2" d="M0 0H30" style="stroke-dasharray:1;stroke-dashoffset:.5"/>"##)
+                .as_bytes(),
+        )
+        .map(|b| String::from_utf8(b).unwrap())
+        .unwrap();
+        assert!(ring.contains("stroke-dasharray:78.5398"), "{ring}");
+        assert!(
+            ring.contains("stroke-dasharray:15;stroke-dashoffset:7.5"),
+            "{ring}"
+        );
+        assert_eq!(
+            sizes_as_meant(page(r##"<rect style="fill:red"/>"##).as_bytes()),
+            None
+        );
     }
 }

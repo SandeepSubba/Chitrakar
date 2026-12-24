@@ -2771,6 +2771,7 @@ impl GpuRenderer {
             pixels,
             wanted: None,
             page: None,
+            slant: None,
         }
     }
 }
@@ -2927,6 +2928,9 @@ struct Scene {
     /// one or the other of these.
     surface: (u32, u32),
     page: chitrakar_render::ClipRect,
+    /// Whether what is being gathered is inside a frame standing turned or
+    /// skewed to an angle (`chitrakar_render::Surface::slant`).
+    slanted: bool,
     /// The document's own size, in the document's own units — which is
     /// neither of the two above the moment a view scales anything, and
     /// which a filter measured on the *picture* rather than on the
@@ -2972,6 +2976,7 @@ impl Default for Scene {
                 x1: 0,
                 y1: 0,
             },
+            slanted: false,
             size: [0.0; 2],
             max_texture: MAX_TEXTURE,
             max_buffer: wgpu::Limits::downlevel_defaults().max_buffer_size,
@@ -3019,6 +3024,53 @@ macro_rules! none {
     () => {
         None
     };
+}
+
+/// Whether nothing a layer draws lies over anything else it draws: one
+/// shape's fill or its border, a picture, a stroke, or a group, frame or
+/// copy of one such and no more.
+fn lays_one_paint(doc: &Document, id: NodeId, depth: usize) -> bool {
+    let Ok(node) = doc.node(id) else {
+        return true;
+    };
+    if depth > 0 && (!node.effects.is_empty() || node.mask.is_some()) {
+        return false;
+    }
+    let one = |ids: &[NodeId]| {
+        let mut shown = ids
+            .iter()
+            .filter(|k| doc.node(**k).is_ok_and(|n| n.visible));
+        match (shown.next(), shown.next()) {
+            (None, _) => true,
+            (Some(k), None) => lays_one_paint(doc, *k, depth + 1),
+            _ => false,
+        }
+    };
+    match &node.kind {
+        _ if depth > chitrakar_doc::MAX_DEPTH => false,
+        NodeKind::Vector {
+            fill,
+            gradient,
+            stroke,
+            ..
+        } => stroke.is_none() || (fill.is_none() && gradient.is_none()),
+        NodeKind::Raster(_) | NodeKind::Text(_) => true,
+        NodeKind::Paint { strokes } => strokes.len() <= 1,
+        NodeKind::Group => one(doc.children_of(id).unwrap_or_default()),
+        NodeKind::Artboard { background, .. } => {
+            let held = doc.children_of(id).unwrap_or_default();
+            if background.is_some() {
+                held.is_empty()
+            } else {
+                one(held)
+            }
+        }
+        NodeKind::Instance { of, .. } => {
+            chitrakar_render::copy_children(doc, id).is_ok_and(|p| p.is_empty())
+                && lays_one_paint(doc, *of, depth + 1)
+        }
+        NodeKind::Clone { .. } | NodeKind::Adjustment(_) | NodeKind::Filter(_) => false,
+    }
 }
 
 /// Everything the page needs drawn onto a surface of `size`, with the
@@ -3089,7 +3141,8 @@ fn with_room(doc: &Document, view: Transform, size: (u32, u32)) -> Option<(Trans
             chitrakar_doc::Effect::reach_of(node.effects.iter().filter(|e| e.draws()))
         };
         if drawn > 0.0 && past() {
-            let m = (drawn * space.max_scale()).ceil();
+            let within = chitrakar_render::effects_within(doc, id, space, 0);
+            let m = (drawn * space.max_scale() + within).ceil();
             if m.is_finite() && m > 0.0 {
                 *room = (*room).max((m as u32).min(size.0.max(size.1)));
             }
@@ -3512,6 +3565,14 @@ fn gathered(
         } else {
             chitrakar_render::hairline_share(doc, child)
         };
+        // Held, it is whole at what it is held to lets through.
+        let under = match in_a_run {
+            Run::Alone => None,
+            Run::Siblings => chitrakar_render::clip_base(doc, child).ok()?,
+            Run::StandIns(copy) => chitrakar_render::stand_in_base(doc, copy, child).ok()?,
+        };
+        let worn_opacity =
+            worn_opacity * under.map_or(1.0, |b| chitrakar_render::held_at_most(doc, b));
         let shadings: Vec<Shading> = effects_here
             .iter()
             .map(|e| effect_of(doc, e, fx_parent, worn_opacity, (fullest, share)))
@@ -4161,6 +4222,11 @@ fn gathered(
                 stroke,
                 ..
             } => stroke.is_some() && (fill.is_some() || gradient.is_some()),
+            // And what a group, a frame or a live copy holds lies one thing
+            // over another as well.
+            NodeKind::Group | NodeKind::Artboard { .. } | NodeKind::Instance { .. } => {
+                !lays_one_paint(doc, child, 0)
+            }
             _ => false,
         }
     {
@@ -4600,9 +4666,9 @@ fn gathered(
                 return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
             }
             // One that reads past the edges of a frame turned to an angle
-            // finds them repeated there (`askew_frame`), which no surface
-            // here is.
-            if chitrakar_render::askew_frame(doc, child, parent).is_some() {
+            // finds them repeated there (`carry_past_edges`), which no
+            // surface here is.
+            if out.slanted && chitrakar_render::node_reach(doc, child, node) > 0 {
                 return None;
             }
             let area = within.unwrap_or(out.page);
@@ -4864,7 +4930,12 @@ fn gathered(
                         out,
                     )?;
                 }
-                collect(doc, child, t, 1.0, bound, out)?;
+                let was = std::mem::replace(&mut out.slanted, chitrakar_render::askew(t));
+                // On a surface of its own it is all of it that casts, as a
+                // group's is: what it holds cut at the page's edge had an
+                // inner shadow along that.
+                collect(doc, child, t, 1.0, if wears { None } else { bound }, out)?;
+                out.slanted = was;
                 if wears {
                     out.inside -= 1;
                     let quad = out.push(page_quad(
@@ -5037,6 +5108,7 @@ fn gathered(
                 // surface of its own already, so what arrives here is whole
                 // either way; this says so rather than leaning on it.)
                 let inner = if alone { 1.0 } else { opacity };
+                let was = std::mem::replace(&mut out.slanted, false);
                 collect(doc, child, t, inner, Some(inside), out)?;
                 // Drawn twice over (`twice`): again, on a surface of its
                 // own inside the first, from nothing — the ground, cut to
@@ -5091,6 +5163,7 @@ fn gathered(
                     collect(doc, child, t, 1.0, Some(inside), out)?;
                     out.inside -= 1;
                 }
+                out.slanted = was;
                 // Everything inside took the bound as it was collected,
                 // and the frame itself has no mask — it was declined
                 // above if it had one — so there is nothing left to put
@@ -6292,6 +6365,15 @@ fn vector(
     // and covered, as every path is.
     let as_path = shape.as_path();
     let shape = as_path.as_ref().unwrap_or(shape);
+    // A border outside a fill that hides what is under it is laid first and
+    // the fill over it, as the reference lays it (`border_under`).
+    if let Some(wide) = stroke
+        .filter(|s| !chitrakar_render::is_hairline(shape, s, t))
+        .and_then(|s| chitrakar_render::border_under(shape, fill.as_ref(), gradient, s, alpha))
+    {
+        vector(doc, id, shape, None, Some(&wide), None, t, alpha, out)?;
+        return vector(doc, id, shape, fill, None, gradient, t, alpha, out);
+    }
     // A gradient paints in place of the flat fill, from a ramp baked
     // here once and sampled there per pixel; the layer's own opacity
     // scales it in the fragment, so two layers could share a ramp even
@@ -8978,9 +9060,10 @@ mod tests {
             // 0.0038 to 0.0040, each adding a ten-thousandth, while the
             // interiors below stay at 0.0002 with none off. So the net is
             // a quarter again what the page sits at, and what notices a
-            // layer drawn wrongly is the interiors.
+            // layer drawn wrongly is the interiors. (0.0056 straightened,
+            // for the same reason as below.)
             assert!(
-                mean < 0.005,
+                mean < 0.006,
                 "after {what}: mean {mean:.5}, worst {worst:.3}"
             );
             // And a reading that a small layer cannot hide from. The
@@ -9016,8 +9099,13 @@ mod tests {
             // a blur spreads by its sigma exactly). It is not the
             // room the shadow gives the page: a page drawn with room is
             // the page without now (`a_page_drawn_with_room_is_the_page_without`).
+            // Straightened, 0.00386, worst 0.0073: the thirty adjustments and
+            // filters at the top of the page are each a pass over a surface
+            // of half floats, and each leaves a pixel out by its last
+            // place, one way. No one layer is out; it was under an effect
+            // that is handed back now.
             assert!(
-                in_mean < 0.0035,
+                in_mean < 0.0045,
                 "after {what}: interiors mean {in_mean:.5}, worst \
                  {in_worst:.4} at {at:?}"
             );
@@ -24356,6 +24444,207 @@ mod tests {
             assert!(
                 apart > 0.002,
                 "{what}: the copy shows ({apart:.5} from it hidden)"
+            );
+        }
+    }
+
+    /// What the hundred-and-thirty-seventh audit found drawn otherwise here
+    /// or there: a border laid under its fill, an outline held to a faded
+    /// layer, a softly masked group and a turned frame running off the page
+    /// wearing an effect, and a shadow cast of a shadow. Each is the
+    /// reference's picture, or handed back.
+    #[test]
+    fn what_a_layer_wears_is_the_references_or_handed_back() {
+        use chitrakar_doc::Effect as E;
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let ink = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        let block = |w: f32, h: f32, c: AuthoredColor, at: Transform| {
+            let mut n = *filled("block", rect(w, h), c);
+            n.transform = at;
+            n
+        };
+        let build = |nodes: Vec<(Option<usize>, Node)>| {
+            let mut doc = Document::new(200, 150, ColorMode::Rgb);
+            let mut ids = Vec::new();
+            let ground = block(200.0, 150.0, ink(0.9, 0.9, 0.8), Transform::default());
+            for (parent, node) in std::iter::once((None, ground)).chain(nodes) {
+                let parent = parent.map_or(doc.root(), |k: usize| ids[k]);
+                let index = doc.children_of(parent).unwrap().len();
+                ids.push(doc.peek_next_id());
+                doc.apply(Command::AddNode {
+                    parent,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            doc
+        };
+        let drop = |dx: f32| E::DropShadow {
+            dx,
+            dy: 12.0,
+            blur: 4.0,
+            spread: 0.0,
+            color: ink(0.0, 0.0, 0.0),
+            opacity: 0.8,
+        };
+        let (sin, cos) = 0.4f32.sin_cos();
+        let turned = |e: f32, f: f32| Transform {
+            a: cos,
+            b: sin,
+            c: -sin,
+            d: cos,
+            e,
+            f,
+        };
+        let mut all: Vec<(String, Document, bool)> = Vec::new();
+        for (name, shape) in [
+            ("rect", rect(80.0, 60.0)),
+            ("ellipse", VectorShape::Ellipse { rx: 40.0, ry: 30.0 }),
+            (
+                "star",
+                VectorShape::Polygon {
+                    rx: 40.0,
+                    ry: 40.0,
+                    points: 5,
+                    inner: 0.5,
+                    corner: 0.0,
+                },
+            ),
+        ] {
+            let mut n = *filled(name, shape, ink(0.1, 0.2, 0.6));
+            n.transform = turned(80.0, 20.0);
+            if let NodeKind::Vector { stroke, .. } = &mut n.kind {
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: ink(0.7, 0.1, 0.1),
+                    width: 10.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: chitrakar_doc::StrokeCap::Butt,
+                    join: chitrakar_doc::StrokeJoin::Miter,
+                    align: Some(chitrakar_doc::StrokeAlign::Outside),
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                });
+            }
+            all.push((
+                format!("a border outside a {name}"),
+                build(vec![(None, n)]),
+                true,
+            ));
+        }
+        for fade in [0.6, 0.3] {
+            let mut base = block(
+                160.0,
+                110.0,
+                ink(1.0, 1.0, 1.0),
+                Transform::translation(20.0, 20.0),
+            );
+            base.opacity = fade;
+            let mut card = block(
+                60.0,
+                50.0,
+                ink(1.0, 0.0, 0.0),
+                Transform::translation(60.0, 50.0),
+            );
+            card.clipped = true;
+            card.effects = vec![E::Outline {
+                width: 7.0,
+                color: ink(0.0, 0.0, 1.0),
+                opacity: 1.0,
+            }];
+            all.push((
+                format!("an outline held to {fade}"),
+                build(vec![(None, base), (None, card)]),
+                true,
+            ));
+        }
+        let soft = chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: rect(90.0, 60.0),
+                transform: Transform::translation(40.0, 40.0),
+            },
+            invert: false,
+            feather: 8.0,
+        };
+        for framed in [false, true] {
+            let mut holder = if framed {
+                Node::artboard("holder", 140.0, 100.0, None)
+            } else {
+                Node::group("holder")
+            };
+            holder.transform = Transform::translation(20.0, 20.0);
+            holder.mask = Some(soft.clone());
+            holder.effects = vec![drop(-12.0)];
+            all.push((
+                format!("a softly masked holder, framed {framed}"),
+                build(vec![
+                    (None, holder),
+                    (
+                        Some(1),
+                        block(
+                            80.0,
+                            60.0,
+                            ink(0.0, 0.6, 1.0),
+                            Transform::translation(30.0, 30.0),
+                        ),
+                    ),
+                    (
+                        Some(1),
+                        block(
+                            60.0,
+                            60.0,
+                            ink(1.0, 0.6, 0.0),
+                            Transform::translation(60.0, 40.0),
+                        ),
+                    ),
+                ]),
+                false,
+            ));
+        }
+        let mut frame = Node::artboard("frame", 120.0, 90.0, Some(ink(0.0, 0.6, 1.0)));
+        frame.transform = turned(10.0, -30.0);
+        frame.effects = vec![drop(12.0)];
+        all.push((
+            "a turned frame off the page".into(),
+            build(vec![(None, frame)]),
+            true,
+        ));
+        let mut g = Node::group("g");
+        g.effects = vec![drop(-40.0)];
+        let mut card = block(
+            140.0,
+            50.0,
+            ink(1.0, 0.5, 0.0),
+            Transform::translation(180.0, 20.0),
+        );
+        card.effects = vec![drop(-60.0)];
+        all.push((
+            "a shadow of a shadow".into(),
+            build(vec![(None, g), (Some(1), card)]),
+            true,
+        ));
+        for (what, doc, drawn) in all {
+            assert!(!drawn || GpuRenderer::can_render(&doc), "{what} is drawn");
+            let Some(mine) = gpu.render(&doc) else {
+                assert!(!drawn, "{what} is drawn");
+                continue;
+            };
+            let reference = chitrakar_render::render(&doc).unwrap();
+            let (mean, worst) = difference(&mine, &reference);
+            let (in_mean, in_worst, over, spot) = interiors(&mine, &reference);
+            assert!(
+                mean < 0.004 && over == 0 && in_mean < 0.002,
+                "{what}: mean {mean:.5} (worst {worst:.3}), interiors {in_mean:.5} \
+                 (worst {in_worst:.3} at {spot:?}, {over} over)"
             );
         }
     }

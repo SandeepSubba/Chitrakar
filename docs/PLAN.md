@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-seventh: a third tab's draft kept, a filter in a
+     slanted frame leaving its edges as they were, no seam between a shape and
+     a border outside it, an outline on a layer clipped to a faded one, a
+     mitred outline in milliseconds, and SVG symbols, percentages and dashes
+     measured as their files mean them.
      The hundred-and-thirty-sixth: two ways to lose work closed (a PDF or raw
      looked at and let go of; a tab's draft taken by another), a wand's region
      deleted twice or stroked in seconds and not half an hour, filters ending
@@ -13653,6 +13658,56 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-seventh audit (December 2026).** Its check of
+  round 136: a tab that finds its own draft in another slot takes that slot
+  and lets go of its own (`takeSlot`), and asks the others for it without
+  holding up what is drawn meanwhile (`offerMine`): of three tabs opened
+  again, the first draft written went over another's; a file opened while the
+  first one's window stands is opened over the work (`untouchedPage`); a
+  frame's slant is told by the surface drawn on (`Surface::slant`) and not
+  looked up from the layer, so a live copy of a blurred group in one no longer
+  floods the page, and what a filter reads past such a frame's edge is put
+  back after (`put_back_past_edges`), nearest on the surface, where a frame
+  skewed far was repainted stale; a thin ellipse's offset is round at its
+  tips; a marquee held square is square; a layer goes home to its frame with
+  its mask though the frame has moved; and a shape clipped to a masked layer,
+  or to one that is only a border, is not combined without a word. Limits: a
+  shape is combined by its base's outline, without the base's border; a
+  colour given with several kinds picked goes to the leading kind.
+  Its editing pass, effects, blending, clips and copies: a border outside an
+  opaque fill is laid under it (`border_under`), where a quarter of the page
+  showed between them; a layer clipped to a faded one wears its outline, bevel
+  and inner shadow whole (`held_at_most`), and so does a copy whose own
+  version of a layer is faint; a frame wearing an overlay is repainted whole
+  when what it holds turns it to be drawn in place (`frames_in_place`); and
+  a shadow cast of a shadow from past the page is whole (`effects_within`).
+  The graphics card hands back softly masked groups, frames and copies wearing
+  an effect (`lays_one_paint`), and draws a turned frame wearing one from all
+  of what it holds, where it was cut at the page's edge first. Limits: a see-through fill, a dashed rectangle or ellipse, and SVG
+  and PDF still have the seam; a copy's own version of a layer goes without a
+  word when the original's layers are regrouped; dragging is slow under large
+  soft shadows.
+  Its files pass, SVG and PDF: a filter that shows nothing of what it is laid
+  on (Sketch's shadows, a sheet of noise) takes that with it when it is not
+  read (`shows_its_source`), where a black copy came in over the drawing; a
+  symbol's own size, a use's percentages, geometry written in a style and
+  dashes measured by `pathLength` are read (`sizes_as_meant`); a shape cut by
+  CSS is said; a mitred outline of twenty points draws in milliseconds
+  (`PieceIndex::FROM`), and a group wearing a mask is drawn only in the mask's
+  box. Limits: Sketch's shadows are left out and said; `marker-mid` stands
+  between the pieces of an arc; geometry, dashes and transforms set by a style
+  sheet's rules are not read; a skewed PDF pattern's pitch is a little out; a
+  PDF with a password cannot be opened.
+  Its interface pass, phone and tablet: a press after typing lands though the
+  keyboard was still composing the word and its box had scrolled away
+  (`keepPressWhileComposing`); the colours used lately are as large as the
+  palette's under a finger; undo lets a crop frame go before it takes a step;
+  and Place takes several pictures at once. Limits: Back asks to leave with a
+  drawer or a window open; at 150% on a narrow phone the bar is wider than the
+  screen; Straighten's panel and the canvas's menu run into a notch's strip.
+  And two limits written before are gone: an effect's order arrows run with
+  the list, whose top is drawn over the rest, and Fill or Stroke unticked and
+  ticked again comes back as it was.
   **A hundred-and-thirty-sixth audit (December 2026).** Its check of
   round 135: a number put right half way (2.5 to 2.75, or a part typed over)
   is that number where the comma is the decimal, and 1.234,5 is read so
@@ -13695,7 +13750,7 @@ without reading anything else.*
   comes back in the default blue.
   And three limits written before are gone: a filter in a frame turned to an
   angle repeats the frame's edge, as in one upright, and merges so
-  (`askew_frame`, `carry_past_edges`; the graphics card hands those back); an
+  (`Surface::slant`, `carry_past_edges`; the graphics card hands those back); an
   ellipse's offset is a few curves (`ellipse_moved`, `in_curves`); and a place
   or size typed for a locked layer is answered.
   **A hundred-and-thirty-fifth audit (December 2026).** Its check of

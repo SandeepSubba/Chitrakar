@@ -100,6 +100,13 @@ pub struct Surface {
     /// photograph's edges faded under a blur in a group with a feathered
     /// mask in it. `None` where the surface ends with the picture.
     pub page: Option<ClipRect>,
+    /// The frame whose contents the surface is being drawn with, where it
+    /// stands turned or skewed to an angle: its size and its space on the
+    /// surface. An upright one, or one turned a quarter, ends on whole
+    /// pixels, and `page` says where. Told by the surface rather than looked
+    /// up from the layer: a live copy of a group in such a frame, standing
+    /// on the page, had the copy's edges carried out over the page.
+    pub slant: Option<((f32, f32), Transform)>,
 }
 
 impl Surface {
@@ -109,6 +116,7 @@ impl Surface {
             height,
             wanted: None,
             page: None,
+            slant: None,
             // Counted as sizes rather than as two `u32`s multiplied: a
             // pair whose product does not fit one is a panic in a debug
             // build and, worse, a small buffer with big dimensions
@@ -2452,7 +2460,7 @@ pub fn touched_by(doc: &Document, area: [f32; 4], showing: Showing) -> [f32; 4] 
 }
 
 /// One layer's share of [`filter_reach`].
-fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
+pub fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32 {
     let id = &id;
     match &node.kind {
         // A clone reads at an offset from where it paints, so a
@@ -3030,7 +3038,7 @@ fn lit_apart(
             here(layer_clip),
             here(clip),
             BlendMode::Normal,
-            node.opacity,
+            whole_at(doc, node.opacity, held),
             (1.0, HAIRLINE_SHARP),
             held,
         );
@@ -3292,31 +3300,23 @@ pub fn filter_area(doc: &Document, id: NodeId, parent: Transform) -> ((f32, f32)
     page
 }
 
-/// The frame the filter `id`, drawn through `parent`, is inside, where the
-/// filter reads past a pixel and the frame stands on the surface turned or
-/// skewed to an angle: its size and its space (`filter_area`). An upright frame, or one turned a quarter, ends on
-/// whole pixels, and the surface is held to them instead (`Surface::page`).
-pub fn askew_frame(
-    doc: &Document,
-    id: NodeId,
-    parent: Transform,
+/// Whether a frame through `t` stands turned or skewed to an angle, so that
+/// its edges lie on no whole pixels (`Surface::slant`).
+pub fn askew(t: Transform) -> bool {
+    let small = 1e-4 * max_scale(t);
+    !((t.b.abs() < small && t.c.abs() < small) || (t.a.abs() < small && t.d.abs() < small))
+}
+
+/// `Surface::slant` on a surface whose corner is at `origin` of the one it
+/// is `slant` on.
+fn slant_within(
+    slant: Option<((f32, f32), Transform)>,
+    origin: (u32, u32),
 ) -> Option<((f32, f32), Transform)> {
-    if node_reach(doc, id, doc.node(id).ok()?) == 0 {
-        return None;
-    }
-    let mut up = doc.parent_of(id);
-    for _ in 0..chitrakar_doc::MAX_DEPTH {
-        let at = up?;
-        if matches!(doc.node(at).ok()?.kind, NodeKind::Artboard { .. }) {
-            let (size, t) = filter_area(doc, id, parent);
-            let small = 1e-4 * max_scale(t);
-            let square = (t.b.abs() < small && t.c.abs() < small)
-                || (t.a.abs() < small && t.d.abs() < small);
-            return (!square).then_some((size, t));
-        }
-        up = doc.parent_of(at);
-    }
-    None
+    slant.map(|(size, t)| {
+        let window = Transform::translation(-(origin.0 as f32), -(origin.1 as f32));
+        (size, window.compose(t))
+    })
 }
 
 /// Repeat what is at a frame's edges past them, over `clip`, for a filter
@@ -3326,10 +3326,17 @@ pub fn askew_frame(
 /// and wore a dark line under a sharpen, which it did not upright.
 ///
 /// From a pixel and a half in, where no pixel is part one thing and part
-/// another; what is written past the edge is cut away with the frame.
-fn carry_past_edges(dst: &mut Surface, clip: ClipRect, ((w, h), t): ((f32, f32), Transform)) {
+/// another. Each pixel written is returned with what it had and what it was
+/// given, for what the filter leaves of it to be put back
+/// (`put_back_past_edges`).
+fn carry_past_edges(
+    dst: &mut Surface,
+    clip: ClipRect,
+    ((w, h), t): ((f32, f32), Transform),
+) -> Vec<(u32, u32, LinearRgba, LinearRgba)> {
+    let mut had = Vec::new();
     let Some(inv) = Inverse::of(t) else {
-        return;
+        return had;
     };
     let det = (t.a * t.d - t.b * t.c).abs();
     // How many pixels a unit across the frame, and one down it, carries a
@@ -3340,9 +3347,33 @@ fn carry_past_edges(dst: &mut Surface, clip: ClipRect, ((w, h), t): ((f32, f32),
     // (Nothing to repeat in a frame that thin; nor in one that is no size.)
     let thick = |side: f32, k: f32| side * k > 2.0 * IN + 1.0;
     if !(thick(w, across) && thick(h, down)) {
-        return;
+        return had;
     }
     let (mx, my) = (IN / across, IN / down);
+    // The nearest of the picture on the surface, not in the frame: along a
+    // skewed frame's own ways the nearest was further off than the filter
+    // reads, past what a repaint draws again.
+    let at = |u: f32, v: f32| (t.a * u + t.c * v + t.e, t.b * u + t.d * v + t.f);
+    let corners: [(f32, f32); 4] = [
+        at(mx, my),
+        at(w - mx, my),
+        at(w - mx, h - my),
+        at(mx, h - my),
+    ];
+    let nearest = |x: f32, y: f32| -> (f32, f32) {
+        let mut best = (f32::INFINITY, x, y);
+        for i in 0..4 {
+            let ((ax, ay), (bx, by)) = (corners[i], corners[(i + 1) % 4]);
+            let (dx, dy) = (bx - ax, by - ay);
+            let k = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let (px, py) = (ax + dx * k, ay + dy * k);
+            let far = (px - x).hypot(py - y);
+            if far < best.0 {
+                best = (far, px, py);
+            }
+        }
+        (best.1, best.2)
+    };
     let (rx, ry) = (RIM / across, RIM / down);
     let (dw, x1, y1) = (dst.width as usize, clip.x1, clip.y1);
     for y in clip.y0..y1 {
@@ -3351,9 +3382,8 @@ fn carry_past_edges(dst: &mut Surface, clip: ClipRect, ((w, h), t): ((f32, f32),
             if u >= rx && v >= ry && u <= w - rx && v <= h - ry {
                 continue;
             }
-            let (u, v) = (u.clamp(mx, w - mx), v.clamp(my, h - my));
-            let px = t.a * u + t.c * v + t.e - 0.5;
-            let py = t.b * u + t.d * v + t.f - 0.5;
+            let (px, py) = nearest(x as f32 + 0.5, y as f32 + 0.5);
+            let (px, py) = (px - 0.5, py - 0.5);
             let (fx, fy) = (px.floor(), py.floor());
             // Only from what is drawn: past the clip nothing that is wanted
             // reads this pixel either.
@@ -3368,7 +3398,44 @@ fn carry_past_edges(dst: &mut Surface, clip: ClipRect, ((w, h), t): ((f32, f32),
             let (kx, ky) = (px - fx, py - fy);
             let top = lerp(dst.pixels[at], dst.pixels[at + 1], kx);
             let low = lerp(dst.pixels[at + dw], dst.pixels[at + dw + 1], kx);
-            dst.pixels[y as usize * dw + x as usize] = lerp(top, low, ky);
+            let here = &mut dst.pixels[y as usize * dw + x as usize];
+            let given = lerp(top, low, ky);
+            had.push((x, y, *here, given));
+            *here = given;
+        }
+    }
+    had
+}
+
+/// What `carry_past_edges` wrote over, given back where a filter laid by
+/// `weight` leaves it: whole past the frame, where the picture is not, and
+/// under the filter as far as it is faded or masked. Kept, a thin border
+/// along the frame's edge was gone from under a blur masked away there, and
+/// a group's inner shadow ran along no edge at all.
+fn put_back_past_edges(
+    dst: &mut Surface,
+    had: Vec<(u32, u32, LinearRgba, LinearRgba)>,
+    ((w, h), t): ((f32, f32), Transform),
+    weight: impl Fn(u32, u32) -> f32,
+) {
+    let Some(inv) = Inverse::of(t) else {
+        return;
+    };
+    for (x, y, was, over) in had {
+        let i = (y * dst.width + x) as usize;
+        if rect_coverage(w, h, t, inv, x, y) <= 0.0 {
+            dst.pixels[i] = was;
+            continue;
+        }
+        let left = 1.0 - weight(x, y).clamp(0.0, 1.0);
+        if left > 0.0 {
+            let now = dst.pixels[i];
+            dst.pixels[i] = LinearRgba {
+                r: now.r + (was.r - over.r) * left,
+                g: now.g + (was.g - over.g) * left,
+                b: now.b + (was.b - over.b) * left,
+                a: now.a + (was.a - over.a) * left,
+            };
         }
     }
 }
@@ -3607,7 +3674,7 @@ fn held_inside(
 /// frame shows it without any rectangle: its box is its bounds, so its
 /// surface stopped at its own edge, and a layer inside it casting a
 /// shadow back in from beyond the edge lost that part of it.
-fn effects_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> f32 {
+pub fn effects_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> f32 {
     if depth >= chitrakar_doc::MAX_DEPTH {
         return 0.0;
     }
@@ -3619,10 +3686,10 @@ fn effects_within(doc: &Document, id: NodeId, space: Transform, depth: usize) ->
         |n: &chitrakar_doc::Node, at: Transform| Effect::reach_of(&n.effects) * max_scale(at);
     let mut most = 0.0f32;
     for child in doc.children_of(id).unwrap_or_default() {
-        if let Ok(c) = doc.node(*child) {
-            most = most.max(worn(c, inner));
-        }
-        most = most.max(effects_within(doc, *child, inner, depth + 1));
+        // One inside another adds to it: a group's shadow is cast by the
+        // shadow a layer in it casts, from as far again.
+        let own = doc.node(*child).map_or(0.0, |c| worn(c, inner));
+        most = most.max(own + effects_within(doc, *child, inner, depth + 1));
     }
     // What a copy draws is another layer, its effects and what is inside
     // it, in the space the copy undoes its placement into.
@@ -3630,9 +3697,7 @@ fn effects_within(doc: &Document, id: NodeId, space: Transform, depth: usize) ->
         if let Ok(master) = doc.node(*of) {
             if let Some(back) = invert(master.transform) {
                 let there = inner.compose(back);
-                most =
-                    most.max(worn(master, there))
-                        .max(effects_within(doc, *of, there, depth + 1));
+                most = most.max(worn(master, there) + effects_within(doc, *of, there, depth + 1));
             }
         }
     }
@@ -4003,7 +4068,7 @@ fn lay_clone(
             region,
             clip,
             blend,
-            node.opacity,
+            whole_at(doc, node.opacity, cover),
             (1.0, HAIRLINE_SHARP),
             cover,
         );
@@ -4024,7 +4089,7 @@ fn lay_clone(
             region,
             clip,
             blend,
-            node.opacity,
+            whole_at(doc, node.opacity, cover),
             (1.0, HAIRLINE_SHARP),
             cover,
         );
@@ -4684,15 +4749,16 @@ fn page_within(page: Option<ClipRect>, area: ClipRect) -> Option<ClipRect> {
     })
 }
 
-/// `draw` with the picture ending at `edge` while it lasts.
+/// `draw` with the picture ending at `edge`, and at no slant, while it
+/// lasts.
 fn within_page<R>(
     dst: &mut Surface,
     edge: Option<ClipRect>,
     draw: impl FnOnce(&mut Surface) -> R,
 ) -> R {
-    let had = std::mem::replace(&mut dst.page, edge);
+    let had = (std::mem::replace(&mut dst.page, edge), dst.slant.take());
     let out = draw(dst);
-    dst.page = had;
+    (dst.page, dst.slant) = had;
     out
 }
 
@@ -4731,7 +4797,9 @@ fn draw_with_room(
     }
     wide.wanted = dst.wanted.map(shift);
     wide.page = Some(shift(dst.page.unwrap_or(dst.full_clip())));
-    let out = Transform::translation(m as f32, m as f32).compose(parent);
+    let over = Transform::translation(m as f32, m as f32);
+    wide.slant = dst.slant.map(|(size, t)| (size, over.compose(t)));
+    let out = over.compose(parent);
     // What the layer is held to, over the wider page. The cut the run
     // took was taken on the page, and ends at its edge: a layer held to
     // a base running off the page — or to an adjustment, which confines
@@ -4870,10 +4938,11 @@ fn draw_effected(
         // rectangle with a seam along its top, where the page drawn
         // whole had none. The extent below is grown by the same room;
         // growing that alone let the region cut the surface instead.
-        let within =
-            softening_within(doc, child, parent, 0).max(effects_within(doc, child, parent, 0));
-        let pad =
-            ((reach * scale).max(softened).max(within).ceil() as u32).max(capture.unwrap_or(0));
+        let effects = effects_within(doc, child, parent, 0);
+        let within = softening_within(doc, child, parent, 0).max(effects);
+        // (Its own effects reach on from what those inside it reach.)
+        let pad = ((reach * scale + effects).max(softened).max(within).ceil() as u32)
+            .max(capture.unwrap_or(0));
         // The layer has to be drawn wherever it could feed a visible
         // effect pixel, which is further out than the region being
         // repainted — by exactly the effects' reach.
@@ -4921,7 +4990,7 @@ fn draw_effected(
             // No wider than the page itself: a file can say a reach
             // nobody could mean, and a margin is room for an effect's
             // tail, not a second page.
-            let m = ((drawn * scale).ceil() as u32).min(dst.width.max(dst.height));
+            let m = ((drawn * scale + effects).ceil() as u32).min(dst.width.max(dst.height));
             // And no wider than a surface can be held: the widened page is
             // drawn on, and the layer's surface, its silhouette and an
             // outline's distances are each as large again. A shadow at
@@ -5001,6 +5070,7 @@ fn draw_effected(
         let window = Transform::translation(-(origin.0 as f32), -(origin.1 as f32));
         let mut layer = Surface::new(layer_clip.x1 - origin.0, layer_clip.y1 - origin.1);
         layer.page = page_within(dst.page, layer_clip);
+        layer.slant = slant_within(dst.slant, origin);
         // What is wanted of it is what is wanted of the page, as far
         // past that as its effects and softening reach — they read the
         // silhouette — in the layer's own coordinates; so a filter inside
@@ -5074,6 +5144,7 @@ fn draw_effected(
             1.0
         };
         let soft = hairline_share(doc, child);
+        let whole = whole_at(doc, node.opacity, cover);
         for effect in node.effects.iter().filter(|e| !e.over()) {
             draw_effect(
                 dst,
@@ -5085,7 +5156,7 @@ fn draw_effected(
                 layer_clip,
                 clip,
                 node.blend,
-                node.opacity,
+                whole,
                 (fullest, soft),
                 cover,
             );
@@ -5130,7 +5201,7 @@ fn draw_effected(
                 layer_clip,
                 clip,
                 node.blend,
-                node.opacity,
+                whole,
                 (fullest, soft),
                 cover,
             );
@@ -5157,6 +5228,32 @@ fn render_child(
         // transform is composed onto whatever its ancestors contribute; a
         // mask is authored in that same parent space.
         let t = parent.compose(node.transform);
+        // Nothing shows outside the box of a mask that has one, so nothing
+        // is drawn there: forty groups of page-wide artwork, each seen
+        // through a small clip as an SVG's are, took eight seconds a zoom.
+        // Not what reads past what it writes, inside or itself, nor under
+        // effects, which are grown from what is drawn.
+        let clip = match &node.mask {
+            Some(m)
+                if node.effects.is_empty()
+                    && !matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
+                    && reach_inside(doc, child) == 0 =>
+            {
+                match mask_box(m, parent) {
+                    Some([x0, y0, x1, y1]) => {
+                        match Bounds::Rect(x0, y0, x1, y1).to_clip(dst.width, dst.height) {
+                            Some(shown) => clip.intersect(shown),
+                            None => return Ok(()),
+                        }
+                    }
+                    None => clip,
+                }
+            }
+            _ => clip,
+        };
+        if clip.is_empty() {
+            return Ok(());
+        }
         // A painted mask is worked out over the region about to be
         // drawn before anything reads it, since reading one a pixel at a
         // time would cost the strokes' length at every pixel.
@@ -5490,6 +5587,7 @@ fn render_child(
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
                 sub.page = page_within(dst.page, draw_clip);
+                sub.slant = slant_within(dst.slant, (ox, oy));
                 if stand_ins.is_empty() {
                     render_layer(doc, *of, &mut sub, inner, window.compose(space), bare)?;
                 } else {
@@ -5714,6 +5812,7 @@ fn render_child(
                     sub_clip,
                 );
                 let shifted = window.compose(t);
+                sub.slant = askew(shifted).then_some(((*width, *height), shifted));
                 if let Some(color) = ground {
                     // Over the whole window, not just the frame: the cut
                     // below gives the ground the frame's own edge, and a
@@ -5865,6 +5964,7 @@ fn render_child(
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
                 sub.page = page_within(dst.page, draw_clip);
+                sub.slant = slant_within(dst.slant, (ox, oy));
                 // What is wanted of it is what is wanted of the page, in
                 // the window's coordinates, so a filter inside the group
                 // is worked out for the window too; the softening that
@@ -5916,136 +6016,151 @@ fn render_child(
                         .as_ref()
                         .map(|c| Paint::Solid(scale_alpha(resolve_color(doc, c), node.opacity))),
                 };
+                let border = |target: &mut Surface,
+                              stroke: &chitrakar_doc::Stroke,
+                              t: Transform,
+                              clip: ClipRect,
+                              blend: BlendMode,
+                              mask: MaskRef<'_>| {
+                    let color = scale_alpha(resolve_color(doc, &stroke.color), node.opacity);
+                    // The shape as it was authored, not flattened first:
+                    // `stroke_pieces` flattens for itself, and what it
+                    // needs the curves for is the *widths*. A stroke's
+                    // per-anchor widths are indexed by the shape's own
+                    // anchors, so `flatten_widths` resamples them onto
+                    // the flattened polyline — and it can only tell
+                    // which anchor is which while the anchors are still
+                    // there. Handed a polyline it found more points than
+                    // widths, read that as "this stroke does not vary",
+                    // and drew the whole line at full width. Which is
+                    // what a pressure pen's taper came out as on any
+                    // curve: gone. Every other caller — the hit test,
+                    // the PDF exporter, the GPU backend — passed the
+                    // shape itself already.
+                    // A stroke under a device pixel wide is laid a pixel
+                    // wide at its width's share of the colour: the same
+                    // ink, in a band the sampler cannot step over. Laid
+                    // as it is, a one-pixel line seen at a quarter fell
+                    // between the probes of every pixel and drew
+                    // nothing, in the view and in a small export alike.
+                    // A square rectangle's band is worked out exactly
+                    // and needs none of it.
+                    // Not under effects, which read the silhouette the
+                    // layer draws: an outline round a faint band is
+                    // narrower than one round the line sampled.
+                    let thin = (!node.effects.iter().any(|e| e.draws()))
+                        .then(|| hairline(shape, stroke, t))
+                        .flatten();
+                    let (stroke, color) = match &thin {
+                        Some((wide, share, _)) => (wide, scale_alpha(color, *share)),
+                        None => (stroke, color),
+                    };
+                    let pieces = stroke_pieces(shape, stroke);
+                    let index = PieceIndex::of(&pieces)
+                        .map(|i| i.beside(shape, stroke_align(shape, stroke)));
+                    let fine = thin.as_ref().is_some_and(|(_, _, fine)| *fine);
+                    let thinnest = {
+                        let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
+                        let det = t.a * t.d - t.b * t.c;
+                        let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
+                        ((squared - root) / 2.0).max(1e-12).sqrt()
+                    };
+                    // By the band at its thinnest: a tapered stroke's
+                    // thin end, judged by its full width, was sampled
+                    // four a side and stepped over. And four only from
+                    // three quarters of a pixel: a band a third to three
+                    // quarters thick, rounded to two or three samples of
+                    // four, shimmered in weight as a squashed line moved
+                    // by a tenth (0.79 to 1.27 of its ink from half a
+                    // pixel, where the line was drawn four a side).
+                    let least = stroke
+                        .widths
+                        .iter()
+                        .copied()
+                        .fold(1.0f32, f32::min)
+                        .max(0.0);
+                    // Sixteen only where the band is thinner than the
+                    // eight's spacing, which is where the two-pixel
+                    // cap on its widening holds it (a line squashed
+                    // below a sixteenth): eight there, it fell between
+                    // them and vanished at some places as it moved.
+                    // (Sixteen under a seventh of a pixel drew a page
+                    // squashed to a tenth three times slower.)
+                    let band = stroke.width * least * thinnest;
+                    let fine_n = if band >= 0.75 {
+                        4
+                    } else if band >= 0.12 {
+                        8
+                    } else {
+                        16
+                    };
+                    // A device pixel either side, in the layer's units
+                    // the way they are thinnest.
+                    let around = fine.then(|| {
+                        // Centred and doubled, so a band laid inside
+                        // or outside the outline is within it as well.
+                        chitrakar_doc::Stroke {
+                            width: 2.0 * stroke.width + 2.0 / thinnest,
+                            widths: Vec::new(),
+                            // Centred by name: unsaid, a rect's or an
+                            // ellipse's band lies inside it, and a pixel
+                            // over a band laid outside was passed over —
+                            // a dashed rect squashed far lost a side.
+                            align: Some(chitrakar_doc::StrokeAlign::Centre),
+                            dash: Vec::new(),
+                            dash_offset: 0.0,
+                            cap: chitrakar_doc::StrokeCap::Square,
+                            join: chitrakar_doc::StrokeJoin::Round,
+                            ..stroke.clone()
+                        }
+                    });
+                    let around_pieces = around.as_ref().map(|a| stroke_pieces(shape, a));
+                    let around_index = around_pieces.as_ref().and_then(|p| PieceIndex::of(p));
+                    paint_shape(
+                        target,
+                        doc,
+                        shape,
+                        t,
+                        &Paint::Solid(color),
+                        blend,
+                        clip,
+                        Some(&StrokeGeom {
+                            fine,
+                            fine_n,
+                            width: stroke.width,
+                            align: stroke_align(shape, stroke),
+                            pad: stroke_pad(shape, stroke),
+                            pieces: &pieces,
+                            index: index.as_ref(),
+                            near: around.as_ref().zip(around_pieces.as_ref()).map(|(a, p)| {
+                                NearGeom {
+                                    width: a.width,
+                                    align: stroke_align(shape, a),
+                                    pieces: p,
+                                    index: around_index.as_ref(),
+                                }
+                            }),
+                        }),
+                        mask,
+                    );
+                };
                 let lay = |target: &mut Surface,
                            t: Transform,
                            clip: ClipRect,
                            blend: BlendMode,
                            mask: MaskRef<'_>| {
+                    let under = stroke.as_ref().and_then(|s| {
+                        border_under(shape, fill.as_ref(), gradient.as_ref(), s, node.opacity)
+                            .filter(|_| hairline(shape, s, t).is_none())
+                    });
+                    if let Some(wide) = &under {
+                        border(target, wide, t, clip, blend, mask);
+                    }
                     if let Some(paint) = &fill_paint {
                         paint_shape(target, doc, shape, t, paint, blend, clip, None, mask);
                     }
-                    if let Some(stroke) = stroke {
-                        let color = scale_alpha(resolve_color(doc, &stroke.color), node.opacity);
-                        // The shape as it was authored, not flattened first:
-                        // `stroke_pieces` flattens for itself, and what it
-                        // needs the curves for is the *widths*. A stroke's
-                        // per-anchor widths are indexed by the shape's own
-                        // anchors, so `flatten_widths` resamples them onto
-                        // the flattened polyline — and it can only tell
-                        // which anchor is which while the anchors are still
-                        // there. Handed a polyline it found more points than
-                        // widths, read that as "this stroke does not vary",
-                        // and drew the whole line at full width. Which is
-                        // what a pressure pen's taper came out as on any
-                        // curve: gone. Every other caller — the hit test,
-                        // the PDF exporter, the GPU backend — passed the
-                        // shape itself already.
-                        // A stroke under a device pixel wide is laid a pixel
-                        // wide at its width's share of the colour: the same
-                        // ink, in a band the sampler cannot step over. Laid
-                        // as it is, a one-pixel line seen at a quarter fell
-                        // between the probes of every pixel and drew
-                        // nothing, in the view and in a small export alike.
-                        // A square rectangle's band is worked out exactly
-                        // and needs none of it.
-                        // Not under effects, which read the silhouette the
-                        // layer draws: an outline round a faint band is
-                        // narrower than one round the line sampled.
-                        let thin = (!node.effects.iter().any(|e| e.draws()))
-                            .then(|| hairline(shape, stroke, t))
-                            .flatten();
-                        let (stroke, color) = match &thin {
-                            Some((wide, share, _)) => (wide, scale_alpha(color, *share)),
-                            None => (stroke, color),
-                        };
-                        let pieces = stroke_pieces(shape, stroke);
-                        let index = PieceIndex::of(&pieces)
-                            .map(|i| i.beside(shape, stroke_align(shape, stroke)));
-                        let fine = thin.as_ref().is_some_and(|(_, _, fine)| *fine);
-                        let thinnest = {
-                            let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
-                            let det = t.a * t.d - t.b * t.c;
-                            let root = (squared * squared - 4.0 * det * det).max(0.0).sqrt();
-                            ((squared - root) / 2.0).max(1e-12).sqrt()
-                        };
-                        // By the band at its thinnest: a tapered stroke's
-                        // thin end, judged by its full width, was sampled
-                        // four a side and stepped over. And four only from
-                        // three quarters of a pixel: a band a third to three
-                        // quarters thick, rounded to two or three samples of
-                        // four, shimmered in weight as a squashed line moved
-                        // by a tenth (0.79 to 1.27 of its ink from half a
-                        // pixel, where the line was drawn four a side).
-                        let least = stroke
-                            .widths
-                            .iter()
-                            .copied()
-                            .fold(1.0f32, f32::min)
-                            .max(0.0);
-                        // Sixteen only where the band is thinner than the
-                        // eight's spacing, which is where the two-pixel
-                        // cap on its widening holds it (a line squashed
-                        // below a sixteenth): eight there, it fell between
-                        // them and vanished at some places as it moved.
-                        // (Sixteen under a seventh of a pixel drew a page
-                        // squashed to a tenth three times slower.)
-                        let band = stroke.width * least * thinnest;
-                        let fine_n = if band >= 0.75 {
-                            4
-                        } else if band >= 0.12 {
-                            8
-                        } else {
-                            16
-                        };
-                        // A device pixel either side, in the layer's units
-                        // the way they are thinnest.
-                        let around = fine.then(|| {
-                            // Centred and doubled, so a band laid inside
-                            // or outside the outline is within it as well.
-                            chitrakar_doc::Stroke {
-                                width: 2.0 * stroke.width + 2.0 / thinnest,
-                                widths: Vec::new(),
-                                // Centred by name: unsaid, a rect's or an
-                                // ellipse's band lies inside it, and a pixel
-                                // over a band laid outside was passed over —
-                                // a dashed rect squashed far lost a side.
-                                align: Some(chitrakar_doc::StrokeAlign::Centre),
-                                dash: Vec::new(),
-                                dash_offset: 0.0,
-                                cap: chitrakar_doc::StrokeCap::Square,
-                                join: chitrakar_doc::StrokeJoin::Round,
-                                ..stroke.clone()
-                            }
-                        });
-                        let around_pieces = around.as_ref().map(|a| stroke_pieces(shape, a));
-                        let around_index = around_pieces.as_ref().and_then(|p| PieceIndex::of(p));
-                        paint_shape(
-                            target,
-                            doc,
-                            shape,
-                            t,
-                            &Paint::Solid(color),
-                            blend,
-                            clip,
-                            Some(&StrokeGeom {
-                                fine,
-                                fine_n,
-                                width: stroke.width,
-                                align: stroke_align(shape, stroke),
-                                pad: stroke_pad(shape, stroke),
-                                pieces: &pieces,
-                                index: index.as_ref(),
-                                near: around.as_ref().zip(around_pieces.as_ref()).map(|(a, p)| {
-                                    NearGeom {
-                                        width: a.width,
-                                        align: stroke_align(shape, a),
-                                        pieces: p,
-                                        index: around_index.as_ref(),
-                                    }
-                                }),
-                            }),
-                            mask,
-                        );
+                    if let (Some(stroke), None) = (stroke, &under) {
+                        border(target, stroke, t, clip, blend, mask);
                     }
                 };
                 // A fill and a stroke over it are two paints, and a mask or
@@ -6174,9 +6289,10 @@ fn render_child(
                     return Ok(());
                 }
                 let area = filter_area(doc, child, parent);
-                if let Some(frame) = askew_frame(doc, child, parent) {
-                    carry_past_edges(dst, clip, frame);
-                }
+                // Edges at a slant are carried on past themselves for it, and
+                // put back as they were once it has read them.
+                let slant = dst.slant.filter(|_| node_reach(doc, child, node) > 0);
+                let edges = slant.map(|frame| (frame, carry_past_edges(dst, clip, frame)));
                 apply_filter(
                     doc,
                     filter,
@@ -6187,7 +6303,17 @@ fn render_child(
                     write,
                     parent,
                     area,
-                )
+                );
+                if let Some((frame, had)) = edges {
+                    put_back_past_edges(dst, had, frame, |x, y| {
+                        let inside = x >= write.x0 && x < write.x1 && y >= write.y0 && y < write.y1;
+                        if inside {
+                            node.opacity * coverage_at(doc, mask, x, y)
+                        } else {
+                            0.0
+                        }
+                    });
+                }
             }
             NodeKind::Text(spec) => draw_text(dst, doc, spec, t, node.opacity, blend, clip, mask),
             NodeKind::Paint { strokes } => {
@@ -6218,6 +6344,9 @@ fn render_child(
 /// the understanding that the light belongs to the page. How far the
 /// shadow is blurred has no direction to turn, so it goes by the scale
 /// alone.
+///
+/// `layer_opacity` is the most the layer is let show: its own opacity, and
+/// that of what it is clipped to.
 #[allow(clippy::too_many_arguments)]
 fn draw_effect(
     dst: &mut Surface,
@@ -6939,6 +7068,46 @@ pub fn surfaces_down(doc: &Document, id: NodeId, level: usize) -> usize {
     }
 }
 
+/// Whether a border is thinner than a device pixel seen through `t`, and so
+/// laid a pixel wide and fainter (`hairline`).
+pub fn is_hairline(shape: &VectorShape, stroke: &chitrakar_doc::Stroke, t: Transform) -> bool {
+    hairline(shape, stroke, t).is_some()
+}
+
+/// The border that stands for an outside one laid *under* its fill: as wide
+/// again and down the middle of the outline, so the fill covers its inner
+/// half. Beside the fill, each covering its share of the pixels their edge
+/// crosses, the two left a quarter of the page showing there: a black shape
+/// with a black border had a grey line round it. `None` where the fill
+/// would let it through, and for a dashed rectangle or ellipse, whose
+/// dashes walk the middle of the band itself.
+pub fn border_under(
+    shape: &VectorShape,
+    fill: Option<&chitrakar_color::AuthoredColor>,
+    gradient: Option<&chitrakar_doc::Gradient>,
+    stroke: &chitrakar_doc::Stroke,
+    opacity: f32,
+) -> Option<chitrakar_doc::Stroke> {
+    let whole = match gradient {
+        Some(g) => g.stops().iter().all(|s| s.color.alpha() >= 1.0),
+        None => fill.is_some_and(|c| c.alpha() >= 1.0),
+    };
+    let dashed = !stroke.dash.is_empty()
+        && matches!(
+            shape,
+            VectorShape::Rect { .. } | VectorShape::Ellipse { .. }
+        );
+    (whole
+        && opacity >= 1.0
+        && !dashed
+        && stroke_align(shape, stroke) == chitrakar_doc::StrokeAlign::Outside)
+        .then(|| chitrakar_doc::Stroke {
+            width: 2.0 * stroke.width,
+            align: Some(chitrakar_doc::StrokeAlign::Centre),
+            ..stroke.clone()
+        })
+}
+
 /// The most a layer can cover a pixel before its own opacity, by what it
 /// says of itself: its colours' alphas, its picture's, and its children's
 /// opacities. Read from the document and not from the pixels drawn, which
@@ -6989,9 +7158,21 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
             NodeKind::Group => held(doc.children_of(id).unwrap_or(&[])),
             NodeKind::Artboard { background, .. } => held(doc.children_of(id).unwrap_or(&[]))
                 .max(background.as_ref().map_or(0.0, |c| c.alpha())),
+            // (Its own version of a layer where it has one, which may be
+            // fainter than the original's: read by that, an outline round
+            // the copy began at a cover nothing in it reaches.)
             NodeKind::Instance { of, .. } => {
                 let shows = doc.node(*of).map_or(1.0, |n| n.opacity);
-                walk(doc, *of, depth + 1, left) * shows
+                let own = if takes_stand_ins(doc, *of) {
+                    copy_children(doc, id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if own.is_empty() {
+                    walk(doc, *of, depth + 1, left) * shows
+                } else {
+                    held(&own)
+                }
             }
             NodeKind::Adjustment(_) | NodeKind::Filter(_) => 0.0,
             NodeKind::Raster(r) => doc
@@ -7019,6 +7200,26 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
     } else {
         1.0
     }
+}
+
+/// The most `base` lets through of what is clipped to it: a layer held to
+/// one shows at no more, and is whole at that. Taken by its own opacity
+/// alone, a card held to a base at two fifths had no outline at all, and
+/// its bevel was as flat as its base was faint.
+pub fn held_at_most(doc: &Document, base: NodeId) -> f32 {
+    if confines_nothing(doc, base) {
+        return 1.0;
+    }
+    doc.node(base)
+        .map_or(1.0, |n| n.opacity * fullest_cover(doc, base))
+}
+
+/// The most a layer of `opacity` held by `cover` is let show.
+fn whole_at(doc: &Document, opacity: f32, cover: Option<&Cover>) -> f32 {
+    opacity
+        * cover
+            .and_then(|c| c.base)
+            .map_or(1.0, |base| held_at_most(doc, base))
 }
 
 fn outline_band(
@@ -10515,8 +10716,10 @@ impl PieceIndex {
         self
     }
 
-    /// Worth building past this many pieces.
-    const FROM: usize = 48;
+    /// Worth building past this many pieces. (At forty-eight, a mitred
+    /// outline of twenty points, two pieces to a point, had none, and took
+    /// twenty times as long to draw as one of thirty.)
+    const FROM: usize = 8;
 
     /// The index of `pieces`, or `None` when there are too few to need one.
     pub fn of(pieces: &[StrokePiece]) -> Option<PieceIndex> {
@@ -44318,5 +44521,382 @@ mod tests {
         }
         // Past white still carries on, where light may go.
         assert!(edged(1.2, 0.3) > 1.2);
+    }
+
+    /// A document of `kinds` under one another, each `(parent, node)` with
+    /// the parent by its place in the list, or the page.
+    fn stacked(w: u32, h: u32, nodes: Vec<(Option<usize>, Node)>) -> (Document, Vec<NodeId>) {
+        let mut doc = Document::new(w, h, ColorMode::Rgb);
+        let mut ids: Vec<NodeId> = Vec::new();
+        for (parent, node) in nodes {
+            let parent = parent.map_or(doc.root(), |k| ids[k]);
+            let index = doc.children_of(parent).unwrap().len();
+            ids.push(doc.peek_next_id());
+            doc.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+        }
+        (doc, ids)
+    }
+
+    fn block(w: f32, h: f32, ink: [f32; 3], at: Transform) -> Node {
+        let mut node = Node::vector(
+            "block",
+            VectorShape::Rect {
+                width: w,
+                height: h,
+                radius: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, .. } = &mut node.kind {
+            *fill = Some(AuthoredColor::Srgb {
+                r: ink[0],
+                g: ink[1],
+                b: ink[2],
+                a: 1.0,
+            });
+        }
+        node.transform = at;
+        node
+    }
+
+    fn lined(width: f32, align: chitrakar_doc::StrokeAlign) -> chitrakar_doc::Stroke {
+        chitrakar_doc::Stroke {
+            color: BLACK,
+            width,
+            widths: Vec::new(),
+            dash: Vec::new(),
+            dash_offset: 0.0,
+            cap: chitrakar_doc::StrokeCap::Butt,
+            join: chitrakar_doc::StrokeJoin::Miter,
+            align: Some(align),
+            start_marker: Default::default(),
+            end_marker: Default::default(),
+        }
+    }
+
+    fn slanted(e: f32, f: f32) -> Transform {
+        let (sin, cos) = 0.35f32.sin_cos();
+        Transform {
+            a: cos,
+            b: sin,
+            c: -sin,
+            d: cos,
+            e,
+            f,
+        }
+    }
+
+    /// A live copy, standing on the page, of a blurred group in a frame
+    /// turned to an angle is the group: it was carried out over the page,
+    /// as the frame's edge is inside the frame.
+    #[test]
+    fn a_copy_of_a_group_in_a_slanted_frame_stays_its_size() {
+        let mut frame = Node::artboard("frame", 60.0, 50.0, Some(WHITE));
+        frame.transform = slanted(40.0, 10.0);
+        let (mut doc, ids) = stacked(
+            240,
+            120,
+            vec![
+                (None, frame),
+                (Some(0), Node::group("g")),
+                (
+                    Some(1),
+                    block(
+                        30.0,
+                        30.0,
+                        [0.0, 0.0, 1.0],
+                        Transform::translation(8.0, 8.0),
+                    ),
+                ),
+                (
+                    Some(1),
+                    Node::filter("blur", Filter::GaussianBlur { sigma: 2.0 }),
+                ),
+            ],
+        );
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::instance("copy", ids[1])),
+        })
+        .unwrap();
+        let copy = doc.children_of(root).unwrap()[1];
+        doc.apply(Command::SetTransform {
+            id: copy,
+            transform: slanted(170.0, 40.0),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        assert!(page.get(178, 62).a > 0.9, "it is there");
+        for (x, y) in [(125, 100), (235, 5), (130, 60)] {
+            assert_eq!(page.get(x, y).a, 0.0, "and nowhere else: {x},{y}");
+        }
+    }
+
+    /// What a filter in a slanted frame reads past the frame's edge is put
+    /// back once it has: a border along the edge under a blur masked away
+    /// there is whole, and a group's inner shadow runs along the edge.
+    #[test]
+    fn a_filter_in_a_slanted_frame_leaves_its_edge_as_it_was() {
+        let at = slanted(60.0, 20.0);
+        let frame = |ground: [f32; 3]| {
+            let ink = AuthoredColor::Srgb {
+                r: ground[0],
+                g: ground[1],
+                b: ground[2],
+                a: 1.0,
+            };
+            let mut f = Node::artboard("frame", 110.0, 90.0, Some(ink));
+            f.transform = at;
+            f
+        };
+        let along = |doc: &Document, inset: f32| {
+            let page = render(doc).unwrap();
+            let mut all: Vec<f32> = (10..100)
+                .map(|u| {
+                    let (u, v) = (u as f32, inset);
+                    let x = at.a * u + at.c * v + at.e;
+                    let y = at.b * u + at.d * v + at.f;
+                    page.get(x as u32, y as u32).to_srgb8()[1] as f32
+                })
+                .collect();
+            all.sort_by(f32::total_cmp);
+            all[all.len() / 2]
+        };
+        let mut card = block(110.0, 90.0, [1.0, 1.0, 1.0], Transform::default());
+        if let NodeKind::Vector { stroke, .. } = &mut card.kind {
+            *stroke = Some(lined(3.0, chitrakar_doc::StrokeAlign::Inside));
+        }
+        let mut blur = Node::filter("blur", Filter::GaussianBlur { sigma: 4.0 });
+        blur.mask = Some(chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Rect {
+                    width: 30.0,
+                    height: 30.0,
+                    radius: 0.0,
+                },
+                transform: Transform::translation(40.0, 30.0),
+            },
+            invert: false,
+            feather: 0.0,
+        });
+        let (doc, _) = stacked(
+            200,
+            170,
+            vec![(None, frame([1.0; 3])), (Some(0), card), (Some(0), blur)],
+        );
+        assert!(
+            along(&doc, 1.2) < 40.0,
+            "the border is there: {}",
+            along(&doc, 1.2)
+        );
+
+        let mut g = Node::group("g");
+        g.effects = vec![Effect::InnerShadow {
+            dx: 0.0,
+            dy: 0.0,
+            blur: 5.0,
+            spread: 0.3,
+            color: BLACK,
+            opacity: 1.0,
+        }];
+        let (doc, _) = stacked(
+            200,
+            170,
+            vec![
+                (None, frame([0.5; 3])),
+                (Some(0), g),
+                (
+                    Some(1),
+                    block(110.0, 90.0, [1.0, 1.0, 0.2], Transform::default()),
+                ),
+                (
+                    Some(1),
+                    Node::filter("blur", Filter::GaussianBlur { sigma: 1.0 }),
+                ),
+            ],
+        );
+        let (edge, middle) = (along(&doc, 2.0), along(&doc, 45.0));
+        assert!(
+            edge + 40.0 < middle,
+            "shaded along its edge: {edge} against {middle}"
+        );
+    }
+
+    /// Clipped to a faded layer, a card wears its outline and its bevel as
+    /// one of that fade alone does; and so does a live copy whose own
+    /// version of what it holds is faint.
+    #[test]
+    fn an_outline_stands_on_a_layer_held_to_a_faded_one() {
+        let outline = Effect::Outline {
+            width: 6.0,
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+        };
+        for fade in [0.6f32, 0.45, 0.2] {
+            let mut base = block(100.0, 80.0, [1.0; 3], Transform::default());
+            base.opacity = fade;
+            let mut card = block(
+                40.0,
+                40.0,
+                [1.0, 0.0, 0.0],
+                Transform::translation(30.0, 20.0),
+            );
+            card.clipped = true;
+            card.effects = vec![outline.clone()];
+            let ground = block(100.0, 80.0, [1.0; 3], Transform::default());
+            let (doc, _) = stacked(100, 80, vec![(None, ground), (None, base), (None, card)]);
+            let page = render(&doc).unwrap();
+            // As much of the outline as its base lets through.
+            for x in [27, 72] {
+                let got = page.get(x, 40);
+                assert!(
+                    (got.r - (1.0 - fade)).abs() < 0.02,
+                    "at {fade}, {x}: {got:?}"
+                );
+                assert!(got.b > 0.98, "at {fade}, {x}: {got:?}");
+            }
+        }
+        let (mut doc, ids) = stacked(
+            200,
+            80,
+            vec![
+                (None, Node::group("g")),
+                (
+                    Some(0),
+                    block(
+                        30.0,
+                        30.0,
+                        [1.0, 0.0, 0.0],
+                        Transform::translation(20.0, 20.0),
+                    ),
+                ),
+            ],
+        );
+        let root = doc.root();
+        let mut copy = Node::instance("copy", ids[0]);
+        copy.transform = Transform::translation(100.0, 0.0);
+        copy.effects = vec![outline];
+        if let NodeKind::Instance { replaces, .. } = &mut copy.kind {
+            *replaces = vec![ids[1]];
+        }
+        let id = doc.peek_next_id();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(copy),
+        })
+        .unwrap();
+        let mut own = block(
+            30.0,
+            30.0,
+            [0.0, 0.6, 0.0],
+            Transform::translation(20.0, 20.0),
+        );
+        own.opacity = 0.4;
+        doc.apply(Command::AddNode {
+            parent: id,
+            index: 0,
+            node: Box::new(own),
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        assert!(
+            page.get(117, 35).a > 0.9,
+            "round the copy too: {:?}",
+            page.get(117, 35)
+        );
+    }
+
+    /// A shape and a border outside it of one colour are one shape, at any
+    /// angle and any size it is seen: nothing shows through between them.
+    #[test]
+    fn a_border_outside_leaves_no_seam() {
+        let shapes = [
+            VectorShape::Rect {
+                width: 60.0,
+                height: 45.0,
+                radius: 6.0,
+            },
+            VectorShape::Ellipse { rx: 32.0, ry: 25.0 },
+            VectorShape::Polygon {
+                rx: 32.0,
+                ry: 32.0,
+                points: 5,
+                inner: 0.5,
+                corner: 0.0,
+            },
+        ];
+        for shape in shapes {
+            for t in [Transform::translation(40.3, 30.6), slanted(50.0, 20.0)] {
+                let mut node = Node::vector("shape", shape.clone());
+                node.transform = t;
+                if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                    *fill = Some(BLACK);
+                    *stroke = Some(lined(8.0, chitrakar_doc::StrokeAlign::Outside));
+                }
+                let mut bare = node.clone();
+                let (doc, _) = stacked(150, 130, vec![(None, node)]);
+                let page = render(&doc).unwrap();
+                // The seam runs along the fill's own edge.
+                if let NodeKind::Vector { stroke, .. } = &mut bare.kind {
+                    *stroke = None;
+                }
+                let (doc, _) = stacked(150, 130, vec![(None, bare)]);
+                let fill = render(&doc).unwrap();
+                for y in 0..130 {
+                    for x in 0..150 {
+                        if fill.get(x, y).a > 0.02 {
+                            let a = page.get(x, y).a;
+                            assert!(a > 0.995, "{shape:?} at {x},{y}: {a}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shadow a group casts of the shadow a card in it casts is whole
+    /// where both come from past the page's edge, as on a wider page.
+    #[test]
+    fn a_shadow_of_a_shadow_from_past_the_page_is_whole() {
+        let build = |w: u32| {
+            let cast = |dx: f32| Effect::DropShadow {
+                dx,
+                dy: 20.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: BLACK,
+                opacity: 0.6,
+            };
+            let mut g = Node::group("g");
+            g.effects = vec![cast(-40.0)];
+            let mut card = block(
+                100.0,
+                30.0,
+                [1.0, 0.5, 0.0],
+                Transform::translation(90.0, 10.0),
+            );
+            card.effects = vec![cast(-50.0)];
+            let (doc, _) = stacked(w, 90, vec![(None, g), (Some(0), card)]);
+            render(&doc).unwrap()
+        };
+        let (page, wide) = (build(100), build(300));
+        for y in 0..90 {
+            for x in 0..100 {
+                let (p, q) = (page.get(x, y).a, wide.get(x, y).a);
+                assert!((p - q).abs() < 0.01, "{x},{y}: {p} against {q}");
+            }
+        }
     }
 }

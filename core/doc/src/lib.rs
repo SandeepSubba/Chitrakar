@@ -493,7 +493,8 @@ pub struct CompLayer {
     /// space its layer is placed in, so it moves as that space goes — a
     /// group dragged and then let go of — while the comp puts back the
     /// layer alone, and showed it with its mask left behind. Absent, it is
-    /// where it was.
+    /// where it was — but of a layer with a `home`, whose comp was kept
+    /// before this said so, wherever going back carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Transform>,
 }
@@ -518,7 +519,9 @@ impl CompLayer {
         .all(|(p, q)| (p - q).abs() < 1e-5)
             && now.e.abs() < 1e-3
             && now.f.abs() < 1e-3;
-        self.mask = (!same && now.within_reason()).then_some(now);
+        // (Always said of one kept somewhere it no longer is: about the
+        // space it is in now, no word is not no change.)
+        self.mask = ((!same || self.home.is_some()) && now.within_reason()).then_some(now);
     }
 }
 
@@ -1695,18 +1698,17 @@ impl Document {
         // layer back and leave the page turned.
         for comp in &mut self.comps {
             for kept in &mut comp.layers {
-                let on_the_page = match kept.home {
-                    Some(home) => home == self.root,
-                    None => self
-                        .children
-                        .get(&self.root)
-                        .is_some_and(|c| c.contains(&kept.id)),
-                };
-                if on_the_page {
+                let here = self
+                    .children
+                    .get(&self.root)
+                    .is_some_and(|c| c.contains(&kept.id));
+                let kept_here = kept.home.map_or(here, |home| home == self.root);
+                if kept_here {
                     kept.transform = m.compose(kept.transform);
-                    if kept.mask.is_some() {
-                        kept.mask_went(m, m);
-                    }
+                }
+                if kept.mask.is_some() {
+                    let by = |moved: bool| if moved { m } else { Transform::default() };
+                    kept.mask_went(by(here), by(kept_here));
                 }
             }
         }

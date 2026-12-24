@@ -795,6 +795,31 @@ const DRAFT_SLOTS = 8;
 let draftSlot = 0;
 /** Whether `draftSlot` has been settled by `claimDraftSlot` yet. */
 let draftSlotClaimed = false;
+/** Lets go of the lock on this tab's own slot, for one that takes another. */
+let ownSlotRelease: (() => void) | null = null;
+/** Which slot this tab had, kept with its session's storage. */
+const KEPT_SLOT = "chitrakar:draftSlot";
+function keepSlotNumber(n: number) {
+  try {
+    sessionStorage.setItem(KEPT_SLOT, String(n));
+  } catch {
+    // Not kept: a reload asks for slot 0 first.
+  }
+}
+/** This tab's own draft, found in another slot that this tab now holds:
+ * that slot made this tab's, and the one it had taken let go of with
+ * whatever draft is in it. Three tabs opened again took one another's
+ * slots, and the first draft written after a restore went over the draft
+ * of the tab whose slot it was. */
+function takeSlot(n: number) {
+  const held = movedSlotLocks.get(n);
+  if (!held || n === draftSlot) return;
+  movedSlotLocks.delete(n);
+  ownSlotRelease?.();
+  ownSlotRelease = held;
+  draftSlot = n;
+  keepSlotNumber(n);
+}
 const slotKey = (slot: number, key: string) => (slot === 0 ? key : `${key}#${slot}`);
 type Locks = {
   request: (name: string, opts: { ifAvailable: boolean }, cb: (lock: unknown) => Promise<void> | void) => Promise<unknown>;
@@ -818,8 +843,8 @@ async function claimDraftSlot(): Promise<number> {
             return;
           }
           resolve(true);
-          // Held for the life of the tab.
-          return new Promise<void>(() => {});
+          // Held for the life of the tab, or until it takes another.
+          return new Promise<void>((release) => (ownSlotRelease = release));
         })
         .catch(() => resolve(false));
     });
@@ -828,20 +853,15 @@ async function claimDraftSlot(): Promise<number> {
   // reloaded, a tab that had slot 1 took slot 0 at once, and offered
   // the work of a tab closed before it as "your last session", ahead of
   // its own. A tab new to the session asks for slot 0 first, as ever.
-  const KEPT = "chitrakar:draftSlot";
   let first = 0;
   try {
-    const was = Number(sessionStorage.getItem(KEPT));
+    const was = Number(sessionStorage.getItem(KEPT_SLOT));
     if (Number.isInteger(was) && was >= 0 && was < DRAFT_SLOTS) first = was;
   } catch {
     // No session storage: slot 0 first.
   }
   const keep = (n: number) => {
-    try {
-      sessionStorage.setItem(KEPT, String(n));
-    } catch {
-      // Not kept: a reload asks for slot 0 first.
-    }
+    keepSlotNumber(n);
     return n;
   };
   for (let tries = 0; tries < 6; tries++) {
@@ -3003,6 +3023,12 @@ function extentOf(points: Iterable<readonly [number, number] | number[]>): [numb
   return x0 <= x1 ? [x0, y0, x1, y1] : null;
 }
 
+/** Whether a document is an empty page nothing has been done to, as one
+ * put up for a file being opened is until the file lands on it. */
+function untouchedPage(s: WasmSession | null): boolean {
+  return !s || (s.history_mark() === 0 && JSON.parse(s.layers_json()).length === 0);
+}
+
 function regionOutline(drag: ToolDrag, square: boolean): Region | null {
   if (drag.tool === "Lasso") {
     const pts = drag.stroke ?? [];
@@ -3038,13 +3064,22 @@ function regionOutline(drag: ToolDrag, square: boolean): Region | null {
   // A box on whole pixels, as every editor draws one: the page seldom lies
   // on the screen's own, and cut out and pasted back in place a piece was
   // a fifth see-through all round.
+  // Held square it stays square: each edge rounded for itself, its sides
+  // came out a pixel apart.
   const [x0, y0] = [Math.round(box.x), Math.round(box.y)];
+  const [x1, y1] = [Math.round(box.x + box.w), Math.round(box.y + box.h)];
+  if (square) {
+    const side = Math.max(1, Math.round(box.w));
+    // From the corner (or the middle) it was begun at.
+    const at = (v0: number, v1: number, back: boolean) => (!drag.fromCentre && back ? v1 - side : v0);
+    return { ...box, x: at(x0, x1, w < 0), y: at(y0, y1, h < 0), w: side, h: side };
+  }
   return {
     ...box,
     x: x0,
     y: y0,
-    w: Math.max(1, Math.round(box.x + box.w) - x0),
-    h: Math.max(1, Math.round(box.y + box.h) - y0),
+    w: Math.max(1, x1 - x0),
+    h: Math.max(1, y1 - y0),
   };
 }
 
@@ -3297,7 +3332,7 @@ export function App() {
   /** The one a file being opened may bring back, if it is not opened after
    * all: a raw or a PDF whose window is let go of. `openedOver` says so
    * until the file is asked for, and this from then on. */
-  const mayComeBack = useRef<WasmSession | null>(null);
+  const mayComeBack = useRef<typeof openedOver.current>(null);
   /** What is still being written from a document (a set of exports, its
    * draft), which waits for that to end before it is let go of. */
   const beingWritten = useRef(new Map<WasmSession, number>());
@@ -3308,14 +3343,13 @@ export function App() {
         // Not while the file opened over it is still to be placed: let go
         // of as its draft ended, a PDF's window cancelled after a few
         // seconds left an empty page, and that was drafted over the work.
-        if (only && mayComeBack.current === s) {
-          const now = liveSession.current;
-          if (!now || (now.history_mark() === 0 && JSON.parse(now.layers_json()).length === 0)) {
+        if (only && mayComeBack.current?.session === s) {
+          if (untouchedPage(liveSession.current)) {
             setTimeout(() => letGoOfReplaced(s), 3000);
             continue;
           }
         }
-        if (mayComeBack.current === s) mayComeBack.current = null;
+        if (mayComeBack.current?.session === s) mayComeBack.current = null;
         replaced.current.delete(s);
         emptied.add(s);
         s.let_go();
@@ -4421,35 +4455,47 @@ export function App() {
     if (!prefs.keepDraft) return;
     offerRead.current = slotReady.current
       .then(() => offeredDraft())
-      .then(async (draft) => {
+      .then((draft) => {
+        if (draft) {
+          if (draft.owner === TAB_NAME) takeSlot(draft.slot);
+          // Known at once to a draft about to be written, not a render on.
+          recoverableRef.current = draft;
+          setRecoverable(draft);
+        }
         // A tab that was here before, and finds none of its own: asked of
         // the others, one of which may have taken it for a closed tab's.
-        if (!tabWasHere || draft?.owner === TAB_NAME || (draft && draft.owner === null)) return draft;
-        const slot = await askForMine();
-        if (slot === null) return draft;
-        // (Let go of a moment after it is said to be.)
-        let release: (() => void) | null = null;
-        for (let i = 0; slot !== draftSlot && !release && i < 10; i++) {
-          release = await holdSlot(slot);
-          if (!release) await new Promise((r) => setTimeout(r, 50));
+        // Not waited for: what is done here meanwhile is kept as ever.
+        if (tabWasHere && draft?.owner !== TAB_NAME && !(draft && draft.owner === null)) {
+          void askForMine().then((slot) => (slot === null ? undefined : offerMine(slot))).catch(() => {});
         }
-        const mine = release || slot === draftSlot ? await getDraft(slot) : null;
-        if (!mine) {
-          release?.();
-          return draft;
-        }
-        if (draft && draft.slot !== draftSlot) releaseMovedSlot(draft.slot);
-        if (release) movedSlotLocks.set(slot, release);
-        return mine;
-      })
-      .then((draft) => {
-        if (!draft) return;
-        // Known at once to a draft about to be written, not a render on.
-        recoverableRef.current = draft;
-        setRecoverable(draft);
       })
       .catch(() => {});
   }, []);
+  /** This tab's own draft, let go of by the tab that was offering it:
+   * offered here, in place of any other. */
+  const offerMine = async (slot: number) => {
+    // (Let go of a moment after it is said to be.)
+    let release: (() => void) | null = null;
+    for (let i = 0; !release && i < 10; i++) {
+      release = await holdSlot(slot);
+      if (!release) await new Promise((r) => setTimeout(r, 50));
+    }
+    const mine = release ? await getDraft(slot) : null;
+    await movingDraft.current?.catch(() => {});
+    const offered = recoverableRef.current;
+    // Nothing there; or the one offered is being taken back, and this one
+    // is offered after it.
+    if (!release || !mine || (offered && restoring.current === offered)) {
+      release?.();
+      return;
+    }
+    movedSlotLocks.set(slot, release);
+    // The other's, if it still stands in this tab's slot, stays in it.
+    if (offered && offered.slot === draftSlot) takeSlot(slot);
+    else if (offered) releaseMovedSlot(offered.slot);
+    recoverableRef.current = mine;
+    setRecoverable(mine);
+  };
   /** The draft the bar is still offering, if it is in this tab's own
    * slot, moved out of the way before this tab's work is written there;
    * with nowhere to move it, nothing is written over it until it is
@@ -4501,7 +4547,15 @@ export function App() {
     // This tab's own slot is offered only as the page opens, for what its
     // last page left: after that it holds this tab's own work.
     answered.current.add(draftSlot);
-    void offeredDraft(answered.current).then((d) => setRecoverable(d));
+    void offeredDraft(answered.current).then((d) => {
+      // This tab's own came back meanwhile, and is offered already.
+      const now = recoverableRef.current;
+      if (now && now.slot !== done && now.owner === TAB_NAME) {
+        if (d && d.slot !== now.slot && d.slot !== draftSlot) releaseMovedSlot(d.slot);
+        return;
+      }
+      setRecoverable(d);
+    });
   };
   useEffect(() => {
     // Turned off in Preferences: nothing is kept, and whatever was kept
@@ -5268,6 +5322,13 @@ export function App() {
       setPenHandles((hs) => hs.slice(0, -1));
       return;
     }
+    // A crop frame waiting is let go of first, as the path's last anchor
+    // is: taken with the step before it, a photograph just opened went with
+    // a frame drawn badly on it.
+    if (cropFrame) {
+      setCropFrame(null);
+      return;
+    }
     // Past the path, into the document: the anchors taken back before
     // are older than this step, and redo is the document's again — kept,
     // redo put the anchors back and the step undone could not be redone.
@@ -5279,7 +5340,7 @@ export function App() {
       brushEndRef.current = null;
       followHistory(session);
     }
-  }, [session, followHistory, penMidPath, penPoints, penHandles]);
+  }, [session, followHistory, penMidPath, penPoints, penHandles, cropFrame]);
   // Nor do they outlive the Pen.
   useEffect(() => {
     penTaken.current = [];
@@ -15445,7 +15506,7 @@ export function App() {
    * picked the row rather than moving the effect again. */
   const keepEffectFocus = (to: number, label: string) => {
     requestAnimationFrame(() => {
-      const row = document.querySelectorAll<HTMLElement>(".effects > .effect")[to];
+      const row = document.querySelectorAll<HTMLElement>(".effects > .effect")[selectedEffects.length - 1 - to];
       const button = row?.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
       if (button && !button.disabled) button.focus({ preventScroll: true });
       else row?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus({ preventScroll: true });
@@ -16670,7 +16731,12 @@ export function App() {
   const pendingOpen = useRef<File | null>(null);
   const openForeign = (file: File) => {
     pendingOpen.current = file;
-    openedOver.current = session
+    // Another opened while the first one's window stands is opened over
+    // what the first was, not over the empty page put up for it: the
+    // work was let go of, and letting both windows go left a blank page.
+    const waiting = mayComeBack.current;
+    const over = waiting && !emptied.has(waiting.session) && untouchedPage(session) ? waiting : null;
+    openedOver.current = over ?? (session
       ? {
           session,
           name: docName,
@@ -16682,7 +16748,7 @@ export function App() {
           picked: [selected, multiSel],
           view,
         }
-      : null;
+      : null);
     // The page it is opened onto is not something done until the file
     // lands on it: a file that could not be read, or a window for it let
     // go of, wrote that empty page over the draft the bar was offering.
@@ -17043,7 +17109,7 @@ export function App() {
     pendingOpen.current = null;
     const before = openedOver.current;
     openedOver.current = null;
-    mayComeBack.current = before?.session ?? null;
+    mayComeBack.current = before;
     placeImageFile(
       file,
       before
@@ -17839,9 +17905,15 @@ export function App() {
   };
 
   const placeImage = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files ?? []);
     e.target.value = "";
+    const [file] = files;
     if (!file) return;
+    // Several picked together, as several dropped together are.
+    if (files.length > 1) {
+      void takeFilesRef.current(files);
+      return;
+    }
     const placed = whenStarted(file.name).then((ok) => {
       if (ok) placeFileNow.current(file);
       return placing.current;
@@ -19994,6 +20066,7 @@ export function App() {
         />
         <input
           ref={placeInputRef}
+          multiple
           type="file"
           accept={PLACE_ACCEPT}
           onChange={placeImage}
@@ -24082,7 +24155,9 @@ export function App() {
                       )}
                     </div>
                   );
-                })}
+                  // Topmost first, as the layers are listed: listed the
+                  // other way, the arrow down sent an effect's row up.
+                }).reverse()}
                 <label className="row">
                   Add effect
                   <ActionSelect
@@ -24100,7 +24175,7 @@ export function App() {
                       // and the next Tab passed them by: the focus goes to
                       // the new effect's first control, in sight.
                       requestAnimationFrame(() => {
-                        const added = [...document.querySelectorAll<HTMLElement>(".effects .effect")].pop();
+                        const added = document.querySelector<HTMLElement>(".effects .effect");
                         const first = added?.querySelector<HTMLElement>("input, select, button");
                         if (!first) return;
                         first.focus({ preventScroll: true });
@@ -28337,6 +28412,9 @@ interface KindPropsProps {
 
 /** Parameter editors for the selected node's kind — the panel that makes
  * every layer's settings revisitable (the non-destructive contract). */
+/** What a shape's kind says it is painted with. */
+type PaintedWith = Extract<NodeKind, { Vector: unknown }>["Vector"];
+
 function KindProps({
   layer,
   kind,
@@ -28373,6 +28451,9 @@ function KindProps({
   // The layer whose Fill well has its picker open.
   const [wellFor, setWellFor] = useState<NodeId | null>(null);
   const wellInHand = wellFor !== null && wellFor === layer;
+  // What a layer was filled and bordered with as its box was unticked, for
+  // the box ticked again: it came back in the default blue, its ramp gone.
+  const putAway = useRef(new Map<NodeId, { fill?: Partial<PaintedWith>; stroke?: PaintedWith["stroke"] }>());
   const setWellInHand = (on: boolean) => setWellFor(on ? (layer ?? null) : null);
   if (typeof kind !== "object") return null;
 
@@ -29639,6 +29720,31 @@ function KindProps({
     const patch = (changes: Partial<typeof v>): NodeKind => ({
       Vector: { ...v, ...changes },
     });
+    /** Its paint put away, or what was put away of this layer taken back. */
+    const away = layer == null ? undefined : putAway.current.get(layer);
+    const filled = (on: boolean): Partial<typeof v> => {
+      if (on) return away?.fill ?? { fill: authored("#6c8cff") };
+      if (layer != null) putAway.current.set(layer, { ...away, fill: { fill: v.fill, gradient: v.gradient } });
+      return { fill: null, gradient: null };
+    };
+    const bordered = (on: boolean): typeof v.stroke => {
+      if (on)
+        return (
+          away?.stroke ?? {
+            color: authored("#1a1a1e"),
+            width: 4,
+            widths: [],
+            dash: [],
+            cap: "Round",
+            join: "Round",
+            start_marker: "None",
+            end_marker: "None",
+            align: null,
+          }
+        );
+      if (layer != null) putAway.current.set(layer, { ...away, stroke: v.stroke ?? undefined });
+      return null;
+    };
 
     const authored = (hex: string) =>
       inkOf(hex);
@@ -29826,7 +29932,7 @@ function KindProps({
             checked={v.fill !== null || !!grad}
             onChange={(e) =>
               onEdit(
-                patch(e.target.checked ? { fill: authored("#6c8cff") } : { fill: null, gradient: null }),
+                patch(filled(e.target.checked)),
                 false,
               )
             }
@@ -29878,21 +29984,7 @@ function KindProps({
             checked={v.stroke !== null}
             onChange={(e) =>
               onEdit(
-                patch({
-                  stroke: e.target.checked
-                    ? {
-                        color: authored("#1a1a1e"),
-                        width: 4,
-                        widths: [],
-                        dash: [],
-                        cap: "Round",
-                        join: "Round",
-                        start_marker: "None",
-                        end_marker: "None",
-                        align: null,
-                      }
-                    : null,
-                }),
+                patch({ stroke: bordered(e.target.checked) }),
                 false,
               )
             }

@@ -3408,6 +3408,14 @@ body {
   height: 0.8rem;
   border-radius: 50%;
 }
+/* Under a finger each is as large as the palette's: at their own size, one
+   touched a little off its middle picked its neighbour. */
+@media (pointer: coarse) {
+  .palette.recent .swatch {
+    width: 28px;
+    height: 28px;
+  }
+}
 
 /* What a copy can differ in: one row per layer of the original. */
 .overrides {
