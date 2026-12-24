@@ -33,6 +33,7 @@ import {
 } from "./files";
 import { SHAPE_PRESETS, presetPath } from "./shapes";
 import { boxOf, gapsBetween, union, type Box, type Gap } from "./measure";
+import { brushPath } from "./brushStroke";
 import { equalSpacing } from "./spacing";
 import { matchesIn, replaceIn, type FindOptions } from "./findReplace";
 import { FingerTaps, NONE_HELD, afterPress, wear, type Held } from "./touch";
@@ -509,6 +510,9 @@ function samplesOf(e: React.PointerEvent): PointerEvent[] {
  * pixels for it. */
 const THUMB = 36;
 const BRUSH_TOLERANCE = 2;
+/** How much of a stroke, in the screen's pixels, says which way it goes at
+ * a point: a few samples, past a hand's wobble and short of its turns. */
+const BRUSH_NEAR = 9;
 
 /** The colour the page shows at a document point, as a hex string, or
  * null where the page shows nothing. The composite rather than the layer
@@ -525,62 +529,6 @@ function colorUnder(
     .join("")}`;
 }
 
-/** Ramer-Douglas-Peucker, returning the *indices* it keeps so per-sample
- * data (the widths) can be carried along with the points. A raw stroke is
- * hundreds of points at screen resolution, which renders the same and
- * cannot be edited by hand; this keeps the shape within `tol` of what was
- * drawn and leaves a handful of anchors to grab afterwards. */
-/** The anchors a stroke keeps, with the ones its pressure needs added
- * back: kept only where its line bends, a straight stroke pressed light,
- * heavy and light again was two anchors and a uniform line. Wherever a
- * width departs by more than a tenth from the straight run between the
- * kept anchors either side, the furthest is kept as well, until none
- * does. */
-function withWidths(kept: number[], widths: number[]): number[] {
-  if (widths.length === 0) return kept;
-  const out: number[] = [];
-  const between = (a: number, b: number) => {
-    let worst = -1;
-    let far = 0.1;
-    for (let i = a + 1; i < b; i++) {
-      const t = (i - a) / (b - a);
-      const line = (widths[a] ?? 1) + ((widths[b] ?? 1) - (widths[a] ?? 1)) * t;
-      const off = Math.abs((widths[i] ?? 1) - line);
-      if (off > far) {
-        far = off;
-        worst = i;
-      }
-    }
-    if (worst < 0) return;
-    between(a, worst);
-    out.push(worst);
-    between(worst, b);
-  };
-  for (let k = 0; k < kept.length; k++) {
-    if (k > 0) between(kept[k - 1], kept[k]);
-    out.push(kept[k]);
-  }
-  return out;
-}
-
-function simplifyStroke(pts: [number, number][], tol: number): number[] {
-  const walk = (lo: number, hi: number): number[] => {
-    let worst = 0;
-    let at = lo;
-    for (let i = lo + 1; i < hi; i++) {
-      const d = pointToSegment(pts[i], pts[lo], pts[hi]);
-      if (d > worst) {
-        worst = d;
-        at = i;
-      }
-    }
-    if (worst <= tol) return [lo, hi];
-    return [...walk(lo, at).slice(0, -1), ...walk(at, hi)];
-  };
-  if (pts.length < 3) return pts.map((_, i) => i);
-  return walk(0, pts.length - 1);
-}
-
 /** Stroke width from how fast the cursor is travelling, in screen
  * pixels per millisecond — the hand's speed, whatever the zoom: taken in
  * document units, the same stroke at Fit came out a quarter of the width
@@ -588,23 +536,6 @@ function simplifyStroke(pts: [number, number][], tol: number): number[] {
  * Clamped so a flick still leaves a visible mark. */
 function speedWidth(speed: number): number {
   return Math.max(0.25, Math.min(1, 1 - speed * 0.35));
-}
-
-function pointToSegment(
-  p: [number, number],
-  a: [number, number],
-  b: [number, number],
-): number {
-  const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
-  const len2 = dx * dx + dy * dy;
-  const t =
-    len2 < 1e-9
-      ? 0
-      : Math.max(
-          0,
-          Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2),
-        );
-  return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
 }
 
 /** Is this event going into something that takes text? Only then should a
@@ -3785,10 +3716,17 @@ export function App() {
   const [swatches, setSwatches] = useState<Swatch[]>([]);
   // The entry in hand changed — undone, redone, or given another colour —
   // the well shows what it means now, which is what is drawn with it.
+  // (Only of the document it was taken in: a file opened with a "Swatch 1"
+  // of its own, which every palette's first entry is called, changed the
+  // colour in hand to that.)
+  const inkSession = useRef(session);
   useEffect(() => {
-    const entry = inkFrom ? swatches.find((w) => w.name === inkFrom) : undefined;
+    const entry = inkFrom && inkSession.current === session ? swatches.find((w) => w.name === inkFrom) : undefined;
     if (entry) setFill(colorToHex(entry.color));
   }, [swatches]);
+  useEffect(() => {
+    inkSession.current = session;
+  }, [session]);
   /** The looks kept by name in the document, beside the palette. */
   const [styles, setStyles] = useState<KeptStyle[]>([]);
   /** Four runs of 256 counts — red, green, blue, luminance — of what the
@@ -8713,7 +8651,10 @@ export function App() {
       }
       return;
     }
-    for (const id of moved) {
+    // Bottom first, as they lie, since each goes in over the last: in the
+    // order they were picked, a label over a panel went in under it.
+    const lies = new Map(all.map((l, i) => [l.id as NodeId, i]));
+    for (const id of [...moved].sort((a, b) => (lies.get(b) ?? 0) - (lies.get(a) ?? 0))) {
       const parent = byId.get(id)?.parent as NodeId | undefined;
       if (parent === undefined) continue;
       const box = s.shown_bounds_of(id);
@@ -9546,7 +9487,9 @@ export function App() {
       let together = inPicked ? movableSelection : [target];
       // Grabbed with an adjustment picked beside it, the shape is dragged
       // alone and the adjustment stays picked with it.
-      if (!inPicked) setMultiSel([]);
+      // Grabbed by another than the first picked, the first is one of the
+      // rest now: let go of, it was left behind by a Delete or a second drag.
+      setMultiSel(inPicked ? selectionSet.filter((id) => id !== target) : []);
       // Alt drags a copy and leaves the original where it was: the copies
       // are made where they stand, and the drag carries them off. Two
       // commands, folded into one step when the drag ends, so one Undo
@@ -10619,10 +10562,9 @@ export function App() {
       }
       // Within two of the screen's pixels, not the page's: zoomed in, a
       // stroke's turns were smoothed away.
-      const kept = withWidths(simplifyStroke(stroke, BRUSH_TOLERANCE / Math.max(view.zoom, 1e-3)), strokeWidths);
-      if (kept.length < 2) return;
-      const pts = kept.map((i) => stroke[i]);
-      const widths = kept.map((i) => strokeWidths[i] ?? 1);
+      const zoom = Math.max(view.zoom, 1e-3);
+      const { points: pts, handles, widths } = brushPath(stroke, strokeWidths, BRUSH_TOLERANCE / zoom, BRUSH_NEAR / zoom);
+      if (pts.length < 2) return;
       brushEndRef.current = pts[pts.length - 1];
       // Anchors are stored relative to the stroke's own origin, like every
       // other path, and the node's transform carries it there — into the
@@ -10651,10 +10593,11 @@ export function App() {
                       (p) => [p[0] - minX, p[1] - minY] as [number, number],
                     ),
                     closed: false,
-                    // Smoothed, so a hand-drawn line reads as a curve and
-                    // stays editable as a handful of anchors.
-                    smooth: true,
-                    handles: [],
+                    // A curve through a handful of anchors, by handles
+                    // that keep it to the line drawn: smoothed through
+                    // the anchors alone, a square came out a balloon.
+                    smooth: false,
+                    handles,
                   },
                 },
                 fill: null,

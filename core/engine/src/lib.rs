@@ -2775,6 +2775,7 @@ impl Session {
                                 visible: kept.visible,
                                 opacity,
                                 transform: kept.transform.compose(back.compose(*placed)),
+                                home: kept.home,
                             },
                         );
                     }
@@ -2873,6 +2874,7 @@ impl Session {
                         visible: true,
                         opacity,
                         transform: Transform::default(),
+                        home: None,
                     });
                 }
                 out
@@ -6465,6 +6467,117 @@ impl Session {
                 transform: carry.compose(node.transform),
             },
         ];
+        cmds.extend(self.taken_into(id, parent, carry, (was, now))?);
+        // And a comp keeps the layer's placement in the space it was
+        // written in too, so it is carried with it: otherwise showing a
+        // comp kept before the move would put the layer's old numbers in
+        // its new parent's space, somewhere else on the page.
+        //
+        // Carried as that comp would place both spaces: its own kept
+        // transforms for the groups it keeps. Carried by where the groups
+        // stand now, a layer dragged into a group the comp holds
+        // somewhere else came back off the page when the comp was shown.
+        cmds.extend(self.comps_carried(|comp, kept| {
+            if kept.id == id {
+                self.comp_layer_moved(comp, kept, parent, carry);
+            }
+        }));
+        // Out of an original's own layers, a live copy's stand-in for it
+        // goes, as when it is grouped (`group_nodes`).
+        cmds.extend(self.stand_ins_let_go(&[id]));
+        self.apply_labeled(Command::Batch(cmds), Some(label))
+    }
+
+    /// The pinning every one of `ids` shares, or none (Start/Start).
+    fn shared_pinning(&self, ids: &[NodeId]) -> chitrakar_doc::Pinning {
+        let mut pins = ids
+            .iter()
+            .filter_map(|id| self.doc.node(*id).ok().map(|n| n.pinned));
+        match pins.next() {
+            Some(first) if pins.all(|p| p == first) => first,
+            _ => chitrakar_doc::Pinning::default(),
+        }
+    }
+
+    /// What a comp keeps of a layer about to go into `parent`: its place
+    /// carried into that space, so the comp shows it where it did — or,
+    /// where the frame it is going into would cut it off there, its place
+    /// as it is and what it was in (`CompLayer::home`), which showing the
+    /// comp puts it back into. Carried into the other frame, a sticker
+    /// dragged from one frame to the next was in neither once the comp kept
+    /// before was shown. `carry` is the way between the two as they stand.
+    fn comp_layer_moved(
+        &self,
+        comp: &chitrakar_doc::LayerComp,
+        kept: &mut chitrakar_doc::CompLayer,
+        parent: NodeId,
+        carry: Transform,
+    ) {
+        if let Some(home) = kept.home {
+            if home == parent {
+                kept.home = None;
+            }
+            return;
+        }
+        let Some(from) = self.doc.parent_of(kept.id) else {
+            return;
+        };
+        let was = self.comp_space(comp, from);
+        let now = self.comp_space(comp, parent);
+        let by = chitrakar_render::invert(now).map_or(carry, |back| back.compose(was));
+        // The frame it is going into, and whether it would be cut there.
+        let frame_of = |of: NodeId| {
+            let mut at = Some(of);
+            while let Some(n) = at {
+                if let Ok(NodeKind::Artboard { width, height, .. }) =
+                    self.doc.node(n).map(|n| &n.kind)
+                {
+                    return Some((n, *width, *height));
+                }
+                at = self.doc.parent_of(n);
+            }
+            None
+        };
+        let cut = || -> Option<bool> {
+            let (frame, width, height) = frame_of(parent)?;
+            if frame_of(from).is_some_and(|(f, ..)| f == frame) {
+                return None;
+            }
+            let Bounds::Rect(x0, y0, x1, y1) =
+                chitrakar_render::occupied_bounds_in_parent_space(&self.doc, kept.id).ok()?
+            else {
+                return None;
+            };
+            let stands = chitrakar_render::invert(self.doc.node(kept.id).ok()?.transform)?;
+            let to = chitrakar_render::invert(self.comp_space(comp, frame))?
+                .compose(was)
+                .compose(kept.transform.compose(stands));
+            let Bounds::Rect(x0, y0, x1, y1) =
+                chitrakar_render::transformed_local_bounds(to, (x0, y0, x1, y1))
+            else {
+                return None;
+            };
+            Some(x0 < -0.5 || y0 < -0.5 || x1 > width + 0.5 || y1 > height + 0.5)
+        };
+        if cut() == Some(true) {
+            kept.home = Some(from);
+        } else {
+            kept.transform = by.compose(kept.transform);
+        }
+    }
+
+    /// The commands that put a layer into another parent where it lies on
+    /// the page: its mask, its effects and a filter's lengths are written in
+    /// the space it is in, and are carried.
+    fn taken_into(
+        &self,
+        id: NodeId,
+        parent: NodeId,
+        carry: Transform,
+        (was, now): (Transform, Transform),
+    ) -> Result<Vec<Command>, EngineError> {
+        let node = self.doc.node(id)?;
+        let mut cmds = Vec::new();
         // A mask is written in the space its owner is *placed* in, and an
         // effect's offset is a vector in that space, so neither travels
         // with the layer's own transform: both have to be carried by hand
@@ -6509,39 +6622,7 @@ impl Session {
                 });
             }
         }
-        // And a comp keeps the layer's placement in the space it was
-        // written in too, so it is carried with it: otherwise showing a
-        // comp kept before the move would put the layer's old numbers in
-        // its new parent's space, somewhere else on the page.
-        //
-        // Carried as that comp would place both spaces: its own kept
-        // transforms for the groups it keeps. Carried by where the groups
-        // stand now, a layer dragged into a group the comp holds
-        // somewhere else came back off the page when the comp was shown.
-        let old_parent = self.doc.parent_of(id);
-        cmds.extend(self.comps_carried(|comp, kept| {
-            if kept.id == id {
-                let was = old_parent.map_or(Transform::default(), |p| self.comp_space(comp, p));
-                let now = self.comp_space(comp, parent);
-                let by = chitrakar_render::invert(now).map_or(carry, |back| back.compose(was));
-                kept.transform = by.compose(kept.transform);
-            }
-        }));
-        // Out of an original's own layers, a live copy's stand-in for it
-        // goes, as when it is grouped (`group_nodes`).
-        cmds.extend(self.stand_ins_let_go(&[id]));
-        self.apply_labeled(Command::Batch(cmds), Some(label))
-    }
-
-    /// The pinning every one of `ids` shares, or none (Start/Start).
-    fn shared_pinning(&self, ids: &[NodeId]) -> chitrakar_doc::Pinning {
-        let mut pins = ids
-            .iter()
-            .filter_map(|id| self.doc.node(*id).ok().map(|n| n.pinned));
-        match pins.next() {
-            Some(first) if pins.all(|p| p == first) => first,
-            _ => chitrakar_doc::Pinning::default(),
-        }
+        Ok(cmds)
     }
 
     /// The space a layer inside `of` is written in, as `comp` would show
@@ -6644,6 +6725,8 @@ impl Session {
         // share: a copy of a moved copy landed on the original instead,
         // and one in another group somewhere unrelated to either.
         copy.transform = self.doc.node(of)?.transform;
+        // And pinned in a frame as it is.
+        copy.pinned = self.doc.node(of)?.pinned;
         self.apply(Command::AddNode {
             parent,
             index,
@@ -6953,9 +7036,84 @@ impl Session {
         // the resize gives them: pulled by its west edge, the frame's
         // corner moved, and a comp shown after put it back where its
         // corner had been, at its new width — a place it never had.
-        cmds.extend(self.comps_following(&Self::placed_anew(&cmds)));
+        cmds.extend(self.comps_resized(id, (width, height), &cmds));
         serde_json::to_string(&Command::Batch(cmds))
             .map_err(|e| EngineError::BadCommand(e.to_string()))
+    }
+
+    /// The comps through a frame's resize, `cmds`. The frame's own corner is
+    /// moved in its own space, and so in each comp's; what a pin does to a
+    /// layer inside is written in the frame's space, outside the layer's own
+    /// transform. Taken as the first is, a badge a comp keeps at twice the
+    /// size was moved twice as far, and one it keeps turned, down for right.
+    fn comps_resized(
+        &self,
+        frame: NodeId,
+        (width, height): (f32, f32),
+        cmds: &[Command],
+    ) -> Option<Command> {
+        let NodeKind::Artboard {
+            width: w0,
+            height: h0,
+            ..
+        } = &self.doc.node(frame).ok()?.kind
+        else {
+            return None;
+        };
+        let change = (width - w0, height - h0);
+        // Later moves of a layer stand for the earlier ones.
+        let mut placed: std::collections::BTreeMap<NodeId, Transform> = Default::default();
+        for c in cmds {
+            if let Command::SetTransform { id, transform } = c {
+                placed.insert(*id, *transform);
+            }
+        }
+        self.comps_carried(|_, kept| {
+            let (Some(to), Ok(node)) = (placed.get(&kept.id), self.doc.node(kept.id)) else {
+                return;
+            };
+            let Some(back) = chitrakar_render::invert(node.transform) else {
+                return;
+            };
+            // Kept somewhere it no longer is, it is in no frame resized.
+            if kept.home.is_some() {
+                return;
+            }
+            if kept.id == frame {
+                kept.transform = kept.transform.compose(back.compose(*to));
+                return;
+            }
+            let mut by = to.compose(back);
+            // Pinned both sides, it is stretched as the box it has there is.
+            let stretched = [node.pinned.x, node.pinned.y].contains(&chitrakar_doc::Pin::Stretch)
+                && !matches!(
+                    node.kind,
+                    NodeKind::Artboard { .. } | NodeKind::Instance { .. }
+                )
+                && self.doc.parent_of(kept.id) == Some(frame);
+            if stretched && kept.transform != node.transform {
+                if let Ok(Bounds::Rect(x0, y0, x1, y1)) =
+                    chitrakar_render::occupied_bounds_in_parent_space(&self.doc, kept.id)
+                {
+                    let there = kept.transform.compose(back);
+                    if let Bounds::Rect(x0, y0, x1, y1) =
+                        chitrakar_render::transformed_local_bounds(there, (x0, y0, x1, y1))
+                    {
+                        let (sx, tx) = Self::axis(node.pinned.x, x0, x1, change.0);
+                        let (sy, ty) = Self::axis(node.pinned.y, y0, y1, change.1);
+                        by = Transform {
+                            a: sx,
+                            b: 0.0,
+                            c: 0.0,
+                            d: sy,
+                            e: tx + x0 * (1.0 - sx),
+                            f: ty + y0 * (1.0 - sy),
+                        };
+                    }
+                }
+            }
+            kept.transform = by.compose(kept.transform);
+        })
     }
 
     /// The commands [`Session::artboard_resize`] sends, so a frame inside
@@ -7281,10 +7439,26 @@ impl Session {
                 .saturating_mul(ph as u64 + 2 * past as u64)
                 .saturating_mul(per)
         };
-        const ROOM: u64 = 3_500_000_000;
+        // Less what the document's pictures hold, and the smaller copies of
+        // them the canvas draws from, a third as much again: a frame at 2×
+        // over sixteen photographs stopped the engine where every other
+        // export was refused in words. And where they hold much of what
+        // there is, the allocator is asked as well, since what is left is
+        // in pieces no count knows.
+        let held: u64 = self
+            .doc
+            .resources()
+            .map(|(_, r)| r.rgba8.len() as u64)
+            .sum::<u64>()
+            / 3
+            * 4;
+        let most = 3_500_000_000.min(3_850_000_000u64.saturating_sub(held));
+        let fits = |bytes: u64| {
+            bytes <= most && (held < 1_000_000_000 || chitrakar_render::can_have(bytes as usize))
+        };
         let past = chitrakar_render::artboard_margin(&self.doc, id, scale);
-        let margin = needs(past) <= ROOM;
-        if !margin && needs(0) > ROOM {
+        let margin = fits(needs(past));
+        if !margin && !fits(needs(0)) {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory to make a picture of {pw} × {ph}; make it smaller"
             )));
@@ -11233,6 +11407,23 @@ impl Session {
                 self.doc.node(id)?.name
             )));
         }
+        // Off a paint layer it is rubbed out, as the eraser held to the
+        // region does it: hidden by a mask, the brush laid nothing there
+        // again, and nothing said why.
+        if hide && matches!(self.doc.node(id)?.kind, NodeKind::Paint { .. }) {
+            if let Some(stroke) = self.rubbed_out(id)? {
+                let index = self.stroke_count(id, false)?;
+                return self.apply_labeled(
+                    Command::AddStroke {
+                        id,
+                        index,
+                        stroke: Box::new(stroke),
+                        on_mask: false,
+                    },
+                    Some("Hide what is picked".into()),
+                );
+            }
+        }
         let how = if hide { Holding::Hide } else { Holding::Show };
         let existing = self.mask_to_add_to(id)?;
         let mask = self.selection_mask_of(id, how, picked, existing)?;
@@ -11247,6 +11438,52 @@ impl Session {
                 "Mask from selection".into()
             }),
         )
+    }
+
+    /// An eraser's dab over all the paint of a layer, held to the region
+    /// picked out; `None` for a layer with no paint on it.
+    fn rubbed_out(
+        &mut self,
+        id: NodeId,
+    ) -> Result<Option<chitrakar_doc::PaintStroke>, EngineError> {
+        let NodeKind::Paint { strokes } = &self.doc.node(id)?.kind else {
+            return Ok(None);
+        };
+        let Some(b) = strokes
+            .iter()
+            .filter(|s| !s.erase)
+            .filter_map(|s| s.bounds())
+            .reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
+        else {
+            return Ok(None);
+        };
+        let clip = self.region_in(chitrakar_render::brush_space(&self.doc, id, false)?);
+        if clip.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(chitrakar_doc::PaintStroke {
+            points: vec![[(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]],
+            // Past the paint's corners, and their smoothing.
+            radii: vec![(b[2] - b[0]).hypot(b[3] - b[1]) / 2.0 + 8.0],
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            softness: 0.0,
+            erase: true,
+            source: [0.0, 0.0],
+            heal: false,
+            clip,
+        }))
     }
 
     /// A layer's mask with its edge softened by `feather`, in the space it
@@ -13986,6 +14223,7 @@ impl Session {
                 visible: n.visible,
                 opacity: n.opacity,
                 transform: n.transform,
+                home: None,
             })
             .collect();
         // In order, so the same page kept twice is the same comp twice.
@@ -14033,10 +14271,50 @@ impl Session {
     /// differs, and nothing for a layer since taken away.
     fn comp_commands(&self, comp: &chitrakar_doc::LayerComp) -> Vec<Command> {
         let mut cmds = Vec::new();
+        // Those kept in something they have since left go back into it
+        // first, topmost first and each in under the last, as a run dragged
+        // off its frame does: a base taken before what is clipped to it let
+        // the clip go.
+        let mut order = Vec::new();
+        if comp.layers.iter().any(|k| k.home.is_some()) {
+            Self::painter_order(&self.doc, self.doc.root(), &mut order);
+        }
+        let mut gone = Vec::new();
+        for id in order.iter().rev() {
+            let Some(kept) = comp.layers.iter().find(|k| k.id == *id) else {
+                continue;
+            };
+            let Some(home) = kept.home.filter(|h| self.goes_home(*id, *h)) else {
+                continue;
+            };
+            let (Ok(now), Ok(index)) = (
+                chitrakar_render::own_space(&self.doc, home),
+                self.doc.children_of(home).map(|c| c.len()),
+            ) else {
+                continue;
+            };
+            let was = chitrakar_render::ancestor_space(&self.doc, *id);
+            let carry = chitrakar_render::invert(now).map_or(was, |back| back.compose(was));
+            cmds.push(Command::MoveNode {
+                id: *id,
+                parent: home,
+                index,
+            });
+            cmds.extend(
+                self.taken_into(*id, home, carry, (was, now))
+                    .unwrap_or_default(),
+            );
+            gone.push((*id, home, carry));
+        }
         for kept in &comp.layers {
             let Ok(node) = self.doc.node(kept.id) else {
                 continue;
             };
+            if kept.home.is_some_and(|h| {
+                self.doc.parent_of(kept.id) != Some(h) && gone.iter().all(|g| g.0 != kept.id)
+            }) {
+                continue;
+            }
             if node.visible != kept.visible {
                 cmds.push(Command::SetVisible {
                     id: kept.id,
@@ -14056,7 +14334,38 @@ impl Session {
                 });
             }
         }
+        // And every comp, this one among them, follows those moves.
+        if !gone.is_empty() {
+            cmds.extend(self.comps_carried(|comp, kept| {
+                if let Some((_, home, carry)) = gone.iter().find(|g| g.0 == kept.id) {
+                    self.comp_layer_moved(comp, kept, *home, *carry);
+                }
+            }));
+            let ids: Vec<NodeId> = gone.iter().map(|g| g.0).collect();
+            cmds.extend(self.stand_ins_let_go(&ids));
+        }
         cmds
+    }
+
+    /// Whether a layer can be put back into `home`: still there, not where
+    /// it is, and not inside the layer itself.
+    fn goes_home(&self, id: NodeId, home: NodeId) -> bool {
+        if self.doc.parent_of(id) == Some(home) || self.doc.children_of(home).is_err() {
+            return false;
+        }
+        let mut at = Some(home);
+        while let Some(n) = at {
+            if n == id {
+                return false;
+            }
+            at = self.doc.parent_of(n);
+        }
+        self.refuse_moving_a_copys_own(&Command::MoveNode {
+            id,
+            parent: home,
+            index: 0,
+        })
+        .is_ok()
     }
 
     /// The whole page as the comp at `index` keeps it, as a file of
@@ -14114,11 +14423,18 @@ impl Session {
             .find(|c| c.name == name)
             .is_some_and(|comp| {
                 comp.layers.iter().all(|kept| match self.doc.node(kept.id) {
-                    Ok(n) => {
-                        n.visible == kept.visible
-                            && n.opacity == kept.opacity
-                            && n.transform == kept.transform
-                    }
+                    Ok(n) => match kept.home {
+                        // Kept in what is no longer there, it is passed over,
+                        // as showing the comp does.
+                        Some(home) if self.doc.parent_of(kept.id) != Some(home) => {
+                            !self.goes_home(kept.id, home)
+                        }
+                        _ => {
+                            n.visible == kept.visible
+                                && n.opacity == kept.opacity
+                                && n.transform == kept.transform
+                        }
+                    },
                     Err(_) => true,
                 })
             })
@@ -14821,8 +15137,13 @@ impl Session {
         // children themselves are given above. A comp kept before the
         // group was made knows nothing to carry by.
         cmds.extend(self.comps_carried(|comp, kept| {
-            if !children.contains(&kept.id) {
-                return;
+            match kept.home {
+                // Kept in the group being let go of, though since gone from
+                // it: in what the group was in, now.
+                Some(home) if home == id => kept.home = Some(parent),
+                Some(_) => return,
+                None if !children.contains(&kept.id) => return,
+                None => {}
             }
             // A comp that does not keep the group shows it where it
             // stands, so its children are carried by that: left in the
@@ -16913,29 +17234,7 @@ impl Session {
     /// where a photograph being edited sits) whose file said. `None` for
     /// a page with no such picture.
     pub fn capture(&self) -> Option<chitrakar_doc::Capture> {
-        fn find(doc: &Document, id: NodeId) -> Option<chitrakar_doc::Capture> {
-            for &child in doc.children_of(id).ok()? {
-                let Ok(node) = doc.node(child) else {
-                    continue;
-                };
-                if !node.visible {
-                    continue;
-                }
-                if let NodeKind::Raster(r) = &node.kind {
-                    if let Some(c) = doc
-                        .resource(&r.resource_id)
-                        .and_then(|res| res.capture.clone())
-                    {
-                        return Some(c);
-                    }
-                }
-                if let Some(c) = find(doc, child) {
-                    return Some(c);
-                }
-            }
-            None
-        }
-        find(&self.doc, self.doc.root())
+        self.capture_among(self.doc.children_of(self.doc.root()).ok()?)
     }
 
     /// How the photograph among `ids` (each and what is inside it) was
@@ -16943,22 +17242,39 @@ impl Session {
     /// of the bottom photograph on the page, picked or not. None where
     /// nothing picked holds a photograph that said.
     pub fn capture_among(&self, ids: &[NodeId]) -> Option<chitrakar_doc::Capture> {
-        fn find(doc: &Document, id: NodeId) -> Option<chitrakar_doc::Capture> {
+        fn find(
+            doc: &Document,
+            id: NodeId,
+            copied: bool,
+            depth: usize,
+        ) -> Option<chitrakar_doc::Capture> {
             let node = doc.node(id).ok()?;
-            if !node.visible {
+            if (!node.visible && !copied) || depth > 64 {
                 return None;
             }
-            if let NodeKind::Raster(r) = &node.kind {
-                if let Some(c) = doc
-                    .resource(&r.resource_id)
-                    .and_then(|res| res.capture.clone())
-                {
-                    return Some(c);
+            match &node.kind {
+                NodeKind::Raster(r) => {
+                    if let Some(c) = doc
+                        .resource(&r.resource_id)
+                        .and_then(|res| res.capture.clone())
+                    {
+                        return Some(c);
+                    }
                 }
+                // A live copy shows what it copies, hidden or not.
+                NodeKind::Instance { of, .. } => {
+                    if let Some(c) = find(doc, *of, true, depth + 1) {
+                        return Some(c);
+                    }
+                }
+                _ => {}
             }
-            doc.children_of(id).ok()?.iter().find_map(|&c| find(doc, c))
+            doc.children_of(id)
+                .ok()?
+                .iter()
+                .find_map(|&c| find(doc, c, false, depth + 1))
         }
-        ids.iter().find_map(|&id| find(&self.doc, id))
+        ids.iter().find_map(|&id| find(&self.doc, id, false, 0))
     }
 
     /// A JPEG made from the page, carrying how its photograph was taken
@@ -33747,6 +34063,190 @@ mod tests {
             Some("S"),
             "an old file's style kept again in place"
         );
+    }
+
+    /// A live copy of a photograph says how that photograph was taken, though
+    /// the photograph itself is hidden.
+    #[test]
+    fn a_live_copy_carries_its_photographs_camera() {
+        let mut s = Session::new(40, 40, ColorMode::Rgb);
+        let id = s.place_rendered(4, 4, vec![200; 64], "photo").unwrap();
+        let NodeKind::Raster(r) = &s.document().node(id).unwrap().kind else {
+            panic!("a picture")
+        };
+        let resource = r.resource_id.clone();
+        let taken = chitrakar_doc::Capture {
+            make: "Acme".into(),
+            ..Default::default()
+        };
+        s.doc.set_capture(&resource, taken.clone());
+        let copy = s.make_instance(id).unwrap();
+        assert_eq!(s.capture_among(&[copy]), Some(taken.clone()));
+        s.apply(Command::SetVisible { id, visible: false }).unwrap();
+        assert_eq!(s.capture_among(&[id]), None);
+        assert_eq!(s.capture(), Some(taken));
+    }
+
+    /// Paint deleted by a region is rubbed out, not hidden, so the brush
+    /// lays paint there again.
+    #[test]
+    fn paint_goes_back_where_some_was_deleted() {
+        let mut s = Session::new(100, 60, ColorMode::Rgb);
+        let id = s.add_paint_layer("p").unwrap();
+        let ink = AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let dab = |s: &mut Session| {
+            s.paint_begin(id, 50.0, 30.0, 25.0, ink.clone(), 0.0, false, false)
+                .unwrap();
+            s.commit_preview();
+        };
+        let alpha = |s: &Session, x: u32, y: u32| {
+            chitrakar_render::render(s.document()).unwrap().get(x, y).a
+        };
+        dab(&mut s);
+        s.pick_region(
+            chitrakar_doc::VectorShape::Rect {
+                width: 20.0,
+                height: 20.0,
+                radius: 0.0,
+            },
+            Transform::translation(40.0, 20.0),
+            "replace",
+        )
+        .unwrap();
+        s.mask_from_selection(id, true).unwrap();
+        s.pick_none().unwrap();
+        assert!(alpha(&s, 50, 30) < 0.01 && alpha(&s, 30, 30) > 0.99);
+        assert!(s.document().node(id).unwrap().mask.is_none());
+        dab(&mut s);
+        assert!(alpha(&s, 50, 30) > 0.99, "painted in the hole");
+        s.undo().unwrap();
+        s.undo().unwrap();
+        assert!(alpha(&s, 50, 30) < 0.01, "and undone, it is a hole still");
+    }
+
+    /// A layer dragged from one frame to another after a comp was kept goes
+    /// back into the first when the comp is shown, mask and all, and the
+    /// comp kept since takes it to the second again. Left in the second, it
+    /// was over the first and cut away to nothing.
+    #[test]
+    fn a_comp_puts_a_layer_back_in_the_frame_it_was_kept_in() {
+        let mut s = Session::new(500, 200, ColorMode::Rgb);
+        let a = s.add_artboard("A", 0.0, 0.0, 200.0, 200.0, None).unwrap();
+        let b = s.add_artboard("B", 300.0, 0.0, 200.0, 200.0, None).unwrap();
+        let root = s.document().root();
+        let sticker = add_rect(&mut s, "sticker", 40.0, 40.0);
+        s.reparent(sticker, a, 0).unwrap();
+        let put = |s: &mut Session, x: f32| {
+            s.apply(Command::SetTransform {
+                id: sticker,
+                transform: Transform::translation(x, 50.0),
+            })
+            .unwrap();
+        };
+        put(&mut s, 30.0);
+        s.keep_comp("left").unwrap();
+        s.reparent(sticker, b, 0).unwrap();
+        put(&mut s, 120.0);
+        s.keep_comp("right").unwrap();
+        assert!(s.comp_showing("right") && !s.comp_showing("left"));
+        let stands = |s: &Session| {
+            (
+                s.document().parent_of(sticker),
+                s.document().node(sticker).unwrap().transform.e,
+            )
+        };
+        for _ in 0..2 {
+            assert!(s.apply_comp("left").unwrap());
+            assert_eq!(stands(&s), (Some(a), 30.0));
+            assert!(s.comp_showing("left") && !s.comp_showing("right"));
+            assert!(!s.apply_comp("left").unwrap(), "shown, it is no step");
+            assert!(s.apply_comp("right").unwrap());
+            assert_eq!(stands(&s), (Some(b), 120.0));
+            assert!(s.comp_showing("right") && !s.comp_showing("left"));
+        }
+        s.undo().unwrap();
+        assert_eq!(stands(&s), (Some(a), 30.0));
+        s.redo().unwrap();
+        // The frame gone, the comp passes the layer over.
+        s.apply(Command::RemoveNode { id: a }).unwrap();
+        s.apply_comp("left").unwrap();
+        assert_eq!(stands(&s).0, Some(b));
+        assert_eq!(s.document().parent_of(b), Some(root));
+    }
+
+    /// A comp keeping a pinned layer at another size, turn or flip keeps its
+    /// margin through the frame's resize, as the layer itself does.
+    #[test]
+    fn a_comp_keeps_a_pinned_layers_margin_at_any_size() {
+        use chitrakar_doc::{Pin, Pinning};
+        let turned = |deg: f32, k: f32, x: f32| {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            Transform {
+                a: cos * k,
+                b: sin * k,
+                c: -sin * k,
+                d: cos * k,
+                e: x,
+                f: 80.0,
+            }
+        };
+        for pin in [Pin::End, Pin::Middle, Pin::Stretch] {
+            for kept in [
+                turned(0.0, 2.0, 240.0),
+                turned(90.0, 1.0, 300.0),
+                turned(180.0, 1.0, 300.0),
+            ] {
+                let mut s = Session::new(800, 200, ColorMode::Rgb);
+                let frame = s.add_artboard("F", 0.0, 0.0, 400.0, 200.0, None).unwrap();
+                let badge = add_rect(&mut s, "badge", 40.0, 40.0);
+                s.reparent(badge, frame, 0).unwrap();
+                s.apply(Command::SetPinning {
+                    id: badge,
+                    pinned: Pinning {
+                        x: pin,
+                        y: Pin::Start,
+                    },
+                })
+                .unwrap();
+                let box_of = |s: &Session| {
+                    let Bounds::Rect(x0, _, x1, _) =
+                        chitrakar_render::bounds_in_parent_space(s.document(), badge).unwrap()
+                    else {
+                        panic!("a box")
+                    };
+                    (x0, x1)
+                };
+                let place = |s: &mut Session, transform| {
+                    s.apply(Command::SetTransform {
+                        id: badge,
+                        transform,
+                    })
+                    .unwrap();
+                };
+                place(&mut s, kept);
+                let (x0, x1) = box_of(&s);
+                s.keep_comp("big").unwrap();
+                place(&mut s, turned(0.0, 1.0, 320.0));
+                let cmd = s.artboard_resize(frame, 600.0, 200.0, 0.0, 0.0).unwrap();
+                s.apply(serde_json::from_str(&cmd).unwrap()).unwrap();
+                s.apply_comp("big").unwrap();
+                let got = box_of(&s);
+                let want = match pin {
+                    Pin::End => (x0 + 200.0, x1 + 200.0),
+                    Pin::Middle => (x0 + 100.0, x1 + 100.0),
+                    _ => (x0, x1 + 200.0),
+                };
+                assert!(
+                    (got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01,
+                    "{pin:?}, {kept:?}: {got:?} for {want:?}"
+                );
+            }
+        }
     }
 
     /// A style given to layers already wearing it, and kept again as it

@@ -2058,6 +2058,21 @@ fn fs_paint(in: ImageOut) -> @location(0) vec4f {
     return in.grad * c * mask_cover(in.page, in.mask);
 }
 
+// What a heal lifts, straight, moved by the shift its averages say: on the
+// values a device shows, as the reference renderer moves it.
+fn healed(lifted: vec4f, shift: vec3f) -> vec3f {
+    let v = max(shown3(lifted.rgb, lifted.a) + shift, vec3f(0.0));
+    return vec3f(to_light(v.r), to_light(v.g), to_light(v.b));
+}
+
+// A pixel's colour as shown, weighed by its alpha: what a heal averages.
+fn as_shown(p: vec4f) -> vec4f {
+    if p.a <= 0.0 {
+        return vec4f(0.0);
+    }
+    return vec4f(shown3(p.rgb, p.a) * p.a, p.a);
+}
+
 // A clone stroke coming down: the coverage its segments left, filled
 // with what the surface already holds a fixed distance away.
 //
@@ -2108,7 +2123,7 @@ fn fs_clone(in: ImageOut) -> @location(0) vec4f {
     }
     if in.params.w > 0.5 {
         let a = lifted.a;
-        lifted = vec4f(max(lifted.rgb / a + taken.rgb, vec3f(0.0)) * a, a);
+        lifted = vec4f(healed(lifted, taken.rgb) * a, a);
     }
     let src = lifted * cover;
     let sa = src.a;
@@ -2159,7 +2174,7 @@ fn fs_clone_aside(in: ImageOut) -> @location(0) vec4f {
     }
     if in.params.w > 0.5 {
         let a = lifted.a;
-        lifted = vec4f(max(lifted.rgb / a + taken.rgb, vec3f(0.0)) * a, a);
+        lifted = vec4f(healed(lifted, taken.rgb) * a, a);
     }
     let src = lifted * cover;
     return src + dst * (1.0 - src.a);
@@ -2204,8 +2219,8 @@ fn fs_heal_terms(in: ImageOut) -> Sums {
     // Each side weighed by the other's alpha, as the reference renderer
     // weighs them: a side with next to no alpha is next to no part of
     // either average, rather than all or nothing of it.
-    out.lifted = lifted * (c * under.a);
-    out.under = under * (c * lifted.a);
+    out.lifted = as_shown(lifted) * (c * under.a);
+    out.under = as_shown(under) * (c * lifted.a);
     return out;
 }
 
@@ -2230,8 +2245,8 @@ fn fs_heal_terms_aside(in: ImageOut) -> Sums {
     // Each side weighed by the other's alpha, as the reference renderer
     // weighs them: a side with next to no alpha is next to no part of
     // either average, rather than all or nothing of it.
-    out.lifted = lifted * (c * under.a);
-    out.under = under * (c * lifted.a);
+    out.lifted = as_shown(lifted) * (c * under.a);
+    out.under = as_shown(under) * (c * lifted.a);
     return out;
 }
 

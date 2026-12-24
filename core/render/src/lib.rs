@@ -14866,7 +14866,33 @@ fn stroke_coverage(stroke: &chitrakar_doc::PaintStroke, band: f32, x: f32, y: f3
             return 1.0;
         }
     }
+    for (p, r) in stroke_caps(stroke) {
+        let d = (x - p[0]).hypot(y - p[1]);
+        most = most.max(brush_edge(r, d, softness, band));
+    }
     most
+}
+
+/// The dabs a stroke begins and ends with, where its width changes there.
+/// A segment is read by the radius at the nearest point along it, so ahead
+/// of a first point wider than the next only the thinner was laid, and the
+/// round start of a stroke that thins as it sets off was cut square. (Every
+/// point between is covered by the segments on both sides of it.)
+pub fn stroke_caps(
+    stroke: &chitrakar_doc::PaintStroke,
+) -> impl Iterator<Item = ([f32; 2], f32)> + '_ {
+    let n = stroke.points.len();
+    let ends = if n < 2 {
+        [None, None]
+    } else {
+        [
+            (stroke.radius(0) > stroke.radius(1)).then_some(0),
+            (stroke.radius(n - 1) > stroke.radius(n - 2)).then_some(n - 1),
+        ]
+    };
+    ends.into_iter()
+        .flatten()
+        .map(|i| (stroke.points[i], stroke.radius(i)))
 }
 
 /// How much of a pixel a brush's edge covers, `d` from the middle of a
@@ -15010,10 +15036,15 @@ fn stroke_cover(
     let n = stroke.points.len();
     let softness = stroke.softness.clamp(0.0, 1.0);
     // One point is a single dab, which is the segment from it to itself.
-    for i in 0..n.saturating_sub(1).max(1) {
+    let segments = (0..n.saturating_sub(1).max(1)).map(|i| {
         let j = (i + 1).min(n - 1);
-        let (a, b) = (stroke.points[i], stroke.points[j]);
-        let (ra, rb) = (stroke.radius(i), stroke.radius(j));
+        (
+            (stroke.points[i], stroke.points[j]),
+            (stroke.radius(i), stroke.radius(j)),
+        )
+    });
+    let caps = stroke_caps(stroke).map(|(p, r)| ((p, p), (r, r)));
+    for ((a, b), (ra, rb)) in segments.chain(caps) {
         let reach = ra.max(rb);
         if reach <= 0.0 {
             continue;
@@ -15281,6 +15312,12 @@ fn draw_clone(
         // the stroke, added to every pixel it lifts. That is what lets a
         // patch taken from somewhere lighter sit into its surroundings
         // rather than showing as a disc.
+        //
+        // On the values a device shows, as every other shift of tone here
+        // is: in light, the grain of somewhere bright laid somewhere dark
+        // was ten times what it is there, and an eighth of it pure black,
+        // and the other way round it was nothing.
+        let shown = transfer();
         let shift = stroke.heal.then(|| {
             let (mut lifted, mut under) = ([0.0f32; 4], [0.0f32; 4]);
             for py in bbox.y0..bbox.y1 {
@@ -15302,11 +15339,14 @@ fn draw_clone(
                     // of nothing. Weighed, a side with next to no alpha is
                     // next to no part of either average.
                     for (sum, p, k) in [(&mut lifted, from, to.a), (&mut under, to, from.a)] {
-                        let k = c * k;
-                        sum[0] += p.r * k;
-                        sum[1] += p.g * k;
-                        sum[2] += p.b * k;
-                        sum[3] += p.a * k;
+                        let k = c * k * p.a;
+                        if k <= 0.0 {
+                            continue;
+                        }
+                        sum[0] += straight(shown, p.r, recip(p.a)) * k;
+                        sum[1] += straight(shown, p.g, recip(p.a)) * k;
+                        sum[2] += straight(shown, p.b, recip(p.a)) * k;
+                        sum[3] += k;
                     }
                 }
             }
@@ -15335,7 +15375,9 @@ fn draw_clone(
                 }
                 if let Some(shift) = shift {
                     let a = lifted.a;
-                    let moved = |v: f32, d: f32| (v / a + d).max(0.0) * a;
+                    let moved = |v: f32, d: f32| {
+                        light_of(shown, (straight(shown, v, recip(a)) + d).max(0.0)) * a
+                    };
                     lifted = LinearRgba {
                         r: moved(lifted.r, shift[0]),
                         g: moved(lifted.g, shift[1]),
@@ -33392,6 +33434,101 @@ mod tests {
                 let said = format!("{alpha}, a picture {picture}");
                 assert!(s.get(15, 32).a > 0.99, "a band outside, {said}");
                 assert_eq!(s.get(11, 32).a, 0.0, "as wide as it is, {said}");
+            }
+        }
+    }
+
+    /// Healed from somewhere bright onto somewhere dark, or the other way
+    /// about, a patch has the grain of where it came from, in the values a
+    /// device shows, and none of it black.
+    #[test]
+    fn a_heal_carries_its_grain_as_shown() {
+        for (from, onto) in [(200i32, 40i32), (40, 200), (130, 30)] {
+            let (w, h) = (120u32, 60u32);
+            let mut seed = 5u32;
+            let mut rgba = Vec::new();
+            for _y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let grain = (seed >> 16) as i32 % 9 - 4;
+                    let v = (if x < w / 2 { from } else { onto } + grain) as u8;
+                    rgba.extend([v, v, v, 255]);
+                }
+            }
+            let mut doc = Document::new(w, h, ColorMode::Rgb);
+            let root = doc.root();
+            let resource_id = doc.add_resource(w, h, rgba);
+            let picture = Node::raster(
+                "p",
+                chitrakar_doc::RasterRef {
+                    resource_id,
+                    width: w,
+                    height: h,
+                    corners: None,
+                    develop: None,
+                },
+            );
+            let mut heal = Node::vector("h", VectorShape::Ellipse { rx: 1.0, ry: 1.0 });
+            heal.kind = NodeKind::Clone {
+                strokes: vec![chitrakar_doc::PaintStroke {
+                    points: vec![[90.0, 30.0]],
+                    radii: vec![20.0],
+                    color: BLACK,
+                    softness: 0.0,
+                    erase: false,
+                    source: [-60.0, 0.0],
+                    heal: true,
+                    clip: None,
+                }],
+            };
+            for (index, node) in [picture, heal].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            let page = render(&doc).unwrap();
+            let mut seen = Vec::new();
+            for y in 20..40 {
+                for x in 80..100 {
+                    seen.push(page.get(x, y).to_srgb8()[0] as f32);
+                }
+            }
+            let mean = seen.iter().sum::<f32>() / seen.len() as f32;
+            let sd =
+                (seen.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / seen.len() as f32).sqrt();
+            assert!(
+                (mean - onto as f32).abs() < 1.5,
+                "{from} onto {onto}: {mean}"
+            );
+            assert!((1.8..3.5).contains(&sd), "{from} onto {onto}: grain {sd}");
+        }
+    }
+
+    /// A stroke that thins as it sets off, or widens as it ends, is round
+    /// there.
+    #[test]
+    fn a_strokes_ends_are_round_however_it_thins() {
+        let stroke = |radii: Vec<f32>| chitrakar_doc::PaintStroke {
+            points: vec![[50.0, 50.0], [90.0, 50.0]],
+            radii,
+            color: BLACK,
+            softness: 0.0,
+            erase: false,
+            source: [0.0; 2],
+            heal: false,
+            clip: None,
+        };
+        for (s, at) in [
+            (stroke(vec![30.0, 5.0]), 50.0),
+            (stroke(vec![5.0, 30.0]), 90.0),
+        ] {
+            for k in 0..64 {
+                let (sin, cos) = (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                let c = stroke_coverage(&s, 1.0, at + 28.0 * cos, 50.0 + 28.0 * sin);
+                assert!(c >= 1.0, "bare at {k}: {c}");
             }
         }
     }

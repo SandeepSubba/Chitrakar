@@ -2352,7 +2352,12 @@ fn covered(
     };
     let _ = writeln!(out, "{pad}<g{common}>");
     let _ = writeln!(out, "{pad}  <{shape}{paint}/>");
+    // (Past the ring's edge by a little: laid just to it, the two smoothed
+    // edges left a pale thread between them.)
     let mut thinner = line.width - 2.0 * least;
+    if thinner > 0.0 {
+        thinner = (thinner + (0.2 * least).max(3.0)).min(line.width);
+    }
     if thinner <= 0.0 {
         let _ = writeln!(out, "{pad}  <{shape}{over}{through}/>");
     } else {

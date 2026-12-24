@@ -155,7 +155,9 @@ Android `content://` address as well as a path — the shell opens and
 writes those through the fs plugin (`files::is_address`); and
 `app/e2e/spacing.test.mjs` over `src/spacing.ts`: the equal-spacing
 guides the Move tool catches after the edges and middles (smoke 9cb);
-and `app/e2e/imports.test.mjs` over `src/imports.ts`; and
+and `app/e2e/brushStroke.test.mjs` over `src/brushStroke.ts`, the anchors
+and handles the vector Brush keeps of a stroke; and
+`app/e2e/imports.test.mjs` over `src/imports.ts`; and
 `app/e2e/develop.test.mjs` over `src/develop.ts`, the develop window's
 temperature scale, histogram and clipping.
 

@@ -375,7 +375,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // A filter that is not in the file is no filter, as browsers read it;
     // the reader here leaves out whatever wears one.
     let unfiltered;
-    let data = match without_lost_filters(data) {
+    let data = match filters_as_held(data) {
         Some(q) => {
             unfiltered = q;
             &unfiltered[..]
@@ -433,6 +433,11 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 });
                 return None;
             }
+            // Its lost filters taken off, as the file's own are.
+            let data = match filters_as_held(&data) {
+                Some(put_right) => std::sync::Arc::new(put_right),
+                None => data,
+            };
             CARRIED_DEPTH.with(|d| d.set(d.get() + 1));
             // Read as the drawing it was checked as, whatever the
             // reader's own sniff would make of it.
@@ -1782,57 +1787,154 @@ fn times_drawn(property: &str, node: usvg::roxmltree::Node) -> usize {
     }
 }
 
-/// The file with every filter named that it does not hold taken off what
-/// wears it, or `None` where there is none.
-fn without_lost_filters(data: &[u8]) -> Option<Vec<u8>> {
+/// The file with every filter it names and does not hold taken off what
+/// wears it, and every other named as the reader takes it (`url(#f)`: it
+/// passes over a name in quotes); `None` where there is nothing to say
+/// otherwise. By the file as it is parsed, so an id spelt with an entity is
+/// the id it is and words that look like a filter are words.
+fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
     if !text.contains("filter") || !text.contains("url(") {
         return None;
     }
-    let mut out: Option<String> = None;
-    let mut from = 0;
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    let held: std::collections::HashSet<&str> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("filter") || n.tag_name().name() == "filter")
+        .filter_map(|n| n.attribute("id"))
+        .collect();
+    let escaped = |v: &str| {
+        v.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for node in doc.descendants() {
+        for a in node.attributes() {
+            let said = match a.name() {
+                "filter" => filter_as_held(a.value(), &held),
+                "style" => filters_in_css(a.value(), &held),
+                _ => None,
+            };
+            if let Some(said) = said {
+                changes.push((a.range_value(), escaped(&said)));
+            }
+        }
+        if node.is_text()
+            && node
+                .parent_element()
+                .is_some_and(|p| p.tag_name().name() == "style")
+        {
+            // Only text written as it reads: CDATA's marks, or an entity in
+            // it, are in the file and not in what it says.
+            let css = node.text().unwrap_or("");
+            let range = node.range();
+            let at = text[range.clone()]
+                .find(css)
+                .map(|k| range.start + k..range.start + k + css.len());
+            if let (Some(at), Some(said)) = (at, filters_in_css(css, &held)) {
+                changes.push((at, said));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    changes.sort_by_key(|(at, _)| at.start);
+    let mut out = String::with_capacity(text.len());
     let mut kept = 0;
-    while let Some(at) = text[from..].find("url(") {
-        let start = from + at;
-        from = start + 4;
-        // What it is said of: an attribute's or a property's name behind it.
-        let before = text[..start].trim_end_matches(['"', '\'', ' ', '\n', '\t']);
-        let Some(said) = before.strip_suffix(['=', ':']) else {
-            continue;
-        };
-        let said = said.trim_end();
-        let name = said
-            .strip_suffix("filter")
-            .filter(|rest| !rest.ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_'));
-        let Some(end) = text[start..].find(')').map(|e| start + e) else {
-            break;
-        };
-        let id = text[start + 4..end].trim_matches(['"', '\'', ' ']);
-        let id = id.trim_start_matches("&quot;").trim_end_matches("&quot;");
-        let (Some(id), true) = (id.strip_prefix('#'), name.is_some()) else {
-            continue;
-        };
-        let held = text.match_indices(id).any(|(i, _)| {
-            let quoted = matches!(text[i + id.len()..].chars().next(), Some('"' | '\''));
-            quoted
-                && text[..i]
-                    .strip_suffix(['"', '\''])
-                    .map(str::trim_end)
-                    .and_then(|b| b.strip_suffix('='))
-                    .is_some_and(|b| b.trim_end().ends_with("id"))
-        });
-        if held || id.is_empty() {
+    for (at, said) in changes {
+        if at.start < kept {
             continue;
         }
-        let out = out.get_or_insert_with(String::new);
-        out.push_str(&text[kept..start]);
-        out.push_str("none");
-        kept = end + 1;
-        from = kept;
+        out.push_str(&text[kept..at.start]);
+        out.push_str(&said);
+        kept = at.end;
     }
-    let mut out = out?;
     out.push_str(&text[kept..]);
     Some(out.into_bytes())
+}
+
+/// A `filter`'s value with what it names that is not `held` left out, and
+/// what is named plainly; `None` where that is what it says already.
+fn filter_as_held(value: &str, held: &std::collections::HashSet<&str>) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(at) = rest.find("url(") {
+        out.push_str(&rest[..at]);
+        let end = rest[at..].find(')')?;
+        let name = rest[at + 4..at + end]
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim();
+        match name.strip_prefix('#') {
+            Some(id) if held.contains(id) => {
+                out.push_str("url(#");
+                out.push_str(id);
+                out.push(')');
+            }
+            Some(_) => {}
+            // Out of the file: left as it stands, for what reads it.
+            None => out.push_str(&rest[at..at + end + 1]),
+        }
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    if out == value {
+        return None;
+    }
+    // Nothing left of it is no filter.
+    Some(if out.replace("!important", "").trim().is_empty() {
+        format!("none{}", out.trim())
+    } else {
+        out
+    })
+}
+
+/// [`filter_as_held`] for each `filter` said in a style, or a style sheet.
+fn filters_in_css(css: &str, held: &std::collections::HashSet<&str>) -> Option<String> {
+    let b = css.as_bytes();
+    let mut out = String::new();
+    let mut kept = 0;
+    let mut i = 0;
+    // Where a declaration can begin: at the start, and past a `;` or a `{`.
+    let mut fresh = true;
+    while i < b.len() {
+        if b[i..].starts_with(b"/*") {
+            i = css[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            continue;
+        }
+        if fresh && b[i..].len() > 6 && b[i..i + 6].eq_ignore_ascii_case(b"filter") {
+            let after = css[i + 6..].trim_start();
+            if after.starts_with(':') {
+                let from = css.len() - after.len() + 1;
+                let to = css[from..].find([';', '}']).map_or(b.len(), |e| from + e);
+                if let Some(said) = filter_as_held(&css[from..to], held) {
+                    out.push_str(&css[kept..from]);
+                    out.push_str(&said);
+                    kept = to;
+                }
+                i = to;
+                continue;
+            }
+        }
+        fresh = match b[i] {
+            b';' | b'{' | b'}' => true,
+            c if c.is_ascii_whitespace() => fresh,
+            _ => false,
+        };
+        i += 1;
+    }
+    if kept == 0 {
+        return None;
+    }
+    out.push_str(&css[kept..]);
+    Some(out)
 }
 
 /// A style sheet with its comments taken out: a comment in a selector
@@ -2424,23 +2526,82 @@ fn is_region(m: &usvg::Mask) -> bool {
 /// by halves: joined one after another into all that came before, a clip of
 /// ten thousand halftone dots held the page for minutes.
 fn joined(pieces: Vec<Vec<Vec<[f32; 2]>>>) -> Vec<Vec<[f32; 2]>> {
-    use chitrakar_render::boolean::{combine_or_nudge, BoolOp};
+    use chitrakar_render::boolean::{combine_or_nudge, nonzero_as_even_odd_or, BoolOp};
     type Region = Vec<Vec<[f32; 2]>>;
-    fn halves(pieces: &[Region]) -> Region {
+    fn halves(pieces: &[Region]) -> Option<Region> {
         match pieces {
-            [] => Vec::new(),
-            [one] => one.clone(),
+            [] => Some(Vec::new()),
+            [one] => Some(one.clone()),
             _ => {
                 let (a, b) = pieces.split_at(pieces.len() / 2);
-                let (mut a, b) = (halves(a), halves(b));
-                match combine_or_nudge(&a, &b, BoolOp::Union) {
-                    Some(joined) => joined,
-                    None => {
-                        a.extend(b);
-                        a
-                    }
+                combine_or_nudge(&halves(a)?, &halves(b)?, BoolOp::Union)
+            }
+        }
+    }
+    // Many at once are said as one path filled by winding, each piece's
+    // outlines turned one way and the holes in it the other, which is traced
+    // in one go: a thousand overlapping dots joined two by two were seconds.
+    // (Fewer are joined by halves, which stands shapes that run along one
+    // another better.)
+    fn wound(piece: &Region) -> Region {
+        let inside = |p: [f32; 2], ring: &[[f32; 2]]| {
+            let mut odd = false;
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                if (a[1] > p[1]) != (b[1] > p[1])
+                    && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+                {
+                    odd = !odd;
                 }
             }
+            odd
+        };
+        // Crossing nothing first, so what is within what is a whole answer.
+        let piece = chitrakar_render::boolean::told_apart(piece);
+        let turned = |(i, ring): (usize, &Vec<[f32; 2]>)| {
+            let within = piece
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| *j != i && inside(ring[0], other))
+                .count();
+            let area: f32 = (0..ring.len())
+                .map(|k| {
+                    let (p, q) = (ring[k], ring[(k + 1) % ring.len()]);
+                    p[0] * q[1] - q[0] * p[1]
+                })
+                .sum();
+            let mut ring = ring.clone();
+            if (area > 0.0) != (within % 2 == 0) {
+                ring.reverse();
+            }
+            ring
+        };
+        piece.iter().enumerate().map(turned).collect()
+    }
+    fn one_of(pieces: &[Region]) -> Region {
+        if pieces.len() <= 256 {
+            if let Some(done) = halves(pieces) {
+                return done;
+            }
+        }
+        let rings: Region = pieces.iter().flat_map(wound).collect();
+        let lost = std::cell::Cell::new(false);
+        match nonzero_as_even_odd_or(&rings, &|c| {
+            let (lo, hi) = c
+                .iter()
+                .flatten()
+                .flatten()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+            // As finely as a thousand pixels across would show it.
+            let fine = (1024.0 / (hi - lo).max(1e-6)).max(1.0);
+            let drawn = chitrakar_render::nonzero_on_grid_at(c, fine);
+            lost.set(lost.get() || drawn.is_none());
+            drawn
+        }) {
+            Some(done) if !lost.get() => done,
+            // Nowhere wound twice: side by side they say the same.
+            None if !lost.get() => rings,
+            _ => halves(pieces).unwrap_or(rings),
         }
     }
     let boxes: Vec<[f32; 4]> = pieces
@@ -2489,7 +2650,7 @@ fn joined(pieces: Vec<Vec<Vec<[f32; 2]>>>) -> Vec<Vec<[f32; 2]>> {
             .or_default()
             .push(pieces[i].clone());
     }
-    clusters.into_values().flat_map(|c| halves(&c)).collect()
+    clusters.into_values().flat_map(|c| one_of(&c)).collect()
 }
 
 /// One mask's region placed by `at`, the referring group's placement, and
@@ -3621,6 +3782,18 @@ fn holds_a_filter(group: &usvg::Group) -> bool {
     })
 }
 
+/// Whether something under a group wears a filter this editor did not
+/// write: a blend round it brings down the two as one (`blend_over_effects`).
+fn holds_a_shadow(group: &usvg::Group) -> bool {
+    group.children().iter().any(|child| match child {
+        usvg::Node::Group(g) => {
+            g.filters().iter().any(|f| !written_here(f.id())) || holds_a_shadow(g)
+        }
+        usvg::Node::Image(i) => carried(i).is_some_and(holds_a_shadow),
+        _ => false,
+    })
+}
+
 /// What a picture that is a drawing holds.
 fn carried(img: &usvg::Image) -> Option<&usvg::Group> {
     match img.kind() {
@@ -3820,7 +3993,7 @@ fn walk(
     // group blends as well: two blends, one inside the other, are two
     // steps, and one layer can wear only one of them.
     let blended = mine != chitrakar_doc::BlendMode::Normal
-        && (draws_more_than_one(group) || holds_a_blend(group));
+        && (draws_more_than_one(group) || holds_a_blend(group) || holds_a_shadow(group));
     // And a group that is isolated — `isolation:isolate`, which this
     // editor's exporter writes on a group whose layers blend, or a fade,
     // a clip or a mask, which isolate in every reader — with a blend
@@ -4110,8 +4283,17 @@ fn walk(
                         && clip
                             .and_then(|c| rect_of(c))
                             .is_some_and(|[x0, y0, x1, y1]| {
-                                let b = p.abs_stroke_bounding_box();
-                                let Some(b) = shift.map_or(Some(b), |f| b.transform(f)) else {
+                                // (A text's outlines are where the text is,
+                                // whatever they say: asked where they said,
+                                // an underline ran on past its clip.)
+                                let b = match place.text {
+                                    Some(at) => p.stroke_bounding_box().transform(at),
+                                    None => {
+                                        let b = p.abs_stroke_bounding_box();
+                                        shift.map_or(Some(b), |f| b.transform(f))
+                                    }
+                                };
+                                let Some(b) = b else {
                                     return false;
                                 };
                                 b.left() >= x0
@@ -9304,11 +9486,84 @@ mod tests {
         }
         let lost = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="30" height="30" fill="red" filter="url(#n)"/><rect x="32" width="30" height="30" fill="red" style="opacity:1;filter: url('#n')"/></svg>"##;
         assert_eq!(import_svg(lost.as_bytes()).unwrap().shapes.len(), 2);
-        assert!(without_lost_filters(
+        assert!(filters_as_held(
             head.replace("<linear", "<g filter=\"url(#f)\"/><linear")
                 .as_bytes()
         )
         .is_none());
+    }
+
+    /// Which filters a file holds is asked of the file as it is parsed: an id
+    /// spelt with an entity is that id, words are words, a comment holds
+    /// nothing, one lost out of two leaves the other, and a name in quotes
+    /// is that name.
+    #[test]
+    fn a_filter_is_held_or_lost_as_the_file_is_read() {
+        let said = |body: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48">{body}</svg>"##
+            );
+            filters_as_held(svg.as_bytes()).map(|b| String::from_utf8(b).unwrap())
+        };
+        let shadow = |id: &str| {
+            format!(
+                r##"<filter id="{id}"><feDropShadow dx="4" dy="4" stdDeviation="0"/></filter>"##
+            )
+        };
+        let worn = r##"<rect width="9" height="9" filter="url(#f1)"/>"##;
+        assert_eq!(said(&format!("{}{worn}", shadow("&#102;1"))), None);
+        assert_eq!(
+            said(&format!(
+                "{}<text>css filter: url(#gone) ok</text>",
+                shadow("f1")
+            )),
+            None
+        );
+        let commented = said(&format!("<!--{}-->{worn}", shadow("f1"))).unwrap();
+        assert!(commented.contains(r#"filter="none""#), "{commented}");
+        let other = said(&format!(r##"<g id="f1"/>{worn}"##)).unwrap();
+        assert!(other.contains(r#"filter="none""#), "{other}");
+        let two = said(&format!(
+            r##"{}<rect style="fill:red;filter: url(#gone) url(#f1);opacity:1"/><style>/* filter:url(#x) */ .a{{filter:url("#f1")}} .b{{filter:url(#y)}}</style>"##,
+            shadow("f1")
+        ))
+        .unwrap();
+        for has in [
+            "fill:red;filter:  url(#f1);opacity:1",
+            ".a{filter:url(#f1)}",
+            ".b{filter:none}",
+            "/* filter:url(#x) */",
+        ] {
+            assert!(two.contains(has), "{has}: {two}");
+        }
+        // And one worn by a name in quotes is a shadow.
+        let quoted = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48">{}<rect width="20" height="20" style='filter:url("#f1")'/></svg>"##,
+            shadow("f1")
+        );
+        assert_eq!(
+            import_svg(quoted.as_bytes()).unwrap().shapes[0]
+                .effects
+                .len(),
+            1
+        );
+    }
+
+    /// Text and its underline are cut by a clip that crosses them, wherever
+    /// a group has moved them to.
+    #[test]
+    fn an_underline_ends_at_its_clip() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><clipPath id="c"><rect width="32" height="48"/></clipPath><g clip-path="url(#c)"><g transform="translate(12 30)"><text font-size="20" font-family="DejaVu Sans" text-decoration="underline">mmmm</text></g></g></svg>"##;
+        let page = chitrakar_render::render(&brought_in(svg, 64, 48)).unwrap();
+        for y in 0..48 {
+            for x in 34..64 {
+                assert!(page.get(x, y).a < 0.01, "({x}, {y}) is past the clip");
+            }
+        }
+        assert!(
+            (30..36).any(|y| (14..32).all(|x| page.get(x, y).a > 0.3)),
+            "and it is drawn"
+        );
     }
 
     /// A shape inside a clip path or a mask can be cut by one of its own,
@@ -9371,6 +9626,27 @@ mod tests {
         let from = std::time::Instant::now();
         assert_eq!(import_svg(svg.as_bytes()).unwrap().shapes.len(), 1);
         assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
+        // Nor where they overlap, and covering all between them.
+        let over: String = (0..900)
+            .map(|i| {
+                format!(
+                    r##"<circle cx="{}" cy="{}" r="2.2"/>"##,
+                    10 + i % 30 * 2,
+                    10 + i / 30 * 2
+                )
+            })
+            .collect();
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><clipPath id="c">{over}</clipPath><rect width="80" height="80" clip-path="url(#c)"/></svg>"##
+        );
+        let from = std::time::Instant::now();
+        let page = chitrakar_render::render(&brought_in(&svg, 80, 80)).unwrap();
+        assert!(from.elapsed().as_secs() < 30, "{:?}", from.elapsed());
+        for y in 11..67 {
+            for x in 11..67 {
+                assert!(page.get(x, y).a > 0.99, "a hole at ({x}, {y})");
+            }
+        }
     }
 
     /// A blend comes in as the file says it — a layer's own where the

@@ -27241,6 +27241,109 @@ assert(
   await ctx.close();
 }
 
+// 9es. The hundred-and-thirty-first audit. Several layers dragged onto a
+// frame go in as they lay, by whichever of them they were grabbed, and all
+// of them stay picked; a comp puts a layer back in the frame it was in; a
+// square brushed is a square; and paint laid where some was deleted shows.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept("left"));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const drag = async (from, to, steps = 6) => {
+    await p.mouse.move(g.x + from[0], g.y + from[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + to[0], g.y + to[1], { steps });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const picked = () => p.locator(".panel ul li.selected, .panel ul li.multi").count();
+  // Two squares, one over the other, and a frame beside them.
+  await p.keyboard.press("r");
+  await drag([30, 30], [130, 130]);
+  await p.keyboard.press("r");
+  await drag([60, 60], [100, 100]);
+  await p.click('button[aria-label="Frame"]');
+  await drag([200, 20], [420, 240]);
+  await p.keyboard.press("v");
+  await p.keyboard.press("Escape");
+  // A band round the two, and the drag by the lower one's corner.
+  await drag([10, 10], [150, 150]);
+  assert((await picked()) === 2, `a band picks both (${await picked()})`);
+  const lay = await names();
+  await drag([40, 120], [270, 160]);
+  assert((await picked()) === 2, `and both stay picked, dragged by either (${await picked()})`);
+  const inside = await names();
+  const at = (list, n) => list.findIndex((x) => x.trim() === n);
+  assert(
+    Math.sign(at(lay, "Rect 1") - at(lay, "Rect 2")) === Math.sign(at(inside, "Rect 1") - at(inside, "Rect 2")) &&
+      at(inside, "Rect 1") > at(inside, "Frame 3") &&
+      at(inside, "Rect 2") > at(inside, "Frame 3") &&
+      at(lay, "Frame 3") === 2,
+    `in the frame, one over the other as before (${lay} → ${inside})`,
+  );
+  await ctx.close();
+}
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const alphaAt = (x, y) =>
+    p.evaluate(
+      ([x, y]) => {
+        const el = document.getElementById("engine-canvas");
+        const r = el.getBoundingClientRect();
+        const k = el.width / r.width;
+        return el.getContext("2d").getImageData(Math.round((x - r.x) * k), Math.round((y - r.y) * k), 1, 1).data[3];
+      },
+      [g.x + x, g.y + y],
+    );
+  await p.click('button[aria-label="Brush"]');
+  await p.mouse.move(g.x + 60, g.y + 60);
+  await p.mouse.down();
+  for (const [x, y] of [[220, 60], [220, 220], [60, 220], [60, 62]]) await p.mouse.move(g.x + x, g.y + y, { steps: 20 });
+  await p.mouse.up();
+  await p.waitForTimeout(400);
+  const outside = [];
+  for (let k = 80; k <= 200; k += 20) outside.push(await alphaAt(k, 45), await alphaAt(235, k), await alphaAt(k, 235), await alphaAt(45, k));
+  assert(outside.every((a) => a === 0), `a square brushed keeps to its sides (${outside})`);
+  assert((await alphaAt(140, 60)) > 0 && (await alphaAt(220, 140)) > 0, "and is there");
+  // Paint, a piece of it deleted, and paint again in the hole.
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(200);
+  await p.click('button[aria-label="Paint"]');
+  const stroke = async () => {
+    await p.mouse.move(g.x + 60, g.y + 140);
+    await p.mouse.down();
+    await p.mouse.move(g.x + 260, g.y + 140, { steps: 10 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  await stroke();
+  assert((await alphaAt(160, 140)) > 200, "paint is laid");
+  await p.keyboard.press("m");
+  await p.mouse.move(g.x + 130, g.y + 110);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 190, g.y + 170, { steps: 5 });
+  await p.mouse.up();
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(250);
+  assert((await alphaAt(160, 140)) === 0 && (await alphaAt(90, 140)) > 200, "a piece deleted is gone, and only it");
+  await p.keyboard.press("Control+d");
+  await p.click('button[aria-label="Paint"]');
+  await stroke();
+  assert((await alphaAt(160, 140)) > 200, "and painted over again, it shows");
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

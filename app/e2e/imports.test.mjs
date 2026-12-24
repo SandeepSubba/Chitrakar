@@ -160,6 +160,7 @@ check(importKind("art.ora", new Uint8Array([0x50, 0x4b, 3, 4])) === null, "nor a
 check(importKind("download", new Uint8Array([0x50, 0x4b, 3, 4])) === "document", "a ZIP named nothing is one");
 check(said("SVG data parsing failed cause expected 'g' tag, not 'svg' at 1:152").includes("not well-formed"), "an SVG's XML");
 check(said("The image format Bmp is not supported").includes("could not be decoded"), "a format the engine leaves to the browser");
+check(!said("The image format Pnm is not supported").includes("damaged"), "a PPM is whole, and not read");
 check(
   said("The Decoder does not support the image format `RGB with [8, 8, 8, 8, 8] bits per sample`").includes("extra channels"),
   "a TIFF with a selection beside its alpha is said in words",

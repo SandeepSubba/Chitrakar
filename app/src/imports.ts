@@ -234,6 +234,11 @@ export function said(err: unknown): string {
     [/nodes limit reached|elements limit/i, "the drawing has more parts than can be read (its uses of one another multiply too far)"],
     [/svg data parsing failed|xml|unexpected .* tag|expected '.*' tag/i, "the SVG is not well-formed (an unclosed or mismatched tag)"],
     [/invalid zip|zip archive|could not find central directory|invalid checksum/i, "the file is damaged: it is not a whole .chitra"],
+    // Whole, but of a kind nothing here reads.
+    [
+      /image format (?:Pnm|OpenExr|Qoi|Hdr|Dds|Farbfeld|Tga|Pcx) is not supported/i,
+      "it is a kind of picture this editor does not read — save it as PNG, JPEG or TIFF first",
+    ],
     [/image format \w+ is not supported/i, "the picture could not be decoded here (it may be damaged)"],
     // A TIFF's reader on a kind it does not take: Lab, or more channels
     // than colour and one transparency (a saved selection beside them).

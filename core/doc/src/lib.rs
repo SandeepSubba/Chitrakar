@@ -479,6 +479,11 @@ pub struct CompLayer {
     pub visible: bool,
     pub opacity: f32,
     pub transform: Transform,
+    /// What it was in when the comp was kept, where it has since gone into
+    /// a frame that would cut it off there; `transform` is in that space.
+    /// Absent, it is wherever it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<NodeId>,
 }
 
 /// One colour in the document's palette. Authored like any other colour,
@@ -1660,11 +1665,14 @@ impl Document {
         // layer back and leave the page turned.
         for comp in &mut self.comps {
             for kept in &mut comp.layers {
-                if self
-                    .children
-                    .get(&self.root)
-                    .is_some_and(|c| c.contains(&kept.id))
-                {
+                let on_the_page = match kept.home {
+                    Some(home) => home == self.root,
+                    None => self
+                        .children
+                        .get(&self.root)
+                        .is_some_and(|c| c.contains(&kept.id)),
+                };
+                if on_the_page {
                     kept.transform = m.compose(kept.transform);
                 }
             }
@@ -3596,6 +3604,7 @@ mod tests {
                 visible: true,
                 opacity: 1.0,
                 transform: far,
+                home: None,
             }],
         }];
         assert_eq!(doc.hold_places_in_reason(), 0, "no layer is held");

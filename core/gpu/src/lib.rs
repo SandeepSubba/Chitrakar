@@ -5696,10 +5696,15 @@ fn stroke_segments(
     if n == 0 {
         return start..start;
     }
-    for i in 0..n.saturating_sub(1).max(1) {
+    let segments = (0..n.saturating_sub(1).max(1)).map(|i| {
         let j = (i + 1).min(n - 1);
-        let (a, b) = (stroke.points[i], stroke.points[j]);
-        let (ra, rb) = (stroke.radius(i), stroke.radius(j));
+        (
+            (stroke.points[i], stroke.points[j]),
+            (stroke.radius(i), stroke.radius(j)),
+        )
+    });
+    let caps = chitrakar_render::stroke_caps(stroke).map(|(p, r)| ((p, p), (r, r)));
+    for ((a, b), (ra, rb)) in segments.chain(caps) {
         if ra.max(rb) <= 0.0 {
             continue;
         }

@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-first: a square drawn with the brush settling into
+     a balloon; Heal laying black speckle from bright onto dark; paint that
+     would not go back where some was deleted; layers dragged onto a frame
+     going in under one another; a comp losing a layer since moved to another
+     frame; a frame's export stopping the engine in a document of photographs;
+     and, of the round before, a document opened changing the colour in hand.
      The hundred-and-thirtieth: a click with the brush that slips a pixel
      painting nothing; Pick grey on a phone reading another place than the one
      tapped; a grey layer in Color leaving colour in a brightened photograph; two
@@ -13631,6 +13637,43 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-first audit (December 2026).** Its check of
+  round 130: the colour in hand follows a palette entry only in the document
+  it was taken in; which filters an SVG holds is asked of the file as parsed,
+  in drawings it carries as well, and names in quotes are read
+  (`filters_as_held`); text and underlines are cut by a clip where the text
+  stands; a blend round something with a shadow is a group's
+  (`holds_a_shadow`); a thick border's inner lines overlap; and the pieces of
+  a clip past 256 are traced as one path filled by winding (`one_of`), a
+  thousand overlapping dots in under a second where they took seven. Limits:
+  a clip of many shapes running along one another can come in with a gap;
+  under Color, Saturation or Hue a photograph brightened past white is up to
+  some twenty levels darker in a PDF and a PSD than on the page; a blended
+  layer cut by a mask gains a group each time it goes out to SVG and back.
+  Its editing pass, painting and retouching: the vector Brush keeps anchors
+  with handles of their own, corners as corners and the curve within two of
+  the screen's pixels of what was drawn (`app/src/brushStroke.ts`, unit
+  tested); Heal moves what it lifts by the values a device shows, in the
+  shader too, so the grain is the source's; Delete over a region on a paint
+  layer rubs the paint out rather than hiding it (`rubbed_out`); a stroke
+  that thins as it sets off is round there (`stroke_caps`). Limits: a clone
+  inside a group can read past the page's edge where a soft mask or region
+  gives the group room there; Clone and Heal draw no straight line with
+  Shift.
+  Its files pass, everyday pictures: a frame's export counts what the
+  document's pictures hold (`artboard_png`); a live copy carries its
+  photograph's camera (`capture_among`); a picture of a kind not read is not
+  called damaged. Limits: in a document whose pictures nearly fill the
+  engine's memory, a 16-bit picture placed or a histogram asked for can still
+  stop it; a TIFF with no strip sizes is refused.
+  Its interface pass, frames, live copies and comps: layers dragged onto or
+  off a frame go in as they lie, and all stay picked whichever was grabbed;
+  a comp remembers what a layer was in where the frame it has gone to would
+  cut it off, and puts it back (`CompLayer::home`); a comp keeps pinned
+  layers' margins through a frame's resize at any size, turn or flip
+  (`comps_resized`); a linked copy keeps its original's pins. Limits: a frame
+  drawn over a layer that fills the page goes under it, unseen; a layer
+  pinned both sides comes back wider from a frame narrower than its margins.
   **A hundred-and-thirtieth audit (December 2026).** Its check of
   round 129 found seven of that round's changes wrong: a brush's click that
   slips is a dot again; what a page has past white is kept under Hue,
