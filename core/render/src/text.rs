@@ -153,15 +153,18 @@ pub fn glyphs_by_stretch(spec: &TextSpec) -> HashMap<String, std::collections::B
 /// measures them a hair differently — which is what the box typed in over
 /// the block is set to. A browser counts the tracking after a line's last
 /// letter as part of the line, which the page does not, so it is counted
-/// in both. None for a block with no wrap.
-pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32)> {
+/// in both. None for a block with no wrap. And the widest line of all: a
+/// word too long for the wrap, which centred and right-set lines are set to.
+pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32, f32)> {
     if spec.width <= 0.0 {
         return None;
     }
     let lines = lines_of(spec, 1.0);
     let (mut least, mut most) = (0.0f32, f32::MAX);
+    let mut widest = 0.0f32;
     for (k, (line, at)) in lines.iter().enumerate() {
         let w = line_width(line, *at, spec, 1.0);
+        widest = widest.max(w);
         if w <= spec.width {
             least = least.max(w);
         }
@@ -185,12 +188,12 @@ pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32)> {
     let after = tracking(spec, 1.0);
     let least = (least + after).max(0.0);
     let most = if most == f32::MAX {
-        // Nothing after to come up a line: as wide as the wrap or wider.
-        least.max(spec.width + after.max(0.0))
+        // Nothing after to come up a line: however wide.
+        f32::MAX
     } else {
         most + after
     };
-    Some((least, most))
+    Some((least, most, widest))
 }
 
 /// The stretches of a string each in one script, in order, as byte
@@ -2036,7 +2039,7 @@ fn shape_line_in(
 
 /// Whether a character reads right to left, or opens a stretch that
 /// does: Hebrew, Arabic and their kin, and the marks that say so.
-fn reads_leftward(c: char) -> bool {
+pub fn reads_leftward(c: char) -> bool {
     // Nothing before Hebrew's block reads leftward, and that is all of
     // Latin, Greek and Cyrillic: answered without the table, which asked
     // of every letter of every line of a page of text was a twentieth of
@@ -2620,7 +2623,10 @@ fn word_gap(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
     if spaces == 0 {
         return 0.0;
     }
-    let slack = l.width - l.room.0 - l.room.1 - l.indent - l.widths[line_no];
+    // To the width it was given, not to a word too long for it, which runs
+    // past: spread to that, every other line went past its edge as well, and
+    // the box typed in over them did not.
+    let slack = l.wrap - l.indent - l.widths[line_no];
     (slack / spaces as f32).max(0.0)
 }
 
@@ -3914,6 +3920,8 @@ struct Layout {
     /// among the sizes set on it.
     ascents: Vec<f32>,
     width: f32,
+    /// The width it was told to wrap at, or nought.
+    wrap: f32,
     height: f32,
     /// Room a synthesized lean takes inside `width`, left and right of
     /// the lines: where the first glyph's origin sits, and what the block
@@ -3981,6 +3989,7 @@ fn layout(spec: &TextSpec, scale: f32) -> Layout {
         lines,
         widths,
         width: (width + room.0 + room.1).max(1.0),
+        wrap: spec.width.max(0.0) * scale,
         room,
         indent,
         marks,
@@ -4095,7 +4104,10 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                 let (mut lo, mut hi) = (0usize, cuts.len());
                 while lo < hi {
                     let mid = (lo + hi).div_ceil(2);
-                    if width(from, cuts[mid - 1]) <= room {
+                    // A space it may end at hangs past the edge, as the
+                    // plain one does: counted, a line that just fit up to
+                    // its tab was cut a word short.
+                    if width(from, hung(paragraph, cuts[mid - 1]).max(from)) <= room {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -5552,7 +5564,7 @@ mod tests {
             // As a browser counts it, with the tracking after the last
             // letter in the line.
             let after = tracked * 32.0;
-            let (least, most) = wrap_room(&spec).unwrap();
+            let (least, most, _) = wrap_room(&spec).unwrap();
             let (least, most) = (least - after, most - after);
             let own = breaks(spec.width);
             assert!(least <= spec.width && spec.width <= most, "{width}");
@@ -5563,6 +5575,56 @@ mod tests {
                 assert_ne!(breaks(most + 0.5), own, "{width}: over {most}");
             }
         }
+    }
+
+    /// A word too long for a justified block runs past its edge alone: the
+    /// other lines are spread to the width it was given.
+    #[test]
+    fn a_long_word_does_not_widen_a_justified_block() {
+        let black = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let words = "We all met in our old internationalization hall and we ate a lot";
+        let mut spec = chitrakar_doc::TextSpec::new(words, 48.0, black);
+        spec.width = 330.0;
+        spec.align = chitrakar_doc::TextAlign::Justify;
+        let set = set(&spec);
+        assert!(set.width > 390.0, "the word runs past: {}", set.width);
+        let first = &set.lines[0];
+        let end = first.width + first.gap * spread_spaces(&first.text) as f32;
+        assert!((end - 330.0).abs() < 0.5, "{:?} ends at {end}", first.text);
+        assert!(wrap_room(&spec).unwrap().2 > 390.0);
+    }
+
+    /// A line ends at a tab as at a space, the tab hanging past its edge:
+    /// counted in it, a line that just fit came out a word short.
+    #[test]
+    fn a_tab_at_a_lines_end_hangs() {
+        let black = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let lines = |text: &str, width: f32| {
+            let mut spec = chitrakar_doc::TextSpec::new(text, 48.0, black.clone());
+            spec.width = width;
+            let set = lines_of(&spec, 1.0);
+            set.into_iter().map(|l| l.0).collect::<Vec<_>>()
+        };
+        let whole = chitrakar_doc::TextSpec::new("Soup of the day", 48.0, black.clone());
+        let fits = measure(&whole).0 + 1.0;
+        assert_eq!(
+            lines("Soup of the day\t4.50 euro", fits),
+            ["Soup of the day", "4.50 euro"]
+        );
+        assert_eq!(
+            lines("Soup of the day\u{2003}4.50 euro", fits),
+            ["Soup of the day", "4.50 euro"]
+        );
     }
 
     /// A no-break space takes its share of a justified line.

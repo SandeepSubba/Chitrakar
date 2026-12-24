@@ -181,7 +181,23 @@ export function chordFromEvent(e: KeyboardEvent): string {
     : latin && typed && !/^[\x20-\x7e]$/.test(typed)
       ? latin[1].toLowerCase()
       : typed;
-  const key = sign ?? printed[e.code] ?? letter;
+  // By what the key types before where it is: a letter, or one of the
+  // signs a chord is written with. By its place first, the key Dvorak
+  // prints S on was a semicolon and Ctrl+S saved nothing, and the one a
+  // French keyboard prints ; on opened Preferences. Where it types
+  // neither (a Swedish å where a US keyboard has its bracket) its place
+  // says which it stands for. With shift the sign is what shift makes of
+  // it, which only these three say the same of on every layout.
+  const shifted: Record<string, string> = { "{": "[", "}": "]", "?": "/" };
+  const signs = Object.values(printed);
+  const said = /^[a-z]$/.test(typed)
+    ? typed
+    : e.shiftKey
+      ? shifted[typed]
+      : signs.includes(typed) && (!digit || typed === "=")
+        ? typed
+        : undefined;
+  const key = sign ?? said ?? printed[e.code] ?? letter;
   if (!key) return "";
   parts.push(key);
   return parts.join("+");
@@ -364,11 +380,11 @@ export function restoreChord(
 export const firesWhileTyping = (id: CommandId): boolean =>
   COMMANDS.some((c) => c.id === id && "typing" in c && c.typing);
 
-/** Whether a command runs again while its keys are held. Those that
- * write a file, open a window or begin a new document run once a press:
- * held past the system's repeat delay, Ctrl+S saved a file at every
- * repeat (seven downloads for one press). Undo, zooming and moving in
- * the stack go on as a held key asks. */
+/** Whether a command runs again while its keys are held. Undo, zooming
+ * and moving in the stack go on as a held key asks; the rest run once a
+ * press: held past the system's repeat delay, Ctrl+S saved a file at every
+ * repeat (seven downloads for one press), Ctrl+G nested thirteen groups,
+ * and "?" flashed the keys sheet open and shut fifteen times a second. */
 export function repeatsWhileHeld(id: CommandId): boolean {
-  return COMMANDS.find((c) => c.id === id)?.group !== "File";
+  return ["undo", "redo", "forward", "backward", "zoom-in", "zoom-out"].includes(id);
 }

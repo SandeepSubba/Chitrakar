@@ -17,7 +17,7 @@ await build({
   outfile: tmp,
   logLevel: "silent",
 });
-const { COMMANDS, boundChords, chordFromEvent, claimable, giveChord, restoreChord, typesAlone } = await import("file://" + tmp);
+const { COMMANDS, boundChords, chordFromEvent, claimable, giveChord, repeatsWhileHeld, restoreChord, typesAlone } = await import("file://" + tmp);
 unlinkSync(tmp);
 
 let ran = 0;
@@ -186,6 +186,50 @@ check(!claimable("shift+mod+k"), "modifiers out of order are not a chord");
   const b = boundChords({ "zoom-fit": "mod+shift+!" }, { r: "mod+alt+shift+@" });
   check(b.of["zoom-fit"] === "mod+shift+1", `a command's old chord is pressable (${b.of["zoom-fit"]})`);
   check(b.menuOf.r === "mod+alt+shift+2", `and a row's (${b.menuOf.r})`);
+}
+
+// Each default chord is pressed by the key that prints it, wherever a
+// layout puts that key: every one on every layout that has the sign bare.
+{
+  const codes =
+    "Backquote Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight Backslash KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote IntlBackslash KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash".split(" ");
+  const layouts = {
+    US: "`1234567890-=qwertyuiop[]\\asdfghjkl;'<zxcvbnm,./",
+    Dvorak: "`1234567890[]',.pyfgcrl/=\\aoeuidhtns-<;qjkxbmwvz",
+    Colemak: "`1234567890-=qwfpgjluy;[]\\arstdhneio'<zxcvbkm,./",
+    German: "_1234567890ß_qwertzuiopü+#asdfghjklöä<yxcvbnm,.-",
+    French: "²&é\"'(-è_çà)=azertyuiop_$*qsdfghjklmù<wxcvbn,;:!",
+    Belgian: "²&é\"'(§è!çà)-azertyuiop_$µqsdfghjklmù<wxcvbn,;:=",
+    TurkishQ: "\"1234567890*-qwertyuıopğü,asdfghjklşi<zxcvbnmöç.",
+    Bepo: "$\"«»()@+-/*=%bépoè^vdljzwauie,ctsrnmçêàyx.k’qghf",
+  };
+  const shift = { "[": "{", "]": "}", "/": "?" };
+  for (const [name, keys] of Object.entries(layouts)) {
+    for (const c of COMMANDS) {
+      const parts = c.chord.split("+");
+      const key = parts.pop();
+      const at = [...keys].indexOf(key);
+      const held = parts.includes("shift");
+      // (A bracket or a slash made with shift or AltGr is another matter.)
+      if (at < 0 || (held && !/[a-z]/.test(key) && !["US", "Dvorak", "Colemak"].includes(name))) continue;
+      const ev = {
+        key: held ? (shift[key] ?? key.toUpperCase()) : key,
+        code: codes[at],
+        ctrlKey: parts.includes("mod"),
+        altKey: parts.includes("alt"),
+        shiftKey: held,
+        metaKey: false,
+        getModifierState: () => false,
+      };
+      check(chordFromEvent(ev) === c.chord, `${name}: ${c.chord} is read as ${chordFromEvent(ev)}`);
+    }
+  }
+  const pressed = (key, code, more = {}) =>
+    chordFromEvent({ key, code, ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, getModifierState: () => false, ...more });
+  check(pressed(";", "Comma") === "mod+;", "a French ; is ;");
+  check(pressed("$", "BracketRight") === "mod+]", "and its $, where a US keyboard has ], stands for that");
+  check(pressed("я", "KeyZ") === "mod+z", "a Cyrillic letter is the key it stands on");
+  check(!repeatsWhileHeld("group") && !repeatsWhileHeld("keys-sheet") && repeatsWhileHeld("undo"), "only undo and its like go on held");
 }
 
 if (fails.length) {

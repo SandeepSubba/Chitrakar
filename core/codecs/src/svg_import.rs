@@ -3526,9 +3526,17 @@ fn shows_its_source(filter: &usvg::filter::Filter) -> bool {
     fn reads(prims: &[Primitive], at: usize, input: &Input, depth: usize) -> bool {
         match input {
             Input::SourceGraphic | Input::SourceAlpha => true,
+            // (A light laid over it covers all there is, whatever it is
+            // cast on: it says nothing of the shape.)
             Input::Reference(name) => prims[..at]
                 .iter()
                 .rposition(|p| p.result() == name)
+                .filter(|&k| {
+                    !matches!(
+                        prims[k].kind(),
+                        Kind::DiffuseLighting(_) | Kind::SpecularLighting(_)
+                    )
+                })
                 .is_some_and(|k| {
                     depth > 16
                         || inputs(prims[k].kind())
@@ -3539,12 +3547,30 @@ fn shows_its_source(filter: &usvg::filter::Filter) -> bool {
     }
     type Seen = std::collections::HashSet<(usize, bool)>;
     fn walk(prims: &[Primitive], at: usize, moved: bool, seen: &mut Seen) -> bool {
+        // Softened and then made hard again it is the shape, its corners
+        // rounded, and no shadow.
+        if let Kind::ColorMatrix(m) = prims[at].kind() {
+            let hard = matches!(m.kind(), usvg::filter::ColorMatrixKind::Matrix(v) if v[18] >= 3.0);
+            let of_the_shape = |i: &Input| match i {
+                Input::Reference(name) => prims[..at].iter().rfind(|p| p.result() == name),
+                _ => None,
+            };
+            if let (true, Some(Kind::GaussianBlur(b))) =
+                (hard, of_the_shape(m.input()).map(|p| p.kind()))
+            {
+                if !moved && *b.input() == Input::SourceAlpha {
+                    return true;
+                }
+            }
+        }
         let kind = prims[at].kind();
         // Moved or softened, or taken out of itself moved, its shape is a
         // shadow and not the shape.
         let moved = moved
             || match kind {
-                Kind::GaussianBlur(_) | Kind::Offset(_) | Kind::Morphology(_) => true,
+                Kind::GaussianBlur(_) => true,
+                Kind::DiffuseLighting(_) | Kind::SpecularLighting(_) => true,
+                Kind::Offset(o) => o.dx() != 0.0 || o.dy() != 0.0,
                 Kind::Composite(k) => match k.operator() {
                     Op::Out | Op::Xor => true,
                     Op::In => reads(prims, at, k.input1(), 0) && reads(prims, at, k.input2(), 0),
@@ -4111,10 +4137,14 @@ impl Page {
                         }
                         // The same of a layer faded, from where it is whole.
                         TransferFunction::Linear { slope, intercept }
-                            if *slope <= -1.0 && (intercept - 1.0).abs() < 1e-6 =>
+                            if *slope <= -1.0 && (-1e-6..=1.1e-4).contains(&(intercept - 1.0)) =>
                         {
                             inverted = true;
-                            self.whole.set(Some(-1.0 / slope));
+                            // (Less what it was clipped to let through.)
+                            let held = Some((intercept - 1.0) * 1e4)
+                                .filter(|h| *h > 1e-2)
+                                .unwrap_or(1.0);
+                            self.whole.set(Some((-1.0 / slope / held).min(1.0)));
                         }
                         // And a spread of one gained as far as that, met
                         // after it, walked back.
@@ -11703,7 +11733,17 @@ mod tests {
         let painted =
             r#"<feFlood flood-color="blue"/><feComposite in2="SourceAlpha" operator="in"/>"#;
         let inner = r#"<feGaussianBlur stdDeviation="4" in="SourceAlpha" result="a"/><feOffset dy="3" in="a" result="b"/><feComposite in="b" in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="c"/><feColorMatrix values="0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 .8 0" in="c"/>"#;
-        for (filter, left) in [(noise, 1), (cast, 1), (inner, 1), (lit, 2), (painted, 2)] {
+        let relief = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="3" result="b"/><feDiffuseLighting in="b" surfaceScale="3" lighting-color="red"><feDistantLight azimuth="225" elevation="45"/></feDiffuseLighting><feComposite operator="in" in2="SourceAlpha"/>"#;
+        let goo = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="3"/><feColorMatrix values="0 0 0 0 .1 0 0 0 0 .4 0 0 0 0 .8 0 0 0 20 -8"/>"#;
+        for (filter, left) in [
+            (noise, 1),
+            (cast, 1),
+            (inner, 1),
+            (lit, 2),
+            (painted, 2),
+            (relief, 2),
+            (goo, 2),
+        ] {
             let (layers, said) = layers(filter);
             assert_eq!(layers, left, "{filter}");
             assert_eq!(said, 1, "{filter}");

@@ -2167,10 +2167,21 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   if (!e.ctrlKey && !e.metaKey && !space) e.stopPropagation();
   // Escape puts back what the field said, as the text box's does: what
   // was typed is not taken when the field is let go of.
+  // With nothing typed it leaves the field, for the layer's row as a
+  // slider's does: however often it was pressed the next key was typed
+  // here, a V meant for Move among them.
   if (e.key === "Escape") {
-    delete e.currentTarget.dataset.typed;
-    e.currentTarget.value = e.currentTarget.defaultValue;
-    e.currentTarget.select();
+    const el = e.currentTarget;
+    const asWas = el.value === el.defaultValue;
+    delete el.dataset.typed;
+    el.value = el.defaultValue;
+    if (!asWas) {
+      el.select();
+      return;
+    }
+    const row = document.querySelector<HTMLElement>(".layer-list li.selected");
+    if (row) row.focus({ preventScroll: true });
+    else el.blur();
     return;
   }
   if (e.key !== "Enter") return;
@@ -3340,6 +3351,10 @@ export function App() {
     for (const s of only ? [only] : [...replaced.current]) {
       if (s === liveSession.current) replaced.current.delete(s);
       else if (replaced.current.has(s) && !beingWritten.current.has(s) && openedOver.current?.session !== s) {
+        // Nor before what is opened over it has opened: a damaged document
+        // opened while a PDF's window stood was refused, and the work under
+        // that window had been let go of to make room for it.
+        if (!only && mayComeBack.current?.session === s && untouchedPage(liveSession.current)) continue;
         // Not while the file opened over it is still to be placed: let go
         // of as its draft ended, a PDF's window cancelled after a few
         // seconds left an empty page, and that was drafted over the work.
@@ -3356,6 +3371,13 @@ export function App() {
       }
     }
   }, []);
+  /** Another document has opened in place of a page a file was being
+   * opened on: what that page was put up over is let go of. */
+  const nothingComesBack = useCallback(() => {
+    const over = mayComeBack.current?.session;
+    mayComeBack.current = null;
+    if (over) letGoOfReplaced(over);
+  }, [letGoOfReplaced]);
   /** A document's place about to be taken by another's: the ones before
    * it are let go of at once, for the room, and it a while after, unless
    * a file that cannot be read may yet bring it back (`openedOver`). */
@@ -4424,6 +4446,7 @@ export function App() {
    * offered, wrote over a closed tab's draft in this slot and swept its
    * pictures away. */
   const offerRead = useRef<Promise<unknown> | null>(null);
+  const moveOfferedOutRef = useRef<(() => Promise<void>) | null>(null);
   /** The offered draft being moved out of this tab's slot, while it is:
    * drafts begun together each moved it again, and left copies of it. */
   const movingDraft = useRef<Promise<void> | null>(null);
@@ -4461,6 +4484,10 @@ export function App() {
           // Known at once to a draft about to be written, not a render on.
           recoverableRef.current = draft;
           setRecoverable(draft);
+          // Another tab's, standing in this one's slot, is moved out now
+          // and not at the first thing drawn: a page left while it went
+          // had no place to write what had been drawn.
+          if (draft.owner !== TAB_NAME) void moveOfferedOutRef.current?.().catch(() => {});
         }
         // A tab that was here before, and finds none of its own: asked of
         // the others, one of which may have taken it for a closed tab's.
@@ -4491,8 +4518,12 @@ export function App() {
     }
     movedSlotLocks.set(slot, release);
     // The other's, if it still stands in this tab's slot, stays in it.
-    if (offered && offered.slot === draftSlot) takeSlot(slot);
-    else if (offered) releaseMovedSlot(offered.slot);
+    // And a tab told every place was taken has one now: it said that
+    // nothing was kept here, and nothing was, with its own back in hand.
+    const homeless = draftSlot < 0;
+    if (homeless) setImportNotes((n) => (n?.name === "This tab" ? null : n));
+    if (offered && offered.slot !== draftSlot) releaseMovedSlot(offered.slot);
+    if (homeless || (offered && offered.slot === draftSlot)) takeSlot(slot);
     recoverableRef.current = mine;
     setRecoverable(mine);
   };
@@ -4514,6 +4545,7 @@ export function App() {
       });
     return movingDraft.current;
   };
+  moveOfferedOutRef.current = moveOfferedOut;
   // A tab asking for its own draft back, which this one is offering and
   // has not answered: given up, and the bar with it.
   useEffect(() => {
@@ -5200,6 +5232,9 @@ export function App() {
       const replace = willReplace();
       const s = guardSession(new WasmSession(width, height, useCmyk));
       replace();
+      // (Put up for a file being opened, it is what the file was opened
+      // over that comes back.)
+      if (!openedOver.current) nothingComesBack();
       // A page whose size was chosen in the New window is the page: a
       // photograph placed on it is placed, not opened in its place.
       if (chosen) s.keep_page();
@@ -13714,7 +13749,14 @@ export function App() {
         }
         return;
       }
-      if (selectionSet.length === 0) return;
+      // With nothing picked they move the view: zoomed in, nothing on the
+      // keyboard did.
+      if (selectionSet.length === 0) {
+        e.preventDefault();
+        const by = e.shiftKey ? 200 : 40;
+        setView((v) => ({ ...v, x: onDevicePixel(v.x - step[0] * by), y: onDevicePixel(v.y - step[1] * by) }));
+        return;
+      }
       e.preventDefault();
       const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
       // Not an adjustment or a filter: it covers the page wherever it
@@ -16624,6 +16666,7 @@ export function App() {
       const replace = willReplace();
       const s = guardSession(guardCall(() => WasmSession.open(bytes)));
       replace();
+      nothingComesBack();
       // Its page is one somebody made, as one chosen in the New window is:
       // an empty poster saved with its guides and opened again took the
       // size of the first picture placed on it, guides left off the page.
@@ -17119,7 +17162,7 @@ export function App() {
             const s = before.session;
             // Another opened since the file was asked for has had this
             // one let go of.
-            if (emptied.has(s)) return;
+            if (emptied.has(s) || mayComeBack.current?.session !== s) return;
             mayComeBack.current = null;
             liveSession.current = s;
             setSession(s);
@@ -22165,17 +22208,19 @@ export function App() {
               // lines the same, and else is typed in as what it is, over
               // the panel's colour.
               const across = selLocal[2] - selLocal[0];
+              // By its lines, not by the block, whose width has the room an
+              // italic leans into: read as a long word, one line of leaned
+              // text was typed over a slab of the panel's colour.
+              const [least, most, widest] = spec.width > 0 ? session.wrap_room(selected) : [];
               const wide =
-                spec.width > 0 && across > spec.width + 0.5 && (spec.align === "Center" || spec.align === "Right")
-                  ? across
+                widest !== undefined && widest > spec.width + 0.5 && (spec.align === "Center" || spec.align === "Right")
+                  ? widest
                   : spec.width;
               let breaksElsewhere = false;
               const extra = (() => {
-                if (!(spec.width > 0)) return 0;
-                const [least, most] = session.wrap_room(selected);
-                if (most === undefined) return 0;
+                if (!(spec.width > 0) || most === undefined) return 0;
                 const room = Math.min(0.5 + spec.width * 0.002, (most - least) / 2);
-                breaksElsewhere = wide > most;
+                breaksElsewhere = wide > spec.width && wide > most;
                 return Math.min(most - room, Math.max(least + room, wide)) - wide;
               })();
               // A browser counts the tracking after a line's last letter,
@@ -23244,7 +23289,10 @@ export function App() {
                   } else if (e.key === "F2") {
                     e.preventDefault();
                     e.stopPropagation();
-                    setRenaming({ id: l.id, value: l.name });
+                    // The one picked, where that is another: grouped, the
+                    // focus is on the row of what went into the group.
+                    const one = !selectionSet.includes(l.id) && selectionSet.length === 1 ? layerAt(selectionSet[0]) : null;
+                    setRenaming(one ? { id: one.id, value: one.name } : { id: l.id, value: l.name });
                   }
                 }}
                 onPointerDown={(e) => onRowPointerDown(e, l.id)}
@@ -23984,6 +24032,7 @@ export function App() {
               {selectedKind && (
                 <KindProps
                   layer={selected}
+                  putAway={putAwayIn(session!)}
                   kind={selectedKind}
                   boxAxesSeen={
                     selLocal && selToScreen
@@ -24529,8 +24578,8 @@ const keyHelp = (
       [
         "Arrow keys",
         nudge[0] === 1 && nudge[1] === 10
-          ? "Nudge a pixel; shift for ten"
-          : `Nudge ${nudge[0]} px; shift for ${nudge[1]}`,
+          ? "Nudge a pixel; shift for ten. With nothing picked, move the view"
+          : `Nudge ${nudge[0]} px; shift for ${nudge[1]}. With nothing picked, move the view`,
       ],
       ["Drag a layer row", "Reorder, or drop into a group"],
     ],
@@ -28358,6 +28407,8 @@ interface CurvesPanelProps {
 }
 
 interface KindPropsProps {
+  /** What its paint was, where it has been unticked. */
+  putAway: PutAway;
   /** The layer whose kind this is: what Colorize remembers it by. */
   layer?: NodeId | null;
   kind: NodeKind;
@@ -28414,9 +28465,20 @@ interface KindPropsProps {
  * every layer's settings revisitable (the non-destructive contract). */
 /** What a shape's kind says it is painted with. */
 type PaintedWith = Extract<NodeKind, { Vector: unknown }>["Vector"];
+/** What each layer was filled and bordered with as its box was unticked,
+ * for the box ticked again: it came back in the default blue, its ramp gone.
+ * By the document, and kept while the layer is let go of and picked again. */
+type PutAway = Map<NodeId, { fill?: Partial<PaintedWith>; stroke?: PaintedWith["stroke"] }>;
+const putAways = new WeakMap<WasmSession, PutAway>();
+function putAwayIn(session: WasmSession): PutAway {
+  let of = putAways.get(session);
+  if (!of) putAways.set(session, (of = new Map()));
+  return of;
+}
 
 function KindProps({
   layer,
+  putAway,
   kind,
   bins,
   dpi,
@@ -28451,9 +28513,6 @@ function KindProps({
   // The layer whose Fill well has its picker open.
   const [wellFor, setWellFor] = useState<NodeId | null>(null);
   const wellInHand = wellFor !== null && wellFor === layer;
-  // What a layer was filled and bordered with as its box was unticked, for
-  // the box ticked again: it came back in the default blue, its ramp gone.
-  const putAway = useRef(new Map<NodeId, { fill?: Partial<PaintedWith>; stroke?: PaintedWith["stroke"] }>());
   const setWellInHand = (on: boolean) => setWellFor(on ? (layer ?? null) : null);
   if (typeof kind !== "object") return null;
 
@@ -29721,10 +29780,10 @@ function KindProps({
       Vector: { ...v, ...changes },
     });
     /** Its paint put away, or what was put away of this layer taken back. */
-    const away = layer == null ? undefined : putAway.current.get(layer);
+    const away = layer == null ? undefined : putAway.get(layer);
     const filled = (on: boolean): Partial<typeof v> => {
       if (on) return away?.fill ?? { fill: authored("#6c8cff") };
-      if (layer != null) putAway.current.set(layer, { ...away, fill: { fill: v.fill, gradient: v.gradient } });
+      if (layer != null) putAway.set(layer, { ...away, fill: { fill: v.fill, gradient: v.gradient } });
       return { fill: null, gradient: null };
     };
     const bordered = (on: boolean): typeof v.stroke => {
@@ -29742,7 +29801,7 @@ function KindProps({
             align: null,
           }
         );
-      if (layer != null) putAway.current.set(layer, { ...away, stroke: v.stroke ?? undefined });
+      if (layer != null) putAway.set(layer, { ...away, stroke: v.stroke ?? undefined });
       return null;
     };
 

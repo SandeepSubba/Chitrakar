@@ -23,7 +23,7 @@
  */
 
 import { confirmed } from "./ask";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { NumberField } from "./NumberField";
 import { Icon, type IconName } from "./icons";
 import {
@@ -131,6 +131,8 @@ const FORMAT_NAMES: Record<ExportFormat, string> = {
   psd: "PSD (layers)",
 };
 
+/** What each section of the rail is for, for those who hear the page. */
+const RAIL_NAMES = ["Picking and moving", "Drawing", "Painting", "Changing the picture", "Looking"];
 /** The rail's sections as the window lists them: the shared slots
  * opened out into the tools they hold, so each tool is its own row. */
 const RAIL_ROWS: readonly (readonly Tool[])[] = RAIL.map((section) =>
@@ -242,7 +244,7 @@ export function PreferencesDialog({
     [prefs.commandKeys, prefs.menuKeys],
   );
   const [catching, setCatching] = useState<string | null>(null);
-  /** Why the last chord pressed was not taken, said under the list. */
+  /** Why the last key pressed was not taken, said under its own row. */
   const [refused, setRefused] = useState<string | null>(null);
   // A key button left waiting stops waiting when its page is left: out
   // of sight, it went on catching every key typed on the next page, and
@@ -250,6 +252,7 @@ export function PreferencesDialog({
   useEffect(() => {
     setListening(null);
     setCatching(null);
+    setRefused(null);
   }, [group]);
   /** Words to find a menu row by. */
   const [rowQuery, setRowQuery] = useState("");
@@ -262,10 +265,17 @@ export function PreferencesDialog({
     // Ahead of everyone else, so the chord pressed is caught rather than
     // obeyed: this window is reached by one of the chords being rebound.
     const key = (e: KeyboardEvent) => {
-      e.preventDefault();
+      if (e.key !== "Tab") e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape") {
+        setRefused(null);
         setCatching(null);
+        return;
+      }
+      // Tab is the way on, here as anywhere.
+      if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        setCatching(null);
+        setRefused(null);
         return;
       }
       // A modifier on its own is the start of a chord, not a chord.
@@ -308,13 +318,19 @@ export function PreferencesDialog({
     // rebinds the tool rather than picking one, and Escape ends the
     // listening rather than the window.
     const key = (e: KeyboardEvent) => {
-      e.preventDefault();
+      if (e.key !== "Tab") e.preventDefault();
       e.stopPropagation();
-      if (e.key === "Escape") {
+      if (e.key === "Escape" || e.key === "Tab") {
+        setRefused(null);
         setListening(null);
         return;
       }
-      const pressed = e.key.toLowerCase();
+      if (["Control", "Meta", "Alt", "Shift"].includes(e.key)) return;
+      // A letter that is not a Latin one is the key it stands on, as the
+      // editor reads it when a tool is picked by it.
+      const latin = /^Key([A-Z])$/.exec(e.code);
+      const pressed =
+        latin && e.key.length === 1 && !/^[\x20-\x7e]$/.test(e.key) ? latin[1].toLowerCase() : e.key.toLowerCase();
       const next: ToolKeys = { ...prefs.toolKeys };
       const restoring = e.key === "Backspace" || e.key === "Delete";
       // Back to the default is the default key asked for, changing hands
@@ -344,9 +360,11 @@ export function PreferencesDialog({
         next[tool] = asked;
       } else {
         // A modifier or an arrow is not a tool key, and nor is a chord
-        // (Ctrl+B was taken as a plain B); keep listening.
+        // (Ctrl+B was taken as a plain B); keep listening, and say so.
+        setRefused("A tool's key is one letter or digit on its own. Escape leaves it as it is.");
         return;
       }
+      setRefused(null);
       // A rebinding that only says the default again is not kept.
       for (const t of Object.keys(next) as Tool[]) {
         if (next[t] && TOOL_KEYS[next[t]!] === t) delete next[t];
@@ -456,34 +474,45 @@ export function PreferencesDialog({
     </>
   );
 
+  /** Why the key pressed was not taken, beside the button waiting for it
+   * and spoken: at the head of the page it was far out of sight. */
+  const refusal = (
+    <p className="modal-note" role="status">
+      {refused}
+    </p>
+  );
+
   /** One command or menu row and the button that takes a chord for it. */
   const chordRow = (key: string, label: string, chord: string, path?: string) => (
-    <label className="row prefs-check prefs-tool" key={key}>
-      <span>
-        {label}
-        {path && <span className="prefs-path"> · {path}</span>}
-        {!isTauri() && browserKeeps(chord) && (
-          <span className="prefs-path"> · a browser keeps this chord for itself; give it another to use it here</span>
-        )}
-      </span>
-      <button
-        type="button"
-        className={catching === key ? "prefs-key listening" : "prefs-key"}
-        aria-label={`${label} chord: ${catching === key ? "waiting for keys" : chord ? chordLabel(chord) : "none"}`}
-        title={
-          catching === key
-            ? "Press the keys for it; Escape leaves it as it is"
-            : `The chord that runs ${label}: press to change it`
-        }
-        onClick={(e) => {
-          e.preventDefault();
-          setRefused(null);
-          setCatching(catching === key ? null : key);
-        }}
-      >
-        {catching === key ? "press…" : chord ? chordLabel(chord) : "none"}
-      </button>
-    </label>
+    <Fragment key={key}>
+      <label className="row prefs-check prefs-tool">
+        <span>
+          {label}
+          {path && <span className="prefs-path"> · {path}</span>}
+          {!isTauri() && browserKeeps(chord) && (
+            <span className="prefs-path"> · a browser keeps this chord for itself; give it another to use it here</span>
+          )}
+        </span>
+        <button
+          type="button"
+          className={catching === key ? "prefs-key listening" : "prefs-key"}
+          aria-label={`${label} chord: ${catching === key ? "waiting for keys" : chord ? chordLabel(chord) : "none"}`}
+          title={
+            catching === key
+              ? "Press the keys for it; Escape leaves it as it is"
+              : `The chord that runs ${label}: press to change it`
+          }
+          onClick={(e) => {
+            e.preventDefault();
+            setRefused(null);
+            setCatching(catching === key ? null : key);
+          }}
+        >
+          {catching === key ? "press…" : chord ? chordLabel(chord) : "none"}
+        </button>
+      </label>
+      {catching === key && refusal}
+    </Fragment>
   );
 
   return (
@@ -667,7 +696,6 @@ export function PreferencesDialog({
                   what it shipped with and Delete leaves it with none.
                   The tools' own keys are on the Tools page.
                 </p>
-                {refused && <p className="modal-note">{refused}</p>}
                 {/* At the top, and finding the commands as well as the
                     menus' rows: it stood halfway down the page, where
                     Edit › Keyboard shortcuts… gave it the focus out of
@@ -689,7 +717,7 @@ export function PreferencesDialog({
                   );
                   if (found.length === 0) return null;
                   return (
-                    <div className="prefs-tools prefs-chords" key={section} role="group">
+                    <div className="prefs-tools prefs-chords" key={section} role="group" aria-label={`${section} commands`}>
                       <span className="prefs-chord-group">{section}</span>
                       {found.map((c) => chordRow(`cmd:${c.id}`, c.label, chords.of[c.id]))}
                     </div>
@@ -726,65 +754,68 @@ export function PreferencesDialog({
                   puts a key back to what it shipped as.
                 </p>
                 {RAIL_ROWS.map((section, i) => (
-                  <div className="prefs-tools" key={i} role="group">
+                  <div className="prefs-tools" key={i} role="group" aria-label={RAIL_NAMES[i]}>
                     {section.map((t) => {
                       const hidden = prefs.hiddenTools.includes(t);
                       const fixed = t === ALWAYS_SHOWN;
                       return (
-                        <label
-                          className="row prefs-check prefs-tool"
-                          key={t}
-                          title={fixed ? "The one tool the rail cannot do without" : macWords(TOOL_ABOUT[t])}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={!hidden}
-                            disabled={fixed}
-                            onChange={(e) =>
-                              setPrefs({
-                                hiddenTools: e.target.checked
-                                  ? prefs.hiddenTools.filter((h) => h !== t)
-                                  : [...prefs.hiddenTools, t],
-                              })
-                            }
-                            aria-label={`${t} on the rail`}
-                          />
-                          <Icon name={TOOL_ICONS[t]} size={16} />
-                          <span>{t}</span>
-                          {KEYED_TOOLS.has(t) ? (
-                            <button
-                              type="button"
-                              className={
-                                listening === t ? "prefs-key listening" : "prefs-key"
+                        <Fragment key={t}>
+                          <label
+                            className="row prefs-check prefs-tool"
+                            title={fixed ? "The one tool the rail cannot do without" : macWords(TOOL_ABOUT[t])}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={!hidden}
+                              disabled={fixed}
+                              onChange={(e) =>
+                                setPrefs({
+                                  hiddenTools: e.target.checked
+                                    ? prefs.hiddenTools.filter((h) => h !== t)
+                                    : [...prefs.hiddenTools, t],
+                                })
                               }
-                              aria-label={`${t} key: ${listening === t ? "waiting for a key" : keys.hint[t] || "none"}`}
-                              title={
-                                listening === t
-                                  ? "Press the key for it; Escape leaves it as it is"
-                                  : `The key that picks ${t}: press to change it${
-                                      t in prefs.toolKeys ? " (rebound)" : ""
-                                    }`
-                              }
-                              onClick={(e) => {
-                                e.preventDefault();
-                                setListening(listening === t ? null : t);
-                              }}
-                            >
-                              {listening === t ? "press…" : keys.hint[t] || "none"}
-                            </button>
-                          ) : (
-                            <span className="hint" title="Its family's key, then Shift+ that key (once for each step along the family)">
-                              {keys.hint[t]
-                                ? (() => {
-                                    // As many shifts as it is along its family:
-                                    // the lasso is two from the marquee.
-                                    const at = KEY_FAMILIES.find((f) => f.includes(t))?.indexOf(t) ?? 1;
-                                    return `${keys.hint[t]}, then shift+${keys.hint[t]}${at > 1 ? ` ×${at}` : ""}`;
-                                  })()
-                                : "—"}
-                            </span>
-                          )}
-                        </label>
+                              aria-label={`${t} on the rail`}
+                            />
+                            <Icon name={TOOL_ICONS[t]} size={16} />
+                            <span>{t}</span>
+                            {KEYED_TOOLS.has(t) ? (
+                              <button
+                                type="button"
+                                className={
+                                  listening === t ? "prefs-key listening" : "prefs-key"
+                                }
+                                aria-label={`${t} key: ${listening === t ? "waiting for a key" : keys.hint[t] || "none"}`}
+                                title={
+                                  listening === t
+                                    ? "Press the key for it; Escape leaves it as it is"
+                                    : `The key that picks ${t}: press to change it${
+                                        t in prefs.toolKeys ? " (rebound)" : ""
+                                      }`
+                                }
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  setRefused(null);
+                                  setListening(listening === t ? null : t);
+                                }}
+                              >
+                                {listening === t ? "press…" : keys.hint[t] || "none"}
+                              </button>
+                            ) : (
+                              <span className="hint" title="Its family's key, then Shift+ that key (once for each step along the family)">
+                                {keys.hint[t]
+                                  ? (() => {
+                                      // As many shifts as it is along its family:
+                                      // the lasso is two from the marquee.
+                                      const at = KEY_FAMILIES.find((f) => f.includes(t))?.indexOf(t) ?? 1;
+                                      return `${keys.hint[t]}, then shift+${keys.hint[t]}${at > 1 ? ` ×${at}` : ""}`;
+                                    })()
+                                  : "—"}
+                              </span>
+                            )}
+                          </label>
+                          {listening === t && refusal}
+                        </Fragment>
                       );
                     })}
                   </div>

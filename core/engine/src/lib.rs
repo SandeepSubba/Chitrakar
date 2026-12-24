@@ -7926,8 +7926,15 @@ impl Session {
         // the frame's own pixels: counted without it, a frame of 4800
         // square with shadows in groups stopped the engine. Where the
         // margin is what does not fit, the frame is drawn to its edge.
-        let per = 16 * (1 + self.surfaces_deep_of(id).saturating_sub(1) as u64) + 4;
-        let needs = |past: u32| {
+        // And drawn to its edge, the copy each layer whose effects reach
+        // past that is drawn on, wider again (`draw_with_room`), as an
+        // export of part of the page counts it (`part_of_page`): a frame of
+        // forty-eight megapixels with a shadow over its edge stopped the
+        // engine.
+        let deep = 1 + self.surfaces_deep_of(id).saturating_sub(1) as u64;
+        let reaches = self.export_past(scale) > 0;
+        let needs = |past: u32, copies: bool| {
+            let per = 16 * (deep + if copies { 4 } else { 0 }) + 4;
             (pw as u64 + 2 * past as u64)
                 .saturating_mul(ph as u64 + 2 * past as u64)
                 .saturating_mul(per)
@@ -7950,13 +7957,19 @@ impl Session {
             bytes <= most && (held < 1_000_000_000 || chitrakar_render::can_have(bytes as usize))
         };
         let past = chitrakar_render::artboard_margin(&self.doc, id, scale);
-        let margin = fits(needs(past));
-        if !margin && !fits(needs(0)) {
+        use chitrakar_render::FrameRoom;
+        let room = if past > 0 && fits(needs(past, false)) {
+            FrameRoom::Past
+        } else if fits(needs(0, reaches)) {
+            FrameRoom::Copies
+        } else if fits(needs(0, false)) {
+            FrameRoom::Edge
+        } else {
             return Err(EngineError::BadCommand(format!(
                 "there is not enough memory to make a picture of {pw} × {ph}; make it smaller"
             )));
-        }
-        let Some(surface) = chitrakar_render::artboard_pixels_with(&self.doc, id, scale, margin)?
+        };
+        let Some(surface) = chitrakar_render::artboard_pixels_with(&self.doc, id, scale, room)?
         else {
             return Err(EngineError::BadCommand("that layer is not a frame".into()));
         };
@@ -16868,14 +16881,15 @@ impl Session {
             // group's emptiness beside it — shows the base through it,
             // where the page shows what is under the group.
             let doubles = if clipped {
-                base.as_ref().is_none_or(|(px, opacity, _)| {
-                    *opacity < 1.0
-                        || see_through(px)
-                        || rgba
-                            .chunks_exact(4)
-                            .zip(px.chunks_exact(4))
-                            .any(|(p, b)| b[3] == 255 && p[3] < 255)
-                })
+                run_unclipped
+                    || base.as_ref().is_none_or(|(px, opacity, _)| {
+                        *opacity < 1.0
+                            || see_through(px)
+                            || rgba
+                                .chunks_exact(4)
+                                .zip(px.chunks_exact(4))
+                                .any(|(p, b)| b[3] == 255 && p[3] < 255)
+                    })
             } else {
                 see_through(&rgba)
             };
@@ -16918,7 +16932,15 @@ impl Session {
                 // With its mask, which the file carries beside its pixels:
                 // without it, what was clipped above showed where the mask
                 // hid the base.
-                let shows = if own_mask {
+                //
+                // And a frame that comes as a picture of the page under it
+                // is that picture everywhere: what is clipped to it is held
+                // to what the frame itself draws, in its own pixels, or a
+                // bar clipped to a disc in it lay right across the page.
+                if lays_on_the_page {
+                    run_unclipped = true;
+                }
+                let shows = if own_mask || lays_on_the_page {
                     self.psd_alone(id, true)?
                 } else {
                     rgba.clone()
@@ -17070,6 +17092,11 @@ impl Session {
             ((x1.min(pw) - x0.max(0.0)).max(0.0)) as usize,
             ((y1.min(ph) - y0.max(0.0)).max(0.0)) as usize,
         );
+        // None of it: a card parked off the page's left edge, whose shadow
+        // ends short of the page, stopped the engine here.
+        if cw == 0 || ch == 0 {
+            return Ok(PsdOutLayer::trimmed(name, 0, 0, &[]));
+        }
         let mut rgba = Vec::with_capacity(cw * ch * 4);
         for y in top..top + ch {
             let from = y * w as usize + left;
@@ -35633,6 +35660,88 @@ mod tests {
             let fresh = chitrakar_render::render(s.document()).unwrap().to_srgb8();
             assert!(shown == fresh, "and as it goes and comes: {back}");
         }
+    }
+
+    /// A PSD of a page with a faded card parked off its left edge, whose
+    /// shadow ends short of the page, is a file; and what is clipped to a
+    /// frame whose layers blend with the page is held to what the frame
+    /// draws, and not to the picture of the page it comes as.
+    #[test]
+    fn a_psd_holds_what_is_off_the_page_and_clipped_to_a_frame() {
+        let ink = |r: f32, g: f32, b: f32| chitrakar_color::AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let card = add_rect(&mut s, "card", 80.0, 60.0);
+        s.apply(Command::SetOpacity {
+            id: card,
+            opacity: 0.8,
+        })
+        .unwrap();
+        s.apply(Command::SetEffects {
+            id: card,
+            effects: vec![chitrakar_doc::Effect::DropShadow {
+                dx: 0.0,
+                dy: 8.0,
+                blur: 20.0,
+                spread: 0.0,
+                color: ink(0.0, 0.0, 0.0),
+                opacity: 0.5,
+            }],
+        })
+        .unwrap();
+        for x in [-150.0, -200.0, -280.0, 450.0] {
+            s.apply(Command::SetTransform {
+                id: card,
+                transform: Transform::translation(x, 100.0),
+            })
+            .unwrap();
+            assert!(!s.export_psd().unwrap().0.is_empty(), "at {x}");
+        }
+
+        let mut s = Session::new(200, 150, ColorMode::Rgb);
+        add_rect(&mut s, "page", 200.0, 150.0);
+        let frame = s.add_artboard("F", 30.0, 30.0, 120.0, 80.0, None).unwrap();
+        let disc = add_rect(&mut s, "disc", 40.0, 40.0);
+        s.apply(Command::SetBlendMode {
+            id: disc,
+            blend: chitrakar_doc::BlendMode::Multiply,
+        })
+        .unwrap();
+        s.reparent(disc, frame, 0).unwrap();
+        s.apply(Command::SetTransform {
+            id: disc,
+            transform: Transform::translation(40.0, 20.0),
+        })
+        .unwrap();
+        let bar = add_rect(&mut s, "bar", 180.0, 20.0);
+        s.apply(Command::Batch(vec![
+            Command::SetTransform {
+                id: bar,
+                transform: Transform::translation(10.0, 60.0),
+            },
+            Command::SetClipped {
+                id: bar,
+                clipped: true,
+            },
+        ]))
+        .unwrap();
+        let mut kind = s.document().node(bar).unwrap().kind.clone();
+        if let NodeKind::Vector { fill, .. } = &mut kind {
+            *fill = Some(ink(0.1, 0.6, 0.2));
+        }
+        s.apply(Command::SetKind {
+            id: bar,
+            kind: Box::new(kind),
+        })
+        .unwrap();
+        let page = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        let mut back = Session::new(9, 9, ColorMode::Rgb);
+        back.place_psd(&s.export_psd().unwrap().0, "x").unwrap();
+        let shown = chitrakar_render::render(back.document())
+            .unwrap()
+            .to_srgb8();
+        assert_eq!(page.len(), shown.len());
+        let worst = page.iter().zip(&shown).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst < Some(4), "the page comes back as it is: {worst:?}");
     }
 
     /// A layer dragged into a group that came from another frame goes back

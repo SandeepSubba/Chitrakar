@@ -883,10 +883,13 @@ fn saturation_of(c: vec3f) -> f32 {
 // Stretch a colour's channels to a given saturation, keeping which
 // channel is which: the middle one lands where it sat between the two
 // others.
-fn set_sat(c: vec3f, s: f32) -> vec3f {
+fn set_sat(c: vec3f, most: f32) -> vec3f {
     let hi = max(c.r, max(c.g, c.b));
     let lo = min(c.r, min(c.g, c.b));
-    if hi <= lo {
+    // (What is left between a grey's channels is rounding: `SPREAD_NONE`
+    // and `SPREAD_WHOLE` in core/render.)
+    let s = most * clamp((hi - lo - 0.0005) / 0.0015, 0.0, 1.0);
+    if s <= 0.0 {
         return vec3f(0.0, 0.0, 0.0);
     }
     let mid = (c.r + c.g + c.b) - hi - lo;

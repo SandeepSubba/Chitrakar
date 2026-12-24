@@ -1400,7 +1400,7 @@ impl WasmSession {
     }
 
     /// The least and the most a wrapped text block could be wide and break
-    /// where it does; empty for a layer that is no wrapped text (see `text::wrap_room`).
+    /// where it does, and its widest line; empty for a layer that is no wrapped text (see `text::wrap_room`).
     pub fn wrap_room(&self, id: f64) -> Vec<f32> {
         match self
             .inner
@@ -1409,7 +1409,7 @@ impl WasmSession {
             .map(|n| &n.kind)
         {
             Ok(chitrakar_doc::NodeKind::Text(spec)) => chitrakar_render::text::wrap_room(spec)
-                .map_or_else(Vec::new, |(least, most)| vec![least, most]),
+                .map_or_else(Vec::new, |(least, most, widest)| vec![least, most, widest]),
             _ => Vec::new(),
         }
     }

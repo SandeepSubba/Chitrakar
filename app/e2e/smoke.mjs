@@ -25227,6 +25227,20 @@ assert(
     (await p.locator(".panel ul li .layer-name").allTextContents()).join() === "Rect 1",
     "nor is it lost under two of them",
   );
+  // Nor under one, where a damaged document is opened then and refused.
+  await p.locator('input[accept^=".chitra,"]').setInputFiles({ name: "two.pdf", mimeType: "application/pdf", buffer: Buffer.from(pdf) });
+  await p.waitForSelector('[role=dialog]', { timeout: 15000 });
+  await p.waitForTimeout(1200);
+  await p.locator('input[accept^=".chitra,"]').setInputFiles({ name: "bad.chitra", mimeType: "application/zip", buffer: Buffer.from("PK\u0003\u0004 not a document") });
+  await p.waitForTimeout(800);
+  for (let i = 0; i < 3 && (await p.locator("[role=dialog]").count()); i++) {
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(500);
+  }
+  assert(
+    (await p.locator(".panel ul li .layer-name").allTextContents()).join() === "Rect 1",
+    "nor where a damaged document is refused while it stands",
+  );
   await ctx.close();
 }
 
@@ -25290,7 +25304,8 @@ assert(
   await y.close();
   await t.goto("http://localhost:8123/");
   await t.waitForSelector(".recover");
-  await draw(t, "r");
+  // (The bar can be up before the engine is, and nothing is drawn then.)
+  for (let i = 0; i < 20 && (await names(t)) === ""; i++) await draw(t, "r");
   await t.waitForTimeout(150);
   await t.reload();
   await t.waitForSelector(".recover");
@@ -26549,6 +26564,10 @@ assert(
   await p.keyboard.press("ArrowRight");
   await p.waitForTimeout(250);
   assert((await steps()) === n, "nor by an arrow after a band over it");
+  // With nothing picked the arrow moves the view instead.
+  const moved = await p.locator("#engine-page").boundingBox();
+  assert(Math.abs(moved.x - r.x + 40) <= 1, `which moves the view (${r.x} -> ${moved.x})`);
+  r = moved;
   await p.locator(".panel ul li .visibility").last().click({ modifiers: ["Alt"] });
   await p.waitForTimeout(200);
   await p.mouse.click(r.x + 400, r.y + 290);
@@ -28475,6 +28494,139 @@ assert(
     `a press lands with a word still composing in a box scrolled away (${Math.round(hid.y)}, ${await bold.getAttribute("aria-pressed")}, ${await box.inputValue()})`,
   );
   await phone.close();
+}
+
+// 9fb. The hundred-and-thirty-eighth audit, by keyboard. A key held presses
+// a button once; a chord is the key that prints it on any layout; why a key
+// is not taken is said beside its row; Escape leaves a number's box; the
+// arrows move the view with nothing picked; and F2 names what is picked.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept(d.type() === "prompt" ? d.defaultValue() : undefined));
+  let saves = 0;
+  p.on("download", () => saves++);
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const page0 = () => p.locator("#engine-page").boundingBox();
+  const g = await page0();
+  for (const x of [40, 160]) {
+    await p.keyboard.press("r");
+    await p.mouse.move(g.x + x, g.y + 40);
+    await p.mouse.down();
+    await p.mouse.move(g.x + x + 80, g.y + 110, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(120);
+  }
+  const cdp = await ctx.newCDPSession(p);
+  const hold = async (key, code, vk, times) => {
+    const text = key === "Enter" ? "\r" : undefined;
+    for (let i = 0; i < times; i++) {
+      await cdp.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", key, code, text, windowsVirtualKeyCode: vk, autoRepeat: i > 0 });
+      await p.waitForTimeout(i ? 30 : 200);
+    }
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+  };
+  await p.locator('button[aria-label="Save"], button[title^="Save"]').first().focus();
+  await hold("Enter", "Enter", 13, 8);
+  await p.waitForTimeout(1500);
+  assert(saves === 1, `Enter held on Save saves once (${saves} files)`);
+  // Dvorak prints S where a US keyboard has its semicolon.
+  await p.evaluate(() => {
+    document.activeElement?.blur();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "Semicolon", ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+  await p.waitForTimeout(1500);
+  assert(saves === 2, `Ctrl+S is the key that prints S (${saves} files)`);
+
+  const x = p.locator('input[aria-label="X position"]');
+  const xWas = await x.inputValue();
+  await x.focus();
+  await p.keyboard.type("77");
+  await p.keyboard.press("Escape");
+  assert((await x.inputValue()) === xWas, "Escape puts back what the box said");
+  await p.keyboard.press("Escape");
+  assert(await p.evaluate(() => !(document.activeElement instanceof HTMLInputElement)), "and pressed again leaves the box");
+
+  // A fill unticked, its layer let go of and picked again, comes back.
+  const fill = p.locator('input[aria-label="Fill color"]');
+  const inkWas = await fill.inputValue();
+  await fill.evaluate((el) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, "#c04010");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+  });
+  await p.waitForTimeout(150);
+  await p.uncheck('input[aria-label="Fill enabled"]');
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(100);
+  await p.locator(".layer-list li", { hasText: "Rect 2" }).first().click();
+  await p.waitForTimeout(150);
+  await p.check('input[aria-label="Fill enabled"]');
+  await p.waitForTimeout(150);
+  assert((await fill.inputValue()) === "#c04010" && inkWas !== "#c04010", `a fill put away is kept while its layer is let go of (${await fill.inputValue()})`);
+  await p.evaluate(() => document.activeElement?.blur());
+
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(200);
+  await p.locator(".layer-list li", { hasText: "Rect" }).first().focus();
+  await p.keyboard.press("F2");
+  await p.waitForTimeout(150);
+  assert((await p.locator(".layer-list li input[type=text], .layer-list li input:not([type])").first().inputValue()).startsWith("Group"), "F2 names the group just made");
+  await p.keyboard.press("Escape");
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.keyboard.press("Control+d");
+  for (let i = 0; i < 4 && (await p.locator(".layer-list li.selected").count()); i++) await p.keyboard.press("Escape");
+  const before = await page0();
+  await p.keyboard.press("ArrowRight");
+  await p.keyboard.press("Shift+ArrowDown");
+  await p.waitForTimeout(150);
+  const after = await page0();
+  assert(Math.abs(before.x - after.x - 40) < 1 && Math.abs(before.y - after.y - 200) < 1, `with nothing picked the arrows move the view (${before.x - after.x}, ${before.y - after.y})`);
+
+  // A wrapped line of leaned text is typed over its own letters.
+  await p.keyboard.press("t");
+  const tb = await page0();
+  await p.mouse.click(tb.x + 300, tb.y + 300);
+  await p.waitForTimeout(300);
+  await p.keyboard.type("Open daily");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  const wrap = p.locator('.panel input[aria-label="Wrap width"]');
+  await wrap.fill("400");
+  await wrap.press("Enter");
+  await wrap.blur();
+  await p.locator('button[aria-label="Centre text"], button[aria-label="Center text"]').first().click();
+  await p.locator('button[aria-label="Italic"]').first().click();
+  await p.waitForTimeout(200);
+  await p.keyboard.press("v");
+  const word = await page0();
+  await p.mouse.dblclick(word.x + 300 + 200, word.y + 300 + 5);
+  await p.waitForTimeout(300);
+  const typing = p.locator(".inline-text");
+  assert(
+    (await typing.count()) === 1 && !(await typing.getAttribute("class")).includes("as-typed"),
+    `centred italic is typed over its own letters (${(await typing.count()) && (await typing.getAttribute("class"))})`,
+  );
+  await p.keyboard.press("Escape");
+
+  await p.keyboard.press("Control+,");
+  await p.waitForSelector('[role=dialog][aria-label="Preferences"]');
+  await p.locator('[role=dialog] button', { hasText: /^Keys$/ }).first().click();
+  await p.waitForTimeout(150);
+  const row = p.locator('button[aria-label^="About Chitrakar"]');
+  await row.scrollIntoViewIfNeeded();
+  await row.click();
+  await p.keyboard.press("k");
+  const why = p.locator('[role=dialog] [role=status]', { hasText: "belongs to the tools" });
+  const [at, by] = [await why.boundingBox(), await row.boundingBox()];
+  assert(at && Math.abs(at.y - by.y) < 60, `why a key is not taken is said beside its row (${at?.y} by ${by.y})`);
+  await p.keyboard.press("Tab");
+  assert((await p.locator('[role=dialog] .prefs-key.listening').count()) === 0, "and Tab goes on");
+  await ctx.close();
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

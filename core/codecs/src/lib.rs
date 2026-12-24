@@ -182,6 +182,65 @@ fn png_mended(bytes: &[u8]) -> Option<Vec<u8>> {
     changed.then_some(out)
 }
 
+/// A chunk of a PNG: its kind and what it holds.
+type PngChunk<'a> = (&'a [u8], &'a [u8]);
+
+/// The chunks of a PNG, each its kind and what it holds, as far as they
+/// are whole; and whether that is the end of the file.
+fn png_chunks(bytes: &[u8]) -> (Vec<PngChunk<'_>>, bool) {
+    let mut out = Vec::new();
+    let mut at = 8usize;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return (out, false);
+    }
+    while let Some(head) = bytes.get(at..at + 8) {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let Some(data) = bytes.get(at + 8..(at + 8).saturating_add(len)) else {
+            break;
+        };
+        if bytes.len() < at + 12 + len {
+            break;
+        }
+        out.push((&head[4..8], data));
+        at += 12 + len;
+    }
+    (out, at == bytes.len())
+}
+
+/// A PNG that wants only its closing chunk, given one: cut off after its
+/// last pixels it was refused, where browsers show the whole of it.
+fn png_closed(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (chunks, whole) = png_chunks(bytes);
+    let pixels = chunks.iter().any(|(kind, _)| *kind == b"IDAT");
+    if !(whole && pixels && chunks.last().is_some_and(|(kind, _)| *kind != b"IEND")) {
+        return None;
+    }
+    let mut out = bytes.to_vec();
+    out.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
+    Some(out)
+}
+
+/// The power a PNG says its values were made by, where it says nothing
+/// surer of its colour (a profile, or that it is sRGB) and it is not what
+/// sRGB is near enough. Passed over, a picture saved in linear light came
+/// in far too dark.
+fn png_gamma(bytes: &[u8]) -> Option<f32> {
+    let (chunks, _) = png_chunks(bytes);
+    let mut gamma = None;
+    for (kind, data) in chunks {
+        match kind {
+            b"iCCP" | b"sRGB" | b"cICP" => return None,
+            b"gAMA" if data.len() == 4 => {
+                gamma = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+            }
+            b"IDAT" => break,
+            _ => {}
+        }
+    }
+    let gamma = gamma? as f32 / 100_000.0;
+    ((0.1..=5.0).contains(&gamma) && (gamma - 0.45455).abs() > 0.02).then_some(gamma)
+}
+
 /// Decode PNG or JPEG bytes (format sniffed from content). An embedded ICC
 /// profile is honored: pixels are normalized to sRGB at this edge, so the
 /// engine holds exactly one internal encoding.
@@ -212,6 +271,14 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         Some(b) => {
             unbombed = b;
             &unbombed[..]
+        }
+        None => bytes,
+    };
+    let closed;
+    let bytes = match png_closed(bytes) {
+        Some(b) => {
+            closed = b;
+            &closed[..]
         }
         None => bytes,
     };
@@ -253,6 +320,25 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             (width, height, img.into_raw())
         }
     };
+    if let Some(gamma) = png_gamma(bytes).filter(|_| icc.is_none()) {
+        let table: Vec<u8> = (0..=255u32)
+            .map(|v| {
+                let light = (v as f32 / 255.0).powf(1.0 / gamma);
+                LinearRgba {
+                    r: light,
+                    g: light,
+                    b: light,
+                    a: 1.0,
+                }
+                .to_srgb8()[0]
+            })
+            .collect();
+        for p in rgba8.chunks_exact_mut(4) {
+            for v in &mut p[..3] {
+                *v = table[*v as usize];
+            }
+        }
+    }
     if let Some(icc) = icc {
         // A CMYK JPEG with the press profile it was separated for is read
         // again for its inks and taken through that profile: the decoder
@@ -883,6 +969,41 @@ mod tests {
         assert!(png_mended(&bombed).is_some_and(|m| m.len() < 200));
         let img = decode(&bombed).unwrap();
         assert_eq!(&img.rgba8, &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    /// A PNG that says its values are light is shown as the light it is,
+    /// unless it also says it is sRGB; and one without its last chunk is
+    /// read all the same.
+    #[test]
+    fn a_png_s_gamma_is_read_and_its_end_supplied() {
+        use super::*;
+        let ihdr = || {
+            let mut d = Vec::new();
+            d.extend_from_slice(&1u32.to_be_bytes());
+            d.extend_from_slice(&1u32.to_be_bytes());
+            d.extend_from_slice(&[8, 2, 0, 0, 0]);
+            d
+        };
+        let read = |gamma: u32, srgb: bool, end: bool| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr())];
+            chunks.push((b"gAMA", gamma.to_be_bytes().to_vec()));
+            if srgb {
+                chunks.push((b"sRGB", vec![0]));
+            }
+            chunks.push((b"IDAT", zlib(&[0, 1, 55, 255])));
+            if end {
+                chunks.push((b"IEND", Vec::new()));
+            }
+            decode(&png_of(&chunks)).unwrap().rgba8
+        };
+        assert_eq!(read(45455, false, true), [1, 55, 255, 255]);
+        let linear = read(100_000, false, true);
+        assert!(
+            linear[0].abs_diff(13) <= 1 && linear[1].abs_diff(128) <= 1,
+            "{linear:?}"
+        );
+        assert_eq!(read(100_000, true, true), [1, 55, 255, 255]);
+        assert_eq!(read(45455, false, false), [1, 55, 255, 255]);
     }
 
     /// Laid on white the way the page shows it: half a red is the pink a

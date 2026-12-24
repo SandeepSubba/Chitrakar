@@ -151,6 +151,15 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             dec.find_tag_unsigned_vec::<u16>(Tag::ColorMap)
                 .ok()
                 .flatten()
+                // Of sixteen bits, though some old writers put eight in
+                // them: read as they stand, such a picture was black.
+                .map(|map: Vec<u16>| {
+                    if map.iter().all(|v| *v < 256) {
+                        map.into_iter().map(|v| v * 257).collect()
+                    } else {
+                        map
+                    }
+                })
                 .ok_or_else(|| bad("a palette picture with no palette"))?,
         )
     } else {

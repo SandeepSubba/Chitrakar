@@ -2739,11 +2739,15 @@ fn region_at(
     else {
         return Ok(());
     };
+    // (Less a hair: 3000 rows at 0.27 are 810.00006 of them to a float, and
+    // the row more, with nothing on it, was read by every filter: a blurred
+    // photograph's last rows came out see-through.)
+    let hair = |v: f32| 1e-3 + v.abs() * 2e-7;
     let page = ClipRect {
-        x0: x0.floor().max(0.0) as u32,
-        y0: y0.floor().max(0.0) as u32,
-        x1: (x1.ceil().max(0.0) as u32).min(surface.width),
-        y1: (y1.ceil().max(0.0) as u32).min(surface.height),
+        x0: (x0 + hair(x0)).floor().max(0.0) as u32,
+        y0: (y0 + hair(y0)).floor().max(0.0) as u32,
+        x1: ((x1 - hair(x1)).ceil().max(0.0) as u32).min(surface.width),
+        y1: ((y1 - hair(y1)).ceil().max(0.0) as u32).min(surface.height),
     };
     let inside = clip.intersect(page);
     if inside.is_empty() {
@@ -8032,13 +8036,24 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
         std::mem::swap(&mut lo, &mut mid);
     }
     let mut out = [0.0f32; 3];
-    if c[hi] > c[lo] {
-        out[mid] = (c[mid] - c[lo]) * s / (c[hi] - c[lo]);
+    let spread = c[hi] - c[lo];
+    // A grey has no channel to stretch, and what is left between those of
+    // one made grey is rounding: stretched to the whole of the saturation,
+    // a black and white photograph under a Saturation blend was strewn with
+    // red, green and blue. Eased in under what eight bits can say.
+    let s = s * ((spread - SPREAD_NONE) / (SPREAD_WHOLE - SPREAD_NONE)).clamp(0.0, 1.0);
+    if s > 0.0 {
+        out[mid] = (c[mid] - c[lo]) * s / spread;
         out[hi] = s;
     }
     out[lo] = 0.0;
     out
 }
+
+/// The spread between a colour's channels taken for none, and the least
+/// taken for all it is (`set_sat`, and its twin in the shader).
+const SPREAD_NONE: f32 = 0.0005;
+const SPREAD_WHOLE: f32 = 0.002;
 
 /// Where a device pixel sits in a surface holding only the window that
 /// starts at `origin`. The caller has already established that the
@@ -16302,7 +16317,7 @@ pub fn artboard_pixels(
     id: NodeId,
     scale: f32,
 ) -> Result<Option<Surface>, DocError> {
-    artboard_pixels_with(doc, id, scale, true)
+    artboard_pixels_with(doc, id, scale, FrameRoom::Past)
 }
 
 /// The room a frame's export is drawn with past each side, in pixels
@@ -16349,14 +16364,26 @@ pub fn artboard_margin(doc: &Document, id: NodeId, scale: f32) -> u32 {
     }
 }
 
-/// [`artboard_pixels`], drawn to the frame's edge and no further when
-/// `margin` is false: what an export falls back to when the margin
-/// would not fit in memory but the frame alone does.
+/// How much room a frame's export is drawn with (`artboard_pixels_with`),
+/// each taking less memory than the one before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRoom {
+    /// Past each side as far as anything in it reads (`artboard_margin`).
+    Past,
+    /// To the frame's edge, each layer whose effects reach past that drawn
+    /// on a wider copy of its own (`draw_with_room`).
+    Copies,
+    /// To its edge and no further: a shadow from past it falls short.
+    Edge,
+}
+
+/// [`artboard_pixels`] with less room, which is what an export falls back
+/// to when the margin would not fit in memory but the frame alone does.
 pub fn artboard_pixels_with(
     doc: &Document,
     id: NodeId,
     scale: f32,
-    margin: bool,
+    room: FrameRoom,
 ) -> Result<Option<Surface>, DocError> {
     let node = doc.node(id)?;
     let Some((width, height)) = frame_size(doc, id) else {
@@ -16382,7 +16409,7 @@ pub fn artboard_pixels_with(
     // back: drawn to the frame's edge and no further, a feathered mask
     // meeting the edge was softened as if it carried on past it, full
     // to the last row where the canvas fades.
-    let past = if margin {
+    let past = if room == FrameRoom::Past {
         artboard_margin(doc, id, scale)
     } else {
         0
@@ -16413,7 +16440,14 @@ pub fn artboard_pixels_with(
     // `render_layer` composes the node's own transform onto what it is
     // given, so undo that transform first: what is left is the frame in
     // its own space, blown up to the surface.
-    render_layer(doc, id, &mut surface, clip, fit.compose(back), false)?;
+    // (Given its room here, it is not given it again for every layer that
+    // runs past it: each took a copy of the whole surface, wider still.)
+    let mut draw = || render_layer(doc, id, &mut surface, clip, fit.compose(back), false);
+    if past > 0 || room == FrameRoom::Edge {
+        with_its_own_room(&mut draw)?;
+    } else {
+        draw()?;
+    }
     if past > 0 {
         // Each row moves only towards the start, so the surface is its
         // own cut.
@@ -44896,6 +44930,66 @@ mod tests {
             for x in 0..100 {
                 let (p, q) = (page.get(x, y).a, wide.get(x, y).a);
                 assert!((p - q).abs() < 0.01, "{x},{y}: {p} against {q}");
+            }
+        }
+    }
+
+    /// A photograph made grey stays grey under a Saturation or Hue blend:
+    /// what is left between its channels is rounding, and was stretched to
+    /// the whole of the other's saturation.
+    #[test]
+    fn a_grey_takes_no_colour_from_rounding() {
+        for noise in [0.0f32, 1e-7, 1e-6, 1e-5, 2e-4] {
+            for way in 0..3 {
+                let mut c = [0.4f32; 3];
+                c[way] += noise;
+                assert_eq!(set_sat(c, 0.8), [0.0; 3], "{noise} on {way}");
+            }
+        }
+        // One level of eight bits is a colour, stretched as it ever was.
+        let out = set_sat([0.4, 0.4 + 1.0 / 255.0, 0.4], 0.8);
+        assert!((out[1] - 0.8).abs() < 1e-4 && out[0] == 0.0, "{out:?}");
+    }
+
+    /// A photograph under a blur, seen or exported at a scale that takes its
+    /// height to a hair past a whole pixel, is solid to its last row: the
+    /// row more, with nothing on it, was blurred in.
+    #[test]
+    fn a_blurred_page_is_whole_to_its_edge_at_any_scale() {
+        for (w, h, scale) in [
+            (4000u32, 3000u32, 0.27f32),
+            (400, 300, 0.6),
+            (200, 200, 0.3),
+            (4032, 3024, 2048.0 / 4032.0),
+        ] {
+            let (doc, _) = stacked(
+                w,
+                h,
+                vec![
+                    (
+                        None,
+                        block(w as f32, h as f32, [0.1, 0.2, 0.5], Transform::default()),
+                    ),
+                    (
+                        None,
+                        Node::filter("blur", Filter::GaussianBlur { sigma: 4.0 / scale }),
+                    ),
+                ],
+            );
+            // On a surface with room past the page, as an export's is.
+            let (pw, ph) = ((w as f32 * scale).round(), (h as f32 * scale).round());
+            let mut page = Surface::new(pw as u32 + 8, ph as u32 + 8);
+            let clip = page.full_clip();
+            let view = Transform {
+                a: scale,
+                d: scale,
+                ..Default::default()
+            };
+            render_region_at(&doc, &mut page, clip, view).unwrap();
+            let (pw, ph) = (pw as u32, ph as u32);
+            for (x, y) in [(pw - 1, ph / 2), (pw / 2, ph - 1)] {
+                let a = page.get(x, y).a;
+                assert!(a > 0.999, "{w}×{h} at {scale}: {a} at {x},{y}");
             }
         }
     }

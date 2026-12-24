@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-eighth: a PSD that stopped the engine, chords by
+     the key that prints them on any layout, a held Enter pressed once, text
+     justified to its own width, greys that stay grey under a Saturation
+     blend, and frames exported in a quarter of the memory.
      The hundred-and-thirty-seventh: a third tab's draft kept, a filter in a
      slanted frame leaving its edges as they were, no seam between a shape and
      a border outside it, an outline on a layer clipped to a faded one, a
@@ -13658,6 +13662,47 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-eighth audit (December 2026).** Its check of
+  round 137: a damaged document opened while a PDF's or a raw's window
+  stands is refused with the work under the window kept (`nothingComesBack`),
+  where it had been let go of for the room; a page seen or exported at a scale
+  that takes it a hair past a whole pixel is solid to its last row under a
+  filter (`region_at`); an SVG's outline and inner shadow on a layer clipped
+  to a faded one are read as the page reads them; a tab told that every place
+  for a draft is taken keeps its work once its own is handed back; a fill put
+  away comes back though its layer was let go of between; and a shape lit or
+  hardened by a filter that is not read comes in as it is. Limits: in an SVG a
+  shadow's spread and a bevel on such a layer go by its own opacity; a slanted
+  frame with filters takes twice as long as an upright one.
+  Its editing pass, text and gradients: a word too long for a justified block
+  runs past it alone, the rest spread to the width given (`Layout::wrap`),
+  where the box typed in had them; a tab at a line's end hangs, as a space
+  does; a line of leaned, centred text is typed over its own letters
+  (`wrap_room`, which says the widest line too); and a tab beside Hebrew or
+  Arabic keeps the order of an SVG's words (`tabs_apart`). Limits: centred and
+  right-set text with no wrap grows from its left edge as it is typed; tracked
+  Arabic is pulled apart, where Chromium keeps its joins; a raised letter at
+  full size loses its kerning.
+  Its files pass, PSD and pictures: a faded card with a shadow parked off the
+  page's left edge no longer stops the engine as a PSD is written
+  (`psd_effect`); a layer clipped to a frame whose layers blend with the page
+  is held to what the frame draws; what is left between a grey's channels is
+  rounding, and no Saturation or Hue blend stretches it to a colour
+  (`SPREAD_NONE`, in the shader too); a frame's export is given its room once
+  and not again for every layer in it (`FrameRoom`), which stopped the engine
+  at forty-eight megapixels and takes a quarter of the memory; a PNG's gamma
+  is read, one without its last chunk opens, and a palette TIFF whose map was
+  written in eight bits is not black. Limits: a live copy's shadow is part of
+  its pixels in a PSD, blended with it.
+  Its interface pass, by keyboard: a chord is the key that prints it, on
+  Dvorak, Colemak, Bépo, Turkish and French keyboards as on any
+  (`chordFromEvent`); Enter and Escape held press once (`heldKeys.ts`), where
+  Save wrote twelve files, and only undo, zooming and the stack's order go on
+  held; why a key is not taken is said beside its row and spoken; Greek and
+  Cyrillic keys are taken for tools; Escape leaves a number's box; the arrows
+  move the view with nothing picked; F2 names what is picked; and Preferences
+  fits a window 640 wide. Limits: a layout's shifted signs are read by their
+  place.
   **A hundred-and-thirty-seventh audit (December 2026).** Its check of
   round 136: a tab that finds its own draft in another slot takes that slot
   and lets go of its own (`takeSlot`), and asks the others for it without

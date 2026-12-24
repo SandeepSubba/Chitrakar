@@ -1601,7 +1601,7 @@ fn write_node(
                                 out,
                                 "<tspan{at}{gap}{}>{open}{}{close}</tspan>",
                                 run_attrs(doc, spec, *run),
-                                escape_xml(piece)
+                                escape_xml(&tabs_apart(piece, set))
                             );
                         }
                         if set.rtl {
@@ -1700,6 +1700,11 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
     {
         return None;
     }
+    // The most that what it is clipped to lets through of it.
+    let held = chitrakar_render::clip_base(doc, id)
+        .ok()
+        .flatten()
+        .map_or(1.0, |base| chitrakar_render::held_at_most(doc, base));
     let reach = chitrakar_doc::Effect::reach_of(&node.effects);
     // A frame's silhouette is the box it is cut to, which on an upright
     // frame is its box rounded to whole pixels of the page (`frame_cut`,
@@ -1853,7 +1858,9 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 // Inside is where the layer is at least half as covered
                 // as its opacity lets it be — a step there, steep enough
                 // to be one at eight bits.
-                let fullest = chitrakar_render::fullest_cover(doc, id);
+                // (Clipped to a faded layer, that is part of it, and is
+                // said with it: no fade of the layer's own.)
+                let fullest = chitrakar_render::fullest_cover(doc, id) * held;
                 let edge = chitrakar_render::outline_edge(node.opacity, fullest);
                 // How steep says how much of the edge is what the layer
                 // holds, not its opacity: read back, the two were taken
@@ -1907,11 +1914,17 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 }
                 // The hole round it where it is whole, its opacity being in
                 // its cover.
-                let _ = if node.opacity < 1.0 {
+                // (And of that, how much is what it is clipped to lets
+                // through, in a ten thousandth on the end, for reading
+                // back: it is no fade of the layer's own.)
+                let whole = node.opacity * held;
+                let _ = if whole < 1.0 {
+                    let past = if held < 1.0 { held * 1e-4 } else { 0.0 };
                     write!(
                         body,
-                        r#"<feComponentTransfer in="SourceAlpha" result="{name}h"><feFuncA type="linear" slope="{}" intercept="1"/></feComponentTransfer>"#,
-                        -1.0 / node.opacity.max(1e-3)
+                        r#"<feComponentTransfer in="SourceAlpha" result="{name}h"><feFuncA type="linear" slope="{}" intercept="{}"/></feComponentTransfer>"#,
+                        -1.0 / whole.max(1e-3),
+                        1.0 + past
                     )
                 } else {
                     write!(
@@ -2902,7 +2915,11 @@ fn run_look(doc: &Document, spec: &chitrakar_doc::TextSpec, run: Option<usize>) 
         let _ = write!(
             out,
             r#" font-family="{}, sans-serif""#,
-            escape_xml(&css_family(font))
+            escape_xml(&css_family(if font.is_empty() {
+                "DejaVu Sans"
+            } else {
+                font.as_str()
+            }))
         );
     }
     // A size of its own, said as the em its face is scaled to, which is
@@ -3021,6 +3038,23 @@ fn layer_id(layer: NodeId, name: &str) -> String {
 /// what it copies as plain text — made the whole file one no reader
 /// would open. It and a form feed stand as the line break they are; the
 /// rest go.
+/// A piece of a line with its tabs kept from reordering what is beside
+/// them. The page orders a line afresh at each, as a tab says; to a reader
+/// of an SVG a tab is a space, and "Room שלום⇥50 euro" had its number and
+/// its Hebrew change places. A mark either side, of the way the paragraph
+/// reads, ends each stretch there. Only in a line with letters read right
+/// to left: nothing else is reordered.
+fn tabs_apart<'a>(
+    piece: &'a str,
+    set: &chitrakar_render::text::SetLine,
+) -> std::borrow::Cow<'a, str> {
+    if !piece.contains('\t') || !set.text.chars().any(chitrakar_render::text::reads_leftward) {
+        return piece.into();
+    }
+    let mark = if set.rtl { "\u{200F}" } else { "\u{200E}" };
+    piece.replace('\t', &format!("{mark}\t{mark}")).into()
+}
+
 /// A family's name as CSS reads one in a list: as it is when it is
 /// words, and quoted when it holds anything a bare name may not — "Tom
 /// & Jerry" unquoted is no name, and the text fell back to sans-serif.
@@ -6975,6 +7009,114 @@ mod tests {
         let svg = export_svg(&doc).unwrap();
         roxmltree::Document::parse(&svg).unwrap_or_else(|e| panic!("{e}\n{svg}"));
         assert!(svg.contains("Tom &amp;"), "{svg}");
+    }
+
+    /// An outline and an inner shadow on a layer clipped to a faded one are
+    /// read from as much of it as that lets through, as the page reads them:
+    /// taken by the layer's own opacity, there was no outline at all.
+    #[test]
+    fn effects_on_a_layer_held_to_a_faded_one_go_out_as_the_page_has_them() {
+        let ink = |r: f32| chitrakar_color::AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let rect = |w: f32, h: f32| VectorShape::Rect {
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+        for effect in [
+            chitrakar_doc::Effect::Outline {
+                width: 6.0,
+                color: ink(0.0),
+                opacity: 1.0,
+            },
+            chitrakar_doc::Effect::InnerShadow {
+                dx: 4.0,
+                dy: 4.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: ink(0.0),
+                opacity: 1.0,
+            },
+        ] {
+            let mut doc = Document::new(140, 110, ColorMode::Rgb);
+            let root = doc.root();
+            for (i, (shape, opacity)) in [(rect(140.0, 110.0), 0.4), (rect(40.0, 40.0), 1.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut n = Node::vector("n", shape);
+                if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                    *fill = Some(ink(1.0));
+                }
+                n.opacity = opacity;
+                if i == 1 {
+                    n.clipped = true;
+                    n.transform = Transform::translation(40.0, 30.0);
+                    n.effects = vec![effect.clone()];
+                }
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index: i,
+                    node: Box::new(n),
+                })
+                .unwrap();
+            }
+            let page = chitrakar_render::render(&doc).unwrap();
+            let read = resvg_pixels(&doc);
+            // By what each covers. (Not where the outline lies under the
+            // see-through card, which the page cuts to the base apart.)
+            for (x, y) in [(37usize, 50usize), (41, 50), (60, 50), (20, 50)] {
+                if x > 39 && matches!(effect, chitrakar_doc::Effect::Outline { .. }) {
+                    continue;
+                }
+                let a = page.get(x as u32, y as u32).a;
+                let b = read[(y * 140 + x) * 4 + 3] as f32 / 255.0;
+                // (A shade laid over what is see-through adds to its cover in
+                // a filter, which it does not on the page.)
+                let near = if x == 41 { 0.11 } else { 0.06 };
+                assert!(
+                    (a - b).abs() < near,
+                    "{effect:?} at {x},{y}: {a} against {b}"
+                );
+            }
+            if matches!(effect, chitrakar_doc::Effect::Outline { .. }) {
+                let a = read[(50 * 140 + 37) * 4 + 3] as f32 / 255.0;
+                assert!(a > 0.55, "outlined over its base: {a}");
+            }
+        }
+    }
+
+    /// A tab ends the stretch before it, as on the page: said by a mark
+    /// either side where a line has letters read right to left, and by
+    /// nothing where it has none.
+    #[test]
+    fn a_tab_beside_hebrew_keeps_the_order() {
+        let ink = chitrakar_color::AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let out = |text: &str| {
+            let mut doc = Document::new(400, 100, ColorMode::Rgb);
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::text(
+                    "t",
+                    chitrakar_doc::TextSpec::new(text, 32.0, ink.clone()),
+                )),
+            })
+            .unwrap();
+            export_svg(&doc).unwrap()
+        };
+        assert!(out("Room שלום\t50 euro").contains("שלום\u{200E}\t\u{200E}50"));
+        assert!(out("Room\t50 euro").contains("Room\t50"));
     }
 
     /// A line whose paragraph starts in Hebrew is ordered right to left
