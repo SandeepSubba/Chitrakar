@@ -927,33 +927,6 @@ fn agrees_clear(a: &[Ring], b: &[Ring], result: &[Ring], op: BoolOp, clear: f32)
     if !(x0 < x1 && y0 < y1) {
         return true;
     }
-    // Inside (even-odd), and whether within `clear` of an edge.
-    let read = |p: [f32; 2], rings: &[Ring]| -> (bool, bool) {
-        let (mut odd, mut near) = (false, false);
-        for ring in rings {
-            let n = ring.len();
-            for i in 0..n {
-                let (s, e) = (ring[i], ring[(i + 1) % n]);
-                if (s[1] > p[1]) != (e[1] > p[1])
-                    && p[0] < s[0] + (p[1] - s[1]) / (e[1] - s[1]) * (e[0] - s[0])
-                {
-                    odd = !odd;
-                }
-                if !near {
-                    let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
-                    let len2 = dx * dx + dy * dy;
-                    let t = if len2 > 0.0 {
-                        (((p[0] - s[0]) * dx + (p[1] - s[1]) * dy) / len2).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let (cx, cy) = (s[0] + t * dx - p[0], s[1] + t * dy - p[1]);
-                    near = cx * cx + cy * cy <= clear * clear;
-                }
-            }
-        }
-        (odd, near)
-    };
     // A grid across them all, and one across each ring's own box: a
     // trace gone wrong round a small ellipse on a large page — the box of
     // an inside-out region being the page — fell between the points of
@@ -986,45 +959,93 @@ fn agrees_clear(a: &[Ring], b: &[Ring], result: &[Ring], op: BoolOp, clear: f32)
             spent += RING * RING;
         }
     }
-    for (k, [bx0, by0, bx1, by1]) in boxes.into_iter().enumerate() {
+    boxes.into_iter().enumerate().all(|(k, box_)| {
         let n = if k == 0 { SAMPLES } else { RING };
-        for j in 0..n {
-            for i in 0..n {
-                let p = [
-                    bx0 + (i as f32 + 0.5) / n as f32 * (bx1 - bx0),
-                    by0 + (j as f32 + 0.5) / n as f32 * (by1 - by0),
-                ];
-                if !agrees_at(p, a, b, result, op, &read) {
-                    return false;
+        let [in_a, in_b, in_r] = [a, b, result].map(|rings| Looked::at(rings, box_, n, clear));
+        (0..n * n).all(|at| {
+            // Too near an edge to say.
+            if in_a.near[at] || in_b.near[at] || in_r.near[at] {
+                return true;
+            }
+            let (in_a, in_b) = (in_a.odd[at], in_b.odd[at]);
+            let want = match op {
+                BoolOp::Union => in_a || in_b,
+                BoolOp::Intersect => in_a && in_b,
+                BoolOp::Subtract => in_a && !in_b,
+                BoolOp::Exclude => in_a != in_b,
+            };
+            want == in_r.odd[at]
+        })
+    })
+}
+
+/// Some rings looked at on a grid of `n` by `n` points across a box: which
+/// points are inside (even-odd), and which within `clear` of an edge.
+///
+/// An edge at a time over the points it can have a say in, rather than a
+/// point at a time over every edge: a hundred discs united, each step of
+/// it looked at so, held the page for half a minute.
+struct Looked {
+    odd: Vec<bool>,
+    near: Vec<bool>,
+}
+
+impl Looked {
+    fn at(rings: &[Ring], [x0, y0, x1, y1]: [f32; 4], n: usize, clear: f32) -> Looked {
+        let xs: Vec<f32> = (0..n)
+            .map(|i| x0 + (i as f32 + 0.5) / n as f32 * (x1 - x0))
+            .collect();
+        let ys: Vec<f32> = (0..n)
+            .map(|j| y0 + (j as f32 + 0.5) / n as f32 * (y1 - y0))
+            .collect();
+        // The points of a row or a column from `lo` to `hi`.
+        let among = |all: &[f32], lo: f32, hi: f32| {
+            all.partition_point(|v| *v < lo)..all.partition_point(|v| *v <= hi)
+        };
+        // Turned over from a point to the start of its row: added up along
+        // the row once every edge has been by.
+        let mut turns = vec![false; n * (n + 1)];
+        let mut near = vec![false; n * n];
+        for ring in rings {
+            for (i, &s) in ring.iter().enumerate() {
+                let e = ring[(i + 1) % ring.len()];
+                let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
+                let (lo, hi) = (s[1].min(e[1]), s[1].max(e[1]));
+                for j in among(&ys, lo, hi) {
+                    if (s[1] > ys[j]) != (e[1] > ys[j]) {
+                        let x = s[0] + (ys[j] - s[1]) / dy * dx;
+                        turns[j * (n + 1) + xs.partition_point(|v| *v < x)] ^= true;
+                    }
+                }
+                let len2 = dx * dx + dy * dy;
+                let columns = among(&xs, s[0].min(e[0]) - clear, s[0].max(e[0]) + clear);
+                if columns.is_empty() {
+                    continue;
+                }
+                for j in among(&ys, lo - clear, hi + clear) {
+                    for i in columns.clone() {
+                        let p = [xs[i], ys[j]];
+                        let t = if len2 > 0.0 {
+                            (((p[0] - s[0]) * dx + (p[1] - s[1]) * dy) / len2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let (cx, cy) = (s[0] + t * dx - p[0], s[1] + t * dy - p[1]);
+                        near[j * n + i] |= cx * cx + cy * cy <= clear * clear;
+                    }
                 }
             }
         }
+        let mut odd = vec![false; n * n];
+        for j in 0..n {
+            let mut inside = false;
+            for i in (0..n).rev() {
+                inside ^= turns[j * (n + 1) + i + 1];
+                odd[j * n + i] = inside;
+            }
+        }
+        Looked { odd, near }
     }
-    true
-}
-
-/// One point of `agrees`: true where it is too near an edge to say.
-fn agrees_at(
-    p: [f32; 2],
-    a: &[Ring],
-    b: &[Ring],
-    result: &[Ring],
-    op: BoolOp,
-    read: &impl Fn([f32; 2], &[Ring]) -> (bool, bool),
-) -> bool {
-    let (in_a, near_a) = read(p, a);
-    let (in_b, near_b) = read(p, b);
-    let (in_r, near_r) = read(p, result);
-    if near_a || near_b || near_r {
-        return true;
-    }
-    let want = match op {
-        BoolOp::Union => in_a || in_b,
-        BoolOp::Intersect => in_a && in_b,
-        BoolOp::Subtract => in_a && !in_b,
-        BoolOp::Exclude => in_a != in_b,
-    };
-    want == in_r
 }
 
 /// Combine two sets of rings. Returns the result as rings, or `None` when
@@ -1689,6 +1710,46 @@ fn split_ring_all(rings: &[Ring], other: &[Ring]) -> Vec<(Point, Point)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Looked at an edge at a time, a grid of points reads as it does a
+    /// point at a time over every edge.
+    #[test]
+    fn a_grid_looked_at_by_edges_reads_as_by_points() {
+        let mut x = 12345u32;
+        let mut next = || {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) as f32 / 65_536.0 * 200.0
+        };
+        for round in 0..60 {
+            let rings: Vec<Ring> = (0..1 + round % 4)
+                .map(|_| (0..3 + round % 9).map(|_| [next(), next()]).collect())
+                .collect();
+            let (box_, n, clear) = ([10.0, -5.0, 190.0, 210.0], 24, 0.1 * round as f32);
+            let got = Looked::at(&rings, box_, n, clear);
+            for (j, i) in (0..n * n).map(|k| (k / n, k % n)) {
+                let p = [
+                    box_[0] + (i as f32 + 0.5) / n as f32 * (box_[2] - box_[0]),
+                    box_[1] + (j as f32 + 0.5) / n as f32 * (box_[3] - box_[1]),
+                ];
+                let (mut odd, mut most) = (false, f32::MAX);
+                for ring in &rings {
+                    for (k, s) in ring.iter().enumerate() {
+                        let e = ring[(k + 1) % ring.len()];
+                        odd ^= (s[1] > p[1]) != (e[1] > p[1])
+                            && p[0] < s[0] + (p[1] - s[1]) / (e[1] - s[1]) * (e[0] - s[0]);
+                        let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
+                        let t = (((p[0] - s[0]) * dx + (p[1] - s[1]) * dy) / (dx * dx + dy * dy))
+                            .clamp(0.0, 1.0);
+                        most = most.min((s[0] + t * dx - p[0]).hypot(s[1] + t * dy - p[1]));
+                    }
+                }
+                assert_eq!(got.odd[j * n + i], odd, "{round}: inside at {p:?}");
+                if (most - clear).abs() > 1e-3 {
+                    assert_eq!(got.near[j * n + i], most < clear, "{round}: near at {p:?}");
+                }
+            }
+        }
+    }
 
     fn square(x: f32, y: f32, s: f32) -> Ring {
         vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]]

@@ -103,7 +103,11 @@ async function share(req) {
  * answers vary by them ("Vary: Origin", as many do for fonts) matched
  * nothing kept by address alone against what the page asks for, and the
  * editor opened blank offline with every file of it there. */
-const keptOf = (cache, req, how) => cache.match(req, { ...how, ignoreVary: true });
+const keptOf = async (cache, req, how) => {
+  const kept = await cache.match(req, { ...how, ignoreVary: true });
+  // One kept by an earlier worker in a file's place is nothing kept.
+  return kept && pageFor(req, kept) ? undefined : kept;
+};
 
 /** The last page whose build is kept whole: what opens offline, and on a
  * stalled connection, ahead of a newer page whose files could not all
@@ -135,9 +139,20 @@ self.addEventListener("fetch", (e) => {
   e.respondWith(answer(req).then(isolated));
 });
 
+// A host that answers for a file it has lost with a page — "200 OK", its
+// front page or a word that it is being mended, as many do — had that page
+// kept as the editor's script, under a name that is never asked after
+// again: blank from then on, the host long since well.
+function pageFor(req, res) {
+  const path = new URL(req.url ?? req, self.location.href).pathname;
+  const file = /\.[a-z0-9]+$/i.exec(path);
+  return file !== null && !/^\.html?$/i.test(file[0]) && /^\s*text\/html/i.test(res.headers.get("Content-Type") ?? "");
+}
+
 // Kept with when it was kept: a page prunes only what was kept before it
 // was opened (see "message"), never what a newer build's page has kept.
 async function keepIt(cache, req, res) {
+  if (pageFor(req, res)) return;
   // What cannot be kept is still served: with the site's storage full
   // (drafts of large photographs fill it), a put that threw made the
   // answer itself fail, and the editor would not start even online.

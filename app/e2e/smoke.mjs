@@ -8915,11 +8915,13 @@ assert(
   await page.keyboard.press("Escape");
   await page.selectOption('[aria-label="Add adjustment layer"]', "noise");
   await page.waitForTimeout(300);
-  // How much a row of the dark grey wobbles, and what either side of the
-  // edge reads, averaged down a few rows.
+  // How much the dark grey wobbles, over rows enough that it is the grain
+  // and not the luck of a row (its seed is new each time: one row of twenty
+  // read anything from 2.9 to 7), and what either side of the edge reads,
+  // averaged down a few rows.
   const row = async () => {
     const v = [];
-    for (let x = 40; x < 100; x += 3) v.push((await canvasPixel(x, 80))[0]);
+    for (let y = 30; y < 180; y += 14) for (let x = 20; x < 130; x += 7) v.push((await canvasPixel(x, y))[0]);
     const mean = v.reduce((a, c) => a + c, 0) / v.length;
     return Math.sqrt(v.reduce((a, c) => a + (c - mean) ** 2, 0) / v.length);
   };
@@ -28874,6 +28876,209 @@ assert(
   await p.waitForTimeout(200);
   const made = await width();
   assert(Math.abs(made - bold) < 0.5 && Math.abs(regular - bold) > 5, `a family's own bold is used (${regular} -> ${made}, its bold ${bold})`);
+  await ctx.close();
+}
+
+// 9fe. The hundred-and-forty-first audit. Words typed in the panel's Text
+// box and not yet left are unsaved work; a region dragged across the page,
+// and a layer carried over a fitted page, land on whole pixels; Deselect in
+// the middle of a region's drag is not undone by the rest of it; a line is
+// no mask; P again goes on with the path in hand; a palette's + pressed twice
+// keeps a colour once; a draft kept in pieces comes back; and a page kept by the service worker in the place of
+// the editor's script is let go of.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, acceptDownloads: true });
+  let p = await ctx.newPage();
+  const said = [];
+  let answer = true;
+  const hear = (page) =>
+    page.on("dialog", (d) => {
+      said.push(d.message());
+      void (answer ? d.accept() : d.dismiss()).catch(() => {});
+    });
+  hear(p);
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  let g = await p.locator("#engine-page").boundingBox();
+  const drag = async (a, b, during) => {
+    await p.mouse.move(g.x + a[0], g.y + a[1]);
+    await p.mouse.down();
+    await p.mouse.move(g.x + b[0], g.y + b[1], { steps: 5 });
+    if (during) {
+      await during();
+      await p.mouse.move(g.x + b[0] + 20, g.y + b[1] + 20, { steps: 3 });
+    }
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const names = async () => (await p.locator(".panel ul li .layer-name").allTextContents()).join();
+  const place = async () => [
+    parseFloat(await p.locator('input[aria-label="X position"]').inputValue()),
+    parseFloat(await p.locator('input[aria-label="Y position"]').inputValue()),
+  ];
+  const menu = async (m, item) => {
+    await p.click(`nav.menubar .menu-label:text-is("${m}")`);
+    await p.waitForTimeout(100);
+    await p.locator(".menu-item:visible").filter({ has: p.locator(`.menu-item-label:text-is("${item}")`) }).last().click();
+    await p.waitForTimeout(250);
+  };
+
+  // Saved, then more words typed in the panel's box, and another document
+  // asked for from the keys with the caret still in it.
+  await p.keyboard.press("t");
+  await p.mouse.click(g.x + 60, g.y + 60);
+  await p.waitForTimeout(400);
+  await p.keyboard.type("First");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  await Promise.all([p.waitForEvent("download"), p.keyboard.press("Control+s")]);
+  await p.waitForTimeout(400);
+  await p.locator('textarea[aria-label="Text content"]').click();
+  await p.keyboard.press("End");
+  await p.keyboard.type(" and more words");
+  await p.waitForTimeout(200);
+  said.length = 0;
+  answer = false;
+  await p.keyboard.press("Control+o");
+  await p.waitForTimeout(400);
+  assert(
+    said.some((s) => /not been saved/.test(s)),
+    `words still in the panel's box are asked about (${said.join() || "nothing asked"})`,
+  );
+  answer = true;
+  await p.evaluate(() => document.activeElement?.blur());
+
+  // Carried over the fitted page, the text rests on whole pixels; ctrl
+  // leaves the lines alone, so nothing else puts it there.
+  const at0 = await place();
+  await p.keyboard.press("v");
+  await p.keyboard.down("Control");
+  await drag([70, 72], [131, 109]);
+  await p.keyboard.up("Control");
+  const at1 = await place();
+  const went = [at1[0] - at0[0], at1[1] - at0[1]];
+  assert(
+    went[0] > 30 && went.every((v) => Math.abs(v - Math.round(v)) < 0.011),
+    `a layer dragged goes by whole pixels (${went})`,
+  );
+
+  // The region the same, and Deselect from the keys while it is held.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("m");
+  await drag([300, 100], [400, 180]);
+  await p.keyboard.down("Control");
+  await drag([350, 140], [387, 167]);
+  await p.keyboard.up("Control");
+  await menu("Edit", "Fill selection");
+  const filled = await place();
+  assert(
+    filled.every((v) => Math.abs(v - Math.round(v)) < 0.001),
+    `a region dragged lands on whole pixels (${filled})`,
+  );
+  await drag([387, 167], [420, 190], () => p.keyboard.press("Control+d"));
+  assert(
+    (await p.locator('button[aria-label="Inverse"]').getAttribute("aria-disabled")) === "true",
+    "Deselect in the middle of a region's drag stays done",
+  );
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+
+  // A line over a shape is no mask for it.
+  await p.keyboard.press("l");
+  await drag([320, 110], [430, 200]);
+  const rows = await names();
+  assert(/^Line/.test(rows), `a line is drawn over the shape (${rows})`);
+  said.length = 0;
+  await p.locator('button:text-is("Mask below")').click();
+  await p.waitForTimeout(200);
+  assert(/no inside/.test(said.join()) && (await names()) === rows, `and it is not taken for a mask (${said})`);
+
+  // The Pen's key, and its button, with a path in hand go on with it.
+  await p.keyboard.press("p");
+  for (const [x, y] of [[60, 260], [120, 300], [180, 260]]) await p.mouse.click(g.x + x, g.y + y);
+  await p.keyboard.press("p");
+  await p.mouse.click(g.x + 240, g.y + 300);
+  await p.click('.toolbar button[aria-label="Pen"]');
+  await p.mouse.click(g.x + 300, g.y + 260);
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(250);
+  const wide = parseFloat(await p.locator('input[aria-label="W size"]').inputValue());
+  const zoomed = parseFloat(await p.locator('input[aria-label="X position"]').inputValue());
+  assert(
+    /^Path/.test(await names()) && wide > zoomed * 3,
+    `the path is all of its anchors (${wide} wide from ${zoomed})`,
+  );
+  await p.keyboard.press("Escape");
+
+  // The palette's + pressed twice quickly.
+  const chips = p.locator('[aria-label^="Colour Swatch "]');
+  const had = await chips.count();
+  await p.locator('button[aria-label="Add to the palette"]').dblclick();
+  await p.waitForTimeout(250);
+  assert((await chips.count()) === had + 1, `a double press keeps a colour once (${had} -> ${await chips.count()})`);
+
+  // The draft on disk put in two pieces, as a large one is written.
+  await p.waitForTimeout(2500);
+  const layers = await names();
+  // (A page untouched writes no draft of its own over it.)
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  const split = await p.evaluate(
+    () =>
+      new Promise((done) => {
+        const r = indexedDB.open("chitrakar");
+        r.onsuccess = () => {
+          const st = r.result.transaction("drafts", "readwrite").objectStore("drafts");
+          const get = st.get("current");
+          get.onsuccess = () => {
+            const b = get.result;
+            const half = b.length >> 1;
+            st.put(b.slice(0, half), "piece::current:#0000");
+            st.put(b.slice(half), "piece::current:#0001");
+            st.put({ pieces: 2, length: b.length }, "current");
+          };
+          st.transaction.oncomplete = () => (r.result.close(), done(true));
+        };
+      }),
+  );
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.locator('.recover button:text-is("Restore")').click({ timeout: 8000 });
+  await p.waitForTimeout(1200);
+  assert(split && (await names()) === layers, `a draft kept in pieces comes back (${await names()} for ${layers})`);
+  // And written small again, the pieces go.
+  g = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("r");
+  await drag([40, 200], [90, 240]);
+  await p.waitForTimeout(3000);
+  const left = await p.evaluate(
+    () =>
+      new Promise((done) => {
+        const r = indexedDB.open("chitrakar");
+        r.onsuccess = () => {
+          const k = r.result.transaction("drafts").objectStore("drafts").getAllKeys();
+          k.onsuccess = () => (r.result.close(), done(k.result.filter((x) => /^piece::/.test(x)).length));
+        };
+      }),
+  );
+  assert(left === 0, `and the next draft clears them away (${left} left)`);
+
+  // The front page kept in the place of the editor's script: a host that
+  // answers for a file it has lost with a page and a 200.
+  await p.waitForFunction(() => !!navigator.serviceWorker.controller, null, { timeout: 15000 });
+  const spoilt = await p.evaluate(async () => {
+    const c = await caches.open("chitrakar");
+    const src = document.querySelector('script[type="module"]').src;
+    await c.put(src, new Response("<!doctype html><p>not it", { headers: { "Content-Type": "text/html" } }));
+    return src;
+  });
+  await p.goto("http://localhost:8123/");
+  const up = await p.waitForSelector("#engine-canvas", { timeout: 10000 }).then(
+    () => true,
+    () => false,
+  );
+  assert(up && /assets\/index-/.test(spoilt), "a page kept in the script's place is not answered with");
   await ctx.close();
 }
 

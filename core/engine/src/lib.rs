@@ -1213,6 +1213,31 @@ enum Told {
     Ask,
 }
 
+/// Whether an outline was traced round pixels: right angles all the way,
+/// near half its sides a single pixel long. A box, or several boxes picked
+/// one after another, has right angles too, and long sides.
+fn traced_from_pixels(shape: &VectorShape) -> bool {
+    let VectorShape::Path {
+        points, subpaths, ..
+    } = shape
+    else {
+        return false;
+    };
+    let (mut sides, mut single) = (0usize, 0usize);
+    for ring in std::iter::once(points).chain(subpaths) {
+        for (i, a) in ring.iter().enumerate() {
+            let b = ring[(i + 1) % ring.len()];
+            let (dx, dy) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
+            if dx > 1e-3 && dy > 1e-3 {
+                return false;
+            }
+            sides += 1;
+            single += usize::from((dx + dy - 1.0).abs() < 1e-3);
+        }
+    }
+    sides >= 16 && single * 5 >= sides * 2
+}
+
 impl Session {
     /// A new document of that size. The size is held to what the engine
     /// can actually draw — a page is sixteen bytes a pixel — so a caller
@@ -7988,16 +8013,29 @@ impl Session {
         // Too large to be drawn with its margin at once, a band at a time:
         // where that is a few of them. With a shadow as wide as the frame
         // each has hardly a row of its own, and it took two minutes.
-        let past_twice = 2 * past as u64;
-        let rows = (MARGIN_MOST / (w + past_twice)).saturating_sub(past_twice);
-        if past > 0
-            && !room_for(past)
-            && rows >= 256
-            && h.div_ceil(rows) <= 6
-            && fits((16 * deep + 4) * MARGIN_MOST + 8 * w * h)
-        {
+        // Bands of more pixels where the margin leaves the least of them few
+        // rows; and where even those are too many, with less of the margin,
+        // half of it at the least, which is all of a shadow but its faint
+        // far end. (Given up at six bands, the shadows of a large poster
+        // were cut off at its edge.)
+        let banded = |past: u32| {
+            [MARGIN_MOST, 64_000_000, 80_000_000]
+                .into_iter()
+                .find(|most| {
+                    let twice = 2 * past as u64;
+                    let rows = (most / (w + twice)).saturating_sub(twice);
+                    rows >= 256
+                        && h.div_ceil(rows) <= 12
+                        && fits((16 * deep + 4) * most + 8 * w * h)
+                })
+                .map(|most| (past, most))
+        };
+        let bands = (past > 0 && !room_for(past))
+            .then(|| [past, past / 4 * 3, past / 2].into_iter().find_map(banded))
+            .flatten();
+        if let Some((past, most)) = bands {
             let Some((w, h, rgba8)) =
-                chitrakar_render::artboard_in_bands(&self.doc, id, scale, MARGIN_MOST)?
+                chitrakar_render::artboard_in_bands(&self.doc, id, scale, past, most)?
             else {
                 return Err(EngineError::BadCommand("that layer is not a frame".into()));
             };
@@ -10173,6 +10211,25 @@ impl Session {
             .collect();
         for cmd in &mut cmds {
             if let Command::AddNode { node, .. } = cmd {
+                // And a colour from another document's palette that is
+                // another colour in this one's stands for nothing here:
+                // every palette's first entry is "Swatch 1", and a red
+                // shape pasted beside a blue one came in blue.
+                if foreign {
+                    node.each_color_mut(&mut |c| {
+                        let other = match &*c {
+                            chitrakar_color::AuthoredColor::Named { name, .. } => self
+                                .doc
+                                .swatches()
+                                .iter()
+                                .any(|s| s.name == *name && s.color.flat() != c.flat()),
+                            _ => false,
+                        };
+                        if other {
+                            *c = c.flat().clone();
+                        }
+                    });
+                }
                 if node.style.as_deref().is_some_and(|s| {
                     foreign || !kept.contains_key(s) || clip.styles.get(s) != kept.get(s)
                 }) {
@@ -10209,7 +10266,12 @@ impl Session {
         if x1 > 0.0 && y1 > 0.0 && x0 < w && y0 < h {
             return;
         }
-        let (dx, dy) = (w / 2.0 - (x0 + x1) / 2.0, h / 2.0 - (y0 + y1) / 2.0);
+        // By whole pixels: half a pixel over, an odd-sided piece of a
+        // photograph was drawn again between them, soft all through.
+        let (dx, dy) = (
+            (w / 2.0 - (x0 + x1) / 2.0).round(),
+            (h / 2.0 - (y0 + y1) / 2.0).round(),
+        );
         // Said on the page and carried into the group pasted into.
         let Some(back) = chitrakar_render::invert(space) else {
             return;
@@ -14393,6 +14455,15 @@ impl Session {
             }
         };
         let (outline, [x0, y0, ..]) = self.region_outline(&region)?;
+        // An outline traced from pixels is a staircase, and a line mitred
+        // round every step of it stands off a slanted edge by its corners:
+        // ten pixels were fourteen at 45 degrees. Round, it is as far from
+        // the edge all along.
+        let join = if traced_from_pixels(&outline) {
+            chitrakar_doc::StrokeJoin::Round
+        } else {
+            chitrakar_doc::StrokeJoin::Miter
+        };
         // Inside is the edge itself stroked inside it, held to the
         // region: moved in by half a width, a region narrower than the
         // stroke had no edge left and was stroked across its edge, half
@@ -14449,7 +14520,7 @@ impl Session {
                 width,
                 widths: Vec::new(),
                 cap: chitrakar_doc::StrokeCap::Butt,
-                join: chitrakar_doc::StrokeJoin::Miter,
+                join,
                 dash: Vec::new(),
                 dash_offset: 0.0,
                 align: Some(laid),
@@ -16743,6 +16814,24 @@ impl Session {
         // photograph was refused that went out in seconds.
         let need = kept * 12 + page * 24;
         const PSD_BUDGET: u64 = 3_000_000_000;
+        // And beside what the document's own pictures hold, with the smaller
+        // copies the canvas draws from: twenty-four photographs on one page
+        // stopped the engine, their layers small and themselves two and a
+        // half gigabytes.
+        let held: u64 = self
+            .doc
+            .resources()
+            .map(|(_, r)| r.rgba8.len() as u64)
+            .sum::<u64>()
+            / 3
+            * 4;
+        if need <= PSD_BUDGET && need + held > 3_850_000_000 {
+            return Err(EngineError::BadCommand(format!(
+                "there is not enough memory left beside this document's pictures ({:.1} GB) to write \
+                 its layers. Export a flat TIFF or PNG instead, or take some pictures out.",
+                held as f64 / 1e9
+            )));
+        }
         if need > PSD_BUDGET {
             let what = if layers == 1 {
                 format!("a layer of {w} × {h} needs")
@@ -17315,7 +17404,18 @@ impl Session {
         } else {
             0
         };
-        let past = Self::room_past(pw, ph, past, false, self.surfaces_deep()).unwrap_or(0);
+        let past = match Self::room_past(pw, ph, past, false, self.surfaces_deep()) {
+            Some(past) => past,
+            // What an export asks for is more than one layer alone takes;
+            // but the surface and its copies there must be, or the engine
+            // stops (a Photoshop file of a page of photographs).
+            None if chitrakar_render::can_have(pw as usize * ph as usize * 36) => 0,
+            None => {
+                return Err(EngineError::BadCommand(
+                    "there is not enough memory left to draw its layers one by one".into(),
+                ))
+            }
+        };
         let mut surface = Surface::new(pw + 2 * past, ph + 2 * past);
         // The page is where the picture ends for a filter, not the room.
         surface.page = Some(ClipRect {
@@ -19796,17 +19896,29 @@ impl Session {
     /// palette's own and any a layer still reaches for after its entry
     /// was taken out: a new entry is given a name none of them has, or a
     /// colour let go of would be picked up by it.
+    /// And the layers copied or cut, which may be pasted back: a red one
+    /// cut, its entry taken out and a green one kept, came back green.
     pub fn colour_names_in_use(&self) -> Vec<String> {
         let mut names: std::collections::BTreeSet<String> =
             self.doc.swatches().iter().map(|s| s.name.clone()).collect();
-        for (_, node) in self.doc.nodes() {
-            let mut node = node.clone();
-            node.each_color_mut(&mut |c| {
+        let mut read = |node: &Node| {
+            node.clone().each_color_mut(&mut |c| {
                 if let chitrakar_color::AuthoredColor::Named { name, .. } = c {
                     names.insert(name.clone());
                 }
             });
+        };
+        for (_, node) in self.doc.nodes() {
+            read(node);
         }
+        CLIPBOARD.with(|c| {
+            let clip = c.borrow();
+            let mut left: Vec<&ClipNode> = clip.iter().flat_map(|c| &c.roots).collect();
+            while let Some(at) = left.pop() {
+                read(&at.node);
+                left.extend(&at.children);
+            }
+        });
         names.into_iter().collect()
     }
 
@@ -23759,6 +23871,180 @@ mod tests {
     }
     use chitrakar_color::AuthoredColor;
     use chitrakar_doc::VectorShape;
+
+    /// A colour that comes in from another document under a name this
+    /// document's palette uses for another colour is kept as the colour it
+    /// was; and a name only a cut layer holds is still in use.
+    #[test]
+    fn a_name_pasted_in_does_not_take_this_palettes_colour() {
+        let ink = |r: f32, b: f32| chitrakar_color::AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b,
+            a: 1.0,
+        };
+        let with = |color: chitrakar_color::AuthoredColor| {
+            let mut s = Session::new(40, 40, ColorMode::Rgb);
+            s.apply(Command::SetSwatches {
+                swatches: vec![chitrakar_doc::Swatch {
+                    name: "Swatch 1".into(),
+                    color,
+                }],
+            })
+            .unwrap();
+            s
+        };
+        let mut red = with(ink(1.0, 0.0));
+        let id = add_rect(&mut red, "shape", 40.0, 40.0);
+        let mut kind = red.document().node(id).unwrap().kind.clone();
+        let NodeKind::Vector { fill, .. } = &mut kind else {
+            unreachable!()
+        };
+        *fill = Some(chitrakar_color::AuthoredColor::Named {
+            name: "Swatch 1".into(),
+            means: Box::new(ink(1.0, 0.0)),
+        });
+        red.apply(Command::SetKind {
+            id,
+            kind: Box::new(kind),
+        })
+        .unwrap();
+        red.copy_nodes(&[id]).unwrap();
+
+        let mut blue = with(ink(0.0, 1.0));
+        blue.paste(None).unwrap();
+        let shown = blue.render().unwrap().get(20, 20);
+        assert!(shown.r > 0.9 && shown.b < 0.1, "still red: {shown:?}");
+        // Where the name means the same, it goes on standing for it.
+        let mut same = with(ink(1.0, 0.0));
+        let twin = same.paste(None).unwrap()[0];
+        let NodeKind::Vector { fill, .. } = &same.document().node(twin).unwrap().kind else {
+            unreachable!()
+        };
+        assert!(matches!(
+            fill,
+            Some(chitrakar_color::AuthoredColor::Named { .. })
+        ));
+
+        // Taken out of the palette with its layer on the clipboard.
+        let bare = Session::new(40, 40, ColorMode::Rgb);
+        assert!(bare.colour_names_in_use().contains(&"Swatch 1".to_string()));
+    }
+
+    /// An odd-sided piece pasted off a smaller page is brought to its
+    /// middle by whole pixels, not half of one over.
+    #[test]
+    fn what_is_brought_onto_the_page_stays_on_whole_pixels() {
+        let mut from = Session::new(900, 700, ColorMode::Rgb);
+        let id = add_rect(&mut from, "piece", 201.0, 151.0);
+        from.apply(Command::SetTransform {
+            id,
+            transform: Transform::translation(600.0, 500.0),
+        })
+        .unwrap();
+        from.copy_nodes(&[id]).unwrap();
+        let mut to = Session::new(400, 300, ColorMode::Rgb);
+        let there = to.paste(None).unwrap()[0];
+        let t = to.document().node(there).unwrap().transform;
+        assert!(t.e.fract() == 0.0 && t.f.fract() == 0.0, "{t:?}");
+        assert!((t.e - 99.5).abs() <= 0.5 && (t.f - 74.5).abs() <= 0.5);
+    }
+
+    /// Paint held to a region is not there to be picked outside it, nor
+    /// where a later eraser took it off.
+    #[test]
+    fn paint_is_picked_only_where_some_is_left() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let under = add_rect(&mut s, "under", 200.0, 100.0);
+        let layer = s.add_paint_layer("paint").unwrap();
+        let ink = chitrakar_color::AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 80.0,
+                        height: 100.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::default(),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        s.paint_begin(layer, 20.0, 50.0, 10.0, ink.clone(), 0.0, false, false)
+            .unwrap();
+        s.paint_extend(180.0, 50.0, 10.0).unwrap();
+        s.commit_preview();
+        s.apply(Command::SetSelection { selection: None }).unwrap();
+        assert_eq!(s.hit_test(40.0, 50.0), Some(layer));
+        assert_eq!(s.hit_test(150.0, 50.0), Some(under), "held out of here");
+        s.paint_begin(layer, 40.0, 50.0, 15.0, ink, 0.0, true, false)
+            .unwrap();
+        s.commit_preview();
+        assert_eq!(s.hit_test(40.0, 50.0), Some(under), "rubbed out");
+        assert_eq!(s.hit_test(70.0, 50.0), Some(layer));
+    }
+
+    /// A line round a region traced from pixels is as wide on its slants
+    /// as on its flats: mitred round every step, it was half as wide
+    /// again at 45 degrees.
+    #[test]
+    fn a_line_round_a_traced_region_is_even() {
+        let mut s = Session::new(300, 300, ColorMode::Rgb);
+        s.apply(Command::AddNode {
+            parent: s.document().root(),
+            index: 0,
+            node: {
+                let mut disc = filled_rect("disc", 1.0, 1.0);
+                if let NodeKind::Vector { shape, .. } = &mut disc.kind {
+                    *shape = VectorShape::Ellipse { rx: 90.0, ry: 90.0 };
+                }
+                disc.transform = Transform::translation(60.0, 60.0);
+                disc
+            },
+        })
+        .unwrap();
+        s.pick_similar(150.0, 150.0, 0.2, true, "replace").unwrap();
+        let red = chitrakar_color::AuthoredColor::Srgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let line = s.stroke_selection(red, 10.0, "inside").unwrap();
+        let disc = s.document().children_of(s.document().root()).unwrap()[0];
+        s.apply(Command::SetVisible {
+            id: disc,
+            visible: false,
+        })
+        .unwrap();
+        let frame = s.render().unwrap();
+        for deg in [0.0f32, 20.0, 35.0, 45.0, 70.0] {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let mut thick = 0.0;
+            for k in 0..400 {
+                let r = 60.0 + k as f32 * 0.1;
+                let c = frame.get((150.0 + r * cos) as u32, (150.0 + r * sin) as u32);
+                thick += c.a * 0.1;
+            }
+            assert!((9.0..=11.6).contains(&thick), "{deg}: {thick}");
+        }
+        // A box picked by hand keeps its corners.
+        let NodeKind::Vector { stroke, .. } = &s.document().node(line).unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            stroke.as_ref().unwrap().join,
+            chitrakar_doc::StrokeJoin::Round
+        );
+    }
 
     fn filled_rect(name: &str, w: f32, h: f32) -> Box<Node> {
         let mut node = Node::vector(

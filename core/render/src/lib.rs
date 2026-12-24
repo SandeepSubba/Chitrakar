@@ -16410,12 +16410,14 @@ pub const MARGIN_MOST: u64 = 48_000_000;
 
 /// A frame as [`artboard_pixels`] draws it, as eight-bit colour, in bands
 /// of no more than `most` pixels with their margin (or of 256 rows, where
-/// the margin alone is more). Each has the whole
-/// margin ([`artboard_margin`]): what a band leaves out, the next to it has.
+/// the margin alone is more), each drawn `past` pixels past its edges. With
+/// the whole margin ([`artboard_margin`]), what a band leaves out the next
+/// to it has; with less, the far end of a wide shadow falls short.
 pub fn artboard_in_bands(
     doc: &Document,
     id: NodeId,
     scale: f32,
+    past: u32,
     most: u64,
 ) -> Result<Option<(u32, u32, Vec<u8>)>, DocError> {
     let Some((pw, ph)) = artboard_out_size(doc, id, scale) else {
@@ -16425,7 +16427,6 @@ pub fn artboard_in_bands(
         return Ok(None);
     }
     let (w, h) = (pw as u32, ph as u32);
-    let past = artboard_margin(doc, id, scale);
     let rows = (most / (w as u64 + 2 * past as u64)).saturating_sub(2 * past as u64);
     let rows = rows.clamp(256, u32::MAX as u64) as u32;
     let mut out = Vec::with_capacity(w as usize * h as usize * 4);
@@ -18913,6 +18914,36 @@ fn hit_in_group(
     Ok(None)
 }
 
+/// Whether a point lies on no pixel of the page, where a coverage could
+/// not be read.
+fn off_page(doc: &Document, x: f32, y: f32) -> bool {
+    x < 0.0 || y < 0.0 || x >= doc.meta.width as f32 || y >= doc.meta.height as f32
+}
+
+/// How much of the pixel at a point of the page a mask lets through, the
+/// mask placed by `space`; nothing where the point is off the page.
+fn mask_at_point(
+    doc: &Document,
+    mask: &chitrakar_doc::Mask,
+    space: Transform,
+    x: f32,
+    y: f32,
+) -> Option<f32> {
+    if off_page(doc, x, y) {
+        return None;
+    }
+    let one = ClipRect {
+        x0: x as u32,
+        y0: y as u32,
+        x1: x as u32 + 1,
+        y1: y as u32 + 1,
+    };
+    let surface = (doc.meta.width, doc.meta.height);
+    mask_plane_over(doc, mask, space, one, surface)
+        .first()
+        .copied()
+}
+
 /// Whether a layer is *there* at a point: what its mask lets through,
 /// and — for a layer held to the one under it — whether that layer is
 /// there to hold it.
@@ -18936,25 +18967,11 @@ fn shows_at(
     y: f32,
 ) -> Result<bool, DocError> {
     let node = doc.node(id)?;
-    let (px, py) = (x.floor(), y.floor());
-    let surface = (doc.meta.width, doc.meta.height);
-    // Off the page there is no pixel to read a coverage at, and nothing
-    // is drawn there either; a pick that far out is the caller's to
-    // make sense of rather than this one's to refuse.
-    if px < 0.0 || py < 0.0 || px >= surface.0 as f32 || py >= surface.1 as f32 {
+    if off_page(doc, x, y) {
         return Ok(true);
     }
     if let Some(mask) = node.mask.as_ref() {
-        let one = ClipRect {
-            x0: px as u32,
-            y0: py as u32,
-            x1: px as u32 + 1,
-            y1: py as u32 + 1,
-        };
-        if mask_plane_over(doc, mask, parent, one, surface)
-            .first()
-            .is_none_or(|c| *c <= 0.0)
-        {
+        if mask_at_point(doc, mask, parent, x, y).is_some_and(|c| c <= 0.0) {
             return Ok(false);
         }
     }
@@ -19111,10 +19128,31 @@ fn hit_child(
                 let t = parent.compose(node.transform);
                 if let Some((lx, ly)) = to_local(t, x, y) {
                     let band = 1.0 / max_scale(t).max(1e-6);
-                    if strokes
-                        .iter()
-                        .any(|s| !s.erase && stroke_coverage(s, band, lx, ly) > 0.0)
-                    {
+                    // What is left there once every stroke has gone by: one
+                    // held to a region lays nothing outside it, and what a
+                    // later eraser (Delete's own among them) took off is
+                    // gone. By the strokes alone, a rectangle under where a
+                    // held stroke would have run could not be dragged: the
+                    // paint, showing nothing there, went instead.
+                    let mut left = 0.0f32;
+                    for s in strokes {
+                        if s.erase && left <= 0.0 {
+                            continue;
+                        }
+                        let mut laid = stroke_coverage(s, band, lx, ly);
+                        if laid > 0.0 {
+                            if let Some(held) = s.clip.as_deref() {
+                                laid *= mask_at_point(doc, held, t, x, y).unwrap_or(1.0);
+                            }
+                        }
+                        left = if s.erase {
+                            left * (1.0 - laid)
+                        } else {
+                            left + laid * (1.0 - left)
+                        };
+                    }
+                    // Less than a level is nothing anybody sees.
+                    if left > 1.0 / 512.0 {
                         return Ok(Some(child));
                     }
                 }
@@ -21559,7 +21597,10 @@ mod tests {
         }
         assert!(artboard_margin(&doc, board, 1.0) > 0);
         let once = artboard_pixels(&doc, board, 1.0).unwrap().unwrap();
-        let (w, h, bands) = artboard_in_bands(&doc, board, 1.0, 1).unwrap().unwrap();
+        let (w, h, bands) =
+            artboard_in_bands(&doc, board, 1.0, artboard_margin(&doc, board, 1.0), 1)
+                .unwrap()
+                .unwrap();
         assert_eq!((w, h), (300, 1000));
         let once = once.to_srgb8();
         let off = once.iter().zip(&bands).map(|(a, b)| a.abs_diff(*b)).max();

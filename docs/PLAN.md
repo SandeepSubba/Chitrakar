@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-first: words typed in the panel counted as work not
+     yet saved, crash drafts of any size kept, an editor that comes back after
+     its host answered with the wrong file, regions and layers that rest on
+     whole pixels, and a palette's names that are not taken for another's.
      The hundred-and-fortieth: a Combine that is only given where it is the
      shapes combined, a step back in the History that keeps what is ahead with
      a path in hand, words typed that always have their box, an A2 poster
@@ -13671,6 +13675,57 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-first audit (December 2026).** Its check of
+  round 140: the look taken across every combined outline goes an edge
+  at a time and not a point at a time (`Looked`), so two hundred discs are
+  united in three seconds, where they had come to hold the page for thirty; a
+  frame with a wide shadow is drawn in as many as a dozen bands, larger ones
+  where there is room, and with half its margin before none (`banded` in
+  `artboard_png`), where a poster at 3× lost the shadows at its edge; a layered
+  Photoshop file is refused in words where a page's photographs leave no room
+  to write it, where twenty-four of them stopped the engine; and P again, or
+  the Pen's button, goes on with the path in hand, where it was thrown away.
+  Limits: a path begun after an undo is let go of by a row of the History; a
+  page of A1 with shadows a hundred pixels wide takes over a minute to export;
+  digits alone in a leftward justified block are washed beside themselves.
+  Its editing pass, selections and masks: a region dragged across the page
+  goes by whole pixels, where a piece cut out of it and pasted back left a seam
+  round itself, and so does a picture at any zoom and any layer on a page shown
+  no larger than it is, unless a line catches it; a piece brought onto a
+  smaller page is brought by whole pixels (`bring_onto_page`); paint is picked
+  and dragged only where some is left, inside the region it was held to and
+  outside what was rubbed out (`hit_child`); a line round a region traced from
+  pixels is as wide on its slants as on its flats (`traced_from_pixels`: round
+  joins, where every step's miter made ten pixels fourteen); a line is refused
+  as a mask, where it hid the layer whole; and Deselect in the middle of a
+  region's drag stays done. Limits: the feather box beside the selection tools
+  shows the softness the next region is given, not the one picked out; an
+  outlined shape under a blur is up to 35 levels off, in small patches, where
+  the graphics card draws the page (off by default).
+  Its files pass, drafts and working offline: what the panel is previewing and
+  has not settled — words in its Text box, a slider under the arrows — is work
+  not yet saved (`unsavedNow`), where another file opened over it asked
+  nothing; the draft's document is kept in pieces as its pictures are
+  (`putRecord`, `wholeRecord`), so a page of large fonts or a large map has a
+  draft, where past 127 MB none was written and an older one was offered;
+  words being typed stay in a draft written while some of them are picked out
+  with a drag; the service worker keeps no page in the place of a script
+  (`pageFor` in `sw.js`), where a host that answered so once left the editor
+  blank for good; and the page shown when drawing fails promises no draft
+  where none is kept. Limits: a crash while a PDF's or a raw's window is up
+  over a new page leaves the draft of the page before it; a `.chitra` zipped
+  again inside a folder, or with another compression, is refused without
+  saying which.
+  Its interface pass, colour: a shape or a look pasted from another document
+  keeps its colours where this palette uses their names for others, and + gives
+  no name a copied layer or look still holds; a double press on + or a chip is
+  one press; Solid on a shape that had no fill takes the ramp's first colour,
+  and a ramp chosen again has the line and stops it had; a frame's ground comes
+  back as it was; and a swell of another path's anchors is not put on this one.
+  Limits: an arrowhead has a line running through to its tip; the eyedropper
+  takes nothing from the bare page; the fill's well shows the first layer's
+  colour with several picked; a stop added in CMYK with a profile can move the
+  ramp up to thirty levels.
   **A hundred-and-fortieth audit (December 2026).** Its check of
   round 139: the margin a frame is exported with is all that what is in it
   reaches, its filters, effects and feathers one over another, and of that

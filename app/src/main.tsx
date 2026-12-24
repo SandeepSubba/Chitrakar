@@ -4,7 +4,7 @@ import { App } from "./App";
 import "./styles.css";
 import { keepForOffline } from "./offline";
 import { keepPanelFocus, watchWindowFocus } from "./windowFocus";
-import { watchForEngineTraps } from "./engineGuard";
+import { noDraftBecause, watchForEngineTraps } from "./engineGuard";
 import { onePressOfHeldKeys } from "./heldKeys";
 import { holdKeysWhileComposing, keepPressWhileComposing } from "./composing";
 
@@ -32,7 +32,7 @@ class Fallen extends React.Component<{ children: React.ReactNode }, { error: str
     return (
       <div role="alert" className="fallen">
         <p>The editor stopped drawing itself: {this.state.error}</p>
-        <p>Your work is kept in the recovery draft, which reloading offers back.</p>
+        <p>{noDraftBecause() ?? "Your work is kept in the recovery draft, which reloading offers back."}</p>
         <button type="button" onClick={() => location.reload()}>
           Reload
         </button>

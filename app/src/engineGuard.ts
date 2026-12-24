@@ -64,6 +64,14 @@ export function draftsAreKept(working: boolean): void {
   draftsWorking = working;
 }
 
+/** Why the work cannot be offered back, or null where it can. */
+export function noDraftBecause(): string | null {
+  if (!draftsKept()) return "The crash-recovery draft is turned off (Preferences), so the work since it was last saved cannot be offered back.";
+  if (!draftsWorking)
+    return "This browser could not keep a crash-recovery draft (its storage is full or not available), so the work since it was last saved cannot be offered back.";
+  return null;
+}
+
 /** Say once that the engine stopped, and open the page again. */
 export function engineStopped(err: unknown): void {
   if (stopped) return;
@@ -76,14 +84,11 @@ export function engineStopped(err: unknown): void {
     const say = (window.alert as typeof window.alert & { itself?: typeof window.alert }).itself ?? window.alert;
     // With the draft turned off there is nothing to offer: promised, the
     // page opened again empty and the work was simply gone.
+    const none = noDraftBecause();
     say.call(
       window,
       "The editor's engine stopped on the last thing it was asked to do, and cannot go on. " +
-        (!draftsKept()
-          ? "The page will open again. The crash-recovery draft is turned off (Preferences), so the work since it was last saved cannot be offered back."
-          : !draftsWorking
-            ? "The page will open again. This browser could not keep a crash-recovery draft (its storage is full or not available), so the work since it was last saved cannot be offered back."
-            : "The page will open again and offer your work as it was just before."),
+        (none === null ? "The page will open again and offer your work as it was just before." : `The page will open again. ${none}`),
     );
   } finally {
     // Nothing more is said while the page goes: whatever had asked the

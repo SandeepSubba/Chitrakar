@@ -699,7 +699,7 @@ function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean, notes: D
     if (names.some((n) => !partsOnDisk.has(n))) return false;
     const tx = db.transaction(DRAFT_STORE, "readwrite");
     const store = tx.objectStore(DRAFT_STORE);
-    store.put(session.save_skeleton_pressed(pressHeld), slotKey(draftSlot, "current"));
+    putRecord(store, slotKey(draftSlot, "current"), session.save_skeleton_pressed(pressHeld));
     store.put(JSON.stringify(names), slotKey(draftSlot, "parts"));
     // What it is called, where it was saved and whether it was, in the
     // same step: written later, a tab closed at once left them saying the
@@ -715,6 +715,54 @@ function putDraftAtOnce(session: WasmSession, offeredInMySlot: boolean, notes: D
     return false;
   }
 }
+/** What a record's pieces are kept under, for the two kinds that can be
+ * too large for one: a part, and the skeleton itself (a page of a large
+ * SVG map's shapes, or of large fonts). */
+function pieceName(key: string): string | null {
+  if (key.startsWith(PART)) return `${PIECE}${key.slice(PART.length)}#`;
+  // Closed by a colon of its own, so that slot 0's do not begin the way
+  // slot 2's do.
+  if (key === "current" || key.startsWith("current#")) return `${PIECE}:${key}:#`;
+  return null;
+}
+/** A record put, in pieces where it is larger than the browser keeps in
+ * one (Chromium's most is 127 MB: a 100-megapixel photograph's PNG is near
+ * twice that), its own record saying how many: refused whole, no draft was
+ * kept from the moment such a picture was placed, an older one was offered
+ * as the last session, and every edit stalled the page trying again. */
+function putRecord(store: IDBObjectStore, key: string, value: unknown) {
+  const under = pieceName(key);
+  if (under !== null) store.delete(IDBKeyRange.bound(under, `${under}\uffff`));
+  if (under === null || !(value instanceof Uint8Array) || value.length <= PART_PIECE) {
+    store.put(value, key);
+    return;
+  }
+  const pieces = Math.ceil(value.length / PART_PIECE);
+  for (let i = 0; i < pieces; i++)
+    store.put(value.slice(i * PART_PIECE, (i + 1) * PART_PIECE), `${under}${String(i).padStart(4, "0")}`);
+  store.put({ pieces, length: value.length }, key);
+}
+/** A record's bytes, put back together where they are kept in pieces, and
+ * only whole: `null` where they are not all there. */
+async function wholeRecord(db: IDBDatabase, key: string, got: unknown): Promise<Uint8Array | null> {
+  if (got instanceof Uint8Array) return got;
+  const under = pieceName(key);
+  if (under === null || !got || typeof got !== "object" || !("pieces" in got) || !("length" in got)) return null;
+  const { pieces, length } = got as { pieces: number; length: number };
+  const bits = await draftRead<unknown>(
+    db,
+    Array.from({ length: pieces }, (_, k) => `${under}${String(k).padStart(4, "0")}`),
+  );
+  if (!bits.every((x) => x instanceof Uint8Array)) return null;
+  const whole = new Uint8Array(length);
+  let at = 0;
+  for (const x of bits as Uint8Array[]) {
+    if (at + x.length > length) return null;
+    whole.set(x, at);
+    at += x.length;
+  }
+  return at === length ? whole : null;
+}
 /** Records put and deleted in one transaction, done when it is. */
 function draftWrite(
   db: IDBDatabase,
@@ -724,30 +772,11 @@ function draftWrite(
   return new Promise((resolve, reject) => {
     const tx = db.transaction(DRAFT_STORE, "readwrite");
     const store = tx.objectStore(DRAFT_STORE);
-    for (const [key, value] of put) {
-      // A part past what the browser keeps in one record (Chromium's is
-      // 127 MB: a 100-megapixel photograph's PNG is near twice that) is
-      // kept in pieces, and its own record says how many: refused whole,
-      // no draft was kept from the moment such a picture was placed, an
-      // older one was offered as the last session, and every edit stalled
-      // the page trying again.
-      if (key.startsWith(PART) && value instanceof Uint8Array && value.length > PART_PIECE) {
-        const name = key.slice(PART.length);
-        store.delete(IDBKeyRange.bound(`${PIECE}${name}#`, `${PIECE}${name}#\uffff`));
-        const pieces = Math.ceil(value.length / PART_PIECE);
-        for (let i = 0; i < pieces; i++)
-          store.put(value.slice(i * PART_PIECE, (i + 1) * PART_PIECE), `${PIECE}${name}#${String(i).padStart(4, "0")}`);
-        store.put({ pieces, length: value.length }, key);
-        continue;
-      }
-      store.put(value, key);
-    }
+    for (const [key, value] of put) putRecord(store, key, value);
     for (const key of remove) {
       store.delete(key);
-      if (key.startsWith(PART)) {
-        const name = key.slice(PART.length);
-        store.delete(IDBKeyRange.bound(`${PIECE}${name}#`, `${PIECE}${name}#\uffff`));
-      }
+      const under = pieceName(key);
+      if (under !== null) store.delete(IDBKeyRange.bound(under, `${under}\uffff`));
     }
     tx.oncomplete = () => resolve();
     tx.onerror = tx.onabort = () => reject(tx.error);
@@ -939,7 +968,9 @@ function whenIdle(): Promise<void> {
  * still in hand, whose preview the crash draft leaves out. */
 let pressHeld = false;
 if (typeof window !== "undefined") {
-  window.addEventListener("pointerdown", () => (pressHeld = true), true);
+  // Not a press in a box of words: picking some of them out with a drag as
+  // the draft was written left everything typed there out of it.
+  window.addEventListener("pointerdown", (e) => (pressHeld = !(e.target instanceof HTMLTextAreaElement)), true);
   for (const end of ["pointerup", "pointercancel"]) window.addEventListener(end, () => (pressHeld = false), true);
   window.addEventListener("blur", () => (pressHeld = false));
 }
@@ -1070,7 +1101,8 @@ async function getDraft(slot: number): Promise<Draft | null> {
     db,
     ["current", "parts", "name", "path", "saved", "owner"].map((k) => slotKey(slot, k)),
   );
-  if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null;
+  const whole = await wholeRecord(db, slotKey(slot, "current"), bytes);
+  if (!whole || whole.length === 0) return null;
   let names: string[] = [];
   try {
     // A list of names, and only that: a record reading 5 or null threw
@@ -1081,7 +1113,7 @@ async function getDraft(slot: number): Promise<Draft | null> {
     names = [];
   }
   return {
-    bytes,
+    bytes: whole,
     parts: names,
     slot,
     name: typeof name === "string" ? name : null,
@@ -1137,23 +1169,8 @@ async function getDraftParts(names: string[]): Promise<Map<string, Uint8Array>> 
   if (!db) return out;
   const got = await draftRead<unknown>(db, names.map((n) => PART + n));
   for (const [i, n] of names.entries()) {
-    const b = got[i];
-    if (b instanceof Uint8Array) out.set(n, b);
-    else if (b && typeof b === "object" && "pieces" in b && "length" in b) {
-      // Kept in pieces: put back together, and only whole.
-      const { pieces, length } = b as { pieces: number; length: number };
-      const keys = Array.from({ length: pieces }, (_, k) => `${PIECE}${n}#${String(k).padStart(4, "0")}`);
-      const bits = await draftRead<unknown>(db, keys);
-      if (bits.every((x) => x instanceof Uint8Array)) {
-        const whole = new Uint8Array(length);
-        let at = 0;
-        for (const x of bits as Uint8Array[]) {
-          whole.set(x, at);
-          at += x.length;
-        }
-        if (at === length) out.set(n, whole);
-      }
-    }
+    const whole = await wholeRecord(db, PART + n, got[i]);
+    if (whole) out.set(n, whole);
   }
   return out;
 }
@@ -1235,6 +1252,10 @@ async function moveDraft(from: number): Promise<number | null> {
     movedSlotLocks.set(n, release);
     try {
       const got = await draftRead<unknown>(db, keys.map((k) => slotKey(from, k)));
+      // The skeleton's own bytes, wherever they are kept: its record alone,
+      // moved, spoke of pieces left behind under the old slot's name.
+      const at = keys.indexOf("current");
+      got[at] = (await wholeRecord(db, slotKey(from, "current"), got[at])) ?? got[at];
       const put: [string, unknown][] = [];
       keys.forEach((k, i) => {
         if (got[i] !== undefined) put.push([slotKey(n, k), got[i]]);
@@ -6792,7 +6813,9 @@ export function App() {
             }
             return shortcut;
           });
-          setPenPoints([]);
+          // Not the Pen again: the path in hand goes on, where it was
+          // thrown away without a word.
+          if (shortcut !== "Pen") setPenPoints([]);
         }
         // Brackets resize the brush, as they do everywhere else. By a
         // ratio rather than a step, so the small sizes stay adjustable
@@ -10379,6 +10402,14 @@ export function App() {
       if (drag?.region) {
         const [x, y] = docPoint(e);
         if (!drag.moved && tapDrifts(e)) return;
+        // Something else done meanwhile — Deselect, All, Inverse from the
+        // keys — settled the drag: it ends there. Carried on, the next
+        // move put the region it had begun with back over what was done.
+        if (drag.moved && session && !session.previewing()) {
+          toolDragRef.current = null;
+          setGuides({ x: [], y: [] });
+          return;
+        }
         drag.moved = true;
         let [mx, my] = [x - drag.startX, y - drag.startY];
         const next: Guides = { x: [], y: [] };
@@ -10395,6 +10426,10 @@ export function App() {
         setGuides((g) =>
           g.x[0] === next.x[0] && g.y[0] === next.y[0] ? g : next,
         );
+        // By whole pixels, as a box picked afresh lies on them: carried to
+        // 383.3, a cut and paste back left a seam round the piece.
+        mx = Math.round(mx);
+        my = Math.round(my);
         // Restated from where the region was when the drag began, not
         // nudged along from where it is now: one entry in history for
         // the whole drag, and an Escape that lands exactly back.
@@ -10573,6 +10608,7 @@ export function App() {
         drag.b0 && drag.snapX && drag.snapY && !(e.ctrlKey || e.metaKey);
       const next: Guides = { x: [], y: [] };
       const marks: Gap[] = [];
+      const held = { x: false, y: false };
       if (snapping) {
         const tol = prefs.snap / view.zoom;
         const b = drag.b0!;
@@ -10600,8 +10636,20 @@ export function App() {
           if (!even) continue;
           if (axis === "x") mx += even.delta;
           else my += even.delta;
+          held[axis] = true;
           marks.push(...even.marks);
         }
+        held.x ||= sx.guide !== null;
+        held.y ||= sy.guide !== null;
+      }
+      // By whole pixels where nothing has caught it: always for pictures,
+      // which between pixels are drawn again softer, and for anything where
+      // the page is shown no larger than it is, and a pointer's step is a
+      // pixel or more — a photograph dragged across a fitted page came to
+      // rest at 73.41 and lost its edge.
+      if (view.zoom <= 1 || (drag.moving ?? []).every(({ id }) => layerAt(id)?.kind === "raster")) {
+        if (!held.x) mx = Math.round(mx);
+        if (!held.y) my = Math.round(my);
       }
       setSpacing((was) =>
         was.length === marks.length &&
@@ -10636,6 +10684,8 @@ export function App() {
    * document it was taken from — the same way the layer clipboard does.
    * Null until something has been copied. */
   const styleClip = useRef<string | null>(null);
+  /** The document it was copied from, whose palette its colours' names are. */
+  const styleClipFrom = useRef<WasmSession | null>(null);
 
   /** The develop settings of the raw layer whose style was copied. */
   const styleDevelop = useRef<string | null>(null);
@@ -10643,6 +10693,7 @@ export function App() {
     if (!session || selected === null) return;
     try {
       styleClip.current = session.copy_style(selected);
+      styleClipFrom.current = session;
       // A raw layer's look is its development as much as its opacity:
       // Lightroom's copy and paste of settings is where a photographer's
       // hands go, and pasted on raw layers the look alone did nothing.
@@ -10699,7 +10750,18 @@ export function App() {
     if (ids.length === 0) return;
     const mark = session.history_mark();
     try {
-      session.paste_style(styleClip.current, new Float64Array(ids));
+      // In another document its colours are what they were, not what the
+      // names mean here: every palette's first entry is "Swatch 1", and a
+      // red look pasted beside a blue one came in blue.
+      const look =
+        styleClipFrom.current === session
+          ? styleClip.current
+          : JSON.stringify(
+              JSON.parse(styleClip.current, (_, v) =>
+                v && typeof v === "object" && v.Named && "means" in v.Named ? v.Named.means : v,
+              ),
+            );
+      session.paste_style(look, new Float64Array(ids));
     } catch (err) {
       alert(`Paste style: ${said(err)}`);
       return;
@@ -15969,6 +16031,19 @@ export function App() {
   const maskWithSelectedShape = (replace?: unknown) => {
     if (!session || selected === null || !selectedKind) return;
     if (typeof selectedKind !== "object" || !("Vector" in selectedKind)) return;
+    // A straight line has no inside to show anything through: the layer
+    // under it vanished, and the line was used up.
+    const path = selectedKind.Vector.shape;
+    if (
+      typeof path === "object" &&
+      "Path" in path &&
+      path.Path.points.length < 3 &&
+      !(path.Path.handles ?? []).some((h) => h.some((v) => v !== 0)) &&
+      !(path.Path.subpaths ?? []).length
+    ) {
+      alert("A line has no inside to mask with. Draw a closed shape over the layer instead.");
+      return;
+    }
     const parent = layerAt(selected)?.parent;
     const siblings = layers.filter((l) => l.parent === parent);
     // The panel lists topmost first, so the layer below is the next row.
@@ -16047,7 +16122,12 @@ export function App() {
   // question did not know of, and New threw it away unasked.
   const unsavedNow = () =>
     session
-      ? session.history_mark() !== savedAt || (inlineText !== null && inlineBack.current.length > 0)
+      ? session.history_mark() !== savedAt ||
+        // On the canvas, once something has been typed; anywhere else, what
+        // the panel is previewing and has not yet settled — the words in
+        // its Text box until the box is left, a slider under the arrows:
+        // another file opened then asked nothing, and they were gone.
+        (inlineText !== null ? inlineBack.current.length > 0 : session.previewing())
       : false;
   // And a path half drawn is work too.
   const unsaved = unsavedNow() || (tool === "Pen" && penPoints.length >= 2);
@@ -20987,7 +21067,7 @@ export function App() {
                             aria-pressed={t === tool}
                     onClick={() => {
                       setTool(t);
-                      setPenPoints([]);
+                      if (t !== "Pen") setPenPoints([]);
                     }}
                     title={toolTitle(t)}
                     aria-label={t}
@@ -21036,7 +21116,7 @@ export function App() {
                             aria-pressed={s === tool}
                         onClick={() => {
                           setTool(s);
-                          setPenPoints([]);
+                          if (s !== "Pen") setPenPoints([]);
                           setMoreOpen(false);
                         }}
                         title={toolTitle(s)}
@@ -21400,6 +21480,9 @@ export function App() {
                 aria-pressed={linkedSwatch === sw.name}
                 onKeyDown={chipKeys(() => setPalette(swatches.filter((_, j) => j !== i)))}
                 onClick={(e) => {
+                  // The second press of a double-click falls on whatever
+                  // the first slid under it.
+                  if (e.detail > 1) return;
                   if (e.altKey) {
                     setPalette(swatches.filter((_, j) => j !== i));
                     return;
@@ -21426,7 +21509,10 @@ export function App() {
             ))}
             <button
               className="swatch add"
-              onClick={() => {
+              onClick={(e) => {
+                // A double-click keeps it once: the new chip came up under
+                // the second press, which recoloured what was picked.
+                if (e.detail > 1) return;
                 // A name no colour in the document stands for: named by
                 // its hex, two of the same colour were one name (the
                 // second's change moved both), and a colour let go of
@@ -21438,7 +21524,16 @@ export function App() {
                 } catch {
                   taken = [];
                 }
-                const used = new Set([...taken, ...swatches.map((sw) => sw.name)]);
+                // Nor one a copied look or a fill put away stands for,
+                // which may come back.
+                const kept = [
+                  styleClipFrom.current === session ? styleClip.current : null,
+                  session ? JSON.stringify([...putAwayIn(session).values()]) : null,
+                ];
+                const named = kept.flatMap((json) =>
+                  [...(json ?? "").matchAll(/"Named":\{"name":("(?:[^"\\]|\\.)*")/g)].map((m) => JSON.parse(m[1]) as string),
+                );
+                const used = new Set([...taken, ...named, ...swatches.map((sw) => sw.name)]);
                 let n = swatches.length + 1;
                 while (used.has(`Swatch ${n}`)) n++;
                 setPalette([
@@ -21473,7 +21568,9 @@ export function App() {
                   onKeyDown={chipKeys(() =>
                     setPrefs((p) => ({ recentColors: p.recentColors.filter((c) => c !== hex) })),
                   )}
-                  onClick={() => applyColour(hex)}
+                  // Used, it goes to the front of the row, and the second
+                  // press of a double-click fell on its neighbour.
+                  onClick={(e) => e.detail < 2 && applyColour(hex)}
                 />
               ))}
             </div>
@@ -24296,7 +24393,10 @@ export function App() {
                         <button
                           className="mask-button"
                           aria-label={`Remove ${effectTitle(effect)}`}
-                          onClick={() =>
+                          // (Not twice for a double-click, whose second
+                          // press fell on the next one's.)
+                          onClick={(e) =>
+                            e.detail < 2 &&
                             setEffects(
                               selectedEffects.filter((_, i) => i !== at),
                             )
@@ -28417,7 +28517,8 @@ function StopList({
           <button
             className="stop-remove"
             disabled={stops.length <= 2}
-            onClick={() =>
+            onClick={(e) =>
+              e.detail < 2 &&
               onChange(
                 stops.filter((_, j) => j !== i),
                 false,
@@ -28600,7 +28701,19 @@ type PaintedWith = Extract<NodeKind, { Vector: unknown }>["Vector"];
 /** What each layer was filled and bordered with as its box was unticked,
  * for the box ticked again: it came back in the default blue, its ramp gone.
  * By the document, and kept while the layer is let go of and picked again. */
-type PutAway = Map<NodeId, { fill?: Partial<PaintedWith>; stroke?: PaintedWith["stroke"] }>;
+type PutAway = Map<
+  NodeId,
+  {
+    fill?: Partial<PaintedWith>;
+    stroke?: PaintedWith["stroke"];
+    /** The ramps it had of each kind, and the solid fill it was given in
+     * their place: chosen again, a ramp's stops and its line were lost. */
+    ramps?: { linear?: PaintedWith["gradient"]; radial?: PaintedWith["gradient"]; conic?: PaintedWith["gradient"] };
+    last?: { stops: GradientStop[]; solid: string };
+    /** A frame's ground. */
+    ground?: AuthoredColor;
+  }
+>;
 const putAways = new WeakMap<WasmSession, PutAway>();
 function putAwayIn(session: WasmSession): PutAway {
   let of = putAways.get(session);
@@ -29893,16 +30006,19 @@ function KindProps({
           <input
             type="checkbox"
             checked={f.background !== null}
-            onChange={(e) =>
+            onChange={(e) => {
+              // Put back as it was, as a fill is.
+              if (!e.target.checked && layer != null)
+                putAway.set(layer, { ...putAway.get(layer), ground: f.background ?? undefined });
               onEdit(
                 ground(
                   e.target.checked
-                    ? inkOf("#ffffff")
+                    ? (layer == null ? undefined : putAway.get(layer)?.ground) ?? inkOf("#ffffff")
                     : null,
                 ),
                 false,
-              )
-            }
+              );
+            }}
             aria-label="Frame has a ground"
           />
           Paint a ground
@@ -29924,9 +30040,15 @@ function KindProps({
       return { fill: null, gradient: null };
     };
     const bordered = (on: boolean): typeof v.stroke => {
+      if (on && away?.stroke) {
+        // A swell is a width an anchor, and the path may have others now.
+        const anchors = typeof v.shape === "object" && "Path" in v.shape ? v.shape.Path.points.length : 0;
+        const widths = away.stroke.widths ?? [];
+        return widths.length === anchors ? away.stroke : { ...away.stroke, widths: [] };
+      }
       if (on)
         return (
-          away?.stroke ?? {
+          {
             color: authored("#1a1a1e"),
             width: 4,
             widths: [],
@@ -30023,8 +30145,27 @@ function KindProps({
       return { from: start, to: [start[0] + stored[0], start[1] + stored[1]] as [number, number] };
     };
     const setFillKind = (next: string) => {
-      const stops = gradStops.length ? gradStops : startingStops();
-      if (next === "solid") return patch({ gradient: null });
+      const was = layer == null ? undefined : putAway.get(layer);
+      const ramps = grad ? { ...was?.ramps, [fillKind]: grad } : was?.ramps;
+      if (next === "solid") {
+        // One drawn on a shape that had no fill has none under it: given
+        // none, the shape was emptied.
+        const fill = v.fill ?? gradStops[0]?.color ?? authored("#6c8cff");
+        if (layer != null) putAway.set(layer, { ...was, ramps, last: { stops: gradStops, solid: JSON.stringify(fill) } });
+        return patch({ gradient: null, fill });
+      }
+      if (layer != null && grad) putAway.set(layer, { ...was, ramps });
+      const stops = gradStops.length
+        ? gradStops
+        : was?.last && was.last.solid === JSON.stringify(v.fill)
+          ? was.last.stops
+          : startingStops();
+      // Along the line it had, where it was of this kind before.
+      const had = ramps?.[next as "linear" | "radial" | "conic"];
+      if (had) {
+        const [[kindOf, body]] = Object.entries(had) as [string, object][];
+        return patch({ gradient: { [kindOf]: { ...body, stops } } as unknown as PaintedWith["gradient"] });
+      }
       if (next === "linear")
         return patch({ gradient: { Linear: { ...endpoints(0), stops } } });
       // From the top, as a colour wheel starts.
