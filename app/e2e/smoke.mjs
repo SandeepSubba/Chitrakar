@@ -8743,33 +8743,35 @@ assert(
   const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
   await page.keyboard.press("Escape");
   await setColor("Fill colour", "#aa3355");
-  await pickTool("Ellipse");
-  await page.mouse.move(...at(100, 60));
+  // A curved line, and then the shape it covers.
+  await pickTool("Brush");
+  await page.mouse.move(...at(80, 200));
   await page.mouse.down();
-  await page.mouse.move(...at(300, 240), { steps: 6 });
+  for (let i = 1; i <= 24; i++) {
+    const a = (i / 24) * Math.PI;
+    await page.mouse.move(...at(200 - 120 * Math.cos(a), 200 - 120 * Math.sin(a)));
+  }
   await page.mouse.up();
-  await page.waitForTimeout(250);
-  await pickTool("Move");
-  await page.locator(".panel ul li", { hasText: "Ellipse" }).first().click();
-  await page.waitForTimeout(200);
-  // Moved out by a little, the ellipse becomes a traced path.
-  promptAnswer = "6";
-  await menuClick("Layer", "Offset path…");
   await page.waitForTimeout(300);
-  promptAnswer = "";
+  await pickTool("Move");
+  await page.locator(".panel ul li").first().click();
+  await page.waitForTimeout(200);
+  await menuClick("Layer", "Stroke to shape");
+  await page.waitForTimeout(300);
   const spots = [
     [200, 150],
-    [96, 150],
-    [92, 150],
-    [200, 56],
-    [200, 50],
+    [200, 80],
+    [115, 115],
+    [285, 115],
+    [200, 60],
+    [200, 100],
   ];
   const look = () => Promise.all(spots.map(([x, y]) => canvasPixel(x, y)));
   const before = await look();
   await pickTool("Node");
   await page.waitForTimeout(200);
   const many = await page.locator(".anchor").count();
-  assert(many > 40, `the offset outline is many short steps (${many} anchors)`);
+  assert(many > 40, `the line's outline is many short steps (${many} anchors)`);
   await pickTool("Move");
   promptAnswer = "0.5";
   await menuClick("Layer", "Simplify path…");
@@ -8778,7 +8780,7 @@ assert(
   await pickTool("Node");
   await page.waitForTimeout(200);
   const few = await page.locator(".anchor").count();
-  assert(few > 0 && few <= 12, `simplified, it is a handful of anchors (${many} -> ${few})`);
+  assert(few > 0 && few <= many / 3, `simplified, it is a handful of anchors (${many} -> ${few})`);
   await pickTool("Move");
   const after = await look();
   assert(
@@ -25118,6 +25120,98 @@ assert(
   await ctx.close();
 }
 
+// 9cv2. A browser opened again with its tabs: one looked at before another
+// offers that one's draft, says whose it is, and gives it up when its own
+// tab is looked at. Discarded there, the work had been gone for good, and its
+// own tab offered nothing.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const tab = async (name) => {
+    const p = await ctx.newPage();
+    p.on("dialog", (d) => d.accept());
+    await p.goto("http://localhost:8123/");
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(1300);
+    await p.fill('input[aria-label="Document name"]', name);
+    await p.keyboard.press("Enter");
+    await p.evaluate(() => document.activeElement?.blur());
+    const r = await p.locator("#engine-page").boundingBox();
+    await p.keyboard.press("r");
+    await p.mouse.move(r.x + 30, r.y + 30);
+    await p.mouse.down();
+    await p.mouse.move(r.x + 90, r.y + 90, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(2300);
+    return p;
+  };
+  const a = await tab("A work");
+  const b = await tab("B work");
+  const bar = (p) => p.locator(".recover:not(.import-notes)");
+  for (const p of [a, b]) await p.goto("about:blank");
+  await b.goto("http://localhost:8123/");
+  await b.waitForSelector(".recover");
+  assert((await bar(b).textContent()).includes("last session"), `a tab's own work is offered first (${await bar(b).textContent()})`);
+  await b.click(".recover >> text=Restore");
+  await b.waitForTimeout(900);
+  assert((await bar(b).textContent()).includes("A work"), `then the other's, by its name (${await bar(b).textContent()})`);
+  await a.goto("http://localhost:8123/");
+  await a.waitForSelector(".recover", { timeout: 8000 });
+  await b.waitForTimeout(300);
+  assert((await bar(b).count()) === 0, "and it is given up to its own tab when that is looked at");
+  await a.click(".recover >> text=Restore");
+  await a.waitForTimeout(900);
+  assert(
+    (await a.inputValue('input[aria-label="Document name"]')) === "A work" &&
+      (await b.inputValue('input[aria-label="Document name"]')) === "B work",
+    "each tab has its own work back",
+  );
+  await ctx.close();
+}
+
+// 9cv3. A PDF opened over work whose draft was just written, and let go of
+// after a while: the work is there. Let go of itself in that time, it was
+// an empty page, and the draft of it with it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1300);
+  const r = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("r");
+  await p.mouse.move(r.x + 30, r.y + 30);
+  await p.mouse.down();
+  await p.mouse.move(r.x + 90, r.y + 90, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(1500);
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>",
+    "<< /Length 32 >>\nstream\n1 0 0 rg 20 20 100 50 re f       \nendstream",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const at = objs.map((o, i) => {
+    const here = pdf.length;
+    pdf += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    return here;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 6\n0000000000 65535 f \n${at.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  await p.locator('input[accept^=".chitra,"]').setInputFiles({ name: "two.pdf", mimeType: "application/pdf", buffer: Buffer.from(pdf) });
+  await p.waitForSelector('[role=dialog]', { timeout: 15000 });
+  await p.waitForTimeout(5000);
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(500);
+  assert(
+    (await p.locator(".panel ul li .layer-name").allTextContents()).join() === "Rect 1",
+    "a PDF looked at for a while and let go of gives the page back as it was",
+  );
+  await ctx.close();
+}
+
 // 9da. The seventeenth audit, of the whole editor. A reload wrote its empty
 // page over the draft its own bar was offering; one tab wrote its stale
 // preferences over another's; Enter in a window went on to press what the
@@ -27976,6 +28070,20 @@ assert(
   await p.keyboard.press("Control+a");
   await p.keyboard.type("1.234.567");
   assert((await wide.inputValue()) === "1234567", `and so is 1.234.567 (${await wide.inputValue()})`);
+  // Put right half way: the point taken out is out.
+  await wide.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("2.5");
+  await p.keyboard.press("Backspace");
+  await p.keyboard.press("Backspace");
+  await p.keyboard.type(".75");
+  assert((await wide.inputValue()) === "2.75", `2.5 put right to 2.75 is that (${await wide.inputValue()})`);
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("12.5");
+  await p.keyboard.press("Shift+ArrowLeft");
+  await p.keyboard.press("Shift+ArrowLeft");
+  await p.keyboard.type(".7");
+  assert((await wide.inputValue()) === "12.7", `and so is 12.5 with its end typed over (${await wide.inputValue()})`);
   await p.keyboard.press("Escape");
 
   // Copied, and the page loaded again.
@@ -27990,6 +28098,170 @@ assert(
   await p.keyboard.press("Control+v");
   await p.waitForTimeout(1200);
   assert(!told.some((t) => t.includes("another tab")), `a paste after a reload says nothing of another tab (${told})`);
+  await ctx.close();
+}
+
+// 9ez. The hundred-and-thirty-sixth audit. A click with the Gradient tool that
+// slips a pixel lays no ramp; a colour is kept as its picker closes, one step
+// each, and Escape after leaves it; a ramp's angle rests at nought on a turned
+// shape; a colour changed reaches every block of text picked; Detach is for
+// every follower picked; and a number typed at a locked layer is answered.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+  const p = await ctx.newPage();
+  const told = [];
+  p.on("dialog", async (d) => {
+    told.push(d.message());
+    await d.accept(d.type() === "prompt" ? d.defaultValue() : undefined);
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const steps = () => p.locator(".history li:not(.history-start):not(.future)").count();
+  const rows = p.locator(".layer-list li");
+  await p.keyboard.press("r");
+  await p.mouse.move(g.x + 60, g.y + 60);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 220, g.y + 180, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  let n = await steps();
+  await p.keyboard.press("g");
+  await p.mouse.move(g.x + 120, g.y + 110);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 121, g.y + 110);
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  assert((await steps()) === n, "a click with the Gradient tool that slips a pixel lays nothing");
+  await p.keyboard.press("v");
+  await p.waitForTimeout(100);
+
+  const choose = async (label, hex) => {
+    const well = p.locator(`input[aria-label="${label}"]`);
+    await well.focus();
+    await well.evaluate((el, v) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }, hex);
+    await p.waitForTimeout(120);
+  };
+  await choose("Fill color", "#ff0000");
+  await choose("Fill color", "#00ff00");
+  assert((await steps()) === n + 2, `two colours chosen are two steps (${(await steps()) - n})`);
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(100);
+  await rows.first().click();
+  assert(
+    (await p.locator('input[aria-label="Fill color"]').inputValue()) === "#00ff00",
+    "and Escape after leaves the colour chosen",
+  );
+
+  // Turned, with a ramp: its angle at the slider's near end.
+  const turn = p.locator('input[aria-label="Angle"]');
+  await turn.fill("45");
+  await turn.press("Enter");
+  await p.waitForTimeout(100);
+  await p.locator('select[aria-label="Fill type"]').selectOption({ label: "Linear gradient" });
+  await p.waitForTimeout(150);
+  const angle = p.locator('input[aria-label="Gradient angle"]');
+  await angle.focus();
+  await angle.press("Home");
+  await p.waitForTimeout(120);
+  assert((await angle.inputValue()) === "0", `a ramp's angle rests at nought (${await angle.inputValue()})`);
+  await angle.press("ArrowRight");
+  await p.waitForTimeout(120);
+  assert((await angle.inputValue()) === "1", "and goes on from there");
+
+  // A marquee lies on whole pixels wherever the page does on the screen.
+  await p.keyboard.press("m");
+  await p.mouse.move(g.x + 300.4, g.y + 60.3);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 380.7, g.y + 131.2, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(120);
+  const box = await p.locator('[aria-label="Keep what is picked"]').count();
+  await p.locator('[aria-label="Keep what is picked"]').click();
+  await p.waitForTimeout(150);
+  // (From the page's own corner, at the zoom it is seen at.)
+  const zoomed = g.width / 1280;
+  const edges = await p.evaluate(
+    ([gx, gy, z]) => {
+      const lines = document.querySelector(".ants polygon:not(.under)");
+      const at = lines.ownerSVGElement.getBoundingClientRect();
+      return lines
+        .getAttribute("points")
+        .trim()
+        .split(/\s+/)
+        .map((s) => s.split(",").map(Number))
+        .map(([x, y]) => [(x + at.x - gx) / z, (y + at.y - gy) / z]);
+    },
+    [g.x, g.y, zoomed],
+  );
+  const off = edges.flat().filter((v) => Math.abs(v - Math.round(v)) > 0.02);
+  assert(box === 1 && edges.length > 0 && off.length === 0, `a marquee's edges are whole pixels (${edges})`);
+  await p.keyboard.press("Control+d");
+  await p.keyboard.press("v");
+
+  // A number at a locked layer.
+  await p.keyboard.press("Escape");
+  await rows.first().click();
+  await p.locator('.layer-list li button[title="Lock layer"]').first().click();
+  await p.waitForTimeout(100);
+  told.length = 0;
+  const x = p.locator('input[aria-label="X position"]');
+  await x.fill("5");
+  await x.press("Enter");
+  await p.waitForTimeout(120);
+  assert(told.length === 1 && told[0].includes("locked"), `a place typed for a locked layer is answered (${told})`);
+
+  // Two blocks of text, one colour.
+  for (const y of [260, 380]) {
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(100);
+    await p.click('.toolbar button[aria-label="Text"]');
+    await p.mouse.click(g.x + 80, g.y + y);
+    await p.waitForTimeout(250);
+    await p.keyboard.type("Word");
+    await p.waitForTimeout(100);
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(150);
+  }
+  assert((await rows.count()) === 3, `two blocks of text over the shape (${await rows.count()})`);
+  await p.keyboard.press("v");
+  await rows.nth(0).click();
+  await rows.nth(1).click({ modifiers: [MOD] });
+  n = await steps();
+  await choose("Text color", "#ff0000");
+  assert((await steps()) === n + 1, "one step for the two of them");
+  for (const i of [1, 0]) {
+    // (Apart from the presses before, or it is a double-click, which renames.)
+    await p.waitForTimeout(600);
+    await rows.nth(i).click();
+    await p.waitForTimeout(120);
+    assert(
+      (await p.locator('input[aria-label="Text color"]').inputValue()) === "#ff0000",
+      `text ${i} took the colour`,
+    );
+  }
+  // Both following one style, and let go of together.
+  await p.locator('button[aria-label="Keep as a style"]').click();
+  await p.waitForTimeout(150);
+  await p.waitForTimeout(600);
+  await rows.nth(1).click({ modifiers: [MOD] });
+  await p.locator('button[aria-label^="Style "]').first().click();
+  await p.waitForTimeout(150);
+  await p.locator('button[aria-label="Detach from the style"]').click();
+  await p.waitForTimeout(150);
+  let following = 0;
+  for (const i of [1, 0]) {
+    await p.waitForTimeout(600);
+    await rows.nth(i).click();
+    await p.waitForTimeout(80);
+    following += await p.locator('button[aria-label="Detach from the style"]').count();
+  }
+  assert(following === 0, `Detach lets go of both (${following} still following)`);
   await ctx.close();
 }
 

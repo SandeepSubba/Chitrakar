@@ -1,8 +1,8 @@
-import { ask, askFor, confirmed, isGranted } from "./ask";
+import { ask, askFor, asking, confirmed, isGranted } from "./ask";
 import { cloneElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Icon, IconName } from "./icons";
-import { commaIsDecimal, readAmount } from "./numberText";
+import { commaIsDecimal, plainDigits, readAmount, readWritten } from "./numberText";
 import {
   findEntry,
   isTauri,
@@ -38,7 +38,7 @@ import { brushPath } from "./brushStroke";
 import { equalSpacing } from "./spacing";
 import { matchesIn, replaceIn, type FindOptions } from "./findReplace";
 import { FingerTaps, NONE_HELD, afterPress, wear, type Held } from "./touch";
-import { onLaunch, takeShared } from "./offline";
+import { hostAnswers, onLaunch, takeShared } from "./offline";
 import {
   ALWAYS_SHOWN,
   KEY_FAMILIES,
@@ -625,11 +625,61 @@ function sayPartsGone(names: string[]) {
  * it; `saved`, whether that file already held it. Written with the draft
  * in the same step. */
 type DraftNotes = { name: string; path: string; saved: boolean };
+/** What this tab is called to the others, kept with its session's storage:
+ * the same through a reload, and through the browser closed and opened
+ * again with its tabs. `tabWasHere` is whether it had one already, and so
+ * may have left a draft. */
+const [TAB_NAME, tabWasHere] = ((): [string, boolean] => {
+  const fresh = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  try {
+    const was = sessionStorage.getItem("chitrakar:tab");
+    if (was) return [was, true];
+    sessionStorage.setItem("chitrakar:tab", fresh);
+  } catch {
+    // No session storage: a new tab each time.
+  }
+  return [fresh, false];
+})();
+/** A slot's records, beside its parts. */
+const SLOT_KEYS = ["current", "parts", "pending", "name", "path", "saved", "owner"];
+/** Where a tab asks for its own draft back from one that is offering it. */
+const draftTalk: BroadcastChannel | null =
+  typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("chitrakar:draft-tabs") : null;
+/** This tab's own draft asked for of the others, a few times over, since a
+ * tab just loading has not read what it will offer: the slot it is in once
+ * one lets go of it, or `null`. A tab's draft was taken for a closed one's
+ * while the tab reloaded, or had not been looked at yet in a browser opened
+ * again: it was offered in the other tab, its own said nothing, and
+ * Discard there deleted it. */
+function askForMine(): Promise<number | null> {
+  if (!draftTalk) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let asks = 0;
+    const heard = (e: MessageEvent) => {
+      const said = e.data as { gave?: unknown; slot?: unknown } | null;
+      if (said?.gave !== TAB_NAME || typeof said.slot !== "number") return;
+      end(said.slot);
+    };
+    const ask = () => {
+      if (asks++ >= 6) end(null);
+      else draftTalk.postMessage({ want: TAB_NAME });
+    };
+    const timer = setInterval(ask, 200);
+    const end = (slot: number | null) => {
+      clearInterval(timer);
+      draftTalk.removeEventListener("message", heard);
+      resolve(slot);
+    };
+    draftTalk.addEventListener("message", heard);
+    ask();
+  });
+}
 function noteRecords(notes: DraftNotes): [string, string][] {
   return [
     [slotKey(draftSlot, "name"), notes.name],
     [slotKey(draftSlot, "path"), notes.path],
     [slotKey(draftSlot, "saved"), notes.saved ? "yes" : "no"],
+    [slotKey(draftSlot, "owner"), TAB_NAME],
   ];
 }
 /** The draft written at once, as the page is put away or left: the
@@ -926,7 +976,7 @@ async function putDraft(
     const others = new Set([...names, ...spare, ...(await partsListed(db, draftSlot))]);
     const gone = [...kept].filter((n) => !others.has(n));
     if (gone.length === 0) return false;
-    await draftWrite(db, [], ["current", "parts", "name", "path", "saved"].map((k) => slotKey(draftSlot, k)));
+    await draftWrite(db, [], SLOT_KEYS.filter((k) => k !== "pending").map((k) => slotKey(draftSlot, k)));
     await letGoOf(gone);
     return true;
   };
@@ -983,13 +1033,16 @@ type Draft = {
   name: string | null;
   path: string | null;
   saved: boolean;
+  /** The tab whose work it is (`TAB_NAME`); none for one kept before that
+   * was written down. */
+  owner: string | null;
 };
 async function getDraft(slot: number): Promise<Draft | null> {
   const db = await draftDb();
   if (!db) return null;
-  const [bytes, parts, name, path, saved] = await draftRead<unknown>(
+  const [bytes, parts, name, path, saved, owner] = await draftRead<unknown>(
     db,
-    ["current", "parts", "name", "path", "saved"].map((k) => slotKey(slot, k)),
+    ["current", "parts", "name", "path", "saved", "owner"].map((k) => slotKey(slot, k)),
   );
   if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null;
   let names: string[] = [];
@@ -1010,6 +1063,7 @@ async function getDraft(slot: number): Promise<Draft | null> {
     // A draft kept before this was written down is taken as unsaved: a
     // question too many is cheaper than work lost twice.
     saved: saved === "yes",
+    owner: typeof owner === "string" && owner ? owner : null,
   };
 }
 /** The first draft no open tab is keeping: this tab's own slot first
@@ -1017,6 +1071,13 @@ async function getDraft(slot: number): Promise<Draft | null> {
 async function offeredDraft(skip: Set<number> = new Set()): Promise<Draft | null> {
   const held = await slotsHeld();
   const order = [draftSlot, ...[...Array(DRAFT_SLOTS).keys()].filter((n) => n !== draftSlot)];
+  // This tab's own work first, wherever it has been moved to.
+  if (tabWasHere) {
+    const db = await draftDb();
+    const owners = db ? await draftRead<unknown>(db, order.map((n) => slotKey(n, "owner"))) : [];
+    const mine = new Set(order.filter((_, i) => owners[i] === TAB_NAME));
+    order.sort((a, b) => Number(mine.has(b)) - Number(mine.has(a)));
+  }
   for (const n of order) {
     if (skip.has(n)) continue;
     // This tab's own slot, or one it already holds for a draft it is
@@ -1135,7 +1196,7 @@ function releaseMovedSlot(n: number) {
 async function moveDraft(from: number): Promise<number | null> {
   const db = await draftDb();
   if (!db) return null;
-  const keys = ["current", "parts", "pending", "name", "path", "saved"];
+  const keys = SLOT_KEYS;
   for (let n = 0; n < DRAFT_SLOTS; n++) {
     if (n === from) continue;
     const release = await holdSlot(n);
@@ -1171,7 +1232,7 @@ async function clearDraft(slot: number = draftSlot, keepParts = false): Promise<
   if (slot < 0) return;
   const db = await draftDb();
   if (!db) return;
-  const keys = ["current", "parts", "pending", "name", "path", "saved"].map((k) => slotKey(slot, k));
+  const keys = SLOT_KEYS.map((k) => slotKey(slot, k));
   let parts: string[] = [];
   if (!keepParts) {
     const others = await partsListed(db, slot);
@@ -2972,7 +3033,19 @@ function regionOutline(drag: ToolDrag, square: boolean): Region | null {
     h: Math.abs(hh),
     ellipse: drag.tool === "Select ellipse",
   };
-  return box.w < 0.5 || box.h < 0.5 ? null : box;
+  if (box.w < 0.5 || box.h < 0.5) return null;
+  if (box.ellipse) return box;
+  // A box on whole pixels, as every editor draws one: the page seldom lies
+  // on the screen's own, and cut out and pasted back in place a piece was
+  // a fifth see-through all round.
+  const [x0, y0] = [Math.round(box.x), Math.round(box.y)];
+  return {
+    ...box,
+    x: x0,
+    y: y0,
+    w: Math.max(1, Math.round(box.x + box.w) - x0),
+    h: Math.max(1, Math.round(box.y + box.h) - y0),
+  };
 }
 
 interface PanDrag {
@@ -3054,7 +3127,15 @@ const passingRow = (id: string) => id.startsWith("recent-") || id.startsWith("st
  * anything that is not one. Read with `Number` alone, these did nothing
  * and said nothing. */
 function typedNumber(answer: string): number | null {
-  const t = answer.trim().replace(/\s*(?:px|pixels?)$/i, "").replace(/\s+/g, "");
+  const t = plainDigits(answer.trim().replace(/\s*(?:px|pixels?)$/i, ""))
+    .replace(/\s+/g, "")
+    .replace(/^\u2212/, "-");
+  // Where the comma is the decimal, 1.500 is fifteen hundred and 1,500 one
+  // and a half, as every box of numbers there reads them.
+  if (commaIsDecimal() && /^[-+]?(\d{1,3}(\.\d{3})+(,\d+)?|\d+,\d+)$/.test(t)) {
+    const v = Number(readWritten(t, true));
+    return Number.isFinite(v) ? v : null;
+  }
   // Written as a person writes a number: digits, a sign, one decimal
   // point or comma. "1,000" is a thousand to some and one to others, so
   // it is not taken as either; "0x10" and "1e3" were read as 16 and
@@ -3213,6 +3294,10 @@ export function App() {
    * engine's memory, the sixth large file opened in a visit found none
    * and stopped the engine. */
   const replaced = useRef(new Set<WasmSession>());
+  /** The one a file being opened may bring back, if it is not opened after
+   * all: a raw or a PDF whose window is let go of. `openedOver` says so
+   * until the file is asked for, and this from then on. */
+  const mayComeBack = useRef<WasmSession | null>(null);
   /** What is still being written from a document (a set of exports, its
    * draft), which waits for that to end before it is let go of. */
   const beingWritten = useRef(new Map<WasmSession, number>());
@@ -3220,6 +3305,17 @@ export function App() {
     for (const s of only ? [only] : [...replaced.current]) {
       if (s === liveSession.current) replaced.current.delete(s);
       else if (replaced.current.has(s) && !beingWritten.current.has(s) && openedOver.current?.session !== s) {
+        // Not while the file opened over it is still to be placed: let go
+        // of as its draft ended, a PDF's window cancelled after a few
+        // seconds left an empty page, and that was drafted over the work.
+        if (only && mayComeBack.current === s) {
+          const now = liveSession.current;
+          if (!now || (now.history_mark() === 0 && JSON.parse(now.layers_json()).length === 0)) {
+            setTimeout(() => letGoOfReplaced(s), 3000);
+            continue;
+          }
+        }
+        if (mayComeBack.current === s) mayComeBack.current = null;
         replaced.current.delete(s);
         emptied.add(s);
         s.let_go();
@@ -4325,6 +4421,27 @@ export function App() {
     if (!prefs.keepDraft) return;
     offerRead.current = slotReady.current
       .then(() => offeredDraft())
+      .then(async (draft) => {
+        // A tab that was here before, and finds none of its own: asked of
+        // the others, one of which may have taken it for a closed tab's.
+        if (!tabWasHere || draft?.owner === TAB_NAME || (draft && draft.owner === null)) return draft;
+        const slot = await askForMine();
+        if (slot === null) return draft;
+        // (Let go of a moment after it is said to be.)
+        let release: (() => void) | null = null;
+        for (let i = 0; slot !== draftSlot && !release && i < 10; i++) {
+          release = await holdSlot(slot);
+          if (!release) await new Promise((r) => setTimeout(r, 50));
+        }
+        const mine = release || slot === draftSlot ? await getDraft(slot) : null;
+        if (!mine) {
+          release?.();
+          return draft;
+        }
+        if (draft && draft.slot !== draftSlot) releaseMovedSlot(draft.slot);
+        if (release) movedSlotLocks.set(slot, release);
+        return mine;
+      })
       .then((draft) => {
         if (!draft) return;
         // Known at once to a draft about to be written, not a render on.
@@ -4351,6 +4468,32 @@ export function App() {
       });
     return movingDraft.current;
   };
+  // A tab asking for its own draft back, which this one is offering and
+  // has not answered: given up, and the bar with it.
+  useEffect(() => {
+    if (!draftTalk) return;
+    const asked = async (e: MessageEvent) => {
+      const want = (e.data as { want?: unknown } | null)?.want;
+      const offered = recoverableRef.current;
+      if (typeof want !== "string" || want === TAB_NAME || !offered || offered.owner !== want) return;
+      if (restoring.current === offered) return;
+      try {
+        // Out of this tab's own slot, where it can be held for the other.
+        if (offered.slot === draftSlot) await moveOfferedOut();
+      } catch {
+        return;
+      }
+      if (recoverableRef.current !== offered && recoverableRef.current?.slot !== offered.slot) return;
+      recoverableRef.current = null;
+      setRecoverable(null);
+      releaseMovedSlot(offered.slot);
+      draftTalk.postMessage({ gave: want, slot: offered.slot });
+      offerNextDraft(offered.slot);
+    };
+    const heard = (e: MessageEvent) => void asked(e);
+    draftTalk.addEventListener("message", heard);
+    return () => draftTalk.removeEventListener("message", heard);
+  });
   /** A draft answered, Restore or Discard: the next one a closed tab
    * left, if there is one, is offered after it. */
   const offerNextDraft = (done: number) => {
@@ -5869,6 +6012,9 @@ export function App() {
       const held = mouse
         ? handleDragRef.current !== null ||
           rotateDragRef.current !== null ||
+          // A click with the Gradient tool that slipped a pixel laid a
+          // ramp a pixel long over the shape clicked.
+          gradToolRef.current !== null ||
           (toolDragRef.current?.tool === "Move" && toolDragRef.current.target !== undefined) ||
           !!toolDragRef.current?.region
         : handleHeldRef.current();
@@ -10993,7 +11139,7 @@ export function App() {
       }
     }
     if (cmds.length > 0) run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
-    else if (refused !== null) alert(`Reset corners: ${said(refused)}`);
+    if (refused !== null) alert(`Reset corners: ${said(refused)}`);
   };
 
   // Resize handles: drag scales the node, anchored at the opposite corner.
@@ -11898,8 +12044,21 @@ export function App() {
       if ((e.target as Element | null)?.closest?.(".effect")) return;
       endGestureRef.current();
     };
+    // A colour chosen is a colour kept, as its picker closes: held until the
+    // well was left, Escape put the old one back, a cut lost it, and two
+    // chosen one after the other were one step.
+    const chosen = (e: Event) => {
+      const at = e.target;
+      if (!(at instanceof HTMLInputElement) || at.type !== "color" || at.closest(".modal, .straighten-panel")) return;
+      // After the change itself is heard.
+      queueMicrotask(() => endGestureRef.current());
+    };
+    document.addEventListener("change", chosen);
     document.addEventListener("pointerdown", down, true);
-    return () => document.removeEventListener("pointerdown", down, true);
+    return () => {
+      document.removeEventListener("change", chosen);
+      document.removeEventListener("pointerdown", down, true);
+    };
   }, []);
 
   /** Every text layer's block, read from the engine, beside its id. */
@@ -13705,9 +13864,10 @@ export function App() {
       typeof given === "string" ? given : askFor("How many shapes between the two? (1 to 100)", "5", blendSelection);
     if (answer === null) return;
     const typed = typedNumber(answer);
-    const steps = typed === null ? NaN : Math.round(typed);
-    if (!Number.isFinite(steps) || steps < 1) {
-      alert(`Blend: “${answer}” is not a number of shapes — type one or more, such as 5.`);
+    const steps = typed ?? NaN;
+    // (Half a shape was made one, and two and a half were three.)
+    if (!Number.isInteger(steps) || steps < 1) {
+      alert(`Blend: “${answer}” is not a number of shapes — type a whole number, one or more, such as 5.`);
       return;
     }
     // A hundred at the most, said rather than quietly made instead.
@@ -14463,7 +14623,7 @@ export function App() {
     return [space.a * ux + space.c * uy + space.e, space.b * ux + space.d * uy + space.f];
   };
   const setAngle = (degrees: number) => {
-    if (!session || selected === null || !selBounds || selBounds.length !== 4 || selectedLocked()) {
+    if (!session || selected === null || !selBounds || selBounds.length !== 4 || lockedAgainst("Turn")) {
       return;
     }
     const t = toTransform(session.transform_of(selected));
@@ -14518,7 +14678,7 @@ export function App() {
   /** Lean the picked layer's sides to an angle, keeping its turn, its
    * scale and the middle of its box where they are. */
   const setSkew = (degrees: number) => {
-    if (!session || selected === null || selectedLocked()) return;
+    if (!session || selected === null || lockedAgainst("Skew")) return;
     const lb = session.local_bounds_of(selected);
     if (lb.length !== 4) {
       if (degrees !== 0) alert("A straight line has no box to lean: drag its ends instead.");
@@ -14650,7 +14810,7 @@ export function App() {
       if (drag.part === "centre") next = { Conic: { ...con, center: [u, v] } };
       else if (drag.part === "angle") {
         const deg = (Math.atan2(v - con.center[1], u - con.center[0]) * 180) / Math.PI;
-        next = { Conic: { ...con, angle: Math.round(deg < 0 ? deg + 360 : deg) } };
+        next = { Conic: { ...con, angle: Math.round(deg < 0 ? deg + 360 : deg) % 360 } };
       }
     } else {
       const rad = g.Radial;
@@ -15356,13 +15516,21 @@ export function App() {
       : null;
   })();
 
+  /** Whether the picked layer is locked, said: a number typed into a locked
+   * layer's box was dropped with no word, where a flip of it is told. */
+  const lockedAgainst = (what: string): boolean => {
+    if (!selectedLocked()) return false;
+    alert(`${what}: that layer is locked, and a locked layer stays as it is.`);
+    return true;
+  };
+
   /** Type an exact position or size. Moving is a translation in the
    * layer's own parent space; resizing scales it about its own top-left,
    * exactly as dragging the south-east handle does. For a turned layer the
    * box is the one around it, so a size typed there is the size of that
    * box rather than of the layer's own axes. */
   const setGeometry = (field: "x" | "y" | "w" | "h", value: number) => {
-    if (!session || selected === null || !selBox || selectedLocked()) return;
+    if (!session || selected === null || !selBox || lockedAgainst(field === "x" || field === "y" ? "Move" : "Resize")) return;
     const [x, y, w, h] = selBox;
     const t0 = toTransform(session.transform_of(selected));
     if (field === "x" || field === "y") {
@@ -15596,7 +15764,7 @@ export function App() {
    * itself goes away and its outline becomes what shows of the layer.
    * A mask is written in its owner's parent space, and both layers share
    * a parent, so the shape's own transform carries over unchanged. */
-  const maskWithSelectedShape = () => {
+  const maskWithSelectedShape = (replace?: unknown) => {
     if (!session || selected === null || !selectedKind) return;
     if (typeof selectedKind !== "object" || !("Vector" in selectedKind)) return;
     const parent = layerAt(selected)?.parent;
@@ -15614,7 +15782,12 @@ export function App() {
       alert(`${below.name} ${below.locked ? "is locked" : "is in a locked group"}, so its mask is left as it is.`);
       return;
     }
-    if (below.has_mask && !confirmed(`${below.name} already wears a mask. Replace it with the shape?`, maskWithSelectedShape)) return;
+    // (Asked once: the shell asks again of the whole of this, and the
+    // second question would put the first again.)
+    const over = () => maskWithSelectedShape(true);
+    if (replace !== true && below.has_mask && !confirmed(`${below.name} already wears a mask. Replace it with the shape?`, over)) return;
+    // The shape is used up: copies of it would show nothing, as Delete says.
+    if (!copiesAllow([selected], "using the shape as a mask", over)) return;
     // Named for what it did: "Multiple edits" said nothing.
     const masked: Command = {
       Batch: [
@@ -15781,6 +15954,32 @@ export function App() {
           return v.stroke
             ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]
             : [];
+        });
+        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+      }
+    }
+    // And a block of text's colour, every block of text's.
+    if (
+      session &&
+      others.length > 0 &&
+      was &&
+      typeof was === "object" &&
+      "Text" in was &&
+      typeof kind === "object" &&
+      "Text" in kind
+    ) {
+      const [a, b] = [was.Text, kind.Text];
+      const rest = (t: typeof a) => JSON.stringify({ ...t, fill: null });
+      if (JSON.stringify(a.fill) !== JSON.stringify(b.fill) && rest(a) === rest(b)) {
+        const more = others.flatMap((id): Command[] => {
+          if (layerAt(id)?.kind !== "text") return [];
+          try {
+            const k = JSON.parse(session.kind_json(id)) as NodeKind;
+            if (!k || typeof k !== "object" || !("Text" in k)) return [];
+            return [{ SetKind: { id, kind: { Text: { ...k.Text, fill: withAlphaOf(b.fill, k.Text.fill) } } } }];
+          } catch {
+            return [];
+          }
         });
         if (more.length > 0) cmd = { Batch: [cmd, ...more] };
       }
@@ -16844,6 +17043,7 @@ export function App() {
     pendingOpen.current = null;
     const before = openedOver.current;
     openedOver.current = null;
+    mayComeBack.current = before?.session ?? null;
     placeImageFile(
       file,
       before
@@ -16854,6 +17054,7 @@ export function App() {
             // Another opened since the file was asked for has had this
             // one let go of.
             if (emptied.has(s)) return;
+            mayComeBack.current = null;
             liveSession.current = s;
             setSession(s);
             setDocumentSize(s.width, s.height);
@@ -17020,8 +17221,15 @@ export function App() {
       // A file whose parts point outside it (or back at themselves) is
       // damaged, said as such: it was "a camera this editor does not
       // know yet", and the browser's own words after it.
+      // And with a network, one that will not come is an older build's, gone
+      // since the editor was updated: trying again could not help, and it
+      // was said that there was no network.
+      const unfetched = /could not be fetched/.test(String(err));
+      const old = unfetched && navigator.onLine !== false && (await hostAnswers());
       alert(
-        navigator.onLine === false || /could not be fetched/.test(String(err))
+        old
+          ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: the editor has been updated since this window was opened, and the raw reader this window needs is gone. Save your work, then reload the page.`
+          : navigator.onLine === false || unfetched
           ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: the raw reader is not on this device yet, and there is no network to fetch it. Open a raw file once online and it is kept.\n\n(${err})`
           : /outside the bounds/i.test(String(err))
             ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: the file is damaged (its parts point outside it).`
@@ -19190,6 +19398,9 @@ export function App() {
     setNativeMenu(
       menusRef.current,
       (id) => {
+        // The system's menu bar is over every window of ours: a question
+        // is answered first, as the page under it waits.
+        if (asking()) return;
         for (const m of menusRef.current) {
           const row = findEntry(m.entries, id);
           if (row) {
@@ -19252,7 +19463,11 @@ export function App() {
       )}
       {recoverable && !importing && (
         <div className="recover" role="status">
-          <span>A draft from your last session is here.</span>
+          <span>
+            {recoverable.owner === null || recoverable.owner === TAB_NAME
+              ? "A draft from your last session is here."
+              : `A draft${recoverable.name ? ` of “${recoverable.name}”` : ""} is here, from another tab or an earlier visit.`}
+          </span>
           <button
             type="button"
             onClick={async () => {
@@ -20346,7 +20561,11 @@ export function App() {
               // Asked again where it had to wait: a draft restored, or a
               // picture placed, before the engine was there is on the page
               // now, and went without a word.
-              (ok) => ok && (!waits || mayDiscardNow.current()) && newDocument(useCmyk, w, h, dpi, true),
+              // (Awaited: the shell answers later, and the promise of an
+              // answer was taken for a yes.)
+              async (ok) => {
+                if (ok && (!waits || (await mayDiscardNow.current()))) newDocument(useCmyk, w, h, dpi, true);
+              },
             );
           }}
         />
@@ -23264,7 +23483,14 @@ export function App() {
                   <span>Follows the style {selectedLayer.style}</span>
                   <button
                     type="button"
-                    onClick={() => run({ SetStyleLink: { id: selectedLayer.id, style: null } })}
+                    onClick={() => {
+                      // Every one picked that follows one, as the row going
+                      // away for all of them says.
+                      const cmds = selectionSet
+                        .filter((id) => layerAt(id)?.style)
+                        .map((id): Command => ({ SetStyleLink: { id, style: null } }));
+                      if (cmds.length > 0) run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
+                    }}
                     aria-label="Detach from the style"
                     title="Keep this look, but stop following the style"
                   >
@@ -23385,8 +23611,8 @@ export function App() {
                   with two picked scaled one, under the box round both. */}
               {selBox && !wholePageLayer && selectionSet.length > 1 && (
                 <p className="props-note" role="note">
-                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity and blend go to all{" "}
-                  {selectionSet.length} picked.
+                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity, blend and a colour changed go to
+                  all {selectionSet.length} picked.
                 </p>
               )}
               {selBox && !wholePageLayer && (
@@ -29456,7 +29682,9 @@ function KindProps({
       // the Gradient tool drew at 30° said 11 on a wide shape.
       const [x, y] = seenOf(g).screen;
       const deg = (Math.atan2(y, x) * 180) / Math.PI;
-      return Math.round(deg < 0 ? deg + 360 : deg);
+      // (A hair under nought is nought, not 360: the slider leapt to its
+      // far end as it was drawn to its near one.)
+      return Math.round(deg < 0 ? deg + 360 : deg) % 360;
     };
     /** The ramp turned to `deg` as seen, about its own middle and as long
      * as it was: rebuilt across the whole box, a nudge of a degree moved

@@ -4144,6 +4144,28 @@ fn gathered(
             turned: None,
         }
     };
+    // Taken on each paint, a mask that is neither all nor nothing somewhere
+    // is taken again where one lies over another: paint rubbed out came
+    // back at half, and a border let its fill through. A layer wearing an
+    // effect has nowhere to take it once, so it is handed back.
+    if worn
+        && node.mask.as_ref().is_some_and(|m| {
+            m.feather > 0.0 || !matches!(m.kind, chitrakar_doc::MaskKind::Vector { .. })
+        })
+        && match &node.kind {
+            NodeKind::Paint { strokes } => strokes.len() > 1,
+            NodeKind::Clone { strokes } => strokes.iter().any(|s| s.erase),
+            NodeKind::Vector {
+                fill,
+                gradient,
+                stroke,
+                ..
+            } => stroke.is_some() && (fill.is_some() || gradient.is_some()),
+            _ => false,
+        }
+    {
+        return none!();
+    }
     // Where the layer's drawing began, before anything below moves
     // `mark`: a run of quads the masks above are kept off because they
     // are met once, where the surface comes down.
@@ -4577,6 +4599,12 @@ fn gathered(
             if within.is_some_and(|w| w.is_empty()) {
                 return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
             }
+            // One that reads past the edges of a frame turned to an angle
+            // finds them repeated there (`askew_frame`), which no surface
+            // here is.
+            if chitrakar_render::askew_frame(doc, child, parent).is_some() {
+                return None;
+            }
             let area = within.unwrap_or(out.page);
             let marked = out.draws.len();
             // The ones measured on a picture are measured on the frame
@@ -4772,6 +4800,23 @@ fn gathered(
             // one quad, one slot.
             if !upright {
                 let wears = !effects_here.is_empty();
+                // Off the surface altogether, with whatever it casts, it
+                // draws nothing — and has no box to be cut by, which reads
+                // as no cut: a picture larger than its turned frame flooded
+                // a window zoomed in beside it.
+                let casts = chitrakar_doc::Effect::reach_of(&node.effects) * parent.max_scale();
+                if let chitrakar_render::Bounds::Rect(x0, y0, x1, y1) =
+                    chitrakar_render::transformed_box(t, [0.0, 0.0, *width, *height])
+                {
+                    let off = 2.0 + casts;
+                    if x1 + off < 0.0
+                        || y1 + off < 0.0
+                        || x0 - off > out.surface.0 as f32
+                        || y0 - off > out.surface.1 as f32
+                    {
+                        return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
+                    }
+                }
                 // Held to the layer under it, or wearing an effect inside
                 // another frame, it used to go back: the one coverage
                 // slot, where the outer bound laid over everything the
@@ -22858,6 +22903,88 @@ mod tests {
                 (r.b - g.b).abs() < 0.05 && (r.r - g.r).abs() < 0.05,
                 "{blend:?}: in the shadow {g:?} against {r:?}"
             );
+        }
+    }
+
+    /// A frame turned and out of sight draws nothing of what it holds, though
+    /// that is wider than the frame and would be in sight; and paint rubbed
+    /// out under a mask that fades, wearing a shadow, is as the reference
+    /// has it or handed back.
+    #[test]
+    fn a_turned_frame_out_of_sight_still_cuts() {
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let rect = |width: f32, height: f32| VectorShape::Rect {
+            width,
+            height,
+            radius: 0.0,
+        };
+        let mut doc = Document::new(48, 48, ColorMode::Rgb);
+        let frame = add(
+            &mut doc,
+            Box::new(Node::artboard("off", 40.0, 40.0, Some(RED))),
+            Transform {
+                a: 0.96,
+                b: 0.28,
+                c: -0.28,
+                d: 0.96,
+                e: -90.0,
+                f: -20.0,
+            },
+        );
+        doc.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: filled("wide", rect(300.0, 40.0), BLUE),
+        })
+        .unwrap();
+        let mine = gpu.render(&doc).unwrap();
+        assert!(
+            mine.pixels.iter().all(|p| p.a == 0.0),
+            "nothing of it is in sight"
+        );
+
+        let mut doc = Document::new(48, 48, ColorMode::Rgb);
+        let mut bordered = filled("bordered", rect(30.0, 30.0), BLUE);
+        if let NodeKind::Vector { stroke, .. } = &mut bordered.kind {
+            *stroke = Some(chitrakar_doc::Stroke {
+                color: WHITE,
+                width: 8.0,
+                widths: Vec::new(),
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                cap: Default::default(),
+                join: Default::default(),
+                align: None,
+                start_marker: Default::default(),
+                end_marker: Default::default(),
+            });
+        }
+        bordered.mask = Some(chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Gradient {
+                radial: false,
+                from: [4.0, 0.0],
+                to: [44.0, 0.0],
+            },
+            invert: false,
+            feather: 0.0,
+        });
+        bordered.effects = vec![chitrakar_doc::Effect::DropShadow {
+            dx: 4.0,
+            dy: 4.0,
+            blur: 1.0,
+            color: RED,
+            opacity: 0.8,
+            spread: 0.0,
+        }];
+        add(&mut doc, bordered, Transform::translation(6.0, 6.0));
+        if GpuRenderer::can_render(&doc) {
+            let (_, worst) = difference(
+                &gpu.render(&doc).unwrap(),
+                &chitrakar_render::render(&doc).unwrap(),
+            );
+            assert!(worst < 0.1, "worst {worst:.3}");
         }
     }
 

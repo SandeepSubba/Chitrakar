@@ -488,6 +488,38 @@ pub struct CompLayer {
     /// goes back in among those the comp knows. Absent from a comp kept before this was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<u32>,
+    /// What carries the layer's mask, where it is now, to where it lay
+    /// about the layer when the comp was kept: a mask is written in the
+    /// space its layer is placed in, so it moves as that space goes — a
+    /// group dragged and then let go of — while the comp puts back the
+    /// layer alone, and showed it with its mask left behind. Absent, it is
+    /// where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Transform>,
+}
+
+impl CompLayer {
+    /// The mask has been carried by `by`, and the comp would have had it
+    /// carried by `kept` instead: the two spaces it goes between, as they
+    /// are and as the comp has them.
+    pub fn mask_went(&mut self, by: Transform, kept: Transform) {
+        let Some(back) = by.inverted() else {
+            return;
+        };
+        let now = kept.compose(self.mask.unwrap_or_default()).compose(back);
+        let plain = Transform::default();
+        let same = [
+            (now.a, plain.a),
+            (now.b, plain.b),
+            (now.c, plain.c),
+            (now.d, plain.d),
+        ]
+        .iter()
+        .all(|(p, q)| (p - q).abs() < 1e-5)
+            && now.e.abs() < 1e-3
+            && now.f.abs() < 1e-3;
+        self.mask = (!same && now.within_reason()).then_some(now);
+    }
 }
 
 /// One colour in the document's palette. Authored like any other colour,
@@ -1311,6 +1343,10 @@ impl Document {
                     moved |= near(v, plain);
                 }
                 held += moved as usize;
+                if kept.mask.is_some_and(|m| !m.within_reason()) {
+                    kept.mask = None;
+                    held += 1;
+                }
             }
         }
         for guide in &mut self.guides {
@@ -1668,6 +1704,9 @@ impl Document {
                 };
                 if on_the_page {
                     kept.transform = m.compose(kept.transform);
+                    if kept.mask.is_some() {
+                        kept.mask_went(m, m);
+                    }
                 }
             }
         }
@@ -3608,6 +3647,7 @@ mod tests {
                 transform: far,
                 home: None,
                 rank: None,
+                mask: None,
             }],
         }];
         assert_eq!(doc.hold_places_in_reason(), 0, "no layer is held");

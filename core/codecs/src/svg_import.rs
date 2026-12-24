@@ -1921,7 +1921,7 @@ fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
                 .is_some_and(|v| v == "preserve");
             if let Some((above, ends_blank, end)) = before {
                 let placed = node.ancestors().take_while(|a| *a != block).any(|a| {
-                    a.range().start >= end && (a.has_attribute("x") || a.has_attribute("y"))
+                    a.range().start >= end && a.attribute("x").is_some_and(|x| !x.trim().is_empty())
                 });
                 // (Words not shown are read like any others, but a space is
                 // not theirs to have seen before them.)
@@ -9622,6 +9622,11 @@ mod tests {
             said("<text>See<a href=\"#x\"> this</a></text>").as_deref(),
             Some("<text>See <a href=\"#x\"> this</a></text>")
         );
+        // Moved down alone it is on the same run of words.
+        assert_eq!(
+            said("<text>one<tspan y=\"9\" x=\"\"> two</tspan></text>").as_deref(),
+            Some("<text>one <tspan y=\"9\" x=\"\"> two</tspan></text>")
+        );
         for as_it_is in [
             "<text>Hello <tspan> World</tspan></text>",
             "<text><tspan> World</tspan></text>",
@@ -9631,7 +9636,7 @@ mod tests {
             "<g>tspan</g>",
             // A line of its own, whose space is not the line's before.
             "<text text-anchor=\"middle\">one<tspan x=\"9\" dy=\"4\"> two</tspan></text>",
-            "<text>one<tspan y=\"9\"><tspan>\n two</tspan></tspan></text>",
+            "<text>one<tspan x=\"9\"><tspan>\n two</tspan></tspan></text>",
             // Words nobody sees, and what follows them.
             "<text>a<tspan display=\"none\"> b</tspan><tspan> c</tspan></text>",
             "<text>a<tspan style=\"fill:red; display: none\"> b</tspan></text>",

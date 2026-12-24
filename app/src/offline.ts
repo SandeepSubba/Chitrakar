@@ -145,3 +145,18 @@ export function onLaunch(take: (files: File[]) => void, lost: (names: string[]) 
 type LaunchQueue = {
   setConsumer(consumer: (params: { files?: { name?: string; getFile(): Promise<File> }[] }) => void): void;
 };
+
+/** Whether the host the page came from can be reached now: asked in a
+ * way the service worker leaves alone, which would answer with a kept copy. */
+export async function hostAnswers(): Promise<boolean> {
+  try {
+    await fetch(new URL("manifest.webmanifest", document.baseURI), {
+      method: "HEAD",
+      cache: "no-store",
+      signal: AbortSignal.timeout(4000),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -52,6 +52,9 @@ export function askFor(message: string, offered: string, again: (said: string) =
   return null;
 }
 
+/** Whether a question stands. */
+export const asking = () => document.querySelector(".ask-scrim") !== null;
+
 /** One at a time: a window closed while a question stands asks after it. */
 let last: Promise<unknown> = Promise.resolve();
 function inPage(message: string, offered: string | null): Promise<string | null> {
@@ -91,6 +94,9 @@ function put(message: string, offered: string | null): Promise<string | null> {
       row.append(b);
       return b;
     };
+    // Where the keys were, to be given back: they fell to the page, and the
+    // window that asked no longer heard Escape.
+    const from = document.activeElement;
     const no = button("Cancel", "mask-button", () => null);
     const yes = button("OK", "mask-button primary", () => field?.value ?? "");
     box.append(row);
@@ -100,6 +106,7 @@ function put(message: string, offered: string | null): Promise<string | null> {
       if (!open) return;
       open = false;
       scrim.remove();
+      if (from instanceof HTMLElement && from.isConnected) from.focus();
       resolve(answer);
     }
     // Its keys are its own: the window under it (a develop window asked
@@ -107,7 +114,10 @@ function put(message: string, offered: string | null): Promise<string | null> {
     scrim.addEventListener("keydown", (e) => {
       e.stopPropagation();
       if (e.key === "Escape") done(null);
-      else if (e.key === "Enter" && e.target !== no) {
+      else if (e.key === "Enter" && e.repeat) {
+        // Held from the press that asked: it answered itself.
+        e.preventDefault();
+      } else if (e.key === "Enter" && e.target !== no) {
         e.preventDefault();
         yes.click();
       }

@@ -3292,6 +3292,87 @@ pub fn filter_area(doc: &Document, id: NodeId, parent: Transform) -> ((f32, f32)
     page
 }
 
+/// The frame the filter `id`, drawn through `parent`, is inside, where the
+/// filter reads past a pixel and the frame stands on the surface turned or
+/// skewed to an angle: its size and its space (`filter_area`). An upright frame, or one turned a quarter, ends on
+/// whole pixels, and the surface is held to them instead (`Surface::page`).
+pub fn askew_frame(
+    doc: &Document,
+    id: NodeId,
+    parent: Transform,
+) -> Option<((f32, f32), Transform)> {
+    if node_reach(doc, id, doc.node(id).ok()?) == 0 {
+        return None;
+    }
+    let mut up = doc.parent_of(id);
+    for _ in 0..chitrakar_doc::MAX_DEPTH {
+        let at = up?;
+        if matches!(doc.node(at).ok()?.kind, NodeKind::Artboard { .. }) {
+            let (size, t) = filter_area(doc, id, parent);
+            let small = 1e-4 * max_scale(t);
+            let square = (t.b.abs() < small && t.c.abs() < small)
+                || (t.a.abs() < small && t.d.abs() < small);
+            return (!square).then_some((size, t));
+        }
+        up = doc.parent_of(at);
+    }
+    None
+}
+
+/// Repeat what is at a frame's edges past them, over `clip`, for a filter
+/// that reads there: a frame turned to an angle has no whole pixels to end
+/// on, and what the filter read past its edge was the frame's bare ground.
+/// A photograph filling one faded to white along its sides under a blur,
+/// and wore a dark line under a sharpen, which it did not upright.
+///
+/// From a pixel and a half in, where no pixel is part one thing and part
+/// another; what is written past the edge is cut away with the frame.
+fn carry_past_edges(dst: &mut Surface, clip: ClipRect, ((w, h), t): ((f32, f32), Transform)) {
+    let Some(inv) = Inverse::of(t) else {
+        return;
+    };
+    let det = (t.a * t.d - t.b * t.c).abs();
+    // How many pixels a unit across the frame, and one down it, carries a
+    // point away from its sides.
+    let (across, down) = (det / t.c.hypot(t.d), det / t.a.hypot(t.b));
+    const IN: f32 = 1.5;
+    const RIM: f32 = 0.75;
+    // (Nothing to repeat in a frame that thin; nor in one that is no size.)
+    let thick = |side: f32, k: f32| side * k > 2.0 * IN + 1.0;
+    if !(thick(w, across) && thick(h, down)) {
+        return;
+    }
+    let (mx, my) = (IN / across, IN / down);
+    let (rx, ry) = (RIM / across, RIM / down);
+    let (dw, x1, y1) = (dst.width as usize, clip.x1, clip.y1);
+    for y in clip.y0..y1 {
+        for x in clip.x0..x1 {
+            let (u, v) = inv.at(x as f32 + 0.5, y as f32 + 0.5);
+            if u >= rx && v >= ry && u <= w - rx && v <= h - ry {
+                continue;
+            }
+            let (u, v) = (u.clamp(mx, w - mx), v.clamp(my, h - my));
+            let px = t.a * u + t.c * v + t.e - 0.5;
+            let py = t.b * u + t.d * v + t.f - 0.5;
+            let (fx, fy) = (px.floor(), py.floor());
+            // Only from what is drawn: past the clip nothing that is wanted
+            // reads this pixel either.
+            if fx < clip.x0 as f32
+                || fy < clip.y0 as f32
+                || fx + 1.0 >= x1 as f32
+                || fy + 1.0 >= y1 as f32
+            {
+                continue;
+            }
+            let at = fy as usize * dw + fx as usize;
+            let (kx, ky) = (px - fx, py - fy);
+            let top = lerp(dst.pixels[at], dst.pixels[at + 1], kx);
+            let low = lerp(dst.pixels[at + dw], dst.pixels[at + dw + 1], kx);
+            dst.pixels[y as usize * dw + x as usize] = lerp(top, low, ky);
+        }
+    }
+}
+
 pub fn frame_size(doc: &Document, id: NodeId) -> Option<(f32, f32)> {
     let mut at = id;
     for _ in 0..chitrakar_doc::MAX_DEPTH {
@@ -5878,7 +5959,8 @@ fn render_child(
                             None => (stroke, color),
                         };
                         let pieces = stroke_pieces(shape, stroke);
-                        let index = PieceIndex::of(&pieces);
+                        let index = PieceIndex::of(&pieces)
+                            .map(|i| i.beside(shape, stroke_align(shape, stroke)));
                         let fine = thin.as_ref().is_some_and(|(_, _, fine)| *fine);
                         let thinnest = {
                             let squared = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d;
@@ -6092,6 +6174,9 @@ fn render_child(
                     return Ok(());
                 }
                 let area = filter_area(doc, child, parent);
+                if let Some(frame) = askew_frame(doc, child, parent) {
+                    carry_past_edges(dst, clip, frame);
+                }
                 apply_filter(
                     doc,
                     filter,
@@ -6551,11 +6636,12 @@ fn thickness(at: Transform, w: f32, h: f32) -> f32 {
 /// [`hairline_share`] of a layer whose parent's space is `space`.
 ///
 /// `None` for what has no line that thin in it — a plain rectangle, large
-/// type, a solid picture — which has no say in what a group of it and
+/// type, a photograph — which has no say in what a group of it and
 /// others is. By its size on the page: a bar squashed to a line by its
-/// transform is a line. And a picture with anything see-through in it may
-/// be all lines, as one of small type is: held to have none, a group of it
-/// and a blurred layer lost the outline round it.
+/// transform is a line. A picture is asked for its lines (`lined`): held to
+/// have none, one of small type in a group with a blurred layer lost the
+/// outline round it, and held to have some, a cut-out photograph gave the
+/// blurred layer beside it blots of one.
 fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> Option<f32> {
     let Ok(node) = doc.node(id) else {
         return None;
@@ -6658,8 +6744,11 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
         }
         NodeKind::Raster(r)
             if doc.resource(&r.resource_id).is_some_and(|pic| {
+                // As thin as a line is there, in the picture's own pixels.
+                let thin = (0.7 * THICK / least).ceil();
                 thickness(at, pic.width as f32, pic.height as f32) >= THICK
-                    && solid(&r.resource_id, pic)
+                    && (thin.is_nan() || thin < 1024.0)
+                    && !lined(&r.resource_id, pic, (thin as usize).max(1))
             }) =>
         {
             None
@@ -6670,9 +6759,21 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
     // Cut to a line by a mask with an edge.
     let inside = inside.or_else(|| {
         let m = node.mask.as_ref().filter(|_| !masked)?;
-        let plain = matches!(&m.kind, MaskKind::Vector { shape, transform }
-            if !m.invert && thin_at(space.compose(*transform), shape) >= THICK);
-        (!plain).then_some(HAIRLINE_SHARP)
+        // (One inside out, brushed, or of a path that is not a line itself,
+        // leaves more than a line of it.)
+        let line = matches!(&m.kind, MaskKind::Vector { shape, transform }
+        if !m.invert && {
+            let t = space.compose(*transform);
+            let across = match shape {
+                VectorShape::Path { .. } => {
+                    let (x0, y0, x1, y1) = local_bounds(shape);
+                    thickness(t, x1 - x0, y1 - y0)
+                }
+                _ => thin_at(t, shape),
+            };
+            across < THICK
+        });
+        line.then_some(HAIRLINE_SHARP)
     });
     match (masked, inside) {
         (true, inside) => Some(own.max(inside.unwrap_or(HAIRLINE_SHARP))),
@@ -6680,23 +6781,54 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
     }
 }
 
-/// Whether a picture covers wholly everywhere. Read through once and
-/// remembered, as [`fullest_pixel`] is; one that does not is mostly told
-/// by its first pixels.
-fn solid(id: &str, pic: &chitrakar_doc::Resource) -> bool {
+/// Whether a picture has lines in it no more than about `thin` of its own
+/// pixels across, as one of small type or of ruled lines has: places covered
+/// with nothing either side of them. Read through once and remembered, as
+/// [`fullest_pixel`] is. A photograph has none, nor one cut out: beside its
+/// edge is the rest of it. (A speck or two is no line.)
+fn lined(id: &str, pic: &chitrakar_doc::Resource, thin: usize) -> bool {
     thread_local! {
-        static KEPT: std::cell::RefCell<std::collections::HashMap<(String, usize), bool>> =
+        static KEPT: std::cell::RefCell<std::collections::HashMap<(String, usize, usize), bool>> =
             std::cell::RefCell::default();
     }
-    let name = (id.to_string(), pic.rgba8.as_ptr() as usize);
+    let name = (id.to_string(), pic.rgba8.as_ptr() as usize, thin);
+    if let Some(told) = KEPT.with(|k| k.borrow().get(&name).copied()) {
+        return told;
+    }
+    let (w, h) = (pic.width as usize, pic.height as usize);
+    let alpha = |x: usize, y: usize| pic.rgba8.get((y * w + x) * 4 + 3).map_or(0, |a| *a);
+    const BARE: u8 = 8;
+    const SOME: u8 = 40;
+    const A_LINE: usize = 16;
+    let mut found = 0;
+    'read: for y in 0..h {
+        for x in 0..w {
+            if alpha(x, y) < SOME {
+                continue;
+            }
+            let bare = |x: Option<usize>, y: Option<usize>| match (x, y) {
+                (Some(x), Some(y)) if x < w && y < h => alpha(x, y) <= BARE,
+                _ => true,
+            };
+            let across = bare(x.checked_sub(thin), Some(y)) && bare(Some(x + thin), Some(y));
+            let down = bare(Some(x), y.checked_sub(thin)) && bare(Some(x), Some(y + thin));
+            if across || down {
+                found += 1;
+                if found >= A_LINE {
+                    break 'read;
+                }
+            }
+        }
+    }
+    let told = found >= A_LINE;
     KEPT.with(|k| {
         let mut k = k.borrow_mut();
         if k.len() >= 256 {
             k.clear();
         }
-        *k.entry(name)
-            .or_insert_with(|| pic.rgba8.chunks_exact(4).all(|px| px[3] == 255))
-    })
+        k.insert(name, told);
+    });
+    told
 }
 
 /// The most any pixel of a picture covers. Nearly every picture answers
@@ -10297,9 +10429,92 @@ pub struct PieceIndex {
     nx: usize,
     ny: usize,
     cells: Vec<Vec<u32>>,
+    /// The shape's own fill, for a band laid to one side of its edge.
+    fill: Option<FillIndex>,
+}
+
+/// A path's sides filed by the rows they cross, so whether a point is
+/// inside asks only those that could answer: a band inside the edge of a
+/// wand's region asked all hundred thousand of them of every sample, and
+/// one frame took a quarter of an hour.
+struct FillIndex {
+    y0: f32,
+    row: f32,
+    rows: Vec<Vec<[[f32; 2]; 2]>>,
+}
+
+impl FillIndex {
+    /// Of a path of more sides than asking them all costs.
+    fn of(shape: &VectorShape) -> Option<FillIndex> {
+        let VectorShape::Path {
+            points, subpaths, ..
+        } = shape
+        else {
+            return None;
+        };
+        let rings = || {
+            std::iter::once(points)
+                .chain(subpaths)
+                .filter(|r| r.len() >= 3)
+        };
+        let sides: usize = rings().map(|r| r.len()).sum();
+        if sides < 256 {
+            return None;
+        }
+        let (mut y0, mut y1) = (f32::MAX, f32::MIN);
+        for p in rings().flatten() {
+            if !p[1].is_finite() {
+                return None;
+            }
+            (y0, y1) = (y0.min(p[1]), y1.max(p[1]));
+        }
+        let count = (sides / 8).clamp(1, 2048);
+        let row = ((y1 - y0) / count as f32).max(1e-6);
+        let at = |y: f32| (((y - y0) / row).max(0.0) as usize).min(count - 1);
+        let mut rows = vec![Vec::new(); count];
+        let mut filed = 0usize;
+        for ring in rings() {
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                let (from, to) = (at(a[1].min(b[1])), at(a[1].max(b[1])));
+                filed += to - from + 1;
+                // (Sides that each cross the whole shape fill every row.)
+                if filed > 4_000_000 {
+                    return None;
+                }
+                for kept in &mut rows[from..=to] {
+                    kept.push([a, b]);
+                }
+            }
+        }
+        Some(FillIndex { y0, row, rows })
+    }
+
+    /// `shape_covers`, of the path this was made from.
+    fn covers(&self, x: f32, y: f32) -> bool {
+        let at = ((y - self.y0) / self.row).max(0.0) as usize;
+        let mut inside = false;
+        for [a, b] in &self.rows[at.min(self.rows.len() - 1)] {
+            if (a[1] > y) != (b[1] > y) {
+                let t = (y - a[1]) / (b[1] - a[1]);
+                if x < a[0] + t * (b[0] - a[0]) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
 }
 
 impl PieceIndex {
+    /// The same, for a band laid to one side of `shape`'s edge too.
+    fn beside(mut self, shape: &VectorShape, align: StrokeAlign) -> PieceIndex {
+        if align != StrokeAlign::Centre {
+            self.fill = FillIndex::of(shape);
+        }
+        self
+    }
+
     /// Worth building past this many pieces.
     const FROM: usize = 48;
 
@@ -10382,6 +10597,7 @@ impl PieceIndex {
             nx,
             ny,
             cells,
+            fill: None,
         })
     }
 
@@ -10438,10 +10654,14 @@ fn stroke_covers(
         // A closed path's band to one side is the stroke twice as wide
         // (`stroke_pieces`) on that side of its fill.
         let hit = any();
+        let filled = || match index.and_then(|i| i.fill.as_ref()) {
+            Some(fill) => fill.covers(x, y),
+            None => shape_covers(shape, x, y),
+        };
         return match align {
             StrokeAlign::Centre => hit,
-            StrokeAlign::Inside => hit && shape_covers(shape, x, y),
-            StrokeAlign::Outside => hit && !shape_covers(shape, x, y),
+            StrokeAlign::Inside => hit && filled(),
+            StrokeAlign::Outside => hit && !filled(),
         };
     }
     if !pieces.is_empty() {
@@ -31239,6 +31459,83 @@ mod tests {
     /// angle: near the axes the line drifts from row to row, a little
     /// higher beside each pixel the way it runs, and a rule that took any
     /// rise there for a slope broke the band into pieces.
+    /// A picture filling a frame turned to an angle ends at its edges for a
+    /// filter over it, as in the frame upright: blurred it is itself to the
+    /// edge, and high passed it is grey there.
+    #[test]
+    fn a_filter_in_a_slanted_frame_repeats_the_frames_edge() {
+        let (sin, cos) = 0.3f32.sin_cos();
+        let slant = Transform {
+            a: cos,
+            b: sin,
+            c: -sin,
+            d: cos,
+            e: 50.0,
+            f: 20.0,
+        };
+        for (filter, want) in [
+            (Filter::GaussianBlur { sigma: 5.0 }, [60, 120, 170]),
+            (
+                Filter::Sharpen {
+                    sigma: 3.0,
+                    amount: 1.0,
+                },
+                [60, 120, 170],
+            ),
+            (Filter::HighPass { sigma: 5.0 }, [128, 128, 128]),
+        ] {
+            let mut doc = Document::new(160, 160, ColorMode::Rgb);
+            let photo = doc.add_resource(80, 60, [60, 120, 170, 255].repeat(80 * 60));
+            let root = doc.root();
+            let frame = doc.peek_next_id();
+            let mut board = Node::artboard("frame", 80.0, 60.0, Some(WHITE));
+            board.transform = slant;
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(board),
+            })
+            .unwrap();
+            let picture = Node::raster(
+                "photo",
+                chitrakar_doc::RasterRef {
+                    resource_id: photo,
+                    width: 80,
+                    height: 60,
+                    corners: None,
+                    develop: None,
+                },
+            );
+            for (i, n) in [picture, Node::filter("over", filter.clone())]
+                .into_iter()
+                .enumerate()
+            {
+                doc.apply(Command::AddNode {
+                    parent: frame,
+                    index: i,
+                    node: Box::new(n),
+                })
+                .unwrap();
+            }
+            let page = render(&doc).unwrap().to_srgb8();
+            for (u, v) in [
+                (40.0, 1.6),
+                (1.6, 30.0),
+                (78.4, 30.0),
+                (40.0, 58.4),
+                (2.0, 2.0),
+            ] {
+                let x = (slant.a * u + slant.c * v + slant.e) as usize;
+                let y = (slant.b * u + slant.d * v + slant.f) as usize;
+                let got = &page[(y * 160 + x) * 4..][..3];
+                assert!(
+                    got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
+                    "{filter:?} at {u},{v}: {got:?}"
+                );
+            }
+        }
+    }
+
     /// A group is outlined round the thin lines in it whatever lies beside
     /// them: a blurred layer has no line that thin, and says nothing of a
     /// picture of them, a bar squashed to one, or one a mask leaves.
@@ -31342,6 +31639,134 @@ mod tests {
                 .filter(|x| (38..52).any(|y| page.get(*x, y).r > 0.5))
                 .count();
             assert_eq!(red, 140, "{how}: outlined all along");
+        }
+    }
+
+    /// A cut-out photograph has no lines for a group to be outlined by: a
+    /// blurred word and a see-through border beside one keep a clean outline.
+    #[test]
+    fn a_cut_out_picture_gives_no_blots_to_what_is_beside_it() {
+        let ink = |r: f32, a: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b: 0.0,
+            a,
+        };
+        let page = |picture: bool| {
+            let mut doc = Document::new(200, 200, ColorMode::Rgb);
+            let root = doc.root();
+            let gid = doc.peek_next_id();
+            let mut group = Node::group("both");
+            group.effects = vec![Effect::Outline {
+                width: 4.0,
+                color: ink(1.0, 1.0),
+                opacity: 1.0,
+            }];
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(group),
+            })
+            .unwrap();
+            let mut inside = Vec::new();
+            if picture {
+                let px: Vec<u8> = (0..3600)
+                    .flat_map(|i| {
+                        let (x, y) = ((i % 60) as f32 - 29.5, (i / 60) as f32 - 29.5);
+                        [
+                            60,
+                            120,
+                            200,
+                            ((29.0 - x.hypot(y)) * 255.0).clamp(0.0, 255.0) as u8,
+                        ]
+                    })
+                    .collect();
+                let resource_id = doc.add_resource(60, 60, px);
+                let mut n = Node::raster(
+                    "cut out",
+                    chitrakar_doc::RasterRef {
+                        resource_id,
+                        width: 60,
+                        height: 60,
+                        corners: None,
+                        develop: None,
+                    },
+                );
+                n.transform = Transform::translation(20.0, 20.0);
+                inside.push(n);
+            }
+            let mut star = Node::vector(
+                "star",
+                VectorShape::Polygon {
+                    rx: 25.0,
+                    ry: 25.0,
+                    points: 5,
+                    inner: 0.5,
+                    corner: 0.0,
+                },
+            );
+            star.transform = Transform::translation(100.0, 120.0);
+            if let NodeKind::Vector { fill, stroke, .. } = &mut star.kind {
+                *fill = Some(ink(0.0, 1.0));
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: ink(0.0, 0.3),
+                    width: 10.0,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: Default::default(),
+                    join: Default::default(),
+                    align: None,
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                });
+            }
+            inside.push(star);
+            for (index, n) in inside.into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent: gid,
+                    index,
+                    node: Box::new(n),
+                })
+                .unwrap();
+            }
+            render(&doc).unwrap()
+        };
+        let (beside, alone) = (page(true), page(false));
+        for y in 100..200 {
+            for x in 80..200 {
+                let (p, q) = (beside.get(x, y), alone.get(x, y));
+                assert!((p.r - q.r).abs() < 0.02, "at {x},{y}: {p:?} and {q:?}");
+            }
+        }
+    }
+
+    /// A band inside a path of many sides asks only the sides that cross a
+    /// point's row, and answers as asking them all does.
+    #[test]
+    fn a_paths_rows_answer_as_all_its_sides_do() {
+        let ring = |cx: f32, cy: f32, r: f32, n: usize| -> Vec<[f32; 2]> {
+            (0..n)
+                .map(|i| {
+                    let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = r * (1.0 + 0.2 * (a * 31.0).sin());
+                    [cx + r * a.cos(), (cy + r * a.sin()).round()]
+                })
+                .collect()
+        };
+        let shape = VectorShape::Path {
+            points: ring(50.0, 50.0, 40.0, 700),
+            closed: true,
+            smooth: false,
+            handles: Vec::new(),
+            subpaths: vec![ring(50.0, 50.0, 15.0, 90), ring(120.0, 60.0, 9.0, 40)],
+        };
+        let rows = FillIndex::of(&shape).expect("many sides");
+        for i in 0..300 {
+            for j in 0..260 {
+                let (x, y) = (i as f32 * 0.5 - 5.0, j as f32 * 0.5 - 10.0);
+                assert_eq!(rows.covers(x, y), shape_covers(&shape, x, y), "{x},{y}");
+            }
         }
     }
 

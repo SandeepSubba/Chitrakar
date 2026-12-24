@@ -55,24 +55,35 @@ if (typeof document !== "undefined") {
         if (emptied || wholly.has(at)) marks = { commas: 0, point: false };
         wholly.delete(at);
         const one = data === "," ? "," : plainDigits(data);
+        // Typed over a part of it: the point in that part goes with it, and
+        // the rest is a number half put right, whose marks are as they are.
+        // Taken for a thousands mark, "12.5" with its ".5" typed over came
+        // to 1257.
+        const over = emptied ? "" : (window.getSelection()?.toString() ?? "");
+        const part = over !== "" && over.length < held.length;
+        if (part && over.includes(".")) marks = { commas: 0, point: false };
         // The point a comma went in as, taken back out: the comma was a
         // thousands mark after all.
         const unpoint = () => {
           if (!held.includes(".")) return;
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(at, held.replace(/\./g, ""));
         };
-        if (one === "," && !commaDecimal && (marks.commas > 0 || marks.point)) {
+        if (part && (one === "," || one === ".")) {
+          plain = ".";
+          marks = one === "," ? { commas: marks.commas + 1, point: marks.point } : { commas: marks.commas, point: true };
+        } else if (one === "," && marks.commas === 0 && marks.point && (commaDecimal || /^[-+]?[1-9]\d{0,2}\.\d{3}$/.test(held))) {
+          // "1.234,5": the point was the thousands mark, where the comma is
+          // the decimal, and anywhere it is written so. Left in, the box
+          // took the first and dropped the second, and a page 1234.5 wide
+          // was made one pixel wide.
+          unpoint();
+          marks = { commas: 1, point: true };
+          plain = ".";
+        } else if (one === "," && !commaDecimal && (marks.commas > 0 || marks.point)) {
           // A second comma: the first was a thousands mark, and so is this.
           if (!marks.point) unpoint();
           marks = { commas: marks.commas + 1, point: true };
           plain = "";
-        } else if (one === "," && marks.commas === 0 && marks.point) {
-          // "1.234,5", where the comma is the decimal: the point was the
-          // thousands mark. Left in, the box took the first and dropped
-          // the second, and a page 1234.5 wide was made one pixel wide.
-          unpoint();
-          marks = { commas: 1, point: false };
-          plain = ".";
         } else if (one === ",") {
           marks = { commas: marks.commas + 1, point: marks.point };
           plain = ".";
@@ -137,11 +148,11 @@ if (typeof document !== "undefined") {
       const at = e.target;
       if (!numberBox(at)) return;
       if (at.value === "" && !at.validity.badInput) typed.delete(at);
-      // The comma's point taken back out: what was counted of it goes
-      // with it ("1," Backspace ",5" was 15).
+      // The point taken back out, typed as one or as a comma: what was
+      // counted of it goes with it ("1," Backspace ",5" was 15, and "2.5"
+      // put right to "2.75" was 275).
       else if ((e as InputEvent).inputType?.startsWith("delete") && !at.value.includes(".") && !at.validity.badInput) {
-        const marks = typed.get(at);
-        if (marks && !marks.point) typed.delete(at);
+        typed.delete(at);
       }
     },
     true,

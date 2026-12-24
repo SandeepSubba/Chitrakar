@@ -1699,6 +1699,11 @@ body {
   border-top: 1px solid var(--line);
 }
 
+.effect-head {
+  display: flex;
+  flex-wrap: wrap;
+}
+
 .effect-head span {
   flex: 1;
   font-weight: 500;

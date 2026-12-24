@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-thirty-sixth: two ways to lose work closed (a PDF or raw
+     looked at and let go of; a tab's draft taken by another), a wand's region
+     deleted twice or stroked in seconds and not half an hour, filters ending
+     at the edge of a frame turned to an angle, and an ellipse offset in curves.
      The hundred-and-thirty-fifth: the desktop shell took every question as a
      yes, and Quit asked none; a frame on the graphics card kept to the one the
      page would draw; an X-Trans DNG's colours; an outline round thin lines in
@@ -13649,6 +13653,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-thirty-sixth audit (December 2026).** Its check of
+  round 135: a number put right half way (2.5 to 2.75, or a part typed over)
+  is that number where the comma is the decimal, and 1.234,5 is read so
+  anywhere (`NumberField.tsx`); a group is outlined round thin lines a picture
+  has and not round one cut out (`lined`), so a star or a blurred word beside
+  it wears no blots; a shape clipped to one not among those combined, or to a
+  hidden one, is combined by what shows of it (`clipped_to`); a comp brings a
+  layer's mask back with it after its group was dragged and let go of
+  (`CompLayer::mask`); a span moved down alone keeps its space; in the shell
+  New pressed while the engine loads waits for its answer, a held Enter does
+  not answer the question it asked, and the system's menus wait for one.
+  Limits: a merge refused for its clips asks about live copies first; SVG
+  words hidden by a class still lend a space.
+  Its editing pass, selections and masks: outlines of tens of thousands of
+  points are taken from a mask by the page's pixels, as they are picked
+  (`selection_mask_of`), and a band inside a path asks only the sides that
+  cross its row (`FillIndex`): the second Delete of a wand's region had not
+  ended after half an hour, and Stroke selection as its window opens froze
+  the page; a merge with a shape running off the page keeps the page's edge
+  there; Mask below asks about live copies; a marquee lies on whole pixels;
+  and on the graphics card a turned frame out of sight still cuts, and a soft
+  mask on a layer wearing an effect is handed back. Limits: the Fill tool
+  over a shape does not heed the region; a crop to a soft region hardens
+  where it now lies on the page's edge.
+  Its files pass, drafts, tabs and offline: a document a PDF or a raw is
+  opened over is kept while its window stands (`mayComeBack`); each draft says
+  whose it is (`owner`, `TAB_NAME`), a tab finds its own first, and one
+  offering another's gives it up when that tab asks (`askForMine`), so a
+  browser opened again with its tabs has each its own; and a reader gone since
+  an update is said so, and not as no network. Limits: a draft taken mid
+  Alt-drag has the copy in it; a picture dropped and the page reloaded in the
+  same breath is not kept.
+  Its interface pass, colour and styles: a colour is kept as its picker
+  closes, a step each, where Escape put it back and Cut lost it; a click with
+  the Gradient tool that slips a pixel lays no ramp; a ramp's angle rests at
+  nought on a turned shape; a text's colour goes to every block picked, and
+  Detach to every follower; a line given a plain shape's look takes its colour
+  and stays a line; an adjustment takes no shadow with one. Limits: an
+  effect's order arrows run against the list; Fill unticked and ticked again
+  comes back in the default blue.
+  And three limits written before are gone: a filter in a frame turned to an
+  angle repeats the frame's edge, as in one upright, and merges so
+  (`askew_frame`, `carry_past_edges`; the graphics card hands those back); an
+  ellipse's offset is a few curves (`ellipse_moved`, `in_curves`); and a place
+  or size typed for a locked layer is answered.
   **A hundred-and-thirty-fifth audit (December 2026).** Its check of
   round 134: a group of a blurred layer and anything thin — a picture of
   lines, a bar squashed to one, one a mask leaves — keeps the outline round
