@@ -2288,6 +2288,49 @@ fn pieces_in(spec: &TextSpec, at: usize, len: usize) -> Vec<(usize, usize, Optio
         .collect()
 }
 
+type Pieces = std::rc::Rc<Vec<(usize, usize, Option<usize>)>>;
+
+thread_local! {
+    /// The pieces of the block being laid out, and which that is.
+    static HELD: std::cell::RefCell<Option<([usize; 4], Pieces)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Which block a spec is, by where its text and its runs lie.
+fn which_block(spec: &TextSpec) -> [usize; 4] {
+    [
+        spec.runs.as_ptr() as usize,
+        spec.runs.len(),
+        spec.text.as_ptr() as usize,
+        spec.text.len(),
+    ]
+}
+
+/// A block's pieces, held for as long as it is being laid out: borrowed all
+/// the while, it cannot be another when it is asked about. Finding out that
+/// the kept ones are its own is a look at every run, and asked so once a
+/// word, ten thousand words with two thousand of them bold took four seconds
+/// a key.
+struct HeldPieces<'a> {
+    before: Option<([usize; 4], Pieces)>,
+    _spec: std::marker::PhantomData<&'a TextSpec>,
+}
+
+fn hold_pieces(spec: &TextSpec) -> HeldPieces<'_> {
+    let pieces = block_pieces(spec);
+    HeldPieces {
+        before: HELD.with(|h| h.replace(Some((which_block(spec), pieces)))),
+        _spec: std::marker::PhantomData,
+    }
+}
+
+impl Drop for HeldPieces<'_> {
+    fn drop(&mut self) {
+        let before = self.before.take();
+        HELD.with(|h| *h.borrow_mut() = before);
+    }
+}
+
 /// The block's pieces (`TextSpec::pieces`), kept from the last block
 /// asked about. Setting a block asks for a stretch of it once a word and
 /// once a line, and every answer sorted all of its runs again: 800
@@ -2296,12 +2339,17 @@ fn pieces_in(spec: &TextSpec, at: usize, len: usize) -> Vec<(usize, usize, Optio
 /// ends and the text's length alone wherever every end is a character
 /// boundary of the text — which is when they are kept and when they are
 /// taken again.
-fn block_pieces(spec: &TextSpec) -> std::rc::Rc<Vec<(usize, usize, Option<usize>)>> {
-    type Kept = (
-        Vec<(usize, usize)>,
-        usize,
-        std::rc::Rc<Vec<(usize, usize, Option<usize>)>>,
-    );
+fn block_pieces(spec: &TextSpec) -> Pieces {
+    let held = HELD.with(|h| {
+        let h = h.borrow();
+        h.as_ref()
+            .filter(|(of, _)| *of == which_block(spec))
+            .map(|(_, pieces)| pieces.clone())
+    });
+    if let Some(pieces) = held {
+        return pieces;
+    }
+    type Kept = (Vec<(usize, usize)>, usize, Pieces);
     thread_local! {
         static KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
     }
@@ -3795,7 +3843,20 @@ impl TextRaster {
         if i < 0.0 || j < 0.0 || i >= self.width as f32 || j >= self.height as f32 {
             return None;
         }
-        Some(self.tint[(j as u32 * self.width + i as u32) as usize] as usize)
+        let at = |x: u32, y: u32| (y * self.width + x) as usize;
+        let (i, j) = (i as u32, j as u32);
+        if self.coverage[at(i, j)] > 0.0 {
+            return Some(self.tint[at(i, j)] as usize);
+        }
+        // No ink there, but some was read beside it, as turned text's edge
+        // is: whose that is, and not the first colour's, which put specks
+        // of the block's own round every coloured word.
+        let near = (j.saturating_sub(1)..=(j + 1).min(self.height - 1))
+            .flat_map(|y| {
+                (i.saturating_sub(1)..=(i + 1).min(self.width - 1)).map(move |x| at(x, y))
+            })
+            .max_by(|a, b| self.coverage[*a].total_cmp(&self.coverage[*b]))?;
+        Some(self.tint[near] as usize)
     }
 }
 
@@ -4036,6 +4097,7 @@ struct Layout {
 }
 
 fn layout(spec: &TextSpec, scale: f32) -> Layout {
+    let _held = hold_pieces(spec);
     let font = fonts_for(spec).font.as_scaled(spec.size.max(0.1) * scale);
     let step = line_step(&font, spec);
     let (paragraph_marks, indent) = list_marks(spec, scale);
@@ -4943,6 +5005,37 @@ fn rasterize_along(spec: &TextSpec, scale: f32, phase: [f32; 2]) -> TextRaster {
 
 #[cfg(test)]
 mod tests {
+
+    /// Beside a coloured word's ink, where none is, the colour read is that
+    /// word's and not the block's own.
+    #[test]
+    fn no_ink_beside_a_word_is_the_words_colour() {
+        let ink = |r: f32, b: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b,
+            a: 1.0,
+        };
+        let mut spec = TextSpec::new("HHH", 40.0, ink(0.0, 1.0));
+        let mut red = chitrakar_doc::StyleRun::over(0, 3);
+        red.fill = Some(ink(1.0, 0.0));
+        spec.runs = vec![red];
+        let r = rasterize_at(&spec, 1.0);
+        assert!(!r.tint.is_empty() && r.tint.contains(&1));
+        for y in 1..r.height - 1 {
+            for x in 1..r.width - 1 {
+                let near = (y - 1..=y + 1)
+                    .any(|v| (x - 1..=x + 1).any(|u| r.coverage[(v * r.width + u) as usize] > 0.0));
+                if near {
+                    assert_eq!(
+                        r.tint_at(x as f32 + 0.5, y as f32 + 0.5),
+                        Some(1),
+                        "{x},{y}"
+                    );
+                }
+            }
+        }
+    }
 
     /// What a browser may ask of a face, past what this set: each letter
     /// on its own (tracked text drops the ligatures) and the ligatures

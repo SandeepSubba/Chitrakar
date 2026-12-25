@@ -315,6 +315,28 @@ export function typedRuns(
   return out;
 }
 
+/** What a text box that shows tabs as spaces says now, with the tabs of
+ * what it said before put back wherever the edit left them alone. `shown`
+ * is the box's own words after an edit made with `selection` picked, the
+ * caret then standing at `caret`. */
+export function withTabs(before: string, shown: string, selection: [number, number], caret: number): string {
+  if (!before.includes("\t")) return shown;
+  const flat = before.replace(/\t/g, " ");
+  if (flat === shown) return before;
+  let [from, to] = editOf(flat, shown, selection, caret) ?? [-1, -1];
+  if (from < 0) {
+    // Edited some other way (a word put right by the keyboard): all that is
+    // the same at either end.
+    const most = Math.min(flat.length, shown.length);
+    from = 0;
+    while (from < most && flat[from] === shown[from]) from++;
+    let end = 0;
+    while (end < most - from && flat[flat.length - 1 - end] === shown[shown.length - 1 - end]) end++;
+    to = flat.length - end;
+  }
+  return before.slice(0, from) + shown.slice(from, shown.length - (before.length - to)) + before.slice(to);
+}
+
 /** Where in `before` one edit of a text box was, from the selection it
  * had before the edit (`[start, end)`) and the caret after it: what was
  * picked replaced, a character taken back before the caret or after it,

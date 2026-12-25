@@ -3050,17 +3050,15 @@ impl Effect {
         };
         match self {
             // Round up generously, then add the offset, which can point
-            // either way.
-            Effect::DropShadow { dx, dy, blur, .. } => {
-                blurred(*blur) + dx.abs().max(dy.abs()) + 2.0
-            }
+            // any way at all: as far as it goes and not as far as it goes
+            // across or down, since a layer turned since, or a copy that
+            // undoes its turn, throws all of it one way.
+            Effect::DropShadow { dx, dy, blur, .. } => blurred(*blur) + dx.hypot(*dy) + 2.0,
             Effect::Outline { width, .. } => width.abs() + 2.0,
             // An inner shadow stays inside the layer, but it still needs
             // the silhouette read from a ring outside it to know where the
             // edge is.
-            Effect::InnerShadow { dx, dy, blur, .. } => {
-                blurred(*blur) + dx.abs().max(dy.abs()) + 2.0
-            }
+            Effect::InnerShadow { dx, dy, blur, .. } => blurred(*blur) + dx.hypot(*dy) + 2.0,
             // Inside as well, read from the same ring; one more for the
             // slope's taps either side.
             Effect::Bevel { size, .. } => blurred(size * 0.5) + 3.0,

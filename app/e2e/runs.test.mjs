@@ -25,7 +25,7 @@ const src = readFileSync(join(here, "..", "src", "runs.ts"), "utf8");
 const js = (await transform(src, { loader: "ts", format: "esm" })).code;
 const tmp = join(here, "out", "runs.generated.mjs");
 writeFileSync(tmp, js);
-const { byteAt, shiftRuns, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns } = await import(
+const { byteAt, shiftRuns, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns, withTabs } = await import(
   "file://" + tmp
 );
 unlinkSync(tmp);
@@ -331,6 +331,34 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
   const part = styleBlock(t, [7, 13], { fill: red });
   check(part.fill === blue && part.runs.length === 2, "a part of it is a run");
   check(styleBlock(t, null, { fill: red }).runs === t.runs, "and with nothing picked the runs are left alone");
+}
+
+// A box shows a tab as the space it is on the page; an edit made there
+// leaves every tab it did not touch a tab.
+{
+  const was = "a\tb c\t\td";
+  const flat = was.replace(/\t/g, " ");
+  const said = (from, to, put) =>
+    withTabs(was, flat.slice(0, from) + put + flat.slice(to), [from, to], from + put.length);
+  check(said(3, 3, "x") === "a\tbx c\t\td", "a letter typed");
+  check(said(1, 2, "") === "ab c\t\td", "a tab picked and deleted");
+  check(said(3, 4, "\t") === "a\tb\tc\t\td", "a tab pasted over a space");
+  check(said(6, 7, " ") === was, "a space typed over a tab, which looks the same, leaves it");
+  check(withTabs(was, "a b c  ", [8, 8], 7) === "a\tb c\t\t", "a backspace at the end");
+  check(withTabs(was, "a b C  d", [0, 0], 0) === "a\tb C\t\td", "a word put right from elsewhere");
+  let x = 7;
+  const next = (n) => (x = (x * 48271) % 2147483647) % n;
+  for (let i = 0; i < 400; i++) {
+    const text = Array.from({ length: 12 }, () => "ab \t"[next(4)]).join("");
+    const from = next(13);
+    const to = from + next(13 - from);
+    const put = ["", "z", " ", "\t", "q r"][next(5)];
+    const want = text.slice(0, from) + put + text.slice(to);
+    const shown = text.replace(/\t/g, " ");
+    const got = withTabs(text, shown.slice(0, from) + put + shown.slice(to), [from, to], from + put.length);
+    // (A space over a tab is no change a box can show.)
+    if (shown.slice(from, to) !== put) check(got === want, `${JSON.stringify([text, from, to, put])}: ${JSON.stringify(got)}`);
+  }
 }
 
 for (const f of fails) console.error("FAIL: " + f);

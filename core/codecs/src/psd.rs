@@ -238,7 +238,12 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
     let mut icc: Option<Vec<u8>> = None;
     let mut see_through: Option<usize> = None;
     while res.left() >= 12 {
-        if res.take(4)? != b"8BIM" {
+        // Photoshop's own, or ImageReady's and others' written beside them:
+        // stopped at the first of those, a file lost its colour profile.
+        if !matches!(
+            res.take(4)?,
+            b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR"
+        ) {
             break;
         }
         let id = res.u16()?;
@@ -371,6 +376,8 @@ struct Record {
     mask_lost: Option<&'static str>,
     /// Whether its "Blend If" ranges hide any of it (not carried).
     blend_if: bool,
+    /// Whether it is kept out of some of the page's channels.
+    held_channels: bool,
     adjustment: bool,
     effects: bool,
     /// Whether it is a fill, or a shape, which is one cut to a path: its
@@ -708,6 +715,23 @@ fn mask_box_of(
 
 /// The pixel mask the reader builds for `rec` and where (`mask_box_of`),
 /// from which of its channels the file has.
+/// A layer's name as it is written without its Unicode one, which files
+/// from before Photoshop 5 and many programs' have alone: as UTF-8, which
+/// some write there, or else in the letters of an old Mac.
+fn plain_name(raw: &[u8]) -> String {
+    const MAC: &str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{a0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{f8ff}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ";
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw
+            .iter()
+            .map(|&b| match b {
+                0..=127 => b as char,
+                _ => MAC.chars().nth(b as usize - 128).unwrap_or('?'),
+            })
+            .collect(),
+    }
+}
+
 fn mask_box(
     rec: &Record,
     page: (i32, i32, i32, i32),
@@ -811,6 +835,35 @@ fn read_layers(
         }
         if rec.blend_if {
             lost.push(format!("the Blend If ranges of \"{}\"", rec.name));
+        }
+        if rec.held_channels {
+            lost.push(format!(
+                "the channels \"{}\" is kept out of (it is drawn into them all)",
+                rec.name
+            ));
+        }
+        // What reading it takes, beside what is kept: every channel, and its
+        // mask, at four bytes a pixel, and the pictures made of the two. Room
+        // for it is asked for first, since with layers the size of a poster
+        // it is three times what they come to, and running out of it stopped
+        // the engine.
+        let pixels_of = |id: i16| match id {
+            -2 => rec.mask.map_or(0, |m| side(m.1, m.3) * side(m.0, m.2)),
+            -3 => rec.real_mask.map_or(0, |m| side(m.1, m.3) * side(m.0, m.2)),
+            _ => side(rec.left, rec.right) * side(rec.top, rec.bottom),
+        };
+        let planes_most: u64 = rec.channels.iter().map(|c| pixels_of(c.0)).sum();
+        let own = pixels_of(0);
+        let page_box = (0, 0, h.width as i32, h.height as i32);
+        let has = |id: i16| rec.channels.iter().any(|c| c.0 == id);
+        let masked = mask_box(rec, page_box, has(-3), has(-2))
+            .map_or(0, |(x0, y0, x1, y1)| side(x0, x1) * side(y0, y1));
+        let need = planes_most * 4 + own * 4 + masked * 8;
+        const ASKED_PAST: u64 = 200_000_000;
+        if need > ASKED_PAST && !chitrakar_render::can_have(need as usize) {
+            return Err(bad(
+                "there is not enough memory left to read its layers; close what is open, merge some of them in Photoshop, or open a flattened copy",
+            ));
         }
         let mut planes: Vec<(i16, Vec<f32>)> = Vec::new();
         for &(id, len) in &rec.channels {
@@ -973,14 +1026,14 @@ fn read_layers(
         }
         let mask = cover.map(|(x0, y0, mw, mh, out)| {
             // Coverage is read as linear luminance, so the grey is stored
-            // encoded: v of coverage, v again.
-            let rgba = out
-                .iter()
-                .flat_map(|v| {
-                    let g = chitrakar_color::linear_to_srgb8(v.clamp(0.0, 1.0));
-                    [g, g, g, 255]
-                })
-                .collect();
+            // encoded: v of coverage, v again. (Set aside whole first: grown
+            // as it is filled, it is twice over in memory at the last.)
+            let mut rgba = Vec::with_capacity(out.len() * 4);
+            for v in &out {
+                let g = chitrakar_color::linear_to_srgb8(v.clamp(0.0, 1.0));
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+            drop(out);
             PsdMask {
                 left: x0,
                 top: y0,
@@ -1435,7 +1488,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let ranges = extra.take(n)?;
     let blend_if = ranges.chunks_exact(4).any(|c| c != [0, 0, 255, 255]);
     let n = extra.u8()? as usize;
-    let mut name = String::from_utf8_lossy(extra.take(n)?).into_owned();
+    let mut name = plain_name(extra.take(n)?);
     let pad = (4 - (n + 1) % 4) % 4;
     extra.take(pad.min(extra.left())).ok();
     let mut section = Section::Pixels;
@@ -1448,6 +1501,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let mut artboard = false;
     let mut group_blend: Option<[u8; 4]> = None;
     let mut clips_as_group = true;
+    let mut held_channels = false;
     while extra.left() >= 12 {
         let sig = extra.take(4)?;
         if sig != b"8BIM" && sig != b"8B64" {
@@ -1494,7 +1548,9 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
             }
             b"iOpa" => fill = d.u8().unwrap_or(255) as f32 / 255.0,
             b"clbl" => clips_as_group = d.u8().unwrap_or(1) != 0,
-            b"lfx2" | b"lrFX" | b"lmfx" => effects = true,
+            b"lfx2" | b"lrFX" | b"lmfx" | b"lfxs" => effects = true,
+            // Which channels it is not drawn into, where there are any.
+            b"brst" => held_channels = n > 0,
             b"vmsk" | b"vsms" => {
                 drawn = true;
                 if vector.is_none() {
@@ -1538,6 +1594,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
         real_mask,
         mask_lost,
         blend_if,
+        held_channels,
         adjustment,
         effects,
         drawn,
@@ -2325,6 +2382,24 @@ mod tests {
         assert!(!chain.iter().any(|n| n.contains("\"Mid\"")), "{chain:?}");
         let alone = file(None, Some(0));
         assert!(alone.is_empty(), "{alone:?}");
+    }
+
+    /// A name with no Unicode one beside it is in an old Mac's letters,
+    /// unless it reads as UTF-8; and what a layer is kept out of is said.
+    #[test]
+    fn a_plain_name_is_read_as_a_mac_wrote_it() {
+        assert_eq!(plain_name(b"\x83cran\x8e"), "Écrané");
+        assert_eq!(plain_name("Écrané".as_bytes()), "Écrané");
+        assert_eq!(plain_name(b"Back"), "Back");
+        let mut held = layer("Held", [0, 0, 4, 4], solid(4, 4, [255, 0, 0, 255]));
+        held.blocks.push((*b"brst", vec![0, 0]));
+        let lost = read_psd(&write(4, 4, &[held], &solid(4, 4, [0, 0, 0, 255])))
+            .unwrap()
+            .lost;
+        assert!(
+            lost.iter().any(|n| n.contains("channels \"Held\"")),
+            "{lost:?}"
+        );
     }
 
     #[test]

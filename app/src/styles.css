@@ -3008,9 +3008,13 @@ body {
   z-index: 5;
 }
 
-.panel-edge:hover,
-.panel-edge:focus-visible {
+.panel-edge:hover {
   background: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+/* The keys on it, in what reads on any ground and with any accent. */
+.panel-edge:focus-visible {
+  background: var(--text);
   outline: none;
 }
 

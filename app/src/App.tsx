@@ -12,7 +12,7 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, rangePieces, rangeSays, styleBlock, styleRange, typedRuns, type Styling } from "./runs";
+import { byteAt, editOf, rangePieces, rangeSays, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -4505,6 +4505,9 @@ export function App() {
   recoverableRef.current = recoverable;
   const [saveTick, setSaveTick] = useState(0);
   const [, setSettled] = useState(0);
+  // A crop's own two buttons are placed by where the Layers sheet stands
+  // (`inSight`), which is known once it is laid out: placed again then.
+  useLayoutEffect(() => setSettled((n) => n + 1), [panelOpen, sheetTall]);
   /** Keep what is being previewed, and say whether it changed anything.
    * Where it did not — a letter typed and taken back, a colour moved and
    * put back — there is no step and nothing to draw again but what was
@@ -6865,7 +6868,9 @@ export function App() {
         // or its family, which the Tools page says is shift+5, could not
         // be walked at all.
         const pressed =
-          e.shiftKey && /^Digit[0-9]$/.test(e.code)
+          // And on a keyboard whose digits are on the shifted side (a
+          // French one), with none held: its 5 types a bracket.
+          /^Digit[0-9]$/.test(e.code) && (e.shiftKey || (e.key.length === 1 && !/^[0-9[\]]$/.test(e.key)))
             ? e.code.slice(5)
             : // A tool's letter on a Cyrillic or Greek keyboard is the key
               // where that letter would be.
@@ -13544,11 +13549,15 @@ export function App() {
         // Nor the zoom keys, which over a window are the browser's: a
         // window too small to read could not be made larger, Interface
         // size stopping where it does.
-        const held = chords.byChord[chordFromEvent(e)];
+        // (Asked of the chord, too: Ctrl+A given to another command
+        // selected nothing in a window's box.)
+        const pressed = chordFromEvent(e);
+        const held = chords.byChord[pressed] ?? chords.menuByChord[pressed];
         if (
           held &&
-          (e.ctrlKey || e.metaKey) &&
-          !["select-all", "copy", "cut", "paste", "undo", "redo", "zoom-in", "zoom-out", "zoom-fit"].includes(held)
+          (e.ctrlKey || e.metaKey || (e.altKey && !isTextEntry(e.target))) &&
+          !["select-all", "copy", "cut", "paste", "undo", "redo", "zoom-in", "zoom-out", "zoom-fit"].includes(held) &&
+          !(isTextEntry(e.target) && /^mod\+(shift\+)?[acvxyz]$/.test(pressed))
         )
           e.preventDefault();
         return;
@@ -16217,12 +16226,16 @@ export function App() {
   // And again once a folded group round it has opened: its row did not
   // exist yet as it was picked, and it was left out of sight. Only for
   // that row — a group folded by hand afterwards scrolls nothing.
+  // And again where the picked layer has been moved up or down the order:
+  // sent to the back, it took its row, and the focus on it, out of sight.
   const rowOwed = useRef<NodeId | null>(null);
-  const lastSought = useRef<NodeId | null>(null);
+  const lastSought = useRef<string | null>(null);
+  const pickedAt = selected === null ? -1 : layers.findIndex((l) => l.id === selected);
+  const sought = selected === null ? null : `${selected} ${pickedAt}`;
   useEffect(() => {
     const list = layerListRef.current;
-    const fresh = selected !== lastSought.current;
-    lastSought.current = selected;
+    const fresh = sought !== lastSought.current;
+    lastSought.current = sought;
     if (!fresh && rowOwed.current !== selected) return;
     if (selected === null || !list) return;
     const row = list.querySelector<HTMLElement>(`li[data-id="${selected}"]`);
@@ -16236,7 +16249,13 @@ export function App() {
     const bottom = top + row.offsetHeight;
     if (top < box.scrollTop) box.scrollTop = top;
     else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
-  }, [selected, collapsed]);
+  }, [selected, collapsed, sought]);
+  // Or where the buttons for several layers come in over the list and
+  // leave it shorter: the row the keys are on went below its foot.
+  useEffect(() => {
+    const row = document.activeElement?.closest<HTMLElement>(".layer-list li");
+    if (row) row.scrollIntoView?.({ block: "nearest" });
+  }, [multiSel.length > 0]);
 
   const setKind = (kind: NodeKind, gesture: boolean) => {
     if (!selectedLayer) return;
@@ -19736,9 +19755,14 @@ export function App() {
   // and not while a field has the caret, like every chord but undo.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTextEntry(e.target) || e.target instanceof HTMLSelectElement || aWindowIsUp()) return;
-      const row = chords.menuByChord[chordFromEvent(e)];
+      if (isTextEntry(e.target) || aWindowIsUp()) return;
+      const pressed = chordFromEvent(e);
+      const row = chords.menuByChord[pressed];
       if (!row) return;
+      // A drop-down has the keys that type, which walk its options, and no
+      // more: Ctrl with a letter, pressed with a blend mode just chosen,
+      // did nothing here and went to the browser.
+      if (e.target instanceof HTMLSelectElement && !/mod|alt/.test(pressed)) return;
       // Not while a stroke is being laid down, as no command is; and a
       // drag in hand is taken back first, since the row may well be about
       // the layer it carries.
@@ -20185,7 +20209,9 @@ export function App() {
         <span
           className="cursor-readout"
           ref={readoutRef}
-          role="status"
+          // Not a status, which is read out as it changes: forty numbers
+          // for a mouse carried across the page.
+          role="img"
           aria-label="Pointer position"
           title="Where the pointer is on the page, measured from its top-left corner"
         />
@@ -22535,8 +22561,27 @@ export function App() {
                   // to the canvas, its Copy, Cut and Delete took the
                   // whole layer.
                   onContextMenu={(e) => e.stopPropagation()}
-                  value={inlineText.value}
+                  // A tab is a space on the page, and is shown as one: a
+                  // browser's runs to a stop, a little further at each, and
+                  // after five the caret stood a letter from its word.
+                  value={inlineText.value.replace(/\t/g, " ")}
                   spellCheck={false}
+                  // And copied from it is the tab it stands for.
+                  onCopy={(e) => {
+                    const { selectionStart: from, selectionEnd: to } = e.currentTarget;
+                    const said = inlineText.value.slice(from, to);
+                    if (!said.includes("\t")) return;
+                    e.preventDefault();
+                    e.clipboardData.setData("text/plain", said);
+                  }}
+                  onCut={(e) => {
+                    const { selectionStart: from, selectionEnd: to } = e.currentTarget;
+                    const said = inlineText.value.slice(from, to);
+                    if (!said.includes("\t")) return;
+                    e.preventDefault();
+                    e.clipboardData.setData("text/plain", said);
+                    document.execCommand("delete");
+                  }}
                   style={{
                     // The letters are laid out over exactly the block's own
                     // width — its wrap, or its widest line — with room for
@@ -22562,8 +22607,6 @@ export function App() {
                     fontSize: spec.size * 0.86,
                     lineHeight: `${spec.size * spec.line_height}px`,
                     letterSpacing: spec.letter_spacing * spec.size,
-                    // A tab is a space on the page.
-                    tabSize: 1,
                     textAlign:
                       spec.align === "Center"
                         ? "center"
@@ -22594,9 +22637,19 @@ export function App() {
                     ...(mirrored ? {} : { color: caret, background: onColour(caret) }),
                   }}
                   onChange={(e) => {
+                    const box = e.target;
+                    const caret = box.selectionEnd;
+                    const said = withTabs(inlineText.value, box.value, inlineSel.current, caret);
+                    // One pasted in is shown as the space it is, the caret
+                    // where it was.
+                    if (box.value.includes("\t")) {
+                      const [from, to] = [box.selectionStart, box.selectionEnd];
+                      box.value = said.replace(/\t/g, " ");
+                      box.setSelectionRange(from, to);
+                    }
                     typeInlineText(
-                      e.target.value,
-                      e.target.selectionEnd,
+                      said,
+                      caret,
                       (e.nativeEvent as InputEvent).inputType,
                     );
                     inlineSel.current = [e.target.selectionStart, e.target.selectionEnd];
@@ -22642,7 +22695,7 @@ export function App() {
                               byteAt(el.value, Math.min(el.selectionStart, el.selectionEnd)),
                               byteAt(el.value, Math.max(el.selectionStart, el.selectionEnd)),
                             ],
-                            text: el.value,
+                            text: inlineText?.value ?? el.value,
                             at: Date.now(),
                             id: inlineText?.id as number | undefined,
                           }
@@ -25059,7 +25112,9 @@ function KeysDialog({
       // Whatever key it is given, as the editor reads it to open it.
       const own = chordOf["keys-sheet"];
       const pressed = chordFromEvent(e);
-      if (pressed === own || (own === "shift+/" && e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+      // (With none of its own, nothing: a key that types nothing — Tab, an
+      // arrow — is no chord either, and put the sheet away.)
+      if ((own && pressed === own) || (own === "shift+/" && e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
         e.preventDefault();
         onClose();
       }
@@ -27389,6 +27444,15 @@ function CanvasSizeDialog({
 let menusEnteredFrom: HTMLElement | null = null;
 /** Whether that was a layer's row — asked when it is recorded, since a
  * row deleted by what was chosen is no longer in the panel to ask. */
+/** Whether the bar was come to by the keyboard (F10, Tab), where a letter
+ * is a menu's. A menu opened with the mouse and shut with Escape leaves the
+ * focus on its label too, and there E is the Ellipse tool. */
+let menusByKeys = false;
+let lastWasWayIn = false;
+if (typeof window !== "undefined") {
+  window.addEventListener("keydown", (e) => (lastWasWayIn = e.key === "Tab" || e.key === "F10"), true);
+  window.addEventListener("pointerdown", () => (lastWasWayIn = menusByKeys = false), true);
+}
 let menusEnteredFromRow = false;
 
 function MenuButton({
@@ -27520,6 +27584,7 @@ function MenuButton({
           // chosen gives it back there.
           const from = e.relatedTarget;
           if (!(from instanceof Element && from.closest(".menubar, [role=menu]"))) {
+            menusByKeys = lastWasWayIn;
             menusEnteredFrom = from instanceof HTMLElement ? from : null;
             menusEnteredFromRow = !!menusEnteredFrom?.closest("aside.panel .layer-list li");
           }
@@ -27534,6 +27599,28 @@ function MenuButton({
             e.preventDefault();
             e.stopPropagation();
             across(e.key === "ArrowLeft" ? -1 : 1, open);
+          } else if (menusByKeys && /^[a-z]$/i.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            // A letter goes to the menu it begins and opens it, as every
+            // desktop's menu bar does: "e" for Edit picked the Ellipse
+            // tool. One that begins none is nobody else's either.
+            e.preventDefault();
+            e.stopPropagation();
+            const labels = [
+              ...(ref.current?.parentElement?.querySelectorAll<HTMLButtonElement>(":scope > .menu > .menu-label") ?? []),
+            ];
+            const at = labels.indexOf(e.currentTarget);
+            const next = labels
+              .map((_, k) => labels[(at + 1 + k) % labels.length])
+              .find((l) => (l.textContent ?? "").trim().toLowerCase().startsWith(e.key.toLowerCase()));
+            if (next) {
+              next.focus({ preventScroll: true });
+              if (next.getAttribute("aria-expanded") !== "true") next.click();
+              focusFirstRow(() => next.parentElement?.querySelector(":scope > [role=menu]"));
+            }
+          } else if (menusByKeys && (e.key === "Delete" || e.key === "Backspace")) {
+            // Nor the layer behind it.
+            e.preventDefault();
+            e.stopPropagation();
           } else if (e.key === "Escape" && !open && !ref.current?.parentElement?.querySelector(".menu-label.open")) {
             // (With a neighbour's menu open — the pointer crossed the
             // bar — this Escape is that menu's to close.)

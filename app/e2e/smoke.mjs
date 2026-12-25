@@ -29177,6 +29177,111 @@ assert(
   await q.context().close();
 }
 
+// 9fg. The hundred-and-forty-third audit, by keyboard. The keys sheet with
+// no chord of its own is read with the arrows and shut with Escape; a chord
+// button waiting for keys stops as the hand goes elsewhere; a layer sent to
+// the back keeps its row in sight; a chord given to a menu row runs from a
+// drop-down; and a letter on the menu bar opens the menu it begins.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 620 } });
+  await ctx.addInitScript(() => {
+    if (!localStorage.getItem("chitrakar:prefs"))
+      localStorage.setItem(
+        "chitrakar:prefs",
+        JSON.stringify({ commandKeys: { "keys-sheet": "" }, menuKeys: { "flip-h": "mod+shift+f" } }),
+      );
+  });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept().catch(() => {}));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const last = async () => (await p.locator(".history button.current").textContent())?.trim() ?? "";
+
+  // E on the bar is Edit, not the Ellipse tool.
+  await p.keyboard.press("F10");
+  await p.keyboard.press("e");
+  await p.waitForTimeout(150);
+  const open = await p.locator(".menu-label.open").textContent();
+  const tool = await p.locator('.toolbar button[aria-label="Move"]').first().getAttribute("aria-pressed");
+  assert(open === "Edit" && tool === "true", `a letter on the bar opens its menu (${open})`);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+
+  await p.click('.menu-label:text-is("Help")');
+  await p.locator(".menu-item:visible", { hasText: "Keys and gestures" }).click();
+  await p.waitForTimeout(200);
+  for (const k of ["ArrowDown", "PageDown", "Tab", "Shift"]) await p.keyboard.press(k);
+  assert((await p.locator(".modal").count()) === 1, "the keys sheet stays for its reader's keys");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  assert((await p.locator(".modal").count()) === 0, "and goes with Escape");
+
+  await p.click('.menu-label:text-is("Edit")');
+  await p.locator(".menu-item:visible", { hasText: "Keyboard shortcuts…" }).click();
+  await p.waitForTimeout(250);
+  await p.locator('.prefs-key[aria-label^="Duplicate chord"]').click();
+  await p.locator(".prefs-find").first().click();
+  await p.keyboard.type("dup");
+  const found = await p.locator(".prefs-find").first().inputValue();
+  assert(found === "dup", `words typed after leaving a waiting key are words (${found})`);
+  await p.keyboard.press("Escape");
+  if (await p.locator(".modal").count()) await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+
+  for (let i = 0; i < 16; i++) {
+    await p.keyboard.press("r");
+    await p.mouse.move(g.x + 20 + i * 8, g.y + 20 + i * 6);
+    await p.mouse.down();
+    await p.mouse.move(g.x + 60 + i * 8, g.y + 50 + i * 6, { steps: 2 });
+    await p.mouse.up();
+    await p.waitForTimeout(40);
+  }
+  await p.keyboard.press("v");
+  await p.locator(".layer-list li").first().focus();
+  await p.keyboard.press("Enter");
+  await p.keyboard.press("Control+Shift+[");
+  await p.waitForTimeout(250);
+  const inSight = await p.evaluate(() => {
+    const row = document.activeElement?.closest(".layer-list li")?.getBoundingClientRect();
+    const list = document.querySelector(".layer-list").getBoundingClientRect();
+    return !!row && row.top >= list.top - 2 && row.bottom <= Math.min(list.bottom, window.innerHeight) + 2;
+  });
+  assert(inSight, "a layer sent to the back keeps its row in sight");
+
+  await p.selectOption('select[aria-label="Blend mode"]', { index: 1 });
+  await p.keyboard.press("Control+Shift+f");
+  await p.waitForTimeout(200);
+  assert(/Flip/.test(await last()), `a row's own chord runs from a drop-down (${await last()})`);
+
+  // A tab is shown on the canvas as the space it is on the page, so the
+  // caret is by its letters, and is a tab still once words are typed there.
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("t");
+  await p.mouse.click(g.x + 300, g.y + 60);
+  await p.waitForTimeout(400);
+  await p.keyboard.type("Mon");
+  await p.keyboard.press("Escape");
+  await p.locator('textarea[aria-label="Text content"]').fill("Mon\tTue\tRED");
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.waitForTimeout(200);
+  await p.keyboard.press("v");
+  await p.mouse.dblclick(g.x + 312, g.y + 72);
+  await p.waitForTimeout(400);
+  const boxed = await p.locator(".inline-text").inputValue();
+  await p.keyboard.press("End");
+  await p.keyboard.type("!");
+  await p.keyboard.press("Home");
+  await p.keyboard.type("*");
+  await p.keyboard.press("Control+Enter");
+  await p.waitForTimeout(200);
+  const said = await p.locator('textarea[aria-label="Text content"]').inputValue();
+  assert(boxed === "Mon Tue RED" && said === "*Mon\tTue\tRED!", `tabs are kept through typing (${JSON.stringify([boxed, said])})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

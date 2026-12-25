@@ -24070,6 +24070,56 @@ mod tests {
         );
     }
 
+    /// A copy that undoes its original's turn throws the shadow straight, as
+    /// long as it is: held to how far it reached across or down, its end was
+    /// cut off flat.
+    #[test]
+    fn a_copy_of_a_turned_layer_keeps_all_its_shadow() {
+        let mut s = Session::new(300, 300, ColorMode::Rgb);
+        let card = add_rect(&mut s, "card", 50.0, 50.0);
+        let r = std::f32::consts::FRAC_1_SQRT_2;
+        let turned = Transform {
+            a: r,
+            b: r,
+            c: -r,
+            d: r,
+            e: 60.0,
+            f: 20.0,
+        };
+        s.apply(Command::SetTransform {
+            id: card,
+            transform: turned,
+        })
+        .unwrap();
+        s.apply(Command::SetEffects {
+            id: card,
+            effects: vec![chitrakar_doc::Effect::DropShadow {
+                dx: 30.0,
+                dy: 30.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                opacity: 1.0,
+            }],
+        })
+        .unwrap();
+        let copy = s.make_instance(card).unwrap();
+        s.apply(Command::SetTransform {
+            id: copy,
+            transform: Transform::translation(150.0, 150.0),
+        })
+        .unwrap();
+        let page = s.render().unwrap();
+        // Forty-two along, from an edge at 200.
+        assert!(page.get(239, 175).a > 0.9, "{:?}", page.get(239, 175));
+        assert!(page.get(246, 175).a < 0.1);
+    }
+
     /// A copy of something wearing a shadow is drawn again where it was and
     /// where it is, not over the whole page — and all of it is, whatever the
     /// size of what it copies.

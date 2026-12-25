@@ -254,6 +254,23 @@ export function PreferencesDialog({
     setCatching(null);
     setRefused(null);
   }, [group]);
+  // And when the hand goes elsewhere on it: a word typed to find a command
+  // was caught as a chord, and Space on a tick given to a tool.
+  useEffect(() => {
+    if (!catching && !listening) return;
+    const left = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest(".prefs-key.listening")) return;
+      setListening(null);
+      setCatching(null);
+      setRefused(null);
+    };
+    window.addEventListener("pointerdown", left, true);
+    window.addEventListener("focusin", left, true);
+    return () => {
+      window.removeEventListener("pointerdown", left, true);
+      window.removeEventListener("focusin", left, true);
+    };
+  }, [catching, listening]);
   /** Words to find a menu row by. */
   const [rowQuery, setRowQuery] = useState("");
   useEffect(() => {
@@ -330,7 +347,12 @@ export function PreferencesDialog({
       // editor reads it when a tool is picked by it.
       const latin = /^Key([A-Z])$/.exec(e.code);
       const pressed =
-        latin && e.key.length === 1 && !/^[\x20-\x7e]$/.test(e.key) ? latin[1].toLowerCase() : e.key.toLowerCase();
+        latin && e.key.length === 1 && !/^[\x20-\x7e]$/.test(e.key)
+          ? latin[1].toLowerCase()
+          : // And a digit's key is that digit, on a French keyboard too.
+            /^Digit[0-9]$/.test(e.code)
+            ? e.code.slice(5)
+            : e.key.toLowerCase();
       const next: ToolKeys = { ...prefs.toolKeys };
       const restoring = e.key === "Backspace" || e.key === "Delete";
       // Back to the default is the default key asked for, changing hands
@@ -692,8 +714,8 @@ export function PreferencesDialog({
                 <p className="modal-aside">
                   What each command answers to. Press the chord shown
                   beside one and then the keys you want; a chord another
-                  command holds changes hands. Backspace puts one back to
-                  what it shipped with and Delete leaves it with none.
+                  command holds changes hands. {onAMac() ? "Delete" : "Backspace"} puts one back to
+                  what it shipped with and {onAMac() ? "Fn with Delete" : "Delete"} leaves it with none.
                   The tools' own keys are on the Tools page.
                 </p>
                 {/* At the top, and finding the commands as well as the

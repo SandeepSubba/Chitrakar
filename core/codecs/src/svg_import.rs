@@ -4923,7 +4923,9 @@ fn walk(
                     text: Some(stands),
                     ..place.clone()
                 };
+                let was = TEXT_BOX.with(|b| b.replace(t.bounding_box().to_non_zero_rect()));
                 walk(t.flattened(), opacity, clip, inside, None, got);
+                TEXT_BOX.with(|b| b.set(was));
                 // Its outlines are named after it, where it has a name:
                 // they came in as so many layers called "Path".
                 if !t.id().is_empty() {
@@ -5253,25 +5255,40 @@ impl Recolour {
     }
 }
 
-/// Where all a mask holds is under one filter that only recolours it: the
-/// box it works in, the space that box is said in, and the colours. Cairo
-/// says every see-through group so, and with it every PDF that Inkscape or
-/// `pdftocairo` writes out again: as a black sheet half there, turned white
-/// by such a filter. Passed over, as filters the editor has no effect for
-/// are, the sheet stayed black and hid all it was worn by.
-fn whitened(root: &usvg::Group) -> Option<(usvg::NonZeroRect, usvg::Transform, Recolour)> {
-    use usvg::filter::{ColorInterpolation, ColorMatrixKind, Input, Kind};
+/// A filter that only recolours what it is laid on: the box it works in,
+/// the space that box is said in, and the colours.
+type Whitened = (usvg::NonZeroRect, usvg::Transform, Recolour);
+
+/// The filters that only recolour what a mask holds, all of it, the
+/// innermost first. Cairo says every see-through group so, and with it every
+/// PDF that Inkscape or `pdftocairo` writes out again: as a black sheet half
+/// there, turned white by such a filter; and a picture with holes as one
+/// whose lightness another has made its cover, under that. Passed over, as
+/// filters the editor has no effect for are, the sheet stayed black and hid
+/// all it was worn by.
+fn whitened(root: &usvg::Group) -> Vec<Whitened> {
+    let mut found = Vec::new();
     let mut at = root;
-    while at.filters().is_empty() {
+    loop {
         let plain = at.opacity().get() == 1.0 && at.mask().is_none() && at.clip_path().is_none();
+        if !at.filters().is_empty() {
+            match only_recolours(at) {
+                Some(by) if plain => found.push(by),
+                _ => break,
+            }
+        }
         match at.children() {
             [usvg::Node::Group(only)] if plain => at = only,
-            _ => return None,
+            _ => break,
         }
     }
-    if at.opacity().get() != 1.0 || at.mask().is_some() || at.clip_path().is_some() {
-        return None;
-    }
+    found.reverse();
+    found
+}
+
+/// The one step of a group's one filter, where that is a table of colours.
+fn only_recolours(at: &usvg::Group) -> Option<Whitened> {
+    use usvg::filter::{ColorInterpolation, ColorMatrixKind, Input, Kind};
     let [filter] = at.filters() else { return None };
     let [step] = filter.primitives() else {
         return None;
@@ -5291,8 +5308,16 @@ fn whitened(root: &usvg::Group) -> Option<(usvg::NonZeroRect, usvg::Transform, R
         }
         _ => return None,
     };
+    // The step's own box where it has one, within the filter's.
+    let (all, own) = (filter.rect(), step.rect());
+    let within = usvg::NonZeroRect::from_ltrb(
+        all.left().max(own.left()),
+        all.top().max(own.top()),
+        all.right().min(own.right()),
+        all.bottom().min(own.bottom()),
+    )?;
     Some((
-        filter.rect(),
+        within,
         at.abs_transform(),
         Recolour {
             by,
@@ -5341,35 +5366,32 @@ fn mask_cover(
         cmds
     })?;
     let luminance = m.kind() == usvg::MaskType::Luminance;
-    let recolour = whitened(m.root());
-    if recolour.is_some() {
-        FILTERS_LEFT.with(|n| n.set(left));
-    }
-    let within = recolour
-        .as_ref()
-        .and_then(|r| Some((r.0, seen.pre_concat(r.1).invert()?)));
+    // Each read here, so not among those said to be left out; what else is
+    // in there is.
+    let recolours: Vec<_> = whitened(m.root())
+        .into_iter()
+        .map(|(rect, space, by)| (rect, seen.pre_concat(space).invert(), by))
+        .collect();
+    FILTERS_LEFT.with(|n| n.set(n.get().saturating_sub(recolours.len()).max(left)));
     for (at, (c, px)) in cover.iter_mut().zip(&drawn.pixels).enumerate() {
-        let [r, g, b, a] = px.to_srgb8().map(|v| v as f32 / 255.0);
-        let [r, g, b, a] = match (&recolour, &within) {
-            (Some((_, _, by)), Some((rect, back))) => {
-                let mut p = usvg::tiny_skia_path::Point::from_xy(
-                    (at as u32 % w) as f32 + 0.5,
-                    (at as u32 / w) as f32 + 0.5,
-                );
+        let mut px = px.to_srgb8().map(|v| v as f32 / 255.0);
+        for (rect, back, by) in &recolours {
+            let mut p = usvg::tiny_skia_path::Point::from_xy(
+                (at as u32 % w) as f32 + 0.5,
+                (at as u32 / w) as f32 + 0.5,
+            );
+            if let Some(back) = back {
                 back.map_point(&mut p);
-                // Past the filter's own box there is nothing.
-                if p.x < rect.left()
-                    || p.y < rect.top()
-                    || p.x > rect.right()
-                    || p.y > rect.bottom()
-                {
-                    [0.0; 4]
-                } else {
-                    by.of([r, g, b, a])
-                }
             }
-            _ => [r, g, b, a],
-        };
+            // Past the filter's own box there is nothing.
+            let inside = back.is_some()
+                && p.x >= rect.left()
+                && p.y >= rect.top()
+                && p.x <= rect.right()
+                && p.y <= rect.bottom();
+            px = if inside { by.of(px) } else { [0.0; 4] };
+        }
+        let [r, g, b, a] = px;
         *c *= if luminance {
             (0.2125 * r + 0.7154 * g + 0.0721 * b) * a
         } else {
@@ -6290,9 +6312,19 @@ fn gradient_of(
     }
 }
 
-/// The box a path's paint is said in where it is said in box units.
+/// The box a path's paint is said in where it is said in box units: its
+/// own, or the whole text's for the outlines a text is set in, however many
+/// ways its words are styled.
 fn box_of(path: &usvg::Path) -> Option<usvg::NonZeroRect> {
-    path.bounding_box().to_non_zero_rect()
+    TEXT_BOX
+        .with(|b| b.get())
+        .or_else(|| path.bounding_box().to_non_zero_rect())
+}
+
+thread_local! {
+    /// The box of the text being brought in, while one is.
+    static TEXT_BOX: std::cell::Cell<Option<usvg::NonZeroRect>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// What a file's gradient does past its ends, said the engine's way.
@@ -7606,6 +7638,34 @@ mod tests {
         assert!(centre > 0.95 && edge < 0.05, "{centre} {edge}");
     }
 
+    /// And over words styled apart it runs across the whole text, as one
+    /// wearer's does, not over each word again.
+    #[test]
+    fn a_mask_of_words_worn_twice_fades_across_them_all() {
+        let shown = |twice: bool| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="60"><defs>
+                <linearGradient id="g"><stop offset="0" stop-color="white"/>
+                  <stop offset="1" stop-color="black"/></linearGradient>
+                <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="220" height="60">
+                  <text x="10" y="40" font-size="40" fill="url(#g)">HH<tspan
+                    font-weight="bold">HHHH</tspan></text></mask></defs>
+                <rect width="220" height="60" fill="red" mask="url(#m)"/>{}</svg>"##,
+                if twice {
+                    r##"<rect width="1" height="1" fill="red" mask="url(#m)"/>"##
+                } else {
+                    ""
+                }
+            );
+            chitrakar_render::render(&brought_in(&svg, 220, 60)).unwrap()
+        };
+        let (once, twice) = (shown(false), shown(true));
+        assert!(once.pixels.iter().any(|p| p.a > 0.5));
+        for (at, (a, b)) in once.pixels.iter().zip(&twice.pixels).enumerate() {
+            assert!((a.a - b.a).abs() < 0.02, "{},{}", at % 220, at / 220);
+        }
+    }
+
     /// Cairo's see-through group: a mask of a black sheet, half there, that
     /// a filter turns white. And its other two, the sheet's holes and its
     /// lightness taken for what shows.
@@ -7637,6 +7697,34 @@ mod tests {
             let got = through(&format!("{white}{row}"), fill);
             assert!((got - want).abs() < 0.01, "{row}: {got}");
         }
+        // One inside another, as Cairo writes a picture with holes: the
+        // lightness made the cover first, and that turned white.
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>
+            <filter id="w" x="0%" y="0%" width="100%" height="100%">
+              <feColorMatrix color-interpolation-filters="sRGB" values="{white}0 0 0 1 0"/></filter>
+            <filter id="l" x="0%" y="0%" width="100%" height="100%">
+              <feColorMatrix color-interpolation-filters="sRGB"
+                values="{white}0.2126 0.7152 0.0722 0 0"/></filter>
+            <mask id="m"><g filter="url(#w)"><g filter="url(#l)">
+              <rect width="100" height="100" fill="#fff"/>
+              <rect width="50" height="100" fill="#404040"/></g></g></mask></defs>
+            <rect width="100" height="100" fill="red" mask="url(#m)"/></svg>"##
+        );
+        let drawn = chitrakar_render::render(&brought_in(&svg, 100, 100)).unwrap();
+        let [left, right] = [25, 75].map(|x| drawn.get(x, 50).a);
+        assert!((left - 0.25).abs() < 0.01 && right > 0.99, "{left} {right}");
+        assert!(import_svg(svg.as_bytes()).unwrap().notes.is_empty());
+        // What else is in there is said to be left out.
+        let noisy = svg.replace(
+            r##"<rect width="50" height="100" fill="#404040"/>"##,
+            r##"<rect width="50" height="100" fill="#404040" filter="url(#n)"/>"##,
+        );
+        let noisy = noisy.replace(
+            "<mask id",
+            r##"<filter id="n"><feTurbulence baseFrequency=".1"/></filter><mask id"##,
+        );
+        assert_eq!(import_svg(noisy.as_bytes()).unwrap().notes.len(), 1);
     }
 
     /// What a clip path hides stays hidden.

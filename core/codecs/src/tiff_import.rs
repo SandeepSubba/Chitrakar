@@ -48,9 +48,29 @@ fn decoder(bytes: &[u8]) -> Result<Decoder<Cursor<&[u8]>>, CodecError> {
     // as dcraw, LibRaw and tifffile write one, held to the crate's own
     // 128 megabytes, refused a 24-megapixel 16-bit photograph.
     limits.intermediate_buffer_size = limits.decoding_buffer_size;
-    Ok(Decoder::new(Cursor::new(bytes))
+    let mut dec = Decoder::new(Cursor::new(bytes))
         .map_err(bad)?
-        .with_limits(limits))
+        .with_limits(limits);
+    // Past pictures that say they are a smaller copy of another (the first
+    // bit of the subfile's type), as some put before the picture itself: a
+    // photograph came in as its own thumbnail. Where that is all there is,
+    // it is the picture.
+    let small = |dec: &mut Decoder<Cursor<&[u8]>>| {
+        dec.find_tag(Tag::NewSubfileType)
+            .ok()
+            .flatten()
+            .and_then(|v| v.into_u32().ok())
+            .is_some_and(|v| v & 1 == 1)
+    };
+    let mut past = 0;
+    while small(&mut dec) {
+        past += 1;
+        if past > 64 || !dec.more_images() || dec.next_image().is_err() {
+            dec.seek_to_image(0).map_err(bad)?;
+            break;
+        }
+    }
+    Ok(dec)
 }
 
 /// The first picture in a TIFF, as 8-bit sRGB with straight alpha.
@@ -700,6 +720,32 @@ fn ycbcr(y: u16, cb: u16, cr: u16) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
+    /// A picture that says it is a smaller copy of another is passed over
+    /// for the one it is a copy of, and is the picture where it is alone.
+    #[test]
+    fn a_thumbnail_before_the_picture_is_passed_over() {
+        use tiff::encoder::{colortype::Gray8, TiffEncoder};
+        let write = |sizes: &[(u32, u32, bool)]| {
+            let mut out = Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            for &(w, h, small) in sizes {
+                let mut img = enc.new_image::<Gray8>(w, h).unwrap();
+                img.encoder()
+                    .write_tag(Tag::NewSubfileType, u32::from(small))
+                    .unwrap();
+                img.write_data(&vec![90u8; (w * h) as usize]).unwrap();
+            }
+            out.into_inner()
+        };
+        let size = |bytes: &[u8]| {
+            let got = decode_tiff(bytes).unwrap();
+            (got.width, got.height)
+        };
+        assert_eq!(size(&write(&[(4, 3, true), (16, 12, false)])), (16, 12));
+        assert_eq!(size(&write(&[(16, 12, false), (4, 3, true)])), (16, 12));
+        assert_eq!(size(&write(&[(4, 3, true)])), (4, 3));
+    }
+
     /// A black-and-white TIFF that does not say how many bits a sample
     /// takes — Pillow writes them so — means one, the format's default.
     /// It was refused as damaged.

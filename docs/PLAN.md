@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-third: keys that do what they say from wherever they
+     are pressed, a caret that stands by its letter after a tab, long styled
+     text typed without a wait, pictures with holes from Cairo's SVGs, and a
+     poster-sized Photoshop file refused in words where it cannot be held.
      The hundred-and-forty-second: pages of live copies with shadows drawn as
      quickly as any, masks and see-through groups from other programs' SVGs,
      PDFs of thousands of masked layers, and a phone whose own keys and sheet
@@ -13679,6 +13683,43 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-third audit (December 2026).** Its check of
+  round 142: every filter in a row that only recolours what a mask holds is
+  read, the innermost first and each within its own box (`whitened`), where a
+  picture with holes from Cairo came in solid and nothing was said; a shadow's
+  reach is as far as it is thrown and not as far as it goes across or down
+  (`Effect::reach`), so a copy that undoes its original's turn keeps the end of
+  its shadow; words styled apart in a mask worn twice share the text's one box
+  (`TEXT_BOX`); turned text's coloured words have no specks of the block's
+  colour round them (`tint_at`); and a crop's buttons are placed again as the
+  Layers sheet comes up. Limits: a far-thrown shadow on a poster at 3× is
+  refused for want of memory; a mask's ellipse dragged by a handle and brought
+  back is a step; a PDF of three thousand masked layers takes a reader minutes.
+  Its editing pass, text and gradients: a tab is shown in the typing box as the
+  space it is on the page and is a tab still in the text (`withTabs`), where a
+  browser's ran to a stop and the caret stood a letter off after five; and a
+  block's styled pieces are held while it is laid out (`hold_pieces`), so ten
+  thousand words with two thousand bold take a quarter of the time a key.
+  Limits: a block taller than eight thousand pixels as it is shown is drawn
+  soft; a word given a size of its own keeps it as the block's is changed by a
+  style; text longer than the closed shape it runs round laps over itself.
+  Its files pass, Photoshop files and a shoot at once: the room to read each
+  large layer is asked for before it is read (`need` in `read_layers`), where a
+  90-megapixel poster of masked layers stopped the engine; image resources that
+  are ImageReady's no longer end the reading before the colour profile; a name
+  with no Unicode one is read in a Mac's letters (`plain_name`); channels a
+  layer is kept out of are said; and a TIFF's thumbnail written before its
+  picture is passed over. Limits: a page as large as a poster may open and have
+  no room to be exported until it is saved and opened again; a layered
+  Photoshop file of a 45-megapixel page of filters takes over a minute.
+  Its interface pass, by keyboard: the keys sheet with no chord of its own is
+  read with the arrows; a key button waiting for keys stops as the hand goes
+  elsewhere; a layer sent up or down the order keeps its row in sight; a menu
+  row's own chord runs from a drop-down and is kept from the browser over a
+  window; the panel's edge shows its focus; a letter on the menu bar opens the
+  menu it begins; the digits of a French keyboard pick tools; and the pointer's
+  place is no longer read out as it moves. Limits: on a Mac the key marked
+  delete puts a chord back, and with Fn takes it away.
   **A hundred-and-forty-second audit (December 2026).** Its check of
   round 141: a frame drawn a band at a time with less than its margin gives up
   only the faint end of a blur, never how far a shadow is thrown
