@@ -920,11 +920,40 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
             _ => &[],
         }
     };
-    let sheets: Vec<String> = doc
-        .descendants()
-        .filter(|n| n.has_tag_name("style"))
-        .map(|n| n.text().unwrap_or("").to_string())
-        .collect();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // Not a sheet for paper alone, or in a language of its own, which a
+    // browser reads nothing from: those are taken out, as the reader takes
+    // every one (a sheet hiding things in print hid them on the page).
+    let elsewhere = |n: &usvg::roxmltree::Node<'_, '_>| {
+        let kind = n.attribute("type").unwrap_or("").trim();
+        let media = n.attribute("media").unwrap_or("").trim();
+        !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
+            || !media.is_empty()
+                && media.to_ascii_lowercase().split(',').all(|part| {
+                    let part = part.trim().trim_start_matches("only ").trim_start();
+                    let word = part.split(|c: char| !c.is_ascii_alphabetic()).next();
+                    matches!(
+                        word,
+                        Some(
+                            "print"
+                                | "speech"
+                                | "aural"
+                                | "braille"
+                                | "embossed"
+                                | "tty"
+                                | "handheld"
+                        )
+                    )
+                })
+    };
+    let mut sheets: Vec<String> = Vec::new();
+    for n in doc.descendants().filter(|n| n.has_tag_name("style")) {
+        if elsewhere(&n) {
+            edits.push((n.range(), String::new()));
+        } else {
+            sheets.push(n.text().unwrap_or("").to_string());
+        }
+    }
     let mut rules = simplecss::StyleSheet::new();
     for sheet in &sheets {
         rules.parse_more(sheet);
@@ -944,6 +973,10 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
             let d = inside.strip_prefix(quote)?.strip_suffix(quote)?;
             return (!d.contains(['"', '<', '&'])).then(|| d.to_string());
         }
+        // (No size is less than nothing: said so, it is not said.)
+        if v.starts_with('-') && !matches!(name, "x" | "y" | "cx" | "cy") {
+            return None;
+        }
         let number =
             v.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'));
         (number.len() < v.len()
@@ -953,7 +986,6 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
             .contains(&number))
         .then(|| v.to_string())
     };
-    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element()) {
         let takes = said(node.tag_name().name());
         if takes.is_empty() {
@@ -979,7 +1011,11 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
             give(&d);
         }
         for (name, (_, v)) in given {
-            match node.attributes().find(|a| a.name() == name) {
+            // (An `x` of another program's own is not the shape's.)
+            let own = |a: &usvg::roxmltree::Attribute<'_, '_>| {
+                a.name() == name && a.namespace().is_none()
+            };
+            match node.attributes().find(own) {
                 Some(a) => edits.push((a.range(), format!("{name}=\"{v}\""))),
                 None => {
                     let start = node.range().start + 1;
@@ -7037,6 +7073,33 @@ mod tests {
         assert!(
             shapes_as_styled(b"<svg><style>.a{fill:red}</style><rect class='a'/></svg>").is_none()
         );
+        // Nor by a sheet that is not for the screen, or a size below nothing,
+        // and beside another program's attribute of the same name.
+        for (attributes, sheet, width) in [
+            ("", ".a{width:90px}", 90.0),
+            (" media='screen, print'", ".a{width:90px}", 90.0),
+            (" type='text/css' media='all'", ".a{width:90px}", 90.0),
+            (" media='print'", ".a{width:90px;fill:none}", 50.0),
+            (" media='only print and (color)'", ".a{width:0}", 50.0),
+            (" type='text/less'", ".a{width:90px}", 50.0),
+            ("", ".a{width:-1px}", 50.0),
+        ] {
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:q='http://q' width='200' height='150'><style{attributes}>{sheet}</style><rect q:width='3' class='a' x='10' y='10' width='50' height='40'/></svg>");
+            let got = import_svg(svg.as_bytes()).unwrap().shapes;
+            assert_eq!(got.len(), 1, "{svg}");
+            let NodeKind::Vector { shape, .. } = &got[0].kind else {
+                panic!("{svg}");
+            };
+            let wide = match shape {
+                VectorShape::Rect { width, .. } => *width,
+                VectorShape::Path { points, .. } => {
+                    let across = points.iter().map(|p| p[0]);
+                    across.clone().fold(f32::MIN, f32::max) - across.fold(f32::MAX, f32::min)
+                }
+                _ => panic!("{svg}"),
+            };
+            assert!((wide - width).abs() < 0.01, "{wide}: {svg}");
+        }
     }
 
     #[test]

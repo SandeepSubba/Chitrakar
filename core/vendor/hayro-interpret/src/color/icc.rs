@@ -28,6 +28,13 @@ impl Debug for ICCProfile {
 
 impl ICCProfile {
     pub(super) fn new(profile: &[u8], number_components: usize) -> Option<Self> {
+        // Chitrakar: not one with a tag that ends past what four bytes count
+        // to, which wraps round in the reader where a pointer is that wide.
+        let word = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let tags = word(profile.get(128..132)?) as usize;
+        for tag in profile.get(132..)?.chunks_exact(12).take(tags) {
+            word(&tag[4..]).checked_add(word(&tag[8..]))?;
+        }
         let src_profile = ColorProfile::new_from_slice(profile).ok()?;
 
         const SRGB_MARKER: &[u8] = b"sRGB";

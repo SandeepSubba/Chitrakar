@@ -735,7 +735,11 @@ export function PreferencesDialog({
                 {COMMAND_GROUPS.map((section) => {
                   const q = rowQuery.trim().toLowerCase();
                   const found = COMMANDS.filter(
-                    (c) => c.group === section && (!q || `${section} ${c.label}`.toLowerCase().includes(q)),
+                    (c) =>
+                      c.group === section &&
+                      // (Only the desktop app has a file to save as another.)
+                      (c.id !== "save-as" || isTauri()) &&
+                      (!q || `${section} ${c.label}`.toLowerCase().includes(q)),
                   );
                   if (found.length === 0) return null;
                   return (

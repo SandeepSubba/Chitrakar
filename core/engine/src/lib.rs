@@ -3706,6 +3706,7 @@ impl Session {
                     y1: on(py1, y0, h),
                 };
                 edge = Some(true_edge);
+                surface.paper = edge;
                 surface.page = Some(ClipRect {
                     x0: if inked[0] < px0 - slack {
                         0
@@ -15239,7 +15240,13 @@ impl Session {
             again = left;
         }
         // And let go of what it kept clipped to nothing.
-        for kept in comp.layers.iter().filter(|l| l.free) {
+        // (Not one kept in what is no longer there, which is passed over.)
+        let passed = |kept: &chitrakar_doc::CompLayer| {
+            kept.home.is_some_and(|h| {
+                self.doc.parent_of(kept.id) != Some(h) && gone.iter().all(|g| g.0 != kept.id)
+            })
+        };
+        for kept in comp.layers.iter().filter(|l| l.free && !passed(l)) {
             if self.doc.node(kept.id).is_ok_and(|n| n.clipped) {
                 cmds.push(Command::SetClipped {
                     id: kept.id,
@@ -15251,9 +15258,7 @@ impl Session {
             let Ok(node) = self.doc.node(kept.id) else {
                 continue;
             };
-            if kept.home.is_some_and(|h| {
-                self.doc.parent_of(kept.id) != Some(h) && gone.iter().all(|g| g.0 != kept.id)
-            }) {
+            if passed(kept) {
                 continue;
             }
             if node.visible != kept.visible {
@@ -51488,6 +51493,41 @@ mod tests {
             assert!(s.comp_showing("B") && !s.comp_showing("A"));
         }
         assert!(!s.document().node(base).unwrap().clipped);
+    }
+
+    /// A layer kept in a frame that is gone is passed over by its comp, clip
+    /// and all: shown as lit, it took off a clip made since.
+    #[test]
+    fn a_comp_passes_over_the_clip_of_a_layer_whose_frame_is_gone() {
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        let root = s.document().root();
+        let base = add_rect(&mut s, "base", 80.0, 80.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::artboard("f", 100.0, 100.0, None)),
+        })
+        .unwrap();
+        let frame = s.document().children_of(root).unwrap()[1];
+        s.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: filled_rect("dot", 20.0, 20.0),
+        })
+        .unwrap();
+        let dot = s.document().children_of(frame).unwrap()[0];
+        s.keep_comp("A").unwrap();
+        s.reparent(dot, root, 1).unwrap();
+        s.apply(Command::RemoveNode { id: frame }).unwrap();
+        s.apply(Command::SetClipped {
+            id: dot,
+            clipped: true,
+        })
+        .unwrap();
+        assert_eq!(s.document().children_of(root).unwrap(), &[base, dot]);
+        assert!(s.comp_showing("A"));
+        assert!(!s.apply_comp("A").unwrap(), "nothing to change");
+        assert!(s.document().node(dot).unwrap().clipped);
     }
 
     /// A hairline is taken hold of from the few pixels round it that a

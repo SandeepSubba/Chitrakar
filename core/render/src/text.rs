@@ -2980,7 +2980,7 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
         // A line with no runs on it is one stretch, the whole of it: the
         // width the layout already measured, rather than one summed back
         // up out of advances.
-        for (x0, x1, run) in stretches(spec, &glyphs, left, width) {
+        for (x0, x1, run) in stretches(spec, &glyphs, left, width, scale) {
             let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
             let em = em_of(&styling);
             let thickness = (em * 0.05).max(scale);
@@ -3009,6 +3009,7 @@ fn stretches(
     glyphs: &[Shaped],
     left: f32,
     width: f32,
+    scale: f32,
 ) -> Vec<(f32, f32, Option<usize>)> {
     if spec.runs.is_empty() {
         return vec![(left, left + width, None)];
@@ -3018,7 +3019,19 @@ fn stretches(
         let (x0, x1) = (left + g.x, left + g.x + g.advance);
         match out.last_mut() {
             Some(last) if last.2 == g.run => last.1 = last.1.max(x1),
-            _ => out.push((x0, x1, g.run)),
+            last => {
+                // As far as the next begins where only the letters' own
+                // spacing lies between: a line under spaced letters broke
+                // at each end of a word in another colour.
+                if let Some(last) = last {
+                    let under = spec.styling_under(last.2.map(|i| &spec.runs[i]));
+                    let gap = x0 - last.1;
+                    if gap > 0.0 && gap <= tracking(&under, scale) + 0.01 * scale {
+                        last.1 = x0;
+                    }
+                }
+                out.push((x0, x1, g.run));
+            }
         }
     }
     out
@@ -5573,6 +5586,34 @@ mod tests {
     /// combining tilde, which the shipped face sets as two glyphs, is as
     /// wide tracked as the bare "x", and a synthesized bold widens it as
     /// much. The tilde was pushed off its letter by the tracking.
+    /// A line under spaced letters runs on through a word in another colour,
+    /// or another weight: it broke a letter's spacing wide at each end.
+    #[test]
+    fn a_line_under_spaced_letters_runs_through_a_styled_word() {
+        for (bold, strike) in [(None, false), (Some(true), false), (None, true)] {
+            let mut s = spec("GRAND SALES TODAY", 60.0);
+            s.letter_spacing = 0.2;
+            s.underline = !strike;
+            s.strike = strike;
+            let mut run = chitrakar_doc::StyleRun::over(6, 11);
+            run.bold = bold;
+            run.fill = Some(chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            });
+            s.runs = vec![run];
+            let l = layout(&s, 1.0);
+            let bands = decoration_bands(&s, &l, 1.0);
+            assert_eq!(bands.len(), 3);
+            for pair in bands.windows(2) {
+                let (end, next) = (pair[0].0[2], pair[1].0[0]);
+                assert!((next - end).abs() < 0.05, "{end} then {next}");
+            }
+        }
+    }
+
     #[test]
     fn tracking_comes_once_a_letter() {
         for bold in [false, true] {

@@ -978,6 +978,8 @@ mod tests {
             ("/DeviceRGB", "{ dup dup dup }", Some([128u8; 3])),
             ("/DeviceRGB", "{ dup dup }", Some([128; 3])),
             ("/DeviceRGB", "{ dup }", None),
+            ("/DeviceRGB", "{ pop .2 .9 .4 .1 }", Some([51, 230, 102])),
+            ("/DeviceRGB", "{ pop .2 .9 }", Some([51, 230, 0])),
             ("/DeviceCMYK", "{ dup }", None),
             ("/DeviceGray", "{ dup dup }", Some([128; 3])),
         ] {

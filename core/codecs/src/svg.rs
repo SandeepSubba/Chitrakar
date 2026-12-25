@@ -1797,10 +1797,13 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
         return None;
     }
     // The most that what it is clipped to lets through of it.
-    let held = chitrakar_render::clip_base(doc, id)
-        .ok()
-        .flatten()
-        .map_or(1.0, |base| chitrakar_render::held_at_most(doc, base));
+    let base = chitrakar_render::clip_base(doc, id).ok().flatten();
+    let held = base.map_or(1.0, |base| chitrakar_render::held_at_most(doc, base));
+    // Of one that fades across it the least, for where an outline begins: a
+    // filter has one number for the whole of a layer.
+    let least = base
+        .and_then(|base| chitrakar_render::cover_fades(doc, base))
+        .unwrap_or(held);
     let reach = chitrakar_doc::Effect::reach_of(&node.effects);
     // A frame's silhouette is the box it is cut to, which on an upright
     // frame is its box rounded to whole pixels of the page (`frame_cut`,
@@ -1956,7 +1959,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 // to be one at eight bits.
                 // (Clipped to a faded layer, that is part of it, and is
                 // said with it: no fade of the layer's own.)
-                let fullest = chitrakar_render::fullest_cover(doc, id) * held;
+                let fullest = chitrakar_render::fullest_cover(doc, id) * least;
                 let edge = chitrakar_render::outline_edge(node.opacity, fullest);
                 // How steep says how much of the edge is what the layer
                 // holds, not its opacity: read back, the two were taken

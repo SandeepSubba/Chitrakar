@@ -13,11 +13,31 @@ use crate::{srgb_to_linear, LinearRgba};
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformF32Executor, TransformOptions};
 use std::sync::Arc;
 
+/// A profile read, but not one whose table says a tag ends past what four
+/// bytes can count to: the reader adds the two up unasked, which wraps round
+/// where a pointer is that wide, and one damaged length in a picture's profile
+/// stopped the engine in the browser.
+fn read_profile(icc: &[u8]) -> Result<ColorProfile, moxcms::CmsError> {
+    let word = |at: usize| {
+        icc.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let tags = word(128).unwrap_or(0) as usize;
+    let table = icc.get(132..).unwrap_or(&[]).chunks_exact(12).take(tags);
+    for tag in table {
+        let part = |at: usize| u32::from_be_bytes([tag[at], tag[at + 1], tag[at + 2], tag[at + 3]]);
+        if part(4).checked_add(part(8)).is_none() {
+            return Err(moxcms::CmsError::InvalidProfile);
+        }
+    }
+    ColorProfile::new_from_slice(icc)
+}
+
 /// Convert RGBA8 pixels tagged with an embedded ICC profile into sRGB, in
 /// place. Returns false (pixels untouched) when the profile doesn't parse,
 /// isn't an RGB profile, or is already sRGB-equivalent enough to skip.
 pub fn normalize_rgba8_to_srgb(icc: &[u8], pixels: &mut [u8]) -> bool {
-    let Ok(profile) = ColorProfile::new_from_slice(icc) else {
+    let Ok(profile) = read_profile(icc) else {
         return false;
     };
     if profile.color_space == DataColorSpace::Gray {
@@ -41,7 +61,7 @@ pub fn normalize_rgba8_to_srgb(icc: &[u8], pixels: &mut [u8]) -> bool {
 /// Its curve is not used (the light is on sRGB's already); a profile of
 /// tables rather than primaries is passed over.
 pub fn normalize_light_rgba8_to_srgb(icc: &[u8], pixels: &mut [u8]) -> bool {
-    let Ok(mut profile) = ColorProfile::new_from_slice(icc) else {
+    let Ok(mut profile) = read_profile(icc) else {
         return false;
     };
     if profile.color_space != DataColorSpace::Rgb
@@ -192,7 +212,7 @@ impl DisplayCms {
     /// Parse ICC bytes; errors unless the profile's device space is RGB,
     /// since a monitor is an RGB device.
     pub fn new(icc: &[u8]) -> Result<Self, String> {
-        let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("{e:?}"))?;
+        let profile = read_profile(icc).map_err(|e| format!("{e:?}"))?;
         if profile.color_space != DataColorSpace::Rgb {
             return Err(format!(
                 "profile device space is {:?}, expected RGB",
@@ -248,7 +268,7 @@ impl CmykCms {
                 PROFILE_MOST >> 20
             ));
         }
-        let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("{e:?}"))?;
+        let profile = read_profile(icc).map_err(|e| format!("{e:?}"))?;
         if profile.color_space != DataColorSpace::Cmyk {
             return Err(format!(
                 "profile device space is {:?}, expected CMYK",
@@ -307,7 +327,7 @@ const GAMUT_MARK: [u8; 3] = [128, 128, 128];
 impl ProofCms {
     /// Parse ICC bytes; errors unless the profile's device space is CMYK.
     pub fn new(icc: &[u8]) -> Result<Self, String> {
-        let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("{e:?}"))?;
+        let profile = read_profile(icc).map_err(|e| format!("{e:?}"))?;
         if profile.color_space != DataColorSpace::Cmyk {
             return Err(format!(
                 "profile device space is {:?}, expected CMYK",
@@ -417,7 +437,7 @@ impl std::fmt::Debug for RgbToCmyk {
 impl RgbToCmyk {
     /// Parse ICC bytes; errors unless the profile's device space is CMYK.
     pub fn new(icc: &[u8]) -> Result<Self, String> {
-        let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("{e:?}"))?;
+        let profile = read_profile(icc).map_err(|e| format!("{e:?}"))?;
         if profile.color_space != DataColorSpace::Cmyk {
             return Err(format!(
                 "profile device space is {:?}, expected CMYK",
@@ -460,6 +480,25 @@ pub fn display_p3_profile_bytes() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A tag that says it ends past what four bytes count to is no profile,
+    /// for a picture or a press; one that only ends past the file is as it was.
+    #[test]
+    fn a_profile_with_a_length_past_counting_is_refused() {
+        let icc = ColorProfile::new_srgb().encode().unwrap();
+        let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+        assert!(read_profile(&icc).is_ok());
+        for k in 0..tags {
+            let mut bad = icc.clone();
+            let at = 132 + k * 12 + 8;
+            bad[at..at + 4].copy_from_slice(&[0xff; 4]);
+            assert!(read_profile(&bad).is_err());
+            assert!(!normalize_rgba8_to_srgb(&bad, &mut [200, 100, 50, 255]));
+        }
+        for cut in 0..icc.len().min(400) {
+            let _ = read_profile(&icc[..cut]);
+        }
+    }
+
     #[test]
     fn a_grey_picture_goes_through_its_grey_profile() {
         // A linear grey (gamma 1): 128 of it is half the light, which sRGB

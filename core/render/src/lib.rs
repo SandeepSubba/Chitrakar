@@ -100,6 +100,10 @@ pub struct Surface {
     /// photograph's edges faded under a blur in a group with a feathered
     /// mask in it. `None` where the surface ends with the picture.
     pub page: Option<ClipRect>,
+    /// Where the document's page ends on the surface, whatever frame is being
+    /// drawn, where that is not `page`: a clone in a frame lifts what lies
+    /// beside the frame, and nothing from past the page.
+    pub paper: Option<ClipRect>,
     /// The frame whose contents the surface is being drawn with, where it
     /// stands turned or skewed to an angle: its size and its space on the
     /// surface. An upright one, or one turned a quarter, ends on whole
@@ -114,6 +118,17 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Where the document's page ends on this one.
+    fn paper(&self) -> Option<ClipRect> {
+        self.paper.or(self.page)
+    }
+
+    /// The same on a surface of `area` of this one. Said even where this one
+    /// ends with the page: the other may be a frame's, whose edge is no page's.
+    fn paper_within(&self, area: ClipRect) -> Option<ClipRect> {
+        page_within(Some(self.paper().unwrap_or(self.full_clip())), area)
+    }
+
     /// Where one begins on the page's, that begins at `at` on this one.
     fn begun_at(&self, (x, y): (u32, u32)) -> (i64, i64) {
         (self.begins.0 + x as i64, self.begins.1 + y as i64)
@@ -125,6 +140,7 @@ impl Surface {
             height,
             wanted: None,
             page: None,
+            paper: None,
             slant: None,
             begins: (0, 0),
             // Counted as sizes rather than as two `u32`s multiplied: a
@@ -4788,9 +4804,14 @@ fn within_page<R>(
     edge: Option<ClipRect>,
     draw: impl FnOnce(&mut Surface) -> R,
 ) -> R {
-    let had = (std::mem::replace(&mut dst.page, edge), dst.slant.take());
+    let paper = Some(dst.paper().unwrap_or(dst.full_clip()));
+    let had = (
+        std::mem::replace(&mut dst.page, edge),
+        std::mem::replace(&mut dst.paper, paper),
+        dst.slant.take(),
+    );
     let out = draw(dst);
-    (dst.page, dst.slant) = had;
+    (dst.page, dst.paper, dst.slant) = had;
     out
 }
 
@@ -4829,6 +4850,7 @@ fn draw_with_room(
     }
     wide.wanted = dst.wanted.map(shift);
     wide.page = Some(shift(dst.page.unwrap_or(dst.full_clip())));
+    wide.paper = Some(shift(dst.paper().unwrap_or(dst.full_clip())));
     let over = Transform::translation(m as f32, m as f32);
     wide.slant = dst.slant.map(|(size, t)| (size, over.compose(t)));
     wide.begins = (dst.begins.0 - m as i64, dst.begins.1 - m as i64);
@@ -5105,6 +5127,7 @@ fn draw_effected(
         layer.page = page_within(dst.page, layer_clip);
         layer.slant = slant_within(dst.slant, origin);
         layer.begins = dst.begun_at(origin);
+        layer.paper = dst.paper_within(layer_clip);
         // What is wanted of it is what is wanted of the page, as far
         // past that as its effects and softening reach — they read the
         // silhouette — in the layer's own coordinates; so a filter inside
@@ -5627,6 +5650,7 @@ fn render_child(
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
                 sub.page = page_within(dst.page, draw_clip);
+                sub.paper = dst.paper_within(draw_clip);
                 sub.slant = slant_within(dst.slant, (ox, oy));
                 sub.begins = dst.begun_at((ox, oy));
                 if stand_ins.is_empty() {
@@ -5762,6 +5786,7 @@ fn render_child(
                         };
                         let mut sub = Surface::new(inner.x1, inner.y1);
                         sub.page = page_within(edge, area);
+                        sub.paper = dst.paper_within(area);
                         sub.begins = dst.begun_at((area.x0, area.y0));
                         let window = Transform::translation(-(area.x0 as f32), -(area.y0 as f32));
                         if let Some(color) = ground {
@@ -5854,6 +5879,7 @@ fn render_child(
                     sub_clip,
                 );
                 let shifted = window.compose(t);
+                sub.paper = dst.paper_within(sub_clip);
                 sub.begins = dst.begun_at((ox, oy));
                 sub.slant = askew(shifted).then_some(((*width, *height), shifted));
                 if let Some(color) = ground {
@@ -6007,6 +6033,7 @@ fn render_child(
                 };
                 let mut sub = Surface::new(inner.x1, inner.y1);
                 sub.page = page_within(dst.page, draw_clip);
+                sub.paper = dst.paper_within(draw_clip);
                 sub.slant = slant_within(dst.slant, (ox, oy));
                 sub.begins = dst.begun_at((ox, oy));
                 // What is wanted of it is what is wanted of the page, in
@@ -6533,13 +6560,21 @@ fn draw_effect(
                 return;
             }
             let tint = scale_alpha(resolve_color(doc, color), *opacity);
+            // Held to a layer that fades from one place to another, it is
+            // as covered as it is of what it is let show there.
+            let fading = held.filter(|c| c.base.is_some_and(|b| cover_fades(doc, b).is_some()));
+            let most = fading
+                .and_then(|c| c.base)
+                .map_or(1.0, |b| held_at_most(doc, b))
+                .max(1e-3);
             let band = outline_band(
                 layer,
                 origin,
                 layer_clip,
                 w,
-                outline_edge(layer_opacity, fullest),
+                outline_edge(layer_opacity / most, fullest),
                 share,
+                fading,
             );
             stamp(
                 dst,
@@ -7282,6 +7317,37 @@ pub fn held_at_most(doc: &Document, base: NodeId) -> f32 {
         .map_or(1.0, |n| n.opacity * fullest_cover(doc, base))
 }
 
+/// The least a layer covers where it covers anything, for one that goes from
+/// more to less of itself: filled with a gradient whose colours are not all as
+/// solid, or seen through a gradient. What is clipped to it is held to more in
+/// one place than in another, so no one number says where that is whole: by
+/// the most (`held_at_most`), words with an outline had none from the middle of
+/// the letter on where their banner was half gone. Never told as next to
+/// nothing, which every edge's smoothing is.
+pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
+    const LEAST: f32 = 0.05;
+    let node = doc.node(base).ok()?;
+    if confines_nothing(doc, base) {
+        return None;
+    }
+    if let Some(Mask {
+        kind: MaskKind::Gradient { .. },
+        ..
+    }) = &node.mask
+    {
+        return Some(LEAST);
+    }
+    let NodeKind::Vector {
+        gradient: Some(g), ..
+    } = &node.kind
+    else {
+        return None;
+    };
+    let solid = g.stops().iter().map(|s| s.color.alpha());
+    let (least, most) = solid.fold((1.0f32, 0.0f32), |(l, m), a| (l.min(a), m.max(a)));
+    (least < most).then(|| (node.opacity * least).max(LEAST))
+}
+
 /// The most a layer of `opacity` held by `cover` is let show.
 fn whole_at(doc: &Document, opacity: f32, cover: Option<&Cover>) -> f32 {
     opacity
@@ -7297,6 +7363,7 @@ fn outline_band(
     width: f32,
     edge: f32,
     share: f32,
+    held: Option<&Cover>,
 ) -> Vec<f32> {
     let (w, h) = ((clip.x1 - clip.x0) as usize, (clip.y1 - clip.y0) as usize);
     let mut inside = vec![false; w * h];
@@ -7309,7 +7376,12 @@ fn outline_band(
         {
             return 0.0;
         }
-        layer.pixels[at_in(origin, layer.width, x as u32, y as u32)].a
+        let a = layer.pixels[at_in(origin, layer.width, x as u32, y as u32)].a;
+        match held.map(|c| c.alpha_at(x as u32, y as u32)) {
+            Some(c) if c < 1e-3 => 0.0,
+            Some(c) => a / c,
+            None => a,
+        }
     };
     // From half covered in, which is what `outline_edge` says.
     let faint = share * edge;
@@ -16109,7 +16181,11 @@ fn draw_clone(
             bbox.y1 as f32 + sy,
             dst.width,
             dst.height,
-        );
+        )
+        // Nor past the page's edge, where a surface with room round it has
+        // what hangs off the page: a clone in a group with a shadow, or drawn
+        // for a PSD, laid what the page does not show.
+        .intersect(dst.paper().unwrap_or(dst.full_clip()));
         if from.is_empty() {
             continue;
         }
@@ -16787,6 +16863,7 @@ fn artboard_rows(
         x1: past + w,
         y1: (past + full - from).min(h + 2 * past),
     });
+    surface.paper = Some(surface.full_clip());
     // `render_layer` composes the node's own transform onto what it is
     // given, so undo that transform first: what is left is the frame in
     // its own space, blown up to the surface.
@@ -23954,6 +24031,63 @@ mod tests {
                 healed[0].abs_diff(sky[0]) <= 8,
                 "softness {softness}: {healed:?} in a sky of {sky:?}"
             );
+        }
+    }
+
+    /// A clone lifts nothing from past the page's edge, whether or not the
+    /// group it is in wears a shadow, whose room has what hangs off the page.
+    #[test]
+    fn a_clone_in_a_group_with_room_lifts_only_the_page() {
+        let page = |worn: bool| {
+            let mut doc = Document::new(100, 80, ColorMode::Rgb);
+            let root = doc.root();
+            let mut group = Node::group("g");
+            if worn {
+                group.effects = vec![chitrakar_doc::Effect::DropShadow {
+                    dx: 0.0,
+                    dy: 0.0,
+                    blur: 12.0,
+                    color: BLACK,
+                    opacity: 0.001,
+                    spread: 0.0,
+                }];
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(group),
+            })
+            .unwrap();
+            let g = doc.children_of(root).unwrap()[0];
+            let mut photo = filled_rect("photo", 100.0, 50.0, RED);
+            photo.transform = Transform::translation(0.0, 50.0);
+            for (index, node) in [photo, Box::new(Node::clone_layer("c"))]
+                .into_iter()
+                .enumerate()
+            {
+                doc.apply(Command::AddNode {
+                    parent: g,
+                    index,
+                    node,
+                })
+                .unwrap();
+            }
+            let clone = doc.children_of(g).unwrap()[1];
+            let mut s = stroke(&[[50.0, 42.0]], 6.0, RED);
+            s.source = [0.0, 40.0];
+            doc.apply(Command::AddStroke {
+                id: clone,
+                index: 0,
+                stroke: Box::new(s),
+                on_mask: false,
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        for worn in [false, true] {
+            let page = page(worn);
+            assert!(page.get(50, 38).r > 0.9, "from the page ({worn})");
+            assert!(page.get(50, 44).r < 0.01, "and not past it ({worn})");
         }
     }
 
@@ -35645,6 +35779,56 @@ mod tests {
         let (one, four) = (reach(1), reach(4));
         assert!((one - four).abs() < 3.0, "{one} at 1, {four} at 4");
         assert!(one < 105.0, "and none where it is fainter: {one}");
+    }
+
+    /// Outlined and held to a banner that fades across the page, a bar is
+    /// outlined to its far end: it stopped where the banner was half gone.
+    #[test]
+    fn an_outline_held_to_a_fading_layer_goes_all_the_way() {
+        let mut doc = Document::new(240, 80, ColorMode::Rgb);
+        let root = doc.root();
+        let mut banner = filled_rect("banner", 220.0, 60.0, BLACK);
+        let faded = |a: f32| AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a,
+        };
+        if let NodeKind::Vector { gradient, .. } = &mut banner.kind {
+            *gradient = Some(chitrakar_doc::Gradient::Linear {
+                from: [0.0, 0.0],
+                to: [1.0, 0.0],
+                stops: [(0.0, 1.0), (1.0, 0.25)]
+                    .map(|(offset, a)| chitrakar_doc::GradientStop {
+                        offset,
+                        color: faded(a),
+                    })
+                    .to_vec(),
+                spread: Default::default(),
+            });
+        }
+        banner.transform = Transform::translation(10.0, 10.0);
+        let mut bar = filled_rect("bar", 200.0, 20.0, BLACK);
+        bar.transform = Transform::translation(20.0, 30.0);
+        bar.clipped = true;
+        bar.effects = vec![chitrakar_doc::Effect::Outline {
+            width: 4.0,
+            color: RED,
+            opacity: 1.0,
+        }];
+        for (index, node) in [banner, bar].into_iter().enumerate() {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index,
+                node,
+            })
+            .unwrap();
+        }
+        let page = render(&doc).unwrap();
+        for x in (24..216).step_by(12) {
+            let (rim, past) = (page.get(x, 28), page.get(x, 22));
+            assert!(rim.r > 0.2 && past.r < 0.01, "at {x}: {rim:?}, {past:?}");
+        }
     }
 
     /// Words at two fifths beside a solid disc in an outlined group have no

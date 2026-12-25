@@ -243,6 +243,9 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         ColorType::RGB(b) | ColorType::YCbCr(b) => (3, b),
         ColorType::RGBA(b) | ColorType::CMYK(b) => (4, b),
     };
+    if bits == 0 {
+        return Err(bad("it says its samples have no bits in them"));
+    }
     let pixels = width as usize * height as usize;
     // A fax machine's compression, which the decoder cannot read, said in
     // words rather than in its own. (Colours in planes of their own,

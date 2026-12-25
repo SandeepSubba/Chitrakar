@@ -414,16 +414,14 @@ impl ColorSpace {
     }
 
     /// Get the number of components of the color space.
-    /// Chitrakar: `values` as many as the space has components: the last of
-    /// them where there are more, as what a PostScript function leaves on
-    /// top is its answer, and noughts before them where there are fewer.
+    /// Chitrakar: `values` as many as the space has components: the first of
+    /// them where there are more, as MuPDF and Poppler take them, and noughts
+    /// after them where there are fewer, as MuPDF does.
     pub(crate) fn with_as_many(&self, mut values: ColorComponents) -> ColorComponents {
         let n = self.num_components() as usize;
-        while values.len() > n {
-            values.remove(0);
-        }
+        values.truncate(n);
         while values.len() < n {
-            values.insert(0, 0.0);
+            values.push(0.0);
         }
         values
     }

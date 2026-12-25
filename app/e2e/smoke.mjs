@@ -29657,6 +29657,94 @@ assert(
   await wide.close();
 }
 
+// 9fl. The hundred-and-forty-eighth audit. By keys alone: what the focus
+// lands on in the history and on the Keys page is clear of the heading that
+// stays over them; Enter is a window's own from its sliders and lists; the
+// row the keys are on stays in sight as a layer is duplicated; and the Keys
+// page offers no Save as where there is none.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1000);
+  const g = await p.locator("#engine-page").boundingBox();
+  const menu = async (label, row) => {
+    await p.locator(`.menu-label:text-is("${label}")`).click();
+    await p.locator(".menu-item:visible", { hasText: row }).first().click();
+    await p.waitForTimeout(200);
+  };
+  for (let k = 0; k < 14; k++) {
+    await p.keyboard.press("r");
+    await p.mouse.move(g.x + 20 + 30 * k, g.y + 20);
+    await p.mouse.down();
+    await p.mouse.move(g.x + 44 + 30 * k, g.y + 50, { steps: 2 });
+    await p.mouse.up();
+  }
+  await p.keyboard.press("v");
+  await p.waitForTimeout(150);
+  // Whether a point of what has the focus is where the eye can find it.
+  const seen = () =>
+    p.evaluate(() => {
+      const el = document.activeElement;
+      const r = el.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!top && (el === top || el.contains(top));
+    });
+  await p.locator(".history button").last().focus();
+  let hidden = 0;
+  for (let k = 0; k < 13; k++) {
+    await p.keyboard.press("ArrowUp");
+    await p.waitForTimeout(20);
+    if (!(await seen())) hidden++;
+  }
+  assert(hidden === 0, `walking up the history, every step is seen (${hidden} hidden)`);
+
+  await p.evaluate(() => document.querySelector(".layer-list").scrollTo(0, 0));
+  const last = await p.evaluate(() => {
+    const list = document.querySelector(".layer-list").getBoundingClientRect();
+    const rows = [...document.querySelectorAll(".layer-list li[data-id]")];
+    const row = rows.filter((r) => r.getBoundingClientRect().bottom <= list.bottom + 1).pop();
+    row.focus();
+    return row.getAttribute("data-id");
+  });
+  await p.keyboard.press("Enter");
+  await p.keyboard.press("Control+j");
+  await p.waitForTimeout(300);
+  const kept = await p.evaluate(() => {
+    const list = document.querySelector(".layer-list").getBoundingClientRect();
+    const el = document.activeElement;
+    const r = el.getBoundingClientRect();
+    return [el.getAttribute("data-id"), r.bottom <= list.bottom + 1 && r.top >= list.top - 1];
+  });
+  assert(kept[1] === true, `a layer duplicated leaves the row the keys are on in sight (${last}, ${kept})`);
+
+  await menu("Page", "Straighten");
+  await p.locator('input[aria-label="Straighten angle"]').focus();
+  for (let k = 0; k < 5; k++) await p.keyboard.press("ArrowRight");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(400);
+  const done = (await p.locator(".history button").allTextContents()).some((t) => /Straighten/.test(t));
+  assert(
+    done && (await p.locator(".straighten-panel").count()) === 0,
+    "Enter on Straighten's slider turns the page",
+  );
+
+  await p.keyboard.press("Control+,");
+  await p.waitForSelector(".modal");
+  await p.locator('.modal [role="tab"], .modal nav button', { hasText: "Keys" }).first().click();
+  await p.waitForTimeout(200);
+  const saveAs = await p.locator('.modal button[aria-label^="Save as"]').count();
+  await p.locator(".prefs-chords .prefs-key").last().focus();
+  let under = 0;
+  for (let k = 0; k < 40; k++) {
+    await p.keyboard.press("Shift+Tab");
+    if (!(await seen())) under++;
+  }
+  assert(saveAs === 0 && under === 0, `the Keys page keeps every key in sight (${under} hidden, ${saveAs} Save as)`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

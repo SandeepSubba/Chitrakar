@@ -10,7 +10,7 @@ pub fn picture_dpi(bytes: &[u8]) -> Option<f32> {
         png(bytes)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         jpeg(bytes)
-    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+    } else if crate::tiff_import::is_tiff(bytes) {
         tiff(bytes)
     } else if bytes.starts_with(b"8BPS") {
         psd(bytes)
@@ -108,7 +108,7 @@ fn jpeg(b: &[u8]) -> Option<f32> {
 fn tiff(b: &[u8]) -> Option<f32> {
     let little = b.starts_with(b"II");
     let u16_at = |at: usize| -> Option<u16> {
-        let s: [u8; 2] = b.get(at..at + 2)?.try_into().ok()?;
+        let s: [u8; 2] = b.get(at..at.checked_add(2)?)?.try_into().ok()?;
         Some(if little {
             u16::from_le_bytes(s)
         } else {
@@ -116,34 +116,81 @@ fn tiff(b: &[u8]) -> Option<f32> {
         })
     };
     let u32_at = |at: usize| -> Option<u32> {
-        let s: [u8; 4] = b.get(at..at + 4)?.try_into().ok()?;
+        let s: [u8; 4] = b.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if little {
             u32::from_le_bytes(s)
         } else {
             u32::from_be_bytes(s)
         })
     };
-    let ifd = u32_at(4)? as usize;
-    let count = u16_at(ifd)? as usize;
-    let (mut x, mut unit) = (None, 2u16);
-    for k in 0..count.min(512) {
-        let entry = ifd + 2 + k * 12;
-        match u16_at(entry)? {
-            282 => {
-                let off = u32_at(entry + 8)? as usize;
-                let (n, d) = (u32_at(off)?, u32_at(off + 4)?);
-                if d > 0 {
-                    x = Some(n as f32 / d as f32);
-                }
-            }
-            296 => unit = u16_at(entry + 8)?,
-            _ => {}
+    // A big one's offsets and counts are of eight bytes, and its entries
+    // hold as many.
+    let big = u16_at(2)? == 43;
+    let long_at = |at: usize| -> Option<usize> {
+        if !big {
+            return Some(u32_at(at)? as usize);
         }
+        let s: [u8; 8] = b.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        usize::try_from(if little {
+            u64::from_le_bytes(s)
+        } else {
+            u64::from_be_bytes(s)
+        })
+        .ok()
+    };
+    // One directory: its resolution, whether it is a smaller copy of another
+    // picture, and where the next is.
+    let read = |ifd: usize| -> Option<(Option<f32>, bool, usize)> {
+        let (count, first, wide, value) = if big {
+            (long_at(ifd)?, ifd.checked_add(8)?, 20, 12)
+        } else {
+            (u16_at(ifd)? as usize, ifd.checked_add(2)?, 12, 8)
+        };
+        let (mut x, mut unit, mut small) = (None, 2u16, false);
+        for k in 0..count.min(512) {
+            let entry = first.checked_add(k * wide)?;
+            let value = entry.checked_add(value)?;
+            match u16_at(entry)? {
+                254 => small = u32_at(value)? & 1 == 1,
+                282 => {
+                    let off = if big { value } else { long_at(value)? };
+                    let (n, d) = (u32_at(off)?, u32_at(off.checked_add(4)?)?);
+                    if d > 0 {
+                        x = Some(n as f32 / d as f32);
+                    }
+                }
+                296 => unit = u16_at(value)?,
+                _ => {}
+            }
+        }
+        let next = count
+            .checked_mul(wide)
+            .and_then(|n| first.checked_add(n))
+            .and_then(long_at)
+            .unwrap_or(0);
+        let x = match unit {
+            2 => x,
+            3 => x.map(|v| v * 2.54),
+            _ => None,
+        };
+        Some((x, small, next))
+    };
+    // Of the picture that is read (`tiff_import`): past those that say they
+    // are a smaller copy, or the first where all of them do.
+    let start = long_at(if big { 8 } else { 4 })?;
+    let (first, mut small, mut next) = read(start)?;
+    let mut x = first;
+    for _ in 0..64 {
+        if !small || next == 0 {
+            break;
+        }
+        let Some(there) = read(next) else { break };
+        (x, small, next) = there;
     }
-    match unit {
-        2 => x,
-        3 => x.map(|v| v * 2.54),
-        _ => None,
+    if small {
+        first
+    } else {
+        x
     }
 }
 
@@ -153,7 +200,11 @@ fn psd(b: &[u8]) -> Option<f32> {
     let len = be32(b, at)? as usize;
     let (mut p, end) = (at + 4, at.checked_add(4)?.checked_add(len)?.min(b.len()));
     while p + 12 <= end {
-        if b.get(p..p + 4)? != b"8BIM" {
+        // (Another program's among them passed over, as `psd` does.)
+        if !matches!(
+            b.get(p..p + 4)?,
+            b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR"
+        ) {
             return None;
         }
         let id = be16(b, p + 4)?;
@@ -244,6 +295,56 @@ mod tests {
             crate::exif::exif_of_jpeg(&filled_late).is_some(),
             "its EXIF is found"
         );
+    }
+
+    /// A thumbnail before the picture does not answer for it, and a big TIFF
+    /// is asked as any other.
+    #[test]
+    fn a_tiff_says_the_resolution_of_its_picture() {
+        let dir = |small: bool, dpi: u32, at: usize, last: bool| {
+            let mut d = 4u16.to_le_bytes().to_vec();
+            let tail = at + 2 + 4 * 12 + 4;
+            for (tag, kind, value) in [
+                (254u16, 4u16, u32::from(small)),
+                (256, 4, 1),
+                (282, 5, tail as u32),
+                (296, 3, 2),
+            ] {
+                d.extend(tag.to_le_bytes());
+                d.extend(kind.to_le_bytes());
+                d.extend(1u32.to_le_bytes());
+                d.extend(value.to_le_bytes());
+            }
+            d.extend((if last { 0 } else { tail as u32 + 8 }).to_le_bytes());
+            d.extend(dpi.to_le_bytes());
+            d.extend(1u32.to_le_bytes());
+            d
+        };
+        let file = |second_small: bool| {
+            let mut t = b"II*\0".to_vec();
+            t.extend(8u32.to_le_bytes());
+            t.extend(dir(true, 72, 8, false));
+            let at = t.len();
+            t.extend(dir(second_small, 300, at, true));
+            t
+        };
+        assert_eq!(picture_dpi(&file(false)), Some(300.0));
+        assert_eq!(picture_dpi(&file(true)), Some(72.0), "all small: the first");
+        let mut big = b"II+\0".to_vec();
+        big.extend(8u16.to_le_bytes());
+        big.extend(0u16.to_le_bytes());
+        big.extend(16u64.to_le_bytes());
+        big.extend(1u64.to_le_bytes());
+        big.extend(282u16.to_le_bytes());
+        big.extend(5u16.to_le_bytes());
+        big.extend(1u64.to_le_bytes());
+        big.extend(240u32.to_le_bytes());
+        big.extend(1u32.to_le_bytes());
+        big.extend(0u64.to_le_bytes());
+        assert_eq!(picture_dpi(&big), Some(240.0));
+        for cut in 0..big.len() {
+            picture_dpi(&big[..cut]);
+        }
     }
 
     #[test]

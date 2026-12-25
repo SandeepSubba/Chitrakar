@@ -2771,6 +2771,7 @@ impl GpuRenderer {
             pixels,
             wanted: None,
             page: None,
+            paper: None,
             slant: None,
             begins: (0, 0),
         }
@@ -3582,6 +3583,15 @@ fn gathered(
             Run::Siblings => chitrakar_render::clip_base(doc, child).ok()?,
             Run::StandIns(copy) => chitrakar_render::stand_in_base(doc, copy, child).ok()?,
         };
+        // Held to one that fades across it, where its outline begins is asked
+        // at each pixel of what that lets through there, which is not here.
+        if under.is_some_and(|b| chitrakar_render::cover_fades(doc, b).is_some())
+            && effects_here
+                .iter()
+                .any(|e| matches!(e, chitrakar_doc::Effect::Outline { .. }))
+        {
+            return none!();
+        }
         let worn_opacity =
             worn_opacity * under.map_or(1.0, |b| chitrakar_render::held_at_most(doc, b));
         let shadings: Vec<Shading> = effects_here

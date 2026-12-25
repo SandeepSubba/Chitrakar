@@ -16,6 +16,8 @@ marked "Chitrakar" where it is made:
 - a soft mask whose group names no colour space is a mask all the same
   (`src/x_object/soft_mask.rs`);
 - a spot colour whose function gives more values than its space takes, or
-  fewer, is a colour all the same (`src/color/mod.rs`, `with_as_many`).
+  fewer, is a colour all the same (`src/color/mod.rs`, `with_as_many`);
+- a colour profile whose table counts past four bytes is refused before it is
+  read (`src/color/icc.rs`).
 
 Once a published version has these, take this folder and the patch out.

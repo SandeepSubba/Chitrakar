@@ -1074,6 +1074,8 @@ body {
 }
 
 .history {
+  /* What the keys land on is brought clear of the heading, which stays. */
+  scroll-padding-top: 1.8rem;
   margin-top: 0.6rem;
   border-top: 1px solid var(--border);
   padding-top: 0.4rem;
@@ -4484,6 +4486,8 @@ button.fold:hover {
 
 .prefs-chords .prefs-key {
   min-width: 6.5rem;
+  /* Clear of the box the rows go by under (.prefs-find). */
+  scroll-margin-top: 3.2rem;
 }
 
 /* Where a menu row is found, after its name and quieter. */
@@ -4661,6 +4665,8 @@ button.fold:hover {
     border-top: 1px solid var(--border);
     border-radius: 14px 14px 0 0;
     box-shadow: 0 -12px 32px var(--shadow);
+    /* Clear of the grip, which stays over what scrolls. */
+    scroll-padding-top: 36px;
     padding-top: 0;
     padding-bottom: calc(0.6rem + env(safe-area-inset-bottom));
     transition: height 160ms ease;

@@ -16406,6 +16406,17 @@ export function App() {
   // leave it shorter: the row the keys are on, in sight till then, went
   // below its foot. (One scrolled out of sight by hand stays out.)
   const hasLayers = layers.length > 0;
+  // And where a layer pasted or duplicated comes in above it: the new one is
+  // brought into sight, and the row the keys are still on went below the foot.
+  // (Or where all of them are picked, and the buttons for that come in over
+  // the rows.)
+  useEffect(() => {
+    const list = layerListRef.current;
+    const row = document.activeElement?.closest<HTMLElement>(".layer-list li");
+    if (!list || !row || !list.contains(row)) return;
+    const foot = row.getBoundingClientRect().bottom - list.getBoundingClientRect().top - list.clientHeight;
+    if (foot > 0 && foot <= 4 * row.offsetHeight) list.scrollTop += foot;
+  }, [layers.length, multiSel.length]);
   useEffect(() => {
     const list = layerListRef.current;
     if (!list || typeof ResizeObserver === "undefined") return;
@@ -26881,10 +26892,11 @@ function StrokeDialog({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();
+      if (enterMeansGo(e) && width > 0) onStroke(width, side);
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [onCancel]);
+  }, [onCancel, onStroke, width, side]);
   return (
     <div className="modal-scrim" onPointerDown={onCancel}>
       <div
@@ -26902,14 +26914,6 @@ function StrokeDialog({
             step={0.5}
             value={width}
             onValue={setWidth}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && width > 0) {
-                // Kept from the menu row the focus goes back to as the
-                // window closes, which the key would otherwise press.
-                e.preventDefault();
-                onStroke(width, side);
-              }
-            }}
             aria-label="Stroke width"
           />
           <span className="unit">px</span>
@@ -27069,10 +27073,11 @@ function TraceDialog({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();
+      if (enterMeansGo(e) && failed === null) onTrace(colours, smoothing);
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [onCancel]);
+  }, [onCancel, onTrace, failed, colours, smoothing]);
 
   return (
     <div className="modal-scrim" onPointerDown={onCancel}>
@@ -27263,10 +27268,14 @@ function StraightenDialog({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();
+      // From the panel's own slider as from its box; the page stays in reach
+      // behind it, where Enter on a layer's row is that row's.
+      const on = e.target instanceof Element ? e.target.closest(".straighten-panel") : null;
+      if (on && enterMeansGo(e)) onApply();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [onCancel]);
+  }, [onCancel, onApply]);
 
   return (
     // Over the canvas rather than in front of it: a horizon is laid
@@ -27295,14 +27304,6 @@ function StraightenDialog({
             step={0.1}
             value={degrees}
             onValue={set}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                // Kept from the menu row the focus goes back to as the
-                // window closes, which the key would otherwise press.
-                e.preventDefault();
-                onApply();
-              }
-            }}
             aria-label="Straighten degrees"
           />
           <span className="unit">°</span>

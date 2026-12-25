@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-eighth: pictures with a damaged colour profile that no longer
+     stop the editor, lines under spaced words that do not break, and windows
+     that Enter answers from any of their fields.
      The hundred-and-forty-seventh: words all the way round a ring in an SVG,
      Illustrator's sharp corners and stylesheets' shapes brought in, and
      a long press that asks about the small thing under the finger.
@@ -13695,6 +13698,50 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-eighth audit (December 2026).** Its check of
+  round 147: a spot colour whose function gives more values than its space takes
+  keeps the first of them, as other readers do (`with_as_many`), where it kept
+  the last and came in as another colour; a stylesheet for print, or in another
+  language, says nothing in an SVG and is taken out, a size below nothing is not
+  said, and another program's `q:x` is not the shape's `x` (`shapes_as_styled`),
+  where a print sheet hid shapes and the last had the file refused; and a comp
+  leaves the clip on a layer whose frame is gone, as it passes over the rest of
+  it. Limits: a layer clipped since a comp was kept can be drawn clipped in the
+  comp's export and let go as it is shown; faint parts beside a line one pixel
+  wide are still outlined by zoom; a region that is exactly a turned frame's box
+  leaves some of a healed spot's colour at its edge; a stylesheet's sizes with no
+  unit are taken, which a browser refuses, and those inside `@media` are not.
+  Its editing pass, text and gradients: a line under or through spaced letters
+  runs on through a word in another colour or weight (`stretches`), where it
+  broke a letter's spacing wide at each end; and words with an outline held to a
+  shape that fades are outlined all the way along it (`cover_fades`: each pixel
+  asked of what is let through there; the graphics card hands such a page back),
+  where the outline stopped in the middle of a letter. Limits: an outline shows
+  through the letters it goes round where they are half gone, and so in SVG,
+  whose filter reads the least of a fading base; seen through a graduated mask it
+  stops where the mask is half gone; a line is never thinner than a pixel of the
+  text's own space, however it is enlarged.
+  Its files pass, Photoshop, pictures and a shoot: a colour profile with a tag
+  that ends past what four bytes count to is refused before it is read
+  (`read_profile`, and the PDF reader's own), and a TIFF of no bits a sample in
+  words, where each stopped the engine; a clone lifts nothing from past the page
+  in a group with a shadow or drawn for a PSD (`Surface::paper`), where it laid
+  what the page does not show; and the resolution is read of the picture and not
+  of a thumbnail before it, of a BigTIFF, and past another program's resources in
+  a PSD. Limits: a clone at half strength whose dabs cross is fainter there on
+  the page than in a PSD; a soft Heal over bright ground is a few levels off in
+  one; JPEGs with colour sampled finer than their light come in scrambled; RGB
+  and CMYK TIFFs of fewer than eight bits are refused in the decoder's words; a
+  damaged PSD of a few kilobytes can hold the page some seconds.
+  Its interface pass, keys and preferences: what the focus lands on in the
+  history, on the Keys page and in the layers sheet is brought clear of the
+  heading that stays over them (`scroll-padding-top`); Enter answers Straighten,
+  Picture to shapes and Stroke from any of their fields (`enterMeansGo`); the
+  row the keys are on stays in sight as a layer is pasted above it or all are
+  picked; and the Keys page offers no Save as in a browser, which has none.
+  Limits: a held Shift and tool key walks the family as fast as it repeats; Undo
+  from the menu by keys takes a number half typed and the step before it; on a
+  small window at the larger size the Straighten panel lies over the layers.
   **A hundred-and-forty-seventh audit (December 2026).** Its check of
   round 146: a number typed in X, Y, W or H is one step as Ctrl+D lets go of
   the layer, where it was laid on twice and the layer went twice as far; a comp
