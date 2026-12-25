@@ -123,6 +123,32 @@ export function styleRange(
   return out;
 }
 
+/** The size of the letters a raised or lowered run stands among — the
+ * nearest before it, or after — and whether it is one of their own rather
+ * than the block's. */
+function lettersBy(t: TextSpec, r: StyleRun): { size: number; own: boolean } {
+  const runs = t.runs ?? [];
+  const cuts = marks(runs, new TextEncoder().encode(t.text).length, []);
+  const pieces = cuts.slice(0, -1).map((a, i) => ({ a, run: governing(runs, a, cuts[i + 1]) }));
+  const at = pieces.findIndex((p) => p.a >= r.start);
+  const on = [...pieces.slice(0, at).reverse(), ...pieces.slice(at)].find((p) => !p.run?.baseline);
+  const size = on?.run?.size;
+  return typeof size === "number" ? { size, own: true } : { size: t.size, own: false };
+}
+
+/** The block given a size with none of its text picked: its superscripts
+ * and subscripts go with the letters they are among, which are the block's
+ * unless they have a size of their own. */
+export function sizeBlock(t: TextSpec, size: number): TextSpec {
+  const runs = (t.runs ?? []).map((r) => {
+    if (!r.baseline || typeof r.size !== "number") return r;
+    const letters = lettersBy(t, r);
+    if (letters.own || !(letters.size > 0)) return r;
+    return { ...r, size: Math.round(((r.size * size) / letters.size) * 100) / 100 };
+  });
+  return { ...t, size, runs };
+}
+
 /** A text block with `change` made to the bytes picked in it, or to the
  * block where none are.
  *
@@ -157,7 +183,7 @@ export function styleBlock(t: TextSpec, range: [number, number] | null, change: 
       const out: StyleRun = { ...r };
       for (const k of keys) {
         if (k === "size" && typeof r.size === "number" && typeof change.size === "number" && t.size > 0) {
-          out.size = r.baseline ? (r.size * change.size) / t.size : null;
+          out.size = r.baseline ? Math.round(((r.size * change.size) / (lettersBy(t, r).size || t.size)) * 100) / 100 : null;
         } else {
           (out as unknown as Record<string, unknown>)[k] = null;
         }

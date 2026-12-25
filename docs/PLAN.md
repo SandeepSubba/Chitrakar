@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-fourth: a raw's
+     window waiting for the hand, where it took a stroke or a sentence away; a
+     mask brushed on keeping its fade for what is held to it, and a straighten
+     undone giving everything back; bands, snapping and distances going by what
+     shows of a layer; and seven of round 153's own put right.
      The hundred-and-fifty-third: a TIFF with
      its thumbnail before the picture read as its own kind, and one whose inner
      JPEG lies about its size refused, where it stopped the engine; a small SVG
@@ -13719,6 +13724,46 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-fourth audit (December 2026).** Its check of
+  round 153: an SVG whose variables hold words in quotes comes in, where round 153
+  called it not well-formed; a variable said only of some elements is nothing on
+  the rest, and the page's is the last said (`said_of_the_page`); words set apart
+  are one layer again, their letters kept apart by a mark that shows nothing
+  (`letters_apart`); a shadow inside a layer held to one a little soft at its edge
+  is the page's in an SVG, and only one held to a base soft over a good part of it
+  is cast inside (`varies`); a small JPEG TIFF in one large tile opens; the typing
+  box stands on its own letters where a word has a font of its own; and a
+  superscript goes with the size of the letters it is among when the whole block
+  is sized (`lettersBy`). Limits: held to a base that fades, a bevel and a shadow
+  inside lie the other way about in an SVG; `!important` on a variable is not
+  weighed; a word set apart is still joined across an entity, in CDATA and with
+  its places given letter by letter.
+  Its editing pass, photographs: a gradient or a feathered mask brushed on is
+  as soft as it was to what is held to it and to its own outline
+  (`Mask::holds_gradient`, `Mask::is_soft`), where one dab of the Eraser took the
+  outline off half the words clipped to a banner; and a straighten undone gives
+  back a brushed radial mask, the region picked out and those kept, exactly, where
+  each undo moved them a little more. Limits: a clone over several strokes hundreds
+  of pixels wide is slow on 24 megapixels; each press of an arrow on a slider is a
+  step; a Curves layer's Red, Green and Blue graphs show what is under the layer
+  and not what its first curve makes of it.
+  Its files pass, raws and documents: the Develop window, first or again,
+  and a PDF's windows wait for the hand (`handsFree`), where they took a stroke
+  being drawn away and words being typed chose the light; a raw opened on a page
+  drawn on while it was read is refused before its window and not once its
+  settings were chosen; and one that cannot be read waits as well before the old
+  document comes back, the page kept under no file's name. Limits: a tick turned
+  off and on again within three seconds undoes to before it; a linear DNG with one
+  black level for three samples, and a filter of four by four, are refused in the
+  reader's words; a shadow of an absurd blur takes a PSD most of a minute.
+  Its interface pass, a large document: a band over the page, the lines a
+  dragged layer catches on, equal spacing and Alt's distances go by where a layer
+  is seen (`seen_bounds_of`: its mask, its frame, what it is clipped to), where a
+  photograph wider than its frame was caught on a hand's breadth from anything;
+  a band no longer picks a live copy of an adjustment; and a frame resized is
+  "Resize" in the history with comps kept too. Limits: aligning a group's members
+  along with a live copy of it leaves the copy out of line; after a step of the
+  history is pressed the arrows walk the list.
   **A hundred-and-fifty-third audit (December 2026).** Its check of
   round 152: in an SVG's CSS, `rebeccapurple` has its colour again, which round 152
   had made black; a value of thousands of brackets, or a variable that names

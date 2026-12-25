@@ -2611,6 +2611,29 @@ impl Mask {
         out
     }
 
+    /// Whether any of it is a gradient — itself, or a region its strokes are
+    /// kept to, which is what a gradient made brushable is — and, asked so,
+    /// a radial one.
+    pub fn holds_gradient(&self, radial_only: bool) -> bool {
+        match &self.kind {
+            MaskKind::Gradient { radial, .. } => *radial || !radial_only,
+            MaskKind::Painted { strokes } => strokes
+                .iter()
+                .filter_map(|s| s.clip.as_ref())
+                .any(|c| c.holds_gradient(radial_only)),
+            _ => false,
+        }
+    }
+
+    /// Whether it is softened anywhere: feathered, or brushed softly, or
+    /// brushed within a region that is.
+    pub fn is_soft(&self) -> bool {
+        self.feather > 0.0
+            || matches!(&self.kind, MaskKind::Painted { strokes } if strokes.iter().any(|s| {
+                s.softness > 0.0 || s.clip.as_ref().is_some_and(|c| c.is_soft())
+            }))
+    }
+
     pub fn carried_through(&self, m: Transform) -> Mask {
         let mut out = self.clone();
         // How far the edge is softened over is a length in that space

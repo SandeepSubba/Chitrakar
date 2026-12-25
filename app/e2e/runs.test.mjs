@@ -25,7 +25,7 @@ const src = readFileSync(join(here, "..", "src", "runs.ts"), "utf8");
 const js = (await transform(src, { loader: "ts", format: "esm" })).code;
 const tmp = join(here, "out", "runs.generated.mjs");
 writeFileSync(tmp, js);
-const { byteAt, shiftRuns, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns, withTabs } = await import(
+const { byteAt, shiftRuns, sizeBlock, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns, withTabs } = await import(
   "file://" + tmp
 );
 unlinkSync(tmp);
@@ -246,6 +246,21 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
     `a raised figure grows with its letters (${JSON.stringify(grown)})`,
   );
   check(styleRange("x2", up, 1, 2, { size: 60 }, block)[0].size === 60, "and alone takes its own size");
+  // The whole of it sized, picked or not: by the letters it is among, which
+  // may have a size of their own.
+  const t = { text: "a x2 b", size: 30, runs: grown };
+  const all = styleBlock(t, [0, 6], { size: 40 });
+  check(
+    all.size === 40 && all.runs.length === 1 && all.runs[0].size === 24,
+    `the block sized takes it by its letters (${JSON.stringify(all.runs)})`,
+  );
+  const kept = sizeBlock(t, 50).runs;
+  check(
+    kept[0].size === 60 && kept[1].size === 36,
+    `letters of a size of their own keep theirs, and it with them (${JSON.stringify(kept)})`,
+  );
+  const went = sizeBlock({ text: "x2", size: 30, runs: up }, 60).runs;
+  check(went[0].size === 36, `the block's own letters take it along (${JSON.stringify(went)})`);
   const flat = styleRange("x2", [], 1, 2, { baseline: 0 }, block);
   check(flat.length === 0, "a shift of nothing is no run");
 }

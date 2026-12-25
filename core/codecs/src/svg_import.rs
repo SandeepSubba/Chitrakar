@@ -2095,8 +2095,9 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
 /// The file with the letters of a word set apart kept apart where a face
 /// would join them: `ffi` spaced out is three letters and two gaps, as a
 /// browser sets it, and the reader shaped it as one and gave it one gap. A
-/// joiner of no width that asks for none goes between, taking no space of
-/// its own. `None` where no words are set apart.
+/// mark that shows nothing goes on each letter, which keeps it from the next
+/// and is part of it, with no gap of its own. `None` where no words are set
+/// apart.
 fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
     if !text.contains("letter-spacing") {
@@ -2160,7 +2161,11 @@ fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
             match c {
                 b'&' => entity = true,
                 b';' => entity = false,
-                b'f' if !entity && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase) => {
+                // (The last of a part too: the next may go on with the word.)
+                c if !entity
+                    && c.is_ascii_alphabetic()
+                    && bytes.get(i + 1).is_none_or(u8::is_ascii_alphabetic) =>
+                {
                     at.push(range.start + i + 1)
                 }
                 _ => {}
@@ -2170,11 +2175,11 @@ fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
     if at.is_empty() {
         return None;
     }
-    let mut out = String::with_capacity(text.len() + at.len() * 48);
+    let mut out = String::with_capacity(text.len() + at.len() * 3);
     let mut from = 0;
     for i in at {
         out.push_str(&text[from..i]);
-        out.push_str("<tspan letter-spacing=\"0\" style=\"letter-spacing:0\">\u{200c}</tspan>");
+        out.push('\u{180b}');
         from = i;
     }
     out.push_str(&text[from..]);
@@ -7308,6 +7313,14 @@ mod tests {
                     (apart - plain - gaps * 10.0).abs() < 3.0,
                     "{word}, {spacing}: {plain} to {apart}"
                 );
+                // As one layer still, as it is with none.
+                let of = |spacing: &str| {
+                    let svg = format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="90"><text x="20" y="60" font-size="40" {spacing}>{word}</text></svg>"#
+                    );
+                    import_svg(svg.as_bytes()).unwrap().shapes.len()
+                };
+                assert_eq!(of(spacing), of(""), "{word}, {spacing}");
             }
         }
     }
@@ -7388,6 +7401,12 @@ mod tests {
         // Or said by its class, over what the page says.
         let class = r##"<style>:root{--c:red} .go{--c:#0a0} .bar{fill:var(--c)}</style><rect class="bar go" width="40" height="40"/><g class="go"><rect class="bar" width="40" height="40"/></g><rect class="bar" width="40" height="40"/>"##;
         assert_eq!(fills(class).0, [[0, 170, 0], [0, 170, 0], [255, 0, 0]]);
+        // One said of some elements alone is nothing on the rest; and what a
+        // variable says may be in quotes.
+        let some = r##"<style>.x{--c:red} .a{fill:var(--c,lime)}</style><rect class="a" width="40" height="40"/><g class="x"><rect class="a" width="40" height="40"/></g>"##;
+        assert_eq!(fills(some).0, [[0, 255, 0], [255, 0, 0]]);
+        let quoted = r##"<style>:root{--p:red} .g{--p:url("#none") blue} rect{fill:var(--p)}</style><rect class="g" style="stroke:none" width="40" height="40"/>"##;
+        assert_eq!(fills(quoted).0, [[0, 0, 255]]);
         let (_, notes) = fills(&format!(
             r#"<rect {shape} fill="color-mix(in srgb, red, blue)"/>"#
         ));

@@ -341,10 +341,10 @@ fn write_node(
         // out: SVG has no clipping to another layer's alpha, so what that
         // layer lets through travels as a mask of its own, on a wrapper
         // outside the layer's own.
-        let (confined, most) = if held {
+        let (confined, most, varies) = if held {
             clip_attrs(doc, child, 1.0, defs)
         } else {
-            (String::new(), 1.0)
+            (String::new(), 1.0, false)
         };
         // A layer's effects travel as a filter on a wrapper outside all
         // of its own: outside its transform, since an offset is written in
@@ -365,8 +365,15 @@ fn write_node(
         // is: a filter has one number for how whole a layer is, and where
         // less showed than that its middle was part hole, and shaded.
         let inner_blur = !confined.is_empty();
+        // (Over a good part of it: along an edge a little soft the shadow
+        // is the edge's, which only what shows of the layer casts.)
         let inside = inner_blur
-            && held_by(doc, child).is_some_and(|b| chitrakar_render::cover_varies(doc, b));
+            && varies
+            && held_by(doc, child).is_some_and(|b| chitrakar_render::cover_varies(doc, b))
+            && node
+                .effects
+                .iter()
+                .any(|e| matches!(e, chitrakar_doc::Effect::InnerShadow { .. }));
         let blurred = if inner_blur {
             effect_filter(doc, child, defs, Wearing::Inside(inside))
         } else {
@@ -2295,15 +2302,16 @@ fn held_by(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The same for a clipped layer, whose mask is the picture the layer
 /// below it makes, let through `gain` times over; and the most of it any
-/// pixel is let through as it stands. Empty when the layer is not clipped
-/// to anything.
-fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32) {
+/// pixel is let through as it stands, and whether a good part of them are
+/// let through less than that. Empty when the layer is not clipped to
+/// anything.
+fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32, bool) {
     let found = match standing_in(doc, id) {
         Some(copy) => chitrakar_render::stand_in_clip_pixels(doc, copy, id),
         None => chitrakar_render::clip_pixels(doc, id),
     };
     let Ok(Some(mut m)) = found else {
-        return (String::new(), 1.0);
+        return (String::new(), 1.0, false);
     };
     let most = m
         .rgba8
@@ -2312,13 +2320,21 @@ fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (Stri
         .step_by(4)
         .max()
         .map_or(1.0, |a| *a as f32 / 255.0);
+    let shown = m.rgba8.iter().skip(3).step_by(4).map(|a| *a as f32 / 255.0);
+    let (some, part) = shown.fold((0usize, 0usize), |(some, part), a| {
+        (
+            some + usize::from(a > 0.0),
+            part + usize::from(a > 0.06 * most && a < 0.94 * most),
+        )
+    });
+    let varies = part * 10 > some * 3;
     if gain > 1.0 {
         for a in m.rgba8.iter_mut().skip(3).step_by(4) {
             *a = (*a as f32 * gain).round().min(255.0) as u8;
         }
     }
     let Ok(png) = crate::encode_png(m.width, m.height, &m.rgba8) else {
-        return (String::new(), 1.0);
+        return (String::new(), 1.0, false);
     };
     let (w, h) = (m.width, m.height);
     let [x, y] = m.origin;
@@ -2330,7 +2346,7 @@ fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (Stri
         r#"<mask id="{name}" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></mask>"#,
         base64(&png)
     );
-    (format!(r#" mask="url(#{name})""#), most)
+    (format!(r#" mask="url(#{name})""#), most, varies)
 }
 
 /// What cuts a closed path's doubled stroke down to the band lying on one

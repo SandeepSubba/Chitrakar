@@ -6888,9 +6888,14 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
         return None;
     }
     use chitrakar_doc::MaskKind;
-    let soft = |strokes: &[chitrakar_doc::PaintStroke]| {
-        strokes.iter().any(|s| s.softness > 0.0 && !s.erase)
+    let part_way = |s: &chitrakar_doc::PaintStroke| {
+        s.softness > 0.0
+            || s.clip
+                .as_ref()
+                .is_some_and(|c| c.is_soft() || c.holds_gradient(false))
     };
+    let soft =
+        |strokes: &[chitrakar_doc::PaintStroke]| strokes.iter().any(|s| part_way(s) && !s.erase);
     if Effect::blur_of(&node.effects) > 0.0 {
         return Some(HAIRLINE_NONE);
     }
@@ -6912,7 +6917,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
             || match &m.kind {
                 MaskKind::Vector { .. } => false,
                 MaskKind::Raster { .. } | MaskKind::Gradient { .. } => true,
-                MaskKind::Painted { strokes } => strokes.iter().any(|s| s.softness > 0.0),
+                MaskKind::Painted { strokes } => strokes.iter().any(part_way),
             }
     });
     let own = if masked {
@@ -7398,11 +7403,10 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
                 (all, all)
             }
         };
+        // (One brushed on after keeps its fade in what its first stroke is
+        // kept to: at one dab, words held to it lost half their outline.)
         let least = match &node.mask {
-            Some(Mask {
-                kind: MaskKind::Gradient { .. },
-                ..
-            }) => 0.0,
+            Some(m) if m.holds_gradient(false) => 0.0,
             _ => inside.0,
         };
         Some((node.opacity * least, node.opacity * inside.1))
@@ -7426,9 +7430,7 @@ pub fn cover_varies(doc: &Document, base: NodeId) -> bool {
         let Ok(node) = doc.node(id) else {
             return false;
         };
-        if node.mask.as_ref().is_some_and(|m| m.feather > 0.0)
-            || Effect::blur_of(&node.effects) > 0.0
-        {
+        if node.mask.as_ref().is_some_and(|m| m.is_soft()) || Effect::blur_of(&node.effects) > 0.0 {
             return true;
         }
         match &node.kind {
@@ -37063,6 +37065,42 @@ mod tests {
                 );
             }
         }
+        // A gradient that has been brushed on fades as it did.
+        let fade = Mask {
+            kind: chitrakar_doc::MaskKind::Gradient {
+                radial: false,
+                from: [0.0, 0.0],
+                to: [50.0, 0.0],
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        let mut brushed = filled_rect("brushed", 50.0, 40.0, rgb(1.0, 1.0, 1.0));
+        let dab = chitrakar_doc::PaintStroke {
+            points: vec![[25.0, 20.0]],
+            radii: vec![1e6],
+            color: rgb(0.0, 0.0, 0.0),
+            softness: 0.0,
+            erase: true,
+            source: [0.0, 0.0],
+            heal: false,
+            clip: Some(Box::new(fade)),
+        };
+        brushed.mask = Some(Mask {
+            kind: chitrakar_doc::MaskKind::Painted { strokes: vec![dab] },
+            invert: false,
+            feather: 0.0,
+        });
+        let mut doc = Document::new(56, 44, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: brushed,
+        })
+        .unwrap();
+        let base = doc.children_of(root).unwrap()[0];
+        assert!(cover_fades(&doc, base).is_some() && cover_varies(&doc, base));
         // And a layer held to the blurred one follows its soft edge.
         let mut doc = page(56, 44, (19.2, 15.4), vec![blur(2.5)], None);
         let root = doc.root();

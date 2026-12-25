@@ -2111,6 +2111,8 @@ impl Session {
                                     | Command::SetTransform { .. }
                                     | Command::SetMask { .. }
                                     | Command::SetEffects { .. }
+                                    // (And the comps that keep it.)
+                                    | Command::SetComps { .. }
                             )
                         }) =>
                 {
@@ -20296,6 +20298,49 @@ impl Session {
         })
     }
 
+    /// Where on the page any of a layer is to be seen: its box, held to its
+    /// own mask and to the masks, the frames and the layers it is clipped to
+    /// round it. `None` where none of it is. A photograph wider than its
+    /// frame was caught on, measured to and picked out where it is cut away.
+    pub fn seen_bounds_of(&self, id: NodeId) -> Option<[f32; 4]> {
+        let [x, y, w, h] = self.bounds_of(id)?;
+        let mut seen = [x, y, x + w, y + h];
+        let mut hold = |to: [f32; 4]| {
+            seen = [
+                seen[0].max(to[0]),
+                seen[1].max(to[1]),
+                seen[2].min(to[2]),
+                seen[3].min(to[3]),
+            ];
+        };
+        let mut at = id;
+        for _ in 0..=chitrakar_doc::MAX_DEPTH {
+            if let Some(m) = chitrakar_render::mask_shows_in(&self.doc, at) {
+                hold(m);
+            }
+            if let Ok(Some(base)) = chitrakar_render::clip_base(&self.doc, at) {
+                if let Some([x, y, w, h]) = self.bounds_of(base) {
+                    hold([x, y, x + w, y + h]);
+                }
+            }
+            let Some(up) = self.doc.parent_of(at).filter(|up| *up != at) else {
+                break;
+            };
+            let frame = self
+                .doc
+                .node(up)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }));
+            if frame {
+                if let Some([x, y, w, h]) = self.bounds_of(up) {
+                    hold([x, y, x + w, y + h]);
+                }
+            }
+            at = up;
+        }
+        let [x0, y0, x1, y1] = seen;
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    }
+
     /// Every palette name a colour in the document stands for, the
     /// palette's own and any a layer still reaches for after its entry
     /// was taken out: a new entry is given a name none of them has, or a
@@ -26026,6 +26071,63 @@ mod tests {
         ]))
         .unwrap();
         assert!(s.comp_showing("Poster"), "and after the app's drag");
+    }
+
+    /// A layer is seen where its mask, its frame and what it is clipped to
+    /// let it be; and a frame resized is said as that, comps kept or not.
+    #[test]
+    fn a_layer_is_seen_where_it_shows() {
+        let mut s = Session::new(800, 400, ColorMode::Rgb);
+        let root = s.document().root();
+        let frame = s
+            .add_artboard("Frame", 100.0, 50.0, 300.0, 200.0, None)
+            .unwrap();
+        let photo = add_rect(&mut s, "photo", 460.0, 300.0);
+        s.apply(Command::MoveNode {
+            id: photo,
+            parent: frame,
+            index: 0,
+        })
+        .unwrap();
+        let whole = s.bounds_of(photo).unwrap();
+        let seen = s.seen_bounds_of(photo).unwrap();
+        assert!(whole[0] + whole[2] > 400.0, "{whole:?}");
+        assert_eq!(seen[0] + seen[2], 400.0, "{seen:?} of {whole:?}");
+        let alone = add_rect(&mut s, "alone", 200.0, 100.0);
+        let at = s.bounds_of(alone).unwrap();
+        assert_eq!(s.seen_bounds_of(alone), Some(at));
+        s.apply(Command::SetMask {
+            id: alone,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 60.0,
+                        height: 100.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(at[0], at[1]),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        assert_eq!(s.seen_bounds_of(alone).unwrap()[2], 60.0);
+        let held = add_rect(&mut s, "held", 700.0, 390.0);
+        s.apply(Command::SetClipped {
+            id: held,
+            clipped: true,
+        })
+        .unwrap();
+        assert!(s.seen_bounds_of(held).unwrap()[2] <= 200.0);
+        assert_eq!(s.document().parent_of(held), Some(root));
+        s.keep_comp("A").unwrap();
+        let resize = s.artboard_resize(frame, 320.0, 220.0, 0.0, 0.0).unwrap();
+        s.apply(serde_json::from_str(&resize).unwrap()).unwrap();
+        assert_eq!(
+            s.history_labels().0.last().map(String::as_str),
+            Some("Resize Frame")
+        );
     }
 
     /// An anchor dragged on a path with live copies is an edit of the path,
@@ -52192,6 +52294,26 @@ mod tests {
         assert_eq!(s.document().node(r).unwrap().mask, turned);
         s.undo().unwrap();
         assert_eq!(s.document().node(r).unwrap().mask.as_ref(), Some(&mask));
+        // And one brushed on since, and a region of that shape picked out
+        // and kept.
+        s.ensure_painted_mask(r).unwrap();
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(mask.clone())),
+        })
+        .unwrap();
+        s.apply(Command::SetRegions {
+            regions: vec![chitrakar_doc::KeptRegion {
+                name: "round".into(),
+                mask,
+            }],
+        })
+        .unwrap();
+        let was = serde_json::to_string(s.document()).unwrap();
+        for _ in 0..3 {
+            s.straighten(9.0).unwrap();
+            s.undo().unwrap();
+            assert_eq!(serde_json::to_string(s.document()).unwrap(), was);
+        }
     }
 
     #[test]

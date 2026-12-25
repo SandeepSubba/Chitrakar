@@ -270,10 +270,13 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     // the engine.
     if jpeg_inside {
         let across = tag(&mut dec, Tag::TileWidth).unwrap_or(width);
-        let down = tag(&mut dec, Tag::TileLength)
-            .or_else(|| tag(&mut dec, Tag::RowsPerStrip))
-            .unwrap_or(height)
-            .min(height.max(16) * 2);
+        // (A strip of all the rows may say any number of them; a tile is as
+        // large as it says, however small the picture in it.)
+        let down = tag(&mut dec, Tag::TileLength).unwrap_or_else(|| {
+            tag(&mut dec, Tag::RowsPerStrip)
+                .unwrap_or(height)
+                .min(height.max(16) * 2)
+        });
         let most = (across as usize)
             .saturating_mul(down as usize)
             .saturating_mul(2)

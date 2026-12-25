@@ -12,7 +12,7 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, rangePieces, rangeSays, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
+import { byteAt, editOf, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -7805,7 +7805,9 @@ export function App() {
       const id = layer.id as NodeId;
       if (!seen.has(layer.id)) continue;
       if (related.has(id)) continue;
-      const b = session.bounds_of(id);
+      // (Where it is seen: cut away by its mask or its frame, an edge is
+      // not there to be caught on any more than a hidden layer's is.)
+      const b = session.seen_bounds_of(id);
       if (b.length !== 4) continue;
       xs.push(...snapLines(b[0], b[0] + b[2]));
       ys.push(...snapLines(b[1], b[1] + b[3]));
@@ -7847,7 +7849,7 @@ export function App() {
       const id = layer.id as NodeId;
       if (!seen.has(layer.id)) continue;
       if (related.has(id)) continue;
-      const b = session.bounds_of(id);
+      const b = session.seen_bounds_of(id);
       if (b.length !== 4) continue;
       const box: Box = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
       if (layer.kind !== "group") members.push(box);
@@ -9078,8 +9080,10 @@ export function App() {
           l.kind !== "filter",
       )
       .filter((l) => {
-        const b = session.bounds_of(l.id);
-        if (b.length !== 4) return false;
+        // (Where it is seen; and a live copy of an adjustment is one, which
+        // a band over any bare corner picked.)
+        const b = session.seen_bounds_of(l.id);
+        if (b.length !== 4 || (l.kind === "instance" && session.reaches_page(l.id))) return false;
         return b[0] < x1 && b[0] + b[2] > x0 && b[1] < y1 && b[1] + b[3] > y0;
       })
       .map((l) => l.id);
@@ -10444,7 +10448,7 @@ export function App() {
     const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom) as NodeId | undefined;
     let to: Box | null = null;
     if (hit !== undefined && !selectionSet.some((id) => relatedTo(hit, id))) {
-      to = boxOf(session.bounds_of(hit));
+      to = boxOf(session.seen_bounds_of(hit)) ?? boxOf(session.bounds_of(hit));
     }
     if (!to) {
       // The frame the picked layer sits in, found by going up from it —
@@ -17534,11 +17538,17 @@ export function App() {
             // Shown only once it takes a moment: a small file's flashed up
             // and away on every open.
             const reading = readPdfPageSizes(raw);
-            const shown = window.setTimeout(() => setPdfDrawing({ name, stop: reading.stop, reading: true }), 300);
+            // And not under a hand, whose stroke or words it took away.
+            let readIt = false;
+            const shown = window.setTimeout(
+              () => void handsFree().then(() => !readIt && setPdfDrawing({ name, stop: reading.stop, reading: true })),
+              300,
+            );
             let sizes: [number, number][];
             try {
               sizes = await reading.done;
             } finally {
+              readIt = true;
               window.clearTimeout(shown);
               setPdfDrawing(null);
               setImporting(null);
@@ -17546,9 +17556,12 @@ export function App() {
             // Its question waits behind a window already up: asked under
             // Preferences, the first Escape cancelled it unseen.
             // (Not its own Reading window, put away a render from now.)
-            while (document.querySelector(".modal-scrim:not(:has(.pdf-drawing)), .sheet-scrim")) {
-              await new Promise((r) => setTimeout(r, 200));
-            }
+            const other = () => document.querySelector(".modal-scrim:not(:has(.pdf-drawing)), .sheet-scrim");
+            do {
+              while (other()) await new Promise((r) => setTimeout(r, 200));
+              await handsFree(name);
+            } while (other());
+            if (gone()) return;
             // The files after it wait for its answer: two PDFs dropped
             // together each ask in turn, where the second's question
             // used to replace the first's and the first was lost.
@@ -17575,6 +17588,7 @@ export function App() {
             // Stopped by the person: said nothing, as a stopped drawing.
             if (!(err instanceof Error && err.message === PDF_STOPPED))
               alert(`Could not ${undoOpen ? "open" : "place"} ${name}: ${said(err)}`);
+            if (undoOpen) await handsFree("", true);
             undoOpen?.();
           } finally {
             setImporting(null);
@@ -17710,6 +17724,9 @@ export function App() {
             // work: going back threw it away without a word, and the
             // document it was opened over had been asked about.
             if (drawnOn()) {
+              // (It is no longer the file's, by whose name it was put up.)
+              const named = file.name.replace(/\.[a-z0-9]+$/i, "");
+              setDocName((d) => (d === named ? "untitled" : d));
               nothingComesBack();
               return;
             }
@@ -17853,9 +17870,15 @@ export function App() {
       // Nor while a development again or a run of them holds the one raw
       // file the engine has open: opened then, the two took each other's
       // file, and a picture landed under the other's name and original.
-      while (document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
+      // And not under a hand: in the middle of a stroke it took the stroke
+      // away, and in the middle of a sentence the rest of the words chose
+      // the light ("temple" was Tungsten).
+      do {
+        while (document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        await handsFree(next.name);
+      } while (document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current);
       if (liveSession.current !== session) {
         // This one, and any others asked into the same document; those
         // asked into the new one go on, there.
@@ -17868,7 +17891,17 @@ export function App() {
         if (rawQueue.current.length > 0) void openNextRawRef.current();
         return;
       }
+      // One being opened makes the page. Said before its window, and not
+      // once the settings chosen in it were lost.
+      if (next.undoOpen && drawnOn()) {
+        alert(`Could not open ${next.name}: the new page was drawn on while it was read, so it could not be opened on it; open it again`);
+        next.undoOpen();
+        rawDone.current += 1;
+        void openNextRawRef.current();
+        return;
+      }
       await giveLensProfiles(session);
+      await handsFree(next.name);
       const info = JSON.parse(session.raw_open(packed, next.bytes, next.name)) as RawInfo;
       rawPacked.current = packed;
       rawUndoOpen.current = next.undoOpen ?? null;
@@ -17900,6 +17933,7 @@ export function App() {
               ? `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: ${said(err)}.`
               : `Could not ${next.undoOpen ? "open" : "place"} ${next.name}: it may be damaged, or from a camera this editor does not know yet.\n\n(${err})`,
       );
+      if (next.undoOpen) await handsFree("", true);
       next.undoOpen?.();
       rawDone.current += 1;
       void openNextRawRef.current();
@@ -18128,9 +18162,13 @@ export function App() {
       // as a first development does: opened under one, its arrow keys
       // turned the white balance unseen.
       setImporting(null);
-      while (document.querySelector(".modal-scrim, .sheet-scrim")) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
+      // (Nor under a hand, as there.)
+      do {
+        while (document.querySelector(".modal-scrim, .sheet-scrim")) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        await handsFree(layer.name);
+      } while (document.querySelector(".modal-scrim, .sheet-scrim"));
       // Another document came while the file was read: the window would
       // open on a layer that is not in it.
       if (liveSession.current !== session) {
@@ -18145,6 +18183,7 @@ export function App() {
         return;
       }
       await giveLensProfiles(session);
+      await handsFree(layer.name);
       session.raw_open(packed, file, layer.name);
       rawPacked.current = packed;
       void startDeveloper();
@@ -22917,7 +22956,7 @@ export function App() {
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
-                !(spec.runs ?? []).some((r) => r.size != null || r.baseline != null);
+                !(spec.runs ?? []).some((r) => r.size != null || r.baseline != null || r.font != null);
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
@@ -25169,7 +25208,7 @@ export function App() {
                 {shownSteps.lo > 0 && (
                   <li className="history-more">
                     <button data-step={shownSteps.lo - 1}>
-                      {shownSteps.lo} earlier steps…
+                      {shownSteps.lo} earlier {shownSteps.lo === 1 ? "step" : "steps"}…
                     </button>
                   </li>
                 )}
@@ -25197,7 +25236,7 @@ export function App() {
                       {history.past.length +
                         history.future.length -
                         shownSteps.hi}{" "}
-                      later steps…
+                      later {history.past.length + history.future.length - shownSteps.hi === 1 ? "step" : "steps"}…
                     </button>
                   </li>
                 )}
@@ -30084,12 +30123,13 @@ function KindProps({
       const range = selection();
       return (range ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "fill", t.fill) : undefined) ?? t.fill;
     };
+    // (None of them where they are in more than one.)
     const pickedFont = (): string => {
       const range = selection();
       const said = range
         ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "font", t.font ?? "")
-        : undefined;
-      return said || t.font || fonts[0];
+        : (t.font ?? "");
+      return said === undefined ? "" : said || t.font || fonts[0];
     };
     const isOn = (key: "bold" | "italic" | "underline" | "strike"): boolean => {
       const range = selection();
@@ -30151,17 +30191,7 @@ function KindProps({
           return slider("Size", shown, 8, 1000, 1, (v) =>
             selection()
               ? styled({ size: v })
-              : {
-                  Text: {
-                    ...t,
-                    size: v,
-                    runs: (t.runs ?? []).map((r) =>
-                      r.baseline && typeof r.size === "number" && t.size > 0
-                        ? { ...r, size: Math.round(((r.size * v) / t.size) * 100) / 100 }
-                        : r,
-                    ),
-                  },
-                },
+              : { Text: sizeBlock(t, v) },
           );
         })()}
         <div className="align-bar" role="group" aria-label="Text alignment">
@@ -30401,6 +30431,11 @@ function KindProps({
             }}
             aria-label="Font"
           >
+            {pickedFont() === "" && (
+              <option value="" disabled>
+                Several fonts
+              </option>
+            )}
             {/* A face the block names and this machine does not have is
                 listed as what it is: the box showed the face it falls back
                 to, and choosing that face changed nothing. */}

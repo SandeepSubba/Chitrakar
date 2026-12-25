@@ -17844,6 +17844,28 @@ assert(
     heldBack.length === 0 && drawnMeanwhile.length === 1 && landed[0] === "card.dng" && landed.length === 2,
     `a raw developed while the hand is busy waits, and lands after what was done (${heldBack}, ${drawnMeanwhile}, ${landed})`,
   );
+
+  // Nor does its window open under a hand: it took what was being drawn
+  // away, and words being typed went to its settings.
+  const b = await page.locator("#engine-page").boundingBox();
+  await page.keyboard.press("e");
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "late.dng", mimeType: "", buffer: card });
+  await page.mouse.move(b.x + 20, b.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(b.x + 60, b.y + 50, { steps: 4 });
+  await page.waitForTimeout(2500);
+  const under = await win.count();
+  await page.mouse.move(b.x + 80, b.y + 60, { steps: 3 });
+  await page.mouse.up();
+  await win.waitFor();
+  const drew = await layerNames();
+  await win.locator('button:text-is("Cancel")').click();
+  await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="Develop"]'));
+  assert(
+    under === 0 && drew.length === 3 && drew.some((n) => /^Ellipse/.test(n)),
+    `the develop window waits for the hand, and what it drew is there (${under}; ${drew})`,
+  );
+  await page.keyboard.press("v");
 }
 
 // 9co. A Photoshop file with layers goes out of the Export window: each
@@ -30187,6 +30209,40 @@ assert(
   const after = await points();
   assert(after === before, `Ctrl+= on a curve adds no point (${before} then ${after})`);
   await page.keyboard.press("Control+0");
+}
+
+// 9fr. The hundred-and-fifty-fourth audit. A band over bare page picks nothing
+// that is only there behind its mask; and a layer dragged past where a masked
+// one is cut away is not caught there, but where it shows.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 600) * b.width, b.y + (y / 400) * b.height];
+  const drag = async (from, to, up = true) => {
+    await page.mouse.move(...at(...from));
+    await page.mouse.down();
+    await page.mouse.move(...at((from[0] + to[0]) / 2, (from[1] + to[1]) / 2), { steps: 4 });
+    await page.mouse.move(...at(...to), { steps: 6 });
+    if (up) await page.mouse.up();
+  };
+  await page.keyboard.press("r");
+  await drag([200, 100], [400, 200]);
+  await page.keyboard.press("m");
+  await drag([180, 80], [260, 220]);
+  await menuClick("Layer", "Reveal selection");
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+d");
+  await page.keyboard.press("Escape");
+  await pickTool("Move");
+  await page.waitForTimeout(200);
+  await drag([300, 60], [390, 240]);
+  await page.waitForTimeout(200);
+  const picked = await page.locator(".layer-list li.selected, .layer-list li.multi").count();
+  assert(picked === 0, `a band over where a layer is masked away picks nothing (${picked})`);
+  await drag([190, 60], [230, 240]);
+  await page.waitForTimeout(200);
+  const shown = await page.locator(".layer-list li.selected, .layer-list li.multi").count();
+  assert(shown === 1, `and over what shows of it, it (${shown})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

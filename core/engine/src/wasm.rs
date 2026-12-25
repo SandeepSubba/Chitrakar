@@ -1570,6 +1570,15 @@ impl WasmSession {
             .unwrap_or_default()
     }
 
+    /// The same, held to where any of it is seen (`Session::seen_bounds_of`);
+    /// nothing where none of it is.
+    pub fn seen_bounds_of(&self, id: f64) -> Vec<f32> {
+        self.inner
+            .seen_bounds_of(NodeId(id as u64))
+            .map(|b| b.to_vec())
+            .unwrap_or_default()
+    }
+
     /// The same, held to where its mask lets it be seen.
     pub fn shown_bounds_of(&self, id: f64) -> Vec<f32> {
         self.inner

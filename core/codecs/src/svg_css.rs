@@ -86,24 +86,31 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
             (n, css)
         })
         .collect();
-    // What the sheets call things: the first said, which is what a page
-    // starts as (a dark scheme's come after it).
-    let mut named: HashMap<String, String> = HashMap::new();
-    if asks(text) {
-        for (_, css) in &sheets {
-            rewritten(css, false, &mut |name, value| {
-                if name.starts_with("--") {
-                    named
-                        .entry(name.to_string())
-                        .or_insert_with(|| value.to_string());
-                }
-                Said::Kept
-            });
-        }
+    // What the sheets call things.
+    let (named, some) = if asks(text) {
+        said_of_the_page(&sheets)
+    } else {
+        Default::default()
+    };
+    let own = asking_of_elements(&doc, &sheets, &some);
+    let mut rules = simplecss::StyleSheet::new();
+    for css in &own.css {
+        rules.parse_more(css);
     }
+    rules
+        .rules
+        .retain(|r| r.declarations.iter().any(|d| own.names.contains(d.name)));
+    if rules.rules.len().saturating_mul(doc.descendants().count()) > ASKED_MOST {
+        rules.rules.clear();
+    }
+    // (One said only of some elements is nothing on the others.)
+    let of_the_page = |v: &str| {
+        let only_some = some.contains(v) && !rules.rules.is_empty();
+        named.get(v).filter(|_| !only_some).cloned()
+    };
     for (n, css) in &sheets {
         let put = rewritten(css, false, &mut |name, value| {
-            declared(name, value, &|v| named.get(v).cloned(), &mut unread)
+            declared(name, value, &of_the_page, &mut unread)
         });
         let whole = n.children().all(|c| c.is_text());
         if put.is_none() && whole {
@@ -114,17 +121,6 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         };
         let css = put.as_deref().unwrap_or(css);
         edits.push((first.range().start..last.range().end, escaped(css)));
-    }
-    let own = asking_of_elements(&doc, &sheets);
-    let mut rules = simplecss::StyleSheet::new();
-    for css in &own.css {
-        rules.parse_more(css);
-    }
-    rules
-        .rules
-        .retain(|r| r.declarations.iter().any(|d| own.names.contains(d.name)));
-    if rules.rules.len().saturating_mul(doc.descendants().count()) > ASKED_MOST {
-        rules.rules.clear();
     }
     for n in doc.descendants().filter(|n| n.is_element()) {
         // What a name stands for on this element: said on it, or on the
@@ -143,11 +139,14 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
                 if found.is_none() {
                     found = own.said_by(&rules, up, v);
                 }
-                if found.is_some() {
-                    return found;
+                // (Said to be what is round it, it is asked there.)
+                match found.as_deref().map(str::trim) {
+                    None | Some("inherit" | "unset") => {}
+                    Some("initial") => return None,
+                    Some(_) => return found,
                 }
             }
-            named.get(v).cloned()
+            of_the_page(v)
         };
         // What a sheet gives it by a name it says itself, said on it: a sheet
         // is one for all.
@@ -170,7 +169,10 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
                 });
                 if put.is_some() || !given.is_empty() {
                     let css = put.as_deref().unwrap_or(a.value());
-                    edits.push((a.range(), format!("style=\"{}{}\"", given, escaped(css))));
+                    edits.push((
+                        a.range(),
+                        format!("style=\"{}{}\"", escaped(&given), escaped(css)),
+                    ));
                 }
             } else if COLOURS.contains(&name) || OPACITIES.contains(&name) {
                 match declared(name, a.value().trim(), &variable, &mut unread) {
@@ -220,12 +222,14 @@ const NAMING: &str = "chitrakar-says";
 fn asking_of_elements(
     doc: &usvg::roxmltree::Document,
     sheets: &[(usvg::roxmltree::Node, String)],
+    some: &HashSet<String>,
 ) -> Asking {
     let mut asking = Asking::default();
     let mut said: HashSet<String> = HashSet::new();
     if !sheets.iter().any(|(_, css)| asks(css)) {
         return asking;
     }
+    said.extend(some.iter().cloned());
     let mut once: HashSet<String> = HashSet::new();
     for (_, css) in sheets {
         rewritten(css, false, &mut |name, _| {
@@ -269,6 +273,60 @@ fn asking_of_elements(
         asking.css.push(put.unwrap_or_else(|| css.clone()));
     }
     asking
+}
+
+/// What the sheets say each variable is of the whole page — the last said,
+/// but for what a block of its own says (`@media`: a dark scheme's) — or,
+/// said of no more than some elements, of the first of those; and which are
+/// said so (`.card{--c:red}`).
+fn said_of_the_page(
+    sheets: &[(usvg::roxmltree::Node, String)],
+) -> (HashMap<String, String>, HashSet<String>) {
+    let mut all: HashMap<String, String> = HashMap::new();
+    let mut some: HashMap<String, String> = HashMap::new();
+    for (_, css) in sheets {
+        let css = without_comments(css);
+        // Within an `@` block, until it closes: two in a row with nothing
+        // between them.
+        let mut within = false;
+        for rule in css.split('}') {
+            if rule.trim().is_empty() {
+                within = false;
+                continue;
+            }
+            let Some((heads, body)) = rule.rsplit_once('{') else {
+                continue;
+            };
+            within |= heads.contains('@') && heads.contains('{');
+            let head = heads.rsplit(['{', ';']).next().unwrap_or("");
+            let page = head
+                .split(',')
+                .any(|s| matches!(s.trim(), ":root" | "svg" | "*" | "html" | "svg:root"));
+            for (name, value) in body.split(';').filter_map(|d| d.split_once(':')) {
+                let name = name.trim();
+                if !name.starts_with("--") {
+                    continue;
+                }
+                let value = value.trim().trim_end_matches("!important").trim_end();
+                let (name, value) = (name.to_string(), value.to_string());
+                match (page, within) {
+                    (true, false) => {
+                        all.insert(name, value);
+                    }
+                    (true, true) => {
+                        all.entry(name).or_insert(value);
+                    }
+                    (false, _) => {
+                        some.entry(name).or_insert(value);
+                    }
+                }
+            }
+        }
+    }
+    some.retain(|name, _| !all.contains_key(name));
+    let only = some.keys().cloned().collect();
+    all.extend(some);
+    (all, only)
 }
 
 impl Asking {

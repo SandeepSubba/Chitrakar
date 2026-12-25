@@ -2532,10 +2532,12 @@ impl Document {
                     .filter_map(|(id, n)| {
                         n.mask
                             .as_ref()
-                            .filter(|m| matches!(m.kind, MaskKind::Gradient { radial: true, .. }))
+                            .filter(|m| m.holds_gradient(true))
                             .map(|m| (*id, m.clone()))
                     })
                     .collect();
+                // And the region picked out, and those kept.
+                let (selection_was, regions_were) = (self.selection.clone(), self.regions.clone());
                 let (cx, cy) = (prev.0 as f32 / 2.0, prev.1 as f32 / 2.0);
                 let (nx, ny) = (width as f32 / 2.0, height as f32 / 2.0);
                 let (s, c) = degrees.to_radians().sin_cos();
@@ -2585,6 +2587,12 @@ impl Document {
                 });
                 cmds.push(Command::SetGuides {
                     guides: guides_were,
+                });
+                cmds.push(Command::SetSelection {
+                    selection: selection_was,
+                });
+                cmds.push(Command::SetRegions {
+                    regions: regions_were,
                 });
                 cmds.extend(
                     placed_were
