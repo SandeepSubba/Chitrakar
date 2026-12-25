@@ -1568,7 +1568,8 @@ fn filtered(kind: i32, p: vec4f, g: vec4f, e: vec3f, at: vec2f, was: vec4f, weig
         let under = texel_at(vec2i(floor(dev + vec2f(0.25))), size);
         var lum = 1.0;
         if under.a > 0.0 {
-            lum = dot(vec3f(0.2126, 0.7152, 0.0722), under.rgb) / under.a;
+            let there = min(under.a * 32.0, 1.0);
+            lum = 1.0 + (dot(vec3f(0.2126, 0.7152, 0.0722), under.rgb) / under.a - 1.0) * there;
         }
         let dark = 1.0 - to_shown(clamp(lum, 0.0, 1.0));
         var radius = cell * sqrt(dark / 3.14159265);

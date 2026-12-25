@@ -17807,9 +17807,17 @@ export function App() {
   const openNextRawRef = useRef(openNextRaw);
   openNextRawRef.current = openNextRaw;
   /** Why a development that took a while is not laid on: the document
-   * was undone or edited meanwhile, and what it was going onto is gone. */
+   * was undone meanwhile, and what it was going onto is gone. */
   const movedMeanwhile =
-    "the document was changed while it was developed (an undo or an edit), so it was not laid on; do it again";
+    "the document was undone past where it was begun while it was developed, so it was not laid on; do it again";
+  /** Where the document's history stands, and whether what is there now has
+   * gone on from it: an edit made while a raw is developed leaves the raw to
+   * land after it, where its settings were thrown away for a layer nudged. */
+  const historyFrom = (on: WasmSession) => {
+    const mark = on.history_mark();
+    const past = (JSON.parse(on.history_json()) as { past?: string[] }).past ?? [];
+    return () => on.history_mark() === mark || past.length === 0 || on.history_holds(mark);
+  };
   // Asked about before the page is left while it runs: the window asks
   // while it is up, and pressed, the development that followed was lost
   // to a reload with nothing said, six seconds of a big raw's.
@@ -17841,8 +17849,12 @@ export function App() {
     await nextPaint();
     try {
       const was: [number, number] = [session.width, session.height];
-      const mark = session.history_mark();
+      const goneOn = historyFrom(session);
       const got = await developedElsewhere(rawPacked.current, d.name, json);
+      // Not in the middle of a stroke, a drag or a sentence, as a picture
+      // waits: a slider held as the raw landed went on with the photograph,
+      // and a stroke stopped where it was.
+      await handsFree(d.name);
       // Another document took the editor while this was developed (a
       // file opened from elsewhere): said, rather than placed into a
       // session nobody is looking at, or lost without a word.
@@ -17869,7 +17881,9 @@ export function App() {
       // a history undone to nothing became an Open of the raw alone, the
       // undone steps beyond redoing, and a development again whose layer
       // had been undone away was said in the engine's own words.
-      if (session.history_mark() !== mark) throw new Error(movedMeanwhile);
+      if (!goneOn()) throw new Error(movedMeanwhile);
+      if (d.layer !== null && !(JSON.parse(session.layers_json()) as LayerInfo[]).some((l) => l.id === d.layer))
+        throw new Error("its layer was deleted while it was developed");
       if (d.layer === null) {
         placed(
           got
@@ -17916,8 +17930,9 @@ export function App() {
         const own = JSON.stringify(
           info.lensProfile && !unprofiled.uncorrected ? { ...unprofiled, lens_profile: info.lensProfile } : unprofiled,
         );
-        const mark = session.history_mark();
+        const goneOn = historyFrom(session);
         const got = await developedElsewhere(packed, next.name, own);
+        await handsFree(next.name);
         // The document went while this one was developed (File › New, an
         // Open): what is left is not placed into a page nobody can see,
         // whose layers then came back over the new one.
@@ -17926,7 +17941,7 @@ export function App() {
           alert(`${lost.join(", ")} not placed: the document ${lost.length > 1 ? "they were" : "it was"} going into was closed while ${lost.length > 1 ? "they were" : "it was"} developed.`);
           break;
         }
-        if (session.history_mark() !== mark) throw new Error(movedMeanwhile);
+        if (!goneOn()) throw new Error(movedMeanwhile);
         placed(
           got
             ? session.place_raw_pixels(got.rgba, got.width, got.height, own)
@@ -18127,7 +18142,9 @@ export function App() {
     } catch (err) {
       alert(`Could not develop every picture: ${said(err)}`);
     } finally {
-      // What was developed before anything failed still goes in, as one step.
+      // What was developed before anything failed still goes in, as one step,
+      // once nothing is being drawn, dragged or typed.
+      if (staged.length > 0 && !gone()) await handsFree("The development");
       try {
         const join = joinAfter !== undefined && !gone() && session.history_mark() === joinAfter;
         // The paste it belongs with undone meanwhile: the development goes

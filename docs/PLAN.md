@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-ninth: a raw that waits for the hand to be free before it
+     lands, filters over a long heal that no longer hold a pan for seconds, and
+     comps that follow a clip into a group and out of one.
      The hundred-and-forty-eighth: pictures with a damaged colour profile that no longer
      stop the editor, lines under spaced words that do not break, and windows
      that Enter answers from any of their fields.
@@ -13698,6 +13701,46 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-ninth audit (December 2026).** Its check of
+  round 148: a clone lifts nothing from past the page for a PSD's shadow or
+  outline either, of a faded or blended group (`psd_effect` says where the page
+  ends), where its red ring was left round nothing; an outline held to a fading
+  shape goes all the way along it where that shape is in a group or a live copy
+  (`cover_fades` walks both, and a group of parts that cover differently); a line
+  under one word of spaced text ends with the word; a stylesheet for `not
+  screen`, `tv` or `projection` says nothing in an SVG, one in a file whose
+  elements are written `svg:` is read, and a size that is no number is not one;
+  and a TIFF's thumbnail flag is read at the width it is written. Limits: a
+  picture that is see-through in part is taken as even for an outline held to it;
+  a stylesheet's `media` of sizes and colour schemes is taken as true; Paste or
+  Select all from the middle of a long list goes to the top of it, away from the
+  row the keys are on.
+  Its editing pass, photographs: a filter is worked out for the window and as far
+  round it as it reads, and not over all that is drawn, which is as wide as the
+  longest heal under it: a surface blur over a power line taken out of a
+  24-megapixel photograph took four seconds a step of a pan, and takes a quarter
+  of one. Limits: a long heal itself is a fifth of a second a step; a stepped 1D
+  `.cube` table is up to fifty levels out between its points; Auto under a Noise
+  filter reads the averages; a halftone's dots differ by a pixel here and there
+  from one window to the next.
+  Its files pass, raws and documents: a raw that has been developed goes in once
+  nothing is pressed and no words are being typed, as a picture does
+  (`handsFree`), where it cut a stroke short, split a drag in two and took the
+  rest of a slider's; an edit made while it is developed no longer throws the
+  development away (`historyFrom`: only an undo past where it was begun does);
+  and a halftone's cell with next to nothing in its middle is paper by degrees
+  (`halftone_ink`, in both renderers), where a blur's last trace turned whole
+  dots on and off and left them on the page. Limits: Pick a grey stops at the
+  end of the tint and does not say so; raws of one name and two endings come out
+  of a batch numbered; an integer DNG packed with Deflate is refused in the
+  decoder's words.
+  Its interface pass, a large document: a comp hands a group's clip to its layers
+  as the group is let go of, and says of a group made since what its members were
+  clipped to (`comps_with_group`), where showing the comp let stickers spill over
+  the page, and a group clipped to nothing was said to be the comp. Limits: a
+  comp has no word of a picture merged since it was kept, nor of a layer dropped
+  since into a masked group; several frames sized together by the box's handles
+  are scaled, and the step is named a move.
   **A hundred-and-forty-eighth audit (December 2026).** Its check of
   round 147: a spot colour whose function gives more values than its space takes
   keeps the first of them, as other readers do (`with_as_many`), where it kept

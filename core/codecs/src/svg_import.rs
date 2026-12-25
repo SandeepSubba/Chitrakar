@@ -902,7 +902,11 @@ impl simplecss::Element for Styled<'_, '_> {
 fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
     // (Entities move what is where, and are not in such files.)
-    if text.contains("<!ENTITY") || !(text.contains("<style") || text.contains("style=")) {
+    if text.contains("<!ENTITY")
+        || !["<style", ":style", "style="]
+            .iter()
+            .any(|s| text.contains(s))
+    {
         return None;
     }
     let options = usvg::roxmltree::ParsingOptions {
@@ -931,19 +935,25 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
             || !media.is_empty()
                 && media.to_ascii_lowercase().split(',').all(|part| {
                     let part = part.trim().trim_start_matches("only ").trim_start();
-                    let word = part.split(|c: char| !c.is_ascii_alphabetic()).next();
-                    matches!(
-                        word,
-                        Some(
-                            "print"
-                                | "speech"
-                                | "aural"
-                                | "braille"
-                                | "embossed"
-                                | "tty"
-                                | "handheld"
-                        )
-                    )
+                    let first = |s: &str| {
+                        let end = s.find(|c: char| !c.is_ascii_alphabetic());
+                        s[..end.unwrap_or(s.len())].to_string()
+                    };
+                    match part.strip_prefix("not ") {
+                        Some(rest) => ["all", "screen"].contains(&rest.trim()),
+                        None => [
+                            "print",
+                            "speech",
+                            "aural",
+                            "braille",
+                            "embossed",
+                            "tty",
+                            "handheld",
+                            "tv",
+                            "projection",
+                        ]
+                        .contains(&first(part).as_str()),
+                    }
                 })
     };
     let mut sheets: Vec<String> = Vec::new();
@@ -979,7 +989,7 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
         }
         let number =
             v.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'));
-        (number.len() < v.len()
+        (v[..v.len() - number.len()].parse::<f32>().is_ok()
             && [
                 "", "px", "%", "em", "rem", "ex", "mm", "cm", "in", "pt", "pc",
             ]
@@ -7082,6 +7092,9 @@ mod tests {
             (" media='print'", ".a{width:90px;fill:none}", 50.0),
             (" media='only print and (color)'", ".a{width:0}", 50.0),
             (" type='text/less'", ".a{width:90px}", 50.0),
+            (" media='not screen'", ".a{width:90px}", 50.0),
+            (" media='not print'", ".a{width:90px}", 90.0),
+            ("", ".a{width:1.2.3px}", 50.0),
             ("", ".a{width:-1px}", 50.0),
         ] {
             let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:q='http://q' width='200' height='150'><style{attributes}>{sheet}</style><rect q:width='3' class='a' x='10' y='10' width='50' height='40'/></svg>");

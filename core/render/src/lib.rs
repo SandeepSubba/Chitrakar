@@ -6360,6 +6360,20 @@ fn render_child(
                 if clip.is_empty() {
                     return Ok(());
                 }
+                // And read from as far round that as it reads itself, and no
+                // further: what is drawn is as wide as the longest heal
+                // under it, and a power line taken out of a photograph had
+                // the whole width of it sharpened again at every step of a
+                // pan.
+                let own = node_reach(doc, child, node);
+                let clip = if own == u32::MAX || !view.is_finite() || write.is_empty() {
+                    clip
+                } else {
+                    let own = (own as f32 * view.max(1.0)).ceil() + 2.0;
+                    write
+                        .grown(own.min(u32::MAX as f32) as u32, dst.width, dst.height)
+                        .intersect(clip)
+                };
                 let area = filter_area(doc, child, parent);
                 // Edges at a slant are carried on past themselves for it, and
                 // put back as they were once it has read them.
@@ -7326,26 +7340,63 @@ pub fn held_at_most(doc: &Document, base: NodeId) -> f32 {
 /// nothing, which every edge's smoothing is.
 pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
     const LEAST: f32 = 0.05;
-    let node = doc.node(base).ok()?;
+    // The least and the most a layer covers, its own opacity in both.
+    fn span(doc: &Document, id: NodeId, depth: usize, left: &mut usize) -> Option<(f32, f32)> {
+        if depth > chitrakar_doc::MAX_DEPTH || *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        let node = doc.node(id).ok()?;
+        if matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_)) {
+            return None;
+        }
+        let across = |spans: &mut dyn Iterator<Item = (f32, f32)>| {
+            spans.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        };
+        let mut held = |ids: &[NodeId]| {
+            across(
+                &mut ids
+                    .iter()
+                    .filter(|k| doc.node(**k).is_ok_and(|n| n.visible && n.opacity > 0.0))
+                    .filter_map(|k| span(doc, *k, depth + 1, left)),
+            )
+        };
+        let inside = match &node.kind {
+            NodeKind::Vector {
+                gradient: Some(g), ..
+            } => across(&mut g.stops().iter().map(|s| (s.color.alpha(), s.color.alpha())))?,
+            NodeKind::Group => held(doc.children_of(id).unwrap_or(&[]))?,
+            NodeKind::Instance { of, .. } => {
+                let own = if takes_stand_ins(doc, *of) {
+                    copy_children(doc, id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if own.is_empty() {
+                    held(&[*of])?
+                } else {
+                    held(&own)?
+                }
+            }
+            _ => {
+                let all = fullest_cover(doc, id);
+                (all, all)
+            }
+        };
+        let least = match &node.mask {
+            Some(Mask {
+                kind: MaskKind::Gradient { .. },
+                ..
+            }) => 0.0,
+            _ => inside.0,
+        };
+        Some((node.opacity * least, node.opacity * inside.1))
+    }
     if confines_nothing(doc, base) {
         return None;
     }
-    if let Some(Mask {
-        kind: MaskKind::Gradient { .. },
-        ..
-    }) = &node.mask
-    {
-        return Some(LEAST);
-    }
-    let NodeKind::Vector {
-        gradient: Some(g), ..
-    } = &node.kind
-    else {
-        return None;
-    };
-    let solid = g.stops().iter().map(|s| s.color.alpha());
-    let (least, most) = solid.fold((1.0f32, 0.0f32), |(l, m), a| (l.min(a), m.max(a)));
-    (least < most).then(|| (node.opacity * least).max(LEAST))
+    let (least, most) = span(doc, base, 0, &mut 1024)?;
+    (least < most - 1e-4).then_some(least.max(LEAST))
 }
 
 /// The most a layer of `opacity` held by `cover` is let show.
@@ -15497,9 +15548,16 @@ fn halftone_ink(
     ];
     let c = [cos * mid[0] - sin * mid[1], sin * mid[0] + cos * mid[1]];
     let p = sample(c[0], c[1]);
+    // (Bare paper where next to nothing is there, and not by one step: the
+    // last trace of a blur in a cell's middle, there in a repaint and spent
+    // in the next, turned the whole of a solid dot on and off.)
     let lum = if p.a > 0.0 {
-        (chitrakar_doc::LUMA[0] * p.r + chitrakar_doc::LUMA[1] * p.g + chitrakar_doc::LUMA[2] * p.b)
-            / p.a
+        let there = (p.a * 32.0).min(1.0);
+        let lum = (chitrakar_doc::LUMA[0] * p.r
+            + chitrakar_doc::LUMA[1] * p.g
+            + chitrakar_doc::LUMA[2] * p.b)
+            / p.a;
+        1.0 + (lum - 1.0) * there
     } else {
         1.0
     };
@@ -17732,6 +17790,8 @@ pub fn draw_effect_alone(
     let node = doc.node(id)?;
     let clip = dst.full_clip();
     let mut layer = Surface::new(dst.width, dst.height);
+    // (The page ends on it where it does on this one.)
+    (layer.page, layer.paper) = (dst.page, dst.paper);
     render_child(doc, id, &mut layer, clip, parent, BlendMode::Normal, false)?;
     wear_blur(&mut layer, (0, 0), clip, &node.effects, parent);
     draw_effect(
@@ -24032,6 +24092,89 @@ mod tests {
                 "softness {softness}: {healed:?} in a sky of {sky:?}"
             );
         }
+    }
+
+    /// Drawn over a wide surface for a part of it, a filter is worked out for
+    /// that part and what it reads round it, and comes out as over the whole.
+    #[test]
+    fn a_filter_is_worked_out_for_what_is_wanted() {
+        use chitrakar_doc::Filter;
+        for filter in [
+            Filter::GaussianBlur { sigma: 3.0 },
+            Filter::Sharpen {
+                sigma: 2.0,
+                amount: 1.0,
+            },
+            Filter::Median { radius: 2.0 },
+            Filter::SurfaceBlur {
+                radius: 5.0,
+                threshold: 0.4,
+            },
+            Filter::Pixelate { size: 7.0 },
+            Filter::OilPaint { radius: 3.0 },
+        ] {
+            let mut doc = Document::new(400, 60, ColorMode::Rgb);
+            let root = doc.root();
+            for k in 0..20 {
+                let mut bar = filled_rect("bar", 9.0, 60.0, if k % 3 == 0 { RED } else { BLACK });
+                bar.transform = Transform::translation(k as f32 * 20.0 + 3.0, 0.0);
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index: k,
+                    node: bar,
+                })
+                .unwrap();
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 20,
+                node: Box::new(Node::filter("f", filter.clone())),
+            })
+            .unwrap();
+            let drawn = |wanted: Option<ClipRect>| {
+                let mut s = Surface::new(400, 60);
+                s.wanted = wanted;
+                let clip = s.full_clip();
+                render_region_at(&doc, &mut s, clip, Transform::default()).unwrap();
+                s
+            };
+            let wanted = ClipRect {
+                x0: 180,
+                y0: 20,
+                x1: 230,
+                y1: 45,
+            };
+            let (part, whole) = (drawn(Some(wanted)), drawn(None));
+            for y in wanted.y0..wanted.y1 {
+                for x in wanted.x0..wanted.x1 {
+                    let (p, w) = (part.get(x, y), whole.get(x, y));
+                    assert!(
+                        (p.r - w.r).abs() < 1e-3 && (p.a - w.a).abs() < 1e-3,
+                        "{filter:?} at ({x}, {y}): {p:?} for {w:?}"
+                    );
+                }
+            }
+            // And left alone far from it.
+            assert_eq!(part.get(7, 30).a, 1.0, "{filter:?}");
+        }
+    }
+
+    /// A cell of a halftone whose middle has next to nothing in it is paper,
+    /// and the last trace of a blur there does not make it ink all at once.
+    #[test]
+    fn a_trace_in_the_middle_of_a_cell_is_not_a_solid_dot() {
+        let ink = |a: f32| {
+            halftone_ink([5.0, 5.0], 8.0, [0.0, 1.0], 1.0, |_, _| LinearRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a,
+            })
+        };
+        assert_eq!(ink(0.0), 0.0);
+        assert!(ink(1e-6) < 0.01, "{}", ink(1e-6));
+        assert_eq!(ink(0.1), 1.0);
+        assert_eq!(ink(1.0), 1.0);
     }
 
     /// A clone lifts nothing from past the page's edge, whether or not the
@@ -35785,49 +35928,74 @@ mod tests {
     /// outlined to its far end: it stopped where the banner was half gone.
     #[test]
     fn an_outline_held_to_a_fading_layer_goes_all_the_way() {
-        let mut doc = Document::new(240, 80, ColorMode::Rgb);
-        let root = doc.root();
-        let mut banner = filled_rect("banner", 220.0, 60.0, BLACK);
-        let faded = |a: f32| AuthoredColor::Srgb {
-            r: 0.0,
-            g: 0.0,
-            b: 1.0,
-            a,
-        };
-        if let NodeKind::Vector { gradient, .. } = &mut banner.kind {
-            *gradient = Some(chitrakar_doc::Gradient::Linear {
-                from: [0.0, 0.0],
-                to: [1.0, 0.0],
-                stops: [(0.0, 1.0), (1.0, 0.25)]
-                    .map(|(offset, a)| chitrakar_doc::GradientStop {
-                        offset,
-                        color: faded(a),
-                    })
-                    .to_vec(),
-                spread: Default::default(),
-            });
-        }
-        banner.transform = Transform::translation(10.0, 10.0);
-        let mut bar = filled_rect("bar", 200.0, 20.0, BLACK);
-        bar.transform = Transform::translation(20.0, 30.0);
-        bar.clipped = true;
-        bar.effects = vec![chitrakar_doc::Effect::Outline {
-            width: 4.0,
-            color: RED,
-            opacity: 1.0,
-        }];
-        for (index, node) in [banner, bar].into_iter().enumerate() {
-            doc.apply(Command::AddNode {
-                parent: root,
-                index,
-                node,
-            })
-            .unwrap();
-        }
-        let page = render(&doc).unwrap();
-        for x in (24..216).step_by(12) {
-            let (rim, past) = (page.get(x, 28), page.get(x, 22));
-            assert!(rim.r > 0.2 && past.r < 0.01, "at {x}: {rim:?}, {past:?}");
+        for how in ["itself", "in a group", "a copy"] {
+            let mut doc = Document::new(240, 80, ColorMode::Rgb);
+            let root = doc.root();
+            let mut banner = filled_rect("banner", 220.0, 60.0, BLACK);
+            let faded = |a: f32| AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a,
+            };
+            if let NodeKind::Vector { gradient, .. } = &mut banner.kind {
+                *gradient = Some(chitrakar_doc::Gradient::Linear {
+                    from: [0.0, 0.0],
+                    to: [1.0, 0.0],
+                    stops: [(0.0, 1.0), (1.0, 0.25)]
+                        .map(|(offset, a)| chitrakar_doc::GradientStop {
+                            offset,
+                            color: faded(a),
+                        })
+                        .to_vec(),
+                    spread: Default::default(),
+                });
+            }
+            banner.transform = Transform::translation(10.0, 10.0);
+            let mut bar = filled_rect("bar", 200.0, 20.0, BLACK);
+            bar.transform = Transform::translation(20.0, 30.0);
+            bar.clipped = true;
+            bar.effects = vec![chitrakar_doc::Effect::Outline {
+                width: 4.0,
+                color: RED,
+                opacity: 1.0,
+            }];
+            let mut add = |parent: NodeId, index: usize, node: Box<Node>| {
+                doc.apply(Command::AddNode {
+                    parent,
+                    index,
+                    node,
+                })
+                .unwrap();
+                doc.children_of(parent).unwrap()[index]
+            };
+            match how {
+                "itself" => {
+                    add(root, 0, banner);
+                    add(root, 1, bar);
+                }
+                "in a group" => {
+                    let g = add(root, 0, Box::new(Node::group("g")));
+                    add(g, 0, banner);
+                    add(root, 1, bar);
+                }
+                _ => {
+                    banner.transform = Transform::translation(10.0, 400.0);
+                    let of = add(root, 0, banner);
+                    let mut copy = Node::instance("copy", of);
+                    copy.transform = Transform::translation(10.0, 10.0);
+                    add(root, 1, Box::new(copy));
+                    add(root, 2, bar);
+                }
+            }
+            let page = render(&doc).unwrap();
+            for x in (24..216).step_by(12) {
+                let (rim, past) = (page.get(x, 28), page.get(x, 22));
+                assert!(
+                    rim.r > 0.2 && past.r < 0.01,
+                    "{how} at {x}: {rim:?}, {past:?}"
+                );
+            }
         }
     }
 

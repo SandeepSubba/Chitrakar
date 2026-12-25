@@ -151,6 +151,8 @@ fn tiff(b: &[u8]) -> Option<f32> {
             let entry = first.checked_add(k * wide)?;
             let value = entry.checked_add(value)?;
             match u16_at(entry)? {
+                // (Of two bytes in some, which come first.)
+                254 if u16_at(entry.checked_add(2)?)? == 3 => small = u16_at(value)? & 1 == 1,
                 254 => small = u32_at(value)? & 1 == 1,
                 282 => {
                     let off = if big { value } else { long_at(value)? };

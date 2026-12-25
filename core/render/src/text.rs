@@ -3025,8 +3025,11 @@ fn stretches(
                 // at each end of a word in another colour.
                 if let Some(last) = last {
                     let under = spec.styling_under(last.2.map(|i| &spec.runs[i]));
+                    let next = spec.styling_under(g.run.map(|i| &spec.runs[i]));
+                    let on = under.underline && next.underline || under.strike && next.strike;
                     let gap = x0 - last.1;
-                    if gap > 0.0 && gap <= tracking(&under, scale) + 0.01 * scale {
+                    // (One word's own line ends with the word.)
+                    if on && gap > 0.0 && gap <= tracking(&under, scale) + 0.01 * scale {
                         last.1 = x0;
                     }
                 }
@@ -5590,6 +5593,16 @@ mod tests {
     /// or another weight: it broke a letter's spacing wide at each end.
     #[test]
     fn a_line_under_spaced_letters_runs_through_a_styled_word() {
+        let alone = {
+            let mut s = spec("GRAND SALES TODAY", 60.0);
+            s.letter_spacing = 0.2;
+            let mut run = chitrakar_doc::StyleRun::over(6, 11);
+            run.underline = Some(true);
+            s.runs = vec![run];
+            let bands = decoration_bands(&s, &layout(&s, 1.0), 1.0);
+            assert_eq!(bands.len(), 1);
+            bands[0].0
+        };
         for (bold, strike) in [(None, false), (Some(true), false), (None, true)] {
             let mut s = spec("GRAND SALES TODAY", 60.0);
             s.letter_spacing = 0.2;
@@ -5607,6 +5620,13 @@ mod tests {
             let l = layout(&s, 1.0);
             let bands = decoration_bands(&s, &l, 1.0);
             assert_eq!(bands.len(), 3);
+            if bold.is_none() && !strike {
+                let past = bands[1].0[2] - alone[2];
+                assert!(
+                    (past - 12.0).abs() < 0.1,
+                    "a word's own ends with it: {past}"
+                );
+            }
             for pair in bands.windows(2) {
                 let (end, next) = (pair[0].0[2], pair[1].0[0]);
                 assert!((next - end).abs() < 0.05, "{end} then {next}");

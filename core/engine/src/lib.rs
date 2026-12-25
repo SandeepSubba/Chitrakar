@@ -3071,33 +3071,51 @@ impl Session {
     /// (`adjust_node`): so it does in each comp, which put the member's 45%
     /// back on it and the group at 100%.
     fn comps_with_group(&self, group: NodeId, members: &[NodeId], fades: bool) -> Option<Command> {
-        let comps: Vec<chitrakar_doc::LayerComp> = self
-            .doc
-            .comps()
-            .iter()
-            .map(|comp| {
-                let mut out = comp.clone();
-                if let Some(at) = out.layers.iter().position(|k| members.contains(&k.id)) {
-                    let opacity = if fades {
-                        std::mem::replace(&mut out.layers[at].opacity, 1.0)
-                    } else {
-                        1.0
-                    };
-                    out.layers.push(chitrakar_doc::CompLayer {
-                        id: group,
-                        visible: true,
-                        opacity,
-                        transform: Transform::default(),
-                        home: None,
-                        rank: out.layers[at].rank,
-                        mask: None,
-                        clipped_to: None,
-                        free: false,
-                    });
-                }
-                out
-            })
-            .collect();
+        let comps: Vec<chitrakar_doc::LayerComp> =
+            self.doc
+                .comps()
+                .iter()
+                .map(|comp| {
+                    let mut out = comp.clone();
+                    if let Some(at) = out.layers.iter().position(|k| members.contains(&k.id)) {
+                        let opacity = if fades {
+                            std::mem::replace(&mut out.layers[at].opacity, 1.0)
+                        } else {
+                            1.0
+                        };
+                        // Clipped as what goes into it was: to the one base they
+                        // all were, which is the group's now and not theirs, or
+                        // to nothing. Said of neither, a group clipped since was
+                        // no change to the comp, over a page with both gone.
+                        let ours = |k: &chitrakar_doc::CompLayer| members.contains(&k.id);
+                        let outside = |k: &chitrakar_doc::CompLayer| {
+                            k.clipped_to.filter(|base| !members.contains(base))
+                        };
+                        let first = outside(&out.layers[at]);
+                        let alike =
+                            out.layers.iter().filter(|k| ours(k)).all(|k| {
+                                outside(k) == first && (first.is_some() || k.known_clip())
+                            });
+                        if alike && first.is_some() {
+                            for k in out.layers.iter_mut().filter(|k| ours(k)) {
+                                (k.clipped_to, k.free) = (None, true);
+                            }
+                        }
+                        out.layers.push(chitrakar_doc::CompLayer {
+                            id: group,
+                            visible: true,
+                            opacity,
+                            transform: Transform::default(),
+                            home: None,
+                            rank: out.layers[at].rank,
+                            mask: None,
+                            clipped_to: first.filter(|_| alike),
+                            free: alike && first.is_none(),
+                        });
+                    }
+                    out
+                })
+                .collect();
         (comps.as_slice() != self.doc.comps()).then_some(Command::SetComps { comps })
     }
 
@@ -16183,6 +16201,18 @@ impl Session {
             // How far its mask goes with the group let go of: not at all,
             // where it had left the group already.
             let own = children.contains(&kept.id);
+            // What was clipped to the group is clipped to the one layer that
+            // was in it; and one of those clipped to nothing in there is held
+            // to what the group was: kept as clipped to nothing, showing the
+            // comp let it spill over the page.
+            if kept.clipped_to == Some(id) {
+                kept.clipped_to = children.first().copied();
+            }
+            if own && kept.free {
+                if let Some(group) = comp.layers.iter().find(|g| g.id == id) {
+                    (kept.clipped_to, kept.free) = (group.clipped_to, group.free);
+                }
+            }
             let went = if own { group_t } else { Transform::default() };
             match kept.home {
                 // Kept in the group being let go of, though since gone from
@@ -17507,6 +17537,15 @@ impl Session {
             return Ok(PsdOutLayer::trimmed(name, 0, 0, &[]));
         }
         let mut surface = Surface::new(w, h);
+        // The page's edge on it, past which a clone lifts nothing: what hangs
+        // off the page was gone from the layer and still in its shadow.
+        let on = |v: f32, from: f32, most: u32| (v - from).clamp(0.0, most as f32) as u32;
+        surface.page = Some(ClipRect {
+            x0: on(0.0, x0, w),
+            y0: on(0.0, y0, h),
+            x1: on(pw, x0, w),
+            y1: on(ph, y0, h),
+        });
         chitrakar_render::draw_effect_alone(
             &self.doc,
             id,
@@ -51493,6 +51532,53 @@ mod tests {
             assert!(s.comp_showing("B") && !s.comp_showing("A"));
         }
         assert!(!s.document().node(base).unwrap().clipped);
+    }
+
+    /// A group let go of hands its clip to its layers in the comps as on the
+    /// page, and one made takes theirs: a comp showing is showing after
+    /// either, and puts the clip of a group made since back as it was.
+    #[test]
+    fn a_comp_follows_a_clip_into_a_group_and_out_of_one() {
+        let make = |clipped: bool| {
+            let mut s = Session::new(300, 200, ColorMode::Rgb);
+            let base = add_rect(&mut s, "base", 80.0, 80.0);
+            let two: Vec<NodeId> = (0..2)
+                .map(|i| add_rect(&mut s, &format!("over {i}"), 150.0, 20.0))
+                .collect();
+            for &id in two.iter().filter(|_| clipped) {
+                s.apply(Command::SetClipped { id, clipped: true }).unwrap();
+            }
+            (s, base, two)
+        };
+        let is = |s: &Session, id: NodeId| s.document().node(id).unwrap().clipped;
+        for clipped in [false, true] {
+            // Grouped, and the group's clip changed.
+            let (mut s, _, two) = make(clipped);
+            s.keep_comp("A").unwrap();
+            let g = s.group_nodes(&two, "g").unwrap();
+            assert!(s.comp_showing("A") && is(&s, g) == clipped);
+            s.apply(Command::SetClipped {
+                id: g,
+                clipped: !clipped,
+            })
+            .unwrap();
+            assert!(!s.comp_showing("A"));
+            assert!(s.apply_comp("A").unwrap());
+            assert!(s.comp_showing("A") && is(&s, g) == clipped);
+            assert!(two.iter().all(|id| !is(&s, *id)));
+            // And let go of again.
+            s.ungroup_node(g).unwrap();
+            assert!(s.comp_showing("A") && !s.apply_comp("A").unwrap());
+            assert!(two.iter().all(|id| is(&s, *id) == clipped));
+            // Kept with the group there, and it let go of.
+            let (mut s, _, two) = make(clipped);
+            let g = s.group_nodes(&two, "g").unwrap();
+            s.keep_comp("A").unwrap();
+            s.ungroup_node(g).unwrap();
+            assert!(s.comp_showing("A"), "{clipped}");
+            assert!(!s.apply_comp("A").unwrap());
+            assert!(two.iter().all(|id| is(&s, *id) == clipped));
+        }
     }
 
     /// A layer kept in a frame that is gone is passed over by its comp, clip

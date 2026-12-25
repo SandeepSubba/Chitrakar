@@ -511,6 +511,11 @@ pub struct CompLayer {
 }
 
 impl CompLayer {
+    /// Whether the comp says what the layer was clipped to, if to anything.
+    pub fn known_clip(&self) -> bool {
+        self.free || self.clipped_to.is_some()
+    }
+
     /// The mask has been carried by `by`, and the comp would have had it
     /// carried by `kept` instead: the two spaces it goes between, as they
     /// are and as the comp has them.

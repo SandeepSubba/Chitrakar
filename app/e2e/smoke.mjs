@@ -17811,6 +17811,39 @@ assert(
     );
     await ctx.close();
   }
+
+  // Developed while something is held, it waits to be let go of, as a
+  // picture does: it cut a stroke short and took the rest of a slider's
+  // drag. And an edit made meanwhile does not throw the development away.
+  await newDocument(200, 150, "rgb");
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "card.dng", mimeType: "", buffer: card });
+  await win.waitFor();
+  await settle();
+  await win.locator('button:text-is("Place")').evaluate((b) => {
+    b.click();
+    const press = { bubbles: true, pointerId: 77, pointerType: "mouse", buttons: 1 };
+    document.body.dispatchEvent(new PointerEvent("pointerdown", press));
+  });
+  await page.waitForTimeout(1500);
+  const heldBack = await layerNames();
+  const g77 = await page.locator("#engine-page").boundingBox();
+  await page.keyboard.press("r");
+  await page.mouse.move(g77.x + 30, g77.y + 30);
+  await page.mouse.down();
+  await page.mouse.move(g77.x + 90, g77.y + 80, { steps: 3 });
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+  const drawnMeanwhile = await layerNames();
+  await page.evaluate(() =>
+    window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 77, pointerType: "mouse" })),
+  );
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 2, null, { timeout: 8000 });
+  await settle();
+  const landed = await layerNames();
+  assert(
+    heldBack.length === 0 && drawnMeanwhile.length === 1 && landed[0] === "card.dng" && landed.length === 2,
+    `a raw developed while the hand is busy waits, and lands after what was done (${heldBack}, ${drawnMeanwhile}, ${landed})`,
+  );
 }
 
 // 9co. A Photoshop file with layers goes out of the Export window: each
