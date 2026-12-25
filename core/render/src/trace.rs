@@ -81,6 +81,7 @@ pub fn trace_picture(rgba8: &[u8], w: u32, h: u32, colors: usize, tolerance: f32
         .iter()
         .map(|c| c.map(|c| nearest(&palette, c)))
         .collect();
+    settle_blends(&mut label, &shown, &palette, gw as usize);
     despeckle(&mut label, gw as usize, gh as usize);
     // Bottom to top by how much of the picture each colour has.
     let mut count = vec![0usize; palette.len()];
@@ -292,6 +293,96 @@ fn despeckle(label: &mut [Option<usize>], w: usize, h: usize) {
     }
 }
 
+/// The colours that are only where two others blend, given back to those
+/// two: the soft edge a program draws round every shape, a pixel wide, had
+/// a colour of its own where there were colours to spare, traced as slivers
+/// round the shape and as teeth along its edge. One is told by having next
+/// to no pixel with its own on all four sides, being between the two in
+/// colour, and lying between them on the picture; a fine line of a colour
+/// has one other on both its sides, and is kept.
+fn settle_blends(
+    label: &mut [Option<usize>],
+    shown: &[Option<[f32; 3]>],
+    palette: &[[f32; 3]],
+    w: usize,
+) {
+    let h = label.len() / w.max(1);
+    let n = palette.len();
+    let (mut all, mut within) = (vec![0usize; n], vec![0usize; n]);
+    let at = |label: &[Option<usize>], x: i64, y: i64| {
+        (x >= 0 && y >= 0 && x < w as i64 && y < h as i64)
+            .then(|| label[y as usize * w + x as usize])
+            .flatten()
+    };
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            let Some(k) = at(label, x, y) else { continue };
+            all[k] += 1;
+            let sides = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            within[k] += usize::from(
+                sides
+                    .iter()
+                    .all(|(a, b)| at(label, x + a, y + b) == Some(k)),
+            );
+        }
+    }
+    let solid: Vec<bool> = (0..n).map(|k| within[k] * 10 > all[k]).collect();
+    // Which two solid colours each other one is between, where it is.
+    let between: Vec<Vec<(usize, usize)>> = (0..n)
+        .map(|k| {
+            if solid[k] || within[k] * 20 > all[k] {
+                return Vec::new();
+            }
+            let mut pairs = Vec::new();
+            for a in (0..n).filter(|&a| solid[a]) {
+                for b in (a + 1..n).filter(|&b| solid[b]) {
+                    let (p, q, c) = (palette[a], palette[b], palette[k]);
+                    let d: [f32; 3] = std::array::from_fn(|i| q[i] - p[i]);
+                    let long = d.iter().map(|v| v * v).sum::<f32>().max(1.0);
+                    let t = (0..3).map(|i| (c[i] - p[i]) * d[i]).sum::<f32>() / long;
+                    let off = (0..3)
+                        .map(|i| (p[i] + d[i] * t - c[i]).powi(2))
+                        .sum::<f32>()
+                        .sqrt();
+                    if (0.05..0.95).contains(&t) && off < 24.0 {
+                        pairs.push((a, b));
+                    }
+                }
+            }
+            pairs
+        })
+        .collect();
+    let before = label.to_vec();
+    // The pixels of each lying between its two, and to which each goes.
+    let mut going: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (i, k) in before.iter().enumerate() {
+        let Some(k) = k.filter(|k| !between[*k].is_empty()) else {
+            continue;
+        };
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        let mut near = vec![false; n];
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                if let Some(l) = at(&before, x + dx, y + dy) {
+                    near[l] = true;
+                }
+            }
+        }
+        if let (Some((a, b)), Some(c)) = (
+            between[k].iter().find(|(a, b)| near[*a] && near[*b]),
+            shown[i],
+        ) {
+            going[k].push((i, [*a, *b][nearest(&[palette[*a], palette[*b]], c)]));
+        }
+    }
+    for (k, pixels) in going.iter().enumerate() {
+        // Most of them, or it is a colour that is elsewhere as well.
+        if pixels.len() * 10 >= all[k] * 7 {
+            pixels.iter().for_each(|(i, to)| label[*i] = Some(*to));
+        }
+    }
+}
+
 /// Twice the signed area of a ring: positive for the way `trace_pixels`
 /// winds an outline, negative for a hole.
 fn area2(ring: &[[f32; 2]]) -> f32 {
@@ -382,8 +473,12 @@ fn islands(rings: &[Vec<[f32; 2]>], least: f32, tolerance: f32, scale: f32) -> V
         .iter()
         .zip(held)
         .map(|(ring, holes)| {
-            let (anchors, handles) =
-                crate::fit::fit_curves(&through_the_steps(ring), true, tolerance);
+            let (anchors, handles) = crate::fit::fit_looking(
+                &through_the_steps(ring),
+                true,
+                tolerance,
+                LOOK * tolerance.min(1.0),
+            );
             TracedShape {
                 anchors: anchors.into_iter().map(scaled).collect(),
                 handles: handles
@@ -393,16 +488,31 @@ fn islands(rings: &[Vec<[f32; 2]>], least: f32, tolerance: f32, scale: f32) -> V
                 holes: holes
                     .into_iter()
                     .map(|h| {
-                        crate::straightened(&through_the_steps(h), tolerance)
-                            .into_iter()
-                            .map(scaled)
-                            .collect()
+                        // A hole has no handles to be curved by, so it is
+                        // its curves said in steps too short to see.
+                        let look = LOOK * tolerance.min(1.0);
+                        crate::fit::stepped(&crate::fit::fit_looking(
+                            &through_the_steps(h),
+                            true,
+                            tolerance,
+                            look,
+                        ))
+                        .into_iter()
+                        .map(scaled)
+                        .collect()
                     })
+                    .filter(|h: &Vec<[f32; 2]>| h.len() > 2)
                     .collect(),
             }
         })
+        // (One drawn there and back along a line is nothing to see.)
+        .filter(|s| s.anchors.len() > 2 || !s.handles.is_empty())
         .collect()
 }
+
+/// How far either side of a point of a traced outline the way it goes there
+/// is read, in pixels: a few of its steps.
+const LOOK: f32 = 5.0;
 
 #[cfg(test)]
 mod tests {
@@ -431,6 +541,117 @@ mod tests {
             }
         }
         (px, w, h)
+    }
+
+    /// A disc of any size is a few curves, none of them a straight piece,
+    /// and round to within a pixel.
+    #[test]
+    fn a_disc_is_traced_as_a_few_curves() {
+        for r in [8.0f32, 15.0, 30.0, 60.0, 112.0] {
+            for (smoothing, by) in [
+                (0.75, 0.3),
+                (1.0, 0.3),
+                (2.0, 0.3),
+                (1.0, 0.0),
+                (1.0, 0.5),
+                (2.0, 0.0),
+            ] {
+                let side = (r * 3.0) as u32 + 8;
+                let middle = (side / 2) as f32 + by;
+                let mut px = Vec::new();
+                for y in 0..side {
+                    for x in 0..side {
+                        let d = (x as f32 + 0.5 - middle).hypot(y as f32 + 0.5 - middle);
+                        let v = if d <= r { 20 } else { 250 };
+                        px.extend([v, v, v, 255]);
+                    }
+                }
+                let traced = trace_picture(&px, side, side, 2, smoothing);
+                let disc = &traced.iter().find(|t| t.color == [20; 3]).unwrap().shapes[0];
+                let n = disc.anchors.len();
+                assert!(n <= 10, "a disc of {r} at {smoothing}: {n} anchors");
+                let flat = |h: &&[f32; 4]| h[2] == 0.0 && h[3] == 0.0;
+                let flats = disc.handles.iter().filter(flat).count();
+                assert_eq!(flats, 0, "a disc of {r} at {smoothing} has flats");
+                for i in 0..n {
+                    let (a, b) = (disc.anchors[i], disc.anchors[(i + 1) % n]);
+                    let (h, k) = (disc.handles[i], disc.handles[(i + 1) % n]);
+                    for s in 0..=16 {
+                        let t = s as f32 / 16.0;
+                        let u = 1.0 - t;
+                        let at = |d: usize| {
+                            u * u * u * a[d]
+                                + 3.0 * u * u * t * (a[d] + h[2 + d])
+                                + 3.0 * u * t * t * (b[d] + k[d])
+                                + t * t * t * b[d]
+                        };
+                        let off = ((at(0) - middle).hypot(at(1) - middle) - r).abs();
+                        assert!(off < 0.6 + smoothing, "a disc of {r}, {off} off its circle");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nor has a badge as a program draws one, its edges blended, a flat at
+    /// each of its sides, where its pixels run level for twenty.
+    #[test]
+    fn a_blended_disc_has_no_flats() {
+        let mut px = Vec::new();
+        for y in 0..280 {
+            for x in 0..280 {
+                let d = (x as f32 + 0.5 - 140.0).hypot(y as f32 + 0.5 - 140.0);
+                let (red, yellow) = ((112.5 - d).clamp(0.0, 1.0), (60.5 - d).clamp(0.0, 1.0));
+                let mix = |g: f32, r: f32, y: f32| {
+                    let v = g + (r - g) * red;
+                    (v + (y - v) * yellow).round() as u8
+                };
+                px.extend([
+                    mix(255.0, 200.0, 250.0),
+                    mix(255.0, 40.0, 220.0),
+                    mix(255.0, 40.0, 60.0),
+                    255,
+                ]);
+            }
+        }
+        for colours in [3, 6] {
+            for t in trace_picture(&px, 280, 280, colours, 1.0).iter().skip(1) {
+                for s in &t.shapes {
+                    assert!(s.anchors.len() <= 10, "{colours}: {:?}", s.anchors);
+                    assert!(
+                        s.handles.iter().all(|h| h[2] != 0.0 || h[3] != 0.0),
+                        "{colours}: a flat in {:?}",
+                        s.anchors
+                    );
+                }
+            }
+        }
+    }
+
+    /// A round hole is as round, though it has no handles to be curved by.
+    #[test]
+    fn a_round_hole_is_traced_round() {
+        let mut px = Vec::new();
+        for y in 0..240 {
+            for x in 0..240 {
+                let d = (x as f32 + 0.5 - 120.0).hypot(y as f32 + 0.5 - 120.0);
+                let v = if d <= 112.0 { 20 } else { 250 };
+                px.extend([v, v, v, 255]);
+            }
+        }
+        // The disc is most of the page, so it is the ground, and what is
+        // round it is laid over it with a hole.
+        let traced = trace_picture(&px, 240, 240, 2, 1.0);
+        let round = &traced.iter().find(|t| t.color == [250; 3]).unwrap().shapes[0];
+        let hole = &round.holes[0];
+        for (i, a) in hole.iter().enumerate() {
+            let b = hole[(i + 1) % hole.len()];
+            for t in [0.0, 0.5] {
+                let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                let off = ((x - 120.0).hypot(y - 120.0) - 112.0).abs();
+                assert!(off < 1.0, "{off} off its circle at {x}, {y}");
+            }
+        }
     }
 
     #[test]

@@ -2381,6 +2381,23 @@ impl Page {
                 // A polygon is written as the path through its corners.
                 let as_path = shape.as_path();
                 let shape = as_path.as_ref().unwrap_or(shape);
+                // An outline outside a solid fill goes under it, reaching in,
+                // as the SVG's does.
+                let under = stroke.as_ref().filter(|s| {
+                    s.width > 0.0
+                        && blend == BlendMode::Normal
+                        && chitrakar_doc::stroke_lies_under(
+                            shape,
+                            s,
+                            fill.as_ref(),
+                            gradient.as_ref(),
+                            opacity,
+                        )
+                });
+                if let Some(s) = under {
+                    self.outside_under(shape, s, opacity, blend)?;
+                }
+                let stroke = if under.is_some() { &None } else { stroke };
                 // A gradient paints in place of the flat fill, as on the
                 // page: a shading, clipped to the shape.
                 if let Some(g) = gradient {
@@ -2809,6 +2826,53 @@ impl Page {
         self.content.push_str("Q\n");
         // And the ones it draws over the layer, an inner shadow's shading.
         self.effect_image(id, true, node.blend)?;
+        Ok(())
+    }
+
+    /// An outline outside its shape, drawn as one across the edge and twice
+    /// as wide for the fill to be laid over (`stroke_lies_under`).
+    fn outside_under(
+        &mut self,
+        shape: &VectorShape,
+        s: &chitrakar_doc::Stroke,
+        opacity: f32,
+        blend: BlendMode,
+    ) -> Result<(), PdfError> {
+        let a = opacity * s.color.alpha();
+        let gs = self.gstate_always(a, a, blend);
+        let _ = writeln!(self.content, "q\n/{gs} gs");
+        if let Some(outlines) = crate::strokes::tapered_outlines(shape, s) {
+            let ink = self.color_op(&s.color, false)?;
+            let _ = write!(self.content, "{ink}\n{}f\nQ\n", outline_ops(&outlines));
+            return Ok(());
+        }
+        let ink = self.color_op(&s.color, true)?;
+        let dash: Vec<String> = s.dash.iter().map(|d| num(*d)).collect();
+        let phase = if dash.is_empty() || !s.dash_offset.is_finite() {
+            0.0
+        } else {
+            s.dash_offset
+        };
+        let cap = match s.cap {
+            chitrakar_doc::StrokeCap::Butt => 0,
+            chitrakar_doc::StrokeCap::Round => 1,
+            chitrakar_doc::StrokeCap::Square => 2,
+        };
+        // A rect's band turns its corners round, whatever it says.
+        let join = match (shape, s.join) {
+            (VectorShape::Rect { .. }, _) | (_, chitrakar_doc::StrokeJoin::Round) => 1,
+            (_, chitrakar_doc::StrokeJoin::Miter) => 0,
+            (_, chitrakar_doc::StrokeJoin::Bevel) => 2,
+        };
+        let _ = writeln!(
+            self.content,
+            "{ink}\n[{}] {} d\n{cap} J {join} j {} M {} w\n{}S\nQ",
+            dash.join(" "),
+            num(phase),
+            num(chitrakar_doc::MITER_LIMIT),
+            num(s.width * 2.0),
+            path_ops(shape)
+        );
         Ok(())
     }
 
@@ -4991,12 +5055,13 @@ mod tests {
             content.contains("1 0 0 1 10 10 cm\n1 0 0 rg\n0 0 40 30 re\nf\n"),
             "{content}"
         );
-        // The ellipse: four beziers filled, then its band — which lies
-        // outside the edge, so it is a stroke down a shape moved half a
-        // width out, under a translation that puts it back.
+        // The ellipse: four beziers filled, over its band — which lies
+        // outside the edge, so it is a stroke twice as wide with the fill
+        // laid on it.
         assert!(content.contains("15 20 c\n") && content.contains("0 0 1 rg\n"));
+        let band = content.find(" M 8 w\n").expect("the band");
         assert!(
-            content.contains("1 0 0 1 -2 -2 cm\n") && content.contains("4 w S\nQ"),
+            band < content.find("0 0 1 rg\n").unwrap() && !content.contains("4 w S\nQ"),
             "{content}"
         );
         // The compound path: cubic segments, a second ring, even-odd.

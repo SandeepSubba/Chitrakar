@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-fifth: pictures traced into round curves, outlines
+     outside a shape with no pale line in SVG and PDF, and a photograph that
+     waits for the hand to be free before it goes in.
      The hundred-and-forty-fourth: Auto and its graph that count a photograph's
      grain, a Heal that takes a spot out, DNGs read with their own camera's
      calibration, and hairlines that can be picked on a page seen small.
@@ -13686,6 +13689,50 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-fifth audit (December 2026).** Its check of
+  round 144: a comp puts its clips back as it moves things home
+  (`apply_comp` keeps every clip it knows), where a badge dropped between a
+  layer and its base took the clip with it; a Heal's rim is the outer quarter
+  of the brush, six pixels of it at most, however hard (`HEAL_RIM`), where a
+  hard brush over grain took its tone from the few grains its edge fell on
+  and another at each zoom; Auto counts averages under a layer's own Blur as
+  under a filter, passes over filters that are not drawn, and reads pixels
+  that lie where the page's own do and not every tenth exactly
+  (`one_of_its_own`), so a photograph at any size or turn, and one of a
+  screen, is counted as it exports; a press squarely on a small thing or on
+  another line is that and not the hairline near it (`Session::hit_test_near`);
+  Pick a grey reads three pixels by three; a DNG whose restart interval is as
+  long as its picture is read. Limits: a filter masked to a corner has the
+  graph of the averages for all of it; a comp keeps no order within a frame, so
+  a clipped layer put back by hand on top of its run is clipped where it is.
+  Its editing pass, paths and shapes: Picture to shapes follows a circle in
+  four curves (`fit_looking`: each point where the bend nearest those round it
+  goes, `evened`, and the way it goes read some pixels either side) where its
+  staircase made a polygon of twenty-eight anchors; a colour that is only the
+  blended edge between two others is given back to them (`settle_blends`), a
+  round hole is round, and a shape of nothing is no layer; an outline outside
+  a solid fill is laid under it in SVG, in PDF and by Stroke to shape
+  (`stroke_lies_under`), where the two met in a pale line all the way round; and
+  Blend between shapes in an enlarged group is as fine as it is seen. Limits:
+  traced colours are each smoothed alone, so at high smoothing a sliver of the
+  one under shows between two neighbours; Stroke to shape on a layer enlarged
+  past twenty times loses its finer turns; shapes drawn on a page fitted to
+  the window land between pixels.
+  Its files pass, export and colour: each kept region is judged at its own size,
+  where the widest's width beside the tallest's height was refused as a
+  picture too large. Limits: a clipped layer's inner shadow or bevel is lost in
+  a layered PSD; a bold made here is narrower in a browser's SVG, not wider; a
+  large median at the largest size offered takes minutes.
+  Its interface pass, every row and window: a picture that has been read goes
+  in once nothing is pressed and no words are being typed on the canvas
+  (`handsFree`), and is not picked from under a number half typed, where it
+  ended a stroke and was folded into its step, closed the typing box, and took
+  the next Backspace; the Trace window's picture keeps off its sliders in a low
+  window; a font that lands late sets the text as it is by then; a
+  right-click on bare canvas away from what is picked is the canvas's; and a
+  selection's stroke is ten thousand pixels at most. Limits: Place refuses a
+  .chitra by itself, and opens one picked with a photograph; Put everything back
+  leaves the monitor's profile.
   **A hundred-and-forty-fourth audit (December 2026).** Its check of
   round 143: a shadow's reach is once more as far as it goes across or down,
   and as far as it is thrown only through a turn (`Effect::reach_through`),

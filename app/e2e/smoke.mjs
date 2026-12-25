@@ -26759,7 +26759,7 @@ assert(
     await p.mouse.click(r.x + x, r.y + y);
     await p.waitForTimeout(350);
   }
-  await p.mouse.click(r.x + 300, r.y + 400, { button: "right" });
+  await p.mouse.click(r.x + 80, r.y + 90, { button: "right" });
   await p.locator(".context-menu .menu-item", { hasText: "Cut" }).first().click();
   await p.waitForTimeout(250);
   const cut = await names();
@@ -29369,6 +29369,110 @@ assert(
   });
   assert(pressable === "", `the crop's buttons follow the sheet to where it rests (${pressable})`);
   await phone.close();
+}
+
+// 9fi. The hundred-and-forty-fifth audit: a photograph still being read as
+// the hand is at work goes in once the hand is free. In the middle of a
+// stroke it ended the stroke and was folded into its step; in the middle of
+// a sentence it closed the typing box, and Backspace deleted it. And a
+// right-click on bare canvas is the canvas's, not a far layer's.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  await ctx.addInitScript(() => {
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = function () {
+      return new Promise((r) => setTimeout(r, window.__slow ?? 0)).then(() => read.call(this));
+    };
+  });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept().catch(() => {}));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const rows = () => p.locator(".layer-list li").count();
+  const steps = async () =>
+    (await p.locator(".history button").allTextContents()).map((t) => t.trim()).filter(Boolean);
+  const picture = await p.evaluate(() => {
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [300, 260];
+    const x = c.getContext("2d");
+    x.fillStyle = "#eee";
+    x.fillRect(0, 0, 300, 260);
+    x.fillStyle = "#a22";
+    x.beginPath();
+    x.arc(150, 130, 90, 0, 7);
+    x.fill();
+    return c.toDataURL("image/png").split(",")[1];
+  });
+  const place = (name) =>
+    p.setInputFiles('input[accept^="image/*,"]', { name, mimeType: "image/png", buffer: Buffer.from(picture, "base64") });
+  await p.keyboard.press("r");
+  await p.mouse.move(g.x + 40, g.y + 40);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 160, g.y + 120, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  await p.evaluate(() => (window.__slow = 250));
+
+  await place("stroke.png");
+  await p.keyboard.press("n");
+  await p.mouse.move(g.x + 60, g.y + 200);
+  await p.mouse.down();
+  for (let i = 0; i < 20; i++) {
+    await p.mouse.move(g.x + 60 + i * 12, g.y + 200 + (i % 3) * 4);
+    await p.waitForTimeout(60);
+  }
+  const during = await rows();
+  await p.mouse.up();
+  await p.waitForFunction((n) => document.querySelectorAll(".layer-list li").length > n, during, { timeout: 8000 });
+  const said = await steps();
+  assert(
+    during === 2 && said.some((t) => /stroke\.png/.test(t)) && said.some((t) => /Paint/.test(t)),
+    `a photograph read during a stroke waits for it, and is a step of its own (${during}; ${said.join(" | ")})`,
+  );
+
+  await place("words.png");
+  await p.keyboard.press("t");
+  await p.mouse.click(g.x + 60, g.y + 300);
+  await p.waitForTimeout(100);
+  await p.keyboard.type("Gala dinnet", { delay: 110 });
+  await p.keyboard.press("Backspace");
+  await p.keyboard.type("r");
+  const typed = await p.locator("textarea.inline-text").inputValue().catch(() => null);
+  const had = await rows();
+  await p.keyboard.press("Escape");
+  await p.waitForFunction((n) => document.querySelectorAll(".layer-list li").length > n, had, { timeout: 8000 });
+  assert(typed === "Gala dinner", `words typed as a photograph is read are all typed (${typed})`);
+
+  await p.keyboard.press("v");
+  await p.keyboard.press("Escape");
+  await p.locator(".layer-list li", { hasText: "Rect" }).first().click();
+  await p.mouse.click(g.x + g.width - 20, g.y + g.height - 20, { button: "right" });
+  const bare = await p.locator('[role="menu"][aria-label="Layer"]').innerText();
+  await p.keyboard.press("Escape");
+  await p.mouse.click(g.x + 100, g.y + 80, { button: "right" });
+  const on = await p.locator('[role="menu"][aria-label="Layer"]').innerText();
+  await p.keyboard.press("Escape");
+  assert(
+    /Select all/.test(bare) && !/Delete/.test(bare) && /Delete/.test(on),
+    "a right-click on bare canvas is the canvas's, and on a layer the layer's",
+  );
+
+  // The Trace window's picture keeps off its sliders in a low window.
+  await p.locator(".layer-list li", { hasText: "stroke.png" }).first().click();
+  await p.click('.menu-label:text-is("Layer")');
+  await p.locator(".menu-item:visible", { hasText: "Convert" }).first().click();
+  await p.locator(".menu-item:visible", { hasText: "Picture to shapes…" }).first().click();
+  await p.waitForSelector(".trace-preview img", { timeout: 8000 });
+  await p.setViewportSize({ width: 844, height: 390 });
+  await p.waitForTimeout(300);
+  const [image, slider] = await p.evaluate(() => {
+    const at = (e) => e.getBoundingClientRect();
+    return [at(document.querySelector(".trace-preview img")).bottom, at(document.querySelector(".modal.trace input")).top];
+  });
+  assert(image <= slider + 1, `the trace's picture keeps off its sliders (${image} and ${slider})`);
+  await ctx.close();
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

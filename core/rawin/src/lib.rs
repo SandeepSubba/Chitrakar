@@ -941,8 +941,8 @@ fn beyond_reading(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the JPEG at `at` says it starts again part way (a restart
-/// interval, `DRI`, of more than nothing) before its picture begins.
+/// Whether the JPEG at `at` starts again part way: a restart interval
+/// (`DRI`) of more than nothing and less than the whole of it.
 fn starts_again(bytes: &[u8], at: usize) -> bool {
     let word = |at: usize| {
         let b = bytes.get(at..at + 2)?;
@@ -952,16 +952,23 @@ fn starts_again(bytes: &[u8], at: usize) -> bool {
         return false;
     }
     let mut p = at + 2;
+    let (mut every, mut all) = (0, usize::MAX);
     for _ in 0..64 {
         let (Some(marker), Some(len)) = (word(p), word(p + 2)) else {
             return false;
         };
         match marker {
-            0xffdd => return word(p + 4).is_some_and(|n| n > 0),
-            0xffda => return false,
+            0xffdd => every = word(p + 4).unwrap_or(0),
+            // The lossless picture's own size, a pixel of it a step.
+            0xffc3 => {
+                let side = |at| word(at).unwrap_or(0);
+                all = side(p + 5).saturating_mul(side(p + 7));
+            }
+            0xffda => return every > 0 && every < all,
             m if m >> 8 != 0xff => return false,
-            _ => p += 2 + len.max(2),
+            _ => {}
         }
+        p += 2 + len.max(2);
     }
     false
 }
@@ -1031,10 +1038,12 @@ fn read_as_dng(raw: &mut rawler::RawImage, bytes: &[u8]) {
     };
     if signed(50931) == signed(50932) {
         // Each light's own: the calibration's tag, and the light's.
-        for (tag, light) in [(50723, 50778), (50724, 50779), (52531, 52529)] {
+        // (And the matrix it is of, one alone being given two.)
+        for (tag, light, of) in [(50723, 50778, 50721), (50724, 50779, 50722)] {
             let Some(c) = entry(tag)
-                .filter(|e| e.count == 9)
+                .filter(|e| e.count == 9 && entry(of).is_some())
                 .and_then(|e| tiff.numbers::<9>(e))
+                .filter(|c| c.chunks(3).all(|row| row.iter().any(|v| *v != 0.0)))
             else {
                 continue;
             };
@@ -2189,6 +2198,13 @@ mod tests {
             );
             let said = beyond_reading(&dng);
             assert_eq!(said.is_err(), refused, "{said:?}");
+        }
+        // One said to start again only once it is over never does.
+        for (side, refused) in [(4u8, false), (5, true)] {
+            let head = [0xff, 0xd8, 0xff, 0xdd, 0, 4, 0, 16, 0xff, 0xc3, 0, 11, 14];
+            let size = [0, side, 0, 4, 1, 1, 0x11, 0, 0xff, 0xda, 0, 2];
+            let jpeg = [&head[..], &size[..]].concat();
+            assert_eq!(starts_again(&jpeg, 0), refused, "{side} rows");
         }
     }
 

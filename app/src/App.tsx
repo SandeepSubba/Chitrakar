@@ -6168,6 +6168,36 @@ export function App() {
   /** Those of them pressed on the canvas itself: a finger holding the
    * screen's Shift, or resting on the panel, is not at work there. */
   const canvasDown = useRef(new Set<number>());
+  /** The field with something typed in it that has not been taken yet. */
+  const typedIn = useRef<Element | null>(null);
+  /** Until nothing is pressed and no words are being typed on the canvas:
+   * a file that has been read goes in then. Put in the middle of a stroke
+   * it ended the stroke, and the step that ended it was folded into the
+   * file's; in the middle of a sentence, the rest of it went to the tools. */
+  const handsFree = useCallback(async () => {
+    while (pointersDown.current.size > 0 || document.querySelector("textarea.inline-text")) {
+      await new Promise((r) => setTimeout(r, 60));
+    }
+  }, []);
+  useEffect(() => {
+    const field = (e: Event) =>
+      e.target instanceof Element && e.target.matches("input, textarea") ? e.target : null;
+    const typed = (e: Event) => {
+      if (field(e)) typedIn.current = e.target as Element;
+    };
+    const taken = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== "Enter" && e.key !== "Escape") return;
+      if (e.target === typedIn.current) typedIn.current = null;
+    };
+    window.addEventListener("input", typed, true);
+    window.addEventListener("keydown", taken, true);
+    window.addEventListener("focusout", taken, true);
+    return () => {
+      window.removeEventListener("input", typed, true);
+      window.removeEventListener("keydown", taken, true);
+      window.removeEventListener("focusout", taken, true);
+    };
+  }, []);
   useEffect(() => {
     const down = (e: PointerEvent) => {
       pointersDown.current.add(e.pointerId);
@@ -6179,10 +6209,18 @@ export function App() {
       pointersDown.current.delete(e.pointerId);
       canvasDown.current.delete(e.pointerId);
     };
+    // Let go of where the page was not told, outside its window or under a
+    // dialog of the system's: a mouse that moves with nothing pressed is
+    // not pressed, or a photograph waited for it for good.
+    const moved = (e: PointerEvent) => {
+      if (e.pointerType === "mouse" && e.buttons === 0 && pointersDown.current.size > 0) up(e);
+    };
+    window.addEventListener("pointermove", moved, true);
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
     return () => {
+      window.removeEventListener("pointermove", moved, true);
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointerup", up, true);
       window.removeEventListener("pointercancel", up, true);
@@ -6846,6 +6884,7 @@ export function App() {
         const r = hostRef.current?.getBoundingClientRect();
         if (r) {
           e.preventDefault();
+          setContextBare(false);
           setContextAt([r.left + r.width / 2, r.top + r.height / 2]);
         }
         return;
@@ -7924,6 +7963,9 @@ export function App() {
   /** Where the menu a right-click asks for is drawn, in window
    * coordinates, or null when there is none open. */
   const [contextAt, setContextAt] = useState<[number, number] | null>(null);
+  /** Asked for over bare canvas, away from what is picked: the canvas's own
+   * rows, not Delete for a layer the other side of the page. */
+  const [contextBare, setContextBare] = useState(false);
 
   const onCanvasContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -7954,6 +7996,7 @@ export function App() {
     // right-click on something that is not picked picks it first, and one
     // on bare canvas leaves the selection alone and offers what can be
     // done with no layer in hand.
+    let bare = false;
     if (session) {
       const [x, y] = docPoint({ clientX, clientY });
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
@@ -7961,7 +8004,18 @@ export function App() {
         setSelected(hit);
         setMultiSel([]);
       }
+      // (Inside the box of what is picked, it is about that still: a ring's
+      // middle, the space between letters.)
+      // (And inside the region picked out, about that.)
+      bare =
+        hit === undefined &&
+        !session.selection_covers(x, y) &&
+        !selectionSet.some((id) => {
+          const b = boxOf(session.bounds_of(id));
+          return b !== null && x >= b[0] && y >= b[1] && x <= b[2] && y <= b[3];
+        });
     }
+    setContextBare(bare);
     // Kept inside the window: a menu opened near the right edge or the
     // bottom would otherwise hang off it with no way to scroll to it.
     setContextAt([clientX, clientY]);
@@ -17229,8 +17283,12 @@ export function App() {
       // frame stayed on the page above it, and the frame's export left
       // it out. (Not one being opened, which has the page to itself.)
       if (session.width === was[0] && session.height === was[1]) settleIntoFrames(session, [id as NodeId]);
-      setSelected(id);
-      setMultiSel([]);
+      // Not picked from under a number half typed: what was typed next
+      // was given to the picture, and not to what it was begun for.
+      if (!typedIn.current?.isConnected || typedIn.current !== document.activeElement) {
+        setSelected(id);
+        setMultiSel([]);
+      }
       refresh(session);
       // A picture that took the page's size with it was a picture
       // being opened, and the view was framed for the page that is
@@ -17346,22 +17404,23 @@ export function App() {
         // the page to say so: a 12-megapixel JPEG held a slow laptop's
         // page still for two seconds without a word.
         const slow = kind === "psd" || raw.length > 4e6;
+        await handsFree();
+        if (gone()) return;
         if (slow) {
           setImporting(`Reading ${name}…`);
           await nextPaint();
         }
         try {
+          const picture = kind === "svg" || kind === "psd" ? raw : await enginePicture(raw, file.type);
+          await handsFree();
+          if (gone()) return;
           const was: [number, number] = [session.width, session.height];
           let id: number;
           // Half a gigabyte of markup is past what there is memory to read.
           if (kind === "svg" && raw.length > 512 << 20) throw new Error("the drawing is larger than the editor can read");
           if (kind === "svg") id = session.place_svg(raw, file.name || "Pasted drawing");
           else if (kind === "psd") id = session.place_psd(raw, name);
-          else {
-            const picture = await enginePicture(raw, file.type);
-            if (gone()) return;
-            id = session.place_image(picture, name);
-          }
+          else id = session.place_image(picture, name);
           placed(id, was);
           // Placed on an empty page, the engine opens it (the page takes
           // its size and the step is "Open"): the document is then named
@@ -18065,6 +18124,8 @@ export function App() {
       }
       setImporting(`Reading ${ask.name}…`);
       await nextPaint();
+      await handsFree();
+      if (gone()) return;
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
       const id = session.place_rgba(drawn.width, drawn.height, drawn.rgba, label) as number;
@@ -18964,7 +19025,11 @@ export function App() {
     e.target.value = "";
     if (!file || !session) return;
     const asked = file.name.replace(/\.(ttf|otf)$/i, "");
-    file.arrayBuffer().then((buf) => {
+    // The text picked now, as it is once the font has been read: set as it
+    // was when the file was chosen, the words typed since were lost.
+    const forText = selectedKind && typeof selectedKind === "object" && "Text" in selectedKind ? selectedLayer!.id : null;
+    file.arrayBuffer().then(async (buf) => {
+      await handsFree();
       let name = asked;
       try {
         // Beside a face already called that, not over it: over it, the
@@ -18999,17 +19064,16 @@ export function App() {
       // the canvas kept the boxes of the missing face until a zoom.
       session.invalidate();
       refresh(session);
-      if (
-        selectedKind &&
-        typeof selectedKind === "object" &&
-        "Text" in selectedKind
-      ) {
-        run({
-          SetKind: {
-            id: selectedLayer!.id,
-            kind: { Text: { ...selectedKind.Text, font: name } },
-          },
-        });
+      if (forText === null || liveSession.current !== session) return;
+      let now: NodeKind;
+      try {
+        now = JSON.parse(session.kind_json(forText)) as NodeKind;
+      } catch {
+        // Deleted meanwhile.
+        return;
+      }
+      if (typeof now === "object" && "Text" in now) {
+        run({ SetKind: { id: forText, kind: { Text: { ...now.Text, font: name } } } });
       }
     }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
   };
@@ -20529,7 +20593,7 @@ export function App() {
           onClick={() => setContextAt(null)}
           onKeyDown={(e) => menuKeyDown(e.nativeEvent, e.currentTarget, () => setContextAt(null))}
         >
-          {selectionSet.length > 0 ? (
+          {selectionSet.length > 0 && !contextBare ? (
             <>
               <MenuItem icon="cut" onClick={cutSelected} hint={hint("cut")}>
                 Cut
@@ -23700,6 +23764,7 @@ export function App() {
                     setSelected(l.id);
                     setMultiSel([]);
                   }
+                  setContextBare(false);
                   setContextAt([e.clientX, e.clientY]);
                 }}
                 onClick={(e) => {
@@ -26742,6 +26807,7 @@ function StrokeDialog({
           Width
           <NumberField
             min={0.5}
+            max={10000}
             step={0.5}
             value={width}
             onValue={setWidth}

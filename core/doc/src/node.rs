@@ -2162,6 +2162,31 @@ pub enum StrokeAlign {
     Outside,
 }
 
+/// Whether an outline lying outside its shape can be laid under the fill,
+/// reaching in beneath it, and look as it does beside it: where the fill
+/// hides all it covers. Written up to one another, as a file holds two
+/// shapes, each blends its own edge away and what is behind them shows
+/// through between: a pale hairline all the way round.
+pub fn stroke_lies_under(
+    shape: &VectorShape,
+    stroke: &Stroke,
+    fill: Option<&AuthoredColor>,
+    gradient: Option<&Gradient>,
+    fade: f32,
+) -> bool {
+    let solid = match gradient {
+        Some(g) => !g.stops().is_empty() && g.stops().iter().all(|s| s.color.alpha() >= 1.0),
+        None => fill.is_some_and(|c| c.alpha() >= 1.0),
+    };
+    // (A rect's dashes, and an ellipse's, are laid along the middle of the
+    // band and not along the edge, so the band is not half of a wider one.)
+    let whole = matches!(
+        shape,
+        VectorShape::Path { .. } | VectorShape::Polygon { .. }
+    ) || !stroke.dash.iter().any(|d| *d > 0.0);
+    fade >= 1.0 && solid && whole && stroke_align(shape, stroke) == StrokeAlign::Outside
+}
+
 /// Which side of the outline this stroke actually lies on.
 ///
 /// Where nothing was asked for, the answer is what the engine did before

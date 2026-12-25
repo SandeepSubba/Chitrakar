@@ -12530,11 +12530,28 @@ fn paint_shape(
     }
 }
 
+/// How a page is being read a pixel here and a pixel there: what it is
+/// shrunk by, and where the surface begins on it, in the surface's pixels.
+type Sparse = (f32, [f32; 2]);
+
 thread_local! {
-    /// What the page is being shrunk by, while each pixel of the shrunk
-    /// page is read as one of the whole page's rather than as the average of
-    /// those under it (`with_single_pixels`). One where it is not.
-    static SINGLE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// Set while each pixel of a shrunk page is read as one of the whole
+    /// page's rather than as the average of those under it
+    /// (`with_single_pixels`).
+    static SINGLE: std::cell::Cell<Option<Sparse>> = const { std::cell::Cell::new(None) };
+}
+
+/// A place within a pixel, from nought to one each way and another for each:
+/// no two near it alike, and the same each time it is asked.
+fn uneven(px: u32, py: u32) -> (f32, f32) {
+    let mut h = px.wrapping_mul(0x9e37_79b1) ^ py.wrapping_mul(0x85eb_ca77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    let of = |v: u32| (v & 0xffff) as f32 / 65536.0;
+    (of(h), of(h >> 16))
 }
 
 /// Draws with every photograph read a pixel here and a pixel there, as the
@@ -12542,15 +12559,27 @@ thread_local! {
 /// all those under each of its own. For counting tones by: averaged, the
 /// grain of a photograph was gone before it was counted, and Auto put a
 /// fifth of a noisy one outside the ends it found.
-pub fn with_single_pixels<T>(scale: f32, draw: impl FnOnce() -> T) -> T {
-    struct Given(f32);
+pub fn with_single_pixels<T>(scale: f32, origin: [f32; 2], draw: impl FnOnce() -> T) -> T {
+    struct Given(Option<Sparse>);
     impl Drop for Given {
         fn drop(&mut self) {
             SINGLE.with(|s| s.set(self.0));
         }
     }
-    let _given = Given(SINGLE.with(|s| s.replace(scale.clamp(1e-6, 1.0))));
+    let sparse = (scale > 0.0 && scale < 1.0).then_some((scale, origin));
+    let _given = Given(SINGLE.with(|s| s.replace(sparse)));
     draw()
+}
+
+/// The middle of one of the page's own pixels among those the surface's
+/// pixel (`px`, `py`) stands for, on the surface.
+fn one_of_its_own((scale, [ox, oy]): Sparse, px: u32, py: u32) -> (f32, f32) {
+    let (jx, jy) = uneven(px, py);
+    let own = |p: f32, o: f32| (((p + o) as f64 / scale as f64).floor() + 0.5) * scale as f64;
+    (
+        (own(px as f32 + jx, ox) - ox as f64) as f32,
+        (own(py as f32 + jy, oy) - oy as f64) as f32,
+    )
 }
 
 /// Blit a source image through its transform, sampled bilinearly in
@@ -12595,9 +12624,9 @@ fn draw_raster(
     // below reads `res`), so an edge falls where it always fell.
     //
     // Read a pixel here and there (`with_single_pixels`), it is as large as
-    // the whole page draws it, and one drawn there at its own size is read a
-    // texel at a time.
-    let single = SINGLE.with(|s| s.get());
+    // the whole page draws it.
+    let sparse = SINGLE.with(|s| s.get());
+    let single = sparse.map_or(1.0, |(scale, _)| scale);
     let whole = Transform {
         a: t.a / single,
         b: t.b / single,
@@ -12605,9 +12634,6 @@ fn draw_raster(
         d: t.d / single,
         ..t
     };
-    let one_texel = single < 1.0
-        && whole.b.abs().max(whole.c.abs()) < 1e-3
-        && (whole.a.abs() - 1.0).abs().max((whole.d.abs() - 1.0).abs()) < 1e-3;
     let Some((k, foot, taps)) = picture_level(whole, res.width, res.height) else {
         return;
     };
@@ -12693,7 +12719,8 @@ fn draw_raster(
     // (`an_upright_picture_is_the_same_picture_by_rows_and_columns`).
     // A 12-megapixel photograph fitted to a phone's 1170 × 878 view
     // was 44 ms a frame to drag and is 11.
-    if straight.is_none() && !averaging && !one_texel && t.b == 0.0 && t.c == 0.0 && by_rows() {
+    if straight.is_none() && !averaging && sparse.is_none() && t.b == 0.0 && t.c == 0.0 && by_rows()
+    {
         let cx = |i: f32| i.clamp(0.0, last_x) as u32;
         let cy = |i: f32| i.clamp(0.0, last_y) as u32;
         let span = |lo: f32, hi: f32, at: u32| {
@@ -12759,7 +12786,14 @@ fn draw_raster(
             if cov <= 0.0 {
                 continue;
             }
-            let (lx, ly) = inv.at(px as f32 + 0.5, py as f32 + 0.5);
+            // One of those it stands for, where one is read of all there
+            // are, and not always the first: every tenth met only the bright
+            // lines of a photograph of a screen.
+            let (sx, sy) = match sparse {
+                Some(sparse) => one_of_its_own(sparse, px, py),
+                None => (px as f32 + 0.5, py as f32 + 0.5),
+            };
+            let (lx, ly) = inv.at(sx, sy);
             let (lx, ly) = (lx / step, ly / step);
             let cx = |i: f32| i.clamp(0.0, last_x) as u32;
             let cy = |i: f32| i.clamp(0.0, last_y) as u32;
@@ -12779,8 +12813,6 @@ fn draw_raster(
                 let sx = (px as i64 - ox).clamp(0, res.width as i64 - 1) as u32;
                 let sy = (py as i64 - oy).clamp(0, res.height as i64 - 1) as u32;
                 texel(sx, sy)
-            } else if one_texel {
-                texel(cx(lx.floor()), cy(ly.floor()))
             } else if averaging {
                 let mut acc = LinearRgba::TRANSPARENT;
                 for j in 0..taps_y {
@@ -13054,7 +13086,8 @@ fn draw_raster_warped(
     // as the perspective does. Made only when some pixel wants it.
     let mut levels: Option<Option<std::sync::Arc<pyramid::Pyramid>>> = None;
     // As far as the whole page has it shrunk, where that is what is read.
-    let single = SINGLE.with(|s| s.get());
+    let sparse = SINGLE.with(|s| s.get());
+    let single = sparse.map_or(1.0, |(scale, _)| scale);
     // Where along the line at height `y` the quad is: each edge keeps
     // one side of a line, which along a row is one side of a point, so
     // the four together are an interval — empty where `lo > hi`.
@@ -13115,13 +13148,20 @@ fn draw_raster_warped(
             if cov <= 0.0 {
                 continue;
             }
-            let Some((lx, ly)) = back.apply(fx + 0.5, fy + 0.5) else {
+            let (mx, my) = match sparse {
+                Some(sparse) => {
+                    let (x, y) = one_of_its_own(sparse, px, py);
+                    (x as f64, y as f64)
+                }
+                None => (fx + 0.5, fy + 0.5),
+            };
+            let Some((lx, ly)) = back.apply(mx, my) else {
                 continue;
             };
             // How far a step of one pixel goes in the picture, here: the
             // map's own slope, read off its neighbours.
             let step = |dx: f64, dy: f64| {
-                back.apply(fx + 0.5 + dx, fy + 0.5 + dy)
+                back.apply(mx + dx, my + dy)
                     .map(|(x, y)| (x - lx, y - ly))
                     .unwrap_or((1.0, 1.0))
             };
@@ -15704,7 +15744,7 @@ fn paint_plane(
                 continue;
             }
             let bw = bbox.x1 - bbox.x0;
-            let laid = stroke_cover(stroke, t, inv, band, bbox, surface);
+            let laid = stroke_cover(stroke, t, inv, band, bbox, surface, |_| stroke.softness);
             // The region this stroke was confined to when it was laid
             // down. A mask is brushed in exactly the same way a layer is,
             // so it is confined in exactly the same way: the region rides
@@ -15763,11 +15803,11 @@ fn stroke_cover(
     band: f32,
     bbox: ClipRect,
     surface: (u32, u32),
+    softness: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
     let w = bbox.x1 - bbox.x0;
     let mut cover = vec![0.0f32; (w * (bbox.y1 - bbox.y0)) as usize];
     let n = stroke.points.len();
-    let softness = stroke.softness.clamp(0.0, 1.0);
     // One point is a single dab, which is the segment from it to itself.
     let segments = (0..n.saturating_sub(1).max(1)).map(|i| {
         let j = (i + 1).min(n - 1);
@@ -15811,7 +15851,8 @@ fn stroke_cover(
                 if r <= 0.0 {
                     continue;
                 }
-                let c = brush_edge(r, segment_distance(lx, ly, a, b), softness, band);
+                let soft = softness(r).clamp(0.0, 1.0);
+                let c = brush_edge(r, segment_distance(lx, ly, a, b), soft, band);
                 if c > cover[k] {
                     cover[k] = c;
                 }
@@ -15852,7 +15893,9 @@ fn lay_strokes(
             continue;
         }
         let w = bbox.x1 - bbox.x0;
-        let cover = stroke_cover(stroke, t, inv, band, bbox, (dst.width, dst.height));
+        let cover = stroke_cover(stroke, t, inv, band, bbox, (dst.width, dst.height), |_| {
+            stroke.softness
+        });
         // The region this stroke was confined to when it was laid down.
         // It rides on the stroke rather than being read off the document
         // because a stroke held to whatever happens to be picked *now*
@@ -15986,16 +16029,21 @@ fn draw_clone(
             continue;
         }
         let w = bbox.x1 - bbox.x0;
-        let mut cover = stroke_cover(stroke, t, inv, band, bbox, (dst.width, dst.height));
+        let mut cover = stroke_cover(stroke, t, inv, band, bbox, (dst.width, dst.height), |_| {
+            stroke.softness
+        });
         // The region this stroke was laid inside, taken into its
         // coverage before anything is made of it: what a clone lifts,
         // what it heals towards and what it lays are all the stroke, and
         // the stroke is what the region confines. A brush reads the same
         // thing the same way (`lay_strokes`) — a stroke laid inside a
         // region stays inside it whatever it is filled with.
-        if let Some(region) = stroke.clip.as_deref() {
-            let held = mask_plane_over(doc, region, t, bbox, (dst.width, dst.height));
-            for (c, h) in cover.iter_mut().zip(&held) {
+        let held = stroke
+            .clip
+            .as_deref()
+            .map(|region| mask_plane_over(doc, region, t, bbox, (dst.width, dst.height)));
+        if let Some(held) = &held {
+            for (c, h) in cover.iter_mut().zip(held) {
                 *c *= h;
             }
         }
@@ -16052,10 +16100,20 @@ fn draw_clone(
         // and the other way round it was nothing.
         let shown = transfer();
         let shift = stroke.heal.then(|| {
+            let surface = (dst.width, dst.height);
+            let rim = |r: f32| stroke.softness.max(HEAL_RIM.min(HEAL_RIM_WIDE / r));
+            let mut share = stroke_cover(stroke, t, inv, band, bbox, surface, rim);
+            if let Some(held) = &held {
+                for (s, h) in share.iter_mut().zip(held) {
+                    *s = heal_share(*s) * h;
+                }
+            } else {
+                share.iter_mut().for_each(|s| *s = heal_share(*s));
+            }
             let (mut lifted, mut under) = ([0.0f32; 4], [0.0f32; 4]);
             for py in bbox.y0..bbox.y1 {
                 for px in bbox.x0..bbox.x1 {
-                    let c = cover[((py - bbox.y0) * w + (px - bbox.x0)) as usize];
+                    let c = share[((py - bbox.y0) * w + (px - bbox.x0)) as usize];
                     if c <= 0.0 {
                         continue;
                     }
@@ -16071,7 +16129,6 @@ fn draw_clone(
                     // and a heal moved by a hundredth over a difference
                     // of nothing. Weighed, a side with next to no alpha is
                     // next to no part of either average.
-                    let c = heal_share(c);
                     for (sum, p, k) in [(&mut lifted, from, to.a), (&mut under, to, from.a)] {
                         let k = c * k * p.a;
                         if k <= 0.0 {
@@ -16130,16 +16187,25 @@ fn draw_clone(
     }
 }
 
-/// How much a pixel the stroke covers by `c` counts for in the colour a
-/// heal takes: all but all of it from the rim, where the stroke is giving
-/// way to what is round it, and next to nothing from the middle. Read
-/// over the whole of the stroke, what was being healed away was in the
-/// colour it was healed to: a dark spot under a brush twice as wide came
-/// out as a dark disc. The little the middle counts is for a stroke with
-/// no rim, one filling a region from edge to edge. (`heal_share` in the
-/// shader is the same.)
+/// The least softness a healing stroke's rim is read with: the outer
+/// quarter of its radius, however hard the brush, and no wider than
+/// `HEAL_RIM_WIDE` of the layer's pixels. By a hard one's own edge, a pixel
+/// wide, a heal over grain took its tone from a few of the grains, and
+/// another at every zoom; a quarter of a wide one's is wider than the way
+/// from its edge to the spot under it.
+const HEAL_RIM: f32 = 0.25;
+const HEAL_RIM_WIDE: f32 = 6.0;
+
+/// How much a pixel counts for in the colour a heal takes, where the stroke
+/// (as soft as `HEAL_RIM` says at least) covers it by `c`: all but all of it
+/// from the rim, where the stroke is giving way to what is round it, and
+/// next to nothing from the middle. Read over the whole of the stroke, what
+/// was being healed away was in the colour it was healed to: a dark spot
+/// under a brush twice as wide came out as a dark disc. The little the
+/// middle counts is for a stroke with no rim, one filling a region from
+/// edge to edge. (`heal_share` in the shader is the same.)
 fn heal_share(c: f32) -> f32 {
-    c * ((1.0 - c) * (1.0 - c) + 1.0 / 16384.0)
+    c * ((1.0 - c) * (1.0 - c) + 1.0 / 1024.0)
 }
 
 /// A paint layer handed over as an image: its size, where its top-left
@@ -23782,6 +23848,70 @@ mod tests {
                 healed[0].abs_diff(sky[0]) <= 8,
                 "softness {softness}: {healed:?} in a sky of {sky:?}"
             );
+        }
+    }
+
+    /// A hard brush over grain is healed to the grain's own tone, not to
+    /// that of the few grains its edge falls on.
+    #[test]
+    fn a_hard_heal_over_grain_keeps_its_tone() {
+        let mut seed = 11u32;
+        let mut rgba = Vec::new();
+        for _ in 0..160 * 80 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345) & 0x7fff_ffff;
+            let v = 110 + (seed >> 12) % 61;
+            rgba.extend([v as u8, v as u8, v as u8, 255]);
+        }
+        for radius in [6.0f32, 14.0, 25.0] {
+            let mut doc = Document::new(160, 80, ColorMode::Rgb);
+            let root = doc.root();
+            let id = doc.add_resource(160, 80, rgba.clone());
+            for (index, node) in [
+                Node::raster(
+                    "grain",
+                    chitrakar_doc::RasterRef {
+                        resource_id: id,
+                        width: 160,
+                        height: 80,
+                        corners: None,
+                        develop: None,
+                    },
+                ),
+                Node::clone_layer("heal"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            let heal = doc.children_of(root).unwrap()[1];
+            let mut s = stroke(&[[40.0, 40.0]], radius, RED);
+            s.source = [80.0, 0.0];
+            s.heal = true;
+            doc.apply(Command::AddStroke {
+                id: heal,
+                index: 0,
+                stroke: Box::new(s),
+                on_mask: false,
+            })
+            .unwrap();
+            let page = render(&doc).unwrap();
+            let (mut sum, mut n) = (0.0f32, 0.0f32);
+            for y in 0..80 {
+                for x in 0..80 {
+                    if (x as f32 + 0.5 - 40.0).hypot(y as f32 + 0.5 - 40.0) < radius - 1.0 {
+                        sum += page.get(x, y).to_srgb8()[0] as f32;
+                        n += 1.0;
+                    }
+                }
+            }
+            let off = (sum / n - 140.0).abs();
+            assert!(off < 6.0, "a brush of {radius} is {off} levels off");
         }
     }
 

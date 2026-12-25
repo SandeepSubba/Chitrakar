@@ -23,6 +23,21 @@ const CORNER_TURN: f32 = 0.64;
 /// anchor, as a path holds them) that follow `points` to within
 /// `tolerance`. A closed outline's last point is not repeated.
 pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f32; 4]>) {
+    fit_looking(points, closed, tolerance, 0.0)
+}
+
+/// [`fit_curves`] with the way the outline goes at a point read off how it
+/// lies as far as `look` either side, for points that are near an outline
+/// and not on it: the steps of a picture's pixels go four ways and their
+/// slopes a few more, and by its neighbours alone each point of a circle
+/// went one of those, no curve through it fitted, and it was cut again and
+/// again until its pieces were straight.
+pub fn fit_looking(
+    points: &[P],
+    closed: bool,
+    tolerance: f32,
+    look: f32,
+) -> (Vec<P>, Vec<[f32; 4]>) {
     let tolerance = if tolerance.is_finite() {
         tolerance.max(0.01)
     } else {
@@ -63,6 +78,11 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
             .chain(std::iter::once(n - 1))
             .collect()
     };
+    let pts = if look > 0.0 {
+        evened(&pts, &cuts, closed, 0.85 * tolerance.clamp(0.7, 1.0))
+    } else {
+        pts
+    };
     let mut segments: Vec<[P; 4]> = Vec::new();
     if closed && cuts.is_empty() {
         // Round and round with no corner: one stretch from a point back
@@ -71,13 +91,20 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
         ring.push(pts[0]);
         let mut ring_own = own.clone();
         ring_own.push(own[0]);
-        let t = unit(sub(pts[1], pts[n - 1]));
+        let ahead = pts[reached(&pts, 0, look, 1).min(n / 3).max(1)];
+        let behind = {
+            let back: Vec<P> = std::iter::once(pts[0])
+                .chain(pts.iter().rev().copied())
+                .collect();
+            back[reached(&back, 0, look, 1).min(n / 3).max(1)]
+        };
+        let t = unit(sub(ahead, behind));
         fit_stretch(
             &ring,
             &ring_own,
             t,
             [-t[0], -t[1]],
-            tolerance,
+            (tolerance, look),
             &mut segments,
         );
     } else {
@@ -88,9 +115,17 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
             let stretch: Vec<P> = (w[0]..=w[1]).map(|i| pts[i % n]).collect();
             let stretch_own: Vec<bool> = (w[0]..=w[1]).map(|i| own[i % n]).collect();
             let m = stretch.len();
-            let start = unit(sub(stretch[1], stretch[0]));
-            let end = unit(sub(stretch[m - 2], stretch[m - 1]));
-            fit_stretch(&stretch, &stretch_own, start, end, tolerance, &mut segments);
+            let near = if look > 0.0 { (m / 3).max(1) } else { 1 };
+            let start = unit(sub(
+                stretch[reached(&stretch, 0, look, 1).min(near)],
+                stretch[0],
+            ));
+            let end = unit(sub(
+                stretch[reached(&stretch, m - 1, look, -1).max(m - 1 - near.min(m - 1))],
+                stretch[m - 1],
+            ));
+            let at = (tolerance, look);
+            fit_stretch(&stretch, &stretch_own, start, end, at, &mut segments);
         }
     }
     // A drop, all of it one curve from its tip back to its tip, is said in
@@ -377,12 +412,162 @@ fn part(b: &[P; 4], t0: f32, t1: f32) -> [P; 4] {
     [p, add(p, scale(d(t0), k)), sub(q, scale(d(t1), k)), q]
 }
 
+/// Points that are near an outline said nearer it: each where the bend that
+/// follows those round it best goes by, over as long a stretch as such a
+/// bend stays within most of a pixel of them, as far either way. None past a
+/// corner (`cuts`), which stays where it is. Over a few pixels alone, the
+/// top of a large circle, level for twenty, was level still.
+fn evened(pts: &[P], cuts: &[usize], closed: bool, near: f32) -> Vec<P> {
+    let n = pts.len();
+    let mut corner = vec![false; n];
+    cuts.iter().for_each(|&i| corner[i] = true);
+    if !closed {
+        corner[0] = true;
+        corner[n - 1] = true;
+    }
+    let mut out = pts.to_vec();
+    let mut round: Vec<(f32, P)> = Vec::new();
+    for i in (0..n).filter(|&i| !corner[i]) {
+        // Those round it, by how far along the outline they are from it.
+        round.clear();
+        round.push((0.0, pts[i]));
+        let (mut a, mut b) = (i, i);
+        let (mut back, mut on) = (0.0f32, 0.0f32);
+        let mut ends: Vec<(f32, usize)> = Vec::new();
+        let mut reach = 3.0;
+        for _ in 0..n / 4 {
+            if corner[a] || corner[b] {
+                break;
+            }
+            let (p, q) = ((a + n - 1) % n, (b + 1) % n);
+            back += dist(pts[a], pts[p]);
+            on += dist(pts[b], pts[q]);
+            if back.max(on) > reach {
+                ends.push((reach, round.len()));
+                reach *= 2.0;
+                if reach > 30.0 {
+                    break;
+                }
+            }
+            (a, b) = (p, q);
+            round.push((-back, pts[a]));
+            round.push((on, pts[b]));
+        }
+        ends.push((reach, round.len()));
+        // The longest first.
+        for (_, many) in ends.iter().rev() {
+            let round = &round[..*many];
+            if let Some(at) = bend_through(round, near) {
+                out[i] = at;
+                break;
+            }
+            if *many <= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Where the parabola nearest to `round`, points by how far along they are,
+/// is at nought; nothing where it is further than `near` from one of them.
+fn bend_through(round: &[(f32, P)], near: f32) -> Option<P> {
+    if round.len() < 5 {
+        return None;
+    }
+    let most = round.iter().fold(1e-3f32, |m, (s, _)| m.max(s.abs()));
+    let (mut m, mut x, mut y) = ([0.0f64; 5], [0.0f64; 3], [0.0f64; 3]);
+    for (s, p) in round {
+        let s = (s / most) as f64;
+        let powers = [1.0, s, s * s, s * s * s, s * s * s * s];
+        for (m, p) in m.iter_mut().zip(powers) {
+            *m += p;
+        }
+        for k in 0..3 {
+            x[k] += powers[k] * p[0] as f64;
+            y[k] += powers[k] * p[1] as f64;
+        }
+    }
+    let det3 = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+            + c[0] * (a[1] * b[2] - a[2] * b[1])
+    };
+    let (c0, c1, c2) = ([m[0], m[1], m[2]], [m[1], m[2], m[3]], [m[2], m[3], m[4]]);
+    let det = det3(c0, c1, c2);
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let solve = |v: [f64; 3]| {
+        [
+            det3(v, c1, c2) / det,
+            det3(c0, v, c2) / det,
+            det3(c0, c1, v) / det,
+        ]
+    };
+    let (x, y) = (solve(x), solve(y));
+    let follows = round.iter().all(|(s, p)| {
+        let s = (s / most) as f64;
+        let at = |c: [f64; 3]| (c[0] + c[1] * s + c[2] * s * s) as f32;
+        dist([at(x), at(y)], *p) <= near
+    });
+    follows.then_some([x[0] as f32, y[0] as f32])
+}
+
+/// A closed outline of `fit_looking`'s said in straight steps within a
+/// twentieth of a pixel of its curves; a straight piece is one step.
+pub fn stepped((anchors, handles): &Fitted) -> Vec<P> {
+    let n = anchors.len();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (a, d) = (anchors[i], anchors[j]);
+        out.push(a);
+        let (Some(h), Some(k)) = (handles.get(i), handles.get(j)) else {
+            continue;
+        };
+        let bez = [a, add(a, [h[2], h[3]]), add(d, [k[0], k[1]]), d];
+        // The most its two bends are off a straight run's.
+        let bend = |p: P, q: P, r: P| dist(add(p, r), scale(q, 2.0));
+        let most = bend(bez[0], bez[1], bez[2]).max(bend(bez[1], bez[2], bez[3]));
+        let steps = ((most * 0.75 / 0.05).sqrt().ceil() as usize).clamp(1, 200);
+        out.extend((1..steps).map(|s| at_t(&bez, s as f32 / steps as f32)));
+    }
+    out
+}
+
+/// The point `look` away from `from` going one way along `pts`, the next at
+/// least, and the end of them at most.
+fn reached(pts: &[P], from: usize, look: f32, way: isize) -> usize {
+    let mut at = from;
+    while let Some(next) = at.checked_add_signed(way).filter(|i| *i < pts.len()) {
+        at = next;
+        if dist(pts[from], pts[at]) >= look {
+            break;
+        }
+    }
+    at
+}
+
 /// Fit one stretch, whose end tangents point into it, as few cubics as
 /// stay within `tolerance` of every point.
-fn fit_stretch(pts: &[P], own: &[bool], t0: P, t1: P, tolerance: f32, out: &mut Vec<[P; 4]>) {
+fn fit_stretch(
+    pts: &[P],
+    own: &[bool],
+    t0: P,
+    t1: P,
+    (tolerance, look): (f32, f32),
+    out: &mut Vec<[P; 4]>,
+) {
     let (a, b) = (pts[0], pts[pts.len() - 1]);
-    // Along its own chord: a straight segment.
-    if pts.iter().all(|&p| segment_distance(p, a, b) <= tolerance) && dist(a, b) > 1e-4 {
+    // Along its own chord: a straight segment. (Read off a picture, only
+    // where the outline sets off along it and comes in along it as well: the
+    // top of a circle, a run of twenty pixels all level, lay as straight,
+    // and a disc was round but for a flat at each side.)
+    let ways = |chord: P| look <= 0.0 || (dot(t0, chord) > 0.99 && -dot(t1, chord) > 0.99);
+    if pts.iter().all(|&p| segment_distance(p, a, b) <= tolerance)
+        && dist(a, b) > 1e-4
+        && ways(unit(sub(b, a)))
+    {
         out.push([a, a, b, b]);
         return;
     }
@@ -423,14 +608,22 @@ fn fit_stretch(pts: &[P], own: &[bool], t0: P, t1: P, tolerance: f32, out: &mut 
             at = i;
         }
     }
-    let centre = unit(sub(pts[at - 1], pts[at + 1]));
-    fit_stretch(&pts[..=at], &own[..=at], t0, centre, tolerance, out);
+    // As far either way, so that a bend does not lean it.
+    let (mut before, mut after) = (reached(pts, at, look, -1), reached(pts, at, look, 1));
+    let even = dist(pts[at], pts[before]).min(dist(pts[at], pts[after]));
+    if look > 0.0 {
+        before = reached(pts, at, even, -1);
+        after = reached(pts, at, even, 1);
+    }
+    let centre = unit(sub(pts[before], pts[after]));
+    let how = (tolerance, look);
+    fit_stretch(&pts[..=at], &own[..=at], t0, centre, how, out);
     fit_stretch(
         &pts[at..],
         &own[at..],
         [-centre[0], -centre[1]],
         t1,
-        tolerance,
+        how,
         out,
     );
 }

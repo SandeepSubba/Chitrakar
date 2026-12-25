@@ -720,6 +720,9 @@ body {
 
 .trace-preview {
   margin: 0;
+  /* As tall as its picture: made shorter to fit a low window, the picture
+     ran out over the sliders under it. The window scrolls instead. */
+  flex: none;
   min-height: 8rem;
   display: grid;
   place-items: center;
@@ -730,7 +733,7 @@ body {
 
 .trace-preview img {
   max-width: 100%;
-  max-height: 16rem;
+  max-height: min(16rem, 40vh);
   display: block;
 }
 

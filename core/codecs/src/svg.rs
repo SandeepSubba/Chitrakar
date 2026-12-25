@@ -786,6 +786,29 @@ fn write_node(
                             chitrakar_doc::StrokeAlign::Centre => None,
                         });
                 let inner = stroke.as_ref().filter(|_| offset.is_some());
+                // One outside a solid fill goes under it, reaching in.
+                let under = inner.filter(|s| {
+                    chitrakar_doc::stroke_lies_under(
+                        shape,
+                        s,
+                        fill.as_ref(),
+                        gradient.as_ref(),
+                        fade,
+                    )
+                });
+                let wide = under.map(|s| chitrakar_doc::Stroke {
+                    width: s.width * 2.0,
+                    // A rect's band turns its corners round.
+                    join: match shape {
+                        VectorShape::Rect { .. } => chitrakar_doc::StrokeJoin::Round,
+                        _ => s.join,
+                    },
+                    ..s.clone()
+                });
+                let wide_line = wide
+                    .as_ref()
+                    .filter(|_| tapered.is_none())
+                    .map(|s| paint_attrs(doc, None, Some(s), None, child, defs, true, fade));
                 let offset = offset.unwrap_or(0.0);
                 // A band lying inside a closed outline has no ends to
                 // say anything about — until it is dashed, when every
@@ -904,12 +927,20 @@ fn write_node(
                                     fade,
                                 );
                                 let _ = writeln!(out, "{pad}<g{common}>");
+                                if let Some(line) = &wide_line {
+                                    let _ = writeln!(
+                                        out,
+                                        r#"{pad}  <rect width="{width}" height="{height}"{}{line}/>"#,
+                                        round(r)
+                                    );
+                                }
                                 let _ = writeln!(
                                     out,
                                     r#"{pad}  <rect width="{width}" height="{height}"{}{paint}/>"#,
                                     round(r)
                                 );
-                                if iw > 0.0 && ih > 0.0 && !covers {
+                                if wide_line.is_some() {
+                                } else if iw > 0.0 && ih > 0.0 && !covers {
                                     // A corner rounded no wider than half
                                     // the band: the band moved in has a
                                     // square corner, whose outer edge
@@ -1004,6 +1035,12 @@ fn write_node(
                             let line =
                                 paint_attrs(doc, None, Some(band), None, child, defs, dashed, fade);
                             let _ = writeln!(out, "{pad}<g{common}>");
+                            if let Some(line) = &wide_line {
+                                let _ = writeln!(
+                                    out,
+                                    r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{line}/>"#
+                                );
+                            }
                             let _ = writeln!(
                                 out,
                                 r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{paint}/>"#
@@ -1012,7 +1049,8 @@ fn write_node(
                             // shorter radius, before there is nothing left
                             // to move it in to; dashed, only then.)
                             let covers = !dashed && offset > 0.0 && band.width >= rx.min(*ry);
-                            if ix > 0.0 && iy > 0.0 && !covers {
+                            if wide_line.is_some() {
+                            } else if ix > 0.0 && iy > 0.0 && !covers {
                                 let _ = writeln!(
                                     out,
                                     r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{ix}" ry="{iy}"{line}/>"#
@@ -1156,10 +1194,11 @@ fn write_node(
                         match (&tapered, stroke) {
                             (Some(outlines), Some(s)) => {
                                 let _ = writeln!(out, "{pad}<g{common}>");
-                                let _ = writeln!(
-                                    out,
-                                    r#"{pad}  <path d="{d}"{paint}{rule}{smooth_note}/>"#
-                                );
+                                let shape_itself =
+                                    format!(r#"{pad}  <path d="{d}"{paint}{rule}{smooth_note}/>"#);
+                                if under.is_none() {
+                                    let _ = writeln!(out, "{shape_itself}");
+                                }
                                 let mut fill = format!(r#" fill="{}""#, color_hex(doc, &s.color));
                                 let a = fade * s.color.alpha();
                                 if a < 1.0 {
@@ -1167,7 +1206,7 @@ fn write_node(
                                 }
                                 // A varying band to one side is the doubled
                                 // band's outline, cut by the path the same way.
-                                let cut = if inner.is_some() {
+                                let cut = if inner.is_some() && under.is_none() {
                                     side_cut(&d, offset, around, child, defs)
                                 } else {
                                     String::new()
@@ -1176,6 +1215,19 @@ fn write_node(
                                     out,
                                     r#"{pad}  <path d="{}"{fill}{cut}/>"#,
                                     outlines_d(outlines)
+                                );
+                                if under.is_some() {
+                                    let _ = writeln!(out, "{shape_itself}");
+                                }
+                                let _ = writeln!(out, "{pad}</g>");
+                            }
+                            (None, Some(_)) if wide_line.is_some() => {
+                                let line = wide_line.as_deref().unwrap_or_default();
+                                let _ = writeln!(out, "{pad}<g{common}>");
+                                let _ = writeln!(out, r#"{pad}  <path d="{d}"{line}/>"#);
+                                let _ = writeln!(
+                                    out,
+                                    r#"{pad}  <path d="{d}"{paint}{rule}{smooth_note}/>"#
                                 );
                                 let _ = writeln!(out, "{pad}</g>");
                             }
@@ -3872,6 +3924,92 @@ mod tests {
                 .contains(r#"stroke-dashoffset="2.5""#),
             "and where it starts in it, when that is somewhere else"
         );
+    }
+
+    /// An outline outside a solid shape of its own colour is one with it in
+    /// a reader: written up to one another, each blended its edge away, and
+    /// a pale line ran all the way round between them.
+    #[test]
+    fn an_outline_outside_leaves_no_seam() {
+        let handles = vec![[-12.0, 0.0, 12.0, 0.0]; 3];
+        let points = vec![[30.0, 0.0], [60.0, 52.0], [0.0, 52.0]];
+        for (shape, widths) in [
+            (VectorShape::Ellipse { rx: 25.3, ry: 25.3 }, vec![]),
+            (
+                VectorShape::Rect {
+                    width: 50.4,
+                    height: 40.6,
+                    radius: 9.0,
+                },
+                vec![],
+            ),
+            (
+                VectorShape::Path {
+                    points: points.clone(),
+                    closed: true,
+                    smooth: false,
+                    handles: handles.clone(),
+                    subpaths: vec![],
+                },
+                vec![],
+            ),
+            (
+                VectorShape::Path {
+                    points,
+                    closed: true,
+                    smooth: false,
+                    handles,
+                    subpaths: vec![],
+                },
+                vec![1.0, 0.5, 1.0],
+            ),
+        ] {
+            let mut doc = Document::new(120, 100, ColorMode::Rgb);
+            let id = filled(&mut doc, "solid", 20.0, 18.0);
+            doc.apply(Command::SetKind {
+                id,
+                kind: Box::new(chitrakar_doc::NodeKind::Vector {
+                    shape: shape.clone(),
+                    fill: Some(RED),
+                    stroke: Some(chitrakar_doc::Stroke {
+                        color: RED,
+                        width: 10.0,
+                        widths,
+                        dash: vec![],
+                        dash_offset: 0.0,
+                        cap: Default::default(),
+                        join: Default::default(),
+                        start_marker: Default::default(),
+                        end_marker: Default::default(),
+                        align: Some(chitrakar_doc::StrokeAlign::Outside),
+                    }),
+                    gradient: None,
+                }),
+            })
+            .unwrap();
+            doc.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(25.3, 22.7),
+            })
+            .unwrap();
+            let theirs = resvg_alpha(&doc);
+            let ours = chitrakar_render::render(&doc).unwrap();
+            let (mut on, mut seam) = (0, 0);
+            for (i, p) in ours.pixels.iter().enumerate() {
+                // Two pixels and more inside the outline's outer edge.
+                let deep = (-2i64..=2).all(|dy| {
+                    (-2i64..=2).all(|dx| {
+                        let at = i as i64 + dy * 120 + dx;
+                        ours.pixels.get(at as usize).is_some_and(|q| q.a >= 1.0)
+                    })
+                });
+                if p.a >= 1.0 && deep {
+                    on += 1;
+                    seam += usize::from(theirs[i] < 0.98);
+                }
+            }
+            assert!(on > 1500 && seam == 0, "{shape:?}: {seam} pale of {on}");
+        }
     }
 
     /// A dashed rounded rect's dashes land where a reader lands them,

@@ -386,10 +386,6 @@ export function ExportDialog({
         area === "comps" && keptComps.length > 0
         ? keptComps.map((): [number, number] => [outW, outH])
         : [[outW, outH]];
-  const [largestW, largestH] = slicesOut.reduce<[number, number]>(
-    ([a, b], [c, d]) => [Math.max(a, c), Math.max(b, d)],
-    [1, 1],
-  );
   const allPixels = slicesOut.reduce((n, [w, h]) => n + w * h, 0);
 
   /** Whether this combination can be exported at all, and why not. */
@@ -410,17 +406,24 @@ export function ExportDialog({
     // all from here, though Quick export wrote it.
     const most = set ? 3 : 1;
     const side = format === "webp" ? 16383 : 30000;
-    if (largestW * most > side || largestH * most > side || largestW * most * largestH * most > 100_000_000) {
-      return `That comes to ${(largestW * most).toLocaleString()} × ${(largestH * most).toLocaleString()}, which is past what can be held at once (${side.toLocaleString()} a side${
+    // Each file by its own size and scale: a banner's width beside a tall
+    // region's height was a picture nobody was making, and too large.
+    const files = slicesOut.map(([w, h], i) => ({
+      w: w * most,
+      h: h * most,
+      at: (area === "regions" ? scaleFor(ats[i] ?? null) : scale) * most,
+    }));
+    const past = files.find(({ w, h }) => w > side || h > side || w * h > 100_000_000);
+    if (past) {
+      return `That comes to ${past.w.toLocaleString()} × ${past.h.toLocaleString()}, which is past what can be held at once (${side.toLocaleString()} a side${
         format === "webp" ? " in a WebP" : ""
       }, ${(100).toLocaleString()} megapixels).`;
     }
-    const drawnAt =
-      Math.max(scale, ...(area === "regions" ? ats.map((i) => scaleFor(i)) : [])) * most;
-    if (!roomFor(largestW * most, largestH * most, drawnAt)) {
+    const tight = files.find(({ w, h, at }) => !roomFor(w, h, at));
+    if (tight) {
       // Advice the window can follow: a format drawn only at its own size
       // (TIFF) has no long edge or scale to lower, and was told to.
-      return `That comes to ${(largestW * most).toLocaleString()} × ${(largestH * most).toLocaleString()}, more than there is memory left to draw at once with this document open. ${
+      return `That comes to ${tight.w.toLocaleString()} × ${tight.h.toLocaleString()}, more than there is memory left to draw at once with this document open. ${
         spec.scales
           ? `Make it smaller (a long edge, or a lower scale)${set ? ", or export one size at a time" : ""}.`
           : spec.area

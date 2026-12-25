@@ -2045,8 +2045,11 @@ fn fs_brush(in: VsOut) -> @location(0) vec4f {
     // for inside the radius, and the pixel's antialiasing centred on its
     // ends rather than tucked inside them.
     let w = in.grad.w;
-    let c = clamp((r + 0.5 * w - seg_distance(in.local, a, b)) / (r * in.grad.z + w), 0.0, 1.0);
-    return vec4f(c, c, c, c);
+    let in_by = r + 0.5 * w - seg_distance(in.local, a, b);
+    let c = clamp(in_by / (r * in.grad.z + w), 0.0, 1.0);
+    // And as a heal reads its rim, however hard the brush (`HEAL_RIM`).
+    let rim = clamp(in_by / (r * max(in.grad.z, min(0.25, 6.0 / r)) + w), 0.0, 1.0);
+    return vec4f(rim, c, c, c);
 }
 
 // A brush stroke coming down on the layer: the coverage its segments
@@ -2196,8 +2199,10 @@ struct Sums {
 
 // How much a pixel covered by `c` counts for in the colour a heal takes:
 // all but all of it from the stroke's rim (`heal_share` in core/render).
+// `c` is the stroke's coverage with a rim a quarter of its radius wide at
+// least, or six pixels, which `fs_brush` leaves in the first channel.
 fn heal_share(c: f32) -> f32 {
-    return c * ((1.0 - c) * (1.0 - c) + 1.0 / 16384.0);
+    return c * ((1.0 - c) * (1.0 - c) + 1.0 / 1024.0);
 }
 
 // Each pixel's share, drawn onto a pair of textures the size of the
@@ -2215,7 +2220,7 @@ fn fs_heal_terms(in: ImageOut) -> Sums {
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
     let at = vec2i(floor(in.pos.xy)) + vec2i(in.params.xy);
-    let c = heal_share(textureLoad(image, at, 0).a * mask_cover(vec2f(at) + 0.5, in.grad));
+    let c = heal_share(textureLoad(image, at, 0).r) * mask_cover(vec2f(at) + 0.5, in.grad);
     if c <= 0.0 {
         return out;
     }
@@ -2241,7 +2246,7 @@ fn fs_heal_terms_aside(in: ImageOut) -> Sums {
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
     let at = vec2i(floor(in.pos.xy)) + vec2i(in.params.xy);
-    let c = heal_share(textureLoad(image, at, 0).a * mask_cover(vec2f(at) + 0.5, in.grad));
+    let c = heal_share(textureLoad(image, at, 0).r) * mask_cover(vec2f(at) + 0.5, in.grad);
     if c <= 0.0 {
         return out;
     }
