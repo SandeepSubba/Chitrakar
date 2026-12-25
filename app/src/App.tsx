@@ -2454,8 +2454,25 @@ function kindHead(kind: NodeKind | null | undefined): string | null {
 /** Wait for the page to be drawn: what the engine does next holds the
  * page's thread, so a line saying it is about to happen has to be on
  * screen first. */
+// (Not waited for in a tab behind another, or one put there meanwhile, which
+// is not drawn: six photographs chosen and the tab left were not read until
+// it was come back to.)
 const nextPaint = () =>
-  new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+  new Promise<void>((done) => {
+    const go = () => {
+      document.removeEventListener("visibilitychange", gone);
+      setTimeout(done, 0);
+    };
+    const gone = () => {
+      if (document.hidden) go();
+    };
+    if (document.hidden) {
+      go();
+      return;
+    }
+    document.addEventListener("visibilitychange", gone);
+    requestAnimationFrame(go);
+  });
 
 /** A slider's name with its value at the far end of the line, said with
  * no more places than it has: 48 rather than 48.00, 0.5 rather than
@@ -5523,6 +5540,8 @@ export function App() {
    * them before anything in the history, however undo is asked for —
    * the chord, the bar's button, Edit › Undo or two fingers tapped. */
   const penMidPath = tool === "Pen" && penPoints.length > 0;
+  /** Puts back the guide being dragged, while one is. */
+  const letGuideGo = useRef<(() => void) | null>(null);
   /** The anchors undo took back from the path being drawn, each with how
    * many were left, so redo puts them back while nothing has been added
    * since. */
@@ -5540,6 +5559,12 @@ export function App() {
     // a frame drawn badly on it.
     if (cropFrame) {
       setCropFrame(null);
+      return;
+    }
+    // And a guide in hand: it went on being held, and the step before it was
+    // undone, past redoing once the guide was dropped.
+    if (letGuideGo.current) {
+      letGuideGo.current();
       return;
     }
     // Past the path, into the document: the anchors taken back before
@@ -8880,8 +8905,11 @@ export function App() {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onLost);
       window.removeEventListener("keydown", onKey, true);
+      letGuideGo.current = null;
       setGuideDrag(null);
     };
+    letGuideGo.current?.();
+    letGuideGo.current = onCancel;
     // Escape takes the guide back, as it takes back a layer's drag: it
     // was placed, or moved, on release all the same.
     const onKey = (ev: KeyboardEvent) => {
@@ -8897,6 +8925,7 @@ export function App() {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onLost);
       window.removeEventListener("keydown", onKey, true);
+      letGuideGo.current = null;
       setGuideDrag(null);
       // A press on a guide that did not move is not a move: it was a
       // click meant for what is under it — within a fingertip's wobble
@@ -14845,9 +14874,10 @@ export function App() {
       e: t0.e + minX * t0.a + minY * t0.c,
       f: t0.f + minX * t0.b + minY * t0.d,
     };
-    // The comps that keep this layer follow its new origin: left as they
-    // were, showing one after the drag put the path back by its move.
-    const comps = session.comps_following_path(selected, JSON.stringify(placed));
+    // Its live copies, and the comps that keep it, follow its new origin:
+    // left as they were, the drag slid the rest of each copy the other way,
+    // and showing a comp after it put the path back by its move.
+    const following = session.following_path(selected, JSON.stringify(placed));
     preview({
       Batch: [
         {
@@ -14864,7 +14894,7 @@ export function App() {
           },
         },
         { SetTransform: { id: selected, transform: placed } },
-        ...(comps ? [JSON.parse(comps) as Command] : []),
+        ...(following ? [JSON.parse(following) as Command] : []),
       ],
     });
   };
@@ -17848,8 +17878,8 @@ export function App() {
     setImporting(`Developing ${d.name}${of(rawDone.current + 1)}…`);
     await nextPaint();
     try {
-      const was: [number, number] = [session.width, session.height];
       const goneOn = historyFrom(session);
+      const began = session.history_mark();
       const got = await developedElsewhere(rawPacked.current, d.name, json);
       // Not in the middle of a stroke, a drag or a sentence, as a picture
       // waits: a slider held as the raw landed went on with the photograph,
@@ -17882,6 +17912,13 @@ export function App() {
       // undone steps beyond redoing, and a development again whose layer
       // had been undone away was said in the engine's own words.
       if (!goneOn()) throw new Error(movedMeanwhile);
+      // One being opened makes the page: with something on it by now, it was
+      // laid on that one instead, shrunk to fit it, without a word.
+      if (d.layer === null && rawUndoOpen.current && session.history_mark() !== began)
+        throw new Error("the new page was drawn on while it was developed, so it could not be opened on it; open it again");
+      // (Taken now: a page turned meanwhile was read as one just opened, and
+      // the photograph stayed out of the frame it lies over.)
+      const was: [number, number] = [session.width, session.height];
       if (d.layer !== null && !(JSON.parse(session.layers_json()) as LayerInfo[]).some((l) => l.id === d.layer))
         throw new Error("its layer was deleted while it was developed");
       if (d.layer === null) {
@@ -17920,7 +17957,6 @@ export function App() {
       setImporting(`Developing ${next.name}${of(rawDone.current + 1)}…`);
       await nextPaint();
       try {
-        const was: [number, number] = [session.width, session.height];
         const packed = await readRaw(next.bytes);
         await giveLensProfiles(session);
         const info = JSON.parse(session.raw_open(packed, next.bytes, next.name)) as RawInfo;
@@ -17942,6 +17978,7 @@ export function App() {
           break;
         }
         if (!goneOn()) throw new Error(movedMeanwhile);
+        const was: [number, number] = [session.width, session.height];
         placed(
           got
             ? session.place_raw_pixels(got.rgba, got.width, got.height, own)
@@ -18857,6 +18894,7 @@ export function App() {
   // it was.
   useEffect(() => {
     let orphaned = false;
+    let held: { on: Element; by: number } | null = null;
     const end = () => {
       const s = liveSession.current;
       if (!orphaned || !s) return;
@@ -18868,17 +18906,42 @@ export function App() {
     };
     const lost = (e: PointerEvent) => {
       const t = e.target;
+      // The browser lets go of the pointer at any button's coming up: the
+      // wheel pressed by accident in the middle of a resize ended it there,
+      // with no step. With the button that began it still down, what it does
+      // is passed on to what it held. (Taken hold of again, it is let go of
+      // again at the next move.)
+      if (e.pointerType === "mouse" && t instanceof Element && t.isConnected && pointersDown.current.has(e.pointerId)) {
+        held = { on: t, by: e.pointerId };
+        return;
+      }
       if (t instanceof Node && t !== document && t.isConnected) return;
       if (!liveSession.current?.previewing()) return;
       orphaned = true;
       end();
+    };
+    const pass = (e: PointerEvent) => {
+      if (!held || !e.isTrusted || e.pointerId !== held.by) return;
+      const { on } = held;
+      if (e.type !== "pointermove") held = null;
+      if (!on.isConnected) {
+        held = null;
+        orphaned = true;
+        return;
+      }
+      if (e.target instanceof Node && on.contains(e.target)) return;
+      e.stopImmediatePropagation();
+      on.dispatchEvent(new PointerEvent(e.type, e));
     };
     // After the page's own handlers have heard the button come up.
     const up = () => setTimeout(end, 0);
     document.addEventListener("lostpointercapture", lost, true);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", up);
+    const passed = ["pointermove", "pointerup", "pointercancel"] as const;
+    for (const kind of passed) window.addEventListener(kind, pass, true);
     return () => {
+      for (const kind of passed) window.removeEventListener(kind, pass, true);
       document.removeEventListener("lostpointercapture", lost, true);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);

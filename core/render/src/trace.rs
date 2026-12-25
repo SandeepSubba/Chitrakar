@@ -299,8 +299,11 @@ fn despeckle(label: &mut [Option<usize>], w: usize, h: usize) {
 /// round the shape and as teeth along its edge. One is told by having next
 /// to no pixel with its own on all four sides, being between the two in
 /// colour, and lying between them on the picture. A fine line of a colour
-/// is kept: it has one other on both its sides, or, a border two pixels
-/// wide, is all of one even colour, as no blended edge is.
+/// is kept: it has one other on both its sides, or, a border, is all of one
+/// even colour, as no slanted edge's blend is — and is two pixels wide, or not
+/// quite between the two: a straight edge that falls between two pixels is a
+/// line of one colour as well, exactly so far from the one to the other, and
+/// kept for a border it rounded a rectangle into a blob.
 fn settle_blends(
     label: &mut [Option<usize>],
     shown: &[Option<[f32; 3]>],
@@ -328,6 +331,8 @@ fn settle_blends(
         }
     }
     let solid: Vec<bool> = (0..n).map(|k| within[k] * 10 > all[k]).collect();
+    // How far each is off the straight way between the two it is between.
+    let mut astray = vec![f32::MAX; n];
     // Which two solid colours each other one is between, where it is.
     let between: Vec<Vec<(usize, usize)>> = (0..n)
         .map(|k| {
@@ -347,6 +352,7 @@ fn settle_blends(
                         .sqrt();
                     if (0.05..0.95).contains(&t) && off < 24.0 {
                         pairs.push((a, b));
+                        astray[k] = astray[k].min(off);
                     }
                 }
             }
@@ -377,7 +383,7 @@ fn settle_blends(
         }
     }
     // Of each colour, the pixels that are it exactly and go on so.
-    let mut even = vec![0usize; n];
+    let (mut even, mut wide) = (vec![0usize; n], vec![0usize; n]);
     for (i, k) in before.iter().enumerate() {
         let (Some(k), Some(c)) = (k.filter(|k| !going[*k].is_empty()), shown[i]) else {
             continue;
@@ -393,9 +399,15 @@ fn settle_blends(
             })
             .count();
         even[k] += usize::from(off(c, palette[k]) && alike >= 2);
+        // In a square of four of its own.
+        wide[k] += usize::from([(1, 1), (1, -1), (-1, 1), (-1, -1)].iter().any(|(dx, dy)| {
+            [(*dx, 0), (0, *dy), (*dx, *dy)]
+                .iter()
+                .all(|(a, b)| at(&before, x + a, y + b) == Some(k))
+        }));
     }
     for (k, pixels) in going.iter().enumerate() {
-        if even[k] * 10 >= all[k] * 6 {
+        if even[k] * 10 >= all[k] * 6 && (wide[k] * 10 >= all[k] * 6 || astray[k] > 3.0) {
             continue;
         }
         // Most of them, or it is a colour that is elsewhere as well.
@@ -739,6 +751,31 @@ mod tests {
                 "the border of {wide}: {:?}",
                 traced.iter().map(|t| t.color).collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// A rectangle whose edges fall between two pixels is a rectangle.
+    #[test]
+    fn a_soft_edged_rectangle_has_four_corners() {
+        for (w, h) in [
+            (50.25f32, 40.0f32),
+            (50.5, 40.0),
+            (50.3, 40.7),
+            (20.4, 12.4),
+        ] {
+            let px = flat(128, |x, y| {
+                let on = |p: f32, a: f32, b: f32| {
+                    let p = p.floor();
+                    ((p + 1.0).min(b) - p.max(a)).clamp(0.0, 1.0)
+                };
+                let c = on(x, 40.0, 40.0 + w) * on(y, 30.0, 30.0 + h);
+                [126.0f32, 50.0, 153.0].map(|v| (255.0 + (v - 255.0) * c).round() as u8)
+            });
+            let traced = trace_picture(&px, 128, 128, 6, 1.0);
+            assert_eq!(traced.len(), 2, "{w} by {h}: the ground and it");
+            let s = &traced[1].shapes[0];
+            assert_eq!(s.anchors.len(), 4, "{w} by {h}: {:?}", s.anchors);
+            assert!(s.handles.iter().flatten().all(|v| v.abs() < 1e-3));
         }
     }
 

@@ -5,7 +5,8 @@
 //! The renderer covers, for each segment between two points, every point
 //! whose distance to the segment is within the radius there — the radius
 //! running straight from one end's to the other's along the segment, and
-//! held at an end's past it. That is a band whose sides run straight from
+//! held at an end's past it — and a whole dab at either end of the stroke
+//! that is wider than the point next to it (`stroke_caps`). That is a band whose sides run straight from
 //! one end's radius to the other's, with a half disc on each end, and
 //! nothing else: a closed shape that a path says exactly. A stroke is the
 //! union of its segments' shapes, which is one path of them all, wound
@@ -86,6 +87,13 @@ pub(crate) fn outlines(stroke: &PaintStroke) -> Vec<Outline> {
             start: at(a, ra, nrm),
             pieces,
         });
+    }
+    // The wide end of a stroke pressed down hard is round all the way, as on
+    // the page: by its segment alone it was cut straight across.
+    for (c, r) in chitrakar_render::stroke_caps(stroke) {
+        if r > 0.0 {
+            out.push(disc(c, r));
+        }
     }
     out
 }

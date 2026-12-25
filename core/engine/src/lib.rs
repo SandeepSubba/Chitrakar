@@ -2984,7 +2984,12 @@ impl Session {
                                 id: *id,
                                 visible: kept.visible,
                                 opacity,
-                                transform: kept.transform.compose(back.compose(*placed)),
+                                // (Exactly where it is, kept where it was.)
+                                transform: if kept.transform == now {
+                                    *placed
+                                } else {
+                                    kept.transform.compose(back.compose(*placed))
+                                },
                                 home: kept.home,
                                 rank: kept.rank,
                                 mask: kept.mask,
@@ -3026,12 +3031,59 @@ impl Session {
         changed.then_some(Command::SetComps { comps })
     }
 
-    /// The comps as they follow a path layer the app gives a new origin
-    /// while one of its anchors is dragged (`transform`, its place with
-    /// the anchors moved to their corner): a command to lay on with the
-    /// drag's own, or nothing where no comp keeps the layer.
-    pub fn comps_following_path(&self, id: NodeId, transform: Transform) -> Option<Command> {
-        self.comps_following(&[(id, vec![(id, transform)])])
+    /// What follows paths given new origins (`comps_following` says how they
+    /// are told): the comps that keep them, and their live copies, which draw
+    /// an original's anchors where the copy itself is placed, so the shift
+    /// folded into the original's place is folded into theirs. Left as they
+    /// were, an anchor dragged to the left on the original slid the rest of
+    /// each copy to the right.
+    fn followers(&self, moves: &[(NodeId, Vec<(NodeId, Transform)>)]) -> Vec<Command> {
+        let mut all = moves.to_vec();
+        let mut cmds = Vec::new();
+        // (A copy of a copy after the copy it is of.)
+        let mut at = 0;
+        while at < all.len() && self.has_copies {
+            let (from, to) = all[at].clone();
+            at += 1;
+            let new = to.iter().find(|(id, _)| *id == from).map(|(_, t)| *t);
+            let shift = self
+                .doc
+                .node(from)
+                .ok()
+                .and_then(|n| chitrakar_render::invert(n.transform))
+                .zip(new)
+                .map(|(back, new)| back.compose(new));
+            let Some(shift) = shift.filter(|s| *s != Transform::default()) else {
+                continue;
+            };
+            let copies: Vec<(NodeId, Transform)> = self
+                .doc
+                .nodes()
+                .filter(|(id, n)| {
+                    matches!(&n.kind, NodeKind::Instance { of, .. } if *of == from)
+                        && all.iter().all(|(known, _)| known != *id)
+                })
+                .map(|(id, n)| (*id, n.transform.compose(shift)))
+                .collect();
+            for (id, transform) in copies {
+                cmds.push(Command::SetTransform { id, transform });
+                all.push((id, vec![(id, transform)]));
+            }
+        }
+        cmds.extend(self.comps_following(&all));
+        cmds
+    }
+
+    /// What follows a path layer the app gives a new origin while one of its
+    /// anchors is dragged (`transform`, its place with the anchors moved to
+    /// their corner), its live copies and the comps that keep it: a command
+    /// to lay on with the drag's own, or nothing where nothing does.
+    pub fn following_path(&self, id: NodeId, transform: Transform) -> Option<Command> {
+        let mut cmds = self.followers(&[(id, vec![(id, transform)])]);
+        match cmds.len() {
+            0 | 1 => cmds.pop(),
+            _ => Some(Command::Batch(cmds)),
+        }
     }
 
     /// Each layer a list of commands places anew, as [`Self::comps_following`]
@@ -8915,7 +8967,7 @@ impl Session {
             },
             Command::SetTransform { id, transform },
         ];
-        cmds.extend(self.comps_following(&[(id, vec![(id, transform)])]));
+        cmds.extend(self.followers(&[(id, vec![(id, transform)])]));
         self.apply_labeled(Command::Batch(cmds), Some(label.to_string()))
     }
 
@@ -9194,7 +9246,7 @@ impl Session {
             .filter(|c| matches!(c, Command::SetKind { .. }))
             .count();
         if count > 0 {
-            cmds.extend(self.comps_following(&Self::placed_anew(&cmds)));
+            cmds.extend(self.followers(&Self::placed_anew(&cmds)));
             self.apply_labeled(Command::Batch(cmds), Some("Round the corners".into()))?;
         }
         Ok(count)
@@ -9289,7 +9341,7 @@ impl Session {
                 },
                 Command::SetTransform { id, transform },
             ];
-            cmds.extend(self.comps_following(&[(id, vec![(id, transform)])]));
+            cmds.extend(self.followers(&[(id, vec![(id, transform)])]));
             return Ok((cmds, vec![id], "Open the path"));
         }
         if index == 0 || index + 1 >= n {
@@ -9362,9 +9414,7 @@ impl Session {
             node: Box::new(second),
         });
         // Both pieces where a comp had the path: the second was in none.
-        cmds.extend(
-            self.comps_following(&[(id, vec![(id, transform), (new_id, second_transform)])]),
-        );
+        cmds.extend(self.followers(&[(id, vec![(id, transform), (new_id, second_transform)])]));
         Ok((cmds, vec![id, new_id], "Cut the path"))
     }
 
@@ -9568,7 +9618,7 @@ impl Session {
             },
             Command::SetTransform { id: a, transform },
         ];
-        cmds.extend(self.comps_following(&[(a, vec![(a, transform)])]));
+        cmds.extend(self.followers(&[(a, vec![(a, transform)])]));
         cmds.push(Command::RemoveNode { id: b });
         if let Some(parent) = self.doc.parent_of(a) {
             // Clipped to what the second path became — or, the first
@@ -16205,8 +16255,15 @@ impl Session {
             // was in it; and one of those clipped to nothing in there is held
             // to what the group was: kept as clipped to nothing, showing the
             // comp let it spill over the page.
+            // (The top one that can hold it, where there are more.)
             if kept.clipped_to == Some(id) {
-                kept.clipped_to = children.first().copied();
+                let holds = |c: &&NodeId| {
+                    self.doc.node(**c).is_ok_and(|n| {
+                        !n.clipped
+                            && !matches!(n.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
+                    })
+                };
+                kept.clipped_to = children.iter().rev().find(holds).copied();
             }
             if own && kept.free {
                 if let Some(group) = comp.layers.iter().find(|g| g.id == id) {
@@ -25938,7 +25995,7 @@ mod tests {
             f: t.f + 10.0,
             ..t
         };
-        let follow = s.comps_following_path(id, placed).expect("a comp keeps it");
+        let follow = s.following_path(id, placed).expect("a comp keeps it");
         s.apply(Command::Batch(vec![
             Command::SetTransform {
                 id,
@@ -25948,6 +26005,71 @@ mod tests {
         ]))
         .unwrap();
         assert!(s.comp_showing("Poster"), "and after the app's drag");
+    }
+
+    /// An original's anchors moved to a new origin leave its live copies, and
+    /// a copy of one of those, drawing what they drew.
+    #[test]
+    fn a_path_s_new_origin_moves_no_copy_of_it() {
+        let mut s = Session::new(400, 200, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut star = Node::vector(
+            "star",
+            VectorShape::Polygon {
+                rx: 40.0,
+                ry: 40.0,
+                points: 3,
+                inner: 1.0,
+                corner: 0.0,
+            },
+        );
+        if let NodeKind::Vector { fill, .. } = &mut star.kind {
+            *fill = Some(chitrakar_color::AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            });
+        }
+        star.transform = Transform::translation(20.0, 60.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(star),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let mut of = id;
+        for (k, scale) in [(1, 1.0f32), (2, 0.8)] {
+            let mut copy = Node::instance("copy", of);
+            copy.transform = Transform {
+                a: scale,
+                d: scale,
+                ..Transform::translation(20.0 + 120.0 * k as f32, 60.0)
+            };
+            s.apply(Command::AddNode {
+                parent: root,
+                index: k,
+                node: Box::new(copy),
+            })
+            .unwrap();
+            of = s.document().children_of(root).unwrap()[k];
+        }
+        s.keep_comp("A").unwrap();
+        let was = chitrakar_render::render(s.document()).unwrap();
+        assert!(was.pixels.iter().any(|p| p.a > 0.9));
+        let steps = s.undo.len();
+        assert!(s.as_path(id).unwrap());
+        assert_eq!(s.undo.len(), steps + 1);
+        let now = chitrakar_render::render(s.document()).unwrap();
+        let off = was
+            .pixels
+            .iter()
+            .zip(&now.pixels)
+            .map(|(a, b)| (a.a - b.a).abs())
+            .fold(0.0, f32::max);
+        assert!(off < 0.02, "{off}");
+        assert!(s.comp_showing("A"), "and the comp is as it was");
     }
 
     /// A press exactly on a curve, between the points it is sampled at,

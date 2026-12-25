@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fiftieth: an original's anchors moved without its live copies
+     sliding, rectangles traced as rectangles, brush strokes whole at their wide
+     ends in SVG and PDF, and files read though the tab is out of sight.
      The hundred-and-forty-ninth: a raw that waits for the hand to be free before it
      lands, filters over a long heal that no longer hold a pan for seconds, and
      comps that follow a clip into a group and out of one.
@@ -13701,6 +13704,40 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fiftieth audit (December 2026).** Its check of
+  round 149: a raw opened as a document whose new page was drawn on while it
+  developed says so, where it was shrunk onto that page (`finishDevelopNow`);
+  one placed while the page was turned goes into the frame it lies over; of a
+  word's two lines each ends with the word or runs on by itself
+  (`decoration_bands`); a clip onto a group let go of is kept as one onto its top
+  layer that can hold it; and a stylesheet's numbers are read as a browser reads
+  them. Limits: `cover_fades` walks every part of a base group for each layer
+  clipped to it, a twentieth of a second a step with hundreds of both; the
+  filters worked out on a reduced copy (Median, Surface blur and Oil paint past
+  sixty-four pixels) differ a little more after a pan over a long heal.
+  Its editing pass, paths and shapes: a path's live copies follow it to a new
+  origin (`followers`), as the comps do, where an anchor dragged on the original
+  slid the rest of each copy the other way and a press of the Node tool on a
+  star moved its copies; and a straight edge that falls between two pixels is a
+  blend and no border (`settle_blends`), where Picture to shapes had made a blob
+  of a rectangle since round 146. Limits: a picture wider than a thousand pixels
+  is traced from a smaller copy, whose rectangles have corners cut by a pixel of
+  that; one with all four sides half between pixels keeps a line of its own.
+  Its files pass, export and colour: a brush stroke pressed down where it begins
+  or ends is round there in SVG and PDF (`stroke_caps`, in `strokes.rs`), where
+  it was cut straight across; and a copy inside something copied has ids of its
+  own in an SVG. Limits: a style changed inside a joined "ffi" of the bundled
+  face colours or leaves out a letter in an SVG; an outline on a see-through
+  layer has a stepped edge in one; a font that forbids embedding is embedded and
+  nothing is said.
+  Its interface pass, every row and window: files are read and developed in a tab
+  behind another (`nextPaint` waits for no frame there); the wheel pressed in the
+  middle of a handle's drag does not end it (`pass`: what the pointer does is
+  handed to the handle it held); and undo with a guide in hand puts the guide back
+  and nothing else (`letGuideGo`). Limits: Copy as image on a page served without
+  https fails in the browser's own words; a first visit with its storage refused
+  keeps no draft and does not say so; Auto levels on a picture already at full
+  range does nothing and says nothing.
   **A hundred-and-forty-ninth audit (December 2026).** Its check of
   round 148: a clone lifts nothing from past the page for a PSD's shadow or
   outline either, of a faded or blended group (`psd_effect` says where the page

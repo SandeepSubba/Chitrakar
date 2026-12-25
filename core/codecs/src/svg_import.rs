@@ -957,7 +957,15 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
                 })
     };
     let mut sheets: Vec<String> = Vec::new();
+    let svg = |n: &usvg::roxmltree::Node<'_, '_>| {
+        n.tag_name()
+            .namespace()
+            .is_none_or(|ns| ns == "http://www.w3.org/2000/svg")
+    };
     for n in doc.descendants().filter(|n| n.has_tag_name("style")) {
+        if !svg(&n) {
+            continue;
+        }
         if elsewhere(&n) {
             edits.push((n.range(), String::new()));
         } else {
@@ -987,14 +995,36 @@ fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
         if v.starts_with('-') && !matches!(name, "x" | "y" | "cx" | "cy") {
             return None;
         }
-        let number =
-            v.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'));
-        (v[..v.len() - number.len()].parse::<f32>().is_ok()
-            && [
-                "", "px", "%", "em", "rem", "ex", "mm", "cm", "in", "pt", "pc",
-            ]
-            .contains(&number))
-        .then(|| v.to_string())
+        // A number as a stylesheet writes one: no point at its end, and with
+        // or without a power of ten (`1em` has none).
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let sign = |s: &str| usize::from(s.starts_with(['-', '+']));
+        let mut end = sign(v);
+        let whole = digits(&v[end..]);
+        end += whole;
+        if v[end..].starts_with('.') {
+            let part = digits(&v[end + 1..]);
+            if part == 0 {
+                return None;
+            }
+            end += 1 + part;
+        } else if whole == 0 {
+            return None;
+        }
+        if v[end..].starts_with(['e', 'E']) {
+            let at = end + 1 + sign(&v[end + 1..]);
+            let power = digits(&v[at..]);
+            if power > 0 {
+                end = at + power;
+            }
+        }
+        let number = v[..end].parse::<f32>().ok().filter(|n| n.is_finite())?;
+        let unit = v[end..].to_ascii_lowercase();
+        [
+            "", "px", "%", "em", "rem", "ex", "mm", "cm", "in", "pt", "pc",
+        ]
+        .contains(&unit.as_str())
+        .then(|| format!("{number}{unit}"))
     };
     for node in doc.descendants().filter(|n| n.is_element()) {
         let takes = said(node.tag_name().name());
@@ -7095,6 +7125,9 @@ mod tests {
             (" media='not screen'", ".a{width:90px}", 50.0),
             (" media='not print'", ".a{width:90px}", 90.0),
             ("", ".a{width:1.2.3px}", 50.0),
+            ("", ".a{width:90.px}", 50.0),
+            ("", ".a{width:9e1PX}", 90.0),
+            ("", ".a{width:+90.0px}", 90.0),
             ("", ".a{width:-1px}", 50.0),
         ] {
             let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:q='http://q' width='200' height='150'><style{attributes}>{sheet}</style><rect q:width='3' class='a' x='10' y='10' width='50' height='40'/></svg>");

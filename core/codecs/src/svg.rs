@@ -3060,7 +3060,7 @@ thread_local! {
 #[derive(Default)]
 struct LayerIds {
     taken: std::collections::HashSet<String>,
-    given: std::collections::HashMap<(Option<NodeId>, NodeId), String>,
+    given: std::collections::HashMap<(Vec<NodeId>, NodeId), String>,
     /// For each base, the number to try next: tried from 2 each time, ten
     /// thousand layers called "Path" took seconds to name.
     next: std::collections::HashMap<String, usize>,
@@ -3110,7 +3110,9 @@ fn layer_id(layer: NodeId, name: &str) -> String {
     } else {
         name.to_string()
     };
-    let key = (WITHIN.with(|w| w.borrow().last().copied()), layer);
+    // By every copy it is drawn in, not the innermost alone, which a copy of
+    // what holds that copy draws again.
+    let key = (WITHIN.with(|w| w.borrow().clone()), layer);
     let id = LAYER_IDS.with(|ids| {
         let mut ids = ids.borrow_mut();
         if let Some(id) = ids.given.get(&key) {
@@ -4449,6 +4451,66 @@ mod tests {
             svg.contains("matrix(1 0 0 1 -10 -10)"),
             "with the original's own placement undone: {svg}"
         );
+    }
+
+    /// A brush stroke pressed down where it lands has its whole round end in
+    /// the file, and a copy inside a copied group is given ids of its own.
+    #[test]
+    fn a_wide_end_is_round_and_a_copy_of_a_copy_has_its_own_ids() {
+        let mut doc = Document::new(200, 100, ColorMode::Rgb);
+        let root = doc.root();
+        let mut node = Node::paint("paint");
+        node.kind = NodeKind::Paint {
+            strokes: vec![chitrakar_doc::PaintStroke {
+                points: vec![[60.0, 50.0], [80.0, 50.0], [150.0, 50.0]],
+                radii: vec![36.0, 6.0, 4.0],
+                color: RED,
+                softness: 0.0,
+                erase: false,
+                source: [0.0, 0.0],
+                heal: false,
+                clip: None,
+            }],
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let ours = chitrakar_render::render(&doc).unwrap();
+        let theirs = resvg_pixels(&doc);
+        for (x, y) in [(72, 74), (72, 26), (80, 70), (60, 20), (84, 66)] {
+            let red = ours.get(x, y).to_srgb8()[0];
+            let there = theirs[((y * 200 + x) * 4) as usize];
+            assert!(red.abs_diff(there) < 30, "({x}, {y}): {red} and {there}");
+        }
+
+        let mut doc = Document::new(400, 200, ColorMode::Rgb);
+        let root = doc.root();
+        let icon = filled(&mut doc, "Icon", 20.0, 20.0);
+        let mut add = |parent, index, node: Node| {
+            doc.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            doc.children_of(parent).unwrap()[index]
+        };
+        let card = add(root, 1, Node::group("Card"));
+        add(card, 0, Node::instance("Icon in it", icon));
+        add(root, 2, Node::instance("Card again", card));
+        let svg = export_svg(&doc).unwrap();
+        let mut ids: Vec<&str> = svg
+            .split(" id=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap())
+            .collect();
+        let all = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), all, "{svg}");
     }
 
     /// A turned clone layer lifts in an SVG what it lifts on the page.

@@ -2980,8 +2980,23 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
         // A line with no runs on it is one stretch, the whole of it: the
         // width the layout already measured, rather than one summed back
         // up out of advances.
-        for (x0, x1, run) in stretches(spec, &glyphs, left, width, scale) {
+        let across = stretches(spec, &glyphs, left, width);
+        for (k, &(x0, x1, run)) in across.iter().enumerate() {
             let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
+            // As far as the next begins, where that has the same line and only
+            // the letters' own spacing lies between: a line under spaced
+            // letters broke at each end of a word in another colour. (A
+            // word's own line ends with the word, each of the two by itself.)
+            let to = |on: fn(&TextSpec) -> bool| match across.get(k + 1) {
+                Some(&(next, _, after))
+                    if next > x1
+                        && next - x1 <= tracking(&styling, scale) + 0.01 * scale
+                        && on(&spec.styling_under(after.map(|i| &spec.runs[i]))) =>
+                {
+                    next
+                }
+                _ => x1,
+            };
             let em = em_of(&styling);
             let thickness = (em * 0.05).max(scale);
             // Under and through the letters where they are: a raised run's
@@ -2990,10 +3005,12 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
             let baseline = baseline - raised(spec, run, &styling, scale);
             if styling.underline {
                 let y0 = baseline + em * 0.1;
+                let x1 = to(|s| s.underline);
                 bands.push(([x0, y0, x1, y0 + thickness], run));
             }
             if styling.strike {
                 let y0 = baseline - em * 0.3;
+                let x1 = to(|s| s.strike);
                 bands.push(([x0, y0, x1, y0 + thickness], run));
             }
         }
@@ -3009,7 +3026,6 @@ fn stretches(
     glyphs: &[Shaped],
     left: f32,
     width: f32,
-    scale: f32,
 ) -> Vec<(f32, f32, Option<usize>)> {
     if spec.runs.is_empty() {
         return vec![(left, left + width, None)];
@@ -3019,22 +3035,7 @@ fn stretches(
         let (x0, x1) = (left + g.x, left + g.x + g.advance);
         match out.last_mut() {
             Some(last) if last.2 == g.run => last.1 = last.1.max(x1),
-            last => {
-                // As far as the next begins where only the letters' own
-                // spacing lies between: a line under spaced letters broke
-                // at each end of a word in another colour.
-                if let Some(last) = last {
-                    let under = spec.styling_under(last.2.map(|i| &spec.runs[i]));
-                    let next = spec.styling_under(g.run.map(|i| &spec.runs[i]));
-                    let on = under.underline && next.underline || under.strike && next.strike;
-                    let gap = x0 - last.1;
-                    // (One word's own line ends with the word.)
-                    if on && gap > 0.0 && gap <= tracking(&under, scale) + 0.01 * scale {
-                        last.1 = x0;
-                    }
-                }
-                out.push((x0, x1, g.run));
-            }
+            _ => out.push((x0, x1, g.run)),
         }
     }
     out
@@ -5603,6 +5604,21 @@ mod tests {
             assert_eq!(bands.len(), 1);
             bands[0].0
         };
+        // A word with both lines among words with one: that one runs on, and
+        // the other ends with the word.
+        {
+            let mut s = spec("GRAND SALES TODAY", 60.0);
+            s.letter_spacing = 0.2;
+            s.underline = true;
+            let mut run = chitrakar_doc::StyleRun::over(6, 11);
+            run.strike = Some(true);
+            s.runs = vec![run];
+            let bands = decoration_bands(&s, &layout(&s, 1.0), 1.0);
+            assert_eq!(bands.len(), 4);
+            let (under, strike) = (bands[1].0, bands[2].0);
+            assert!((under[2] - bands[3].0[0]).abs() < 0.05);
+            assert!((strike[2] - alone[2]).abs() < 0.05, "{strike:?} {alone:?}");
+        }
         for (bold, strike) in [(None, false), (Some(true), false), (None, true)] {
             let mut s = spec("GRAND SALES TODAY", 60.0);
             s.letter_spacing = 0.2;

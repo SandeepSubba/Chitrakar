@@ -1642,15 +1642,15 @@ impl WasmSession {
             .unwrap_or_default()
     }
 
-    /// The comps as they follow a path layer given a new origin by an
-    /// anchor's drag: a command's JSON to lay on with the drag's own, or
-    /// an empty string where no comp keeps the layer.
-    pub fn comps_following_path(&self, id: f64, transform_json: &str) -> Result<String, JsError> {
+    /// What follows a path layer given a new origin by an anchor's drag, its
+    /// live copies and the comps that keep it: a command's JSON to lay on
+    /// with the drag's own, or an empty string where nothing does.
+    pub fn following_path(&self, id: f64, transform_json: &str) -> Result<String, JsError> {
         let transform: chitrakar_doc::Transform = serde_json::from_str(transform_json)
             .map_err(|e| JsError::new(&format!("transform: {e}")))?;
         Ok(self
             .inner
-            .comps_following_path(NodeId(id as u64), transform)
+            .following_path(NodeId(id as u64), transform)
             .map(|c| serde_json::to_string(&c).unwrap_or_default())
             .unwrap_or_default())
     }

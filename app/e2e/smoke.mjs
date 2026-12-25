@@ -29778,6 +29778,101 @@ assert(
   await ctx.close();
 }
 
+// 9fm. The hundred-and-fiftieth audit. The wheel pressed in the middle of a
+// resize does not end it; undo with a guide in hand puts the guide back and
+// nothing else; and a large picture goes in though the tab is not drawn.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1000);
+  const g = await p.locator("#engine-page").boundingBox();
+  const steps = async () =>
+    (await p.locator(".history button").allTextContents()).map((t) => t.trim()).filter(Boolean);
+  const size = async () => Number(await p.locator('input[aria-label="W size"]').first().inputValue());
+  await p.keyboard.press("r");
+  await p.mouse.move(g.x + 100, g.y + 100);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 200, g.y + 180, { steps: 4 });
+  await p.mouse.up();
+  await p.keyboard.press("v");
+  await p.waitForTimeout(150);
+  const was = await size();
+  const before = (await steps()).length;
+  await p.mouse.move(g.x + 200, g.y + 180);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 240, g.y + 210, { steps: 4 });
+  await p.mouse.down({ button: "middle" });
+  await p.mouse.up({ button: "middle" });
+  await p.mouse.move(g.x + 300, g.y + 260, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(200);
+  const [now, after] = [await size(), (await steps()).length];
+  assert(
+    after === before + 1 && Math.abs(now - was * 2) < was * 0.05,
+    `a resize goes on past a press of the wheel, as one step (${was} to ${now}, ${after - before} steps)`,
+  );
+
+  const ruler = await p.locator(".ruler-top").first().boundingBox();
+  await p.mouse.move(ruler.x + 300, ruler.y + ruler.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(ruler.x + 300, g.y + 60, { steps: 5 });
+  await p.keyboard.press("Control+z");
+  await p.mouse.move(ruler.x + 300, g.y + 90, { steps: 3 });
+  await p.mouse.up();
+  await p.waitForTimeout(200);
+  const kept = await steps();
+  assert(
+    kept.length === after && (await p.locator("line.guide").count()) === 0,
+    `undo with a guide in hand lets go of the guide alone (${kept.length} steps of ${after})`,
+  );
+
+  // The tab put behind another: no frame of it is drawn.
+  const { deflateSync } = await import("node:zlib");
+  const { randomBytes } = await import("node:crypto");
+  const crcs = new Uint32Array(256).map((_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const chunk = (kind, data) => {
+    const body = Buffer.concat([Buffer.from(kind), data]);
+    let c = 0xffffffff;
+    for (const b of body) c = crcs[(c ^ b) & 255] ^ (c >>> 8);
+    const [len, sum] = [Buffer.alloc(4), Buffer.alloc(4)];
+    len.writeUInt32BE(data.length);
+    sum.writeUInt32BE((c ^ 0xffffffff) >>> 0);
+    return Buffer.concat([len, body, sum]);
+  };
+  const [w, h] = [1300, 1200];
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(w);
+  head.writeUInt32BE(h, 4);
+  head.set([8, 2, 0, 0, 0], 8);
+  const rows = randomBytes((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) rows[y * (w * 3 + 1)] = 0;
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", head),
+    chunk("IDAT", deflateSync(rows, { level: 0 })),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  await p.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    window.requestAnimationFrame = () => 0;
+  });
+  await p.setInputFiles('input[accept^="image/*,"]', { name: "big.png", mimeType: "image/png", buffer: png });
+  const came = await p
+    .waitForFunction(() => document.querySelectorAll(".layer-list li").length === 2, null, { timeout: 10000 })
+    .then(
+      () => true,
+      () => false,
+    );
+  assert(came, "a large picture goes in while the tab is out of sight");
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no
