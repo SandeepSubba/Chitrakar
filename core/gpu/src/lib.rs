@@ -2772,6 +2772,7 @@ impl GpuRenderer {
             wanted: None,
             page: None,
             slant: None,
+            begins: (0, 0),
         }
     }
 }
@@ -5924,23 +5925,32 @@ fn healing(
     if rect.is_empty() {
         return none!();
     }
+    let steps = chitrakar_render::heal_edge_steps(t);
     let (region, grad) = match stroke.clip.as_deref() {
         Some(region) => {
-            let plane = chitrakar_render::mask_plane_over(doc, region, t, rect, out.surface);
+            // As far round it as the shader asks for the region's edge.
+            let d = steps[0] as u32;
+            let near = chitrakar_render::ClipRect {
+                x0: rect.x0.saturating_sub(d),
+                y0: rect.y0.saturating_sub(d),
+                x1: (rect.x1 + d).min(out.surface.0),
+                y1: (rect.y1 + d).min(out.surface.1),
+            };
+            let plane = chitrakar_render::mask_plane_over(doc, region, t, near, out.surface);
             let at = out.textures.len();
             out.textures.push(Image {
-                width: rect.x1 - rect.x0,
-                height: rect.y1 - rect.y0,
+                width: near.x1 - near.x0,
+                height: near.y1 - near.y0,
                 channels: 1,
                 texels: plane.iter().map(|c| f32_to_f16(*c)).collect(),
             });
             (
                 Some(at),
                 [
-                    rect.x0 as f32,
-                    rect.y0 as f32,
-                    (rect.x1 - rect.x0) as f32,
-                    (rect.y1 - rect.y0) as f32,
+                    near.x0 as f32,
+                    near.y0 as f32,
+                    (near.x1 - near.x0) as f32,
+                    (near.y1 - near.y0) as f32,
                 ],
             )
         }
@@ -5957,7 +5967,7 @@ fn healing(
         1.0,
         [rect.x0 as f32, rect.y0 as f32, sx, sy],
         grad,
-        [0.0; 3],
+        [steps[0] as f32, steps[1] as f32, 0.0],
     ));
     Some(Healing { quad, region, rect })
 }

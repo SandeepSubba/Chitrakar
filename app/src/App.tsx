@@ -633,8 +633,9 @@ type DraftNotes = { name: string; path: string; saved: boolean };
  * the same through a reload, and through the browser closed and opened
  * again with its tabs. `tabWasHere` is whether it had one already, and so
  * may have left a draft. */
-const [TAB_NAME, tabWasHere] = ((): [string, boolean] => {
-  const fresh = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const freshTabName = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+let [TAB_NAME, tabWasHere] = ((): [string, boolean] => {
+  const fresh = freshTabName();
   try {
     const was = sessionStorage.getItem("chitrakar:tab");
     if (was) return [was, true];
@@ -860,6 +861,37 @@ type Locks = {
 };
 const webLocks = (): Locks | null =>
   typeof navigator !== "undefined" && "locks" in navigator ? ((navigator as unknown as { locks: Locks }).locks ?? null) : null;
+/** Whether what this tab is called is its own, held as long as it is open.
+ * A tab duplicated has the other's session storage and so its name, and
+ * passed for it: what the other had drawn was offered in the copy as its
+ * own "last session", never given back when asked for, and Discard there
+ * deleted it. A copy finds the name held, past the moment a reload's old
+ * page takes to let go of it, and takes one of its own. */
+async function ownTabName(locks: Locks): Promise<boolean> {
+  const hold = (name: string) =>
+    new Promise<boolean>((resolve) => {
+      locks
+        .request(`chitrakar-tab-${name}`, { ifAvailable: true }, (lock) => {
+          resolve(!!lock);
+          return lock ? new Promise<void>(() => {}) : undefined;
+        })
+        // Asked of a browser that will not say: taken for its own.
+        .catch(() => resolve(true));
+    });
+  for (let tries = 0; tries < 6; tries++) {
+    if (await hold(TAB_NAME)) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  TAB_NAME = freshTabName();
+  tabWasHere = false;
+  try {
+    sessionStorage.setItem("chitrakar:tab", TAB_NAME);
+  } catch {
+    // Kept for this page alone.
+  }
+  void hold(TAB_NAME);
+  return false;
+}
 /** Take a slot for this tab and hold it. Slot 0 is asked for a moment
  * longer: the page a reload replaces lets its lock go a little after the
  * new one starts, and the reloaded page is the same tab, whose draft is
@@ -870,6 +902,7 @@ let locksRefused = false;
 async function claimDraftSlot(): Promise<number> {
   const locks = webLocks();
   if (!locks) return 0;
+  const copied = !(await ownTabName(locks));
   const take = (n: number) =>
     new Promise<boolean>((resolve) => {
       locks
@@ -895,7 +928,7 @@ async function claimDraftSlot(): Promise<number> {
   let first = 0;
   try {
     const was = Number(sessionStorage.getItem(KEPT_SLOT));
-    if (Number.isInteger(was) && was >= 0 && was < DRAFT_SLOTS) first = was;
+    if (!copied && Number.isInteger(was) && was >= 0 && was < DRAFT_SLOTS) first = was;
   } catch {
     // No session storage: slot 0 first.
   }
@@ -1506,7 +1539,12 @@ function textRange(t: TextSpec): [number, number] | null {
     }
   }
   const kept = lastInlinePick;
-  if (kept && kept.text === t.text && Date.now() - kept.at < 60_000) return kept.range;
+  // (A press anywhere else has let it go already. Given a minute, a colour
+  // tried for longer than that in one window went to the rest of the block.)
+  if (kept && kept.text === t.text && Date.now() - kept.at < 600_000) {
+    kept.at = Date.now();
+    return kept.range;
+  }
   return null;
 }
 
@@ -5568,8 +5606,9 @@ export function App() {
     // the panel it is in: the well was taken off the page without being
     // told, and its colour was left a preview with no step — thrown away by
     // an undo, or taken into the next edit's.
+    // The words typed in the Text box, or half a number, the same.
     const at = document.activeElement;
-    if (at instanceof HTMLInputElement && (at.type === "color" || at.type === "range")) at.blur();
+    if (at instanceof HTMLElement && at.matches("input, textarea, select")) at.blur();
     setSelected(null);
     setMultiSel([]);
   }, [session, refresh]);
@@ -5611,6 +5650,9 @@ export function App() {
     if (!session) return;
     try {
       if (e.ctrlKey || e.metaKey) {
+        // A double press is one: the second fell on the chip that had come
+        // under the hand, and forgot that as well.
+        if (e.detail > 1) return;
         session.forget_comp(name);
       } else if (e.shiftKey) {
         session.keep_comp(name);
@@ -6174,14 +6216,38 @@ export function App() {
    * a file that has been read goes in then. Put in the middle of a stroke
    * it ended the stroke, and the step that ended it was folded into the
    * file's; in the middle of a sentence, the rest of it went to the tools. */
-  const handsFree = useCallback(async () => {
-    while (pointersDown.current.size > 0 || document.querySelector("textarea.inline-text")) {
-      await new Promise((r) => setTimeout(r, 60));
+  const handsFree = useCallback(async (what = "") => {
+    const busy = () => pointersDown.current.size > 0 || !!document.querySelector("textarea.inline-text");
+    if (!busy()) return;
+    // What is said meanwhile is said, and not gathered with what goes wrong
+    // as a drop's pictures are placed (`gatherAlerts`): a document that
+    // would not open was told of only when the typing was done, as one of
+    // the pictures, which had both gone in.
+    const gatherer = window.alert;
+    const gathering = alertsGathered.length > 0 && !!alertsGathered.base;
+    if (gathering) window.alert = alertsGathered.base!;
+    const since = Date.now();
+    let told = false;
+    try {
+      while (busy()) {
+        if (what && !told && Date.now() - since > 600) {
+          told = true;
+          setImporting(`${what} is ready, and goes in when you are done here.`);
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    } finally {
+      if (told) setImporting(null);
+      if (gathering && alertsGathered.length > 0) window.alert = gatherer;
     }
   }, []);
   useEffect(() => {
+    // (Typed in: a slider let go of keeps the focus, and nothing is typed.)
     const field = (e: Event) =>
-      e.target instanceof Element && e.target.matches("input, textarea") ? e.target : null;
+      e.target instanceof Element &&
+      e.target.matches('textarea, input:not([type="range"], [type="checkbox"], [type="radio"], [type="color"], [type="file"])')
+        ? e.target
+        : null;
     const typed = (e: Event) => {
       if (field(e)) typedIn.current = e.target as Element;
     };
@@ -17404,7 +17470,7 @@ export function App() {
         // the page to say so: a 12-megapixel JPEG held a slow laptop's
         // page still for two seconds without a word.
         const slow = kind === "psd" || raw.length > 4e6;
-        await handsFree();
+        await handsFree(name);
         if (gone()) return;
         if (slow) {
           setImporting(`Reading ${name}…`);
@@ -17412,7 +17478,7 @@ export function App() {
         }
         try {
           const picture = kind === "svg" || kind === "psd" ? raw : await enginePicture(raw, file.type);
-          await handsFree();
+          await handsFree(name);
           if (gone()) return;
           const was: [number, number] = [session.width, session.height];
           let id: number;
@@ -18124,7 +18190,7 @@ export function App() {
       }
       setImporting(`Reading ${ask.name}…`);
       await nextPaint();
-      await handsFree();
+      await handsFree(ask.name);
       if (gone()) return;
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
@@ -21395,7 +21461,7 @@ export function App() {
                   onKeyDown={chipKeys(() => forgetRegion(i))}
                   onClick={(e) => {
                     if (e.ctrlKey || e.metaKey) {
-                      forgetRegion(i);
+                      if (e.detail < 2) forgetRegion(i);
                       return;
                     }
                     pickKept(
@@ -21784,7 +21850,7 @@ export function App() {
                   aria-pressed={selectedLayer?.style === st.name}
                   onKeyDown={chipKeys(() => forgetStyle(st.name))}
                   onClick={(e) => {
-                    if (e.altKey) forgetStyle(st.name);
+                    if (e.altKey) e.detail < 2 && forgetStyle(st.name);
                     else if (e.shiftKey) keepStyle(st.name);
                     else applyStyle(st.name);
                   }}
@@ -21941,6 +22007,7 @@ export function App() {
                       )}
                       onClick={(e) => {
                         if (e.altKey) {
+                          if (e.detail > 1) return;
                           setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) });
                           return;
                         }
@@ -23310,9 +23377,13 @@ export function App() {
             );
             // Marks across the line at each end, as long as the
             // layer is wide, so where it fades reads at a glance.
-            const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
-            const len = Math.hypot(dx, dy) || 1;
-            const [nx, ny] = [(-dy / len) * 160, (dx / len) * 160];
+            // Square to the line where the mask is, and carried onto the
+            // screen as the fade is: square to it on the screen, in a skewed
+            // group they lay across the fade.
+            const [dx, dy] = [g.to[0] - g.from[0], g.to[1] - g.from[1]];
+            const [cx, cy] = [-p.a * dy + p.c * dx, -p.b * dy + p.d * dx];
+            const len = Math.hypot(cx, cy) || 1;
+            const [nx, ny] = [(cx / len) * 160, (cy / len) * 160];
             const across = (q: [number, number], k: string) => (
               <line key={k} className="mask-outline" x1={q[0] - nx} y1={q[1] - ny} x2={q[0] + nx} y2={q[1] + ny} />
             );
@@ -26154,7 +26225,7 @@ function RawDevelopDialog({
                     {...chipHold(p.name, () => onPresets(presets.filter((o) => o.name !== p.name)))}
                     onKeyDown={chipKeys(() => onPresets(presets.filter((o) => o.name !== p.name)))}
                     onClick={(e) => {
-                      if (e.altKey) onPresets(presets.filter((o) => o.name !== p.name));
+                      if (e.altKey) e.detail < 2 && onPresets(presets.filter((o) => o.name !== p.name));
                       else setS(withDefaults(p.settings));
                     }}
                   >

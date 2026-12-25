@@ -2205,6 +2205,22 @@ fn heal_share(c: f32) -> f32 {
     return c * ((1.0 - c) * (1.0 - c) + 1.0 / 1024.0);
 }
 
+// The same, held to the stroke's region, whose edge is a rim as well: under
+// a brush that covers all of it, the only one there is. `steps` is how far
+// off the region is asked for, straight and aslant (`heal_edge_steps`).
+fn heal_held(c: f32, p: vec2f, box: vec4f, steps: vec2f) -> f32 {
+    if c <= 0.0 || box.z <= 0.0 || box.w <= 0.0 {
+        return heal_share(c);
+    }
+    let d = steps.x;
+    let e = steps.y;
+    let near = mask_cover(p + vec2f(d, 0.0), box) + mask_cover(p - vec2f(d, 0.0), box)
+        + mask_cover(p + vec2f(0.0, d), box) + mask_cover(p - vec2f(0.0, d), box)
+        + mask_cover(p + vec2f(e, e), box) + mask_cover(p - vec2f(e, e), box)
+        + mask_cover(p + vec2f(e, -e), box) + mask_cover(p - vec2f(e, -e), box);
+    return (heal_share(c) + 0.15 * (1.0 - near / 8.0)) * mask_cover(p, box);
+}
+
 // Each pixel's share, drawn onto a pair of textures the size of the
 // rectangle the averages are taken over: `params.xy` is where that
 // starts on the surface and `params.zw` the offset the stroke reads at,
@@ -2220,7 +2236,7 @@ fn fs_heal_terms(in: ImageOut) -> Sums {
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
     let at = vec2i(floor(in.pos.xy)) + vec2i(in.params.xy);
-    let c = heal_share(textureLoad(image, at, 0).r) * mask_cover(vec2f(at) + 0.5, in.grad);
+    let c = heal_held(textureLoad(image, at, 0).r, vec2f(at) + 0.5, in.grad, in.extra.xy);
     if c <= 0.0 {
         return out;
     }
@@ -2246,7 +2262,7 @@ fn fs_heal_terms_aside(in: ImageOut) -> Sums {
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
     let at = vec2i(floor(in.pos.xy)) + vec2i(in.params.xy);
-    let c = heal_share(textureLoad(image, at, 0).r) * mask_cover(vec2f(at) + 0.5, in.grad);
+    let c = heal_held(textureLoad(image, at, 0).r, vec2f(at) + 0.5, in.grad, in.extra.xy);
     if c <= 0.0 {
         return out;
     }

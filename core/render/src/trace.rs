@@ -298,8 +298,9 @@ fn despeckle(label: &mut [Option<usize>], w: usize, h: usize) {
 /// a colour of its own where there were colours to spare, traced as slivers
 /// round the shape and as teeth along its edge. One is told by having next
 /// to no pixel with its own on all four sides, being between the two in
-/// colour, and lying between them on the picture; a fine line of a colour
-/// has one other on both its sides, and is kept.
+/// colour, and lying between them on the picture. A fine line of a colour
+/// is kept: it has one other on both its sides, or, a border two pixels
+/// wide, is all of one even colour, as no blended edge is.
 fn settle_blends(
     label: &mut [Option<usize>],
     shown: &[Option<[f32; 3]>],
@@ -375,7 +376,28 @@ fn settle_blends(
             going[k].push((i, [*a, *b][nearest(&[palette[*a], palette[*b]], c)]));
         }
     }
+    // Of each colour, the pixels that are it exactly and go on so.
+    let mut even = vec![0usize; n];
+    for (i, k) in before.iter().enumerate() {
+        let (Some(k), Some(c)) = (k.filter(|k| !going[*k].is_empty()), shown[i]) else {
+            continue;
+        };
+        let off = |a: [f32; 3], b: [f32; 3]| (0..3).all(|j| (a[j] - b[j]).abs() <= 10.0);
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        let alike = (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+            .filter(|d| *d != (0, 0))
+            .filter(|(dx, dy)| {
+                at(&before, x + dx, y + dy) == Some(k)
+                    && shown[(y + dy) as usize * w + (x + dx) as usize].is_some_and(|o| off(o, c))
+            })
+            .count();
+        even[k] += usize::from(off(c, palette[k]) && alike >= 2);
+    }
     for (k, pixels) in going.iter().enumerate() {
+        if even[k] * 10 >= all[k] * 6 {
+            continue;
+        }
         // Most of them, or it is a colour that is elsewhere as well.
         if pixels.len() * 10 >= all[k] * 7 {
             pixels.iter().for_each(|(i, to)| label[*i] = Some(*to));
@@ -414,8 +436,14 @@ fn contains(ring: &[[f32; 2]], p: [f32; 2]) -> bool {
 /// steps becomes the slope they stand for. A corner between two runs of
 /// three pixels or more is a corner of the drawing rather than a step,
 /// and is kept exactly where it is.
-fn through_the_steps(ring: &[[f32; 2]]) -> Vec<[f32; 2]> {
+///
+/// And the straight sides among them, each from where it leaves the bend
+/// before it to where it meets the one after: a level run many times as
+/// long as the runs next to it, where a circle's longest is five times.
+#[allow(clippy::type_complexity)]
+fn through_the_steps(ring: &[[f32; 2]]) -> (Vec<[f32; 2]>, Vec<[[f32; 2]; 2]>) {
     let n = ring.len();
+    let mut sides = Vec::new();
     let mut out = Vec::with_capacity(n * 2);
     let step = |a: [f32; 2], b: [f32; 2]| {
         let len = (b[0] - a[0]).abs() + (b[1] - a[1]).abs();
@@ -433,8 +461,32 @@ fn through_the_steps(ring: &[[f32; 2]]) -> Vec<[f32; 2]> {
             out.push([here[0] - din[0] * 0.5, here[1] - din[1] * 0.5]);
             out.push([here[0] + dout[0] * 0.5, here[1] + dout[1] * 0.5]);
         }
+        // The run on from here, and those past the steps at its two ends:
+        // none past a real corner, which it reaches.
+        let part = |k: usize| step(ring[(i + k) % n], ring[(i + k + 1) % n]);
+        let run = |k: usize| part(k).0;
+        // Past each end, a bend: two steps the same way, and no nick by a
+        // corner or bump along the side, which are laid straight over.
+        let bends = |near: usize, far: usize| {
+            let ((a, p), (b, q)) = (part(near), part(far));
+            a >= 3.0 || (b < 3.0 && p[0] * q[0] + p[1] * q[1] > 0.0)
+        };
+        let bent = n > 8 && bends(1, 3) && bends(n - 1, n - 3);
+        let beside = |step: f32, run: f32| if step >= 3.0 { 0.0 } else { run };
+        let (before, after) = (beside(lin, run(n - 2)), beside(run(1), run(2)));
+        if bent && lout >= 12.0 && lout > 6.0 * before.max(after) && before + after > 0.0 {
+            let at = |d: f32| [here[0] + dout[0] * d, here[1] + dout[1] * d];
+            let from = at(before.max(if before > 0.0 { 0.5 } else { 0.0 }));
+            let to = at(lout - after.max(if after > 0.0 { 0.5 } else { 0.0 }));
+            for p in [from, to] {
+                if out.last() != Some(&p) {
+                    out.push(p);
+                }
+            }
+            sides.push([from, to]);
+        }
     }
-    out
+    (out, sides)
 }
 
 /// The rings of one colour's pixels, as islands with their holes, each
@@ -473,12 +525,10 @@ fn islands(rings: &[Vec<[f32; 2]>], least: f32, tolerance: f32, scale: f32) -> V
         .iter()
         .zip(held)
         .map(|(ring, holes)| {
-            let (anchors, handles) = crate::fit::fit_looking(
-                &through_the_steps(ring),
-                true,
-                tolerance,
-                LOOK * tolerance.min(1.0),
-            );
+            let look = LOOK * tolerance.min(1.0);
+            let (points, sides) = through_the_steps(ring);
+            let (anchors, handles) =
+                crate::fit::fit_looking(&points, &sides, true, tolerance, look);
             TracedShape {
                 anchors: anchors.into_iter().map(scaled).collect(),
                 handles: handles
@@ -490,12 +540,9 @@ fn islands(rings: &[Vec<[f32; 2]>], least: f32, tolerance: f32, scale: f32) -> V
                     .map(|h| {
                         // A hole has no handles to be curved by, so it is
                         // its curves said in steps too short to see.
-                        let look = LOOK * tolerance.min(1.0);
+                        let (points, sides) = through_the_steps(h);
                         crate::fit::stepped(&crate::fit::fit_looking(
-                            &through_the_steps(h),
-                            true,
-                            tolerance,
-                            look,
+                            &points, &sides, true, tolerance, look,
                         ))
                         .into_iter()
                         .map(scaled)
@@ -625,6 +672,73 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A picture of flat colours by a function of its place.
+    fn flat(side: u32, at: impl Fn(f32, f32) -> [u8; 3]) -> Vec<u8> {
+        let mut px = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                let [r, g, b] = at(x as f32 + 0.5, y as f32 + 0.5);
+                px.extend([r, g, b, 255]);
+            }
+        }
+        px
+    }
+
+    /// A button's straight sides are straight between its round corners.
+    #[test]
+    fn a_rounded_rectangle_keeps_its_straight_sides() {
+        for (r, smoothing) in [(12.0f32, 0.5), (12.0, 1.0), (24.0, 1.0), (24.0, 2.0)] {
+            let px = flat(200, |x, y| {
+                let q = |v: f32, half: f32| ((v - 100.0).abs() - half + r).max(0.0);
+                let inside = q(x, 80.0).hypot(q(y, 50.0)) <= r;
+                if inside {
+                    [20, 40, 120]
+                } else {
+                    [250; 3]
+                }
+            });
+            let traced = trace_picture(&px, 200, 200, 2, smoothing);
+            let s = &traced.iter().find(|t| t.color[0] == 20).unwrap().shapes[0];
+            let n = s.anchors.len();
+            assert!(n <= 16, "{n} anchors");
+            let mut long = 0;
+            for i in 0..n {
+                let (a, b) = (s.anchors[i], s.anchors[(i + 1) % n]);
+                let (h, k) = (s.handles[i], s.handles[(i + 1) % n]);
+                if (a[0] - b[0]).hypot(a[1] - b[1]) > 40.0 {
+                    let level = (a[0] - b[0]).abs() < 1e-3 || (a[1] - b[1]).abs() < 1e-3;
+                    assert!(level && h[2] == 0.0 && h[3] == 0.0 && k[0] == 0.0 && k[1] == 0.0);
+                    long += 1;
+                }
+            }
+            assert_eq!(long, 4, "corners of {r} at {smoothing}: {:?}", s.anchors);
+        }
+    }
+
+    /// A border two pixels wide, of a colour between those either side of
+    /// it, is a border and no blend of the two.
+    #[test]
+    fn a_thin_border_of_an_in_between_colour_is_kept() {
+        for wide in [1.0f32, 2.0] {
+            let px = flat(120, |x, y| {
+                let d = (x - 60.0).abs().max((y - 60.0).abs());
+                if d < 40.0 {
+                    [20, 40, 120]
+                } else if d < 40.0 + wide {
+                    [150, 165, 200]
+                } else {
+                    [255; 3]
+                }
+            });
+            let traced = trace_picture(&px, 120, 120, 6, 1.0);
+            assert!(
+                traced.iter().any(|t| t.color == [150, 165, 200]),
+                "the border of {wide}: {:?}",
+                traced.iter().map(|t| t.color).collect::<Vec<_>>()
+            );
         }
     }
 

@@ -2942,6 +2942,16 @@ impl Session {
             .iter()
             .map(|comp| {
                 let mut out = comp.clone();
+                // What was clipped to it is clipped to the lowest of what it
+                // is now.
+                if let Some((first, ..)) = to.first().filter(|(first, ..)| *first != from) {
+                    for kept in &mut out.layers {
+                        if kept.clipped_to == Some(from) {
+                            kept.clipped_to = Some(*first);
+                            changed = true;
+                        }
+                    }
+                }
                 if let Some(at) = out.layers.iter().position(|k| k.id == from) {
                     let kept = out.layers.remove(at);
                     for (i, (id, placed, fade)) in to.iter().enumerate() {
@@ -5909,7 +5919,7 @@ impl Session {
                 ));
             }
             let t = node.transform;
-            let ring = chitrakar_render::shape_rings_at(shape, t.max_scale() * shown_by)
+            let ring = chitrakar_render::shape_rings_at(shape, t.max_scale() * shown_by.max(1.0))
                 .into_iter()
                 .next()
                 .ok_or_else(|| EngineError::BadCommand("this shape has no outline".into()))?;
@@ -7148,13 +7158,6 @@ impl Session {
         };
         if cut() == Some(true) {
             kept.home = Some(from);
-            // Its clip is let go of as it leaves what it was clipped to.
-            kept.clipped_to = self
-                .doc
-                .node(kept.id)
-                .is_ok_and(|n| n.clipped)
-                .then(|| clip_base(&self.doc, kept.id))
-                .flatten();
             // Its mask by where it lies about the layer, not by where the
             // two spaces are when it goes back: with its frame moved since,
             // the layer went home and its mask did not.
@@ -11032,8 +11035,7 @@ impl Session {
         // drawn from: the outlines' combine was far from linear, and a
         // shift-click on a 12-megapixel sky held the page a minute and a
         // half.
-        let points: usize = want.iter().chain(have.iter()).map(|r| r.len()).sum();
-        let traced = (points <= 20_000)
+        let traced = (!best_by_pixels(&want, &have))
             .then(|| chitrakar_render::boolean::combine_or_nudge(&want, &have, op))
             .flatten()
             .filter(|rings| chitrakar_render::boolean::agrees(&want, &have, rings, op));
@@ -12869,8 +12871,7 @@ impl Session {
             // Tens of thousands of points go to the page's pixels, as they do
             // picked together (`pick_mask`): a second Delete of a wand's
             // region on a photograph held the page for half an hour.
-            let points: usize = want.iter().chain(have.iter()).map(|r| r.len()).sum();
-            let rings = (points <= 20_000)
+            let rings = (!best_by_pixels(&want, &have))
                 .then(|| chitrakar_render::boolean::combine_or_nudge(&want, &have, op))
                 .flatten()
                 .filter(|rings| chitrakar_render::boolean::agrees(&want, &have, rings, op))
@@ -15033,7 +15034,7 @@ impl Session {
                 home: None,
                 rank: ranks.get(id).copied(),
                 mask: None,
-                clipped_to: None,
+                clipped_to: n.clipped.then(|| clip_base(&self.doc, *id)).flatten(),
             })
             .collect();
         // In order, so the same page kept twice is the same comp twice.
@@ -15076,7 +15077,10 @@ impl Session {
         // Clipped as the comp has them, and not let go of for what the comp
         // moves: with something dropped between a layer and what it was
         // clipped to, the comp took that away again and the clip went too.
-        self.clips_kept = comp.layers.iter().map(|k| k.id).collect();
+        // (One clipped since is let go of as ever: held on to, it was cut
+        // to whatever lay next under it, and gone.)
+        let kept = comp.layers.iter().filter(|k| k.clipped_to.is_some());
+        self.clips_kept = kept.map(|k| k.id).collect();
         let done = self.apply_labeled(Command::Batch(cmds), Some(format!("Show the comp {name}")));
         self.clips_kept.clear();
         done.map(|()| true)
@@ -15183,7 +15187,6 @@ impl Session {
         }
         // Clipped again to what each was clipped to before it left it, where
         // that lies under it as the layers now go.
-        let mut clipped = Vec::new();
         for kept in &comp.layers {
             if self.unclipped_since(kept, &filled, |k| {
                 gone.iter().any(|g| g.0 == k)
@@ -15196,7 +15199,6 @@ impl Session {
                     id: kept.id,
                     clipped: true,
                 });
-                clipped.push(kept.id);
             }
         }
         for kept in &comp.layers {
@@ -15238,11 +15240,8 @@ impl Session {
             }
         }
         // And every comp, this one among them, follows those moves.
-        if !gone.is_empty() || !remasked.is_empty() || !clipped.is_empty() {
+        if !gone.is_empty() || !remasked.is_empty() {
             cmds.extend(self.comps_carried(|comp, kept| {
-                if clipped.contains(&kept.id) {
-                    kept.clipped_to = None;
-                }
                 if let Some((_, home, carry)) = gone.iter().find(|g| g.0 == kept.id) {
                     self.comp_layer_moved(comp, kept, *home, *carry);
                 }
@@ -21396,6 +21395,24 @@ type ClipsBefore = (
 
 /// The layer `id` is clipped to: the nearest one under it in its parent
 /// that is not clipped itself. None for a layer with nothing under it.
+/// Whether two regions' outlines are better combined as the page's pixels
+/// than as outlines: tens of thousands of points, or thousands of outlines
+/// that go from pixel to pixel, as a wand's do. Those come out the same to
+/// the pixel, and in a moment, where two side by side share every step of
+/// the edge between them, and outlines that share edges are tried moved
+/// every way there is: a sky and the field under it held the page for ten
+/// seconds.
+fn best_by_pixels(a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]) -> bool {
+    let points: usize = a.iter().chain(b).map(|r| r.len()).sum();
+    points > 20_000
+        || (points > 2_000
+            && a.iter()
+                .chain(b)
+                .flatten()
+                .flatten()
+                .all(|v| (v - v.round()).abs() < 1e-3))
+}
+
 fn clip_base(doc: &Document, id: NodeId) -> Option<NodeId> {
     let parent = doc.parent_of(id)?;
     let kids = doc.children_of(parent).ok()?;
@@ -51207,6 +51224,40 @@ mod tests {
             "and the curve is shown what it is given, not what it makes"
         );
         let _ = rect;
+    }
+
+    /// Two regions a wand picked, sharing every step of the edge between
+    /// them, are combined as pixels, and exactly.
+    #[test]
+    fn two_wand_regions_side_by_side_are_one() {
+        let steps = 1500;
+        let edge: Vec<[f32; 2]> = (0..steps)
+            .flat_map(|i| {
+                let y = 400.0 + ((i * 7919) % 23) as f32;
+                [[i as f32, y], [i as f32 + 1.0, y]]
+            })
+            .collect();
+        let mut above = edge.clone();
+        above.extend([[steps as f32, 0.0], [0.0, 0.0]]);
+        let mut below = edge;
+        below.extend([[steps as f32, 900.0], [0.0, 900.0]]);
+        assert!(best_by_pixels(&[above.clone()], &[below.clone()]));
+        assert!(!best_by_pixels(&[above[..200].to_vec()], &[]));
+        let curved: Vec<[f32; 2]> = above.iter().map(|p| [p[0] + 0.3, p[1]]).collect();
+        assert!(!best_by_pixels(&[curved], &[]));
+        let mut s = Session::new(steps, 900, ColorMode::Rgb);
+        let region = |ring: Vec<[f32; 2]>| Session::region_of(vec![ring], 0.0).unwrap();
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(region(above))),
+        })
+        .unwrap();
+        let both = s.combined_by_pixels(
+            s.document().selection().unwrap(),
+            &region(below),
+            chitrakar_render::boolean::BoolOp::Union,
+        );
+        assert_eq!(both.len(), 1, "one region");
+        assert_eq!(both[0].len(), 4, "the page");
     }
 
     /// A layer clipped to another lets go of the clip as it is taken out

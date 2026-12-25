@@ -854,6 +854,7 @@ export function ExportDialog({
                 )}
                 onClick={(e) => {
                   if (e.altKey) {
+                    if (e.detail > 1) return;
                     setPrefs({
                       exportSetups: prefs.exportSetups.filter((o) => o.name !== st.name),
                     });

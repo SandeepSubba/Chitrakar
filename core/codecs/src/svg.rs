@@ -1035,10 +1035,24 @@ fn write_node(
                             let line =
                                 paint_attrs(doc, None, Some(band), None, child, defs, dashed, fade);
                             let _ = writeln!(out, "{pad}<g{common}>");
-                            if let Some(line) = &wide_line {
+                            // Its band's outer edge is a larger ellipse, as
+                            // the engine draws it, which a line about the
+                            // edge of a long thin one is not.
+                            if wide_line.is_some() {
+                                let whole = paint_attrs(
+                                    doc,
+                                    Some(&band.color),
+                                    None,
+                                    None,
+                                    child,
+                                    defs,
+                                    false,
+                                    fade,
+                                );
+                                let (ox, oy) = (rx + band.width, ry + band.width);
                                 let _ = writeln!(
                                     out,
-                                    r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{rx}" ry="{ry}"{line}/>"#
+                                    r#"{pad}  <ellipse cx="{rx}" cy="{ry}" rx="{ox}" ry="{oy}"{whole}/>"#
                                 );
                             }
                             let _ = writeln!(

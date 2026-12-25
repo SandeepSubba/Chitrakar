@@ -29475,6 +29475,92 @@ assert(
   await ctx.close();
 }
 
+// 9fj. The hundred-and-forty-sixth audit. A picture placed after a slider
+// was let go of is picked; words typed in the Text box are a step as Ctrl+D
+// lets go of the layer; and a double press that forgets a brush forgets one.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept("Mine").catch(() => {}));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const g = await p.locator("#engine-page").boundingBox();
+  const steps = async () =>
+    (await p.locator(".history button").allTextContents()).map((t) => t.trim()).filter(Boolean);
+  await p.keyboard.press("r");
+  await p.mouse.move(g.x + 40, g.y + 40);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 160, g.y + 120, { steps: 4 });
+  await p.mouse.up();
+  await p.keyboard.press("v");
+  const fade = await p.locator('input[aria-label="Layer opacity"]').boundingBox();
+  await p.mouse.move(fade.x + fade.width - 4, fade.y + fade.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(fade.x + fade.width / 2, fade.y + fade.height / 2, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(150);
+  const png = await p.evaluate(() => {
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [40, 30];
+    c.getContext("2d").fillRect(0, 0, 40, 30);
+    return c.toDataURL("image/png").split(",")[1];
+  });
+  await p.setInputFiles('input[accept^="image/*,"]', {
+    name: "late.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(png, "base64"),
+  });
+  await p.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 2, null, { timeout: 8000 });
+  await p.waitForTimeout(150);
+  const picked = await p.locator(".layer-list li.selected .layer-name").allTextContents();
+  assert(picked.join() === "late.png", `a picture placed after a slider is picked (${picked})`);
+
+  await p.keyboard.press("t");
+  await p.mouse.click(g.x + 60, g.y + 260);
+  await p.waitForTimeout(300);
+  await p.keyboard.type("Gala");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  const before = (await steps()).length;
+  const words = p.locator('textarea[aria-label="Text content"]');
+  await words.click();
+  await p.keyboard.press("End");
+  await p.keyboard.type(" and more");
+  await p.keyboard.press("Control+d");
+  await p.waitForTimeout(200);
+  const after = (await steps()).length;
+  assert(
+    after === before + 1 && (await p.locator(".layer-list li.selected").count()) === 0,
+    `words typed in the Text box are a step as Ctrl+D lets go of it (${before} then ${after})`,
+  );
+
+  await p.keyboard.press("n");
+  const chips = p.locator('button[aria-label^="Brush "]');
+  const had = await chips.count();
+  const first = await chips.first().boundingBox();
+  await p.keyboard.down("Alt");
+  await p.mouse.dblclick(first.x + first.width / 2, first.y + first.height / 2);
+  await p.keyboard.up("Alt");
+  await p.waitForTimeout(150);
+  assert((await chips.count()) === had - 1, `a double press forgets one brush (${had} then ${await chips.count()})`);
+
+  // A tab duplicated, its session storage with it, is a tab of its own.
+  const called = (q) => q.evaluate(() => sessionStorage.getItem("chitrakar:tab"));
+  const [copy] = await Promise.all([ctx.waitForEvent("page"), p.evaluate(() => void window.open(location.href))]);
+  await copy.waitForSelector("#engine-canvas");
+  await copy.waitForTimeout(2500);
+  const names = [await called(p), await called(copy)];
+  await p.reload();
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1500);
+  assert(
+    names[0] && names[1] && names[0] !== names[1] && (await called(p)) === names[0],
+    `a tab's copy is called something of its own, and a reload keeps its name (${names})`,
+  );
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

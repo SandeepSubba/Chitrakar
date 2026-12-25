@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-sixth: traced buttons with straight sides and their
+     thin borders, words typed kept whichever way a layer is let go of, and
+     each tab, a copy of one too, with a draft of its own.
      The hundred-and-forty-fifth: pictures traced into round curves, outlines
      outside a shape with no pale line in SVG and PDF, and a photograph that
      waits for the hand to be free before it goes in.
@@ -13689,6 +13692,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-sixth audit (December 2026).** Its check of
+  round 145: a comp says what each layer was clipped to as it is kept
+  (`CompLayer::clipped_to`) and holds on to those clips alone, where one made
+  since was held to whatever lay next under it and the layer vanished; a
+  picture placed after a slider is let go of is picked (`typedIn` is of what is
+  typed); a thin border of a colour between its neighbours' is kept in Picture
+  to shapes, being all of one colour (`settle_blends`), and a button's straight
+  sides are straight (`through_the_steps` says which they are); Auto reads the
+  page's own pixels in groups, frames and clips drawn on surfaces of their own
+  (`Surface::begins`); Blend in a shrunk group keeps its curves; an ellipse's
+  outline outside its fill ends in the larger ellipse the page draws, in SVG
+  and PDF; and a dash of one number is written twice in a PDF, which poppler
+  drew with its gaps and dashes changed about. Limits: a border one pixel wide
+  round a round corner is taken for a blend; a hard Heal brush barely wider than
+  its spot keeps some of the spot's colour; a comp kept before this round does
+  not know its clips.
+  Its editing pass, selections and masks: a Heal held to a region reads its
+  colour from inside the region's edge as from the brush's rim
+  (`heal_edge_steps`, in both renderers), where a brush wider than the region
+  left the blemish's colour all over it; and two regions a wand picked are
+  combined as pixels from two thousand points on (`best_by_pixels`), exactly as
+  before and in a second or two, where a sky and the field under it held the
+  page for ten. Limits: a page turned a quarter with an adjustment in a frame of
+  no ground has the adjustment kept inside the frame; Rect mask has no handles
+  on the page; a region a few pixels wider than the spot in it keeps some of the
+  spot's colour.
+  Its files pass, drafts and tabs: a tab duplicated finds its name held by the
+  first and takes one of its own (`ownTabName`), where it was offered the
+  first's draft as its own and its Discard deleted it; and what is said while a
+  dropped picture waits for typing to be done is said then, and not counted
+  among the pictures (`handsFree`), with a line that the picture is waiting.
+  Limits: two tabs closed within milliseconds of one another can lose the last
+  edit of the second; a drafts' database of a later build keeps no draft and
+  says nothing.
+  Its interface pass, colour and styles: the words typed in the Text box are a
+  step when Ctrl+D lets go of the layer, where they were left a preview and the
+  next edit dropped them; a word picked on the canvas stays what the colour
+  window colours for as long as it is tried (`lastInlinePick`), where after a
+  minute the rest of the block took it; a double press on a chip forgets one
+  brush, style, comp, region or preset, and not the next as well; and a
+  graduated mask's marks lie along its fade in a skewed group. Limits: a text's
+  look pasted on a shape takes its border off; colours chosen in the panel's own
+  wells are not among the recent ones; a locked layer takes the panel's colours.
   **A hundred-and-forty-fifth audit (December 2026).** Its check of
   round 144: a comp puts its clips back as it moves things home
   (`apply_comp` keeps every clip it knows), where a badge dropped between a

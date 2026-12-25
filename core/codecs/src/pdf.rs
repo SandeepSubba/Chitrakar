@@ -2464,7 +2464,7 @@ impl Page {
                         // PDF's own dash: the same lengths on and off,
                         // starting as far into them as the stroke says —
                         // which is what PDF calls the dash's phase.
-                        let dash: Vec<String> = stroke.dash.iter().map(|d| num(*d)).collect();
+                        let dash = dashes(&stroke.dash);
                         let phase = if dash.is_empty() || !stroke.dash_offset.is_finite() {
                             0.0
                         } else {
@@ -2846,8 +2846,23 @@ impl Page {
             let _ = write!(self.content, "{ink}\n{}f\nQ\n", outline_ops(&outlines));
             return Ok(());
         }
+        // An ellipse's band ends in a larger ellipse, as the engine draws it.
+        if let VectorShape::Ellipse { rx, ry } = shape {
+            let ink = self.color_op(&s.color, false)?;
+            let outer = VectorShape::Ellipse {
+                rx: rx + s.width,
+                ry: ry + s.width,
+            };
+            let off = num(-s.width);
+            let _ = write!(
+                self.content,
+                "{ink}\n1 0 0 1 {off} {off} cm\n{}f\nQ\n",
+                path_ops(&outer)
+            );
+            return Ok(());
+        }
         let ink = self.color_op(&s.color, true)?;
-        let dash: Vec<String> = s.dash.iter().map(|d| num(*d)).collect();
+        let dash = dashes(&s.dash);
         let phase = if dash.is_empty() || !s.dash_offset.is_finite() {
             0.0
         } else {
@@ -3956,6 +3971,15 @@ fn num(v: f32) -> String {
 /// the shape's own coordinates.
 /// Outlines as path operators, each closed: filled under the nonzero
 /// rule, they are the region they were made to cover (`strokes`).
+/// A dash pattern in numbers a PDF holds: one of an odd count said twice
+/// over, which is the same dashes, as poppler takes a start past the first
+/// round of an odd one for a gap.
+fn dashes(dash: &[f32]) -> Vec<String> {
+    let twice = if dash.len() % 2 == 1 { 2 } else { 1 };
+    let said: Vec<String> = dash.iter().map(|d| num(*d)).collect();
+    (0..twice).flat_map(|_| said.clone()).collect()
+}
+
 fn outline_ops(outlines: &[crate::strokes::Outline]) -> String {
     let mut path = String::new();
     for o in outlines {
@@ -5056,10 +5080,10 @@ mod tests {
             "{content}"
         );
         // The ellipse: four beziers filled, over its band — which lies
-        // outside the edge, so it is a stroke twice as wide with the fill
-        // laid on it.
+        // outside the edge, so it is a larger ellipse with the fill laid
+        // on it.
         assert!(content.contains("15 20 c\n") && content.contains("0 0 1 rg\n"));
-        let band = content.find(" M 8 w\n").expect("the band");
+        let band = content.find("1 0 0 1 -4 -4 cm\n").expect("the band");
         assert!(
             band < content.find("0 0 1 rg\n").unwrap() && !content.contains("4 w S\nQ"),
             "{content}"

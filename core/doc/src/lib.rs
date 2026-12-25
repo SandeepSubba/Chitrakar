@@ -497,8 +497,10 @@ pub struct CompLayer {
     /// before this said so, wherever going back carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Transform>,
-    /// What it was clipped to when it was taken out of its `home`, which
-    /// let go of the clip: showing the comp clips it to that again.
+    /// What it was clipped to: showing the comp clips it to that again,
+    /// where it has let go of it since (taken out of its `home`, a layer
+    /// does). Absent of one that was not clipped, and from a comp kept
+    /// before this was said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipped_to: Option<NodeId>,
 }

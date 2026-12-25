@@ -107,9 +107,18 @@ pub struct Surface {
     /// up from the layer: a live copy of a group in such a frame, standing
     /// on the page, had the copy's edges carried out over the page.
     pub slant: Option<((f32, f32), Transform)>,
+    /// Where the surface begins on the one the page is drawn on: a group
+    /// that fades, or wears a mask, is drawn on one of its own, no larger
+    /// than it need be.
+    pub begins: (i64, i64),
 }
 
 impl Surface {
+    /// Where one begins on the page's, that begins at `at` on this one.
+    fn begun_at(&self, (x, y): (u32, u32)) -> (i64, i64) {
+        (self.begins.0 + x as i64, self.begins.1 + y as i64)
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -117,6 +126,7 @@ impl Surface {
             wanted: None,
             page: None,
             slant: None,
+            begins: (0, 0),
             // Counted as sizes rather than as two `u32`s multiplied: a
             // pair whose product does not fit one is a panic in a debug
             // build and, worse, a small buffer with big dimensions
@@ -4821,6 +4831,7 @@ fn draw_with_room(
     wide.page = Some(shift(dst.page.unwrap_or(dst.full_clip())));
     let over = Transform::translation(m as f32, m as f32);
     wide.slant = dst.slant.map(|(size, t)| (size, over.compose(t)));
+    wide.begins = (dst.begins.0 - m as i64, dst.begins.1 - m as i64);
     let out = over.compose(parent);
     // What the layer is held to, over the wider page. The cut the run
     // took was taken on the page, and ends at its edge: a layer held to
@@ -5093,6 +5104,7 @@ fn draw_effected(
         let mut layer = Surface::new(layer_clip.x1 - origin.0, layer_clip.y1 - origin.1);
         layer.page = page_within(dst.page, layer_clip);
         layer.slant = slant_within(dst.slant, origin);
+        layer.begins = dst.begun_at(origin);
         // What is wanted of it is what is wanted of the page, as far
         // past that as its effects and softening reach — they read the
         // silhouette — in the layer's own coordinates; so a filter inside
@@ -5617,6 +5629,7 @@ fn render_child(
                 let mut sub = Surface::new(inner.x1, inner.y1);
                 sub.page = page_within(dst.page, draw_clip);
                 sub.slant = slant_within(dst.slant, (ox, oy));
+                sub.begins = dst.begun_at((ox, oy));
                 if stand_ins.is_empty() {
                     render_layer(doc, *of, &mut sub, inner, window.compose(space), bare)?;
                 } else {
@@ -5750,6 +5763,7 @@ fn render_child(
                         };
                         let mut sub = Surface::new(inner.x1, inner.y1);
                         sub.page = page_within(edge, area);
+                        sub.begins = dst.begun_at((area.x0, area.y0));
                         let window = Transform::translation(-(area.x0 as f32), -(area.y0 as f32));
                         if let Some(color) = ground {
                             let under = shift_clip(area.intersect(board), (area.x0, area.y0));
@@ -5841,6 +5855,7 @@ fn render_child(
                     sub_clip,
                 );
                 let shifted = window.compose(t);
+                sub.begins = dst.begun_at((ox, oy));
                 sub.slant = askew(shifted).then_some(((*width, *height), shifted));
                 if let Some(color) = ground {
                     // Over the whole window, not just the frame: the cut
@@ -5994,6 +6009,7 @@ fn render_child(
                 let mut sub = Surface::new(inner.x1, inner.y1);
                 sub.page = page_within(dst.page, draw_clip);
                 sub.slant = slant_within(dst.slant, (ox, oy));
+                sub.begins = dst.begun_at((ox, oy));
                 // What is wanted of it is what is wanted of the page, in
                 // the window's coordinates, so a filter inside the group
                 // is worked out for the window too; the softening that
@@ -6216,6 +6232,7 @@ fn render_child(
                         y1: clip.y1 - oy,
                     };
                     let mut aside = Surface::new(inner.x1, inner.y1);
+                    aside.begins = dst.begun_at((ox, oy));
                     lay(
                         &mut aside,
                         window.compose(t),
@@ -12573,7 +12590,8 @@ pub fn with_single_pixels<T>(scale: f32, origin: [f32; 2], draw: impl FnOnce() -
 
 /// The middle of one of the page's own pixels among those the surface's
 /// pixel (`px`, `py`) stands for, on the surface.
-fn one_of_its_own((scale, [ox, oy]): Sparse, px: u32, py: u32) -> (f32, f32) {
+fn one_of_its_own((scale, [ox, oy]): Sparse, begins: (i64, i64), px: u32, py: u32) -> (f32, f32) {
+    let (ox, oy) = (ox + begins.0 as f32, oy + begins.1 as f32);
     let (jx, jy) = uneven(px, py);
     let own = |p: f32, o: f32| (((p + o) as f64 / scale as f64).floor() + 0.5) * scale as f64;
     (
@@ -12790,7 +12808,7 @@ fn draw_raster(
             // are, and not always the first: every tenth met only the bright
             // lines of a photograph of a screen.
             let (sx, sy) = match sparse {
-                Some(sparse) => one_of_its_own(sparse, px, py),
+                Some(sparse) => one_of_its_own(sparse, dst.begins, px, py),
                 None => (px as f32 + 0.5, py as f32 + 0.5),
             };
             let (lx, ly) = inv.at(sx, sy);
@@ -13150,7 +13168,7 @@ fn draw_raster_warped(
             }
             let (mx, my) = match sparse {
                 Some(sparse) => {
-                    let (x, y) = one_of_its_own(sparse, px, py);
+                    let (x, y) = one_of_its_own(sparse, dst.begins, px, py);
                     (x as f64, y as f64)
                 }
                 None => (fx + 0.5, fy + 0.5),
@@ -16103,12 +16121,38 @@ fn draw_clone(
             let surface = (dst.width, dst.height);
             let rim = |r: f32| stroke.softness.max(HEAL_RIM.min(HEAL_RIM_WIDE / r));
             let mut share = stroke_cover(stroke, t, inv, band, bbox, surface, rim);
-            if let Some(held) = &held {
-                for (s, h) in share.iter_mut().zip(held) {
-                    *s = heal_share(*s) * h;
+            share.iter_mut().for_each(|s| *s = heal_share(*s));
+            // Held to a region, the region's edge is a rim as well: under a
+            // brush that covers all of it, the only one there is.
+            if let Some(region) = stroke.clip.as_deref() {
+                let steps = heal_edge_steps(t);
+                let near = grow(bbox, steps[0] as u32, surface.0, surface.1);
+                let held = mask_plane_over(doc, region, t, near, surface);
+                let wide = (near.x1 - near.x0) as usize;
+                let at = |x: i64, y: i64| {
+                    let x = x.clamp(near.x0 as i64, near.x1 as i64 - 1) - near.x0 as i64;
+                    let y = y.clamp(near.y0 as i64, near.y1 as i64 - 1) - near.y0 as i64;
+                    held[y as usize * wide + x as usize]
+                };
+                for (k, s) in share.iter_mut().enumerate().filter(|(_, s)| **s > 0.0) {
+                    let x = bbox.x0 as i64 + (k as i64 % w as i64);
+                    let y = bbox.y0 as i64 + (k as i64 / w as i64);
+                    let [d, e] = steps;
+                    let out: f32 = [
+                        (d, 0),
+                        (-d, 0),
+                        (0, d),
+                        (0, -d),
+                        (e, e),
+                        (e, -e),
+                        (-e, e),
+                        (-e, -e),
+                    ]
+                    .iter()
+                    .map(|(dx, dy)| 1.0 - at(x + dx, y + dy))
+                    .sum();
+                    *s = (*s + HEAL_EDGE * out / 8.0) * at(x, y);
                 }
-            } else {
-                share.iter_mut().for_each(|s| *s = heal_share(*s));
             }
             let (mut lifted, mut under) = ([0.0f32; 4], [0.0f32; 4]);
             for py in bbox.y0..bbox.y1 {
@@ -16195,6 +16239,21 @@ fn draw_clone(
 /// from its edge to the spot under it.
 const HEAL_RIM: f32 = 0.25;
 const HEAL_RIM_WIDE: f32 = 6.0;
+
+/// How much the edge of the region a healing stroke is held to counts for,
+/// as its own rim does at its most (`heal_share`).
+const HEAL_EDGE: f32 = 0.15;
+
+/// How far off the region a healing stroke is held to is asked for at each
+/// pixel, for whether its edge is near: a rim's width straight, and the same
+/// aslant, in whole pixels of the surface. The GPU backend asks it as far.
+pub fn heal_edge_steps(t: Transform) -> [i64; 2] {
+    let d = (HEAL_RIM_WIDE * max_scale(t)).round().clamp(1.0, 256.0);
+    [
+        d as i64,
+        (d * std::f32::consts::FRAC_1_SQRT_2).round().max(1.0) as i64,
+    ]
+}
 
 /// How much a pixel counts for in the colour a heal takes, where the stroke
 /// (as soft as `HEAL_RIM` says at least) covers it by `c`: all but all of it
@@ -23847,6 +23906,76 @@ mod tests {
             assert!(
                 healed[0].abs_diff(sky[0]) <= 8,
                 "softness {softness}: {healed:?} in a sky of {sky:?}"
+            );
+        }
+    }
+
+    /// Healed inside a region drawn round it, a spot is gone as well: the
+    /// brush's rim lies past the region, and the colour is read from inside
+    /// the region's own edge.
+    #[test]
+    fn a_spot_healed_inside_a_region_is_gone() {
+        let grey = |v: f32| AuthoredColor::Srgb {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.0,
+        };
+        for (softness, feather) in [(0.0, 0.0), (0.5, 0.0), (0.0, 2.0)] {
+            let mut doc = Document::new(200, 100, ColorMode::Rgb);
+            let root = doc.root();
+            let mut spot = Box::new(Node::vector(
+                "spot",
+                VectorShape::Ellipse { rx: 12.0, ry: 12.0 },
+            ));
+            if let NodeKind::Vector { fill, .. } = &mut spot.kind {
+                *fill = Some(grey(0.1));
+            }
+            spot.transform = Transform::translation(38.0, 38.0);
+            for (index, node) in [
+                filled_rect("sky", 200.0, 100.0, grey(0.7)),
+                spot,
+                Box::new(Node::clone_layer("heal")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node,
+                })
+                .unwrap();
+            }
+            let heal = doc.children_of(root).unwrap()[2];
+            let mut s = stroke(&[[50.0, 50.0]], 45.0, RED);
+            s.source = [100.0, 0.0];
+            s.heal = true;
+            s.softness = softness;
+            s.clip = Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 44.0,
+                        height: 44.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(28.0, 28.0),
+                },
+                invert: false,
+                feather,
+            }));
+            doc.apply(Command::AddStroke {
+                id: heal,
+                index: 0,
+                stroke: Box::new(s),
+                on_mask: false,
+            })
+            .unwrap();
+            let page = render(&doc).unwrap();
+            let (healed, sky) = (page.get(50, 50).to_srgb8(), page.get(110, 50).to_srgb8());
+            assert!(
+                healed[0].abs_diff(sky[0]) <= 8,
+                "softness {softness}, feather {feather}: {healed:?} in {sky:?}"
             );
         }
     }

@@ -23,7 +23,7 @@ const CORNER_TURN: f32 = 0.64;
 /// anchor, as a path holds them) that follow `points` to within
 /// `tolerance`. A closed outline's last point is not repeated.
 pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f32; 4]>) {
-    fit_looking(points, closed, tolerance, 0.0)
+    fit_looking(points, &[], closed, tolerance, 0.0)
 }
 
 /// [`fit_curves`] with the way the outline goes at a point read off how it
@@ -32,8 +32,13 @@ pub fn fit_curves(points: &[P], closed: bool, tolerance: f32) -> (Vec<P>, Vec<[f
 /// slopes a few more, and by its neighbours alone each point of a circle
 /// went one of those, no curve through it fitted, and it was cut again and
 /// again until its pieces were straight.
+///
+/// `sides` are the straight sides known to be among them, whose ends are
+/// points of the outline: each is laid straight, and a bend beside one sets
+/// off along it.
 pub fn fit_looking(
     points: &[P],
+    sides: &[[P; 2]],
     closed: bool,
     tolerance: f32,
     look: f32,
@@ -78,6 +83,29 @@ pub fn fit_looking(
             .chain(std::iter::once(n - 1))
             .collect()
     };
+    // The way it goes at each end of a straight side, which it is cut at.
+    let mut along: std::collections::HashMap<usize, P> = Default::default();
+    if !sides.is_empty() {
+        let places: std::collections::HashMap<[u32; 2], usize> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.map(f32::to_bits), i))
+            .collect();
+        for [a, b] in sides {
+            let (Some(i), Some(j)) = (
+                places.get(&a.map(f32::to_bits)),
+                places.get(&b.map(f32::to_bits)),
+            ) else {
+                continue;
+            };
+            for k in [*i, *j] {
+                along.insert(k, unit(sub(*b, *a)));
+                cuts.push(k);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
     let pts = if look > 0.0 {
         evened(&pts, &cuts, closed, 0.85 * tolerance.clamp(0.7, 1.0))
     } else {
@@ -124,6 +152,13 @@ pub fn fit_looking(
                 stretch[reached(&stretch, m - 1, look, -1).max(m - 1 - near.min(m - 1))],
                 stretch[m - 1],
             ));
+            // Out of a straight side, or into one, along it: where it is a
+            // bend that meets it there and not a corner.
+            let meets = |i: usize, way: P, sign: f32| match along.get(&(i % n)) {
+                Some(d) if dot(way, *d) * sign > 0.7 => scale(*d, sign),
+                _ => way,
+            };
+            let (start, end) = (meets(w[0], start, 1.0), meets(w[1], end, -1.0));
             let at = (tolerance, look);
             fit_stretch(&stretch, &stretch_own, start, end, at, &mut segments);
         }
