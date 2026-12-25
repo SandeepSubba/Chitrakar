@@ -6241,8 +6241,10 @@ export function App() {
    * a file that has been read goes in then. Put in the middle of a stroke
    * it ended the stroke, and the step that ended it was folded into the
    * file's; in the middle of a sentence, the rest of it went to the tools. */
-  const handsFree = useCallback(async (what = "") => {
-    const busy = () => pointersDown.current.size > 0 || !!document.querySelector("textarea.inline-text");
+  const handsFree = useCallback(async (what = "", opens = false) => {
+    // A document takes the page's place, words in the making and all: they
+    // were asked about as it was asked for, and only a press is waited on.
+    const busy = () => pointersDown.current.size > 0 || (!opens && !!document.querySelector("textarea.inline-text"));
     if (!busy()) return;
     // What is said meanwhile is said, and not gathered with what goes wrong
     // as a drop's pictures are placed (`gatherAlerts`): a document that
@@ -6257,7 +6259,7 @@ export function App() {
       while (busy()) {
         if (what && !told && Date.now() - since > 600) {
           told = true;
-          setImporting(`${what} is ready, and goes in when you are done here.`);
+          setImporting(`${what} is ready, and ${opens ? "opens when you let go" : "goes in when you are done here"}.`);
         }
         await new Promise((r) => setTimeout(r, 60));
       }
@@ -15840,6 +15842,15 @@ export function App() {
       : flat;
   };
 
+  /** What a colour changed in the panel reaches of several picked layers:
+   * from a block of text the blocks of text, and from a shape the shapes.
+   * Nothing, where the first has no colour of its own. */
+  const colourGoesTo = ((): string | null => {
+    const kind = selectedLayer?.kind;
+    if (selectionSet.length < 2 || (kind !== "text" && kind !== "vector")) return null;
+    if (selectionSet.every((id) => layerAt(id)?.kind === kind)) return "them all";
+    return kind === "text" ? "the text among them" : "the shapes among them";
+  })();
   /** The palette entry the picked layer's colour stands for, if it stands
    * for one. Shown on the entry itself: a colour reached for by name has
    * to look different from the same colour typed in, since only one of
@@ -15850,8 +15861,10 @@ export function App() {
     // which is what a palette entry gives it (`applyColour`).
     const paint =
       "Vector" in selectedKind
-        ? (selectedKind.Vector.fill ??
-          (selectedKind.Vector.gradient ? null : (selectedKind.Vector.stroke?.color ?? null)))
+        ? // (And a gradient hides the fill under it.)
+          selectedKind.Vector.gradient
+          ? null
+          : (selectedKind.Vector.fill ?? selectedKind.Vector.stroke?.color ?? null)
         : "Text" in selectedKind
           ? selectedKind.Text.fill
           : null;
@@ -16511,9 +16524,12 @@ export function App() {
           const own = (next: AuthoredColor, theirs: AuthoredColor) => {
             const before = fill ? a.fill! : null;
             const mine = flatColor(theirs);
-            if (before && "Cmyk" in before && "Cmyk" in next && "Cmyk" in mine) {
+            if (before && "Cmyk" in before && "Cmyk" in next) {
               const inks = (["c", "m", "y", "k"] as const).filter((i) => before.Cmyk[i] !== next.Cmyk[i]);
-              if (inks.length === 1) return { Cmyk: { ...mine.Cmyk, [inks[0]]: next.Cmyk[inks[0]] } };
+              // (One written in light has no inks to move: left as it is,
+              // where a nudge of black gave it the first one's whole blue.)
+              if (inks.length === 1)
+                return "Cmyk" in mine ? { Cmyk: { ...mine.Cmyk, [inks[0]]: next.Cmyk[inks[0]] } } : theirs;
             }
             return withAlphaOf(next, theirs);
           };
@@ -17217,6 +17233,7 @@ export function App() {
       if (/not found|no such file|cannot find|os error 2\b|os error 3\b/i.test(String(err))) forget(path);
       return false;
     }
+    await handsFree(baseName(path), true);
     if (!(await still())) return null;
     if (importKind(path, bytes.subarray(0, 1024)) !== "document") {
       openForeign(new File([bytes as BlobPart], baseName(path), { type: imageType(path) ?? "" }));
@@ -17358,6 +17375,11 @@ export function App() {
   const openFileRead = (file: File, still: () => boolean | Promise<boolean>): Promise<void> =>
     file.arrayBuffer().then(async (buf) => {
       const bytes = new Uint8Array(buf);
+      // Not under a hand: opened in the middle of a drag, the layer of the
+      // same id in the file went on with it, and the first step in the
+      // opened document's history was a move nobody had made there. And
+      // what the drag did is then asked about, being a step by now.
+      await handsFree(file.name, true);
       if (!(await still())) return;
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
         await saidOpening(file.name, bytes.length, () => openDocumentBytes(bytes, file.name));
@@ -17541,6 +17563,12 @@ export function App() {
           const picture = kind === "svg" || kind === "psd" ? raw : await enginePicture(raw, file.type);
           await handsFree(name);
           if (gone()) return;
+          // One being opened makes the page, as a raw does.
+          if (undoOpen && !untouchedPage(session)) {
+            alert(`Could not open ${name}: the new page was drawn on while it was read, so it could not be opened on it; open it again`);
+            undoOpen();
+            return;
+          }
           const was: [number, number] = [session.width, session.height];
           let id: number;
           // Half a gigabyte of markup is past what there is memory to read.
@@ -17603,12 +17631,16 @@ export function App() {
           }
         } catch (err) {
           alert(kind === "picture" ? unreadable(name, raw, err, verb) : `Could not ${verb} ${name}: ${said(err)}`);
+          // (Once the hand is off the page: what it is drawing is on this
+          // one, and would go on on the one that comes back.)
+          if (undoOpen) await handsFree("", true);
           undoOpen?.();
         } finally {
           if (slow) setImporting(null);
         }
-      }).catch((err) => {
+      }).catch(async (err) => {
         alert(`Could not read ${name}: ${whyUnread(file, err)}`);
+        if (undoOpen) await handsFree("", true);
         undoOpen?.();
       });
     },
@@ -17632,6 +17664,13 @@ export function App() {
             // Another opened since the file was asked for has had this
             // one let go of.
             if (emptied.has(s) || mayComeBack.current?.session !== s) return;
+            // Drawn on while the file was read, the page put up for it is
+            // work: going back threw it away without a word, and the
+            // document it was opened over had been asked about.
+            if (!untouchedPage(liveSession.current)) {
+              nothingComesBack();
+              return;
+            }
             mayComeBack.current = null;
             liveSession.current = s;
             setSession(s);
@@ -17655,7 +17694,7 @@ export function App() {
           }
         : undefined,
     );
-  }, [session, placeImageFile]);
+  }, [session, placeImageFile, nothingComesBack]);
 
   /** A camera's raw file in the develop window: being placed (`layer`
    * null) or developed again (the layer it is). */
@@ -17914,7 +17953,7 @@ export function App() {
       if (!goneOn()) throw new Error(movedMeanwhile);
       // One being opened makes the page: with something on it by now, it was
       // laid on that one instead, shrunk to fit it, without a word.
-      if (d.layer === null && rawUndoOpen.current && session.history_mark() !== began)
+      if (d.layer === null && rawUndoOpen.current && (session.history_mark() !== began || !untouchedPage(session)))
         throw new Error("the new page was drawn on while it was developed, so it could not be opened on it; open it again");
       // (Taken now: a page turned meanwhile was read as one just opened, and
       // the photograph stayed out of the frame it lies over.)
@@ -17946,6 +17985,7 @@ export function App() {
       alert(`Could not develop ${d.name}: ${said(err)}`);
       // An Open that came to nothing: the document it was opened over.
       if (d.layer === null) {
+        if (rawUndoOpen.current) await handsFree("", true);
         rawUndoOpen.current?.();
         rawUndoOpen.current = null;
       }
@@ -18277,6 +18317,8 @@ export function App() {
       await nextPaint();
       await handsFree(ask.name);
       if (gone()) return;
+      if (pdfUndoOpen.current && !untouchedPage(session))
+        throw new Error("the new page was drawn on while its page was drawn, so it could not be opened on it; open it again");
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
       const id = session.place_rgba(drawn.width, drawn.height, drawn.rgba, label) as number;
@@ -18635,6 +18677,7 @@ export function App() {
           alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
         }
         // What was drawn while it was read is asked about, as Open asks.
+        if (bytes !== null) await handsFree(named(doc), true);
         if (bytes !== null && !(await still())) return;
         const all = bytes;
         opened = all !== null && (await saidOpening(doc.name, all.length, () => openDocumentBytes(all, doc.name)));
@@ -21936,52 +21979,65 @@ export function App() {
           {(styles.length > 0 || selected !== null) && (
             <div className="palette styles" role="group" aria-label="Styles">
               <span className="palette-caption">Styles</span>
-              {styles.map((st) => (
-                <button
-                  key={st.name}
-                  className={
-                    selectedLayer?.style === st.name ? "swatch style-chip followed" : "swatch style-chip"
-                  }
-                  style={{
-                    background: st.look.fill ? colorToHex(st.look.fill) : "transparent",
-                    borderColor: st.look.stroke ? colorToHex(st.look.stroke.color) : undefined,
-                    // Its name is written on its fill: in the panel's own
-                    // colour it could not be read on half of them.
-                    color: st.look.fill ? onColour(colorToHex(st.look.fill)) : undefined,
-                  }}
-                  title={macWords(`${st.name} — give this look to what is picked${
-                    st.look.text
-                      ? `, and set text in ${st.look.text.size}px${st.look.text.bold ? " bold" : ""}${
-                          st.look.text.italic ? " italic" : ""
-                        }`
-                      : ""
-                  }; shift-click to keep the picked layer's look under this name, alt-click (or Delete) to forget it`)}
-                  aria-label={`Style ${st.name}`}
-                  dir="auto"
-                  aria-pressed={selectedLayer?.style === st.name}
-                  onKeyDown={chipKeys(() => forgetStyle(st.name))}
-                  onClick={(e) => {
-                    if (e.altKey) e.detail < 2 && forgetStyle(st.name);
-                    else if (e.shiftKey) keepStyle(st.name);
-                    else applyStyle(st.name);
-                  }}
-                >
-                  {/* A style taken off text says so the way text would:
-                      its name in that weight and slant. */}
-                  <span
-                    style={
-                      st.look.text
-                        ? {
-                            fontWeight: st.look.text.bold ? 700 : 400,
-                            fontStyle: st.look.text.italic ? "italic" : "normal",
-                          }
-                        : undefined
+              {styles.map((st) => {
+                // A gradient as it is, over the flat fill it hides, which
+                // the style gives nothing.
+                const stops = st.look.gradient
+                  ? [...gradientStops(st.look.gradient)].sort((a, b) => a.offset - b.offset)
+                  : null;
+                const paint = stops ? (stops[0]?.color ?? null) : (st.look.fill ?? null);
+                return (
+                  <button
+                    key={st.name}
+                    className={
+                      selectedLayer?.style === st.name ? "swatch style-chip followed" : "swatch style-chip"
                     }
+                    style={{
+                      background:
+                        stops && stops.length > 1
+                          ? `linear-gradient(90deg, ${stops.map((s) => `${colorToHex(s.color)} ${Math.round(s.offset * 100)}%`).join(", ")})`
+                          : paint
+                            ? colorToHex(paint)
+                            : "transparent",
+                      borderColor: st.look.stroke ? colorToHex(st.look.stroke.color) : undefined,
+                      // Its name is written on its fill: in the panel's own
+                      // colour it could not be read on half of them.
+                      color: paint ? onColour(colorToHex(paint)) : undefined,
+                    }}
+                    title={macWords(`${st.name} — give this look to what is picked${
+                      st.look.text
+                        ? `, and set text in ${st.look.text.size}px${st.look.text.bold ? " bold" : ""}${
+                            st.look.text.italic ? " italic" : ""
+                          }`
+                        : ""
+                    }; shift-click to keep the picked layer's look under this name, alt-click (or Delete) to forget it`)}
+                    aria-label={`Style ${st.name}`}
+                    dir="auto"
+                    aria-pressed={selectedLayer?.style === st.name}
+                    onKeyDown={chipKeys(() => forgetStyle(st.name))}
+                    onClick={(e) => {
+                      if (e.altKey) e.detail < 2 && forgetStyle(st.name);
+                      else if (e.shiftKey) keepStyle(st.name);
+                      else applyStyle(st.name);
+                    }}
                   >
-                    {st.name.replace(/^Style /, "")}
-                  </span>
-                </button>
-              ))}
+                    {/* A style taken off text says so the way text would:
+                        its name in that weight and slant. */}
+                    <span
+                      style={
+                        st.look.text
+                          ? {
+                              fontWeight: st.look.text.bold ? 700 : 400,
+                              fontStyle: st.look.text.italic ? "italic" : "normal",
+                            }
+                          : undefined
+                      }
+                    >
+                      {st.name.replace(/^Style /, "")}
+                    </span>
+                  </button>
+                );
+              })}
               {selected !== null && (
                 <button
                   className="swatch add"
@@ -24357,8 +24413,8 @@ export function App() {
                   with two picked scaled one, under the box round both. */}
               {selBox && !wholePageLayer && selectionSet.length > 1 && (
                 <p className="props-note" role="note">
-                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity, blend and a colour changed go to
-                  all {selectionSet.length} picked.
+                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity and blend go to all{" "}
+                  {selectionSet.length} picked{colourGoesTo ? `, and a colour changed to ${colourGoesTo}` : ""}.
                 </p>
               )}
               {selBox && !wholePageLayer && (
@@ -29461,7 +29517,7 @@ function KindProps({
               <button
                 key={name}
                 type="button"
-                className={colorToHex(p.color) === hex ? "active" : ""}
+                className={colorToHex(p.color) === colorToHex(authoredOf(hex)) ? "active" : ""}
                 onClick={() =>
                   onEdit(wrap({ PhotoFilter: { ...p, color: authoredOf(hex) } }), false)
                 }

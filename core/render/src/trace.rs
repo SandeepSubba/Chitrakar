@@ -303,7 +303,9 @@ fn despeckle(label: &mut [Option<usize>], w: usize, h: usize) {
 /// even colour, as no slanted edge's blend is — and is two pixels wide, or not
 /// quite between the two: a straight edge that falls between two pixels is a
 /// line of one colour as well, exactly so far from the one to the other, and
-/// kept for a border it rounded a rectangle into a blob.
+/// kept for a border it rounded a rectangle into a blob. What tells a border
+/// one pixel wide from that is a corner: there a border is its own colour
+/// still, where the edge is covered by a part of a part.
 fn settle_blends(
     label: &mut [Option<usize>],
     shown: &[Option<[f32; 3]>],
@@ -333,6 +335,9 @@ fn settle_blends(
     let solid: Vec<bool> = (0..n).map(|k| within[k] * 10 > all[k]).collect();
     // How far each is off the straight way between the two it is between.
     let mut astray = vec![f32::MAX; n];
+    // How far a soft edge's corner would be from the edge itself, for those
+    // two: a part of a part, short of the part.
+    let mut corner = vec![0.0f32; n];
     // Which two solid colours each other one is between, where it is.
     let between: Vec<Vec<(usize, usize)>> = (0..n)
         .map(|k| {
@@ -353,6 +358,7 @@ fn settle_blends(
                     if (0.05..0.95).contains(&t) && off < 24.0 {
                         pairs.push((a, b));
                         astray[k] = astray[k].min(off);
+                        corner[k] = corner[k].max(t * (1.0 - t) * long.sqrt());
                     }
                 }
             }
@@ -384,6 +390,8 @@ fn settle_blends(
     }
     // Of each colour, the pixels that are it exactly and go on so.
     let (mut even, mut wide) = (vec![0usize; n], vec![0usize; n]);
+    // And its corners: those that are its colour still, and those that are not.
+    let (mut kept, mut lost) = (vec![0usize; n], vec![0usize; n]);
     for (i, k) in before.iter().enumerate() {
         let (Some(k), Some(c)) = (k.filter(|k| !going[*k].is_empty()), shown[i]) else {
             continue;
@@ -399,6 +407,30 @@ fn settle_blends(
             })
             .count();
         even[k] += usize::from(off(c, palette[k]) && alike >= 2);
+        // (Turning there: a run of two of its own on from it along and down,
+        // each of the line's one colour. A corner too close to the line to
+        // tell apart says nothing.)
+        let line = |dx: i64, dy: i64| {
+            let one = |s: i64| {
+                (at(&before, x + dx * s, y + dy * s) == Some(k))
+                    .then(|| shown[(y + dy * s) as usize * w + (x + dx * s) as usize])
+                    .flatten()
+            };
+            one(1).zip(one(2)).map(|(a, _)| a)
+        };
+        let far =
+            |a: [f32; 3], b: [f32; 3]| (0..3).map(|j| (a[j] - b[j]).powi(2)).sum::<f32>().sqrt();
+        if corner[k] > 9.0 {
+            let along = line(1, 0).or_else(|| line(-1, 0));
+            let down = line(0, 1).or_else(|| line(0, -1));
+            if let (Some(p), Some(q)) = (along, down) {
+                if far(p, c).max(far(q, c)) < corner[k] / 3.0 {
+                    kept[k] += 1;
+                } else {
+                    lost[k] += 1;
+                }
+            }
+        }
         // In a square of four of its own.
         wide[k] += usize::from([(1, 1), (1, -1), (-1, 1), (-1, -1)].iter().any(|(dx, dy)| {
             [(*dx, 0), (0, *dy), (*dx, *dy)]
@@ -407,7 +439,9 @@ fn settle_blends(
         }));
     }
     for (k, pixels) in going.iter().enumerate() {
-        if even[k] * 10 >= all[k] * 6 && (wide[k] * 10 >= all[k] * 6 || astray[k] > 3.0) {
+        if even[k] * 10 >= all[k] * 6
+            && (wide[k] * 10 >= all[k] * 6 || astray[k] > 3.0 || kept[k] > lost[k])
+        {
             continue;
         }
         // Most of them, or it is a colour that is elsewhere as well.
@@ -751,6 +785,27 @@ mod tests {
                 "the border of {wide}: {:?}",
                 traced.iter().map(|t| t.color).collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// A border one pixel wide, of a colour just between the two it parts,
+    /// is kept, and the rules inside it.
+    #[test]
+    fn a_border_a_pixel_wide_between_its_two_colours_is_kept() {
+        let row = |x: usize, y: usize| match (x, y) {
+            (x, y) if !(20..106).contains(&x) || !(20..61).contains(&y) => 32,
+            (x, y) if (x - 20) % 17 == 0 || y == 20 || y == 60 => 153,
+            _ => 255u8,
+        };
+        let card = |x: usize, y: usize| match (x, y) {
+            (x, y) if !(20..106).contains(&x) || !(20..61).contains(&y) => 30,
+            (x, y) if x == 20 || x == 105 || y == 20 || y == 60 => 128,
+            _ => 255u8,
+        };
+        for at in [&row as &dyn Fn(usize, usize) -> u8, &card] {
+            let px = flat(128, |x, y| [at(x as usize, y as usize); 3]);
+            let traced = trace_picture(&px, 128, 128, 6, 1.0);
+            assert_eq!(traced.len(), 3, "the ground, the border and the fill");
         }
     }
 

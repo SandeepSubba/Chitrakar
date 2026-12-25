@@ -2119,12 +2119,19 @@ impl Session {
                 // A layer's outline and its placing changed together — an
                 // anchor dragged, which rewrites the path and where it
                 // sits — is an edit of that layer, not "Multiple edits".
+                // And its live copies placed again with it where the path
+                // begins somewhere new (`following_path`) are its as well.
                 many if {
                     let one = |c: &Command| match c {
                         Command::SetKind { id, .. } | Command::SetTransform { id, .. } => Some(*id),
                         _ => None,
                     };
-                    one(&many[0]).is_some() && many.iter().all(|c| one(c) == one(&many[0]))
+                    let first = one(&many[0]);
+                    let redrawn = matches!(many[0], Command::SetKind { .. });
+                    first.is_some()
+                        && many
+                            .iter()
+                            .all(|c| one(c) == first || (redrawn && self.places_copies(c)))
                 } =>
                 {
                     match &many[0] {
@@ -2141,6 +2148,20 @@ impl Session {
                     _ => "Multiple edits".into(),
                 },
             },
+        }
+    }
+
+    /// Whether a command places live copies and nothing else, or keeps the
+    /// comps in step with them: what `following_path` gives.
+    fn places_copies(&self, cmd: &Command) -> bool {
+        match cmd {
+            Command::SetTransform { id, .. } => self
+                .doc
+                .node(*id)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Instance { .. })),
+            Command::SetComps { .. } => true,
+            Command::Batch(cmds) => cmds.iter().all(|c| self.places_copies(c)),
+            _ => false,
         }
     }
 
@@ -26005,6 +26026,158 @@ mod tests {
         ]))
         .unwrap();
         assert!(s.comp_showing("Poster"), "and after the app's drag");
+    }
+
+    /// An anchor dragged on a path with live copies is an edit of the path,
+    /// its copies placed again with it.
+    #[test]
+    fn an_anchor_dragged_on_a_copied_path_is_said_as_its_edit() {
+        let mut s = Session::new(200, 200, chitrakar_color::ColorMode::Rgb);
+        let root = s.document().root();
+        let path = |points: Vec<[f32; 2]>| VectorShape::Path {
+            points,
+            closed: true,
+            smooth: false,
+            handles: Vec::new(),
+            subpaths: Vec::new(),
+        };
+        let star =
+            chitrakar_doc::Node::vector("star", path(vec![[0.0, 0.0], [60.0, 0.0], [30.0, 50.0]]));
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(star.clone()),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        for index in 1..3 {
+            let mut copy = star.clone();
+            copy.name = format!("copy {index}");
+            copy.kind = NodeKind::Instance {
+                of: id,
+                replaces: Vec::new(),
+            };
+            copy.transform = Transform::translation(70.0 * index as f32, 0.0);
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(copy),
+            })
+            .unwrap();
+        }
+        let mut moved = star.kind.clone();
+        if let NodeKind::Vector { shape, .. } = &mut moved {
+            *shape = path(vec![[0.0, 0.0], [70.0, 0.0], [40.0, 50.0]]);
+        }
+        let placed = Transform::translation(-10.0, 0.0);
+        let follow = s.following_path(id, placed).expect("its copies follow");
+        s.apply(Command::Batch(vec![
+            Command::SetKind {
+                id,
+                kind: Box::new(moved),
+            },
+            Command::SetTransform {
+                id,
+                transform: placed,
+            },
+            follow,
+        ]))
+        .unwrap();
+        assert_eq!(
+            s.history_labels().0.last().map(String::as_str),
+            Some("Edit star")
+        );
+    }
+
+    /// What is held to a half-shown layer is faded by it once in an SVG,
+    /// whatever effects it wears; and copies of a layer with a shadow are
+    /// written in their own time.
+    #[test]
+    fn an_svg_fades_a_held_layer_once_under_its_effects() {
+        use chitrakar_doc::Effect;
+        let rgb = |r, g, b| chitrakar_color::AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let shadow = Effect::DropShadow {
+            dx: 5.0,
+            dy: 5.0,
+            blur: 4.0,
+            color: rgb(0.0, 0.0, 0.0),
+            opacity: 0.8,
+            spread: 0.0,
+        };
+        let outline = Effect::Outline {
+            width: 5.0,
+            color: rgb(0.1, 0.4, 1.0),
+            opacity: 1.0,
+        };
+        let blur = Effect::Blur { sigma: 2.0 };
+        for effects in [
+            vec![shadow.clone()],
+            vec![outline],
+            vec![blur.clone()],
+            vec![blur, shadow],
+        ] {
+            let mut s = Session::new(200, 150, chitrakar_color::ColorMode::Rgb);
+            let root = s.document().root();
+            let mut add = |index: usize, (w, h): (f32, f32), at: (f32, f32), color, opacity, fx| {
+                let mut n = chitrakar_doc::Node::vector(
+                    "box",
+                    VectorShape::Rect {
+                        width: w,
+                        height: h,
+                        radius: 0.0,
+                    },
+                );
+                if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                    *fill = Some(color);
+                }
+                n.transform = Transform::translation(at.0, at.1);
+                n.opacity = opacity;
+                n.clipped = index == 2;
+                n.effects = fx;
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(n),
+                })
+                .unwrap();
+            };
+            add(
+                0,
+                (200.0, 150.0),
+                (0.0, 0.0),
+                rgb(1.0, 1.0, 1.0),
+                1.0,
+                vec![],
+            );
+            add(
+                1,
+                (160.0, 110.0),
+                (20.0, 20.0),
+                rgb(0.8, 0.7, 0.3),
+                0.6,
+                vec![],
+            );
+            add(
+                2,
+                (100.0, 60.0),
+                (50.0, 45.0),
+                rgb(0.1, 0.2, 0.6),
+                1.0,
+                effects.clone(),
+            );
+            let page = chitrakar_render::render(s.document()).unwrap();
+            let svg = s.export_svg().unwrap();
+            let mut back = Session::new(200, 150, chitrakar_color::ColorMode::Rgb);
+            back.place_svg(svg.as_bytes(), "back").unwrap();
+            let read = chitrakar_render::render(back.document()).unwrap();
+            for (x, y) in [(100, 75), (30, 30), (151, 80)] {
+                let (p, q) = (page.get(x, y), read.get(x, y));
+                assert!(
+                    (p.r - q.r).abs().max((p.b - q.b).abs()) < 0.02,
+                    "{effects:?} at {x},{y}: {p:?} on the page, {q:?} from its SVG"
+                );
+            }
+        }
     }
 
     /// An original's anchors moved to a new origin leave its live copies, and

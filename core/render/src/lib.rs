@@ -4085,22 +4085,17 @@ fn lay_clone(
     let blend = behind.blend;
     // Whatever it is held to cuts what it laid before
     // anything is made of it, so the effects grow from the
-    // shape that will really be seen; blurred, it is cut again
-    // (`draw_effected`).
-    let cut = |laid: &mut Surface| {
-        if let Some(c) = cover {
-            for y in region.y0..region.y1 {
-                for x in region.x0..region.x1 {
-                    let a = c.alpha[at_in(c.origin, c.width, x, y)];
-                    let i = (y * laid.width + x) as usize;
-                    laid.pixels[i] = scale_alpha(laid.pixels[i], a);
-                }
+    // shape that will really be seen; out of focus, it is
+    // blurred before that (`draw_effected`).
+    wear_blur(&mut laid, (0, 0), region, &node.effects, parent);
+    if let Some(c) = cover {
+        for y in region.y0..region.y1 {
+            for x in region.x0..region.x1 {
+                let a = c.alpha[at_in(c.origin, c.width, x, y)];
+                let i = (y * laid.width + x) as usize;
+                laid.pixels[i] = scale_alpha(laid.pixels[i], a);
             }
         }
-    };
-    cut(&mut laid);
-    if wear_blur(&mut laid, (0, 0), region, &node.effects, parent) {
-        cut(&mut laid);
     }
     if let Some(tint) = overlay_tint(doc, &node.effects) {
         wear_overlay(&mut laid, (0, 0), region, tint);
@@ -4190,9 +4185,8 @@ fn lay_levels(
             Level::Wear(node, space) => {
                 // What is held to it is held to it blurred, as it is to
                 // any blurred layer.
-                if wear_blur(&mut pic, (0, 0), region, &node.effects, *space) {
-                    wear_blur(&mut shape, (0, 0), region, &node.effects, *space);
-                }
+                wear_blur(&mut pic, (0, 0), region, &node.effects, *space);
+                wear_blur(&mut shape, (0, 0), region, &node.effects, *space);
                 if let Some(tint) = overlay_tint(doc, &node.effects) {
                     wear_overlay(&mut pic, (0, 0), region, tint);
                 }
@@ -5158,9 +5152,12 @@ fn draw_effected(
         )?;
         // Cut the layer to what it is clipped to before anything is made
         // of it, so its effects grow from the shape that will actually be
-        // seen rather than from the whole of it. Then out of focus: what
-        // shows of it is blurred, and cut again, so the blur stays inside
-        // what it is held to as a shadow does and its edge there is sharp.
+        // seen rather than from the whole of it. Out of focus before that:
+        // the whole of it is blurred and then cut, once, so the blur stays
+        // inside what it is held to and its edge there is sharp. Cut before
+        // the blur as well, a layer held to a half-shown one was faded by
+        // it twice — a photograph on a card at half came down at a quarter
+        // — and one filling its card let the card through round its edges.
         let cut = |layer: &mut Surface| {
             if let Some(c) = cover {
                 for y in layer_clip.y0..layer_clip.y1 {
@@ -5172,10 +5169,8 @@ fn draw_effected(
                 }
             }
         };
+        wear_blur(&mut layer, origin, layer_clip, &node.effects, parent);
         cut(&mut layer);
-        if wear_blur(&mut layer, origin, layer_clip, &node.effects, parent) {
-            cut(&mut layer);
-        }
         let taken = capture.map(|_| Cover {
             alpha: layer.pixels.iter().map(|p| p.a).collect(),
             origin,
@@ -7700,17 +7695,16 @@ fn wear_overlay(pic: &mut Surface, origin: (u32, u32), region: ClipRect, tint: (
 /// `space`. Past the layer's surface there is nothing, not its edge
 /// repeated: a layer blurred is soft all the way round, and a surface
 /// cut short by the page's edge is given room before it gets here.
-/// Whether there was anything to blur.
 fn wear_blur(
     pic: &mut Surface,
     origin: (u32, u32),
     region: ClipRect,
     effects: &[Effect],
     space: Transform,
-) -> bool {
+) {
     let sigma = Effect::blur_of(effects) * max_scale(space);
     if !sigma.is_finite() || sigma <= 0.01 {
-        return false;
+        return;
     }
     blur::gaussian_blur(
         pic,
@@ -7718,7 +7712,6 @@ fn wear_blur(
         sigma,
         blur::Beyond::Nothing,
     );
-    true
 }
 
 fn scale_alpha(px: LinearRgba, s: f32) -> LinearRgba {
@@ -36928,6 +36921,37 @@ mod tests {
             }
         }
         assert!(outside > 1000);
+        // Held to one half shown, it is as faded by that as it was before it
+        // was blurred, and no more; and one filling what holds it fills it
+        // to its edge.
+        for soft in [false, true] {
+            let mut doc = Document::new(80, 60, ColorMode::Rgb);
+            let root = doc.root();
+            let mut card = filled_rect("card", 50.0, 40.0, rgb(1.0, 1.0, 1.0));
+            card.transform = Transform::translation(15.0, 10.0);
+            card.opacity = 0.5;
+            let mut picture = filled_rect("picture", 80.0, 60.0, rgb(0.1, 0.2, 0.8));
+            picture.clipped = true;
+            if soft {
+                picture.effects = vec![blur(3.0)];
+            }
+            for (index, node) in [*card, *picture].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            let shown = render(&doc).unwrap();
+            for (x, y) in [(40, 30), (15, 30), (64, 10)] {
+                let p = shown.get(x, y);
+                assert!(
+                    (p.a - 0.75).abs() < 2e-3,
+                    "{x},{y} blurred {soft}: {p:?} is not a half over a half"
+                );
+            }
+        }
         // And a layer held to the blurred one follows its soft edge.
         let mut doc = page(56, 44, (19.2, 15.4), vec![blur(2.5)], None);
         let root = doc.root();

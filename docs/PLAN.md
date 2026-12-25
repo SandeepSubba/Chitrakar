@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-first: a blur on
+     a layer clipped to a half-shown one faded it twice, and files that finished
+     opening while the page was drawn on took the drawing away; both fixed, with
+     ten smaller.
      The hundred-and-fiftieth: an original's anchors moved without its live copies
      sliding, rectangles traced as rectangles, brush strokes whole at their wide
      ends in SVG and PDF, and files read though the tab is out of sight.
@@ -13704,6 +13708,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-first audit (December 2026).** Its check of
+  round 150: a raw, a picture or a PDF opened onto a new page that was drawn on
+  while it was read is refused and the page stays as it was drawn, where the
+  document it was opened over came back and the drawing went; a border one
+  pixel wide, of a colour just between the two it parts, is kept by Picture to
+  shapes (`settle_blends`: at its corners it is its own colour still, where a soft
+  edge is a part of a part); an anchor dragged on a path with live copies is "Edit
+  Path 1" in the history (`places_copies`); and an SVG's ids are counted and not
+  looked for (`fresh_def_id`), where sixteen hundred copies of a shape with a
+  shadow took a minute and take a twentieth of a second. Limits: a marquee or a
+  guide on the new page counts as drawn on; a one-pixel rule that ends without a
+  corner between a dark and a light field is taken for a soft edge; one in four
+  rectangles at odd places is traced with a corner taken off; the right button in
+  the middle of a guide's drag opens the canvas's menu; a stylesheet's `1e40px`
+  refuses the file.
+  Its editing pass, selections and masks: a layer out of focus and held to
+  another is blurred whole and then cut, once, on the page, on the graphics card
+  and in an SVG, as a PSD has it; it was cut, blurred and cut again, so held to a
+  card at half it came down at a quarter, and one filling its card let the card
+  through round its edges. And in an SVG a layer held to a half-shown one and
+  wearing a shadow or an outline is faded by it once (`Wearing::Held`: the wrapper
+  round the effects is as whole as what holds it is anywhere). Limits: held to one
+  that fades across it, a layer with a shadow or an outline is still faded twice
+  in an SVG; a shadow shows through an opaque layer held to a half-shown one,
+  where a PSD takes it out; an inner shadow held so comes back from an SVG a
+  little strong, and an outline held to one under half shown not at all; a piece
+  of a layer in a frame, cut by a region that runs past the frame, is pasted on
+  the page; the graphics card's outlines round stars differ by a pixel in
+  places.
+  Its files pass, drafts, tabs and offline: a document that finishes being
+  read in the middle of a drag waits for the hand (`handsFree`), and what the
+  drag did is asked about, where a layer of the same number in the opened file
+  was dragged on; and a file that would not open waits for it as well before the
+  document it was opened over comes back. Limits: a draft written while the
+  document's name is being typed anew comes back "untitled"; a document that names
+  a font it does not hold says so as it opens and not from its draft.
+  Its interface pass, colour and styles: one ink nudged leaves the shapes
+  among the picked that are filled in light as they are; a style kept from a
+  gradient shows the gradient on its chip; the palette's chip is not lit for a
+  colour under a gradient; the note over several picked layers says which of them
+  a colour reaches (`colourGoesTo`); and Photo filter's glass is shown for what it
+  is. Limits: Select › Same fill colour tells an ink from the light that looks the
+  same; a palette chip pressed with a linked copy or a group picked colours
+  nothing and does not say so; a brush's width is kept whole; "Follows the style"
+  is the first picked layer's, where Detach is for all.
   **A hundred-and-fiftieth audit (December 2026).** Its check of
   round 149: a raw opened as a document whose new page was drawn on while it
   developed says so, where it was shrunk onto that page (`finishDevelopNow`);
@@ -15254,9 +15303,7 @@ without reading anything else.*
   base, not atop it — under a half-shown, feathered or antialiased base
   the base's colour shows through an opaque clipped layer and the run is
   more opaque than its base, where Photoshop's clipping keeps the base's
-  alpha (and a PSD from either side differs at such edges); a clipped
-  layer's live Blur is the blur of what shows on the page and of the
-  whole layer in a PSD; merging layers not next to each other drops what
+  alpha (and a PSD from either side differs at such edges); merging layers not next to each other drops what
   lay between under the merge, unsaid; a layer clipped to a masked
   adjustment shows over the whole page; Select › Modify › Feather sets
   the bar's feather for the regions after; an inner shadow on text in a

@@ -29873,6 +29873,154 @@ assert(
   await ctx.close();
 }
 
+// 9fn. The hundred-and-fifty-first audit. A nudge of one ink with a shape
+// painted in light picked as well leaves that one its colour; a style kept
+// from a gradient shows the gradient; and the note over several picked layers
+// says which of them a colour reaches.
+{
+  await newDocument(600, 400, "cmyk");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 600) * b.width, b.y + (y / 400) * b.height];
+  const rect = async (x0, y0, x1, y1) => {
+    await page.keyboard.press("r");
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 4 });
+    await page.mouse.up();
+    await page.keyboard.press("v");
+    await page.waitForTimeout(150);
+  };
+  await rect(20, 20, 120, 100);
+  await page.setInputFiles('input[accept^="image/*,"]', {
+    name: "leaf.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#20a040"/></svg>',
+    ),
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length > 1);
+  await page.waitForTimeout(300);
+  const leaf = await canvasPixel(180, 50);
+  await page.locator(".layer-list li", { hasText: "Rect 1" }).locator(".layer-name").click();
+  await page.locator(".layer-list li", { hasText: "Path" }).first().locator(".layer-name").click({ modifiers: [MOD] });
+  await page.waitForTimeout(150);
+  await page.locator('input[aria-label="K ink"]').focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(250);
+  const nudged = await canvasPixel(180, 50);
+  assert(
+    leaf[1] > leaf[0] + 60 && leaf.join() === nudged.join(),
+    `a nudge of black leaves the green shape green (${leaf} then ${nudged})`,
+  );
+
+  await newDocument(600, 400, "rgb");
+  await rect(20, 20, 160, 120);
+  await page.selectOption('[aria-label="Fill type"]', "linear");
+  await page.waitForTimeout(150);
+  await page.locator('[aria-label="Keep as a style"]').click();
+  await page.waitForTimeout(250);
+  const chip = await page
+    .locator('[aria-label="Styles"] .style-chip')
+    .first()
+    .evaluate((e) => e.style.background || e.style.backgroundImage);
+  assert(chip.includes("linear-gradient"), `a gradient's style chip shows the gradient (${chip.slice(0, 60)})`);
+  await page.keyboard.press("t");
+  await page.mouse.click(...at(300, 250));
+  await page.waitForTimeout(300);
+  await page.keyboard.type("Sale");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("v");
+  await page.locator(".layer-list li", { hasText: "Rect 1" }).locator(".layer-name").click();
+  await page.locator(".layer-list li", { hasText: "Text 2" }).locator(".layer-name").click({ modifiers: [MOD] });
+  await page.waitForTimeout(200);
+  const note = await page.locator(".props-note").first().innerText();
+  assert(/a colour changed to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
+}
+
+// 9fo. The same audit's files pass. A document that finishes being read in
+// the middle of a drag waits for the hand, and what the drag did is asked
+// about; and a picture opened on a page drawn on meanwhile leaves the page.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  await ctx.addInitScript(() => {
+    const read = Blob.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      if (/^slow/.test(this.name)) await new Promise((r) => setTimeout(r, 900));
+      return read.call(this);
+    };
+  });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => {
+    said.push(`${d.type()}: ${d.message()}`);
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1000);
+  const g = await p.locator("#engine-page").boundingBox();
+  const names = async () => (await p.locator(".layer-list li .layer-name").allTextContents()).map((t) => t.trim());
+  const named = () => p.locator('input[aria-label="Document name"]').inputValue();
+  await p.keyboard.press("r");
+  await p.mouse.move(g.x + 100, g.y + 100);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 200, g.y + 180, { steps: 4 });
+  await p.mouse.up();
+  const [kept] = await Promise.all([p.waitForEvent("download"), p.keyboard.press("Control+s")]);
+  const { readFileSync } = await import("node:fs");
+  const file = readFileSync(await kept.path());
+  await p.keyboard.press("e");
+  await p.waitForTimeout(300);
+  said.length = 0;
+  await p
+    .locator('input[accept^=".chitra,"]')
+    .setInputFiles({ name: "slow.chitra", mimeType: "application/zip", buffer: file });
+  await p.mouse.move(g.x + 300, g.y + 100);
+  await p.mouse.down();
+  await p.mouse.move(g.x + 380, g.y + 180, { steps: 4 });
+  await p.waitForTimeout(1500);
+  const held = await named();
+  await p.mouse.up();
+  await p.waitForFunction(
+    () => document.querySelector('input[aria-label="Document name"]')?.value === "slow",
+    null,
+    { timeout: 10000 },
+  );
+  await p.waitForTimeout(300);
+  const [there, asked] = [await names(), said.filter((s) => /^confirm/.test(s)).length];
+  assert(
+    held !== "slow" && there.join() === "Rect 1" && asked === 1,
+    `a document read in the middle of a drag waits, and asks about what was drawn (${held}; ${there}; ${asked})`,
+  );
+
+  said.length = 0;
+  await p.locator('input[accept^=".chitra,"]').setInputFiles({
+    name: "slowleaf.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="90" height="60"/></svg>'),
+  });
+  await p.waitForFunction(
+    () => document.querySelector('input[aria-label="Document name"]')?.value === "slowleaf",
+    null,
+    { timeout: 10000, polling: 30 },
+  );
+  const b = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("e");
+  await p.mouse.move(b.x + 60, b.y + 60);
+  await p.mouse.down();
+  await p.mouse.move(b.x + 160, b.y + 120, { steps: 4 });
+  await p.waitForTimeout(1300);
+  await p.mouse.up();
+  await p.waitForTimeout(700);
+  const left = await names();
+  assert(
+    left.length === 1 && /^Ellipse/.test(left[0]) && said.some((s) => /was drawn on while it was read/.test(s)),
+    `a picture opened on a page drawn on meanwhile says so and leaves the page (${left}; ${said})`,
+  );
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

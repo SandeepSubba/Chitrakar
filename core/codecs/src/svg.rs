@@ -16,6 +16,7 @@ use std::fmt::Write;
 /// Serialize the document's renderable tree as an SVG string.
 pub fn export_svg(doc: &Document) -> Result<String, DocError> {
     LAYER_IDS.with(|ids| ids.borrow_mut().clear());
+    DEF_IDS.with(|ids| ids.borrow_mut().clear());
     WITHIN.with(|w| w.borrow_mut().clear());
     let mut out = String::new();
     // Text is set at our own advances, its underlines and strikes drawn
@@ -193,7 +194,7 @@ fn write_children(
     let pad = "  ".repeat(depth);
     for &child in doc.children_of(group)? {
         if let Some(sigma) = softening(doc, child) {
-            let name = fresh_def_id(defs, &format!("soft{}", child.0));
+            let name = fresh_def_id(&format!("soft{}", child.0));
             // Where the filter is allowed to write. SVG's default is a
             // box a tenth larger than what is being filtered, which cuts
             // a blur off well inside its own spread; and the region is
@@ -336,6 +337,15 @@ fn write_node(
                 node
             };
         let pad = "  ".repeat(depth);
+        // A layer confined to the one below it is the same idea one level
+        // out: SVG has no clipping to another layer's alpha, so what that
+        // layer lets through travels as a mask of its own, on a wrapper
+        // outside the layer's own.
+        let confined = if held {
+            clip_attrs(doc, child, 1.0, defs)
+        } else {
+            String::new()
+        };
         // A layer's effects travel as a filter on a wrapper outside all
         // of its own: outside its transform, since an offset is written in
         // the space the layer sits in; outside its mask and what it is
@@ -347,29 +357,51 @@ fn write_node(
         // blend with it — a filter isolates what is inside it, so a blend
         // left on the layer would meet nothing — which brings the effects
         // down by the blend too, as the engine does.
-        let effects = effect_filter(doc, child, defs);
+        //
+        // Held and out of focus, the blur is a filter of its own inside
+        // what holds it: the engine blurs the whole layer and then cuts it.
+        let inner_blur = !confined.is_empty();
+        let blurred = if inner_blur {
+            effect_filter(doc, child, defs, Wearing::Blur)
+        } else {
+            None
+        };
+        // What holds it, as whole as it is anywhere: the wrapper round the
+        // effects takes the layer a second time, and one half shown took it
+        // down to a quarter.
+        let most = chitrakar_render::clip_base(doc, child)
+            .ok()
+            .flatten()
+            .filter(|_| inner_blur)
+            .map_or(1.0, |base| {
+                chitrakar_render::held_at_most(doc, base).clamp(0.0, 1.0)
+            });
+        let effects = effect_filter(
+            doc,
+            child,
+            defs,
+            if inner_blur {
+                Wearing::Held(most)
+            } else {
+                Wearing::All
+            },
+        );
         // A mask is authored in the space the layer sits in, so it goes
         // on a wrapper that carries no transform of its own: SVG reads a
         // userSpaceOnUse mask in the space in force where it is
         // referenced, and the layer's own transform belongs inside that.
         let masked = mask_attrs(doc, child, defs);
-        // A layer confined to the one below it is the same idea one level
-        // out: SVG has no clipping to another layer's alpha, so what that
-        // layer lets through travels as a mask of its own, on a wrapper
-        // outside the layer's own.
-        let confined = if held {
-            clip_attrs(doc, child, defs)
-        } else {
-            String::new()
-        };
         // The outermost wrapper takes the layer's blend: a filter and a
         // mask each isolate what is inside them, so a blend left on the
         // layer would meet nothing — a masked Overlay layer came out of a
         // reader as no blend at all. On the wrapper it brings down what
         // the layer makes, masked and with its effects, which is what the
         // engine brings down.
-        let wrapped =
-            !cut.is_empty() || effects.is_some() || !masked.is_empty() || !confined.is_empty();
+        let wrapped = !cut.is_empty()
+            || effects.is_some()
+            || !masked.is_empty()
+            || !confined.is_empty()
+            || blurred.is_some();
         // A copy of a blended layer, faded: its `<g>` is isolated by the
         // fade alone, so it takes the blend it copies on itself.
         let faded_copy = !wrapped
@@ -424,7 +456,9 @@ fn write_node(
         // it so the shadow shows only where the base does.
         // Only where an effect reaches out past the layer: an inner
         // shadow and a bevel stay inside what shows, which is cut already.
-        // A blur softens what shows out past it, and is kept in as well.
+        // As whole as what holds it is anywhere, so what the wrapper takes
+        // of the layer again is nothing where that is even; the effects
+        // under the layer are fainter by the rest (`Wearing::Held`).
         let held_again = effects.is_some()
             && !confined.is_empty()
             && node.effects.iter().any(|e| {
@@ -432,12 +466,16 @@ fn write_node(
                     e,
                     chitrakar_doc::Effect::DropShadow { .. }
                         | chitrakar_doc::Effect::Outline { .. }
-                        | chitrakar_doc::Effect::Blur { .. }
                 )
             });
         if held_again {
+            let around = if (1e-3..1.0 - 1e-4).contains(&most) {
+                clip_attrs(doc, child, 1.0 / most, defs)
+            } else {
+                confined.clone()
+            };
             let blend = std::mem::take(&mut blend);
-            let _ = writeln!(out, "{pad}<g{confined}{blend}>");
+            let _ = writeln!(out, "{pad}<g{around}{blend}>");
         }
         if let Some(filter) = &effects {
             let blend = std::mem::take(&mut blend);
@@ -446,6 +484,10 @@ fn write_node(
         if !confined.is_empty() {
             let blend = std::mem::take(&mut blend);
             let _ = writeln!(out, "{pad}<g{confined}{blend}>");
+        }
+        if let Some(filter) = &blurred {
+            let blend = std::mem::take(&mut blend);
+            let _ = writeln!(out, r#"{pad}<g filter="url(#{filter})"{blend}>"#);
         }
         if !masked.is_empty() {
             let blend = std::mem::take(&mut blend);
@@ -648,12 +690,7 @@ fn write_node(
                 // on the same element that carries the frame's transform.
                 // Named for this writing of the frame: a copy writes it
                 // again at another place, where it may round differently.
-                let mut name = format!("frame{}", child.0);
-                let mut k = 0;
-                while defs.contains(&format!(r#"id="{name}""#)) {
-                    k += 1;
-                    name = format!("frame{}_{k}", child.0);
-                }
+                let name = fresh_def_id(&format!("frame{}", child.0));
                 // Cut where the engine cuts it. An upright frame's edge is
                 // a page edge and is rounded to whole pixels of the page
                 // rather than antialiased; written as its exact box, the
@@ -948,8 +985,7 @@ fn write_node(
                                     // Cut to the shape, as the engine's
                                     // band lies inside it.
                                     let cut = if offset > 0.0 && r > 0.0 && r <= offset {
-                                        let name =
-                                            fresh_def_id(defs, &format!("inside{}", child.0));
+                                        let name = fresh_def_id(&format!("inside{}", child.0));
                                         let _ = writeln!(
                                             defs,
                                             r#"<clipPath id="{name}"><rect width="{width}" height="{height}" rx="{r}"/></clipPath>"#
@@ -1453,7 +1489,7 @@ fn write_node(
                 let guide = chitrakar_render::text::guide_points(spec);
                 // Defined where the text is, so asked of what is written
                 // so far as well as of the defs.
-                let guide_name = fresh_def_id_in(&[defs, out], &format!("guide{}", child.0));
+                let guide_name = fresh_def_id(&format!("guide{}", child.0));
                 // Round a closed one the words go on past where it begins,
                 // and a reader draws none past the end of its path or
                 // before its start: so it is written as many times over as
@@ -1754,6 +1790,9 @@ fn write_node(
         if !masked.is_empty() {
             let _ = writeln!(out, "{pad}</g>");
         }
+        if blurred.is_some() {
+            let _ = writeln!(out, "{pad}</g>");
+        }
         if !confined.is_empty() {
             let _ = writeln!(out, "{pad}</g>");
         }
@@ -1768,6 +1807,16 @@ fn write_node(
         }
     }
     Ok(())
+}
+
+/// Which of a layer's effects a filter is for.
+#[derive(Clone, Copy)]
+enum Wearing {
+    All,
+    /// Its blur alone, inside what holds the layer.
+    Blur,
+    /// The rest, round what holds it, which lets this much through at most.
+    Held(f32),
 }
 
 /// A layer's effects as an SVG filter, written into the defs; its id, or
@@ -1786,8 +1835,18 @@ fn write_node(
 /// Before this every effect was left out, so every exported shadow and
 /// outline simply was not there — found by having a reader that is not
 /// us draw the pages nobody wrote and comparing only what they cover.
-fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String> {
+fn effect_filter(
+    doc: &Document,
+    id: NodeId,
+    defs: &mut String,
+    wearing: Wearing,
+) -> Option<String> {
     let node = doc.node(id).ok()?;
+    // What goes under the layer, as faint as what it is held to leaves it.
+    let under_at = match wearing {
+        Wearing::Held(most) => most,
+        _ => 1.0,
+    };
     // What the engine draws effects for: a layer with a silhouette. An
     // adjustment, a filter and a copy of one have none.
     if node.effects.is_empty()
@@ -1904,6 +1963,8 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
             // Taken before everything else, wherever it is written
             // (`blurred_first` below).
             chitrakar_doc::Effect::Blur { .. } => continue,
+            // Not the blur's to say.
+            _ if matches!(wearing, Wearing::Blur) => continue,
             // Every pixel of the layer `w` of the way to the colour at its
             // own cover: the colour cut to the layer, weighed `w` against
             // the layer at `1 - w` — premultiplied and in linear light,
@@ -1942,7 +2003,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                 let _ = write!(
                     body,
                     r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}"/>"#,
-                    tint(color, *opacity)
+                    tint(color, *opacity * under_at)
                 );
                 under.push(name);
             }
@@ -1996,7 +2057,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
                     body,
                     r#"<feMerge result="{name}g">{}</feMerge><feFlood {}/><feComposite in2="{name}g" operator="in" result="{name}"/>"#,
                     grown.concat(),
-                    tint(color, *opacity)
+                    tint(color, *opacity * under_at)
                 );
                 under.push(name);
             }
@@ -2127,7 +2188,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
     // alpha beside it, and everything above that read the layer reads
     // these instead.
     let soft = spread(chitrakar_doc::Effect::blur_of(&node.effects));
-    if soft > 0.0 {
+    if soft > 0.0 && !matches!(wearing, Wearing::Held(_)) {
         let swap = |s: &str| {
             s.replace(r#""SourceGraphic""#, r#""fxsoft""#)
                 .replace(r#""SourceAlpha""#, r#""fxsofta""#)
@@ -2153,7 +2214,7 @@ fn effect_filter(doc: &Document, id: NodeId, defs: &mut String) -> Option<String
         let _ = write!(merge, r#"<feMergeNode in="{n}"/>"#);
     }
     merge.push_str("</feMerge>");
-    let filter = fresh_def_id(defs, &format!("effects{}", id.0));
+    let filter = fresh_def_id(&format!("effects{}", id.0));
     let _ = writeln!(
         defs,
         r#"<filter id="{filter}" filterUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}">{body}{merge}</filter>"#
@@ -2174,7 +2235,7 @@ fn mask_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
     };
     let (w, h) = (m.width, m.height);
     let [x, y] = m.origin;
-    let name = fresh_def_id(defs, &format!("mask{}", id.0));
+    let name = fresh_def_id(&format!("mask{}", id.0));
     let _ = writeln!(
         defs,
         r#"<mask id="{name}" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></mask>"#,
@@ -2185,25 +2246,25 @@ fn mask_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
 
 /// An id for something written into the defs, not yet given in this
 /// file: a layer an original and its live copy both write is written
-/// twice, and an id is one to a file.
-fn fresh_def_id(defs: &str, base: &str) -> String {
-    fresh_def_id_in(&[defs], base)
-}
-
-/// The same, asked of every text an id may already be given in.
-fn fresh_def_id_in(texts: &[&str], base: &str) -> String {
-    let mut name = base.to_string();
-    let mut k = 0;
-    while texts.iter().any(|t| t.contains(&format!(r#"id="{name}""#))) {
-        k += 1;
-        name = format!("{base}_{k}");
+/// twice, and an id is one to a file. Counted for each layer and use, not
+/// looked for in what is written: sixteen hundred copies of a shape with a
+/// shadow searched the file for every id before theirs, a minute's work.
+fn fresh_def_id(base: &str) -> String {
+    let k = DEF_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        let next = ids.entry(base.to_string()).or_insert(0usize);
+        *next += 1;
+        *next - 1
+    });
+    match k {
+        0 => base.to_string(),
+        k => format!("{base}_{k}"),
     }
-    name
 }
 
 /// The same for a clipped layer, whose mask is the picture the layer
-/// below it makes. Empty when the layer is not clipped to anything.
-fn clip_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
+/// below it makes, let through `gain` times over. Empty when the layer is not clipped to anything.
+fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> String {
     // A layer among a copy's stand-ins is held to the one under it in the
     // copy's list, not among its own siblings.
     let standing = STANDING
@@ -2215,9 +2276,14 @@ fn clip_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
         Some(copy) => chitrakar_render::stand_in_clip_pixels(doc, copy, id),
         None => chitrakar_render::clip_pixels(doc, id),
     };
-    let Ok(Some(m)) = found else {
+    let Ok(Some(mut m)) = found else {
         return String::new();
     };
+    if gain > 1.0 {
+        for a in m.rgba8.iter_mut().skip(3).step_by(4) {
+            *a = (*a as f32 * gain).round().min(255.0) as u8;
+        }
+    }
     let Ok(png) = crate::encode_png(m.width, m.height, &m.rgba8) else {
         return String::new();
     };
@@ -2225,12 +2291,7 @@ fn clip_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
     let [x, y] = m.origin;
     // Named for this writing of it: a layer of an original that a copy
     // stands in for some of is written again there, held to another.
-    let mut name = format!("clip{}", id.0);
-    let mut k = 0;
-    while defs.contains(&format!(r#"id="{name}""#)) {
-        k += 1;
-        name = format!("clip{}_{k}", id.0);
-    }
+    let name = fresh_def_id(&format!("clip{}", id.0));
     let _ = writeln!(
         defs,
         r#"<mask id="{name}" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></mask>"#,
@@ -2247,7 +2308,7 @@ fn clip_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
 /// reader (ours brings it back as one, where a mask is pictures). Writes
 /// the definition and gives the attribute that uses it.
 fn side_cut(d: &str, offset: f32, around: [f32; 4], child: NodeId, defs: &mut String) -> String {
-    let name = fresh_def_id(defs, &format!("band{}", child.0));
+    let name = fresh_def_id(&format!("band{}", child.0));
     let region = if offset > 0.0 {
         d.to_string()
     } else {
@@ -2516,7 +2577,7 @@ fn paint_attrs(
     // stops are already in objectBoundingBox units, which is SVG's default.
     if let Some(g) = gradient {
         if !g.stops().is_empty() {
-            let name = fresh_def_id(defs, &format!("chitrakar-grad-{}", id.0));
+            let name = fresh_def_id(&format!("chitrakar-grad-{}", id.0));
             write_gradient_def(doc, g, &name, defs, id);
             let _ = write!(s, r##" fill="url(#{name})""##);
             alpha(&mut s, "fill", fade);
@@ -2690,14 +2751,11 @@ fn stroke_attrs(
         let Some(shape) = marker_path(marker, at_start) else {
             continue;
         };
-        let name = fresh_def_id(
-            defs,
-            &format!(
-                "chitrakar-{}-{}",
-                if at_start { "start" } else { "end" },
-                id.0
-            ),
-        );
+        let name = fresh_def_id(&format!(
+            "chitrakar-{}-{}",
+            if at_start { "start" } else { "end" },
+            id.0
+        ));
         let (l, r) = (chitrakar_doc::MARKER_LENGTH, chitrakar_doc::MARKER_REACH);
         // Visible past its box: a marker's box is cut at the line's end,
         // and a bar or a dot sits half beyond it — half a bar and half a
@@ -3049,6 +3107,9 @@ thread_local! {
     /// The layer names written as ids in the file being written, so each
     /// is given once (`layer_id`).
     static LAYER_IDS: std::cell::RefCell<LayerIds> = std::cell::RefCell::new(LayerIds::default());
+    /// How many of each id in the defs have been given (`fresh_def_id`).
+    static DEF_IDS: std::cell::RefCell<std::collections::HashMap<String, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     /// The live copies whose original is being written again, innermost
     /// last: a layer written there is another element than the same
     /// layer written where it stands, and takes an id of its own.

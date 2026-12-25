@@ -5504,10 +5504,9 @@ fn gathered(
             let axis = |a: f32| page_quad(on, 1.0, [radius, a, 1.0, page_only], [0.0; 4], [0.0; 3]);
             let mut steps = out.push(axis(0.0));
             steps.end = out.push(axis(1.0)).end;
-            // Held, it is cut again as it is put back (the 2): the blur
-            // reaches past the cut its drawing took, and the reference
-            // cuts the blurred layer a second time before its effects
-            // grow from it.
+            // Held, it is cut as it is put back (the 2) and not before
+            // (`drawn_held`): the reference blurs the whole layer and cuts
+            // it once, before its effects grow from it.
             // Both a copy and the clone it copies wearing effects, what
             // holds the copy cuts the whole once the levels are laid and
             // not before (`cut_last`), on the reference as here.
@@ -5589,7 +5588,12 @@ fn gathered(
         Some((v, d)) => (mark.0..v, mark.1..d),
         None => (mark.0..out.vertices.len(), mark.1..out.draws.len()),
     };
-    let drawn_held = if cut_last { None } else { held_to };
+    // (One out of focus is cut once it is blurred.)
+    let drawn_held = if cut_last || soft.is_some() {
+        None
+    } else {
+        held_to
+    };
     if node.mask.is_some()
         || drawn_held.is_some()
         || coverage.is_some()
