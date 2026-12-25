@@ -503,6 +503,11 @@ pub struct CompLayer {
     /// before this was said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipped_to: Option<NodeId>,
+    /// It was clipped to nothing: showing the comp lets go of a clip made
+    /// since, or one another comp put on. False of a comp kept before this
+    /// was said, which leaves the clips it has no word of as they are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free: bool,
 }
 
 impl CompLayer {
@@ -3657,6 +3662,7 @@ mod tests {
                 rank: None,
                 mask: None,
                 clipped_to: None,
+                free: false,
             }],
         }];
         assert_eq!(doc.hold_places_in_reason(), 0, "no layer is held");
@@ -3839,6 +3845,7 @@ mod tests {
                 align: None,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
             }),
             gradient: None,
             effects: vec![Effect::DropShadow {
@@ -5986,6 +5993,7 @@ mod tests {
                 align: None,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
             });
             *gradient = Some(Gradient::Linear {
                 from: [0.0, 0.0],

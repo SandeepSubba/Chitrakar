@@ -7163,7 +7163,9 @@ export function App() {
         if (typing) settleTyped();
         pickInverse();
       } else if (fired === "deselect") {
-        if (typing) settleTyped();
+        // (With no region to let go of, leaving the box takes what was
+        // typed: taken here as well, a layer moved by the number twice.)
+        if (typing && session && session.selection_json() !== "null") settleTyped();
         e.preventDefault();
         deselectAll();
       }
@@ -8056,8 +8058,12 @@ export function App() {
     openContextAt(e.clientX, e.clientY);
   };
 
-  /** The canvas's menu, opened at a point in the window. */
-  const openContextAt = (clientX: number, clientY: number) => {
+  /** The canvas's menu, opened at a point in the window, about what is
+   * there. `beside` puts the menu to the side of a finger or a pen: it is
+   * still about what is under them. Asked where the menu went, a sticker
+   * held in its middle gave the photograph's menu, and Delete took the
+   * photograph. */
+  const openContextAt = (clientX: number, clientY: number, beside = false) => {
     // A menu about "this" has to be about what was pointed at: a
     // right-click on something that is not picked picks it first, and one
     // on bare canvas leaves the selection alone and offers what can be
@@ -8084,7 +8090,7 @@ export function App() {
     setContextBare(bare);
     // Kept inside the window: a menu opened near the right edge or the
     // bottom would otherwise hang off it with no way to scroll to it.
-    setContextAt([clientX, clientY]);
+    setContextAt(beside ? [clientX + 24, clientY - 12] : [clientX, clientY]);
   };
 
   /** A finger held still long enough: whatever it had begun is let go
@@ -8122,7 +8128,7 @@ export function App() {
         tapsRef.current.spoil(at.id);
         touchesRef.current.delete(at.id);
         navigator.vibrate?.(12);
-        openContextAt(at.x + 24, at.y - 12);
+        openContextAt(at.x, at.y, true);
       };
       window.addEventListener("pointermove", moved, true);
       window.addEventListener("pointerup", lifted, true);
@@ -8154,7 +8160,7 @@ export function App() {
     };
     window.addEventListener("pointerup", lifted, true);
     window.addEventListener("pointercancel", lifted, true);
-    openContextAt(at.x + 24, at.y - 12);
+    openContextAt(at.x, at.y, true);
   };
   /** The finger that held the canvas's menu open, until just after it
    * lifts: clicks on the menu meanwhile are that finger's, not a choice. */
@@ -8318,6 +8324,14 @@ export function App() {
       setPenHandles((hs) => hs.slice(0, pen.index));
     }
     abandonGesture();
+    // And the pick as it was before the first finger landed: a pinch on
+    // bare canvas to look closer let go of the layers gathered for Align.
+    const was = pickBefore.current;
+    pickBefore.current = null;
+    if (was && session && performance.now() - was.at < 400 && session.history_mark() === was.mark) {
+      setSelected(was.selected);
+      setMultiSel(was.multiSel);
+    }
     const ids = [...touchesRef.current.keys()] as [number, number];
     pinchRef.current = {
       ids,
@@ -8337,10 +8351,16 @@ export function App() {
   const trackTouch = (e: React.PointerEvent) => {
     if (e.pointerType !== "touch" || touchesRef.current.has(e.pointerId)) return;
     touchesRef.current.set(e.pointerId, canvasPoint(e));
+    if (touchesRef.current.size === 1)
+      pickBefore.current = session
+        ? { selected, multiSel, mark: session.history_mark(), at: performance.now() }
+        : null;
     tapsRef.current.down(e.pointerId, e.clientX, e.clientY, performance.now());
     if (touchesRef.current.size >= 2) secondFingerAt.current = performance.now();
     if (touchesRef.current.size === 2 && !pinchRef.current) beginPinch();
   };
+  /** What was picked as the first finger landed, for a pinch to put back. */
+  const pickBefore = useRef<{ selected: NodeId | null; multiSel: NodeId[]; mark: number; at: number } | null>(null);
   /** When a second finger last joined one on the canvas. */
   const secondFingerAt = useRef(-Infinity);
 

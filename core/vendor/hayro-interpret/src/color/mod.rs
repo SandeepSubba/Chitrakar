@@ -414,6 +414,20 @@ impl ColorSpace {
     }
 
     /// Get the number of components of the color space.
+    /// Chitrakar: `values` as many as the space has components: the last of
+    /// them where there are more, as what a PostScript function leaves on
+    /// top is its answer, and noughts before them where there are fewer.
+    pub(crate) fn with_as_many(&self, mut values: ColorComponents) -> ColorComponents {
+        let n = self.num_components() as usize;
+        while values.len() > n {
+            values.remove(0);
+        }
+        while values.len() < n {
+            values.insert(0, 0.0);
+        }
+        values
+    }
+
     pub(crate) fn num_components(&self) -> u8 {
         match self.0.as_ref() {
             ColorSpaceType::DeviceCmyk(_) => 4,

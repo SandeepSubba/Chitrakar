@@ -49,6 +49,8 @@ impl DeviceN {
                     .tint_transform
                     .eval(input)
                     .unwrap_or(self.alternate_space.initial_color());
+                // Chitrakar: as in `Separation`.
+                let values = self.alternate_space.with_as_many(values);
                 self.alternate_space.encode_values(&values)
             })
             .collect()

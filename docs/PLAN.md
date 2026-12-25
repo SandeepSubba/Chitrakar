@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-seventh: words all the way round a ring in an SVG,
+     Illustrator's sharp corners and stylesheets' shapes brought in, and
+     a long press that asks about the small thing under the finger.
      The hundred-and-forty-sixth: traced buttons with straight sides and their
      thin borders, words typed kept whichever way a layer is let go of, and
      each tab, a copy of one too, with a draft of its own.
@@ -13692,6 +13695,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-seventh audit (December 2026).** Its check of
+  round 146: a number typed in X, Y, W or H is one step as Ctrl+D lets go of
+  the layer, where it was laid on twice and the layer went twice as far; a comp
+  puts back every clip in one showing, each found with those found before it,
+  and says of a layer that it was clipped to nothing (`CompLayer::free`), so
+  showing it after one that clips takes the clip off again; and a Heal held to a
+  region that ends with the page takes no colour from the page's edge
+  (`Surface::page`, in both renderers), where a spot there was left a grey disc.
+  Limits: at Smoothing 1.5 and up a traced arrow's slanted sides bow where they
+  meet a straight one; a spot cut by the region's own edge gives some of its
+  colour; a heal in a wand's region of hundreds of thousands of points is twice
+  as slow as one in a drawn one; a duplicated tab keeps no draft for its first
+  two seconds.
+  Its editing pass, effects and copies: what is less than half as covered as the
+  strongest thing in an outlined group has no outline at any zoom
+  (`share_within`), where words at two fifths beside a solid disc were outlined
+  at one zoom, bare at the next and in the export; and a layer shown alone goes
+  along with its frame, where the part of it outside stayed behind. Limits: a
+  word at two fifths among solid words of one block, or a faint stroke among
+  solid ones, is still outlined by zoom; an inner shadow and a bevel are laid
+  over a layer already smoothed, so its own colour shows as a hairline along
+  curved edges, in both renderers and every export; grouping an original's
+  layers lets a copy's own version of one go, unsaid; merging a frame with no
+  ground that holds only an adjustment gives an empty picture; fifty layers with
+  wide effects drag at a few frames a second.
+  Its files pass, SVG and PDF: words round a closed shape that go on past where
+  it begins are all in the SVG (the guide is written as many times over as they
+  go round, and begun within the first), where a reader drew none past the end;
+  a file's `stroke-miterlimit` is kept on the stroke (`Stroke::miter`,
+  `miter_limit()`) and written back out, where Illustrator's ten was read as
+  four and stars lost their points; a shape sized, placed or drawn by the
+  file's stylesheet, as SVG 2 has it, comes in (`shapes_as_styled`), where it
+  was left out unsaid; and a spot colour in a PDF whose function gives more
+  values than its space takes, or fewer, is drawn (`with_as_many`), where the
+  whole page was refused. Limits: `calc()`, `vw`, `vh` and `Q` in an SVG are read
+  as nothing; an arrow at the end of a closed path points along its last side; a
+  square end on a line of no length is not drawn; the letters of an "ffi" in
+  tracked text come back joined from an SVG.
+  Its interface pass, phone and tablet: a long press asks about what is under
+  the finger or the pen, though its menu opens beside it (`openContextAt`),
+  where a sticker held in its middle gave the photograph's menu, and Delete took
+  the photograph; and a pinch gives back what was picked before its first finger
+  landed (`pickBefore`), where layers gathered for Align were let go of. Limits:
+  with the Wand on a large photograph, a second finger that lands a third of a
+  second after the first opens the menu more often than it zooms.
   **A hundred-and-forty-sixth audit (December 2026).** Its check of
   round 145: a comp says what each layer was clipped to as it is kept
   (`CompLayer::clipped_to`) and holds on to those clips alone, where one made

@@ -2604,7 +2604,7 @@ impl Page {
                                         let mut inner = format!(
                                             "{}\n{dashing}\n{cap} J {join} j {} M {} w\n{path}S\n",
                                             self.color_op(&stroke.color, true)?,
-                                            num(chitrakar_doc::MITER_LIMIT),
+                                            num(stroke.miter_limit()),
                                             num(stroke.width)
                                         );
                                         let ink = self.color_op(&stroke.color, false)?;
@@ -2626,7 +2626,7 @@ impl Page {
                                         let _ = writeln!(
                                             self.content,
                                             "{cap} J {join} j {} M {} w\n{path}S",
-                                            num(chitrakar_doc::MITER_LIMIT),
+                                            num(stroke.miter_limit()),
                                             num(stroke.width)
                                         );
                                     }
@@ -2640,7 +2640,7 @@ impl Page {
                                         let _ = writeln!(
                                             self.content,
                                             "q\n{around}{path}W* n\n{cap} J {join} j {} M {} w\n{path}S\nQ",
-                                            num(chitrakar_doc::MITER_LIMIT),
+                                            num(stroke.miter_limit()),
                                             num(stroke.width * 2.0)
                                         );
                                     }
@@ -2884,7 +2884,7 @@ impl Page {
             "{ink}\n[{}] {} d\n{cap} J {join} j {} M {} w\n{}S\nQ",
             dash.join(" "),
             num(phase),
-            num(chitrakar_doc::MITER_LIMIT),
+            num(s.miter_limit()),
             num(s.width * 2.0),
             path_ops(shape)
         );
@@ -3850,6 +3850,7 @@ fn marker_outlines(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> Vec<S
     let bare = chitrakar_doc::Stroke {
         start_marker: chitrakar_doc::Marker::None,
         end_marker: chitrakar_doc::Marker::None,
+        miter: None,
         ..stroke.clone()
     };
     // Whatever the markers add to the line's own region is the markers.
@@ -4259,6 +4260,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
             });
         }
@@ -4639,6 +4641,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
+                miter: None,
             });
         }
         add(&mut doc, n, [0.0, 0.0]);
@@ -4703,6 +4706,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
+                miter: None,
                 align: None,
             });
         }
@@ -4939,6 +4943,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 // A band lying outside the edge, which SVG and a page
                 // can only say by moving the shape or by clipping — so
                 // it is worth a witness watching them say it.
@@ -5006,6 +5011,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Bevel,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
+                miter: None,
                 align: None,
             });
         }
@@ -5211,6 +5217,7 @@ mod tests {
                     align: None,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             doc.apply(Command::AddNode {
@@ -7851,6 +7858,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -7962,6 +7970,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -9120,6 +9129,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -9170,6 +9180,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -9210,6 +9221,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Round,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }

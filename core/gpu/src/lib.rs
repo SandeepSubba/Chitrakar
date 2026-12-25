@@ -5928,14 +5928,19 @@ fn healing(
     let steps = chitrakar_render::heal_edge_steps(t);
     let (region, grad) = match stroke.clip.as_deref() {
         Some(region) => {
-            // As far round it as the shader asks for the region's edge.
+            // As far round it as the shader asks for the region's edge, and
+            // no further than the page, whose edge is not the region's.
             let d = steps[0] as u32;
-            let near = chitrakar_render::ClipRect {
+            let mut near = chitrakar_render::ClipRect {
                 x0: rect.x0.saturating_sub(d),
                 y0: rect.y0.saturating_sub(d),
                 x1: (rect.x1 + d).min(out.surface.0),
                 y1: (rect.y1 + d).min(out.surface.1),
-            };
+            }
+            .intersect(out.page);
+            if let Some(b) = bound {
+                near = near.intersect(b);
+            }
             let plane = chitrakar_render::mask_plane_over(doc, region, t, near, out.surface);
             let at = out.textures.len();
             out.textures.push(Image {
@@ -13033,6 +13038,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         Box::new(node)
@@ -13435,6 +13441,7 @@ mod tests {
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         let id = add(&mut doc, Box::new(node), Transform::translation(10.0, 8.0));
@@ -14229,6 +14236,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         let stroke = add(
@@ -16500,6 +16508,7 @@ mod tests {
                         align,
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                     });
                 }
                 let mut doc = Document::new(60, 40, ColorMode::Rgb);
@@ -20730,6 +20739,7 @@ mod tests {
                     align,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             add(&mut doc, Box::new(node), Transform::translation(6.4, 5.3));
@@ -22778,6 +22788,7 @@ mod tests {
                     align: None,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             add(&mut doc, Box::new(inked), Transform::translation(6.0, 6.0));
@@ -23067,6 +23078,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         bordered.mask = Some(chitrakar_doc::Mask {
@@ -23133,6 +23145,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         let over = add(&mut doc, over, Transform::translation(12.0, 12.0));
@@ -23470,6 +23483,7 @@ mod tests {
                         align: None,
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                     }),
                     gradient: None,
                 }),
@@ -24553,6 +24567,7 @@ mod tests {
                     align: Some(chitrakar_doc::StrokeAlign::Outside),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             all.push((

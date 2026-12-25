@@ -1912,6 +1912,21 @@ impl Session {
             // render_cached additionally computes a padded margin so the
             // reported region's own values are correct.
             let mut bounds = pre.union(post).union(moved);
+            // Shown alone, a layer is drawn whole, past the frame it is in,
+            // whose own bounds say nothing of that: the frame moved left the
+            // part of the layer outside it where it had been.
+            if let chitrakar_render::Showing::Alone(shown) = self.showing {
+                let mut at = self.doc.parent_of(shown).map(|_| shown);
+                while let Some(id) = at {
+                    let above = self.doc.parent_of(id);
+                    // (At the top of the page nothing cuts it.)
+                    let cut = above.is_some_and(|p| p != self.doc.root());
+                    if (Some(id) == target || Some(id) == post_target) && (id != shown || cut) {
+                        bounds = Bounds::Everything;
+                    }
+                    at = above;
+                }
+            }
             if self.reaches {
                 if let Bounds::Rect(x0, y0, x1, y1) = bounds {
                     let [x0, y0, x1, y1] =
@@ -2974,6 +2989,7 @@ impl Session {
                                 rank: kept.rank,
                                 mask: kept.mask,
                                 clipped_to: kept.clipped_to,
+                                free: kept.free,
                             },
                         );
                     }
@@ -3076,6 +3092,7 @@ impl Session {
                         rank: out.layers[at].rank,
                         mask: None,
                         clipped_to: None,
+                        free: false,
                     });
                 }
                 out
@@ -14643,6 +14660,7 @@ impl Session {
                 align: Some(laid),
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         let root = self.doc.root();
@@ -15035,6 +15053,7 @@ impl Session {
                 rank: ranks.get(id).copied(),
                 mask: None,
                 clipped_to: n.clipped.then(|| clip_base(&self.doc, *id)).flatten(),
+                free: !n.clipped,
             })
             .collect();
         // In order, so the same page kept twice is the same comp twice.
@@ -15187,17 +15206,44 @@ impl Session {
         }
         // Clipped again to what each was clipped to before it left it, where
         // that lies under it as the layers now go.
-        for kept in &comp.layers {
-            if self.unclipped_since(kept, &filled, |k| {
-                gone.iter().any(|g| g.0 == k)
-                    && comp
-                        .layers
-                        .iter()
-                        .any(|l| l.id == k && l.clipped_to.is_some())
-            }) {
+        // As each will be: those let go of below are not, and one clipped
+        // again may be what the next lies over, so until no more are found
+        // (a second of two clipped layers waited for a second press).
+        let mut clips: std::collections::HashMap<NodeId, bool> = comp
+            .layers
+            .iter()
+            .filter_map(|l| {
+                let back = l.clipped_to.is_some() && gone.iter().any(|g| g.0 == l.id);
+                (l.free || back).then_some((l.id, back))
+            })
+            .collect();
+        let mut again: Vec<&chitrakar_doc::CompLayer> = comp
+            .layers
+            .iter()
+            .filter(|l| l.clipped_to.is_some())
+            .collect();
+        loop {
+            let (found, left): (Vec<_>, Vec<_>) = again
+                .into_iter()
+                .partition(|kept| self.unclipped_since(kept, &filled, &clips));
+            if found.is_empty() {
+                break;
+            }
+            for kept in found {
+                clips.insert(kept.id, true);
                 cmds.push(Command::SetClipped {
                     id: kept.id,
                     clipped: true,
+                });
+            }
+            again = left;
+        }
+        // And let go of what it kept clipped to nothing.
+        for kept in comp.layers.iter().filter(|l| l.free) {
+            if self.doc.node(kept.id).is_ok_and(|n| n.clipped) {
+                cmds.push(Command::SetClipped {
+                    id: kept.id,
+                    clipped: false,
                 });
             }
         }
@@ -15258,12 +15304,13 @@ impl Session {
     /// Whether a layer the comp kept clipped has been let go of since, and
     /// stands over what it was clipped to again: in its parent's layers as
     /// `filled` has them (those the comp puts back among them), or as they
-    /// are. `clips` says which of the others will be clipped as well.
+    /// are. `clips` says which of the others will be clipped, or will not,
+    /// whatever they are now.
     fn unclipped_since(
         &self,
         kept: &chitrakar_doc::CompLayer,
         filled: &std::collections::BTreeMap<NodeId, Vec<NodeId>>,
-        clips: impl Fn(NodeId) -> bool,
+        clips: &std::collections::HashMap<NodeId, bool>,
     ) -> bool {
         let Some(base) = kept.clipped_to else {
             return false;
@@ -15288,7 +15335,7 @@ impl Session {
             && there[..mine]
                 .iter()
                 .rev()
-                .find(|k| **k == base || !(clipped(**k) || clips(**k)))
+                .find(|k| **k == base || !clips.get(*k).copied().unwrap_or_else(|| clipped(**k)))
                 .is_some_and(|k| {
                     // Or a group it has been put in since.
                     let mut up = Some(base);
@@ -15376,6 +15423,12 @@ impl Session {
             .iter()
             .find(|c| c.name == name)
             .is_some_and(|comp| {
+                let clips: std::collections::HashMap<NodeId, bool> = comp
+                    .layers
+                    .iter()
+                    .filter(|l| l.free || l.clipped_to.is_some())
+                    .map(|l| (l.id, !l.free))
+                    .collect();
                 comp.layers.iter().all(|kept| match self.doc.node(kept.id) {
                     Ok(n) => match kept.home {
                         // Kept in what is no longer there, it is passed over,
@@ -15387,7 +15440,8 @@ impl Session {
                             n.visible == kept.visible
                                 && n.opacity == kept.opacity
                                 && n.transform == kept.transform
-                                && !self.unclipped_since(kept, &Default::default(), |_| false)
+                                && !(kept.free && n.clipped)
+                                && !self.unclipped_since(kept, &Default::default(), &clips)
                         }
                     },
                     Err(_) => true,
@@ -22584,6 +22638,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
+                    miter: None,
                 });
             }
             let index = session.document().children_of(root).unwrap().len();
@@ -22724,6 +22779,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::Arrow,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         s.apply(Command::AddNode {
@@ -22776,6 +22832,7 @@ mod tests {
                         align: None,
                         start_marker: start,
                         end_marker: end,
+                        miter: None,
                     });
                 }
                 Box::new(n)
@@ -22857,6 +22914,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
+                    miter: None,
                 });
             }
             Box::new(n)
@@ -22953,6 +23011,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
+                    miter: None,
                 });
             }
             n.transform = Transform::translation(at[0], at[1]);
@@ -23101,6 +23160,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         n.transform = Transform::translation(20.0, 40.0);
@@ -24489,6 +24549,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
+                    miter: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -24968,6 +25029,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         s.apply(Command::SetKind {
@@ -25380,6 +25442,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
+                    miter: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -25584,6 +25647,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
                 align: None,
             });
         }
@@ -25658,6 +25722,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
                 align: None,
             });
         }
@@ -29483,6 +29548,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         s.apply(Command::SetKind {
@@ -33533,6 +33599,7 @@ mod tests {
             align: None,
             start_marker: Default::default(),
             end_marker: Default::default(),
+            miter: None,
         };
         let blue = AuthoredColor::Srgb {
             r: 0.1,
@@ -33721,6 +33788,7 @@ mod tests {
             align: None,
             start_marker: Default::default(),
             end_marker: Default::default(),
+            miter: None,
         };
         let mut session = Session::new(160, 120, chitrakar_color::ColorMode::Rgb);
         let root = session.document().root();
@@ -34101,6 +34169,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         let zig = add(&mut session, zig);
@@ -35464,6 +35533,7 @@ mod tests {
                     align: None,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             s.apply(Command::AddNode {
@@ -35630,6 +35700,7 @@ mod tests {
             align: None,
             start_marker: Default::default(),
             end_marker: Default::default(),
+            miter: None,
         };
         session
             .apply(Command::SetKind {
@@ -36387,6 +36458,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         let adjust = Node::adjustment("adjust", chitrakar_doc::Adjustment::Exposure { stops: 1.0 });
@@ -36571,6 +36643,7 @@ mod tests {
                         align: None,
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                     });
                 }
                 s.apply(Command::SetKind {
@@ -37510,6 +37583,7 @@ mod tests {
                     align: None,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -37657,6 +37731,7 @@ mod tests {
                     align: None,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -38195,6 +38270,45 @@ mod tests {
 
     /// A group shown alone inside one whose eye is off is drawn with what
     /// its filters read, and a change in it is marked as far as they go.
+    /// A layer shown alone is drawn past the frame it is in, and all of it
+    /// goes along as the frame moves: the part outside stayed behind.
+    #[test]
+    fn a_layer_alone_goes_along_with_its_frame() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::artboard("f", 100.0, 100.0, None)),
+        })
+        .unwrap();
+        let frame = s.document().children_of(root).unwrap()[0];
+        let mut bar = filled_rect("bar", 120.0, 40.0);
+        bar.transform = Transform::translation(50.0, 20.0);
+        s.apply(Command::AddNode {
+            parent: frame,
+            index: 0,
+            node: bar,
+        })
+        .unwrap();
+        let bar = s.document().children_of(frame).unwrap()[0];
+        s.set_solo(Some(bar));
+        s.render_cached().unwrap();
+        let mut same = |id: NodeId, to: (f32, f32)| {
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(to.0, to.1),
+            })
+            .unwrap();
+            let kept = s.render_cached().unwrap().0.clone();
+            s.invalidate();
+            let whole = s.render_cached().unwrap().0.clone();
+            assert!(kept.pixels == whole.pixels, "{id:?} to {to:?}");
+        };
+        same(frame, (30.0, 150.0));
+        same(bar, (80.0, 60.0));
+    }
+
     #[test]
     fn a_group_alone_in_a_hidden_one_is_drawn_whole() {
         use chitrakar_doc::Filter;
@@ -39630,6 +39744,7 @@ mod tests {
                     align: Some(side),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -39808,6 +39923,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         s.apply(Command::AddNode {
@@ -43508,6 +43624,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -45294,6 +45411,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         session
@@ -48844,6 +48962,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         let root = s.document().root();
@@ -50922,6 +51041,7 @@ mod tests {
                 align: Some(chitrakar_doc::StrokeAlign::Centre),
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         line.transform = Transform::translation(20.0, 20.0);
@@ -51332,6 +51452,42 @@ mod tests {
         assert!(!s.comp_showing("A"));
         assert!(s.apply_comp("A").unwrap());
         assert!(s.document().node(dot).unwrap().clipped && s.comp_showing("A"));
+    }
+
+    /// Two layers clipped to one, let go of since, are both clipped again by
+    /// one showing of the comp; and a comp kept of them loose lets them go,
+    /// after another has clipped them.
+    #[test]
+    fn a_comp_puts_every_clip_on_and_takes_them_off() {
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        let base = add_rect(&mut s, "base", 80.0, 80.0);
+        let over: Vec<NodeId> = (0..3)
+            .map(|i| add_rect(&mut s, &format!("over {i}"), 150.0, 20.0))
+            .collect();
+        let clip = |s: &mut Session, clipped: bool| {
+            for &id in &over {
+                s.apply(Command::SetClipped { id, clipped }).unwrap();
+            }
+        };
+        let clipped = |s: &Session| {
+            over.iter()
+                .filter(|id| s.document().node(**id).unwrap().clipped)
+                .count()
+        };
+        clip(&mut s, true);
+        s.keep_comp("A").unwrap();
+        clip(&mut s, false);
+        s.keep_comp("B").unwrap();
+        assert!(s.comp_showing("B") && !s.comp_showing("A"));
+        for _ in 0..2 {
+            assert!(s.apply_comp("A").unwrap());
+            assert_eq!(clipped(&s), 3);
+            assert!(s.comp_showing("A") && !s.comp_showing("B"));
+            assert!(s.apply_comp("B").unwrap());
+            assert_eq!(clipped(&s), 0);
+            assert!(s.comp_showing("B") && !s.comp_showing("A"));
+        }
+        assert!(!s.document().node(base).unwrap().clipped);
     }
 
     /// A hairline is taken hold of from the few pixels round it that a
@@ -52717,6 +52873,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             });
         }
         s.apply(Command::AddNode {
@@ -53615,6 +53772,7 @@ mod save_probe {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }

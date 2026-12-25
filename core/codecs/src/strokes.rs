@@ -377,6 +377,7 @@ mod tests {
                 join,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             };
             let all = tapered_outlines(&shape, &stroke).unwrap();

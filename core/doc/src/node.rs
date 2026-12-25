@@ -2102,6 +2102,11 @@ pub struct Stroke {
     /// How the stroke turns a corner. Paths only, for the same reason.
     #[serde(default)]
     pub join: StrokeJoin,
+    /// How far a mitred corner may reach before it is cut off, in half
+    /// widths of the stroke: [`MITER_LIMIT`] where nothing is said, and what
+    /// a file that came in with another says ([`Stroke::miter_limit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miter: Option<f32>,
     /// Which side of the outline the stroke lies on. `None` is whatever
     /// this shape has always been stroked as — see [`stroke_align`] —
     /// which is what keeps a file written before there was a choice
@@ -2120,6 +2125,16 @@ pub struct Stroke {
     pub start_marker: Marker,
     #[serde(default)]
     pub end_marker: Marker,
+}
+
+impl Stroke {
+    /// The most a mitred corner of it reaches, in half widths.
+    pub fn miter_limit(&self) -> f32 {
+        self.miter
+            .filter(|m| m.is_finite())
+            .unwrap_or(MITER_LIMIT)
+            .clamp(1.0, 100.0)
+    }
 }
 
 /// What a line carries at an end.

@@ -1187,7 +1187,7 @@ fn write_node(
                             let reach = stroke.as_ref().map_or(0.0, |s| {
                                 let w =
                                     s.width * 2.0 * s.widths.iter().fold(1.0f32, |m, f| m.max(*f));
-                                w * chitrakar_doc::MITER_LIMIT.max(1.0) + 1.0
+                                w * s.miter_limit() + 1.0
                             });
                             let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
                             let mut take = |x: f32, y: f32| {
@@ -1454,9 +1454,39 @@ fn write_node(
                 // Defined where the text is, so asked of what is written
                 // so far as well as of the defs.
                 let guide_name = fresh_def_id_in(&[defs, out], &format!("guide{}", child.0));
+                // Round a closed one the words go on past where it begins,
+                // and a reader draws none past the end of its path or
+                // before its start: so it is written as many times over as
+                // they go round, and begun within the first.
+                let mut starts = spec.along_offset;
+                let mut rounds = 1;
+                if let Some((points, true)) = &guide {
+                    let n = points.len();
+                    let around: f32 = (0..n)
+                        .map(|i| {
+                            let (a, b) = (points[i], points[(i + 1) % n]);
+                            (a[0] - b[0]).hypot(a[1] - b[1])
+                        })
+                        .sum();
+                    if around > 1e-3 && starts.is_finite() {
+                        starts = starts.rem_euclid(around);
+                        let em = spec.runs.iter().map(|r| r.size.unwrap_or(0.0));
+                        let em =
+                            em.fold(block.em, f32::max) + spec.letter_spacing.max(0.0) * block.em;
+                        let long = spec.text.chars().count() as f32 * em;
+                        if starts + long > around {
+                            rounds = 2 + ((long / around) as usize).min(6);
+                        }
+                    }
+                }
                 let common = match &guide {
                     Some((points, closed)) => {
                         let mut d = String::new();
+                        let rounds = if *closed { rounds } else { 1 };
+                        let points: Vec<[f32; 2]> = (0..rounds)
+                            .flat_map(|_| points.iter().copied())
+                            .chain(points.first().copied().filter(|_| rounds > 1))
+                            .collect();
                         for (i, p) in points.iter().enumerate() {
                             let _ = write!(
                                 d,
@@ -1466,7 +1496,7 @@ fn write_node(
                                 p[1]
                             );
                         }
-                        if *closed {
+                        if *closed && rounds == 1 {
                             d.push_str(" Z");
                         }
                         let _ = writeln!(out, "{pad}<g{common}>");
@@ -1535,7 +1565,7 @@ fn write_node(
                     let _ = write!(
                         out,
                         r##"<textPath href="#{guide_name}" startOffset="{:.2}">{pieces}</textPath>"##,
-                        spec.along_offset,
+                        starts,
                     );
                     let _ = writeln!(out, "</text>");
                     write_bands(doc, &bands, &pad, out);
@@ -2630,7 +2660,7 @@ fn stroke_attrs(
         // This one says it too, so the two agree because they both say
         // the same number rather than because neither had to.
         chitrakar_doc::StrokeJoin::Miter => {
-            let _ = write!(s, r#" stroke-miterlimit="{}""#, chitrakar_doc::MITER_LIMIT);
+            let _ = write!(s, r#" stroke-miterlimit="{}""#, stroke.miter_limit());
         }
         chitrakar_doc::StrokeJoin::Round => s.push_str(r#" stroke-linejoin="round""#),
         chitrakar_doc::StrokeJoin::Bevel => s.push_str(r#" stroke-linejoin="bevel""#),
@@ -3290,6 +3320,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
             });
         }
@@ -3339,6 +3370,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Miter,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: Some(align),
                 });
             }
@@ -3818,6 +3850,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             }))),
         })
@@ -3853,6 +3886,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
             }),
             gradient: None,
@@ -3898,6 +3932,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             }),
             gradient: None,
@@ -3995,6 +4030,7 @@ mod tests {
                         join: Default::default(),
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                         align: Some(chitrakar_doc::StrokeAlign::Outside),
                     }),
                     gradient: None,
@@ -4064,6 +4100,7 @@ mod tests {
                         join: chitrakar_doc::StrokeJoin::Round,
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                         align,
                     }),
                     gradient: None,
@@ -4138,6 +4175,7 @@ mod tests {
                         join: Default::default(),
                         start_marker: marker,
                         end_marker: marker,
+                        miter: None,
                         align: None,
                     }),
                     gradient: None,
@@ -4190,6 +4228,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             }),
             gradient: None,
@@ -4247,6 +4286,7 @@ mod tests {
                 join,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             }),
             gradient: None,
@@ -4326,6 +4366,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Round,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 }),
                 gradient: None,
@@ -5207,6 +5248,38 @@ mod tests {
         }
     }
 
+    /// Words round a ring that go on past where it begins are all there in a
+    /// reader, wherever they start.
+    #[test]
+    fn words_past_the_start_of_a_ring_are_all_in_the_svg() {
+        for offset in [380.0f32, -120.0, 0.0, 900.0] {
+            let mut doc = Document::new(240, 240, ColorMode::Rgb);
+            let mut spec = chitrakar_doc::TextSpec::new("SUMMER FAIR 2026", 28.0, RED);
+            spec.along = Some(chitrakar_doc::VectorShape::Ellipse { rx: 80.0, ry: 80.0 });
+            spec.along_offset = offset;
+            let mut node = Node::text("ring", spec);
+            node.transform = Transform::translation(40.0, 40.0);
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let ours: f32 = chitrakar_render::render(&doc)
+                .unwrap()
+                .pixels
+                .iter()
+                .map(|p| p.a)
+                .sum();
+            let theirs: f32 = resvg_alpha(&doc).iter().sum();
+            assert!(
+                ours > 500.0 && (theirs / ours - 1.0).abs() < 0.12,
+                "from {offset}: {theirs} of {ours}"
+            );
+        }
+    }
+
     #[test]
     fn bezier_paths_export_as_cubic_curves() {
         // A curve must leave as a curve: C segments, not a polyline of the
@@ -5861,6 +5934,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::Dot,
                     end_marker: chitrakar_doc::Marker::Arrow,
+                    miter: None,
                 });
             }
             doc.apply(Command::AddNode {
@@ -6029,6 +6103,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 // A band lying outside the edge, which SVG and a page
                 // can only say by moving the shape or by clipping — so
                 // it is worth a witness watching them say it.
@@ -6163,6 +6238,7 @@ mod tests {
                 // what most arrows are.
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
+                miter: None,
                 align: None,
             });
         }
@@ -6197,6 +6273,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
                 align: None,
             });
         }
@@ -7826,6 +7903,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Round,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }

@@ -5168,16 +5168,15 @@ fn draw_effected(
         // Effects behind the layer, then the layer, then the ones that
         // belong on top of it — an inner shadow shades the pixels it sits
         // on, so it cannot be painted before they are there.
-        let fullest = if node
+        let (fullest, soft) = if node
             .effects
             .iter()
             .any(|e| matches!(e, Effect::Outline { .. }))
         {
-            fullest_cover(doc, child)
+            (fullest_cover(doc, child), hairline_share(doc, child))
         } else {
-            1.0
+            (1.0, HAIRLINE_SHARP)
         };
-        let soft = hairline_share(doc, child);
         let whole = whole_at(doc, node.opacity, cover);
         for effect in node.effects.iter().filter(|e| !e.over()) {
             draw_effect(
@@ -6866,14 +6865,34 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
             let there = doc.node(*of).ok().and_then(|n| invert(n.transform));
             share_within(doc, *of, there.map_or(at, |t| at.compose(t)), depth + 1)
         }
-        // A group is as sharp as the sharpest thing in it.
-        NodeKind::Group => doc
-            .children_of(id)
-            .unwrap_or(&[])
-            .iter()
-            .filter(|k| doc.node(**k).is_ok_and(|n| n.visible))
-            .filter_map(|k| share_within(doc, *k, at, depth + 1))
-            .reduce(f32::min),
+        // A group is as sharp as the sharpest thing in it that can have an
+        // outline: words less than half as covered as the disc beside them
+        // are past half the disc's cover nowhere, however large they are
+        // drawn, and their stems taken for lines, they were outlined at
+        // one zoom and left bare at the next and in the export.
+        NodeKind::Group => {
+            let mut full = None;
+            doc.children_of(id)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|k| Some((*k, doc.node(*k).ok().filter(|n| n.visible)?)))
+                .filter_map(|(k, n)| {
+                    let share = share_within(doc, k, at, depth + 1);
+                    let full = *full.get_or_insert_with(|| fullest_cover(doc, id));
+                    // (A picture of lines is as faint as they are thin.)
+                    let own = match n.kind {
+                        NodeKind::Raster(_) => 1.0,
+                        _ => fullest_cover(doc, k),
+                    };
+                    let cover = n.opacity * own;
+                    if cover > 0.0 && cover < 0.5 * full {
+                        Some(HAIRLINE_NONE)
+                    } else {
+                        share
+                    }
+                })
+                .reduce(f32::min)
+        }
         // A border less than half as covered as what it goes round is not
         // where the outline begins, which hugs what is inside it; and the
         // sharp tips of one, a pixel wide, are no lines: counted, a star with
@@ -9427,7 +9446,7 @@ pub fn stroke_pieces(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> Vec
                     closed: false,
                 },
                 stroke.cap,
-                stroke.join,
+                (stroke.join, stroke.miter_limit()),
                 &mut out,
             );
         }
@@ -9435,7 +9454,12 @@ pub fn stroke_pieces(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> Vec
         return out;
     }
     for ring in stroke_skeleton(shape, stroke.width, &stroke.widths) {
-        ring_pieces(&ring, stroke.cap, stroke.join, &mut out);
+        ring_pieces(
+            &ring,
+            stroke.cap,
+            (stroke.join, stroke.miter_limit()),
+            &mut out,
+        );
     }
     marker_pieces(shape, stroke, &mut out);
     out
@@ -9552,6 +9576,7 @@ pub fn offset_outline_at(shape: &VectorShape, by: f32, scale: f32) -> Option<Vec
         align: Some(StrokeAlign::Centre),
         start_marker: chitrakar_doc::Marker::None,
         end_marker: chitrakar_doc::Marker::None,
+        miter: None,
     };
     // An open path is filled as though a straight edge closed it, and
     // that edge is as much the region's outline as the drawn ones.
@@ -10206,7 +10231,7 @@ fn marker_pieces(shape: &VectorShape, stroke: &chitrakar_doc::Stroke, out: &mut 
 fn ring_pieces(
     ring: &StrokeRing,
     cap: chitrakar_doc::StrokeCap,
-    join: chitrakar_doc::StrokeJoin,
+    join: (chitrakar_doc::StrokeJoin, f32),
     out: &mut Vec<StrokePiece>,
 ) {
     let n = ring.points.len();
@@ -10327,9 +10352,10 @@ const SLIGHT_TURN: f32 = 0.965_925_8;
 fn join_piece(
     ring: &StrokeRing,
     i: usize,
-    join: chitrakar_doc::StrokeJoin,
+    join: (chitrakar_doc::StrokeJoin, f32),
     out: &mut Vec<StrokePiece>,
 ) {
+    let (join, limit) = join;
     let (v, h) = (ring.points[i], ring.half[i]);
     if h <= 0.0 {
         return;
@@ -10426,7 +10452,7 @@ fn join_piece(
         return;
     };
     let along = mid[0] * n1[0] + mid[1] * n1[1];
-    if along <= 1.0 / chitrakar_doc::MITER_LIMIT {
+    if along <= 1.0 / limit {
         out.push(bevel);
         return;
     }
@@ -10538,7 +10564,7 @@ pub fn stroke_skeleton(shape: &VectorShape, width: f32, widths: &[f32]) -> Vec<S
 /// Where a mitred stroke's corners come to points, in the shape's own
 /// space: at each corner of a path the band's outer edges meet out along
 /// the corner's bisector, half the band over the sine of half the angle
-/// away — unless that is past [`chitrakar_doc::MITER_LIMIT`] half-widths,
+/// away — unless that is past its limit in half-widths,
 /// where the corner is cut off and reaches no further than a bevel. A
 /// rectangle's or an ellipse's corners reach no further than half a band
 /// each way, which the pad says already. `flat` is `shape` flattened.
@@ -10583,7 +10609,7 @@ fn miter_tips(
             // The sine of half the corner's angle, from the cosine of it.
             let cos = (u[0] * v[0] + u[1] * v[1]).clamp(-1.0, 1.0);
             let half_sin = ((1.0 - cos) / 2.0).sqrt();
-            if half_sin <= 1.0 / chitrakar_doc::MITER_LIMIT {
+            if half_sin <= 1.0 / stroke.miter_limit() {
                 continue;
             }
             let (bx, by) = (u[0] + v[0], u[1] + v[1]);
@@ -10621,7 +10647,7 @@ pub fn stroke_pad(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> f32 {
     // a stroked line's box half a width out from its ink, and alignment,
     // snapping and the distances shown were out by as much.
     let corner = if stroke.join == chitrakar_doc::StrokeJoin::Miter {
-        stroke.width * chitrakar_doc::MITER_LIMIT / 2.0
+        stroke.width * stroke.miter_limit() / 2.0
     } else if stroke.cap == chitrakar_doc::StrokeCap::Square {
         stroke.width * std::f32::consts::FRAC_1_SQRT_2
     } else {
@@ -16126,7 +16152,14 @@ fn draw_clone(
             // brush that covers all of it, the only one there is.
             if let Some(region) = stroke.clip.as_deref() {
                 let steps = heal_edge_steps(t);
+                // (The page's edge is none: a region that ends there, all of
+                // the page picked, runs on as far as anything can be seen to,
+                // and a spot at the edge was its own surroundings.)
+                let page = dst.page.unwrap_or(dst.full_clip());
                 let near = grow(bbox, steps[0] as u32, surface.0, surface.1);
+                let near = Some(near.intersect(page))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(near);
                 let held = mask_plane_over(doc, region, t, near, surface);
                 let wide = (near.x1 - near.x0) as usize;
                 let at = |x: i64, y: i64| {
@@ -20031,6 +20064,7 @@ mod tests {
                 align: None,
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
+                miter: None,
             };
             let pieces = stroke_pieces(&shape, &stroke);
             let index = PieceIndex::of(&pieces).expect("a stroke this long is indexed");
@@ -20734,6 +20768,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             }),
             gradient: None,
         };
@@ -20868,6 +20903,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -20945,6 +20981,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -21084,6 +21121,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
                 align: None,
             });
         }
@@ -21101,6 +21139,7 @@ mod tests {
                     *stroke = Some(chitrakar_doc::Stroke {
                         start_marker: start,
                         end_marker: end,
+                        miter: None,
                         ..s
                     });
                 }
@@ -21155,6 +21194,7 @@ mod tests {
                 *stroke = Some(chitrakar_doc::Stroke {
                     width: 12.0,
                     end_marker: Marker::Arrow,
+                    miter: None,
                     ..s
                 });
             }
@@ -21202,6 +21242,7 @@ mod tests {
                 join: StrokeJoin::Round,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -21291,6 +21332,7 @@ mod tests {
                 join: StrokeJoin::Miter,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -21408,6 +21450,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -21446,6 +21489,7 @@ mod tests {
                         join: Default::default(),
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                         align: None,
                     }),
                     gradient: None,
@@ -21506,6 +21550,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -21579,6 +21624,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -22100,6 +22146,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -23908,6 +23955,73 @@ mod tests {
                 "softness {softness}: {healed:?} in a sky of {sky:?}"
             );
         }
+    }
+
+    /// A spot at the page's edge is gone with the page picked as without:
+    /// the edge of a region that ends with the page is no rim.
+    #[test]
+    fn a_spot_healed_at_the_page_s_edge_is_gone() {
+        let grey = |v: f32| AuthoredColor::Srgb {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.0,
+        };
+        let mut doc = Document::new(200, 100, ColorMode::Rgb);
+        let root = doc.root();
+        let mut spot = Box::new(Node::vector(
+            "spot",
+            VectorShape::Ellipse { rx: 9.0, ry: 9.0 },
+        ));
+        if let NodeKind::Vector { fill, .. } = &mut spot.kind {
+            *fill = Some(grey(0.1));
+        }
+        spot.transform = Transform::translation(31.0, -4.0);
+        for (index, node) in [
+            filled_rect("sky", 200.0, 100.0, grey(0.7)),
+            spot,
+            Box::new(Node::clone_layer("heal")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index,
+                node,
+            })
+            .unwrap();
+        }
+        let heal = doc.children_of(root).unwrap()[2];
+        let mut s = stroke(&[[40.0, 6.0]], 16.0, RED);
+        s.source = [100.0, 0.0];
+        s.heal = true;
+        s.clip = Some(Box::new(chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Rect {
+                    width: 200.0,
+                    height: 100.0,
+                    radius: 0.0,
+                },
+                transform: Transform::default(),
+            },
+            invert: false,
+            feather: 0.0,
+        }));
+        doc.apply(Command::AddStroke {
+            id: heal,
+            index: 0,
+            stroke: Box::new(s),
+            on_mask: false,
+        })
+        .unwrap();
+        // On a surface with room round the page, as a window's is.
+        let mut page = Surface::new(240, 140);
+        let clip = page.full_clip();
+        let view = Transform::translation(20.0, 20.0);
+        render_region_at(&doc, &mut page, clip, view).unwrap();
+        let (healed, sky) = (page.get(60, 25).to_srgb8(), page.get(160, 25).to_srgb8());
+        assert!(healed[0].abs_diff(sky[0]) <= 8, "{healed:?} in {sky:?}");
     }
 
     /// Healed inside a region drawn round it, a spot is gone as well: the
@@ -26141,6 +26255,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -27055,6 +27170,7 @@ mod tests {
                 align,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             };
         let path = |points: Vec<[f32; 2]>, closed: bool, smooth: bool| VectorShape::Path {
             points,
@@ -27214,6 +27330,7 @@ mod tests {
             let points: Vec<[f32; 2]> = (0..n).map(|_| [rnd() * 100.0, rnd() * 100.0]).collect();
             let (closed, smooth) = (rnd() < 0.3, rnd() < 0.3);
             let s = chitrakar_doc::Stroke {
+                miter: None,
                 color: AuthoredColor::Srgb {
                     r: 0.0,
                     g: 0.0,
@@ -28542,6 +28659,7 @@ mod tests {
             align: Some(align),
             start_marker: chitrakar_doc::Marker::None,
             end_marker: chitrakar_doc::Marker::None,
+            miter: None,
         };
         let zoomed = Transform {
             a: 1.6,
@@ -30427,6 +30545,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: chitrakar_doc::Marker::Arrow,
+                    miter: None,
                     align: None,
                 });
             }
@@ -30465,6 +30584,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: Some(chitrakar_doc::StrokeAlign::Outside),
             });
         }
@@ -31934,6 +32054,7 @@ mod tests {
             join: chitrakar_doc::StrokeJoin::Miter,
             start_marker: Default::default(),
             end_marker: Default::default(),
+            miter: None,
             align: Some(align),
         };
         let boxed = |shape: VectorShape, align: StrokeAlign| {
@@ -32023,6 +32144,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: Some(StrokeAlign::Inside),
                 });
             }
@@ -32155,6 +32277,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Round,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                     align: None,
                 });
             }
@@ -32213,6 +32336,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Miter,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                     align: None,
                 });
             }
@@ -32269,6 +32393,7 @@ mod tests {
                     join,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                     align: None,
                 });
             }
@@ -32682,6 +32807,7 @@ mod tests {
                     align: None,
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                 });
             }
             inside.push(star);
@@ -32768,6 +32894,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         star.effects = vec![Effect::Outline {
@@ -32872,6 +32999,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Miter,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                     align: None,
                 });
             }
@@ -32985,6 +33113,7 @@ mod tests {
             join: chitrakar_doc::StrokeJoin::Round,
             start_marker: Marker::None,
             end_marker: Marker::None,
+            miter: None,
             align: None,
         };
         let pieces = stroke_pieces(&shape, &stroke);
@@ -33065,6 +33194,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
                 align: Some(chitrakar_doc::StrokeAlign::Outside),
             });
         }
@@ -33281,6 +33411,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Round,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
                 align: Some(chitrakar_doc::StrokeAlign::Centre),
             });
         }
@@ -33337,6 +33468,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Miter,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                     align: Some(align),
                 });
             }
@@ -33473,6 +33605,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Miter,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
                 align: None,
             });
         }
@@ -33520,6 +33653,7 @@ mod tests {
                     join: chitrakar_doc::StrokeJoin::Miter,
                     start_marker: Marker::None,
                     end_marker: end,
+                    miter: None,
                     align: None,
                 });
             }
@@ -33600,6 +33734,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Bevel,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
                 align: None,
             });
         }
@@ -33651,6 +33786,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Marker::None,
                 end_marker: Marker::Arrow,
+                miter: None,
                 align: None,
             });
         }
@@ -33827,6 +33963,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -34011,6 +34148,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: Some(chitrakar_doc::StrokeAlign::Inside),
                 });
             }
@@ -35507,6 +35645,65 @@ mod tests {
         let (one, four) = (reach(1), reach(4));
         assert!((one - four).abs() < 3.0, "{one} at 1, {four} at 4");
         assert!(one < 105.0, "and none where it is fainter: {one}");
+    }
+
+    /// Words at two fifths beside a solid disc in an outlined group have no
+    /// outline at any zoom: their stems were taken for lines at one zoom
+    /// and not at the next, and the export was not the page.
+    #[test]
+    fn faint_words_beside_a_disc_are_outlined_the_same_at_every_zoom() {
+        for size in [24.0, 64.0] {
+            let mut doc = Document::new(220, 80, ColorMode::Rgb);
+            let mut group = Node::group("g");
+            group.effects = vec![chitrakar_doc::Effect::Outline {
+                width: 4.0,
+                color: BLACK,
+                opacity: 1.0,
+            }];
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(group),
+            })
+            .unwrap();
+            let g = doc.children_of(root).unwrap()[0];
+            let mut disc = filled_rect("disc", 40.0, 40.0, RED);
+            disc.transform = Transform::translation(10.0, 20.0);
+            let mut words = Node::text("t", chitrakar_doc::TextSpec::new("Post", size, RED));
+            words.transform = Transform::translation(90.0, 20.0);
+            words.opacity = 0.4;
+            for node in [disc, Box::new(words)] {
+                doc.apply(Command::AddNode {
+                    parent: g,
+                    index: 0,
+                    node,
+                })
+                .unwrap();
+            }
+            // How much of the page the words' outline covers, at each zoom.
+            let black = |k: u32, from: u32, to: u32| {
+                let mut s = Surface::new(220 * k, 80 * k);
+                let clip = s.full_clip();
+                let view = Transform {
+                    a: k as f32,
+                    d: k as f32,
+                    ..Transform::default()
+                };
+                render_region_at(&doc, &mut s, clip, view).unwrap();
+                (from * k..to * k)
+                    .flat_map(|x| (0..80 * k).map(move |y| (x, y)))
+                    .filter(|&(x, y)| {
+                        let p = s.get(x, y);
+                        p.a > 0.9 && p.r < 0.05 * p.a
+                    })
+                    .count()
+            };
+            for k in [1, 2, 4] {
+                assert_eq!(black(k, 70, 220), 0, "words of {size} at {k}");
+                assert!(black(k, 0, 70) > 100, "round the disc at {k}");
+            }
+        }
     }
 
     /// What a layer wears fades with it, spread or not: a gain held at full
@@ -37904,6 +38101,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -37975,6 +38173,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -40093,6 +40292,7 @@ mod tests {
                 join: chitrakar_doc::StrokeJoin::Round,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -40146,6 +40346,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: None,
                 });
             }
@@ -40302,6 +40503,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -40388,6 +40590,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -40473,6 +40676,7 @@ mod tests {
                     join: Default::default(),
                     start_marker: Default::default(),
                     end_marker: Default::default(),
+                    miter: None,
                     align: Some(chitrakar_doc::StrokeAlign::Centre),
                 });
             }
@@ -40567,6 +40771,7 @@ mod tests {
                 join: Default::default(),
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
                 align: None,
             });
         }
@@ -41418,6 +41623,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
         }
         node.blend = BlendMode::Overlay;
@@ -44328,6 +44534,7 @@ mod tests {
                 align: None,
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
             });
         }
         // A blend, which is what puts the layer on a surface of its own —
@@ -45050,6 +45257,7 @@ mod tests {
                         join: Default::default(),
                         start_marker: Default::default(),
                         end_marker: Default::default(),
+                        miter: None,
                         align: None,
                     });
                 }
@@ -45335,6 +45543,7 @@ mod tests {
             align: Some(align),
             start_marker: Default::default(),
             end_marker: Default::default(),
+            miter: None,
         }
     }
 

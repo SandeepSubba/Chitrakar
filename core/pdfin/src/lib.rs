@@ -969,6 +969,38 @@ mod tests {
         }
     }
 
+    /// A spot colour whose function gives a value too many, or too few, is
+    /// drawn, as other readers draw it: the page was refused for it.
+    #[test]
+    fn a_spot_colour_of_the_wrong_count_is_drawn() {
+        let page = "/N cs .5 scn 0 0 200 100 re f";
+        for (space, function, want) in [
+            ("/DeviceRGB", "{ dup dup dup }", Some([128u8; 3])),
+            ("/DeviceRGB", "{ dup dup }", Some([128; 3])),
+            ("/DeviceRGB", "{ dup }", None),
+            ("/DeviceCMYK", "{ dup }", None),
+            ("/DeviceGray", "{ dup dup }", Some([128; 3])),
+        ] {
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /ColorSpace << /N [/Separation /A {space} 5 0 R] >> >> >>"),
+                format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
+                format!("<< /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{function}\nendstream", function.len()),
+            ];
+            let drawn = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+            let at = (50 * drawn.width as usize + 100) * 4;
+            let got = &drawn.rgba8[at..at + 4];
+            assert_eq!(got[3], 255, "{space} {function}: {got:?}");
+            if let Some(want) = want {
+                assert!(
+                    got[..3].iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
+                    "{space} {function}: {got:?}"
+                );
+            }
+        }
+    }
+
     /// A soft mask whose group names no colour space masks all the same,
     /// as one written by Chrome does.
     #[test]
@@ -1662,6 +1694,7 @@ mod tests {
                     align: None,
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::Arrow,
+                    miter: None,
                 });
             }
             doc.apply(Command::AddNode {

@@ -29561,6 +29561,102 @@ assert(
   await ctx.close();
 }
 
+// 9fk. The hundred-and-forty-seventh audit. A long press on something small
+// asks about it, though the menu opens beside the finger: a sticker held in
+// its middle gave the menu of the photograph behind it, and Delete took the
+// photograph. A pinch on bare canvas leaves what is picked picked. And a
+// number typed in X, then Ctrl+D, is one move.
+{
+  const ctx = await browser.newContext({ viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1000);
+  const cdp = await ctx.newCDPSession(p);
+  const touch = (type, pts) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id })) });
+  const g = await p.locator("#engine-page").boundingBox();
+  const drawn = async (x0, y0, x1, y1) => {
+    await p.keyboard.press("r");
+    await p.mouse.move(g.x + x0, g.y + y0);
+    await p.mouse.down();
+    await p.mouse.move(g.x + x1, g.y + y1, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  };
+  const names = async () =>
+    (await p.locator(".layer-list li .layer-name").allTextContents()).map((t) => t.trim());
+  await drawn(20, 20, 300, 260);
+  await drawn(120, 120, 150, 150);
+  await p.keyboard.press("v");
+  await p.keyboard.press("Escape");
+  const two = await names();
+  await touch("touchStart", [[g.x + 135, g.y + 135]]);
+  await p.waitForTimeout(800);
+  await touch("touchEnd", []);
+  await p.waitForTimeout(500);
+  await p.locator('.context-menu .menu-item:has-text("Delete")').tap();
+  await p.waitForTimeout(250);
+  const left = await names();
+  assert(
+    two.length === 2 && left.join() === two[1],
+    `Delete from a long press takes the small layer held (${two} then ${left})`,
+  );
+
+  await drawn(180, 120, 220, 160);
+  await p.keyboard.press("v");
+  await p.keyboard.press("Control+a");
+  await p.waitForTimeout(150);
+  const picked = () => p.locator(".layer-list li.selected, .layer-list li.multi").count();
+  const both = await picked();
+  const [cx, cy] = [g.x + g.width / 2, g.y + g.height - 20];
+  await touch("touchStart", [[cx, cy]]);
+  await touch("touchStart", [
+    [cx, cy],
+    [cx + 80, cy],
+  ]);
+  for (let k = 1; k <= 4; k++)
+    await touch("touchMove", [
+      [cx - 8 * k, cy],
+      [cx + 80 + 8 * k, cy],
+    ]);
+  await touch("touchEnd", []);
+  await p.waitForTimeout(300);
+  assert(both === 2 && (await picked()) === 2, `a pinch leaves both layers picked (${both} then ${await picked()})`);
+  await ctx.close();
+
+  const wide = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const q = await wide.newPage();
+  await q.goto("http://localhost:8123/");
+  await q.waitForSelector("#engine-canvas");
+  await q.waitForTimeout(1000);
+  const h = await q.locator("#engine-page").boundingBox();
+  await q.keyboard.press("r");
+  await q.mouse.move(h.x + 60, h.y + 60);
+  await q.mouse.down();
+  await q.mouse.move(h.x + 200, h.y + 160, { steps: 4 });
+  await q.mouse.up();
+  await q.keyboard.press("v");
+  const steps = async () => (await q.locator(".history button").count());
+  await q.locator(".layer-list li").first().click();
+  await q.waitForTimeout(150);
+  const before = await steps();
+  const x = q.locator('input[aria-label="X position"]').first();
+  await x.click();
+  await x.fill("77");
+  await q.keyboard.press("Control+d");
+  await q.waitForTimeout(250);
+  const after = await steps();
+  await q.locator(".layer-list li").first().click();
+  await q.waitForTimeout(150);
+  const at = Number(await q.locator('input[aria-label="X position"]').first().inputValue());
+  assert(
+    after === before + 1 && at === 77,
+    `X typed, then Ctrl+D, moves it there once (${after - before} steps, ${at})`,
+  );
+  await wide.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

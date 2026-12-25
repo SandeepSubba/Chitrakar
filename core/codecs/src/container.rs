@@ -3796,6 +3796,7 @@ mod tests {
                 align: None,
                 start_marker: Default::default(),
                 end_marker: Default::default(),
+                miter: None,
             });
             *gradient = Some(chitrakar_doc::Gradient::Linear {
                 from: [0.0, 0.0],

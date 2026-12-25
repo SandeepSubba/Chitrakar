@@ -233,6 +233,7 @@ pub fn everything() -> Fixture {
                 align: Some(StrokeAlign::Outside),
                 start_marker: Marker::None,
                 end_marker: Marker::None,
+                miter: None,
             });
         }
         doc.apply(Command::SetKind {
@@ -967,6 +968,7 @@ pub fn everything() -> Fixture {
                 align: None,
                 start_marker: Marker::Arrow,
                 end_marker: Marker::Dot,
+                miter: None,
             }),
         }),
     })
@@ -1429,6 +1431,7 @@ pub fn everything() -> Fixture {
                     align: None,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                 });
             }
             Box::new(node)
@@ -1672,6 +1675,7 @@ pub fn everything() -> Fixture {
                     align: None,
                     start_marker: Marker::None,
                     end_marker: Marker::None,
+                    miter: None,
                 });
             }
             Box::new(node)
@@ -2271,6 +2275,8 @@ pub fn everything() -> Fixture {
             align,
             start_marker: start,
             end_marker: Marker::None,
+            // (Of its own on the one that is mitred.)
+            miter: matches!(join, crate::StrokeJoin::Miter).then_some(8.0),
         };
         let zigzag = VectorShape::Path {
             points: vec![[0.0, 4.0], [4.0, 0.5], [8.0, 4.0], [12.0, 0.5]],
@@ -2678,6 +2684,7 @@ pub fn everything() -> Fixture {
                 rank: None,
                 mask: None,
                 clipped_to: None,
+                free: false,
             })
             .collect();
         layers.sort_by_key(|l| l.id.0);
@@ -2968,6 +2975,7 @@ impl Rng {
                             },
                             start_marker: marker(self),
                             end_marker: marker(self),
+                            miter: None,
                         });
                         // Where a dashed stroke starts in its pattern, from
                         // the pattern itself rather than another draw, so
@@ -4709,6 +4717,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                         rank: None,
                         mask: None,
                         clipped_to: None,
+                        free: false,
                     },
                     crate::CompLayer {
                         id: f.under,
@@ -4719,6 +4728,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                         rank: None,
                         mask: None,
                         clipped_to: None,
+                        free: false,
                     },
                 ],
             }],

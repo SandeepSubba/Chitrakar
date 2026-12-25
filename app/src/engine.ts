@@ -206,6 +206,9 @@ export interface Stroke {
   cap: StrokeCap;
   /** How the line turns a corner. Paths only, for the same reason. */
   join: StrokeJoin;
+  /** How far a mitred corner reaches before it is cut off, in half widths,
+   * where a file that came in says other than four. */
+  miter?: number;
   /** Which side of the outline the band lies on, for a rect or an
    * ellipse. `null` is what the shape has always been stroked as, which
    * is a band inside the edge. A path is stroked down the middle of its

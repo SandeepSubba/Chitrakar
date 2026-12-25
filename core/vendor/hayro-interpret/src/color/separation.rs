@@ -40,6 +40,9 @@ impl Separation {
                     .tint_transform
                     .eval(smallvec![*n as f32 / 255.0])
                     .unwrap_or(self.alternate_space.initial_color());
+                // Chitrakar: as many values as the space takes, whatever the
+                // function gave: one short or over stopped the reader.
+                let values = self.alternate_space.with_as_many(values);
                 self.alternate_space.encode_values(&values)
             })
             .collect::<Vec<u8>>();

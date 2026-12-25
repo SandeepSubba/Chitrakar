@@ -14,6 +14,8 @@ marked "Chitrakar" where it is made:
   the words under it (`src/x_object/form.rs`);
 - `sh` paints no background (`src/interpret/mod.rs`);
 - a soft mask whose group names no colour space is a mask all the same
-  (`src/x_object/soft_mask.rs`).
+  (`src/x_object/soft_mask.rs`);
+- a spot colour whose function gives more values than its space takes, or
+  fewer, is a colour all the same (`src/color/mod.rs`, `with_as_many`).
 
 Once a published version has these, take this folder and the patch out.

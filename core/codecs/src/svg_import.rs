@@ -390,6 +390,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    let placed;
+    let data = match shapes_as_styled(data) {
+        Some(q) => {
+            placed = q;
+            &placed[..]
+        }
+        None => data,
+    };
     let measured;
     let data = match sizes_as_meant(data) {
         Some(q) => {
@@ -863,6 +871,139 @@ fn sized_in_print(data: &[u8]) -> bool {
             ["mm", "cm", "in", "pt", "pc"].contains(&unit)
         })
     })
+}
+
+/// An element of the file, asked whether a stylesheet's rule is about it.
+struct Styled<'a, 'b>(usvg::roxmltree::Node<'a, 'b>);
+
+impl simplecss::Element for Styled<'_, '_> {
+    fn parent_element(&self) -> Option<Self> {
+        self.0.parent_element().map(Styled)
+    }
+    fn prev_sibling_element(&self) -> Option<Self> {
+        self.0.prev_sibling_element().map(Styled)
+    }
+    fn has_local_name(&self, name: &str) -> bool {
+        self.0.tag_name().name() == name
+    }
+    fn attribute_matches(&self, name: &str, operator: simplecss::AttributeOperator<'_>) -> bool {
+        self.0.attribute(name).is_some_and(|v| operator.matches(v))
+    }
+    fn pseudo_class_matches(&self, class: simplecss::PseudoClass<'_>) -> bool {
+        matches!(class, simplecss::PseudoClass::FirstChild)
+            && self.0.prev_sibling_element().is_none()
+    }
+}
+
+/// What of a shape's size and place a stylesheet can say, which SVG 2 has
+/// it do and the charts drawn on web pages are full of, written on the
+/// shapes themselves, where the reader looks: the shape was left out
+/// without a word. `None` where no style says any.
+fn shapes_as_styled(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    // (Entities move what is where, and are not in such files.)
+    if text.contains("<!ENTITY") || !(text.contains("<style") || text.contains("style=")) {
+        return None;
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    let said = |name: &str| -> &'static [&'static str] {
+        match name {
+            "rect" => &["x", "y", "width", "height", "rx", "ry"],
+            "image" => &["x", "y", "width", "height"],
+            "circle" => &["cx", "cy", "r"],
+            "ellipse" => &["cx", "cy", "rx", "ry"],
+            "path" => &["d"],
+            _ => &[],
+        }
+    };
+    let sheets: Vec<String> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .map(|n| n.text().unwrap_or("").to_string())
+        .collect();
+    let mut rules = simplecss::StyleSheet::new();
+    for sheet in &sheets {
+        rules.parse_more(sheet);
+    }
+    let geometry = |d: &simplecss::Declaration<'_>| {
+        [
+            "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "d",
+        ]
+        .contains(&d.name)
+    };
+    rules.rules.retain(|r| r.declarations.iter().any(geometry));
+    let value = |name: &str, v: &str| -> Option<String> {
+        let v = v.trim();
+        if name == "d" {
+            let inside = v.strip_prefix("path(")?.strip_suffix(')')?.trim();
+            let quote = inside.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let d = inside.strip_prefix(quote)?.strip_suffix(quote)?;
+            return (!d.contains(['"', '<', '&'])).then(|| d.to_string());
+        }
+        let number =
+            v.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'));
+        (number.len() < v.len()
+            && [
+                "", "px", "%", "em", "rem", "ex", "mm", "cm", "in", "pt", "pc",
+            ]
+            .contains(&number))
+        .then(|| v.to_string())
+    };
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let takes = said(node.tag_name().name());
+        if takes.is_empty() {
+            continue;
+        }
+        let mut given: std::collections::BTreeMap<&str, (bool, String)> = Default::default();
+        let inline = node.attribute("style").unwrap_or("");
+        let mut give = |d: &simplecss::Declaration<'_>| {
+            let Some(name) = takes.iter().find(|t| **t == d.name) else {
+                return;
+            };
+            let kept = given.get(name).is_some_and(|(important, _)| *important);
+            if let Some(v) = value(d.name, d.value).filter(|_| d.important || !kept) {
+                given.insert(name, (d.important, v));
+            }
+        };
+        for rule in &rules.rules {
+            if rule.selector.matches(&Styled(node)) {
+                rule.declarations.iter().for_each(&mut give);
+            }
+        }
+        for d in simplecss::DeclarationTokenizer::from(inline) {
+            give(&d);
+        }
+        for (name, (_, v)) in given {
+            match node.attributes().find(|a| a.name() == name) {
+                Some(a) => edits.push((a.range(), format!("{name}=\"{v}\""))),
+                None => {
+                    let start = node.range().start + 1;
+                    let tag =
+                        text[start..].find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+                    let at = start + tag;
+                    edits.push((at..at, format!(" {name}=\"{v}\"")));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut from = 0;
+    for (range, said) in &edits {
+        out.push_str(text.get(from..range.start)?);
+        out.push_str(said);
+        from = range.end;
+    }
+    out.push_str(&text[from..]);
+    Some(out.into_bytes())
 }
 
 /// What a file asks for that does not come in, said rather than dropped:
@@ -6781,6 +6922,9 @@ fn pen_of(s: &usvg::Stroke, color: AuthoredColor, scale: f32) -> Option<Stroke> 
         // come in as the paths they are, alongside the line.
         start_marker: Default::default(),
         end_marker: Default::default(),
+        // A file says how far a point may reach, and Illustrator's say ten:
+        // cut at this engine's own four, a star lost its points.
+        miter: Some(s.miterlimit().get()).filter(|m| (m - chitrakar_doc::MITER_LIMIT).abs() > 1e-3),
         // SVG has no notion of which side of the outline a
         // stroke lies on: it always straddles it. So a file
         // says "centred" by saying nothing.
@@ -6853,6 +6997,48 @@ mod tests {
     /// Keywords in another case are read in the reader's spelling, where
     /// they are values of the properties that take them, and nowhere
     /// else: lower-case `currentcolor`, as browsers save it, came in black.
+    /// A file's own say in how far a sharp corner reaches is kept, and goes
+    /// back out as it came in.
+    #[test]
+    fn a_file_s_miter_limit_is_kept() {
+        for (limit, kept) in [("10", Some(10.0)), ("4", None), ("1", Some(1.0))] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path d="M20 80 L30 20 L40 80" fill="none" stroke="#000" stroke-width="6" stroke-miterlimit="{limit}"/></svg>"##
+            );
+            let shapes = import_svg(svg.as_bytes()).unwrap().shapes;
+            let chitrakar_doc::NodeKind::Vector { stroke, .. } = &shapes[0].kind else {
+                panic!("a line");
+            };
+            let miter = stroke.as_ref().expect("a line").miter;
+            assert_eq!(miter, kept, "a limit of {limit}");
+        }
+    }
+
+    /// A shape sized and placed by the file's stylesheet, as SVG 2 has it, is
+    /// there; by the rule that counts, and over its own attributes.
+    #[test]
+    fn shapes_sized_in_a_stylesheet_come_in() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><style>
+            circle{r:20px} #big{r:40px} .r{x:20px;y:30px;width:100px;height:80px;rx:12px}
+            .p{d:path("M250 20L350 20L300 100Z")}</style>
+            <circle id="big" cx="200" cy="80" r="5"/><circle cx="50" cy="200"/>
+            <rect class="r" x="0"/><path class="p"/>
+            <rect style="width:30px;height:10px" x="300" y="200"/></svg>"##;
+        let shapes = import_svg(svg.as_bytes()).unwrap().shapes;
+        assert_eq!(shapes.len(), 5, "every shape");
+        let data = shapes_as_styled(svg.as_bytes()).unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        assert!(text.contains(r#"cy="80" r="40px""#), "{text}");
+        assert!(text.contains(r#"<circle r="20px" cx="50""#), "{text}");
+        assert!(
+            text.contains(r#"x="20px""#) && !text.contains(r#"x="0""#),
+            "{text}"
+        );
+        assert!(
+            shapes_as_styled(b"<svg><style>.a{fill:red}</style><rect class='a'/></svg>").is_none()
+        );
+    }
+
     #[test]
     fn keywords_in_any_case_are_read() {
         let read =
