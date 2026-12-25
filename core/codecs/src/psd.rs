@@ -852,15 +852,24 @@ fn read_layers(
             -3 => rec.real_mask.map_or(0, |m| side(m.1, m.3) * side(m.0, m.2)),
             _ => side(rec.left, rec.right) * side(rec.top, rec.bottom),
         };
-        let planes_most: u64 = rec.channels.iter().map(|c| pixels_of(c.0)).sum();
         let own = pixels_of(0);
         let page_box = (0, 0, h.width as i32, h.height as i32);
         let has = |id: i16| rec.channels.iter().any(|c| c.0 == id);
         let masked = mask_box(rec, page_box, has(-3), has(-2))
             .map_or(0, |(x0, y0, x1, y1)| side(x0, x1) * side(y0, y1));
-        let need = planes_most * 4 + own * 4 + masked * 8;
-        const ASKED_PAST: u64 = 200_000_000;
-        if need > ASKED_PAST && !chitrakar_render::can_have(need as usize) {
+        // Asked for in the pieces it is had in: in one, or in gigabytes, a
+        // file was refused whose every plane there was room for. The cover
+        // is let go of once the mask's picture is made of it, before the
+        // layer's own is.
+        let mut pieces: Vec<usize> = rec
+            .channels
+            .iter()
+            .map(|c| pixels_of(c.0) as usize * 4)
+            .collect();
+        pieces.push(masked as usize * 4);
+        pieces.push(masked.max(own) as usize * 4);
+        const ASKED_PAST: usize = 200_000_000;
+        if pieces.iter().sum::<usize>() > ASKED_PAST && !chitrakar_render::can_have_each(&pieces) {
             return Err(bad(
                 "there is not enough memory left to read its layers; close what is open, merge some of them in Photoshop, or open a flattened copy",
             ));

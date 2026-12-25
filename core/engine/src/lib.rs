@@ -1452,7 +1452,7 @@ impl Session {
             let node = self.doc.node(n).ok()?;
             if !node.effects.is_empty() {
                 let space = chitrakar_render::ancestor_space(&self.doc, n);
-                pad += chitrakar_doc::Effect::reach_of(&node.effects) * space.max_scale();
+                pad += chitrakar_doc::Effect::reach_through(&node.effects, &space);
             }
             at = self.doc.parent_of(n);
         }
@@ -2192,6 +2192,12 @@ impl Session {
                     let (Some(now), Some(mut up)) = (now, b) else {
                         return false;
                     };
+                    // (Not the frame the base has been in all along, which
+                    // the layer itself was dragged out of: laid just over
+                    // it, it was held to the whole of the frame.)
+                    if !moved.contains(&up) {
+                        return false;
+                    }
                     for _ in 0..1024 {
                         match self.doc.parent_of(up) {
                             Some(p) if p == now => return true,
@@ -2957,6 +2963,7 @@ impl Session {
                                 home: kept.home,
                                 rank: kept.rank,
                                 mask: kept.mask,
+                                clipped_to: kept.clipped_to,
                             },
                         );
                     }
@@ -3058,6 +3065,7 @@ impl Session {
                         home: None,
                         rank: out.layers[at].rank,
                         mask: None,
+                        clipped_to: None,
                     });
                 }
                 out
@@ -6485,9 +6493,13 @@ impl Session {
     /// counted — a histogram of a half-empty page should describe the
     /// picture on it, not the hole around it.
     ///
-    /// Taken from a render shrunk to about a hundred thousand pixels: a
-    /// histogram is a shape, and the shape settles long before the last
-    /// pixel is counted.
+    /// Taken from about a hundred thousand pixels: a histogram is a shape,
+    /// and the shape settles long before the last pixel is counted. They
+    /// are pixels of the page at its own size, one here and one there
+    /// (`with_single_pixels`), and not averages of all it has: those had
+    /// lost a photograph's grain, and with it the tones at either end. Under
+    /// a filter they are averages still, since a blur of pixels far apart
+    /// is not the blur of a photograph.
     pub fn histogram(&self, below: Option<NodeId>) -> Result<Vec<u32>, EngineError> {
         let doc = self.seen_by(below)?;
         let (w, h) = (doc.meta.width.max(1) as f32, doc.meta.height.max(1) as f32);
@@ -6537,17 +6549,24 @@ impl Session {
             ..Default::default()
         };
         let mut surface = Surface::new(pw, ph);
-        chitrakar_render::render_region_at(
-            &doc,
-            &mut surface,
-            ClipRect {
-                x0: 0,
-                y0: 0,
-                x1: pw,
-                y1: ph,
-            },
-            to,
-        )?;
+        let filtered = doc.nodes().any(|(_, n)| {
+            n.visible
+                && matches!(&n.kind, NodeKind::Filter(f)
+                    if !matches!(f, chitrakar_doc::Filter::Vignette { .. }))
+        });
+        chitrakar_render::with_single_pixels(if filtered { 1.0 } else { scale }, || {
+            chitrakar_render::render_region_at(
+                &doc,
+                &mut surface,
+                ClipRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: pw,
+                    y1: ph,
+                },
+                to,
+            )
+        })?;
         // What is picked out, if anything is: a histogram is read to
         // decide where a picture's tones sit, and with a region picked
         // the picture in question is the region. It is on screen with
@@ -6772,20 +6791,34 @@ impl Session {
         if !(x >= 0.0 && y >= 0.0 && x < w && y < h) {
             return Ok(None);
         }
-        let mut surface = Surface::new(1, 1);
+        // The average of five pixels by five round it, as far as the page
+        // goes: one alone was the grain's colour as much as the grey's, and
+        // clicks a few pixels apart on one grey card were as far apart as
+        // half the slider.
+        let (x0, y0) = ((x.floor() - 2.0).max(0.0), (y.floor() - 2.0).max(0.0));
+        let (x1, y1) = ((x.floor() + 3.0).min(w), (y.floor() + 3.0).min(h));
+        let (pw, ph) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let mut surface = Surface::new(pw, ph);
         chitrakar_render::render_region_at(
             &doc,
             &mut surface,
             ClipRect {
                 x0: 0,
                 y0: 0,
-                x1: 1,
-                y1: 1,
+                x1: pw,
+                y1: ph,
             },
-            Transform::translation(-x.floor(), -y.floor()),
+            Transform::translation(-x0, -y0),
         )?;
-        let px = surface.get(0, 0);
-        if px.a <= 0.01 {
+        let at = surface.get((x.floor() - x0) as u32, (y.floor() - y0) as u32);
+        let mut px = chitrakar_color::LinearRgba::TRANSPARENT;
+        for p in &surface.pixels {
+            px.r += p.r;
+            px.g += p.g;
+            px.b += p.b;
+            px.a += p.a;
+        }
+        if at.a <= 0.01 {
             return Ok(None);
         }
         // The pixel is premultiplied linear light, which is the light the
@@ -7058,6 +7091,13 @@ impl Session {
         };
         if cut() == Some(true) {
             kept.home = Some(from);
+            // Its clip is let go of as it leaves what it was clipped to.
+            kept.clipped_to = self
+                .doc
+                .node(kept.id)
+                .is_ok_and(|n| n.clipped)
+                .then(|| clip_base(&self.doc, kept.id))
+                .flatten();
             // Its mask by where it lies about the layer, not by where the
             // two spaces are when it goes back: with its frame moved since,
             // the layer went home and its mask did not.
@@ -14936,6 +14976,7 @@ impl Session {
                 home: None,
                 rank: ranks.get(id).copied(),
                 mask: None,
+                clipped_to: None,
             })
             .collect();
         // In order, so the same page kept twice is the same comp twice.
@@ -14975,6 +15016,14 @@ impl Session {
         if cmds.is_empty() {
             return Ok(false);
         }
+        // Clipped again by the comp, and not let go of for having moved.
+        self.clips_kept = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::SetClipped { id, clipped: true } => Some(*id),
+                _ => None,
+            })
+            .collect();
         self.apply_labeled(Command::Batch(cmds), Some(format!("Show the comp {name}")))?;
         Ok(true)
     }
@@ -15078,6 +15127,24 @@ impl Session {
                 }
             }
         }
+        // Clipped again to what each was clipped to before it left it, where
+        // that lies under it as the layers now go.
+        let mut clipped = Vec::new();
+        for kept in &comp.layers {
+            if self.unclipped_since(kept, &filled, |k| {
+                gone.iter().any(|g| g.0 == k)
+                    && comp
+                        .layers
+                        .iter()
+                        .any(|l| l.id == k && l.clipped_to.is_some())
+            }) {
+                cmds.push(Command::SetClipped {
+                    id: kept.id,
+                    clipped: true,
+                });
+                clipped.push(kept.id);
+            }
+        }
         for kept in &comp.layers {
             let Ok(node) = self.doc.node(kept.id) else {
                 continue;
@@ -15117,8 +15184,11 @@ impl Session {
             }
         }
         // And every comp, this one among them, follows those moves.
-        if !gone.is_empty() || !remasked.is_empty() {
+        if !gone.is_empty() || !remasked.is_empty() || !clipped.is_empty() {
             cmds.extend(self.comps_carried(|comp, kept| {
+                if clipped.contains(&kept.id) {
+                    kept.clipped_to = None;
+                }
                 if let Some((_, home, carry)) = gone.iter().find(|g| g.0 == kept.id) {
                     self.comp_layer_moved(comp, kept, *home, *carry);
                 }
@@ -15130,6 +15200,43 @@ impl Session {
             cmds.extend(self.stand_ins_let_go(&ids));
         }
         cmds
+    }
+
+    /// Whether a layer the comp kept clipped has been let go of since, and
+    /// stands over what it was clipped to again: in its parent's layers as
+    /// `filled` has them (those the comp puts back among them), or as they
+    /// are. `clips` says which of the others will be clipped as well.
+    fn unclipped_since(
+        &self,
+        kept: &chitrakar_doc::CompLayer,
+        filled: &std::collections::BTreeMap<NodeId, Vec<NodeId>>,
+        clips: impl Fn(NodeId) -> bool,
+    ) -> bool {
+        let Some(base) = kept.clipped_to else {
+            return false;
+        };
+        let at = kept
+            .home
+            .filter(|h| filled.contains_key(h))
+            .or_else(|| self.doc.parent_of(kept.id));
+        let Some(at) = at else {
+            return false;
+        };
+        let there = match filled.get(&at) {
+            Some(there) => there.as_slice(),
+            None => self.doc.children_of(at).unwrap_or(&[]),
+        };
+        let Some(mine) = there.iter().position(|k| *k == kept.id) else {
+            return false;
+        };
+        let clipped = |id: NodeId| self.doc.node(id).is_ok_and(|n| n.clipped);
+        // Put back over it from elsewhere, the clip it has there goes too.
+        (!clipped(kept.id) || self.doc.parent_of(kept.id) != Some(at))
+            && there[..mine]
+                .iter()
+                .rev()
+                .find(|k| **k == base || !(clipped(**k) || clips(**k)))
+                == Some(&base)
     }
 
     /// Whether a layer can be put back into `home`: still there, not where
@@ -15218,6 +15325,7 @@ impl Session {
                             n.visible == kept.visible
                                 && n.opacity == kept.opacity
                                 && n.transform == kept.transform
+                                && !self.unclipped_since(kept, &Default::default(), |_| false)
                         }
                     },
                     Err(_) => true,
@@ -19610,13 +19718,19 @@ impl Session {
 
     /// Topmost clickable node at a document-space point.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.hit_test_near(x, y, 0.0)
+    }
+
+    /// The same, a line thinner than twice `reach` picked from that far
+    /// off its middle.
+    pub fn hit_test_near(&self, x: f32, y: f32, reach: f32) -> Option<NodeId> {
         // With one layer shown on its own, only what is seen is there: a
         // press on the bare page moved a layer nobody could see.
         match self.showing {
             chitrakar_render::Showing::Alone(id) => {
-                chitrakar_render::hit_test_alone(&self.doc, id, x, y)
+                chitrakar_render::hit_test_alone(&self.doc, id, x, y, reach)
             }
-            _ => chitrakar_render::hit_test(&self.doc, x, y),
+            _ => chitrakar_render::hit_test_near(&self.doc, x, y, reach),
         }
         .ok()
         .flatten()
@@ -50957,6 +51071,177 @@ mod tests {
             "and the curve is shown what it is given, not what it makes"
         );
         let _ = rect;
+    }
+
+    /// A layer clipped to another lets go of the clip as it is taken out
+    /// of their frame, and a comp kept before puts both back: the layer
+    /// in the frame, and the clip on it.
+    #[test]
+    fn a_comp_clips_again_what_was_dragged_off_its_base() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut frame = Node::group("frame");
+        frame.kind = NodeKind::Artboard {
+            width: 200.0,
+            height: 200.0,
+            background: None,
+            export_scale: 1.0,
+        };
+        let put = |s: &mut Session, parent, index, node| {
+            s.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            s.document().children_of(parent).unwrap()[index]
+        };
+        let frame = put(&mut s, root, 0, frame);
+        let shape = |name: &str, side: f32| {
+            Node::vector(
+                name,
+                VectorShape::Rect {
+                    width: side,
+                    height: side,
+                    radius: 0.0,
+                },
+            )
+        };
+        let base = put(&mut s, frame, 0, shape("base", 80.0));
+        let dot = put(&mut s, frame, 1, shape("dot", 120.0));
+        s.apply(Command::SetClipped {
+            id: dot,
+            clipped: true,
+        })
+        .unwrap();
+        s.keep_comp("A").unwrap();
+        s.reparent(dot, root, 1).unwrap();
+        assert!(!s.document().node(dot).unwrap().clipped);
+        assert!(!s.comp_showing("A"));
+        let steps = s.undo.len();
+        assert!(s.apply_comp("A").unwrap());
+        assert_eq!(s.undo.len(), steps + 1);
+        assert_eq!(s.document().children_of(frame).unwrap(), &[base, dot]);
+        assert!(s.document().node(dot).unwrap().clipped, "clipped again");
+        assert!(s.comp_showing("A"));
+        assert!(!s.apply_comp("A").unwrap(), "nothing left to change");
+        // Dragged back by hand, it is not clipped, and the comp is not
+        // what is showing.
+        s.reparent(dot, root, 1).unwrap();
+        s.reparent(dot, frame, 1).unwrap();
+        assert!(!s.document().node(dot).unwrap().clipped);
+        assert!(!s.comp_showing("A"));
+        assert!(s.apply_comp("A").unwrap());
+        assert!(s.document().node(dot).unwrap().clipped && s.comp_showing("A"));
+    }
+
+    /// A hairline is taken hold of from the few pixels round it that a
+    /// press on the screen may be, over what is behind it; a shape with an
+    /// inside is not, nor is anything where no reach is given.
+    #[test]
+    fn a_thin_line_is_picked_from_near_it() {
+        let mut s = Session::new(200, 200, ColorMode::Rgb);
+        let root = s.document().root();
+        let ground = add_rect(&mut s, "ground", 200.0, 200.0);
+        let mut line = Node::vector(
+            "line",
+            VectorShape::Path {
+                points: vec![[0.0, 0.0], [100.0, 0.0]],
+                closed: false,
+                smooth: false,
+                handles: vec![],
+                subpaths: vec![],
+            },
+        );
+        if let NodeKind::Vector { fill, stroke, .. } = &mut line.kind {
+            *fill = None;
+            *stroke = Some(serde_json::from_value(serde_json::json!({ "color": { "Srgb": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }, "width": 1.0 })).unwrap());
+        }
+        line.transform = Transform::translation(50.0, 100.0);
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(line),
+        })
+        .unwrap();
+        let line = s.document().children_of(root).unwrap()[1];
+        assert_eq!(s.hit_test_near(90.0, 100.2, 0.0), Some(line));
+        assert_eq!(s.hit_test_near(90.0, 103.0, 0.0), Some(ground));
+        for y in [96.0, 98.0, 102.0, 104.0] {
+            assert_eq!(s.hit_test_near(90.0, y, 5.0), Some(line), "at {y}");
+        }
+        assert_eq!(s.hit_test_near(90.0, 106.0, 5.0), Some(ground));
+        // A divider drawn as a filled rectangle a pixel high as well.
+        let bar = add_rect(&mut s, "bar", 60.0, 1.0);
+        s.apply(Command::SetTransform {
+            id: bar,
+            transform: Transform::translation(20.0, 150.0),
+        })
+        .unwrap();
+        assert_eq!(s.hit_test_near(50.0, 153.0, 5.0), Some(bar));
+        assert_eq!(s.hit_test_near(50.0, 153.0, 0.0), Some(ground));
+        assert_eq!(s.hit_test_near(84.0, 150.5, 5.0), Some(ground));
+    }
+
+    /// A photograph of two greys with grain of `sd` levels in each channel
+    /// on its own.
+    fn grainy(width: u32, height: u32, sd: f32, at: impl Fn(u32, u32) -> [f32; 3]) -> Session {
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345) & 0x7fff_ffff;
+            (seed >> 8) as f32 / 0x7f_ffff as f32
+        };
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                for v in at(x, y) {
+                    let grain = (0..12).map(|_| rnd()).sum::<f32>() - 6.0;
+                    rgba.push((v + grain * sd).round().clamp(0.0, 255.0) as u8);
+                }
+                rgba.push(255);
+            }
+        }
+        let mut session = Session::new(width, height, ColorMode::Rgb);
+        session
+            .place_rendered(width, height, rgba, "grainy")
+            .expect("the picture is placed");
+        session
+    }
+
+    /// Counted off a picture shrunk by averaging, a photograph's grain was
+    /// gone before it was counted, and Auto left a fifth of a large one
+    /// outside the ends it found.
+    #[test]
+    fn auto_levels_counts_the_grain_of_a_large_photograph() {
+        let session = grainy(1600, 1200, 8.0, |_, y| {
+            [if y < 600 { 175.0 } else { 70.0 }; 3]
+        });
+        let ends = session.auto_levels(None).unwrap();
+        let [lo, hi] = ends.map(|v| chitrakar_color::linear_to_srgb(v) * 255.0);
+        // A five-hundredth of each half: near three of its deviations out.
+        assert!((43.0..51.0).contains(&lo), "black at {lo}");
+        assert!((194.0..202.0).contains(&hi), "white at {hi}");
+        let bins = session.histogram(None).unwrap();
+        let spread = bins[..256].iter().filter(|n| **n > 0).count();
+        assert!(spread > 90, "the graph shows {spread} tones");
+    }
+
+    /// Nor is a grey card one pixel of its grain.
+    #[test]
+    fn a_grey_is_read_past_its_grain() {
+        let session = grainy(120, 90, 4.0, |_, _| [128.0, 118.0, 104.0]);
+        let clean = grainy(120, 90, 0.0, |_, _| [128.0, 118.0, 104.0]);
+        let want = clean.neutral_balance(None, 60.0, 40.0).unwrap().unwrap();
+        for i in 0..40 {
+            let (x, y) = (10.0 + (i % 8) as f32 * 13.0, 10.0 + (i / 8) as f32 * 15.0);
+            let got = session.neutral_balance(None, x, y).unwrap().unwrap();
+            assert!(
+                (got[0] - want[0]).abs() < 0.08 && (got[1] - want[1]).abs() < 0.12,
+                "at {x}, {y}: {got:?} for {want:?}"
+            );
+        }
+        // At the page's corner there is less of it to read.
+        assert!(session.neutral_balance(None, 0.0, 89.0).unwrap().is_some());
     }
 
     /// Auto levels answers where the picture's own tones start and stop,

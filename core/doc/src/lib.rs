@@ -497,6 +497,10 @@ pub struct CompLayer {
     /// before this said so, wherever going back carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Transform>,
+    /// What it was clipped to when it was taken out of its `home`, which
+    /// let go of the clip: showing the comp clips it to that again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipped_to: Option<NodeId>,
 }
 
 impl CompLayer {
@@ -3650,6 +3654,7 @@ mod tests {
                 home: None,
                 rank: None,
                 mask: None,
+                clipped_to: None,
             }],
         }];
         assert_eq!(doc.hold_places_in_reason(), 0, "no layer is held");

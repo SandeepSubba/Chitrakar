@@ -1396,7 +1396,7 @@ fn copied_effects_reach(doc: &Document, instance: NodeId, of: NodeId) -> f32 {
             NodeKind::Instance { .. } => f32::INFINITY,
             _ => 0.0,
         };
-        Effect::reach_of(&node.effects) + max_scale(node.transform) * inner.max(copied)
+        Effect::thrown_of(&node.effects) + max_scale(node.transform) * inner.max(copied)
     }
     /// What an original's own placement, undone, makes of a length.
     fn undone(doc: &Document, of: NodeId) -> f32 {
@@ -1521,7 +1521,7 @@ pub fn copy_drawn_bounds(doc: &Document, id: NodeId) -> Option<Bounds> {
     if holds_a_change(doc, *of) || !copy_reaches_out(doc, id, *of) {
         return None;
     }
-    let pad = (Effect::reach_of(&node.effects)
+    let pad = (Effect::thrown_of(&node.effects)
         + max_scale(node.transform) * copied_effects_reach(doc, id, *of))
         * ancestor_space(doc, id).max_scale();
     match visual_box(doc, id, ancestor_space(doc, id)).ok()? {
@@ -2062,7 +2062,7 @@ fn worn_round(doc: &Document, id: NodeId) -> f32 {
         let Some(up) = at else { break };
         if let Ok(node) = doc.node(up) {
             if !node.effects.is_empty() {
-                far += Effect::reach_of(&node.effects) * max_scale(ancestor_space(doc, up));
+                far += Effect::reach_through(&node.effects, &ancestor_space(doc, up));
             }
         }
         at = doc.parent_of(up);
@@ -3705,8 +3705,7 @@ pub fn effects_within(doc: &Document, id: NodeId, space: Transform, depth: usize
         return 0.0;
     };
     let inner = space.compose(node.transform);
-    let worn =
-        |n: &chitrakar_doc::Node, at: Transform| Effect::reach_of(&n.effects) * max_scale(at);
+    let worn = |n: &chitrakar_doc::Node, at: Transform| Effect::reach_through(&n.effects, &at);
     let mut most = 0.0f32;
     for child in doc.children_of(id).unwrap_or_default() {
         // One inside another adds to it: a group's shadow is cast by the
@@ -12531,6 +12530,29 @@ fn paint_shape(
     }
 }
 
+thread_local! {
+    /// What the page is being shrunk by, while each pixel of the shrunk
+    /// page is read as one of the whole page's rather than as the average of
+    /// those under it (`with_single_pixels`). One where it is not.
+    static SINGLE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Draws with every photograph read a pixel here and a pixel there, as the
+/// page has them at its own size, where a page shrunk by `scale` averages
+/// all those under each of its own. For counting tones by: averaged, the
+/// grain of a photograph was gone before it was counted, and Auto put a
+/// fifth of a noisy one outside the ends it found.
+pub fn with_single_pixels<T>(scale: f32, draw: impl FnOnce() -> T) -> T {
+    struct Given(f32);
+    impl Drop for Given {
+        fn drop(&mut self) {
+            SINGLE.with(|s| s.set(self.0));
+        }
+    }
+    let _given = Given(SINGLE.with(|s| s.replace(scale.clamp(1e-6, 1.0))));
+    draw()
+}
+
 /// Blit a source image through its transform, sampled bilinearly in
 /// premultiplied linear space (so edges against transparency don't halo)
 /// and clamped at the image border. An identity blit lands exactly on texel
@@ -12571,14 +12593,32 @@ fn draw_raster(
     // power of two smaller, which was averaged once rather than every
     // frame. Its outline is still the picture's own (`rect_coverage`
     // below reads `res`), so an edge falls where it always fell.
-    let Some((k, foot, taps)) = picture_level(t, res.width, res.height) else {
+    //
+    // Read a pixel here and there (`with_single_pixels`), it is as large as
+    // the whole page draws it, and one drawn there at its own size is read a
+    // texel at a time.
+    let single = SINGLE.with(|s| s.get());
+    let whole = Transform {
+        a: t.a / single,
+        b: t.b / single,
+        c: t.c / single,
+        d: t.d / single,
+        ..t
+    };
+    let one_texel = single < 1.0
+        && whole.b.abs().max(whole.c.abs()) < 1e-3
+        && (whole.a.abs() - 1.0).abs().max((whole.d.abs() - 1.0).abs()) < 1e-3;
+    let Some((k, foot, taps)) = picture_level(whole, res.width, res.height) else {
         return;
     };
     let levels = if k > 0 { pyramid::of(id, res) } else { None };
     let level = levels.as_deref().and_then(|p| p.level(k));
     let (step, ([foot_x, foot_y], [taps_x, taps_y])) = match level {
         Some(_) => ((1u32 << k) as f32, (foot, taps)),
-        None => (1.0, picture_footprint(inv)),
+        None => (
+            1.0,
+            Inverse::of(whole).map_or_else(|| picture_footprint(inv), picture_footprint),
+        ),
     };
     let (tex_w, tex_h) = level.map_or((res.width, res.height), |l| (l.width, l.height));
     let texel = |x: u32, y: u32| -> LinearRgba {
@@ -12653,7 +12693,7 @@ fn draw_raster(
     // (`an_upright_picture_is_the_same_picture_by_rows_and_columns`).
     // A 12-megapixel photograph fitted to a phone's 1170 × 878 view
     // was 44 ms a frame to drag and is 11.
-    if straight.is_none() && !averaging && t.b == 0.0 && t.c == 0.0 && by_rows() {
+    if straight.is_none() && !averaging && !one_texel && t.b == 0.0 && t.c == 0.0 && by_rows() {
         let cx = |i: f32| i.clamp(0.0, last_x) as u32;
         let cy = |i: f32| i.clamp(0.0, last_y) as u32;
         let span = |lo: f32, hi: f32, at: u32| {
@@ -12739,6 +12779,8 @@ fn draw_raster(
                 let sx = (px as i64 - ox).clamp(0, res.width as i64 - 1) as u32;
                 let sy = (py as i64 - oy).clamp(0, res.height as i64 - 1) as u32;
                 texel(sx, sy)
+            } else if one_texel {
+                texel(cx(lx.floor()), cy(ly.floor()))
             } else if averaging {
                 let mut acc = LinearRgba::TRANSPARENT;
                 for j in 0..taps_y {
@@ -13011,6 +13053,8 @@ fn draw_raster_warped(
     // road; with it the picture goes from one to the other as smoothly
     // as the perspective does. Made only when some pixel wants it.
     let mut levels: Option<Option<std::sync::Arc<pyramid::Pyramid>>> = None;
+    // As far as the whole page has it shrunk, where that is what is read.
+    let single = SINGLE.with(|s| s.get());
     // Where along the line at height `y` the quad is: each edge keeps
     // one side of a line, which along a row is one side of a point, so
     // the four together are an interval — empty where `lo > hi`.
@@ -13082,8 +13126,8 @@ fn draw_raster_warped(
                     .unwrap_or((1.0, 1.0))
             };
             let ((ax, ay), (bx, by)) = (step(1.0, 0.0), step(0.0, 1.0));
-            let foot_x = (ax.abs() + bx.abs()).max(1.0) as f32;
-            let foot_y = (ay.abs() + by.abs()).max(1.0) as f32;
+            let foot_x = ((ax.abs() + bx.abs()) as f32 * single).max(1.0);
+            let foot_y = ((ay.abs() + by.abs()) as f32 * single).max(1.0);
             let (lx, ly) = (lx as f32, ly as f32);
             let least = foot_x.min(foot_y);
             // Shrunk at all, the pixel is somewhere between two levels —
@@ -15997,10 +16041,10 @@ fn draw_clone(
             )
         };
         // Healing takes the texture from the source and the colour from
-        // where it lands: the shift between what the two average over
-        // the stroke, added to every pixel it lifts. That is what lets a
-        // patch taken from somewhere lighter sit into its surroundings
-        // rather than showing as a disc.
+        // where it lands: the shift between what the two average round
+        // the stroke's rim (`heal_share`), added to every pixel it lifts.
+        // That is what lets a patch taken from somewhere lighter sit into
+        // its surroundings rather than showing as a disc.
         //
         // On the values a device shows, as every other shift of tone here
         // is: in light, the grain of somewhere bright laid somewhere dark
@@ -16027,6 +16071,7 @@ fn draw_clone(
                     // and a heal moved by a hundredth over a difference
                     // of nothing. Weighed, a side with next to no alpha is
                     // next to no part of either average.
+                    let c = heal_share(c);
                     for (sum, p, k) in [(&mut lifted, from, to.a), (&mut under, to, from.a)] {
                         let k = c * k * p.a;
                         if k <= 0.0 {
@@ -16083,6 +16128,18 @@ fn draw_clone(
             }
         }
     }
+}
+
+/// How much a pixel the stroke covers by `c` counts for in the colour a
+/// heal takes: all but all of it from the rim, where the stroke is giving
+/// way to what is round it, and next to nothing from the middle. Read
+/// over the whole of the stroke, what was being healed away was in the
+/// colour it was healed to: a dark spot under a brush twice as wide came
+/// out as a dark disc. The little the middle counts is for a stroke with
+/// no rim, one filling a region from edge to edge. (`heal_share` in the
+/// shader is the same.)
+fn heal_share(c: f32) -> f32 {
+    c * ((1.0 - c) * (1.0 - c) + 1.0 / 16384.0)
 }
 
 /// A paint layer handed over as an image: its size, where its top-left
@@ -16301,7 +16358,7 @@ fn covers(
     x: f32,
     y: f32,
 ) -> Result<bool, DocError> {
-    if hit_child(doc, child, x, y, parent)?.is_some() {
+    if hit_child(doc, child, x, y, parent, 0.0)?.is_some() {
         return Ok(true);
     }
     let node = doc.node(child)?;
@@ -16433,7 +16490,7 @@ fn effects_down(
                 _ => {}
             }
         }
-        Effect::reach_of(&effects) * max_scale(map.compose(ancestor_space(doc, at)))
+        Effect::reach_through(&effects, &map.compose(ancestor_space(doc, at)))
     };
     let mut most = match &node.kind {
         NodeKind::Instance { of, .. } => match copy_map(doc, at) {
@@ -18946,18 +19003,32 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
 /// document-space point — the click target. Groups are traversed top-down;
 /// adjustment layers are not hit-testable.
 pub fn hit_test(doc: &Document, x: f32, y: f32) -> Result<Option<NodeId>, DocError> {
-    hit_in_group(doc, doc.root(), x, y, Transform::default())
+    hit_test_near(doc, x, y, 0.0)
 }
 
-/// [`hit_test`] with one layer shown on its own: that layer, or what is in
-/// it, and nothing else on the page.
+/// [`hit_test`] with thin lines given a reach: one drawn under twice
+/// `reach` wide on the page is picked from that far off its middle. A
+/// hairline on a page seen at a third of its size is narrower than the
+/// pointer's own pixel, and a press on it moved the frame behind it.
+pub fn hit_test_near(
+    doc: &Document,
+    x: f32,
+    y: f32,
+    reach: f32,
+) -> Result<Option<NodeId>, DocError> {
+    hit_in_group(doc, doc.root(), x, y, Transform::default(), reach)
+}
+
+/// [`hit_test_near`] with one layer shown on its own: that layer, or what
+/// is in it, and nothing else on the page.
 pub fn hit_test_alone(
     doc: &Document,
     id: NodeId,
     x: f32,
     y: f32,
+    reach: f32,
 ) -> Result<Option<NodeId>, DocError> {
-    hit_child(doc, id, x, y, ancestor_space(doc, id))
+    hit_child(doc, id, x, y, ancestor_space(doc, id), reach)
 }
 
 fn hit_in_group(
@@ -18966,9 +19037,10 @@ fn hit_in_group(
     x: f32,
     y: f32,
     parent: Transform,
+    reach: f32,
 ) -> Result<Option<NodeId>, DocError> {
     for &child in doc.children_of(group)?.iter().rev() {
-        if let Some(hit) = hit_child(doc, child, x, y, parent)? {
+        if let Some(hit) = hit_child(doc, child, x, y, parent, reach)? {
             return Ok(Some(hit));
         }
     }
@@ -19040,7 +19112,7 @@ fn shows_at(
         // The bottom layer of a parent has nothing to be held to and
         // draws whole, which is what the compositor reads too.
         if let Some(base) = clip_base(doc, id)? {
-            return hit_child(doc, base, x, y, parent).map(|h| h.is_some());
+            return hit_child(doc, base, x, y, parent, 0.0).map(|h| h.is_some());
         }
     }
     Ok(true)
@@ -19054,6 +19126,7 @@ fn hit_child(
     x: f32,
     y: f32,
     parent: Transform,
+    reach: f32,
 ) -> Result<Option<NodeId>, DocError> {
     {
         let node = doc.node(child)?;
@@ -19066,7 +19139,8 @@ fn hit_child(
         }
         match &node.kind {
             NodeKind::Group => {
-                if let Some(hit) = hit_in_group(doc, child, x, y, parent.compose(node.transform))? {
+                let t = parent.compose(node.transform);
+                if let Some(hit) = hit_in_group(doc, child, x, y, t, reach)? {
                     return Ok(Some(hit));
                 }
             }
@@ -19102,7 +19176,7 @@ fn hit_child(
                 if lx < 0.0 || ly < 0.0 || lx >= *width || ly >= *height {
                     return Ok(None);
                 }
-                if let Some(hit) = hit_in_group(doc, child, x, y, t)? {
+                if let Some(hit) = hit_in_group(doc, child, x, y, t, reach)? {
                     return Ok(Some(hit));
                 }
                 // Its own ground picks the frame, the way clicking the
@@ -19128,7 +19202,22 @@ fn hit_child(
                     // the layer under it.
                     let filled =
                         (fill.is_some() || gradient.is_some()) && shape_covers(shape, lx, ly);
+                    // Nor is a shape itself no wider than that, a divider
+                    // drawn as a rectangle a pixel high, only where it is
+                    // exactly.
+                    let least = 2.0 * reach / max_scale(parent.compose(node.transform)).max(1e-6);
+                    let thin = || {
+                        let (x0, y0, x1, y1) = local_bounds(shape);
+                        let grown = |a: f32, b: f32| (least - (b - a)).max(0.0) / 2.0;
+                        let (gx, gy) = (grown(x0, x1), grown(y0, y1));
+                        (gx > 0.0 || gy > 0.0)
+                            && lx >= x0 - gx
+                            && ly >= y0 - gy
+                            && lx < x1 + gx
+                            && ly < y1 + gy
+                    };
                     let hit = filled
+                        || ((fill.is_some() || gradient.is_some()) && thin())
                         || stroke.as_ref().is_some_and(|s| {
                             // A dashed outline is picked along the whole of
                             // it: clicking a gap should still catch the line.
@@ -19137,15 +19226,27 @@ fn hit_child(
                                 dash_offset: 0.0,
                                 ..s.clone()
                             };
-                            stroke_covers(
-                                shape,
-                                s.width,
-                                stroke_align(shape, s),
-                                &stroke_pieces(shape, &solid),
-                                None,
-                                lx,
-                                ly,
-                            )
+                            let on = |s: &chitrakar_doc::Stroke, align| {
+                                let pieces = stroke_pieces(shape, s);
+                                stroke_covers(shape, s.width, align, &pieces, None, lx, ly)
+                            };
+                            // A thin one from as far as it is given, either
+                            // side; not round a shape with a fill, which is
+                            // there to be pressed itself.
+                            on(&solid, stroke_align(shape, s))
+                                || (fill.is_none()
+                                    && gradient.is_none()
+                                    && s.width < least
+                                    && s.width > 0.0
+                                    && on(
+                                        &chitrakar_doc::Stroke {
+                                            width: least,
+                                            align: Some(StrokeAlign::Centre),
+                                            widths: Vec::new(),
+                                            ..solid.clone()
+                                        },
+                                        StrokeAlign::Centre,
+                                    ))
                         });
                     if hit {
                         return Ok(Some(child));
@@ -23626,6 +23727,62 @@ mod tests {
             (healed[0] as i32 - around[0] as i32).abs() < 12,
             "healing lands in the colour it was dropped into ({healed:?} against {around:?})"
         );
+    }
+
+    /// A spot under a brush wider than it goes, whether the brush is hard
+    /// or soft: read over the whole of the stroke, the spot was in the
+    /// colour it was healed to and came out as a dark disc.
+    #[test]
+    fn a_heal_takes_its_colour_from_round_the_spot_it_covers() {
+        let grey = |v: f32| AuthoredColor::Srgb {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.0,
+        };
+        for softness in [0.0, 0.5] {
+            let mut doc = Document::new(160, 80, ColorMode::Rgb);
+            let root = doc.root();
+            let spot = Node::vector("spot", VectorShape::Ellipse { rx: 12.0, ry: 12.0 });
+            let mut spot = Box::new(spot);
+            if let NodeKind::Vector { fill, .. } = &mut spot.kind {
+                *fill = Some(grey(0.1));
+            }
+            spot.transform = Transform::translation(28.0, 28.0);
+            for (index, node) in [
+                filled_rect("sky", 160.0, 80.0, grey(0.6)),
+                spot,
+                Box::new(Node::clone_layer("heal")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node,
+                })
+                .unwrap();
+            }
+            let heal = doc.children_of(root).unwrap()[2];
+            let mut s = stroke(&[[40.0, 40.0]], 20.0, RED);
+            s.source = [80.0, 0.0];
+            s.heal = true;
+            s.softness = softness;
+            doc.apply(Command::AddStroke {
+                id: heal,
+                index: 0,
+                stroke: Box::new(s),
+                on_mask: false,
+            })
+            .unwrap();
+            let page = render(&doc).unwrap();
+            let (healed, sky) = (page.get(40, 40).to_srgb8(), page.get(100, 40).to_srgb8());
+            assert!(
+                healed[0].abs_diff(sky[0]) <= 8,
+                "softness {softness}: {healed:?} in a sky of {sky:?}"
+            );
+        }
     }
 
     /// The colour a heal takes is what the stroke covers, and a pixel

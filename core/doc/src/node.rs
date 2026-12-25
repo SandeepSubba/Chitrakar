@@ -3035,6 +3035,18 @@ impl Effect {
     /// How far, in the space the effect is written in, it can reach beyond
     /// the layer's own bounds — what bounds and dirty regions must grow by.
     pub fn reach(&self) -> f32 {
+        self.reach_with(|dx, dy| dx.abs().max(dy.abs()))
+    }
+
+    /// [`Effect::reach`] whichever way the effect is turned: a shadow
+    /// thrown along a diagonal is thrown all of that one way by a layer
+    /// turned since, or by a copy that undoes its original's turn, and held
+    /// to how far it went across or down its end was cut off flat.
+    pub fn thrown(&self) -> f32 {
+        self.reach_with(f32::hypot)
+    }
+
+    fn reach_with(&self, offset: impl Fn(f32, f32) -> f32) -> f32 {
         // Three iterated box blurs reach about 3σ — but never less than
         // three pixels once there is any blur at all, since each box is
         // held at a radius of one however small σ is. Estimated from σ
@@ -3050,15 +3062,13 @@ impl Effect {
         };
         match self {
             // Round up generously, then add the offset, which can point
-            // any way at all: as far as it goes and not as far as it goes
-            // across or down, since a layer turned since, or a copy that
-            // undoes its turn, throws all of it one way.
-            Effect::DropShadow { dx, dy, blur, .. } => blurred(*blur) + dx.hypot(*dy) + 2.0,
+            // either way.
+            Effect::DropShadow { dx, dy, blur, .. } => blurred(*blur) + offset(*dx, *dy) + 2.0,
             Effect::Outline { width, .. } => width.abs() + 2.0,
             // An inner shadow stays inside the layer, but it still needs
             // the silhouette read from a ring outside it to know where the
             // edge is.
-            Effect::InnerShadow { dx, dy, blur, .. } => blurred(*blur) + dx.hypot(*dy) + 2.0,
+            Effect::InnerShadow { dx, dy, blur, .. } => blurred(*blur) + offset(*dx, *dy) + 2.0,
             // Inside as well, read from the same ring; one more for the
             // slope's taps either side.
             Effect::Bevel { size, .. } => blurred(size * 0.5) + 3.0,
@@ -3076,11 +3086,35 @@ impl Effect {
     /// reason; the rest are drawn from the one edge and the widest
     /// decides.
     pub fn reach_of<'a>(effects: impl IntoIterator<Item = &'a Effect>) -> f32 {
+        Self::together(effects, Effect::reach)
+    }
+
+    /// [`Effect::reach_of`] whichever way they are turned.
+    pub fn thrown_of<'a>(effects: impl IntoIterator<Item = &'a Effect>) -> f32 {
+        Self::together(effects, Effect::thrown)
+    }
+
+    /// How far they reach once carried through `t`, in the space it leads
+    /// to: as they are thrown where it turns them.
+    pub fn reach_through<'a>(effects: impl IntoIterator<Item = &'a Effect>, t: &Transform) -> f32 {
+        let upright = t.b == 0.0 && t.c == 0.0 || t.a == 0.0 && t.d == 0.0;
+        let far = if upright {
+            Self::reach_of(effects)
+        } else {
+            Self::thrown_of(effects)
+        };
+        far * t.max_scale()
+    }
+
+    fn together<'a>(
+        effects: impl IntoIterator<Item = &'a Effect>,
+        far: impl Fn(&Effect) -> f32,
+    ) -> f32 {
         let (mut blurs, mut widest) = (0.0f32, 0.0f32);
         for effect in effects {
             match effect {
-                Effect::Blur { .. } => blurs += effect.reach(),
-                _ => widest = widest.max(effect.reach()),
+                Effect::Blur { .. } => blurs += far(effect),
+                _ => widest = widest.max(far(effect)),
             }
         }
         blurs + widest

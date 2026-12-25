@@ -90,9 +90,10 @@ impl SourceImage {
 /// PNG really is 30000 square; set aside as four bytes a pixel, either
 /// was more memory than a page has, and the engine stopped for good —
 /// the editor's page went blank and the work was lost with it. A hundred
-/// and fifty megapixels is more than any camera makes (the largest are a
-/// hundred and two) and what the editor has been seen to hold.
-pub const MAX_PICTURE_PIXELS: u64 = 150_000_000;
+/// and fifty-five megapixels is more than any camera makes (the largest
+/// are a hundred and fifty-one, which a hundred and fifty turned away) and
+/// what the editor has been seen to hold.
+pub const MAX_PICTURE_PIXELS: u64 = 155_000_000;
 
 /// Refused, in words, when a picture says it is larger than can be held.
 pub fn fits(width: u32, height: u32) -> Result<(), CodecError> {

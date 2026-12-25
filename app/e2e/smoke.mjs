@@ -29282,6 +29282,95 @@ assert(
   await ctx.close();
 }
 
+// 9fh. The hundred-and-forty-fourth audit, on a page seen small. A hairline
+// is taken hold of where it is drawn, not the shape behind it; and on a
+// phone the crop's own buttons stand clear of the Layers sheet once it has
+// come to rest.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept().catch(() => {}));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const drag = async (from, to) => {
+    await p.mouse.move(...from);
+    await p.mouse.down();
+    await p.mouse.move(...to, { steps: 5 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  };
+  const last = async () => (await p.locator(".history button.current").textContent())?.trim() ?? "";
+  let g = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [g.x + g.width * x, g.y + g.height * y];
+  await p.keyboard.press("r");
+  await drag(at(0.1, 0.1), at(0.9, 0.9));
+  await p.keyboard.press("l");
+  await drag(at(0.3, 0.5), at(0.7, 0.5));
+  await p.locator('input[aria-label="Stroke width"]').first().fill("1");
+  await p.keyboard.press("Enter");
+  await p.evaluate(() => document.activeElement?.blur());
+  const line = (await p.locator(".layer-list li.selected .layer-name").first().textContent())?.trim() ?? "";
+  await p.keyboard.press("v");
+  for (let i = 0; i < 4; i++) await p.keyboard.press("Control+-");
+  await p.waitForTimeout(250);
+  g = await p.locator("#engine-page").boundingBox();
+  let held = 0;
+  for (let i = 0; i < 6; i++) {
+    await p.keyboard.press("Escape");
+    const [x, y] = at(0.35 + i * 0.05, 0.5);
+    await p.mouse.click(x, y + ((i % 3) - 1));
+    await p.waitForTimeout(80);
+    const picked = await p.locator(".layer-list li.selected .layer-name").allTextContents();
+    if (picked.length === 1 && picked[0].trim() === line) held++;
+  }
+  assert(held === 6, `a hairline on a page seen small is picked (${held} of 6)`);
+  await p.keyboard.press("Escape");
+  await drag(at(0.5, 0.5), at(0.5, 0.65));
+  assert((await last()).includes(line), `and moved, not the shape behind it (${await last()})`);
+  await ctx.close();
+
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const q = await phone.newPage();
+  q.on("dialog", (d) => void d.accept().catch(() => {}));
+  await q.goto("http://localhost:8123/");
+  await q.waitForSelector("#engine-canvas");
+  await q.waitForTimeout(1200);
+  await q.evaluate(() => document.activeElement?.blur());
+  await q.keyboard.press("c");
+  const b = await q.locator("#engine-page").boundingBox();
+  await q.mouse.move(b.x + 10, b.y + 10);
+  await q.mouse.down();
+  await q.mouse.move(b.x + b.width - 10, b.y + b.height - 10, { steps: 5 });
+  await q.mouse.up();
+  await q.waitForTimeout(250);
+  await q.locator('button[aria-label*="ayers panel"], button[aria-label="Layers"]').first().evaluate((e) => e.click());
+  await q.waitForTimeout(500);
+  const pull = async (dy) => {
+    const r = await q.locator(".sheet-grip").boundingBox();
+    await q.mouse.move(r.x + r.width / 2, r.y + 10);
+    await q.mouse.down();
+    await q.mouse.move(r.x + r.width / 2, r.y + 10 + dy, { steps: 8 });
+    await q.mouse.up();
+    await q.waitForTimeout(500);
+  };
+  await pull(-250);
+  await pull(250);
+  const pressable = await q.evaluate(() => {
+    const pair = document.querySelector(".crop-commit-float");
+    const r = pair?.querySelector(".primary")?.getBoundingClientRect();
+    const sheet = document.querySelector(".panel.overlay")?.getBoundingClientRect();
+    if (!r || !sheet) return "no buttons or no sheet";
+    const on = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    // Beside the sheet as it now stands, not where it was half way down.
+    return on?.closest(".crop-commit-float") && sheet.top - pair.getBoundingClientRect().bottom < 90
+      ? ""
+      : `buttons end at ${pair.getBoundingClientRect().bottom}, sheet starts at ${sheet.top}`;
+  });
+  assert(pressable === "", `the crop's buttons follow the sheet to where it rests (${pressable})`);
+  await phone.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

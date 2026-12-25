@@ -2677,6 +2677,7 @@ pub fn everything() -> Fixture {
                 home: None,
                 rank: None,
                 mask: None,
+                clipped_to: None,
             })
             .collect();
         layers.sort_by_key(|l| l.id.0);
@@ -4707,6 +4708,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                         home: None,
                         rank: None,
                         mask: None,
+                        clipped_to: None,
                     },
                     crate::CompLayer {
                         id: f.under,
@@ -4716,6 +4718,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                         home: None,
                         rank: None,
                         mask: None,
+                        clipped_to: None,
                     },
                 ],
             }],

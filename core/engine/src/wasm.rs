@@ -1389,6 +1389,10 @@ impl WasmSession {
     }
 
     /// Topmost clickable node at a document-space point, or undefined.
+    pub fn hit_test_near(&self, x: f32, y: f32, reach: f32) -> Option<f64> {
+        self.inner.hit_test_near(x, y, reach).map(|id| id.0 as f64)
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<f64> {
         self.inner.hit_test(x, y).map(|id| id.0 as f64)
     }

@@ -24,7 +24,7 @@ const isTiff = (b: Uint8Array) =>
  * comes back as it was, so the engine's own refusal is what is said. */
 /** As many pixels as the engine holds in one picture (`MAX_PICTURE_PIXELS`
  * in core/codecs). */
-const PICTURE_MOST = 150_000_000;
+const PICTURE_MOST = 155_000_000;
 
 export async function enginePicture(bytes: Uint8Array, type: string): Promise<Uint8Array> {
   if (isPng(bytes) || isJpeg(bytes) || isTiff(bytes)) return bytes;

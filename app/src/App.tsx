@@ -453,6 +453,10 @@ const dashPeriod = (dash: number[]): number => {
 /** The layer kinds that hold other layers — what a row can be dropped
  * into, and what the panel walks down through. */
 const HOLDS_CHILDREN = new Set(["group", "artboard"]);
+/** How far off a thin line's middle, in pixels of the screen, a press on
+ * the canvas still takes hold of it: a hairline on a page zoomed out is
+ * narrower than the pointer's own pixel. */
+const LINE_REACH = 2.5;
 
 const KIND_ICONS: Record<string, IconName> = {
   group: "group-layer",
@@ -4505,6 +4509,7 @@ export function App() {
   recoverableRef.current = recoverable;
   const [saveTick, setSaveTick] = useState(0);
   const [, setSettled] = useState(0);
+  const settledAgain = useCallback(() => setSettled((n) => n + 1), []);
   // A crop's own two buttons are placed by where the Layers sheet stands
   // (`inSight`), which is known once it is laid out: placed again then.
   useLayoutEffect(() => setSettled((n) => n + 1), [panelOpen, sheetTall]);
@@ -7951,7 +7956,7 @@ export function App() {
     // done with no layer in hand.
     if (session) {
       const [x, y] = docPoint({ clientX, clientY });
-      const hit = session.hit_test(x, y);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       if (hit !== undefined && !selectionSet.includes(hit) && pickedAround(hit) === null) {
         setSelected(hit);
         setMultiSel([]);
@@ -9343,7 +9348,7 @@ export function App() {
     // and only re-aimed. Alt makes it radial about the press; shift holds
     // the angle to an eighth of a turn.
     if (tool === "Gradient") {
-      const hit = session.hit_test(x, y);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       let id: NodeId | null = null;
       let vector: Extract<NodeKind, { Vector: unknown }>["Vector"] | null = null;
       for (const c of [hit, selected]) {
@@ -9437,7 +9442,7 @@ export function App() {
           // Not near the outline: what the press is on decides.
         }
       }
-      const hit = session.hit_test(x, y);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       if (hit === undefined) {
         setSelected(null);
         setMultiSel([]);
@@ -9503,7 +9508,7 @@ export function App() {
     // the bucket poured into a selection, which is what a bucket is for
     // on a photograph.
     if (tool === "Fill") {
-      const hit = session.hit_test(x, y);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       const ink = currentInk();
       if (hit !== undefined && !heldByLock(hit)) {
         const k = JSON.parse(session.kind_json(hit)) as NodeKind;
@@ -9941,7 +9946,7 @@ export function App() {
       return;
     }
     if (tool === "Move") {
-      const hit = session.hit_test(x, y);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       if (hit === undefined) {
         // Empty canvas: drag a band over what should be picked. Shift
         // keeps what is already picked and adds to it.
@@ -10226,7 +10231,7 @@ export function App() {
         .filter((b): b is Box => b !== null),
     );
     if (!a) return clear();
-    const hit = session.hit_test(x, y) as NodeId | undefined;
+    const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom) as NodeId | undefined;
     let to: Box | null = null;
     if (hit !== undefined && !selectionSet.some((id) => relatedTo(hit, id))) {
       to = boxOf(session.bounds_of(hit));
@@ -16228,14 +16233,21 @@ export function App() {
   // that row — a group folded by hand afterwards scrolls nothing.
   // And again where the picked layer has been moved up or down the order:
   // sent to the back, it took its row, and the focus on it, out of sight.
+  // (Moved itself: another carried past it changes its place too, and the
+  // list went back to it from the row just dropped.)
   const rowOwed = useRef<NodeId | null>(null);
-  const lastSought = useRef<string | null>(null);
+  const lastSought = useRef<{ of: NodeId | null; at: number; rest: string } | null>(null);
   const pickedAt = selected === null ? -1 : layers.findIndex((l) => l.id === selected);
-  const sought = selected === null ? null : `${selected} ${pickedAt}`;
   useEffect(() => {
     const list = layerListRef.current;
-    const fresh = sought !== lastSought.current;
-    lastSought.current = sought;
+    const was = lastSought.current;
+    const picked = new Set(selectionSet);
+    const rest = layers
+      .filter((l) => !picked.has(l.id))
+      .map((l) => l.id)
+      .join();
+    const fresh = !was || was.of !== selected || (was.at !== pickedAt && was.rest === rest);
+    lastSought.current = { of: selected, at: pickedAt, rest };
     if (!fresh && rowOwed.current !== selected) return;
     if (selected === null || !list) return;
     const row = list.querySelector<HTMLElement>(`li[data-id="${selected}"]`);
@@ -16249,13 +16261,26 @@ export function App() {
     const bottom = top + row.offsetHeight;
     if (top < box.scrollTop) box.scrollTop = top;
     else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
-  }, [selected, collapsed, sought]);
+  }, [selected, collapsed, pickedAt]);
   // Or where the buttons for several layers come in over the list and
-  // leave it shorter: the row the keys are on went below its foot.
+  // leave it shorter: the row the keys are on, in sight till then, went
+  // below its foot. (One scrolled out of sight by hand stays out.)
+  const hasLayers = layers.length > 0;
   useEffect(() => {
-    const row = document.activeElement?.closest<HTMLElement>(".layer-list li");
-    if (row) row.scrollIntoView?.({ block: "nearest" });
-  }, [multiSel.length > 0]);
+    const list = layerListRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+    let tall = list.clientHeight;
+    const shorter = new ResizeObserver(() => {
+      const [was, now] = [tall, list.clientHeight];
+      tall = now;
+      const row = document.activeElement?.closest<HTMLElement>(".layer-list li");
+      if (!row || now >= was) return;
+      const foot = row.getBoundingClientRect().bottom - list.getBoundingClientRect().top;
+      if (foot > now && foot <= was + 1) list.scrollTop += foot - now;
+    });
+    shorter.observe(list);
+    return () => shorter.disconnect();
+  }, [hasLayers]);
 
   const setKind = (kind: NodeKind, gesture: boolean) => {
     if (!selectedLayer) return;
@@ -22567,6 +22592,12 @@ export function App() {
                   value={inlineText.value.replace(/\t/g, " ")}
                   spellCheck={false}
                   // And copied from it is the tab it stands for.
+                  // Nor lost by a word carried elsewhere in it.
+                  onDragStart={(e) => {
+                    const { selectionStart: from, selectionEnd: to } = e.currentTarget;
+                    const said = inlineText.value.slice(from, to);
+                    if (said.includes("\t")) e.dataTransfer.setData("text/plain", said);
+                  }}
                   onCopy={(e) => {
                     const { selectionStart: from, selectionEnd: to } = e.currentTarget;
                     const said = inlineText.value.slice(from, to);
@@ -23270,6 +23301,9 @@ export function App() {
           className={narrow ? `panel overlay${sheetTall ? " tall" : ""}` : "panel"}
           aria-label="Layers"
           hidden={narrow && !panelOpen}
+          // Drawn down or up it takes a moment to get there: what is placed
+          // by it (a crop's buttons) is placed again once it has.
+          onTransitionEnd={(e) => e.target === e.currentTarget && settledAgain()}
           style={{
             // Drawn at the interface's size, so a larger interface does
             // not squeeze the same text into the same pixels.

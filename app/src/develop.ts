@@ -358,12 +358,15 @@ export function samePreset(p: DevelopPreset, s: RawSettings): boolean {
 /** Lightroom's names for a light, and what they are. */
 export const LIGHTS: [string, [number, number] | null][] = [
   ["As shot", null],
-  ["Daylight", [5500, 0]],
-  ["Cloudy", [6500, 0]],
-  ["Shade", [7500, 0]],
+  // Daylight is a little off the lamps' line that nought is, to the green,
+  // which a tint of ten takes out: at none, a grey card in the sun came out
+  // greenish.
+  ["Daylight", [5500, 10]],
+  ["Cloudy", [6500, 10]],
+  ["Shade", [7500, 10]],
   ["Tungsten", [2850, 0]],
   ["Fluorescent", [3800, 20]],
-  ["Flash", [5500, 0]],
+  ["Flash", [5500, 10]],
 ];
 
 /** Which named light settings are, "As shot" or "Custom" else. */

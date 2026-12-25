@@ -45,6 +45,9 @@ pub const PATTERN: usize = 48;
 
 /// Read a raw file and pack its mosaic.
 pub fn read(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let alone = raw_picture_alone(bytes);
+    let bytes = alone.as_deref().unwrap_or(bytes);
+    beyond_reading(bytes)?;
     let linear = grey_as_linear(bytes);
     let bytes = linear.as_deref().unwrap_or(bytes);
     let source = rawler::rawsource::RawSource::new_from_slice(bytes);
@@ -862,6 +865,107 @@ pub fn dng_opcodes(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
         .unwrap_or_default()
 }
 
+/// A DNG with another picture of the photograph's size beside its raw one —
+/// a transparency or a semantic mask, a depth map, one already enhanced —
+/// each said to be a smaller copy, which is what rawler passes over: it takes
+/// the first that is not, and a file that listed a mask before its raw was
+/// refused, or the wrong picture developed. `None` where there are none, or
+/// no raw picture beside them.
+fn raw_picture_alone(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !is_dng(bytes) {
+        return None;
+    }
+    let tiff = Tiff::of(bytes)?;
+    let dirs = tiff.dirs();
+    let compressed = |dir: &&Vec<Entry>| dir.iter().any(|e| e.tag == 259);
+    if !dirs.iter().any(|dir| {
+        compressed(&dir)
+            && tiff.full_size(dir)
+            && dir.iter().any(|e| {
+                e.tag == 262 && matches!(tiff.fraction(e, 0), Some((32803 | 34892 | 1, 1)))
+            })
+    }) {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    for dir in dirs.iter().filter(compressed) {
+        let Some(kind) = dir.iter().find(|e| e.tag == 254) else {
+            continue;
+        };
+        if !tiff
+            .fraction(kind, 0)
+            .is_some_and(|(v, _)| v != 0 && v & 1 == 0)
+        {
+            continue;
+        }
+        // The least byte of the value, whichever end that is at.
+        let at = kind.at + if tiff.little { 0 } else { kind.size() - 1 };
+        *out.get_or_insert_with(|| bytes.to_vec()).get_mut(at)? |= 1;
+    }
+    out
+}
+
+/// A DNG's raw picture kept in a way rawler reads as something else, refused
+/// here in words: its colours plane by plane, which came out as nine small
+/// grey copies of it, and lossless JPEG that starts again part way (restart
+/// intervals), which came out as bands of flat colour.
+fn beyond_reading(bytes: &[u8]) -> Result<(), String> {
+    if !is_dng(bytes) {
+        return Ok(());
+    }
+    let Some(tiff) = Tiff::of(bytes) else {
+        return Ok(());
+    };
+    for dir in tiff.dirs().iter().filter(|dir| tiff.full_size(dir)) {
+        let value = |tag: u32| {
+            dir.iter()
+                .find(|e| e.tag == tag)
+                .and_then(|e| tiff.fraction(e, 0))
+                .map(|(v, _)| v)
+        };
+        if !matches!(value(262), Some(32803 | 34892)) {
+            continue;
+        }
+        if value(284) == Some(2) && value(277).unwrap_or(1) > 1 {
+            return Err(
+                "camera raw: this DNG keeps its colours plane by plane, which is not read here; saved again by another raw converter, it is".into(),
+            );
+        }
+        let first = value(324).or(value(273));
+        if value(259) == Some(7) && first.is_some_and(|at| starts_again(bytes, at as usize)) {
+            return Err(
+                "camera raw: this DNG's picture is compressed with restart intervals, which are not read here; saved again by another raw converter, it is read".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the JPEG at `at` says it starts again part way (a restart
+/// interval, `DRI`, of more than nothing) before its picture begins.
+fn starts_again(bytes: &[u8], at: usize) -> bool {
+    let word = |at: usize| {
+        let b = bytes.get(at..at + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    if word(at) != Some(0xffd8) {
+        return false;
+    }
+    let mut p = at + 2;
+    for _ in 0..64 {
+        let (Some(marker), Some(len)) = (word(p), word(p + 2)) else {
+            return false;
+        };
+        match marker {
+            0xffdd => return word(p + 4).is_some_and(|n| n > 0),
+            0xffda => return false,
+            m if m >> 8 != 0xff => return false,
+            _ => p += 2 + len.max(2),
+        }
+    }
+    false
+}
+
 /// A DNG whose sensor has no filter over it, and says so as a plain grey
 /// picture does (BlackIsZero, no filter pattern), said as one already
 /// linear, which is what it is: rawler asks such a file for its pattern
@@ -905,8 +1009,9 @@ fn grey_as_linear(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// What a DNG says that rawler leaves out or loses: its analogue balance,
-/// laid on the matrices as the specification has it; the white it was
+/// What a DNG says that rawler leaves out or loses: how this one camera was
+/// found to differ from its kind (its calibration) and its analogue balance,
+/// laid on the matrices as the specification has them; the white it was
 /// taken under where that is given as a chromaticity, which rawler makes
 /// a balance of only for a matrix measured under D65; and the black level
 /// of a camera whose own files' black is not to be believed (a Canon
@@ -916,6 +1021,38 @@ fn read_as_dng(raw: &mut rawler::RawImage, bytes: &[u8]) {
     let dirs = tiff.dirs();
     let Some(first) = dirs.first() else { return };
     let entry = |tag: u32| first.iter().find(|e| e.tag == tag);
+    // Only where the calibration was made for the matrices there are, which
+    // the two signatures say by being the same (none of either is).
+    let signed = |tag: u32| {
+        entry(tag)
+            .and_then(|e| bytes.get(e.at..e.at.checked_add(e.count)?))
+            .map(|s| s.split(|b| *b == 0).next().unwrap_or_default())
+            .unwrap_or_default()
+    };
+    if signed(50931) == signed(50932) {
+        // Each light's own: the calibration's tag, and the light's.
+        for (tag, light) in [(50723, 50778), (50724, 50779), (52531, 52529)] {
+            let Some(c) = entry(tag)
+                .filter(|e| e.count == 9)
+                .and_then(|e| tiff.numbers::<9>(e))
+            else {
+                continue;
+            };
+            let light = entry(light)
+                .and_then(|e| tiff.fraction(e, 0))
+                .and_then(|(v, _)| rawler::imgop::xyz::Illuminant::try_from(v as u16).ok())
+                .unwrap_or(rawler::imgop::xyz::Illuminant::D65);
+            let Some(m) = raw.color_matrix.get_mut(&light).filter(|m| m.len() == 9) else {
+                continue;
+            };
+            let was = m.clone();
+            for row in 0..3 {
+                for col in 0..3 {
+                    m[row * 3 + col] = (0..3).map(|k| c[row * 3 + k] * was[k * 3 + col]).sum();
+                }
+            }
+        }
+    }
     if let Some(gains) = entry(50727).and_then(|e| tiff.numbers::<3>(e)) {
         if gains.iter().all(|g| *g > 0.0) {
             for m in raw.color_matrix.values_mut() {
@@ -1948,6 +2085,110 @@ mod tests {
                 p[0].abs_diff(p[1]) <= 3 && p[1].abs_diff(p[2]) <= 3,
                 "a light of {light}: {p:?}"
             );
+        }
+    }
+
+    /// How this one camera differs from its kind is laid on the matrix it
+    /// is given with, where the two say they were made for each other.
+    #[test]
+    fn a_dng_s_own_calibration_is_laid_on_its_matrix() {
+        let light = (50778u16, 3u16, 1u32, 21u16.to_le_bytes().to_vec());
+        let plain = sample::dng(32, 16, 4095, [1.0; 3], |_, _| [0.5, 0.3, 0.2]);
+        let plain = retagged(&plain, &[], &[light]);
+        let own = rationals(&[1.3, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.8]);
+        let calibrated = retagged(&plain, &[], &[(50723, 5, 9, own.clone())]);
+        let matrix = |dng: &[u8]| {
+            let source = rawler::rawsource::RawSource::new_from_slice(dng);
+            let mut raw = rawler::decode(&source, &Default::default()).unwrap();
+            correct(&mut raw, dng);
+            raw.color_matrix.values().next().unwrap().clone()
+        };
+        let (was, now) = (matrix(&plain), matrix(&calibrated));
+        for (i, (was, now)) in was.iter().zip(&now).enumerate() {
+            let by = [1.3, 1.0, 0.8][i / 3];
+            assert!((was * by - now).abs() < 1e-4, "{i}: {was} by {by} is {now}");
+        }
+        // One made for another profile's matrices is not laid on these.
+        let other = retagged(
+            &plain,
+            &[],
+            &[(50723, 5, 9, own), (50931, 2, 4, b"abc\0".to_vec())],
+        );
+        assert_eq!(matrix(&other), was);
+    }
+
+    /// The raw picture is the one that is read, whatever is listed before
+    /// it: a mask of its size, a depth map, one already enhanced.
+    #[test]
+    fn a_dng_with_a_mask_before_its_raw_picture_is_read() {
+        let plain = sample::dng(32, 16, 4095, [1.0; 3], |_, _| [0.5, 0.3, 0.2]);
+        for kind in [4u32, 8, 16, 65540] {
+            // The raw picture's directory second, after one of a mask.
+            let mut dng = plain.clone();
+            let raw_at = dng[4..8].to_vec();
+            let pixels = dng.len() as u32;
+            dng.extend(vec![255u8; 32 * 16]);
+            let at = dng.len() as u32;
+            let long = |v: u32| (4u16, v);
+            let entries = [
+                (254u16, long(kind)),
+                (256, long(32)),
+                (257, long(16)),
+                (258, long(8)),
+                (259, long(1)),
+                (262, long(4)),
+                (273, long(pixels)),
+                (277, long(1)),
+                (278, long(16)),
+                (279, long(32 * 16)),
+                (50706, (1, u32::from_le_bytes([1, 4, 0, 0]))),
+            ];
+            dng.extend((entries.len() as u16).to_le_bytes());
+            for (tag, (ty, v)) in entries {
+                dng.extend(tag.to_le_bytes());
+                dng.extend(ty.to_le_bytes());
+                dng.extend(if ty == 1 { 4u32 } else { 1 }.to_le_bytes());
+                dng.extend(v.to_le_bytes());
+            }
+            dng.extend(&raw_at);
+            dng[4..8].copy_from_slice(&at.to_le_bytes());
+            let alone = raw_picture_alone(&dng).expect("the mask passed over");
+            assert_eq!(alone.len(), dng.len());
+            assert_eq!(alone[at as usize + 10], kind as u8 | 1);
+        }
+        assert!(raw_picture_alone(&plain).is_none());
+    }
+
+    /// What rawler would read as another picture is said not to be read.
+    #[test]
+    fn a_dng_kept_in_a_way_not_read_is_refused_in_words() {
+        let plain = sample::dng(32, 16, 4095, [1.0; 3], |_, _| [0.5, 0.3, 0.2]);
+        assert!(beyond_reading(&plain).is_ok());
+        let planes = retagged(
+            &plain,
+            &[],
+            &[
+                (262, 3, 1, 34892u16.to_le_bytes().to_vec()),
+                (277, 3, 1, vec![3, 0]),
+                (284, 3, 1, vec![2, 0]),
+            ],
+        );
+        let said = read(&planes).unwrap_err();
+        assert!(said.contains("plane by plane"), "{said}");
+        for (every, refused) in [(16u8, true), (0, false)] {
+            let mut dng = plain.clone();
+            let at = dng.len() as u32;
+            dng.extend([0xff, 0xd8, 0xff, 0xdd, 0, 4, 0, every, 0xff, 0xda, 0, 2]);
+            let dng = retagged(
+                &dng,
+                &[],
+                &[
+                    (259, 3, 1, vec![7, 0]),
+                    (273, 4, 1, at.to_le_bytes().to_vec()),
+                ],
+            );
+            let said = beyond_reading(&dng);
+            assert_eq!(said.is_err(), refused, "{said:?}");
         }
     }
 

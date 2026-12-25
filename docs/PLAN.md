@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-forty-fourth: Auto and its graph that count a photograph's
+     grain, a Heal that takes a spot out, DNGs read with their own camera's
+     calibration, and hairlines that can be picked on a page seen small.
      The hundred-and-forty-third: keys that do what they say from wherever they
      are pressed, a caret that stands by its letter after a tab, long styled
      text typed without a wait, pictures with holes from Cairo's SVGs, and a
@@ -11728,7 +11731,7 @@ without reading anything else.*
     1-bit PNG really 30000 square, or a PSD with a huge layer, page or
     mask box set aside more memory than there is, and the engine
     stopped for good — the page went blank with the work in it. A
-    picture is held to 150 megapixels and a PSD's page, layers and
+    picture is held to 155 megapixels and a PSD's page, layers and
     masks to a page's 100, asked of the file's own header first
     (`MAX_PICTURE_PIXELS`, `fits`; boxes in 64 bits, which a layer from
     one end of an i32 to the other wrapped). An SVG nested past 128 deep
@@ -13683,6 +13686,49 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-forty-fourth audit (December 2026).** Its check of
+  round 143: a shadow's reach is once more as far as it goes across or down,
+  and as far as it is thrown only through a turn (`Effect::reach_through`),
+  where a diagonal one on an upright layer had asked for more margin than a
+  poster could have; a pattern inside a text keeps its own gradients' boxes; the
+  room for a large Photoshop layer is asked for plane by plane
+  (`can_have_each`), where one that had room was refused; the crop's buttons
+  are placed once the Layers sheet has come to rest; the layers list goes to a
+  row only as its own layer is picked or moved; and words dragged into the
+  typing box bring their tabs. Limits: two or more tabs at the end of a line
+  wrap in the typing box otherwise than on the page; a TIFF whose main picture
+  is damaged is refused though its thumbnail is whole.
+  Its editing pass, photographs: Auto, Auto colour and the graphs count pixels
+  of the page as it is at its own size, one here and one there
+  (`with_single_pixels`), where they counted a picture shrunk by averaging and
+  a noisy 24-megapixel photograph lost a fifth of itself to black and white; a
+  Heal takes its colour from round the stroke's rim (`heal_share`, in both
+  renderers) and not from the blemish it covers; and Pick a grey reads five
+  pixels by five. Limits: under a filter the graph is of the averages still; a
+  spot wider than the brush's rim is still in the colour it is healed to; the
+  wand's region over heavy grain holds the page a few seconds.
+  Its files pass, camera raws: a DNG's CameraCalibration is laid on its
+  matrices where the two signatures match (`read_as_dng`); a mask, a depth map
+  or an enhanced picture listed before the raw one is passed over
+  (`raw_picture_alone`); a DNG kept plane by plane, or in lossless JPEG with
+  restart intervals, is refused in words where it came out as another picture
+  (`beyond_reading`); a picture may be 155 megapixels, as the largest backs
+  make them; and Daylight, Cloudy, Shade and Flash have a tint of ten, so grey
+  is grey. Limits: two numbers typed within three seconds in one box of the
+  develop window are one step; some DNGs not read here are said to be perhaps
+  damaged.
+  Its interface pass, a page of three hundred layers: a line drawn under five
+  pixels wide on the screen is picked from two and a half off its middle
+  (`hit_test_near`), where a press on a hairline seen small moved its frame; a
+  comp clips again what let go of its clip by leaving its frame
+  (`CompLayer::clipped_to`); and a clipped layer dragged out to just over its
+  frame lets go, where it was held to the whole frame. Limits: a comp keeps no
+  order within a frame, so a clip let go of by moving its base there stays let
+  go; Align lines up layers of two frames though one's frame cuts it off; pasted
+  twice, the second copy lies on the first; a paste lands in the frame it was
+  copied from, in view or not; with several layers picked, only colour, opacity
+  and blend are given to all; a press within a few pixels of a guide is the
+  guide's.
   **A hundred-and-forty-third audit (December 2026).** Its check of
   round 142: every filter in a row that only recolours what a mask holds is
   read, the innermost first and each within its own box (`whitened`), where a

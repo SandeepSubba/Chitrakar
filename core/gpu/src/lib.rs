@@ -4880,7 +4880,7 @@ fn gathered(
                 // draws nothing — and has no box to be cut by, which reads
                 // as no cut: a picture larger than its turned frame flooded
                 // a window zoomed in beside it.
-                let casts = chitrakar_doc::Effect::reach_of(&node.effects) * parent.max_scale();
+                let casts = chitrakar_doc::Effect::reach_through(&node.effects, &parent);
                 if let chitrakar_render::Bounds::Rect(x0, y0, x1, y1) =
                     chitrakar_render::transformed_box(t, [0.0, 0.0, *width, *height])
                 {

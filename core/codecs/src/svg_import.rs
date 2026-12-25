@@ -762,11 +762,11 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // Or past the memory left for them: sound pictures dropped for
         // want of room were called damaged.
         1 => notes.push(
-            "a picture in it could not be read (damaged, past 150 megapixels, or more than there is memory left for) and is left out"
+            "a picture in it could not be read (damaged, past 155 megapixels, or more than there is memory left for) and is left out"
                 .into(),
         ),
         n => notes.push(format!(
-            "{n} pictures in it could not be read (damaged, past 150 megapixels, or more than there is memory left for) and are left out"
+            "{n} pictures in it could not be read (damaged, past 155 megapixels, or more than there is memory left for) and are left out"
         )),
     }
     if COARSER.with(|c| c.replace(false)) {
@@ -5555,8 +5555,10 @@ fn draw_tile(
     sx: f32,
     sy: f32,
 ) -> Option<chitrakar_render::Surface> {
-    // The tile's own space is where the pattern's contents stand.
+    // The tile's own space is where the pattern's contents stand — and none
+    // of them is the text the tile may fill, whose box each took for its own.
     let mut got = Gathered::default();
+    let was = TEXT_BOX.with(|b| b.replace(None));
     walk(
         root,
         1.0,
@@ -5565,6 +5567,7 @@ fn draw_tile(
         Some(usvg::Transform::default()),
         &mut got,
     );
+    TEXT_BOX.with(|b| b.set(was));
     draw_coverage(w, h, |doc| {
         let root_id = doc.root();
         let group = doc.peek_next_id();
@@ -7664,6 +7667,29 @@ mod tests {
         for (at, (a, b)) in once.pixels.iter().zip(&twice.pixels).enumerate() {
             assert!((a.a - b.a).abs() < 0.02, "{},{}", at % 220, at / 220);
         }
+    }
+
+    /// What a pattern a text is filled with draws is its own, each gradient
+    /// in it across its own shape and not the text.
+    #[test]
+    fn a_pattern_in_a_text_keeps_its_own_gradients() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><defs>
+            <linearGradient id="g"><stop offset="0" stop-color="red"/>
+              <stop offset="1" stop-color="blue"/></linearGradient>
+            <pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">
+              <rect width="20" height="20" fill="url(#g)"/></pattern></defs>
+            <text x="0" y="70" font-size="80" font-weight="bold" fill="url(#p)">HHH</text></svg>"##;
+        let drawn = chitrakar_render::render(&brought_in(svg, 200, 80)).unwrap();
+        let most = |of: fn(&chitrakar_color::LinearRgba) -> f32| {
+            drawn
+                .pixels
+                .iter()
+                .filter(|p| p.a > 0.99)
+                .map(of)
+                .fold(0.0, f32::max)
+        };
+        let (red, blue) = (most(|p| p.r), most(|p| p.b));
+        assert!(red > 0.8 && blue > 0.8, "{red} {blue}");
     }
 
     /// Cairo's see-through group: a mask of a black sheet, half there, that

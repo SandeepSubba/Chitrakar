@@ -2194,6 +2194,12 @@ struct Sums {
     @location(1) under: vec4f,
 };
 
+// How much a pixel covered by `c` counts for in the colour a heal takes:
+// all but all of it from the stroke's rim (`heal_share` in core/render).
+fn heal_share(c: f32) -> f32 {
+    return c * ((1.0 - c) * (1.0 - c) + 1.0 / 16384.0);
+}
+
 // Each pixel's share, drawn onto a pair of textures the size of the
 // rectangle the averages are taken over: `params.xy` is where that
 // starts on the surface and `params.zw` the offset the stroke reads at,
@@ -2209,7 +2215,7 @@ fn fs_heal_terms(in: ImageOut) -> Sums {
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
     let at = vec2i(floor(in.pos.xy)) + vec2i(in.params.xy);
-    let c = textureLoad(image, at, 0).a * mask_cover(vec2f(at) + 0.5, in.grad);
+    let c = heal_share(textureLoad(image, at, 0).a * mask_cover(vec2f(at) + 0.5, in.grad));
     if c <= 0.0 {
         return out;
     }
@@ -2235,7 +2241,7 @@ fn fs_heal_terms_aside(in: ImageOut) -> Sums {
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
     let at = vec2i(floor(in.pos.xy)) + vec2i(in.params.xy);
-    let c = textureLoad(image, at, 0).a * mask_cover(vec2f(at) + 0.5, in.grad);
+    let c = heal_share(textureLoad(image, at, 0).a * mask_cover(vec2f(at) + 0.5, in.grad));
     if c <= 0.0 {
         return out;
     }
