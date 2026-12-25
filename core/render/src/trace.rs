@@ -420,7 +420,12 @@ fn settle_blends(
         };
         let far =
             |a: [f32; 3], b: [f32; 3]| (0..3).map(|j| (a[j] - b[j]).powi(2)).sum::<f32>().sqrt();
-        if corner[k] > 9.0 {
+        // (Nor does a crossing: two soft-edged tiles that touch at a corner
+        // cover a quarter of its pixel each, the half their edges are.)
+        let crossing = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .all(|(dx, dy)| at(&before, x + dx, y + dy) == Some(k));
+        if corner[k] > 9.0 && !crossing {
             let along = line(1, 0).or_else(|| line(-1, 0));
             let down = line(0, 1).or_else(|| line(0, -1));
             if let (Some(p), Some(q)) = (along, down) {
@@ -806,6 +811,39 @@ mod tests {
             let px = flat(128, |x, y| [at(x as usize, y as usize); 3]);
             let traced = trace_picture(&px, 128, 128, 6, 1.0);
             assert_eq!(traced.len(), 3, "the ground, the border and the fill");
+        }
+    }
+
+    /// Tiles whose edges fall half way between two pixels are tiles, though
+    /// they touch at their corners.
+    #[test]
+    fn soft_edged_tiles_that_touch_are_tiles() {
+        let px = flat(128, |x, y| {
+            // How much of a pixel the even squares of 10.5 cover, from 8.
+            let part = |p: f32| {
+                let at = p.floor() - 8.0;
+                let next = ((at / 10.5).floor() + 1.0) * 10.5;
+                let first = (next - at).min(1.0);
+                (((at / 10.5).floor() as i32).rem_euclid(2), first)
+            };
+            let ((i, a), (j, b)) = (part(x), part(y));
+            let on = |i: i32, j: i32| f32::from(u8::from((i + j) % 2 == 0));
+            let c = a * b * on(i, j)
+                + (1.0 - a) * b * on(i + 1, j)
+                + a * (1.0 - b) * on(i, j + 1)
+                + (1.0 - a) * (1.0 - b) * on(i + 1, j + 1);
+            let inside = (8.0..92.0).contains(&x.floor()) && (8.0..92.0).contains(&y.floor());
+            [if inside {
+                (255.0 * (1.0 - c)).round() as u8
+            } else {
+                255
+            }; 3]
+        });
+        let traced = trace_picture(&px, 128, 128, 6, 1.0);
+        assert_eq!(traced.len(), 2, "the ground and the tiles");
+        assert_eq!(traced[1].shapes.len(), 32);
+        for s in &traced[1].shapes {
+            assert_eq!(s.anchors.len(), 4, "{:?}", s.anchors);
         }
     }
 

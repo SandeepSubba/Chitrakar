@@ -21,6 +21,7 @@ pub mod resolution;
 mod strokes;
 mod subset;
 pub mod svg;
+mod svg_css;
 pub mod svg_import;
 pub mod tiff_export;
 pub mod tiff_import;

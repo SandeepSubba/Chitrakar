@@ -30018,7 +30018,91 @@ assert(
     left.length === 1 && /^Ellipse/.test(left[0]) && said.some((s) => /was drawn on while it was read/.test(s)),
     `a picture opened on a page drawn on meanwhile says so and leaves the page (${left}; ${said})`,
   );
+
+  // And so does a path half drawn there (the hundred-and-fifty-second).
+  said.length = 0;
+  await p.locator('input[accept^=".chitra,"]').setInputFiles({
+    name: "slowfern.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="90" height="60"/></svg>'),
+  });
+  await p.waitForFunction(
+    () => document.querySelector('input[aria-label="Document name"]')?.value === "slowfern",
+    null,
+    { timeout: 10000, polling: 30 },
+  );
+  const c = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("p");
+  for (const [x, y] of [
+    [60, 60],
+    [160, 70],
+    [110, 150],
+  ])
+    await p.mouse.click(c.x + x, c.y + y);
+  await p.waitForTimeout(1600);
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(400);
+  const path = await names();
+  assert(
+    path.length === 1 && /^Path/.test(path[0]) && said.some((s) => /was drawn on while it was read/.test(s)),
+    `a path half drawn there is kept as well (${path}; ${said})`,
+  );
   await ctx.close();
+}
+
+// 9fp. The hundred-and-fifty-second audit. A large phone turned on its side
+// and back has its page where it was; and a drawing whose CSS says its
+// colours in the newer ways has them.
+{
+  const ctx = await browser.newContext({ viewport: { width: 412, height: 915 }, hasTouch: true, isMobile: true });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1000);
+  const off = () =>
+    p.evaluate(() => {
+      const c = document.querySelector(".canvas-host").getBoundingClientRect();
+      const g = document.querySelector("#engine-page").getBoundingClientRect();
+      return [g.x + g.width / 2 - c.x - c.width / 2, g.y + g.height / 2 - c.y - c.height / 2].map(Math.round);
+    });
+  const at = [await off()];
+  for (let i = 0; i < 2; i++) {
+    await p.setViewportSize({ width: 915, height: 412 });
+    await p.waitForTimeout(800);
+    at.push(await off());
+    await p.setViewportSize({ width: 412, height: 915 });
+    await p.waitForTimeout(800);
+    at.push(await off());
+  }
+  assert(
+    at.every(([x, y]) => Math.abs(x - at[0][0]) <= 2 && Math.abs(y - at[0][1]) <= 2),
+    `a large phone turned and turned back keeps the page in its middle (${at.join(" | ")})`,
+  );
+  await ctx.close();
+
+  await newDocument(600, 400, "rgb");
+  await page.setInputFiles('input[accept^="image/*,"]', {
+    name: "diagram.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100"><style><!-- brand --> .a{fill:oklch(0.7 0.1 30)}</style>
+<rect width="100" height="100" fill="#dae8fc" style="fill: light-dark(rgb(218, 232, 252), rgb(29, 41, 59))"/>
+<rect class="a" x="100" width="100" height="100"/>
+<rect x="200" width="100" height="100" style="filter:drop-shadow(0 2px 3px rgba(0,0,0,.4));fill:#33aaff"/></svg>`,
+    ),
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length > 1);
+  await page.waitForTimeout(400);
+  const seen = [await canvasPixel(50, 50), await canvasPixel(150, 50), await canvasPixel(250, 50)];
+  const want = [
+    [218, 232, 252],
+    [0xd5, 0x86, 0x79],
+    [0x33, 0xaa, 0xff],
+  ];
+  assert(
+    seen.every((s, i) => want[i].every((v, k) => Math.abs(v - s[k]) <= 3)),
+    `a diagram's colours are the ones a browser shows (${seen.map((s) => s.slice(0, 3)).join(" | ")})`,
+  );
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

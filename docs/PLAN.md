@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-second: an SVG's
+     CSS read as a browser reads it, so draw.io's diagrams, Figma's wide-gamut
+     files and hand-written shadows no longer come in black; a large phone turned
+     and turned back keeping its page; an inner glow on what is held to a fading
+     banner staying at its edges.
      The hundred-and-fifty-first: a blur on
      a layer clipped to a half-shown one faded it twice, and files that finished
      opening while the page was drawn on took the drawing away; both fixed, with
@@ -12599,8 +12604,8 @@ without reading anything else.*
   moved to a free slot first, and smoke 9dh holds it). Also: an
   inside-out mask box in a PSD was "too large to hold"; a raw whose
   directories point back at themselves was refused in the browser's
-  words. Limits written down: CSS variables in an SVG come in black,
-  and a `foreignObject` is left out, without a note; a hidden frame
+  words. Limits written down: CSS variables in an SVG come in black
+  (read since round 152), and a `foreignObject` is left out, without a note; a hidden frame
   exports as a clear picture from This frame (Each frame as a picture
   leaves it out since round 68), and a frame with no name as "untitled -";
   Auto white balance is kept as the numbers it found, so a preset or a
@@ -13708,6 +13713,50 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-second audit (December 2026).** Its check of
+  round 151: in an SVG, what a held layer's effects are weighed by is read from
+  the mask itself (`clip_attrs`), so a live copy with its own version of the base,
+  and a base of see-through parts lying over one another, are as the page has
+  them, where round 151 had them at half; tiles that touch at a corner half way
+  between two pixels are tiles again in Picture to shapes (a crossing is no
+  border's corner); a path half drawn with the Pen on the page put up for an Open
+  is kept, as a shape is (`drawnOn`), and an anchor pressed there does not go on in
+  the document that comes back; and a style's chip shows how see-through its
+  gradient is. Limits: a one-pixel border with rounded corners is still taken for a
+  soft edge by Picture to shapes; the note over several picked layers says "them
+  all" of shapes with a gradient, which keep it.
+  Its editing pass, effects, clips and copies: an inner shadow or glow on a
+  layer held to one that fades across it is measured from what that lets show at
+  each pixel, as an outline is (`silhouette`), where it covered the whole of a bar
+  held to a banner fading away; and on the graphics card (off unless asked for) a
+  group, a frame or a live copy out of focus is cut once by what it is held to,
+  what a held group holds is cut as one, and a frame that cannot be drawn so is
+  handed back (`held_inside`, `held_part_way`). Limits: Crop drops what a clone or
+  a heal had lifted from outside the new page, and says nothing; a hard glow held
+  to a fading layer is stronger where that is fainter; a shape whose own colour is
+  see-through is tinted all over by an inner glow; Merge changes a blended layer
+  with a shadow; a clone in a frame lifting from outside it differs in the frame's
+  own export.
+  Its files pass, SVG and PDF: an SVG's CSS is put as the reader takes it
+  before it is read (`svg_css.rs`). A bracket in a bracket
+  (`drop-shadow(0 4px 6px rgba(…))`) ended the style there; a value of no use won
+  over the one before it; a comment in a sheet ended the sheet; and variables,
+  `light-dark()` and CSS Color 4's colours (`rgb(… / …)`, hues with units, `hwb`,
+  `lab`, `lch`, `oklab`, `oklch`, `color()` of sRGB, Display P3 and XYZ) came in
+  black, a draw.io diagram with them. They come in as Chromium draws them, and a
+  colour mixed from others is said. Limits: `:root{fill:…}`, CSS's own `rotate`,
+  `translate` and `scale`, `turn` in a transform, `<textPath path>` and a radial
+  gradient's `fr` are not read, unsaid; `marker-mid` marks the pieces of an arc; a
+  variable said twice is the first said, whatever the scheme.
+  Its interface pass, phones and tablets: a window turned on its side is
+  measured from the canvas as it was before to the canvas once the panels have
+  settled (`turn` in `measure`), where a large phone (412 or 430 wide), a tablet
+  split in two and a foldable had the page walk off the screen, further at every
+  turn. Limits: Develop's smallest targets are the histogram's two at eleven
+  pixels and its headings at twelve; a piece lassoed, copied and pasted leaves its
+  mask behind when dragged, unless it is grouped first; a mask over the whole of a
+  picture has its handles over the picture's; at 360 wide the brush's options run
+  on past the edge without a sign.
   **A hundred-and-fifty-first audit (December 2026).** Its check of
   round 150: a raw, a picture or a PDF opened onto a new page that was drawn on
   while it was read is refused and the page stays as it was drawn, where the

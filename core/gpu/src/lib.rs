@@ -3583,12 +3583,17 @@ fn gathered(
             Run::Siblings => chitrakar_render::clip_base(doc, child).ok()?,
             Run::StandIns(copy) => chitrakar_render::stand_in_base(doc, copy, child).ok()?,
         };
-        // Held to one that fades across it, where its outline begins is asked
+        // Held to one that fades across it, where its outline begins — and
+        // how much of a hole there is for a shadow inside it — is asked
         // at each pixel of what that lets through there, which is not here.
         if under.is_some_and(|b| chitrakar_render::cover_fades(doc, b).is_some())
-            && effects_here
-                .iter()
-                .any(|e| matches!(e, chitrakar_doc::Effect::Outline { .. }))
+            && effects_here.iter().any(|e| {
+                matches!(
+                    e,
+                    chitrakar_doc::Effect::Outline { .. }
+                        | chitrakar_doc::Effect::InnerShadow { .. }
+                )
+            })
         {
             return none!();
         }
@@ -4013,8 +4018,11 @@ fn gathered(
                     if fill.is_some() || gradient.is_some()
             ))
         || (matches!(node.kind, NodeKind::Group)
+            // (Held as well: what it holds lies one thing over another, and
+            // was cut by what it is held to a thing at a time.)
             && (node.opacity < 1.0
                 || node.mask.is_some()
+                || held_to.is_some()
                 || chitrakar_render::reads_backdrop(doc, child).ok()?))
         // A frame faded or masked, holding nothing that reads the page, is
         // composited as a whole — what the CPU renderer does with one —
@@ -4145,12 +4153,17 @@ fn gathered(
     } else {
         Vec::new()
     };
+    // (One out of focus is cut once it is blurred, and nothing in it before.)
+    let held_inside = if soft.is_some() { None } else { held_to };
     let wearing = (!alone || worn)
-        && (node.mask.is_some() || held_to.is_some() || coverage.is_some() || turned_cut.is_some());
+        && (node.mask.is_some()
+            || held_inside.is_some()
+            || coverage.is_some()
+            || turned_cut.is_some());
     if wearing {
         out.worn.push(Above {
             id: child,
-            to: held_to,
+            to: held_inside,
             bound: coverage,
             parent,
             turned: turned_cut,
@@ -4220,7 +4233,7 @@ fn gathered(
     } else {
         Held {
             mask: node.mask.as_ref(),
-            to: held_to,
+            to: held_inside,
             bound,
             parent,
             turned: None,
@@ -4229,11 +4242,21 @@ fn gathered(
     // Taken on each paint, a mask that is neither all nor nothing somewhere
     // is taken again where one lies over another: paint rubbed out came
     // back at half, and a border let its fill through. A layer wearing an
-    // effect has nowhere to take it once, so it is handed back.
+    // effect has nowhere to take it once, so it is handed back. What it is
+    // held to, where that is see-through, is the same.
+    let part_way = |m: &chitrakar_doc::Mask| {
+        m.feather > 0.0 || !matches!(m.kind, chitrakar_doc::MaskKind::Vector { .. })
+    };
+    let held_part_way = held_inside.is_some()
+        && base.flatten().is_some_and(|b| {
+            chitrakar_render::held_at_most(doc, b) < 1.0 - 1e-4
+                || chitrakar_render::cover_fades(doc, b).is_some()
+                || doc
+                    .node(b)
+                    .is_ok_and(|n| n.mask.as_ref().is_some_and(part_way))
+        });
     if worn
-        && node.mask.as_ref().is_some_and(|m| {
-            m.feather > 0.0 || !matches!(m.kind, chitrakar_doc::MaskKind::Vector { .. })
-        })
+        && (node.mask.as_ref().is_some_and(part_way) || held_part_way)
         && match &node.kind {
             NodeKind::Paint { strokes } => strokes.len() > 1,
             NodeKind::Clone { strokes } => strokes.iter().any(|s| s.erase),
@@ -5588,12 +5611,7 @@ fn gathered(
         Some((v, d)) => (mark.0..v, mark.1..d),
         None => (mark.0..out.vertices.len(), mark.1..out.draws.len()),
     };
-    // (One out of focus is cut once it is blurred.)
-    let drawn_held = if cut_last || soft.is_some() {
-        None
-    } else {
-        held_to
-    };
+    let drawn_held = if cut_last { None } else { held_inside };
     if node.mask.is_some()
         || drawn_held.is_some()
         || coverage.is_some()
@@ -21349,6 +21367,112 @@ mod tests {
             (14..20).any(|y| green(17, y)),
             "and the layer's own edge, inside the base, is outlined"
         );
+    }
+
+    /// What is held to a half-shown layer is cut by it once, whatever it is
+    /// made of and whatever it wears — drawn here, or handed back.
+    #[test]
+    fn what_is_held_to_a_half_shown_layer_is_cut_once() {
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        use chitrakar_doc::{Command, Document, Effect, Node, NodeId, Transform, VectorShape};
+        let rgb = |r, g, b| chitrakar_color::AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let rect = |w: f32, h: f32, at: (f32, f32), c| {
+            let mut n = Node::vector(
+                "rect",
+                VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                *fill = Some(c);
+            }
+            n.transform = Transform::translation(at.0, at.1);
+            n
+        };
+        let add = |doc: &mut Document, parent: NodeId, node: Node| {
+            let index = doc.children_of(parent).unwrap().len();
+            doc.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            doc.children_of(parent).unwrap()[index]
+        };
+        let shadow = Effect::DropShadow {
+            dx: 3.0,
+            dy: 3.0,
+            blur: 2.0,
+            color: rgb(0.0, 0.0, 0.0),
+            opacity: 0.5,
+            spread: 0.0,
+        };
+        let mut drawn = 0;
+        for effects in [vec![], vec![shadow], vec![Effect::Blur { sigma: 3.0 }]] {
+            for copy in [false, true] {
+                let mut doc = Document::new(100, 80, chitrakar_color::ColorMode::Rgb);
+                let root = doc.root();
+                add(
+                    &mut doc,
+                    root,
+                    rect(100.0, 80.0, (0.0, 0.0), rgb(1.0, 1.0, 1.0)),
+                );
+                let mut group = Node::group("two");
+                group.transform = Transform::translation(20.0, 15.0);
+                let made = add(&mut doc, root, group.clone());
+                add(
+                    &mut doc,
+                    made,
+                    rect(30.0, 30.0, (0.0, 0.0), rgb(1.0, 0.0, 0.0)),
+                );
+                add(
+                    &mut doc,
+                    made,
+                    rect(30.0, 30.0, (14.0, 12.0), rgb(1.0, 0.6, 0.0)),
+                );
+                let mut card = rect(70.0, 56.0, (15.0, 12.0), rgb(0.0, 0.0, 1.0));
+                card.opacity = 0.5;
+                add(&mut doc, root, card);
+                let mut held = group;
+                if copy {
+                    held.kind = NodeKind::Instance {
+                        of: made,
+                        replaces: Vec::new(),
+                    };
+                }
+                held.clipped = true;
+                held.effects = effects.clone();
+                let held = add(&mut doc, root, held);
+                if !copy {
+                    add(
+                        &mut doc,
+                        held,
+                        rect(30.0, 30.0, (0.0, 0.0), rgb(1.0, 0.0, 0.0)),
+                    );
+                    add(
+                        &mut doc,
+                        held,
+                        rect(30.0, 30.0, (14.0, 12.0), rgb(1.0, 0.6, 0.0)),
+                    );
+                }
+                if !GpuRenderer::can_render(&doc) {
+                    continue;
+                }
+                drawn += 1;
+                let mine = gpu.render(&doc).unwrap();
+                let reference = chitrakar_render::render(&doc).unwrap();
+                let (_, worst, over, at) = interiors(&mine, &reference);
+                assert!(
+                    over == 0,
+                    "{effects:?}, a copy {copy}: {worst:.4} off at {at:?}"
+                );
+            }
+        }
+        assert!(drawn >= 4, "drawn here: {drawn}");
     }
 
     /// A coverage under a coverage. A layer wearing an effect puts its

@@ -170,6 +170,15 @@ import {
   type StyleRun,
 } from "./engine";
 
+/** How much of a colour there is, as the two digits that end `#rrggbbaa`. */
+const alphaHex = (named: AuthoredColor): string => {
+  const c = flatColor(named);
+  const a = "Srgb" in c ? c.Srgb.a : c.Cmyk.a;
+  return Math.round(Math.min(1, Math.max(0, a)) * 255)
+    .toString(16)
+    .padStart(2, "0");
+};
+
 /** The colour a ramp shows partway between two stops.
  *
  * The engine mixes stops on the values a device shows — the space SVG,
@@ -7293,7 +7302,12 @@ export function App() {
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    // The canvas's size as it last was, and the window's it was that in.
     let was: [number, number] | null = null;
+    let within: [number, number] = [window.innerWidth, window.innerHeight];
+    /** The window has just changed size: the canvas's size before it did,
+     * and how far the page has been moved for it. */
+    let turn: { from: [number, number]; given: [number, number]; until: number; turned: boolean } | null = null;
     let density = window.devicePixelRatio || 1;
     const measure = (entries?: unknown) => {
       const now: [number, number] = [host.clientWidth, host.clientHeight];
@@ -7314,14 +7328,38 @@ export function App() {
       // edge of a window turned wide. Only for a turn — the window's
       // long side changing over — so a panel opened beside the canvas
       // does not slide the page.
-      if (was && was[0] > 0 && was[1] > 0 && now[0] > 0 && now[1] > 0 && was[0] > was[1] !== now[0] > now[1]) {
-        const [dx, dy] = [(now[0] - was[0]) / 2, (now[1] - was[1]) / 2];
+      //
+      // Measured from the canvas as it was before the turn to what it comes
+      // to, however it gets there: the panel docks or goes a moment after
+      // the window has turned, and the canvas has no height at all in
+      // between. Taken a step at a time, a large phone turned on its side
+      // and back had the page half off its edge, and out of sight the
+      // second time.
+      const win: [number, number] = [window.innerWidth, window.innerHeight];
+      const seen = now[0] > 0 && now[1] > 0;
+      const flips = (a: [number, number], b: [number, number]) => a[0] > a[1] !== b[0] > b[1];
+      const at = performance.now();
+      if (turn && at > turn.until) turn = null;
+      if (win[0] !== within[0] || win[1] !== within[1]) {
+        if (turn?.turned) turn.until = at + 600;
+        else if (was) turn = { from: was, given: [0, 0], until: at + 600, turned: false };
+        if (turn && flips(within, win)) turn.turned = !turn.turned;
+        within = win;
+      }
+      if (turn && seen) {
+        const { from, given, turned } = turn;
+        const by: [number, number] =
+          // (Whole, and as far there as back: a half rounded up both ways
+          // crept a pixel a turn.)
+          turned || flips(from, now) ? [Math.trunc((now[0] - from[0]) / 2), Math.trunc((now[1] - from[1]) / 2)] : [0, 0];
+        const [dx, dy] = [by[0] - given[0], by[1] - given[1]];
+        turn.given = by;
         // On whole pixels of the screen, as a zoom lands: half a side's
         // change put a picture at Actual size between pixels, and a
         // checker of single pixels came out flat grey.
-        setView((v) => ({ ...v, x: onDevicePixel(v.x + dx), y: onDevicePixel(v.y + dy) }));
+        if (dx !== 0 || dy !== 0) setView((v) => ({ ...v, x: onDevicePixel(v.x + dx), y: onDevicePixel(v.y + dy) }));
       }
-      was = now;
+      if (seen) was = now;
       setViewport(([w, h]) => (w === now[0] && h === now[1] ? [w, h] : now));
       const box = host.getBoundingClientRect();
       const canvas = canvasRef.current;
@@ -17355,6 +17393,9 @@ export function App() {
   /** A path or a text block in the making, which is in no step yet, by
    * what there is of it; nothing where there is none. */
   const halfDrawn = useRef("");
+  /** Whether the page put up for a file being opened has been drawn on
+   * while it was read: in the document, or by a path still in the making. */
+  const drawnOn = () => !untouchedPage(liveSession.current) || halfDrawn.current.startsWith("path");
   halfDrawn.current =
     tool === "Pen" && penPoints.length >= 2 ? `path ${penPoints.length}` : inlineText !== null ? `text ${inlineText.id} ${inlineText.value}` : "";
 
@@ -17564,7 +17605,7 @@ export function App() {
           await handsFree(name);
           if (gone()) return;
           // One being opened makes the page, as a raw does.
-          if (undoOpen && !untouchedPage(session)) {
+          if (undoOpen && drawnOn()) {
             alert(`Could not open ${name}: the new page was drawn on while it was read, so it could not be opened on it; open it again`);
             undoOpen();
             return;
@@ -17667,11 +17708,13 @@ export function App() {
             // Drawn on while the file was read, the page put up for it is
             // work: going back threw it away without a word, and the
             // document it was opened over had been asked about.
-            if (!untouchedPage(liveSession.current)) {
+            if (drawnOn()) {
               nothingComesBack();
               return;
             }
             mayComeBack.current = null;
+            // An anchor pressed on the page that goes is not this one's.
+            setPenPoints([]);
             liveSession.current = s;
             setSession(s);
             setDocumentSize(s.width, s.height);
@@ -17953,7 +17996,7 @@ export function App() {
       if (!goneOn()) throw new Error(movedMeanwhile);
       // One being opened makes the page: with something on it by now, it was
       // laid on that one instead, shrunk to fit it, without a word.
-      if (d.layer === null && rawUndoOpen.current && (session.history_mark() !== began || !untouchedPage(session)))
+      if (d.layer === null && rawUndoOpen.current && (session.history_mark() !== began || drawnOn()))
         throw new Error("the new page was drawn on while it was developed, so it could not be opened on it; open it again");
       // (Taken now: a page turned meanwhile was read as one just opened, and
       // the photograph stayed out of the frame it lies over.)
@@ -18317,7 +18360,7 @@ export function App() {
       await nextPaint();
       await handsFree(ask.name);
       if (gone()) return;
-      if (pdfUndoOpen.current && !untouchedPage(session))
+      if (pdfUndoOpen.current && drawnOn())
         throw new Error("the new page was drawn on while its page was drawn, so it could not be opened on it; open it again");
       // Named after the file and, for a file of more than one page, the page.
       const label = ask.sizes.length > 1 ? `${ask.name} — page ${page + 1}` : ask.name;
@@ -21995,7 +22038,7 @@ export function App() {
                     style={{
                       background:
                         stops && stops.length > 1
-                          ? `linear-gradient(90deg, ${stops.map((s) => `${colorToHex(s.color)} ${Math.round(s.offset * 100)}%`).join(", ")})`
+                          ? `linear-gradient(90deg, ${stops.map((s) => `${colorToHex(s.color)}${alphaHex(s.color)} ${Math.round(s.offset * 100)}%`).join(", ")})`
                           : paint
                             ? colorToHex(paint)
                             : "transparent",

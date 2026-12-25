@@ -341,10 +341,10 @@ fn write_node(
         // out: SVG has no clipping to another layer's alpha, so what that
         // layer lets through travels as a mask of its own, on a wrapper
         // outside the layer's own.
-        let confined = if held {
+        let (confined, most) = if held {
             clip_attrs(doc, child, 1.0, defs)
         } else {
-            String::new()
+            (String::new(), 1.0)
         };
         // A layer's effects travel as a filter on a wrapper outside all
         // of its own: outside its transform, since an offset is written in
@@ -366,16 +366,9 @@ fn write_node(
         } else {
             None
         };
-        // What holds it, as whole as it is anywhere: the wrapper round the
-        // effects takes the layer a second time, and one half shown took it
-        // down to a quarter.
-        let most = chitrakar_render::clip_base(doc, child)
-            .ok()
-            .flatten()
-            .filter(|_| inner_blur)
-            .map_or(1.0, |base| {
-                chitrakar_render::held_at_most(doc, base).clamp(0.0, 1.0)
-            });
+        // And what holds it is made as whole as it is anywhere (`most`): the
+        // wrapper round the effects takes the layer a second time, and one
+        // half shown took it down to a quarter.
         let effects = effect_filter(
             doc,
             child,
@@ -470,7 +463,7 @@ fn write_node(
             });
         if held_again {
             let around = if (1e-3..1.0 - 1e-4).contains(&most) {
-                clip_attrs(doc, child, 1.0 / most, defs)
+                clip_attrs(doc, child, 1.0 / most, defs).0
             } else {
                 confined.clone()
             };
@@ -1856,7 +1849,11 @@ fn effect_filter(
         return None;
     }
     // The most that what it is clipped to lets through of it.
-    let base = chitrakar_render::clip_base(doc, id).ok().flatten();
+    let base = match standing_in(doc, id) {
+        Some(copy) => chitrakar_render::stand_in_base(doc, copy, id),
+        None => chitrakar_render::clip_base(doc, id),
+    };
+    let base = base.ok().flatten();
     let held = base.map_or(1.0, |base| chitrakar_render::held_at_most(doc, base));
     // Of one that fades across it the least, for where an outline begins: a
     // filter has one number for the whole of a layer.
@@ -2262,30 +2259,43 @@ fn fresh_def_id(base: &str) -> String {
     }
 }
 
-/// The same for a clipped layer, whose mask is the picture the layer
-/// below it makes, let through `gain` times over. Empty when the layer is not clipped to anything.
-fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> String {
-    // A layer among a copy's stand-ins is held to the one under it in the
-    // copy's list, not among its own siblings.
-    let standing = STANDING
+/// The copy being written that `id` stands in for a layer of: among a
+/// copy's stand-ins a layer is held to the one under it in the copy's list,
+/// not among its own siblings.
+fn standing_in(doc: &Document, id: NodeId) -> Option<NodeId> {
+    STANDING
         .with(|s| s.borrow().last().copied())
         .filter(|copy| {
             chitrakar_render::copy_children(doc, *copy).is_ok_and(|parts| parts.contains(&id))
-        });
-    let found = match standing {
+        })
+}
+
+/// The same for a clipped layer, whose mask is the picture the layer
+/// below it makes, let through `gain` times over; and the most of it any
+/// pixel is let through as it stands. Empty when the layer is not clipped
+/// to anything.
+fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32) {
+    let found = match standing_in(doc, id) {
         Some(copy) => chitrakar_render::stand_in_clip_pixels(doc, copy, id),
         None => chitrakar_render::clip_pixels(doc, id),
     };
     let Ok(Some(mut m)) = found else {
-        return String::new();
+        return (String::new(), 1.0);
     };
+    let most = m
+        .rgba8
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .max()
+        .map_or(1.0, |a| *a as f32 / 255.0);
     if gain > 1.0 {
         for a in m.rgba8.iter_mut().skip(3).step_by(4) {
             *a = (*a as f32 * gain).round().min(255.0) as u8;
         }
     }
     let Ok(png) = crate::encode_png(m.width, m.height, &m.rgba8) else {
-        return String::new();
+        return (String::new(), 1.0);
     };
     let (w, h) = (m.width, m.height);
     let [x, y] = m.origin;
@@ -2297,7 +2307,7 @@ fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> Strin
         r#"<mask id="{name}" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></mask>"#,
         base64(&png)
     );
-    format!(r#" mask="url(#{name})""#)
+    (format!(r#" mask="url(#{name})""#), most)
 }
 
 /// What cuts a closed path's doubled stroke down to the band lying on one

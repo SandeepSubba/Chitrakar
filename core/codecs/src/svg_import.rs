@@ -339,7 +339,23 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     if let Some(why) = past_reason(data) {
         return Err(why);
     }
-    let notes = left_out(data);
+    let mut notes = left_out(data);
+    // Its CSS as a browser reads it.
+    let read;
+    let (put, unread) = crate::svg_css::as_read(data);
+    if unread {
+        notes.push(
+            "colours mixed from others in CSS (color-mix(), a colour \"from\" another) or in a printer's space are not read: what wears one has the colour it would have without"
+                .into(),
+        );
+    }
+    let data = match put {
+        Some(q) => {
+            read = q;
+            &read[..]
+        }
+        None => data,
+    };
     // A colour the reader does not know by name came in black; said by
     // its number instead.
     let renamed;
@@ -457,6 +473,10 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 });
                 return None;
             }
+            let data = match crate::svg_css::as_read(&data).0 {
+                Some(put_right) => std::sync::Arc::new(put_right),
+                None => data,
+            };
             // Its lost filters taken off, as the file's own are.
             let data = match filters_as_held(&data) {
                 Some(put_right) => std::sync::Arc::new(put_right),
@@ -764,7 +784,6 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
     let mut got = Gathered::default();
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
-    let mut notes = notes;
     match REFUSED_PICTURES.with(|n| n.replace(0)) {
         0 => {}
         // Or past the memory left for them: sound pictures dropped for
@@ -1164,56 +1183,7 @@ fn left_out(data: &[u8]) -> Vec<String> {
                 .into(),
         );
     }
-    if modern_colours(&said) {
-        notes.push(
-            "colours written in CSS Color 4's newer forms (a slash before the alpha, hsl in degrees or turns, hwb, lab, lch, color()) are not read, and come in black"
-                .into(),
-        );
-    }
     notes
-}
-
-/// Whether the file writes a colour in a form the reader takes as black:
-/// CSS Color 4's space-separated `rgb(255 136 0 / 50%)`, a percentage
-/// alpha, hues in units, and the newer functions. Said, rather than
-/// opening with a black shape where Chrome draws orange.
-fn modern_colours(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    for f in ["hwb(", "lab(", "lch(", "oklab(", "oklch(", "color("] {
-        let mut from = 0;
-        while let Some(at) = lower[from..].find(f) {
-            let start = from + at;
-            // A function of its own, not the end of a longer name
-            // (`-webkit-color(`, `sub-lab(`).
-            let before = lower[..start].chars().next_back();
-            if !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                return true;
-            }
-            from = start + f.len();
-        }
-    }
-    for f in ["rgb(", "rgba(", "hsl(", "hsla("] {
-        let mut from = 0;
-        while let Some(at) = lower[from..].find(f) {
-            let open = from + at + f.len();
-            let Some(len) = lower[open..].find(')') else {
-                break;
-            };
-            let args = &lower[open..open + len];
-            let last = args.rsplit(',').next().unwrap_or("").trim();
-            let alpha_percent =
-                f.ends_with("a(") && args.matches(',').count() == 3 && last.ends_with('%');
-            let hue_unit = f.starts_with("hsl")
-                && ["deg", "turn", "rad", "grad"]
-                    .iter()
-                    .any(|u| args.contains(u));
-            if args.contains('/') || alpha_percent || hue_unit {
-                return true;
-            }
-            from = open + len;
-        }
-    }
-    false
 }
 
 fn contains_ignoring_case(hay: &[u8], needle: &[u8]) -> bool {
@@ -7218,45 +7188,84 @@ mod tests {
 
     use super::*;
 
-    /// Colours in CSS Color 4's newer forms are said, the older ones not.
+    /// A drawing whose CSS says more than the reader knows is drawn as a
+    /// browser draws it, and what cannot be is said.
     #[test]
-    fn newer_colour_forms_are_said() {
-        for css in [
-            "rgb(255 136 0 / 50%)",
-            "rgba(255,136,0,50%)",
-            "hsl(120deg 100% 25%)",
-            "oklch(0.7 0.1 30)",
-            "color(srgb 1 0.5 0)",
-        ] {
-            assert!(
-                modern_colours(&format!("<svg><rect fill=\"{css}\"/></svg>")),
-                "{css}"
+    fn css_is_read_as_a_browser_reads_it() {
+        let fills = |inside: &str| -> (Vec<[u8; 3]>, String) {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90">{inside}</svg>"#
             );
-        }
-        for css in [
-            "rgb(255 136 0)",
-            "rgba(255,136,0,0.5)",
-            "#ff8800",
-            "hsl(120,100%,25%)",
-            "orange",
+            let got = import_svg(svg.as_bytes()).unwrap();
+            let fills = got
+                .shapes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::Vector {
+                        fill: Some(AuthoredColor::Srgb { r, g, b, .. }),
+                        ..
+                    } => Some([*r, *g, *b].map(|v| (v * 255.0).round() as u8)),
+                    _ => None,
+                })
+                .collect();
+            (fills, got.notes.join("; "))
+        };
+        let shape = r#"width="40" height="40""#;
+        for (inside, want) in [
+            (
+                format!(
+                    r#"<rect {shape} style="filter:drop-shadow(0 4px 6px rgba(0,0,0,.4));fill:#33aaff"/>"#
+                ),
+                [0x33, 0xaa, 0xff],
+            ),
+            (
+                format!(
+                    r##"<rect {shape} fill="#dae8fc" style="fill: light-dark(rgb(218, 232, 252), rgb(29, 41, 59));"/>"##
+                ),
+                [218, 232, 252],
+            ),
+            (
+                format!(
+                    r##"<rect {shape} fill="#D14124" style="fill:#D14124;fill:color(rec2020 0.7 0.3 0.2);"/>"##
+                ),
+                [0xd1, 0x41, 0x24],
+            ),
+            (
+                format!(
+                    r#"<style><!-- brand --> .a{{fill:#ffcc33}} <!-- more --> .b{{fill:red}}</style><rect class="a" {shape}/>"#
+                ),
+                [0xff, 0xcc, 0x33],
+            ),
+            (
+                format!(
+                    r#"<style>:root{{--c:#123456}}.a{{fill:var(--c)}}</style><rect class="a" {shape}/>"#
+                ),
+                [0x12, 0x34, 0x56],
+            ),
+            (
+                format!(r#"<g style="--c:lime"><rect {shape} fill="var(--c, red)"/></g>"#),
+                [0, 255, 0],
+            ),
+            (
+                format!(r#"<g fill="red"><rect {shape} fill="bogus"/></g>"#),
+                [255, 0, 0],
+            ),
+            (
+                format!(r#"<rect {shape} fill="hsl(120deg 100% 50% / 100%)"/>"#),
+                [0, 255, 0],
+            ),
         ] {
-            assert!(
-                !modern_colours(&format!(
-                    "<svg><rect fill=\"{css}\" style=\"background-color: red\"/></svg>"
-                )),
-                "{css}"
-            );
+            let (got, _) = fills(&inside);
+            assert_eq!(got, [want], "{inside}");
         }
-        // Said only where colours are written.
-        let quiet = "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- lab(1 2 3) --><title>rgb(see /x)</title><text>Pick a color(s)</text><rect fill=\"#fc0\"/></svg>";
-        assert!(left_out(quiet.as_bytes())
-            .iter()
-            .all(|n| !n.contains("CSS Color 4")));
-        let loud =
-            "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"oklch(0.7 0.1 30)\"/></svg>";
-        assert!(left_out(loud.as_bytes())
-            .iter()
-            .any(|n| n.contains("CSS Color 4")));
+        let (_, notes) = fills(&format!(
+            r#"<rect {shape} fill="color-mix(in srgb, red, blue)"/>"#
+        ));
+        assert!(notes.contains("mixed from others"), "{notes}");
+        let (_, quiet) = fills(&format!(
+            r#"<rect {shape} fill="oklch(0.7 0.1 30)"/><title>color(s)</title>"#
+        ));
+        assert!(!quiet.contains("mixed from others"), "{quiet}");
     }
 
     #[test]

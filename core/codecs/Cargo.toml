@@ -36,6 +36,8 @@ roxmltree = "0.21"
 # The style sheet reader usvg reads with, asked what a sheet's selectors
 # are rather than guessed at; already here for usvg.
 simplecss = "0.2"
+# And the reader's own reading of a colour; already here for usvg.
+svgtypes = "0.16"
 # How long a path is, for dashes a file measures by a length of its own;
 # already here for usvg.
 kurbo = "0.13"

@@ -6498,7 +6498,23 @@ fn draw_effect(
             // kept inside it: what shows is the part of that shadow the
             // silhouette itself covers, which is the edge, from inside.
             let tint = scale_alpha(resolve_color(doc, color), *opacity);
-            let cover = silhouette(layer, origin, layer_clip, Some(layer_opacity), blur * scale);
+            // (Held to a layer that fades from one place to another, it is
+            // whole where it is all of what it is let show there, as an
+            // outline has it: over the most of that, its middle was part
+            // hole wherever less showed, and a glow inside a bar held to a
+            // banner fading away covered the bar.)
+            let fading = held.filter(|c| c.base.is_some_and(|b| cover_fades(doc, b).is_some()));
+            let most = fading
+                .and_then(|c| c.base)
+                .map_or(1.0, |b| held_at_most(doc, b))
+                .max(1e-3);
+            let cover = silhouette(
+                layer,
+                origin,
+                layer_clip,
+                Some((layer_opacity / most, fading)),
+                blur * scale,
+            );
             stamp(
                 dst,
                 Field::Cover(&cover, layer.width, tint),
@@ -6665,12 +6681,13 @@ fn bevel_field(
 ///
 /// `hole` is given for the hole, and is the layer's own opacity: a layer
 /// faded to half is whole inside its edge all the same, and taken for half
-/// a hole, its middle was shaded by its own inner shadow.
+/// a hole, its middle was shaded by its own inner shadow. With what it is
+/// held to, where that is not the same all over.
 fn silhouette(
     layer: &Surface,
     origin: (u32, u32),
     clip: ClipRect,
-    hole: Option<f32>,
+    hole: Option<(f32, Option<&Cover>)>,
     sigma: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; layer.pixels.len()];
@@ -6678,7 +6695,10 @@ fn silhouette(
         for x in clip.x0..clip.x1 {
             let i = at_in(origin, layer.width, x, y);
             let a = layer.pixels[i].a;
-            out[i] = hole.map_or(a, |full| 1.0 - (a / full.max(1e-3)).min(1.0));
+            out[i] = hole.map_or(a, |(full, held)| {
+                let full = full * held.map_or(1.0, |c| c.alpha_at(x, y));
+                1.0 - (a / full.max(1e-3)).min(1.0)
+            });
         }
     }
     // Past the window this was built over there is nothing — the window
@@ -28449,7 +28469,7 @@ mod tests {
         ] {
             let mut by_cover = Surface::new(70, 60);
             let mut by_picture = Surface::new(70, 60);
-            let cover = silhouette(&layer, origin, window, invert.then_some(1.0), sigma);
+            let cover = silhouette(&layer, origin, window, invert.then_some((1.0, None)), sigma);
             let picture = tinted(invert, sigma);
             let write = window;
             stamp(
@@ -36950,6 +36970,49 @@ mod tests {
                     (p.a - 0.75).abs() < 2e-3,
                     "{x},{y} blurred {soft}: {p:?} is not a half over a half"
                 );
+            }
+        }
+        // Nor does a glow inside a bar held to a banner that fades away
+        // cover its middle: whole there of what it is let show, it has none.
+        for glow in [false, true] {
+            let mut doc = Document::new(120, 40, ColorMode::Rgb);
+            let root = doc.root();
+            let mut banner = filled_rect("banner", 100.0, 40.0, rgb(0.1, 0.2, 0.9));
+            banner.transform = Transform::translation(10.0, 0.0);
+            banner.mask = Some(Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    radial: false,
+                    from: [10.0, 0.0],
+                    to: [110.0, 0.0],
+                },
+                invert: false,
+                feather: 0.0,
+            });
+            let mut bar = filled_rect("bar", 90.0, 30.0, rgb(0.0, 0.0, 0.0));
+            bar.transform = Transform::translation(15.0, 5.0);
+            bar.clipped = true;
+            if glow {
+                bar.effects = vec![Effect::InnerShadow {
+                    dx: 0.0,
+                    dy: 0.0,
+                    blur: 2.0,
+                    color: rgb(1.0, 1.0, 1.0),
+                    opacity: 1.0,
+                    spread: 0.0,
+                }];
+            }
+            for (index, node) in [*banner, *bar].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            let shown = render(&doc).unwrap();
+            for x in [30, 60, 85] {
+                let p = shown.get(x, 20);
+                assert!(p.r < 0.02, "glow {glow} at {x}: {p:?} is not black");
             }
         }
         // And a layer held to the blurred one follows its soft edge.
