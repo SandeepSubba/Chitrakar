@@ -3586,15 +3586,15 @@ fn gathered(
         // Held to one that fades across it, where its outline begins — and
         // how much of a hole there is for a shadow inside it — is asked
         // at each pixel of what that lets through there, which is not here.
-        if under.is_some_and(|b| chitrakar_render::cover_fades(doc, b).is_some())
-            && effects_here.iter().any(|e| {
-                matches!(
-                    e,
-                    chitrakar_doc::Effect::Outline { .. }
-                        | chitrakar_doc::Effect::InnerShadow { .. }
-                )
+        if under.is_some_and(|b| {
+            effects_here.iter().any(|e| match e {
+                chitrakar_doc::Effect::Outline { .. } => {
+                    chitrakar_render::cover_fades(doc, b).is_some()
+                }
+                chitrakar_doc::Effect::InnerShadow { .. } => chitrakar_render::cover_varies(doc, b),
+                _ => false,
             })
-        {
+        }) {
             return none!();
         }
         let worn_opacity =
@@ -4250,10 +4250,18 @@ fn gathered(
     let held_part_way = held_inside.is_some()
         && base.flatten().is_some_and(|b| {
             chitrakar_render::held_at_most(doc, b) < 1.0 - 1e-4
-                || chitrakar_render::cover_fades(doc, b).is_some()
-                || doc
-                    .node(b)
-                    .is_ok_and(|n| n.mask.as_ref().is_some_and(part_way))
+                || chitrakar_render::cover_varies(doc, b)
+                || doc.node(b).is_ok_and(|n| {
+                    // (Whole at its border, and half shown inside it.)
+                    let through = match &n.kind {
+                        NodeKind::Vector { fill, .. } => {
+                            fill.as_ref().is_some_and(|c| c.alpha() < 1.0)
+                        }
+                        NodeKind::Paint { .. } => true,
+                        _ => false,
+                    };
+                    through || n.mask.as_ref().is_some_and(part_way)
+                })
         });
     if worn
         && (node.mask.as_ref().is_some_and(part_way) || held_part_way)
@@ -21473,6 +21481,64 @@ mod tests {
             }
         }
         assert!(drawn >= 4, "drawn here: {drawn}");
+        // Nor a bordered layer, held to one half shown inside a whole border
+        // or to one out of focus.
+        for blurred in [false, true] {
+            let mut doc = Document::new(100, 80, chitrakar_color::ColorMode::Rgb);
+            let root = doc.root();
+            add(
+                &mut doc,
+                root,
+                rect(100.0, 80.0, (0.0, 0.0), rgb(1.0, 1.0, 1.0)),
+            );
+            let bordered = |mut n: Node, c: [f32; 4], line| {
+                if let NodeKind::Vector { fill, stroke, .. } = &mut n.kind {
+                    let [r, g, b, a] = c;
+                    *fill = Some(chitrakar_color::AuthoredColor::Srgb { r, g, b, a });
+                    *stroke = Some(chitrakar_doc::Stroke {
+                        color: line,
+                        width: 6.0,
+                        widths: Vec::new(),
+                        dash: Vec::new(),
+                        dash_offset: 0.0,
+                        cap: Default::default(),
+                        join: Default::default(),
+                        align: Some(chitrakar_doc::StrokeAlign::Inside),
+                        start_marker: Default::default(),
+                        end_marker: Default::default(),
+                        miter: None,
+                    });
+                }
+                n
+            };
+            let plain = rgb(0.0, 0.0, 0.0);
+            let through = if blurred { 1.0 } else { 0.5 };
+            let mut base = bordered(
+                rect(70.0, 56.0, (15.0, 12.0), plain.clone()),
+                [0.0, 0.0, 1.0, through],
+                rgb(0.0, 0.5, 0.0),
+            );
+            if blurred {
+                base.effects = vec![Effect::Blur { sigma: 4.0 }];
+            }
+            add(&mut doc, root, base);
+            let mut held = bordered(
+                rect(60.0, 60.0, (30.0, 20.0), plain),
+                [1.0, 0.0, 0.0, 1.0],
+                rgb(1.0, 1.0, 0.0),
+            );
+            held.clipped = true;
+            held.effects = vec![Effect::DropShadow {
+                dx: 3.0,
+                dy: 3.0,
+                blur: 2.0,
+                color: rgb(0.0, 0.0, 0.0),
+                opacity: 0.5,
+                spread: 0.0,
+            }];
+            add(&mut doc, root, held);
+            assert!(!GpuRenderer::can_render(&doc), "blurred {blurred}");
+        }
     }
 
     /// A coverage under a coverage. A layer wearing an effect puts its

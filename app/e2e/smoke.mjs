@@ -30105,6 +30105,90 @@ assert(
   );
 }
 
+// 9fq. The hundred-and-fifty-third audit. Delete on a row walked to leaves the
+// keys beside it; the Export window opens on Export for a format with no box to
+// fill; a chord in a window's box is kept from the browser; Ctrl+A from a
+// drop-down picks every layer, and Ctrl+= on a curve is no point of it; and a
+// superscript sized with its letters, or a face given to a word, is that much.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 600) * b.width, b.y + (y / 400) * b.height];
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press("r");
+    await page.mouse.move(...at(20 + i * 60, 20));
+    await page.mouse.down();
+    await page.mouse.move(...at(60 + i * 60, 60), { steps: 3 });
+    await page.mouse.up();
+  }
+  await page.keyboard.press("v");
+  const rows = page.locator(".layer-list li[data-id]");
+  await rows.first().locator(".layer-name").click();
+  const names = async () => (await rows.locator(".layer-name").allTextContents()).map((t) => t.trim());
+  const all = await names();
+  // (Come to by the keys, as somebody working by them does.)
+  await page.locator(".layer-search input").focus();
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press("Tab");
+    if (await page.evaluate(() => document.activeElement?.matches(".layer-list li[data-id]"))) break;
+  }
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(200);
+  const beside = await page.evaluate(() => document.activeElement?.querySelector(".layer-name")?.textContent?.trim());
+  assert(
+    (await names()).join() === all.filter((_, i) => i !== 3).join() && (beside === all[4] || beside === all[2]),
+    `a row walked to and deleted leaves the keys on the one beside it (${beside})`,
+  );
+
+  await page.locator('[aria-label="Blend mode"]').first().focus();
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(200);
+  const picked = await page.locator(".layer-list li.selected, .layer-list li.multi").count();
+  assert(picked === 5, `Ctrl+A from a drop-down picks every layer (${picked} of 5)`);
+
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForSelector('[role=dialog][aria-label="Export"]');
+  await page.locator('[role=dialog][aria-label="Export"]').getByRole("button", { name: "PSD" }).first().click();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForSelector('[role=dialog][aria-label="Export"]');
+  await page.waitForTimeout(200);
+  const on = await page.evaluate(() => document.activeElement?.textContent?.trim());
+  assert(on === "Export", `the Export window opens on Export for a PSD (${on})`);
+  await page.locator('[role=dialog][aria-label="Export"]').getByRole("button", { name: "PNG" }).first().click();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  await page.keyboard.press("Control+f");
+  await page.waitForSelector('[role=dialog][aria-label="Find and replace"]');
+  await page.evaluate(() => {
+    window.__kept = null;
+    window.addEventListener(
+      "keydown",
+      (e) => e.key === "j" && setTimeout(() => (window.__kept = e.defaultPrevented)),
+      { capture: true },
+    );
+  });
+  await page.keyboard.press("Control+j");
+  await page.waitForTimeout(100);
+  const kept = await page.evaluate(() => window.__kept);
+  assert(kept === true, `a chord in the Find box is kept from the browser (${kept})`);
+  await page.keyboard.press("Escape");
+
+  await page.selectOption('[aria-label="Add adjustment layer"]', { label: "Curves" });
+  await page.waitForSelector('[aria-label="Tone curve"]');
+  const points = () => page.locator('[aria-label="Tone curve"] circle').count();
+  const before = await points();
+  await page.locator('[aria-label="Tone curve"]').focus();
+  await page.keyboard.press("Control+=");
+  await page.waitForTimeout(150);
+  const after = await points();
+  assert(after === before, `Ctrl+= on a curve adds no point (${before} then ${after})`);
+  await page.keyboard.press("Control+0");
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

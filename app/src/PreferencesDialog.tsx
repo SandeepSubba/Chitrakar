@@ -296,7 +296,7 @@ export function PreferencesDialog({
         return;
       }
       // A modifier on its own is the start of a chord, not a chord.
-      if (["Control", "Meta", "Alt", "Shift"].includes(e.key)) return;
+      if (["Control", "Meta", "Alt", "Shift", "Dead"].includes(e.key)) return;
       let next;
       if (e.key === "Backspace") {
         // Back to what it shipped with — a command's chord, taken back
@@ -342,7 +342,7 @@ export function PreferencesDialog({
         setListening(null);
         return;
       }
-      if (["Control", "Meta", "Alt", "Shift"].includes(e.key)) return;
+      if (["Control", "Meta", "Alt", "Shift", "Dead"].includes(e.key)) return;
       // A letter that is not a Latin one is the key it stands on, as the
       // editor reads it when a tool is picked by it.
       const latin = /^Key([A-Z])$/.exec(e.code);
@@ -729,8 +729,9 @@ export function PreferencesDialog({
                   aria-label="Find a command"
                   value={rowQuery}
                   onChange={(e) => setRowQuery(e.target.value)}
-                  // Its letters are its own; Escape still closes the window.
-                  onKeyDown={(e) => e.key !== "Escape" && e.stopPropagation()}
+                  // Its letters are its own; Escape still closes the window,
+                  // and a chord goes on to be kept from the browser.
+                  onKeyDown={(e) => e.key !== "Escape" && !e.ctrlKey && !e.metaKey && e.stopPropagation()}
                 />
                 {COMMAND_GROUPS.map((section) => {
                   const q = rowQuery.trim().toLowerCase();
@@ -776,7 +777,7 @@ export function PreferencesDialog({
                   to. One put away is not gone: its key still picks it,
                   and it waits behind the slot at the end of the rail
                   with the others put away. Press a key to change it;
-                  a key another tool holds changes hands, and Backspace
+                  a key another tool holds changes hands, and {onAMac() ? "Delete" : "Backspace"}
                   puts a key back to what it shipped as.
                 </p>
                 {RAIL_ROWS.map((section, i) => (

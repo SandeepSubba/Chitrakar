@@ -93,11 +93,28 @@ export function styleRange(
   const len = new TextEncoder().encode(text).length;
   const cuts = marks(runs, len, [start, end]);
   const out: StyleRun[] = [];
+  // A size given to letters and what is raised or lowered among them is the
+  // letters': a superscript stays the part of them it was. (Picked alone, it
+  // is given the size itself.)
+  const sizeOf = (a: number, b: number) => governing(runs, a, b)?.size ?? block.size ?? null;
+  const raised = (a: number, b: number) => !!governing(runs, a, b)?.baseline;
+  const picked = cuts
+    .slice(0, -1)
+    .map((a, i): [number, number] => [a, cuts[i + 1]])
+    .filter(([a, b]) => a < b && a >= start && b <= end);
+  const sized = (a: number, b: number): Styling => {
+    if (typeof change.size !== "number" || !raised(a, b)) return change;
+    const at = picked.findIndex(([from]) => from === a);
+    const on = [...picked.slice(0, at).reverse(), ...picked.slice(at)].find(([x, y]) => !raised(x, y));
+    const [was, letters] = [sizeOf(a, b), on ? sizeOf(...on) : null];
+    if (!was || !letters) return change;
+    return { ...change, size: Math.round((was / letters) * change.size * 100) / 100 };
+  };
   for (let i = 0; i + 1 < cuts.length; i++) {
     const [a, b] = [cuts[i], cuts[i + 1]];
     if (a >= b) continue;
     let piece: Styling = styling(governing(runs, a, b) ?? {}, block);
-    if (a >= start && b <= end) piece = styling({ ...piece, ...change }, block);
+    if (a >= start && b <= end) piece = styling({ ...piece, ...sized(a, b) }, block);
     if (!says(piece)) continue;
     const last = out[out.length - 1];
     if (last && last.end === a && same(last, piece)) last.end = b;

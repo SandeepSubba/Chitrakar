@@ -9,7 +9,7 @@
 //! `light-dark()` and none of the newer colours. draw.io's diagrams, Figma's
 //! wide-gamut exports and shadows written by hand came in black.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 /// The properties that hold one colour, or a paint.
@@ -30,14 +30,26 @@ const OPACITIES: [&str; 5] = [
     "flood-opacity",
 ];
 
-/// The longest a value may grow by its variables, and how many deep.
+/// The longest a value may grow by its variables, how many deep, and how
+/// many may be looked up for one: a value that names itself over and over
+/// held the page for good.
 const VALUE_MOST: usize = 1 << 16;
 const VARIABLES_DEEP: usize = 8;
+const VARIABLES_MOST: usize = 512;
+
+/// How many brackets in brackets a value is read through.
+const BRACKETS_MOST: usize = 32;
+
+/// The most a sheet's rules are asked of the elements, one by one, for
+/// variables the elements say themselves.
+const ASKED_MOST: usize = 4_000_000;
 
 /// What becomes of one declaration.
 enum Said {
     Kept,
     Put(String),
+    /// Another declaration in its place.
+    Instead(String),
     /// Not a value of that property: the one before it holds.
     Dropped,
 }
@@ -77,7 +89,7 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     // What the sheets call things: the first said, which is what a page
     // starts as (a dark scheme's come after it).
     let mut named: HashMap<String, String> = HashMap::new();
-    if text.contains("var(") {
+    if asks(text) {
         for (_, css) in &sheets {
             rewritten(css, false, &mut |name, value| {
                 if name.starts_with("--") {
@@ -103,27 +115,50 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         let css = put.as_deref().unwrap_or(css);
         edits.push((first.range().start..last.range().end, escaped(css)));
     }
+    let own = asking_of_elements(&doc, &sheets);
+    let mut rules = simplecss::StyleSheet::new();
+    for css in &own.css {
+        rules.parse_more(css);
+    }
+    rules
+        .rules
+        .retain(|r| r.declarations.iter().any(|d| own.names.contains(d.name)));
+    if rules.rules.len().saturating_mul(doc.descendants().count()) > ASKED_MOST {
+        rules.rules.clear();
+    }
     for n in doc.descendants().filter(|n| n.is_element()) {
         // What a name stands for on this element: said on it, or on the
         // nearest thing round it, or in a sheet.
         let variable = |v: &str| {
-            for up in n.ancestors() {
-                let Some(style) = up.attribute("style").filter(|s| s.contains(v)) else {
-                    continue;
-                };
+            for up in n.ancestors().filter(|n| n.is_element()) {
                 let mut found = None;
-                rewritten(style, true, &mut |name, value| {
-                    if name == v {
-                        found = Some(value.to_string());
-                    }
-                    Said::Kept
-                });
+                if let Some(style) = up.attribute("style").filter(|s| s.contains(v)) {
+                    rewritten(style, true, &mut |name, value| {
+                        if name == v {
+                            found = Some(value.to_string());
+                        }
+                        Said::Kept
+                    });
+                }
+                if found.is_none() {
+                    found = own.said_by(&rules, up, v);
+                }
                 if found.is_some() {
                     return found;
                 }
             }
             named.get(v).cloned()
         };
+        // What a sheet gives it by a name it says itself, said on it: a sheet
+        // is one for all.
+        let given = own.given(&rules, n, &variable, &mut unread);
+        if !given.is_empty() && n.attribute("style").is_none() {
+            let start = n.range().start + 1;
+            let end = text[start..].find(|c: char| c.is_whitespace() || c == '>' || c == '/');
+            if let Some(at) = end.map(|e| start + e) {
+                edits.push((at..at, format!(" style=\"{}\"", escaped(&given))));
+            }
+        }
         for a in n.attributes() {
             if a.namespace().is_some() {
                 continue;
@@ -133,14 +168,15 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
                 let put = rewritten(a.value(), true, &mut |name, value| {
                     declared(name, value, &variable, &mut unread)
                 });
-                if let Some(css) = put {
-                    edits.push((a.range(), format!("style=\"{}\"", escaped(&css))));
+                if put.is_some() || !given.is_empty() {
+                    let css = put.as_deref().unwrap_or(a.value());
+                    edits.push((a.range(), format!("style=\"{}{}\"", given, escaped(css))));
                 }
             } else if COLOURS.contains(&name) || OPACITIES.contains(&name) {
                 match declared(name, a.value().trim(), &variable, &mut unread) {
                     Said::Kept => {}
                     Said::Put(v) => edits.push((a.range(), format!("{name}=\"{}\"", escaped(&v)))),
-                    Said::Dropped => edits.push((a.range(), String::new())),
+                    Said::Dropped | Said::Instead(_) => edits.push((a.range(), String::new())),
                 }
             }
         }
@@ -161,6 +197,149 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     }
     out.push_str(&text[from..]);
     (Some(out.into_bytes()), unread)
+}
+
+/// The sheets with every declaration that asks for a variable the elements
+/// say themselves (`style="--c:#0a0"`), or that the sheets say in more than
+/// one way, marked: it stands for something else on each of them, and a
+/// sheet is one for all.
+#[derive(Default)]
+struct Asking {
+    css: Vec<String>,
+    /// What each marked declaration says.
+    values: Vec<String>,
+    /// The properties marked anywhere.
+    names: HashSet<String>,
+}
+
+/// What a marked declaration says in place of its value, with its number.
+const ASKING: &str = "chitrakar-asks-";
+/// And what goes before a variable's name where the sheets say one.
+const NAMING: &str = "chitrakar-says";
+
+fn asking_of_elements(
+    doc: &usvg::roxmltree::Document,
+    sheets: &[(usvg::roxmltree::Node, String)],
+) -> Asking {
+    let mut asking = Asking::default();
+    let mut said: HashSet<String> = HashSet::new();
+    if !sheets.iter().any(|(_, css)| asks(css)) {
+        return asking;
+    }
+    let mut once: HashSet<String> = HashSet::new();
+    for (_, css) in sheets {
+        rewritten(css, false, &mut |name, _| {
+            if name.starts_with("--") && !once.insert(name.to_string()) {
+                said.insert(name.to_string());
+            }
+            Said::Kept
+        });
+    }
+    for style in doc.descendants().filter_map(|n| n.attribute("style")) {
+        if style.contains("--") {
+            rewritten(style, true, &mut |name, _| {
+                if name.starts_with("--") {
+                    said.insert(name.to_string());
+                }
+                Said::Kept
+            });
+        }
+    }
+    if said.is_empty() {
+        return asking;
+    }
+    for (_, css) in sheets {
+        let (values, names) = (&mut asking.values, &mut asking.names);
+        let put = rewritten(css, false, &mut |name, value| {
+            let asked = asks(value) && said.iter().any(|s| value.contains(s.as_str()));
+            if asked || said.contains(name) {
+                values.push(value.to_string());
+                // (The reader of sheets takes no name that begins `--`.)
+                let name = match name.starts_with("--") {
+                    true => format!("{NAMING}{name}"),
+                    false => name.to_string(),
+                };
+                let said = format!("{name}:{ASKING}{}", values.len() - 1);
+                names.insert(name);
+                Said::Instead(said)
+            } else {
+                Said::Kept
+            }
+        });
+        asking.css.push(put.unwrap_or_else(|| css.clone()));
+    }
+    asking
+}
+
+impl Asking {
+    /// What a marked declaration says.
+    fn meant(&self, value: &str) -> Option<&String> {
+        let i = value.strip_prefix(ASKING)?;
+        self.values.get(i.parse::<usize>().ok()?)
+    }
+
+    /// What the sheets say a variable is on `n` itself.
+    fn said_by(
+        &self,
+        rules: &simplecss::StyleSheet,
+        n: usvg::roxmltree::Node,
+        variable: &str,
+    ) -> Option<String> {
+        let variable = format!("{NAMING}{variable}");
+        if !self.names.contains(&variable) {
+            return None;
+        }
+        rules
+            .rules
+            .iter()
+            .rev()
+            .filter(|r| r.declarations.iter().any(|d| d.name == variable))
+            .find(|r| r.selector.matches(&crate::svg_import::Styled(n)))
+            .and_then(|r| r.declarations.iter().rfind(|d| d.name == variable))
+            .and_then(|d| self.meant(d.value).cloned())
+    }
+
+    /// What the sheets' marked declarations come to on `n`, where one of them
+    /// is what the sheets give it: to be said before its own style.
+    fn given(
+        &self,
+        rules: &simplecss::StyleSheet,
+        n: usvg::roxmltree::Node,
+        variable: &dyn Fn(&str) -> Option<String>,
+        unread: &mut bool,
+    ) -> String {
+        let mut last: std::collections::BTreeMap<&str, (bool, &str)> = Default::default();
+        for rule in &rules.rules {
+            if !rule.selector.matches(&crate::svg_import::Styled(n)) {
+                continue;
+            }
+            for d in rule.declarations.iter() {
+                let kept = last.get(d.name).is_some_and(|(important, _)| *important);
+                if self.names.contains(d.name) && (d.important || !kept) {
+                    last.insert(d.name, (d.important, d.value));
+                }
+            }
+        }
+        let mut out = String::new();
+        for (name, (important, value)) in last {
+            let Some(value) = self.meant(value).filter(|_| !name.starts_with(NAMING)) else {
+                continue;
+            };
+            let said = match declared(name, value, variable, unread) {
+                Said::Put(v) => v,
+                Said::Kept => value.clone(),
+                Said::Dropped | Said::Instead(_) => continue,
+            };
+            let tail = if important { " !important" } else { "" };
+            out.push_str(&format!("{name}:{said}{tail};"));
+        }
+        out
+    }
+}
+
+/// Whether a value asks for a variable.
+fn asks(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("var(")
 }
 
 fn escaped(text: &str) -> String {
@@ -276,6 +455,7 @@ fn declaration(segment: &str, said: &mut dyn FnMut(&str, &str) -> Said) -> Optio
     match said(&name, value) {
         Said::Kept => None,
         Said::Put(v) => Some(format!("{name}:{v}{tail}")),
+        Said::Instead(d) => Some(format!("{d}{tail}")),
         Said::Dropped => Some(String::new()),
     }
 }
@@ -302,10 +482,13 @@ fn declared(
         // Read already, where it is asked for.
         return Said::Dropped;
     }
+    if brackets_deep(value) > BRACKETS_MOST {
+        return Said::Dropped;
+    }
     let given;
     let mut now = value;
-    if value.contains("var(") {
-        match with_variables(value, variable, 0) {
+    if asks(value) {
+        match with_variables(value, variable, 0, &std::cell::Cell::new(VARIABLES_MOST)) {
             Some(v) => {
                 given = v;
                 now = given.trim();
@@ -329,7 +512,7 @@ fn declared(
             Some(Some(hex)) => Said::Put(hex),
             None => {
                 // (One of the newer kinds, and not a word mistyped.)
-                *unread |= now.contains('(') && !now.contains("var(");
+                *unread |= now.contains('(') && now.ends_with(')');
                 Said::Dropped
             }
         };
@@ -349,7 +532,9 @@ fn declared(
     } else {
         now.to_string()
     };
-    if brackets_deep(&now) > 1 || !whole(name, &now) {
+    // (Nor is one of a thousand colours: the reader takes a time over each
+    // that grows with how much there is.)
+    if brackets_deep(&now) > 1 || now.matches('#').count() > 1000 || !whole(name, &now) {
         return Said::Dropped;
     }
     put(&now)
@@ -386,13 +571,15 @@ fn with_variables(
     value: &str,
     variable: &dyn Fn(&str) -> Option<String>,
     depth: usize,
+    left: &std::cell::Cell<usize>,
 ) -> Option<String> {
     if depth > VARIABLES_DEEP || value.len() > VALUE_MOST {
         return None;
     }
     let mut out = String::new();
     let mut rest = value;
-    while let Some(at) = rest.find("var(") {
+    while let Some(at) = rest.to_ascii_lowercase().find("var(") {
+        left.set(left.get().checked_sub(1)?);
         out.push_str(&rest[..at]);
         let inside = &rest[at + 4..];
         let end = closing(inside)?;
@@ -400,8 +587,8 @@ fn with_variables(
         let name = parts.next()?.trim();
         let instead = inside[..end].split_once(',').map(|(_, v)| v.trim());
         let said = variable(name)
-            .and_then(|v| with_variables(&v, variable, depth + 1))
-            .or_else(|| with_variables(instead?, variable, depth + 1))?;
+            .and_then(|v| with_variables(&v, variable, depth + 1, left))
+            .or_else(|| with_variables(instead?, variable, depth + 1, left))?;
         out.push_str(said.trim());
         if out.len() > VALUE_MOST {
             return None;
@@ -509,6 +696,11 @@ fn paint(value: &str) -> Option<Option<String>> {
         if instead.is_empty() {
             return Some(None);
         }
+        // (What is taken instead is a colour, and no other address.)
+        let word = instead.get(..4).unwrap_or("");
+        if word.eq_ignore_ascii_case("url(") {
+            return Some(Some(value[..end].to_string()));
+        }
         return Some(match paint(instead) {
             Some(None) => None,
             Some(Some(hex)) => Some(format!("{} {hex}", &value[..end])),
@@ -527,10 +719,20 @@ fn paint(value: &str) -> Option<Option<String>> {
             return paint(screen).map(|p| Some(p.unwrap_or_else(|| screen.to_string())));
         }
     }
-    if svgtypes::Color::from_str(value).is_ok() {
-        return Some(None);
+    let known = svgtypes::Color::from_str(value).ok();
+    let mine = colour(value, 0).map(hex_of);
+    // (A function it reads its own way, a part in a hundred among parts of
+    // 255, is said by its number.)
+    match (known, mine) {
+        (Some(c), Some(hex))
+            if value.contains('(')
+                && hex != hex_of([c.red, c.green, c.blue, c.alpha].map(|v| v as f32 / 255.0)) =>
+        {
+            Some(Some(hex))
+        }
+        (Some(_), _) => Some(None),
+        (None, hex) => hex.map(Some),
     }
-    colour(value, 0).map(|c| Some(hex_of(c)))
 }
 
 fn hex_of([r, g, b, a]: [f32; 4]) -> String {
@@ -578,6 +780,10 @@ fn colour(text: &str, depth: usize) -> Option<[f32; 4]> {
         return None;
     }
     let Some((name, rest)) = text.split_once('(') else {
+        // The one name CSS has that the reader does not.
+        if text.eq_ignore_ascii_case("rebeccapurple") {
+            return Some([0.4, 0.2, 0.6, 1.0]);
+        }
         let c = svgtypes::Color::from_str(text).ok()?;
         return Some([c.red, c.green, c.blue, c.alpha].map(|v| v as f32 / 255.0));
     };
@@ -775,6 +981,9 @@ mod tests {
             ("color(xyz 0.3 0.4 0.2)", "#8bb66b"),
             ("color(display-p3 0.5 0.5 0.5 / .5)", "#80808080"),
             ("light-dark(rgb(1, 2, 3), white)", "#010203"),
+            ("rebeccapurple", "#663399"),
+            ("rgb(78% 160 188)", "#c7a0bc"),
+            ("hsl(27 57% 9)", "#24160a"),
             ("color-mix(in srgb, red, blue)", "none"),
             ("bogus", "none"),
         ] {
@@ -786,6 +995,26 @@ mod tests {
                     (n(&got) - n(want)).abs() <= 2
                 });
             assert!(close || got == want, "{css}: {got}, not {want}");
+        }
+    }
+
+    /// One made to be read for ever, or to run the reader out of its stack,
+    /// is neither.
+    #[test]
+    fn a_style_made_to_hang_the_reader_does_not() {
+        let nested = format!("fill:{}red{}", "a(".repeat(50_000), ")".repeat(50_000));
+        let over = format!("--a:{};fill:var(--a,#080)", "var(--a,)".repeat(14));
+        let many = format!("fill:{}", "url(#a)".repeat(50_000));
+        let deep = format!(
+            "fill:{}red{}",
+            "var(--n,".repeat(50_000),
+            ")".repeat(50_000)
+        );
+        for style in [nested, over, many, deep] {
+            let svg =
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="{style}"/></svg>"#);
+            let (put, _) = as_read(svg.as_bytes());
+            assert!(put.is_some_and(|p| p.len() < 400), "{}", &style[..20]);
         }
     }
 
@@ -812,6 +1041,9 @@ mod tests {
             ("width:calc((1px + 2px) * 2);x:3", "x:3"),
             ("fill:url(#g) hwb(0 0% 0%)", "fill:url(#g) #ff0000"),
             ("fill:url(#g)", "fill:url(#g)"),
+            ("fill:url(#g) rebeccapurple", "fill:url(#g) #663399"),
+            ("stroke:VAR(--a)", "stroke:#123456"),
+            ("fill:rgb(1, 2, 3)", "fill:rgb(1, 2, 3)"),
             ("fill:red icc-color(a, 1, 2)", "fill:red"),
             ("fill:;stroke:red", "stroke:red"),
             ("fill:/* a;b */ red;x:1", "fill:/* a;b */ red;x:1"),

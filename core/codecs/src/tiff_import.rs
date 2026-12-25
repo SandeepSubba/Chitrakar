@@ -39,7 +39,14 @@ fn bad(what: impl std::fmt::Display) -> CodecError {
 /// A decoder held to what the editor holds of any picture rather than to
 /// the crate's own quarter of a gigabyte, which refused a 45-megapixel
 /// 16-bit photograph — a camera's ordinary TIFF — that came in as a PNG.
-fn decoder(bytes: &[u8]) -> Result<Decoder<Cursor<&[u8]>>, CodecError> {
+type Reading<'a> = Decoder<Cursor<&'a [u8]>>;
+
+fn decoder(bytes: &[u8]) -> Result<Reading<'_>, CodecError> {
+    decoder_at(bytes).map(|(dec, _)| dec)
+}
+
+/// The same, and which of the file's pictures it stands at.
+fn decoder_at(bytes: &[u8]) -> Result<(Reading<'_>, usize), CodecError> {
     let mut limits = Limits::default();
     // Eight bytes a pixel is sixteen-bit colour with alpha, at the most
     // pixels any reader takes.
@@ -67,15 +74,36 @@ fn decoder(bytes: &[u8]) -> Result<Decoder<Cursor<&[u8]>>, CodecError> {
         past += 1;
         if past > 64 || !dec.more_images() || dec.next_image().is_err() {
             dec.seek_to_image(0).map_err(bad)?;
+            past = 0;
             break;
         }
     }
-    Ok(dec)
+    Ok((dec, past))
+}
+
+/// How large a JPEG says it is, in its frame's header.
+fn jpeg_says(bytes: &[u8]) -> Option<[usize; 2]> {
+    let mut at = 2;
+    loop {
+        while *bytes.get(at)? == 0xff && *bytes.get(at + 1)? == 0xff {
+            at += 1;
+        }
+        if *bytes.get(at)? != 0xff {
+            return None;
+        }
+        let kind = *bytes.get(at + 1)?;
+        let long =
+            |i: usize| Some(usize::from(*bytes.get(i)?) << 8 | usize::from(*bytes.get(i + 1)?));
+        if matches!(kind, 0xc0..=0xcf) && !matches!(kind, 0xc4 | 0xc8 | 0xcc) {
+            return Some([long(at + 7)?, long(at + 5)?]);
+        }
+        at += 2 + long(at + 2)?;
+    }
 }
 
 /// The first picture in a TIFF, as 8-bit sRGB with straight alpha.
 pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
-    let mut dec = decoder(bytes)?;
+    let (mut dec, nth) = decoder_at(bytes)?;
     let (width, height) = dec.dimensions().map_err(bad)?;
     crate::fits(width, height)?;
     let as_grey;
@@ -122,7 +150,7 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             "grey with transparency is read at 8 or 16 bits, in strips; save it again so, or as RGB",
         ));
     }
-    let color = match as_plain_grey(bytes) {
+    let color = match as_plain_grey(bytes, nth) {
         Some(plain) => {
             as_grey = plain.bytes;
             white_is_zero = plain.white_is_zero;
@@ -237,6 +265,39 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             || first(Tag::StripOffsets, Tag::StripByteCounts).is_some_and(marked)
             || first(Tag::TileOffsets, Tag::TileByteCounts).is_some_and(marked)
     };
+    // And how large each of the JPEGs inside says it is, which is taken at its
+    // word for the room: one byte wrong there asked for gigabytes, and stopped
+    // the engine.
+    if jpeg_inside {
+        let across = tag(&mut dec, Tag::TileWidth).unwrap_or(width);
+        let down = tag(&mut dec, Tag::TileLength)
+            .or_else(|| tag(&mut dec, Tag::RowsPerStrip))
+            .unwrap_or(height)
+            .min(height.max(16) * 2);
+        let most = (across as usize)
+            .saturating_mul(down as usize)
+            .saturating_mul(2)
+            .saturating_add(1 << 20);
+        let mut list = |t: Tag| {
+            dec.find_tag_unsigned_vec::<u64>(t)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        let mut places = list(Tag::StripOffsets);
+        places.extend(list(Tag::TileOffsets));
+        for place in places {
+            let jpeg = usize::try_from(place).ok().and_then(|p| bytes.get(p..));
+            if jpeg
+                .and_then(jpeg_says)
+                .is_some_and(|[w, h]| w.saturating_mul(h) > most)
+            {
+                return Err(bad(
+                    "it is damaged: a part of it says it is larger than the picture it is of",
+                ));
+            }
+        }
+    }
     let (channels, bits) = match color {
         ColorType::Gray(b) | ColorType::Palette(b) => (1, b),
         ColorType::GrayA(b) => (2, b),
@@ -484,9 +545,10 @@ struct PlainGrey {
 }
 
 /// A copy of a palette picture, or a grey one narrower than a byte, whose
-/// first directory says plain grey; `None` for any other picture, and for
+/// directory (the `nth`, a smaller copy of it going before in some) says
+/// plain grey; `None` for any other picture, and for
 /// one whose directory cannot be read or rewritten in place.
-fn as_plain_grey(bytes: &[u8]) -> Option<PlainGrey> {
+fn as_plain_grey(bytes: &[u8], nth: usize) -> Option<PlainGrey> {
     let little = match bytes.get(..2)? {
         b"II" => true,
         b"MM" => false,
@@ -501,15 +563,24 @@ fn as_plain_grey(bytes: &[u8]) -> Option<PlainGrey> {
         })
     };
     let big = int(2, 2)? == 43;
-    // Where the first directory is, how many entries it has, and how
-    // long each is, classic or big.
-    let (first, count, entry, head) = if big {
-        let first = usize::try_from(int(8, 8)?).ok()?;
-        (first, int(first, 8)?, 20, 8)
+    // Where the directory is, how many entries it has, and how long each
+    // is, classic or big. Each says at its end where the next is.
+    let (mut first, entry, head, long) = if big {
+        (int(8, 8)?, 20, 8, 8)
     } else {
-        let first = usize::try_from(int(4, 4)?).ok()?;
-        (first, int(first, 2)?, 12, 2)
+        (int(4, 4)?, 12, 2, 4)
     };
+    for _ in 0..nth {
+        let at = usize::try_from(first).ok()?;
+        let entries = usize::try_from(int(at, head)?).ok()?;
+        first = int(
+            at.checked_add(head)?
+                .checked_add(entries.checked_mul(entry)?)?,
+            long,
+        )?;
+    }
+    let first = usize::try_from(first).ok()?;
+    let count = int(first, head)?;
     let value_at = if big { 12 } else { 8 };
     // Each tag asked about: where its value sits in its entry, its type,
     // the value — only a SHORT or LONG held in the entry — and where its
@@ -747,6 +818,104 @@ mod tests {
         assert_eq!(size(&write(&[(4, 3, true), (16, 12, false)])), (16, 12));
         assert_eq!(size(&write(&[(16, 12, false), (4, 3, true)])), (16, 12));
         assert_eq!(size(&write(&[(4, 3, true)])), (4, 3));
+    }
+
+    type Written<'a> = (&'a [(u16, u32)], &'a [u8]);
+
+    /// A TIFF of pictures one after another, each its tags (all held in
+    /// their entries) and its one strip.
+    fn written(pictures: &[Written]) -> Vec<u8> {
+        let mut b = b"II\x2a\0\x08\0\0\0".to_vec();
+        for (k, (tags, strip)) in pictures.iter().enumerate() {
+            let mut tags: Vec<(u16, u32)> = tags.to_vec();
+            let data_at = b.len() + 2 + (tags.len() + 2) * 12 + 4;
+            tags.push((273, data_at as u32));
+            tags.push((279, strip.len() as u32));
+            tags.sort();
+            b.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for (tag, value) in &tags {
+                b.extend_from_slice(&tag.to_le_bytes());
+                b.extend_from_slice(&4u16.to_le_bytes());
+                b.extend_from_slice(&1u32.to_le_bytes());
+                b.extend_from_slice(&value.to_le_bytes());
+            }
+            let last = k + 1 == pictures.len();
+            let next = if last { 0 } else { data_at + strip.len() };
+            b.extend_from_slice(&(next as u32).to_le_bytes());
+            b.extend_from_slice(strip);
+        }
+        b
+    }
+
+    /// The picture after its thumbnail is read as what it is, and not as
+    /// what the thumbnail is: a scan of one bit, or grey behind one.
+    #[test]
+    fn a_picture_after_its_thumbnail_is_read_as_its_own_kind() {
+        let bits: &[(u16, u32)] = &[
+            (254, 0),
+            (256, 16),
+            (257, 2),
+            (258, 1),
+            (259, 1),
+            (262, 1),
+            (277, 1),
+            (278, 2),
+        ];
+        let grey: &[(u16, u32)] = &[
+            (254, 0),
+            (256, 2),
+            (257, 2),
+            (258, 8),
+            (259, 1),
+            (262, 1),
+            (277, 1),
+            (278, 2),
+        ];
+        let small = |tags: &[(u16, u32)]| -> Vec<(u16, u32)> {
+            tags.iter()
+                .map(|&(t, v)| (t, if t == 254 { 1 } else { v }))
+                .collect()
+        };
+        let data: &[u8] = &[0xFF, 0x00, 0x20, 0xE0];
+        for kind in [bits, grey] {
+            let alone = decode_tiff(&written(&[(kind, data)])).unwrap();
+            for thumb in [bits, grey] {
+                let small = small(thumb);
+                let got = decode_tiff(&written(&[(&small, &[1, 2, 3, 4]), (kind, data)])).unwrap();
+                assert_eq!((got.width, got.height), (alone.width, alone.height));
+                assert_eq!(got.rgba8, alone.rgba8);
+            }
+        }
+    }
+
+    /// A JPEG inside that says it is far larger than the picture is refused
+    /// in words, before room is made for it.
+    #[test]
+    fn a_jpeg_inside_that_lies_about_its_size_is_refused() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[120u8; 16 * 16], 16, 16, image::ExtendedColorType::L8)
+            .unwrap();
+        let tags: &[(u16, u32)] = &[
+            (256, 16),
+            (257, 16),
+            (258, 8),
+            (259, 7),
+            (262, 1),
+            (277, 1),
+            (278, 16),
+        ];
+        assert_eq!(decode_tiff(&written(&[(tags, &jpeg)])).unwrap().width, 16);
+        let at = jpeg
+            .windows(2)
+            .position(|w| w == [0xff, 0xc0])
+            .expect("its frame");
+        jpeg[at + 5..at + 9].copy_from_slice(&[0x75, 0x30, 0x75, 0x30]);
+        let said = decode_tiff(&written(&[(tags, &jpeg)]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(said.contains("larger than the picture"), "{said}");
     }
 
     /// A black-and-white TIFF that does not say how many bits a sample

@@ -445,7 +445,10 @@ export function keepPanelFocus(doc: Document = document): void {
       // that took the deleted one's place — rather than the part's
       // first, which for the panel's properties was a tick box far
       // above the list the focus had been in.
-      const picked = stops.find((s) => s.closest(".selected, [aria-selected=true]"));
+      // (Not where a row only walked to was taken away: the picked one may
+      // be twenty rows off and out of sight, and the next Delete took it.)
+      const walked = lost.matches("li[data-id]") && !lost.closest(".selected, [aria-selected=true]");
+      const picked = walked ? undefined : stops.find((s) => s.closest(".selected, [aria-selected=true]"));
       const far = (s: HTMLElement) => {
         const r = s.getBoundingClientRect();
         return Math.abs(r.top + r.height / 2 - where[1]) * 4 + Math.abs(r.left + r.width / 2 - where[0]);

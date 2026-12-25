@@ -235,6 +235,12 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-third: a TIFF with
+     its thumbnail before the picture read as its own kind, and one whose inner
+     JPEG lies about its size refused, where it stopped the engine; a small SVG
+     that hung the page, and purple by name in black, both round 152's own;
+     Delete by the keys taking the layer beside, Enter exporting a PSD, and a
+     superscript keeping its part of its letters.
      The hundred-and-fifty-second: an SVG's
      CSS read as a browser reads it, so draw.io's diagrams, Figma's wide-gamut
      files and hand-written shadows no longer come in black; a large phone turned
@@ -13713,6 +13719,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-third audit (December 2026).** Its check of
+  round 152: in an SVG's CSS, `rebeccapurple` has its colour again, which round 152
+  had made black; a value of thousands of brackets, or a variable that names
+  itself over and over, is passed over, where fifteen kilobytes stopped the engine
+  and three hundred bytes held the page; a variable said on an element, or by its
+  class, is the one a sheet's rule takes there (`asking_of_elements`); and a
+  colour with some of its parts in per cent is read as a browser reads it. A
+  shadow or glow inside a layer held to one whose mask is feathered, or that is
+  out of focus, stays at its edges, as round 152 had it for one that fades
+  (`cover_varies`), and in an SVG too (`Wearing::Inside`). On the graphics card a
+  bordered layer held to one half shown inside a whole border, or out of focus, is
+  handed back. Limits: rules a pixel wide between dark and light cells that run
+  off the picture are taken for soft edges by Picture to shapes, a chessboard
+  drawn so being the same picture; an inner glow held to a half-shown layer
+  covers it when its SVG is placed back; `@media`, `@supports`, `@layer`, `:is`
+  and `:not` in a sheet are not read, unsaid.
+  Its editing pass, text and gradients: a justified block of no width in
+  Hebrew or Arabic has its caret and highlight on its letters; letters set apart
+  in an SVG are not joined (`letters_apart`), where "office" came in as four
+  letters and too short, the editor's own export among them; a superscript picked
+  with its letters and sized stays the part of them it was (`styleRange`); and the
+  Font menu is the picked words', as Bold and Size are. Limits: a tab in a line
+  that reads leftward parts its words on the page and not in the typing box, whose
+  highlight may be the other word's; with several blocks picked, Bold, Size and
+  Centre reach the first; the Gradient tool passes over text.
+  Its files pass, PSD, pictures and batch: in a TIFF whose thumbnail is
+  written first, the picture's own directory says what kind it is
+  (`as_plain_grey`'s `nth`), where a palette, one-bit or grey-and-alpha picture
+  was refused and a grey one behind a one-bit thumbnail came in as noise; and a
+  JPEG inside a TIFF that says it is far larger than its part of the picture is
+  refused in words (`jpeg_says`). Limits: a clipped layer's effects in a PSD are
+  measured from the whole of it, so a glow along its base's edge is not there; a
+  faint layer over a page pushed past white by Exposure shows in a PSD and not on
+  the page; a file named CON or NUL is written as that, which Windows refuses.
+  Its interface pass, keyboard and preferences: Delete on a row walked to
+  leaves the keys on the row beside it, where they went to the picked one, out of
+  sight, and the next Delete took that (`keepPanelFocus`); the Export window opens
+  on Export for a format with no box to fill, where Enter kept a setup and wrote
+  nothing; Ctrl+S and the like in the boxes of Find and replace, Find a command
+  and the watermark are kept from the browser; Ctrl+= on a tone curve zooms;
+  Ctrl+A from a drop-down picks every layer; a gradient style's number has a plate
+  of its own to be read on; and an accent's dead key is no key to give a command.
+  Limits: no key moves a layer into a group or out of one; on some keyboards a
+  chord is kept by the key's place and not by what it prints; undo, a tool picked
+  by its letter and a nudge are not spoken.
   **A hundred-and-fifty-second audit (December 2026).** Its check of
   round 151: in an SVG, what a held layer's effects are weighed by is read from
   the mask itself (`clip_attrs`), so a live copy with its own version of the base,

@@ -360,9 +360,15 @@ fn write_node(
         //
         // Held and out of focus, the blur is a filter of its own inside
         // what holds it: the engine blurs the whole layer and then cuts it.
+        // And held to one that is let through more here and less there, a
+        // shadow inside it goes in with the blur, cast from the layer as it
+        // is: a filter has one number for how whole a layer is, and where
+        // less showed than that its middle was part hole, and shaded.
         let inner_blur = !confined.is_empty();
+        let inside = inner_blur
+            && held_by(doc, child).is_some_and(|b| chitrakar_render::cover_varies(doc, b));
         let blurred = if inner_blur {
-            effect_filter(doc, child, defs, Wearing::Blur)
+            effect_filter(doc, child, defs, Wearing::Inside(inside))
         } else {
             None
         };
@@ -374,7 +380,7 @@ fn write_node(
             child,
             defs,
             if inner_blur {
-                Wearing::Held(most)
+                Wearing::Held(most, inside)
             } else {
                 Wearing::All
             },
@@ -1806,10 +1812,11 @@ fn write_node(
 #[derive(Clone, Copy)]
 enum Wearing {
     All,
-    /// Its blur alone, inside what holds the layer.
-    Blur,
+    /// Its blur, inside what holds the layer; and with it, if so said, the
+    /// shadows inside it and the colours laid over it before them.
+    Inside(bool),
     /// The rest, round what holds it, which lets this much through at most.
-    Held(f32),
+    Held(f32, bool),
 }
 
 /// A layer's effects as an SVG filter, written into the defs; its id, or
@@ -1837,7 +1844,7 @@ fn effect_filter(
     let node = doc.node(id).ok()?;
     // What goes under the layer, as faint as what it is held to leaves it.
     let under_at = match wearing {
-        Wearing::Held(most) => most,
+        Wearing::Held(most, _) => most,
         _ => 1.0,
     };
     // What the engine draws effects for: a layer with a silhouette. An
@@ -1849,11 +1856,8 @@ fn effect_filter(
         return None;
     }
     // The most that what it is clipped to lets through of it.
-    let base = match standing_in(doc, id) {
-        Some(copy) => chitrakar_render::stand_in_base(doc, copy, id),
-        None => chitrakar_render::clip_base(doc, id),
-    };
-    let base = base.ok().flatten();
+    // (Inside what holds it, it is not held yet.)
+    let base = held_by(doc, id).filter(|_| !matches!(wearing, Wearing::Inside(_)));
     let held = base.map_or(1.0, |base| chitrakar_render::held_at_most(doc, base));
     // Of one that fades across it the least, for where an outline begins: a
     // filter has one number for the whole of a layer.
@@ -1960,8 +1964,18 @@ fn effect_filter(
             // Taken before everything else, wherever it is written
             // (`blurred_first` below).
             chitrakar_doc::Effect::Blur { .. } => continue,
-            // Not the blur's to say.
-            _ if matches!(wearing, Wearing::Blur) => continue,
+            // Not this one's to say.
+            chitrakar_doc::Effect::ColorOverlay { .. }
+            | chitrakar_doc::Effect::InnerShadow { .. } => {
+                if matches!(wearing, Wearing::Inside(false) | Wearing::Held(_, true)) {
+                    continue;
+                }
+            }
+            _ if matches!(wearing, Wearing::Inside(_)) => continue,
+            _ => {}
+        }
+        match effect {
+            chitrakar_doc::Effect::Blur { .. } => {}
             // Every pixel of the layer `w` of the way to the colour at its
             // own cover: the colour cut to the layer, weighed `w` against
             // the layer at `1 - w` — premultiplied and in linear light,
@@ -2185,7 +2199,7 @@ fn effect_filter(
     // alpha beside it, and everything above that read the layer reads
     // these instead.
     let soft = spread(chitrakar_doc::Effect::blur_of(&node.effects));
-    if soft > 0.0 && !matches!(wearing, Wearing::Held(_)) {
+    if soft > 0.0 && !matches!(wearing, Wearing::Held(..)) {
         let swap = |s: &str| {
             s.replace(r#""SourceGraphic""#, r#""fxsoft""#)
                 .replace(r#""SourceAlpha""#, r#""fxsofta""#)
@@ -2268,6 +2282,15 @@ fn standing_in(doc: &Document, id: NodeId) -> Option<NodeId> {
         .filter(|copy| {
             chitrakar_render::copy_children(doc, *copy).is_ok_and(|parts| parts.contains(&id))
         })
+}
+
+/// What a layer is clipped to, where it is being written.
+fn held_by(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let base = match standing_in(doc, id) {
+        Some(copy) => chitrakar_render::stand_in_base(doc, copy, id),
+        None => chitrakar_render::clip_base(doc, id),
+    };
+    base.ok().flatten()
 }
 
 /// The same for a clipped layer, whose mask is the picture the layer

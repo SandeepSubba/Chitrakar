@@ -2391,6 +2391,13 @@ body {
   text-overflow: ellipsis;
 }
 
+/* Its name over a gradient, which may be any colour under it. */
+.palette.styles .style-chip > .plate {
+  padding: 0 0.2rem;
+  border-radius: 0.2rem;
+  background: rgb(16 16 26 / 78%);
+}
+
 .palette.styles .style-chip.followed {
   outline: 2px solid var(--accent-line);
   outline-offset: 1px;

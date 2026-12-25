@@ -51,9 +51,10 @@ export function WatermarkRow({
         onChange={(e) => set({ text: e.target.value, on: mark.on || e.target.value.trim() !== "" })}
         // Typed letters stay in the box, but Escape and Enter go on to
         // the window: stopped here, the Export window neither closed nor
-        // exported from this one field.
+        // exported from this one field. And a chord, which the window
+        // keeps from the browser (Ctrl+S brought up its Save page).
         onKeyDown={(e) => {
-          if (e.key !== "Escape" && e.key !== "Enter") e.stopPropagation();
+          if (e.key !== "Escape" && e.key !== "Enter" && !e.ctrlKey && !e.metaKey) e.stopPropagation();
         }}
         aria-label="Watermark text"
       />

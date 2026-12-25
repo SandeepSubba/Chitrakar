@@ -1194,6 +1194,9 @@ export function ExportDialog({
           )}
           <button
             className="mask-button primary"
+            // Where the window opens for a format with no box to fill: on
+            // the first button, Enter kept a setup and wrote nothing.
+            data-first-stop
             disabled={!!refusal}
             onClick={() => run()}
             // Beside Share rather than pushed away from it: the two are

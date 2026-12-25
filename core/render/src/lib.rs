@@ -6503,7 +6503,7 @@ fn draw_effect(
             // outline has it: over the most of that, its middle was part
             // hole wherever less showed, and a glow inside a bar held to a
             // banner fading away covered the bar.)
-            let fading = held.filter(|c| c.base.is_some_and(|b| cover_fades(doc, b).is_some()));
+            let fading = held.filter(|c| c.base.is_some_and(|b| cover_varies(doc, b)));
             let most = fading
                 .and_then(|c| c.base)
                 .map_or(1.0, |b| held_at_most(doc, b))
@@ -7412,6 +7412,37 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
     }
     let (least, most) = span(doc, base, 0, &mut 1024)?;
     (least < most - 1e-4).then_some(least.max(LEAST))
+}
+
+/// Whether what `base` lets through of what is clipped to it goes from more
+/// to less over more than an edge's smoothing: it fades (`cover_fades`), its
+/// mask is feathered or it is out of focus, or something in it is.
+pub fn cover_varies(doc: &Document, base: NodeId) -> bool {
+    fn soft(doc: &Document, id: NodeId, depth: usize, left: &mut usize) -> bool {
+        if depth > chitrakar_doc::MAX_DEPTH || *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        let Ok(node) = doc.node(id) else {
+            return false;
+        };
+        if node.mask.as_ref().is_some_and(|m| m.feather > 0.0)
+            || Effect::blur_of(&node.effects) > 0.0
+        {
+            return true;
+        }
+        match &node.kind {
+            NodeKind::Group | NodeKind::Artboard { .. } => doc
+                .children_of(id)
+                .unwrap_or(&[])
+                .iter()
+                .any(|k| soft(doc, *k, depth + 1, left)),
+            NodeKind::Instance { of, .. } => soft(doc, *of, depth + 1, left),
+            _ => false,
+        }
+    }
+    !confines_nothing(doc, base)
+        && (cover_fades(doc, base).is_some() || soft(doc, base, 0, &mut 1024))
 }
 
 /// The most a layer of `opacity` held by `cover` is let show.
@@ -36974,7 +37005,7 @@ mod tests {
         }
         // Nor does a glow inside a bar held to a banner that fades away
         // cover its middle: whole there of what it is let show, it has none.
-        for glow in [false, true] {
+        for (glow, feather) in [(false, 0.0), (true, 0.0), (true, 12.0)] {
             let mut doc = Document::new(120, 40, ColorMode::Rgb);
             let root = doc.root();
             let mut banner = filled_rect("banner", 100.0, 40.0, rgb(0.1, 0.2, 0.9));
@@ -36988,6 +37019,20 @@ mod tests {
                 invert: false,
                 feather: 0.0,
             });
+            if feather > 0.0 {
+                banner.mask = Some(Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Rect {
+                            width: 100.0,
+                            height: 40.0,
+                            radius: 0.0,
+                        },
+                        transform: Transform::translation(10.0, 0.0),
+                    },
+                    invert: false,
+                    feather,
+                });
+            }
             let mut bar = filled_rect("bar", 90.0, 30.0, rgb(0.0, 0.0, 0.0));
             bar.transform = Transform::translation(15.0, 5.0);
             bar.clipped = true;
@@ -37012,7 +37057,10 @@ mod tests {
             let shown = render(&doc).unwrap();
             for x in [30, 60, 85] {
                 let p = shown.get(x, 20);
-                assert!(p.r < 0.02, "glow {glow} at {x}: {p:?} is not black");
+                assert!(
+                    p.r < 0.02,
+                    "glow {glow}, feather {feather} at {x}: {p:?} is not black"
+                );
             }
         }
         // And a layer held to the blurred one follows its soft edge.

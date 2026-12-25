@@ -238,6 +238,14 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
   check(rangeSays("x2", up, 0, 1, "baseline", 0) === 0, "and the rest as on the line");
   const down = styleRange("x2", up, 1, 2, { baseline: null, size: null }, block);
   check(down.length === 0, `taken off, nothing is left (${JSON.stringify(down)})`);
+  // Sized with its letters, it is as much of them as it was; alone, it is
+  // given what it is given.
+  const grown = styleRange("a x2 b", styleRange("a x2 b", [], 3, 4, { baseline: 0.33, size: 18 }, block), 2, 4, { size: 60 }, block);
+  check(
+    grown.length === 2 && grown[0].size === 60 && grown[1].size === 36 && grown[1].baseline === 0.33,
+    `a raised figure grows with its letters (${JSON.stringify(grown)})`,
+  );
+  check(styleRange("x2", up, 1, 2, { size: 60 }, block)[0].size === 60, "and alone takes its own size");
   const flat = styleRange("x2", [], 1, 2, { baseline: 0 }, block);
   check(flat.length === 0, "a shift of nothing is no run");
 }

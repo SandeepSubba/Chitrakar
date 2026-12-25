@@ -7178,7 +7178,8 @@ export function App() {
         }
         deselect();
       }
-      if (!typing && fired === "select-all") {
+      // (A drop-down has nothing of its own to select.)
+      if ((!typing || e.target instanceof HTMLSelectElement) && fired === "select-all") {
         e.preventDefault();
         // Two things are called selecting everything, and the tool in
         // hand says which is meant: with a marquee up it is the page
@@ -22045,7 +22046,9 @@ export function App() {
                       borderColor: st.look.stroke ? colorToHex(st.look.stroke.color) : undefined,
                       // Its name is written on its fill: in the panel's own
                       // colour it could not be read on half of them.
-                      color: paint ? onColour(colorToHex(paint)) : undefined,
+                      // (Over a gradient, on a plate of its own: whatever
+                      // the first stop is, the middle may be another.)
+                      color: stops && stops.length > 1 ? "#ffffff" : paint ? onColour(colorToHex(paint)) : undefined,
                     }}
                     title={macWords(`${st.name} — give this look to what is picked${
                       st.look.text
@@ -22067,6 +22070,7 @@ export function App() {
                     {/* A style taken off text says so the way text would:
                         its name in that weight and slant. */}
                     <span
+                      className={stops && stops.length > 1 ? "plate" : undefined}
                       style={
                         st.look.text
                           ? {
@@ -22984,8 +22988,12 @@ export function App() {
                         ? "center"
                         : spec.align === "Right"
                           ? "right"
-                          : spec.align === "Justify" && spec.width > 0
-                            ? "justify"
+                          : spec.align === "Justify"
+                            ? // (Of no width to fill, each line sits where it
+                              // reads from, as the page sets it.)
+                              spec.width > 0
+                              ? "justify"
+                              : "start"
                             : "left",
                     whiteSpace: spec.width > 0 ? "pre-wrap" : "pre",
                     // Such a word is whole here too: a textarea cuts one
@@ -25740,7 +25748,8 @@ function FindReplaceDialog({
         ref={focus ? undefined : replaceRef}
         onChange={(e) => set(e.target.value)}
         onKeyDown={(e) => {
-          e.stopPropagation();
+          // (A chord goes on, to be kept from the browser.)
+          if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
           if (e.key === "Enter") {
             // Kept from what the focus goes back to as the window closes,
             // which the key would otherwise press: the Edit menu's Undo,
@@ -28662,6 +28671,9 @@ function CurveEditor({
    * Delete takes it away. The curve was a picture to the keyboard, and
    * no point of it could be put or moved without a mouse. */
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // The page's chords are the page's: Ctrl+= to see it larger put a
+    // point on the curve.
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const pts = sorted(points);
     if (pts.length === 0) return;
     const at = Math.min(keyed, pts.length - 1);
@@ -30072,6 +30084,13 @@ function KindProps({
       const range = selection();
       return (range ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "fill", t.fill) : undefined) ?? t.fill;
     };
+    const pickedFont = (): string => {
+      const range = selection();
+      const said = range
+        ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "font", t.font ?? "")
+        : undefined;
+      return said || t.font || fonts[0];
+    };
     const isOn = (key: "bold" | "italic" | "underline" | "strike"): boolean => {
       const range = selection();
       const block = !!t[key];
@@ -30371,21 +30390,27 @@ function KindProps({
           })}
           <select
             id="text-font"
-            value={t.font || fonts[0]}
+            // The picked words' where some are, as Size and Bold have it:
+            // it was the one of them that took the whole block.
+            value={pickedFont()}
             onChange={(e) => {
               // The face it is shown in already (an unnamed block is in
               // the first): naming it changes nothing to see.
-              if ((t.font || fonts[0]) === e.target.value) return;
-              onEdit({ Text: { ...t, font: e.target.value } }, false);
+              if (pickedFont() === e.target.value) return;
+              onEdit(styled({ font: e.target.value }), false);
             }}
             aria-label="Font"
           >
             {/* A face the block names and this machine does not have is
                 listed as what it is: the box showed the face it falls back
                 to, and choosing that face changed nothing. */}
-            {t.font && !fonts.includes(t.font) && (
-              <option value={t.font}>{t.font} (missing)</option>
-            )}
+            {[...new Set([t.font, pickedFont()])]
+              .filter((n) => n && !fonts.includes(n))
+              .map((n) => (
+                <option key={n} value={n}>
+                  {n} (missing)
+                </option>
+              ))}
             {fonts.map((n) => (
               <option key={n} value={n}>
                 {n}

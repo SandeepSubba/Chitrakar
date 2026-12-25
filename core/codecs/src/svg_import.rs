@@ -406,6 +406,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    let parted;
+    let data = match letters_apart(data) {
+        Some(q) => {
+            parted = q;
+            &parted[..]
+        }
+        None => data,
+    };
     let placed;
     let data = match shapes_as_styled(data) {
         Some(q) => {
@@ -893,7 +901,7 @@ fn sized_in_print(data: &[u8]) -> bool {
 }
 
 /// An element of the file, asked whether a stylesheet's rule is about it.
-struct Styled<'a, 'b>(usvg::roxmltree::Node<'a, 'b>);
+pub(crate) struct Styled<'a, 'b>(pub(crate) usvg::roxmltree::Node<'a, 'b>);
 
 impl simplecss::Element for Styled<'_, '_> {
     fn parent_element(&self) -> Option<Self> {
@@ -2081,6 +2089,95 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
         kept = at.end;
     }
     out.push_str(&text[kept..]);
+    Some(out.into_bytes())
+}
+
+/// The file with the letters of a word set apart kept apart where a face
+/// would join them: `ffi` spaced out is three letters and two gaps, as a
+/// browser sets it, and the reader shaped it as one and gave it one gap. A
+/// joiner of no width that asks for none goes between, taking no space of
+/// its own. `None` where no words are set apart.
+fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    if !text.contains("letter-spacing") {
+        return None;
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    // Said in a sheet, it is taken to be of every word no nearer word is of:
+    // apart, letters no wider than joined are as good.
+    let sheet = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .flat_map(|n| n.children())
+        .any(|c| c.text().is_some_and(|t| t.contains("letter-spacing")));
+    let spacing = |n: usvg::roxmltree::Node| -> Option<bool> {
+        let styled = n.attribute("style").and_then(|css| {
+            css.split(';')
+                .filter_map(|d| d.split_once(':'))
+                .filter(|(k, _)| k.trim() == "letter-spacing")
+                .map(|(_, v)| v.trim())
+                .next_back()
+        });
+        let said = styled.or_else(|| n.attribute("letter-spacing").map(str::trim))?;
+        if said == "inherit" {
+            return None;
+        }
+        let number = said.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        Some(number.parse::<f32>().is_ok_and(|v| v != 0.0))
+    };
+    let mut at: Vec<usize> = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_text()) {
+        let up = || node.ancestors().filter(|a| a.is_element());
+        if !up().any(|a| a.tag_name().name() == "text") {
+            continue;
+        }
+        // (A place said letter by letter counts them, and a length to fill
+        // is shared among them.)
+        let counted = |v: &str| v.split([' ', ',']).filter(|p| !p.is_empty()).count() > 1;
+        if up().any(|a| {
+            a.has_attribute("textLength")
+                || ["x", "y", "dx", "dy", "rotate"]
+                    .iter()
+                    .any(|k| a.attribute(*k).is_some_and(counted))
+        }) || !up().find_map(spacing).unwrap_or(sheet)
+        {
+            continue;
+        }
+        let range = node.range();
+        let Some(raw) = text.get(range.clone()) else {
+            continue;
+        };
+        if raw.starts_with("<!") {
+            continue;
+        }
+        let mut entity = false;
+        let bytes = raw.as_bytes();
+        for (i, c) in bytes.iter().enumerate() {
+            match c {
+                b'&' => entity = true,
+                b';' => entity = false,
+                b'f' if !entity && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase) => {
+                    at.push(range.start + i + 1)
+                }
+                _ => {}
+            }
+        }
+    }
+    if at.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + at.len() * 48);
+    let mut from = 0;
+    for i in at {
+        out.push_str(&text[from..i]);
+        out.push_str("<tspan letter-spacing=\"0\" style=\"letter-spacing:0\">\u{200c}</tspan>");
+        from = i;
+    }
+    out.push_str(&text[from..]);
     Some(out.into_bytes())
 }
 
@@ -7188,6 +7285,33 @@ mod tests {
 
     use super::*;
 
+    /// Letters set apart are not joined: "ffi" is three of them, each its gap
+    /// from the next, as a browser sets it.
+    #[test]
+    fn letters_set_apart_are_not_joined() {
+        let right = |spacing: &str, word: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="90"><text x="20" y="60" font-size="40" {spacing}>{word}</text></svg>"#
+            );
+            let doc = brought_in(&svg, 600, 90);
+            let px = chitrakar_render::render(&doc).unwrap();
+            (0..600)
+                .rev()
+                .find(|&x| (0..90).any(|y| px.get(x, y).a > 0.5))
+                .unwrap() as f32
+        };
+        for (word, gaps) in [("office fit", 9.0), ("ocean set", 8.0)] {
+            let plain = right("", word);
+            for spacing in [r#"letter-spacing="10""#, r#"style="letter-spacing:10px""#] {
+                let apart = right(spacing, word);
+                assert!(
+                    (apart - plain - gaps * 10.0).abs() < 3.0,
+                    "{word}, {spacing}: {plain} to {apart}"
+                );
+            }
+        }
+    }
+
     /// A drawing whose CSS says more than the reader knows is drawn as a
     /// browser draws it, and what cannot be is said.
     #[test]
@@ -7258,6 +7382,12 @@ mod tests {
             let (got, _) = fills(&inside);
             assert_eq!(got, [want], "{inside}");
         }
+        // A variable an element says itself, asked for by a sheet.
+        let own = r##"<style>.bar{fill:var(--c, blue)}</style><rect class="bar" width="40" height="40" style="--c:#0a0"/><g style="--c:red"><rect class="bar" width="40" height="40"/></g><rect class="bar" width="40" height="40"/>"##;
+        assert_eq!(fills(own).0, [[0, 170, 0], [255, 0, 0], [0, 0, 255]]);
+        // Or said by its class, over what the page says.
+        let class = r##"<style>:root{--c:red} .go{--c:#0a0} .bar{fill:var(--c)}</style><rect class="bar go" width="40" height="40"/><g class="go"><rect class="bar" width="40" height="40"/></g><rect class="bar" width="40" height="40"/>"##;
+        assert_eq!(fills(class).0, [[0, 170, 0], [0, 170, 0], [255, 0, 0]]);
         let (_, notes) = fills(&format!(
             r#"<rect {shape} fill="color-mix(in srgb, red, blue)"/>"#
         ));
