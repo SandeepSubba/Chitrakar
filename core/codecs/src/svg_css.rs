@@ -9,7 +9,6 @@
 //! `light-dark()` and none of the newer colours. draw.io's diagrams, Figma's
 //! wide-gamut exports and shadows written by hand came in black.
 
-use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 /// The properties that hold one colour, or a paint.
@@ -40,16 +39,10 @@ const VARIABLES_MOST: usize = 512;
 /// How many brackets in brackets a value is read through.
 const BRACKETS_MOST: usize = 32;
 
-/// The most a sheet's rules are asked of the elements, one by one, for
-/// variables the elements say themselves.
-const ASKED_MOST: usize = 4_000_000;
-
 /// What becomes of one declaration.
 enum Said {
     Kept,
     Put(String),
-    /// Another declaration in its place.
-    Instead(String),
     /// Not a value of that property: the one before it holds.
     Dropped,
 }
@@ -86,30 +79,23 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
             (n, css)
         })
         .collect();
-    // What the sheets call things.
-    let (named, some) = if asks(text) {
-        said_of_the_page(&sheets)
-    } else {
-        Default::default()
-    };
-    let own = asking_of_elements(&doc, &sheets, &some);
-    let mut rules = simplecss::StyleSheet::new();
-    for css in &own.css {
-        rules.parse_more(css);
-    }
-    rules
-        .rules
-        .retain(|r| r.declarations.iter().any(|d| own.names.contains(d.name)));
-    if rules.rules.len().saturating_mul(doc.descendants().count()) > ASKED_MOST {
-        rules.rules.clear();
-    }
-    // (One said only of some elements is nothing on the others.)
+    // What the variables stand for, where any is asked for: one for the whole
+    // page, or another on each element.
+    let cascade = asks(text).then(|| {
+        let css: Vec<&str> = sheets.iter().map(|(_, css)| css.as_str()).collect();
+        crate::svg_vars::Cascade::new(&doc, &css)
+    });
+    let one_for_all = cascade.as_ref().is_none_or(|c| c.of_the_page());
     let of_the_page = |v: &str| {
-        let only_some = some.contains(v) && !rules.rules.is_empty();
-        named.get(v).filter(|_| !only_some).cloned()
+        let said = cascade.as_ref()?.variable(doc.root_element(), v)?;
+        Some(said.to_string())
     };
     for (n, css) in &sheets {
         let put = rewritten(css, false, &mut |name, value| {
+            // (Said on each of the elements below, a sheet being one for all.)
+            if !one_for_all && !name.starts_with("--") && asks(value) {
+                return Said::Dropped;
+            }
             declared(name, value, &of_the_page, &mut unread)
         });
         let whole = n.children().all(|c| c.is_text());
@@ -123,34 +109,11 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         edits.push((first.range().start..last.range().end, escaped(css)));
     }
     for n in doc.descendants().filter(|n| n.is_element()) {
-        // What a name stands for on this element: said on it, or on the
-        // nearest thing round it, or in a sheet.
-        let variable = |v: &str| {
-            for up in n.ancestors().filter(|n| n.is_element()) {
-                let mut found = None;
-                if let Some(style) = up.attribute("style").filter(|s| s.contains(v)) {
-                    rewritten(style, true, &mut |name, value| {
-                        if name == v {
-                            found = Some(value.to_string());
-                        }
-                        Said::Kept
-                    });
-                }
-                if found.is_none() {
-                    found = own.said_by(&rules, up, v);
-                }
-                // (Said to be what is round it, it is asked there.)
-                match found.as_deref().map(str::trim) {
-                    None | Some("inherit" | "unset") => {}
-                    Some("initial") => return None,
-                    Some(_) => return found,
-                }
-            }
-            of_the_page(v)
+        let variable = |v: &str| Some(cascade.as_ref()?.variable(n, v)?.to_string());
+        let given = match &cascade {
+            Some(c) if !one_for_all => given(c, n, &variable, &mut unread),
+            _ => String::new(),
         };
-        // What a sheet gives it by a name it says itself, said on it: a sheet
-        // is one for all.
-        let given = own.given(&rules, n, &variable, &mut unread);
         if !given.is_empty() && n.attribute("style").is_none() {
             let start = n.range().start + 1;
             let end = text[start..].find(|c: char| c.is_whitespace() || c == '>' || c == '/');
@@ -178,7 +141,7 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
                 match declared(name, a.value().trim(), &variable, &mut unread) {
                     Said::Kept => {}
                     Said::Put(v) => edits.push((a.range(), format!("{name}=\"{}\"", escaped(&v)))),
-                    Said::Dropped | Said::Instead(_) => edits.push((a.range(), String::new())),
+                    Said::Dropped => edits.push((a.range(), String::new())),
                 }
             }
         }
@@ -201,202 +164,56 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     (Some(out.into_bytes()), unread)
 }
 
-/// The sheets with every declaration that asks for a variable the elements
-/// say themselves (`style="--c:#0a0"`), or that the sheets say in more than
-/// one way, marked: it stands for something else on each of them, and a
-/// sheet is one for all.
-#[derive(Default)]
-struct Asking {
-    css: Vec<String>,
-    /// What each marked declaration says.
-    values: Vec<String>,
-    /// The properties marked anywhere.
-    names: HashSet<String>,
-}
-
-/// What a marked declaration says in place of its value, with its number.
-const ASKING: &str = "chitrakar-asks-";
-/// And what goes before a variable's name where the sheets say one.
-const NAMING: &str = "chitrakar-says";
-
-fn asking_of_elements(
-    doc: &usvg::roxmltree::Document,
-    sheets: &[(usvg::roxmltree::Node, String)],
-    some: &HashSet<String>,
-) -> Asking {
-    let mut asking = Asking::default();
-    let mut said: HashSet<String> = HashSet::new();
-    if !sheets.iter().any(|(_, css)| asks(css)) {
-        return asking;
-    }
-    said.extend(some.iter().cloned());
-    let mut once: HashSet<String> = HashSet::new();
-    for (_, css) in sheets {
-        rewritten(css, false, &mut |name, _| {
-            if name.starts_with("--") && !once.insert(name.to_string()) {
-                said.insert(name.to_string());
-            }
-            Said::Kept
-        });
-    }
-    for style in doc.descendants().filter_map(|n| n.attribute("style")) {
-        if style.contains("--") {
-            rewritten(style, true, &mut |name, _| {
-                if name.starts_with("--") {
-                    said.insert(name.to_string());
-                }
-                Said::Kept
-            });
-        }
-    }
-    if said.is_empty() {
-        return asking;
-    }
-    for (_, css) in sheets {
-        let (values, names) = (&mut asking.values, &mut asking.names);
-        let put = rewritten(css, false, &mut |name, value| {
-            let asked = asks(value) && said.iter().any(|s| value.contains(s.as_str()));
-            if asked || said.contains(name) {
-                values.push(value.to_string());
-                // (The reader of sheets takes no name that begins `--`.)
-                let name = match name.starts_with("--") {
-                    true => format!("{NAMING}{name}"),
-                    false => name.to_string(),
-                };
-                let said = format!("{name}:{ASKING}{}", values.len() - 1);
-                names.insert(name);
-                Said::Instead(said)
-            } else {
-                Said::Kept
-            }
-        });
-        asking.css.push(put.unwrap_or_else(|| css.clone()));
-    }
-    asking
-}
-
-/// What the sheets say each variable is of the whole page — the last said,
-/// but for what a block of its own says (`@media`: a dark scheme's) — or,
-/// said of no more than some elements, of the first of those; and which are
-/// said so (`.card{--c:red}`).
-fn said_of_the_page(
-    sheets: &[(usvg::roxmltree::Node, String)],
-) -> (HashMap<String, String>, HashSet<String>) {
-    let mut all: HashMap<String, String> = HashMap::new();
-    let mut some: HashMap<String, String> = HashMap::new();
-    for (_, css) in sheets {
-        let css = without_comments(css);
-        // Within an `@` block, until it closes: two in a row with nothing
-        // between them.
-        let mut within = false;
-        for rule in css.split('}') {
-            if rule.trim().is_empty() {
-                within = false;
+/// What the sheets come to on `n` for each property some rule gives by a
+/// variable: to be said before its own style.
+fn given<'a, 'i>(
+    cascade: &crate::svg_vars::Cascade<'a, 'i>,
+    n: usvg::roxmltree::Node<'a, 'i>,
+    variable: &dyn Fn(&str) -> Option<String>,
+    unread: &mut bool,
+) -> String {
+    let mut names: Vec<&String> = cascade.asked.iter().collect();
+    names.sort_unstable();
+    let mut out = String::new();
+    for name in names {
+        let Some((important, value)) = cascade.given(n, name) else {
+            continue;
+        };
+        let mut new = false;
+        let said = match declared(name, &value, variable, &mut new) {
+            Said::Put(v) => v,
+            Said::Kept => value.to_string(),
+            // (Of a kind not read, what a lesser rule says is nearer.)
+            Said::Dropped if new || !asks(&value) => {
+                *unread |= new;
                 continue;
             }
-            let Some((heads, body)) = rule.rsplit_once('{') else {
-                continue;
-            };
-            within |= heads.contains('@') && heads.contains('{');
-            let head = heads.rsplit(['{', ';']).next().unwrap_or("");
-            let page = head
-                .split(',')
-                .any(|s| matches!(s.trim(), ":root" | "svg" | "*" | "html" | "svg:root"));
-            for (name, value) in body.split(';').filter_map(|d| d.split_once(':')) {
-                let name = name.trim();
-                if !name.starts_with("--") {
-                    continue;
-                }
-                let value = value.trim().trim_end_matches("!important").trim_end();
-                let (name, value) = (name.to_string(), value.to_string());
-                match (page, within) {
-                    (true, false) => {
-                        all.insert(name, value);
-                    }
-                    (true, true) => {
-                        all.entry(name).or_insert(value);
-                    }
-                    (false, _) => {
-                        some.entry(name).or_insert(value);
-                    }
-                }
+            // Found to be nothing once its variables are in it, it is as
+            // though it had not been said — nor anything lesser.
+            Said::Dropped => match name.as_str() {
+                "fill" | "stroke" | "color" | "fill-opacity" | "stroke-opacity"
+                | "stroke-width" => "inherit",
+                "opacity" | "stop-opacity" | "flood-opacity" => "1",
+                "stop-color" | "flood-color" => "#000000",
+                _ => continue,
             }
+            .to_string(),
+        };
+        // (What is only what is round it is not said where nothing else is:
+        // the reader takes the first place it is written for what is round
+        // a part of a symbol, and not the place it is put.)
+        if said == "inherit" && !cascade.says_twice(n, name) && n.attribute(name.as_str()).is_none()
+        {
+            continue;
         }
+        let tail = if important { " !important" } else { "" };
+        out.push_str(&format!("{name}:{said}{tail};"));
     }
-    some.retain(|name, _| !all.contains_key(name));
-    let only = some.keys().cloned().collect();
-    all.extend(some);
-    (all, only)
-}
-
-impl Asking {
-    /// What a marked declaration says.
-    fn meant(&self, value: &str) -> Option<&String> {
-        let i = value.strip_prefix(ASKING)?;
-        self.values.get(i.parse::<usize>().ok()?)
-    }
-
-    /// What the sheets say a variable is on `n` itself.
-    fn said_by(
-        &self,
-        rules: &simplecss::StyleSheet,
-        n: usvg::roxmltree::Node,
-        variable: &str,
-    ) -> Option<String> {
-        let variable = format!("{NAMING}{variable}");
-        if !self.names.contains(&variable) {
-            return None;
-        }
-        rules
-            .rules
-            .iter()
-            .rev()
-            .filter(|r| r.declarations.iter().any(|d| d.name == variable))
-            .find(|r| r.selector.matches(&crate::svg_import::Styled(n)))
-            .and_then(|r| r.declarations.iter().rfind(|d| d.name == variable))
-            .and_then(|d| self.meant(d.value).cloned())
-    }
-
-    /// What the sheets' marked declarations come to on `n`, where one of them
-    /// is what the sheets give it: to be said before its own style.
-    fn given(
-        &self,
-        rules: &simplecss::StyleSheet,
-        n: usvg::roxmltree::Node,
-        variable: &dyn Fn(&str) -> Option<String>,
-        unread: &mut bool,
-    ) -> String {
-        let mut last: std::collections::BTreeMap<&str, (bool, &str)> = Default::default();
-        for rule in &rules.rules {
-            if !rule.selector.matches(&crate::svg_import::Styled(n)) {
-                continue;
-            }
-            for d in rule.declarations.iter() {
-                let kept = last.get(d.name).is_some_and(|(important, _)| *important);
-                if self.names.contains(d.name) && (d.important || !kept) {
-                    last.insert(d.name, (d.important, d.value));
-                }
-            }
-        }
-        let mut out = String::new();
-        for (name, (important, value)) in last {
-            let Some(value) = self.meant(value).filter(|_| !name.starts_with(NAMING)) else {
-                continue;
-            };
-            let said = match declared(name, value, variable, unread) {
-                Said::Put(v) => v,
-                Said::Kept => value.clone(),
-                Said::Dropped | Said::Instead(_) => continue,
-            };
-            let tail = if important { " !important" } else { "" };
-            out.push_str(&format!("{name}:{said}{tail};"));
-        }
-        out
-    }
+    out
 }
 
 /// Whether a value asks for a variable.
-fn asks(value: &str) -> bool {
+pub(crate) fn asks(value: &str) -> bool {
     value.to_ascii_lowercase().contains("var(")
 }
 
@@ -513,7 +330,6 @@ fn declaration(segment: &str, said: &mut dyn FnMut(&str, &str) -> Said) -> Optio
     match said(&name, value) {
         Said::Kept => None,
         Said::Put(v) => Some(format!("{name}:{v}{tail}")),
-        Said::Instead(d) => Some(format!("{d}{tail}")),
         Said::Dropped => Some(String::new()),
     }
 }
@@ -546,7 +362,7 @@ fn declared(
     let given;
     let mut now = value;
     if asks(value) {
-        match with_variables(value, variable, 0, &std::cell::Cell::new(VARIABLES_MOST)) {
+        match with_variables(value, variable) {
             Some(v) => {
                 given = v;
                 now = given.trim();
@@ -625,7 +441,14 @@ fn anywhere(value: &str) -> bool {
 
 /// A value with its variables in place of their names; `None` where one is
 /// not to be had and says nothing to take instead.
-fn with_variables(
+pub(crate) fn with_variables(
+    value: &str,
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    put_in(value, variable, 0, &std::cell::Cell::new(VARIABLES_MOST))
+}
+
+fn put_in(
     value: &str,
     variable: &dyn Fn(&str) -> Option<String>,
     depth: usize,
@@ -644,9 +467,8 @@ fn with_variables(
         let mut parts = split_top(&inside[..end], ',').into_iter();
         let name = parts.next()?.trim();
         let instead = inside[..end].split_once(',').map(|(_, v)| v.trim());
-        let said = variable(name)
-            .and_then(|v| with_variables(&v, variable, depth + 1, left))
-            .or_else(|| with_variables(instead?, variable, depth + 1, left))?;
+        // (What a name stands for has no names left in it.)
+        let said = variable(name).or_else(|| put_in(instead?, variable, depth + 1, left))?;
         out.push_str(said.trim());
         if out.len() > VALUE_MOST {
             return None;

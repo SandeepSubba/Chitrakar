@@ -105,7 +105,7 @@ export function styleRange(
   const sized = (a: number, b: number): Styling => {
     if (typeof change.size !== "number" || !raised(a, b)) return change;
     const at = picked.findIndex(([from]) => from === a);
-    const on = [...picked.slice(0, at).reverse(), ...picked.slice(at)].find(([x, y]) => !raised(x, y));
+    const on = at < 0 ? undefined : lettersOf(text, picked, at, raised);
     const [was, letters] = [sizeOf(a, b), on ? sizeOf(...on) : null];
     if (!was || !letters) return change;
     return { ...change, size: Math.round((was / letters) * change.size * 100) / 100 };
@@ -123,16 +123,42 @@ export function styleRange(
   return out;
 }
 
-/** The size of the letters a raised or lowered run stands among — the
- * nearest before it, or after — and whether it is one of their own rather
- * than the block's. */
+/** Which of `pieces` (byte ranges, the text's own order) a raised or
+ * lowered one belongs to: the letters it touches, those before it first,
+ * and otherwise the nearest of its line. A "1" that starts a line went by
+ * the heading over it, and the "$" of "Only $19" by "Only". */
+function lettersOf(
+  text: string,
+  pieces: [number, number][],
+  at: number,
+  raised: (a: number, b: number) => boolean,
+): [number, number] | undefined {
+  const bytes = new TextEncoder().encode(text);
+  let [first, last] = [at, at];
+  while (first > 0 && raised(...pieces[first - 1])) first--;
+  while (last + 1 < pieces.length && raised(...pieces[last + 1])) last++;
+  const [before, after] = [pieces[first - 1], pieces[last + 1]];
+  if (!before || !after) return before ?? after;
+  const [start, end] = [pieces[first][0], pieces[last][1]];
+  const space = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
+  if (!space(bytes[start - 1])) return before;
+  if (!space(bytes[end])) return after;
+  // Set apart on both sides: those of its own line.
+  const line = (c: number) => c === 0x0a || c === 0x0d;
+  let k = start - 1;
+  while (k >= 0 && space(bytes[k]) && !line(bytes[k])) k--;
+  return k < 0 || line(bytes[k]) ? after : before;
+}
+
+/** The size of the letters a raised or lowered run stands among, and
+ * whether it is one of their own rather than the block's. */
 function lettersBy(t: TextSpec, r: StyleRun): { size: number; own: boolean } {
   const runs = t.runs ?? [];
   const cuts = marks(runs, new TextEncoder().encode(t.text).length, []);
-  const pieces = cuts.slice(0, -1).map((a, i) => ({ a, run: governing(runs, a, cuts[i + 1]) }));
-  const at = pieces.findIndex((p) => p.a >= r.start);
-  const on = [...pieces.slice(0, at).reverse(), ...pieces.slice(at)].find((p) => !p.run?.baseline);
-  const size = on?.run?.size;
+  const pieces = cuts.slice(0, -1).map((a, i): [number, number] => [a, cuts[i + 1]]);
+  const at = pieces.findIndex(([a]) => a >= r.start);
+  const on = at < 0 ? undefined : lettersOf(t.text, pieces, at, (a, b) => !!governing(runs, a, b)?.baseline);
+  const size = on && governing(runs, ...on)?.size;
   return typeof size === "number" ? { size, own: true } : { size: t.size, own: false };
 }
 

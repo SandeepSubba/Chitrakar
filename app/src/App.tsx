@@ -6246,14 +6246,26 @@ export function App() {
   const canvasDown = useRef(new Set<number>());
   /** The field with something typed in it that has not been taken yet. */
   const typedIn = useRef<Element | null>(null);
+  /** When a key was last pressed that says something: a letter, an arrow. */
+  const lastKey = useRef(0);
+  /** When a window was last on its way up, which is not on the page yet. */
+  const windowComing = useRef(0);
   /** Until nothing is pressed and no words are being typed on the canvas:
    * a file that has been read goes in then. Put in the middle of a stroke
    * it ended the stroke, and the step that ended it was folded into the
    * file's; in the middle of a sentence, the rest of it went to the tools. */
-  const handsFree = useCallback(async (what = "", opens = false) => {
+  const handsFree = useCallback(async (what = "", opens = false, forWindow = false) => {
     // A document takes the page's place, words in the making and all: they
     // were asked about as it was asked for, and only a press is waited on.
-    const busy = () => pointersDown.current.size > 0 || (!opens && !!document.querySelector("textarea.inline-text"));
+    // A window takes the keys, so words in any other field are waited for
+    // as well, and an arrow held down: a word typed in the panel chose the
+    // light, and a layer nudged along set it to Flash.
+    const typing = () =>
+      (typedIn.current?.isConnected && typedIn.current === document.activeElement) || Date.now() - lastKey.current < 600;
+    const busy = () =>
+      pointersDown.current.size > 0 ||
+      (!opens && !!document.querySelector("textarea.inline-text")) ||
+      (forWindow && typing());
     if (!busy()) return;
     // What is said meanwhile is said, and not gathered with what goes wrong
     // as a drop's pictures are placed (`gatherAlerts`): a document that
@@ -6277,6 +6289,20 @@ export function App() {
       if (gathering && alertsGathered.length > 0) window.alert = gatherer;
     }
   }, []);
+  /** Until a window may come up: behind any already up, and any on its way
+   * (two let go of by the one hand came up together, and Escape took the
+   * one underneath), and with the hands free. `up` is what a window is. */
+  const roomForWindow = useCallback(
+    async (what: string, up: () => boolean) => {
+      const taken = () => up() || Date.now() - windowComing.current < 400;
+      do {
+        while (taken()) await new Promise((r) => setTimeout(r, 100));
+        await handsFree(what, false, true);
+      } while (taken());
+      windowComing.current = Date.now();
+    },
+    [handsFree],
+  );
   useEffect(() => {
     // (Typed in: a slider let go of keeps the focus, and nothing is typed.)
     const field = (e: Event) =>
@@ -6288,6 +6314,8 @@ export function App() {
       if (field(e)) typedIn.current = e.target as Element;
     };
     const taken = (e: Event) => {
+      if (e instanceof KeyboardEvent && !/^(Shift|Control|Alt|Meta|Enter|Escape)$/.test(e.key) && !e.ctrlKey && !e.metaKey)
+        lastKey.current = Date.now();
       if (e instanceof KeyboardEvent && e.key !== "Enter" && e.key !== "Escape") return;
       if (e.target === typedIn.current) typedIn.current = null;
     };
@@ -10441,7 +10469,8 @@ export function App() {
     // page: the distances were the page's edges to the other layer.
     const a = union(
       boxedOnly(selectionSet)
-        .map((id) => boxOf(session.bounds_of(id)))
+        // (By what shows of each, as the other layer is.)
+        .map((id) => boxOf(session.seen_bounds_of(id)) ?? boxOf(session.bounds_of(id)))
         .filter((b): b is Box => b !== null),
     );
     if (!a) return clear();
@@ -16968,6 +16997,8 @@ export function App() {
   /** One save at a time: a second press of Ctrl+S while the panel of the
    * first is still up would otherwise put up a second panel. */
   const saving = useRef(false);
+  /** The documents that have been written to a file, whose name is theirs. */
+  const savedOnce = useRef(new WeakSet<WasmSession>());
   /** Save the document, to `path` or, with none, to wherever the save
    * panel says. Only the desktop shell has paths. */
   const saveToPath = async (path: string | null) => {
@@ -16995,6 +17026,7 @@ export function App() {
       // has been typed in the bar since.
       if (!path && saysItsName(target)) setDocName(baseName(target).replace(/\.chitra$/i, ""));
       setSavedAt(at);
+      savedOnce.current.add(session);
     } catch (err) {
       alert(`Save failed: ${said(err)}`);
     } finally {
@@ -17015,6 +17047,7 @@ export function App() {
       "application/zip",
       () => session.save(),
     );
+    if (written) savedOnce.current.add(session);
     if (written && session === liveSession.current) setSavedAt(at);
   };
   /** Save somewhere else, and carry on there. Only where there is a
@@ -17541,7 +17574,7 @@ export function App() {
             // And not under a hand, whose stroke or words it took away.
             let readIt = false;
             const shown = window.setTimeout(
-              () => void handsFree().then(() => !readIt && setPdfDrawing({ name, stop: reading.stop, reading: true })),
+              () => void handsFree("", false, true).then(() => !readIt && setPdfDrawing({ name, stop: reading.stop, reading: true })),
               300,
             );
             let sizes: [number, number][];
@@ -17557,10 +17590,7 @@ export function App() {
             // Preferences, the first Escape cancelled it unseen.
             // (Not its own Reading window, put away a render from now.)
             const other = () => document.querySelector(".modal-scrim:not(:has(.pdf-drawing)), .sheet-scrim");
-            do {
-              while (other()) await new Promise((r) => setTimeout(r, 200));
-              await handsFree(name);
-            } while (other());
+            await roomForWindow(name, () => !!other());
             if (gone()) return;
             // The files after it wait for its answer: two PDFs dropped
             // together each ask in turn, where the second's question
@@ -17582,6 +17612,7 @@ export function App() {
               } catch {
                 pristine = false;
               }
+              windowComing.current = Date.now();
               setPdfAsk({ name, bytes: raw, sizes, opening: !!undoOpen, fills: pristine });
             });
           } catch (err) {
@@ -17725,8 +17756,9 @@ export function App() {
             // document it was opened over had been asked about.
             if (drawnOn()) {
               // (It is no longer the file's, by whose name it was put up.)
+              // (Saved since, it is a file of that name's own.)
               const named = file.name.replace(/\.[a-z0-9]+$/i, "");
-              setDocName((d) => (d === named ? "untitled" : d));
+              if (!liveSession.current || !savedOnce.current.has(liveSession.current)) setDocName((d) => (d === named ? "untitled" : d));
               nothingComesBack();
               return;
             }
@@ -17873,12 +17905,8 @@ export function App() {
       // And not under a hand: in the middle of a stroke it took the stroke
       // away, and in the middle of a sentence the rest of the words chose
       // the light ("temple" was Tungsten).
-      do {
-        while (document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current) {
-          await new Promise((r) => setTimeout(r, 200));
-        }
-        await handsFree(next.name);
-      } while (document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current);
+      await giveLensProfiles(session);
+      await roomForWindow(next.name, () => !!document.querySelector(".modal-scrim, .sheet-scrim") || againBusy.current);
       if (liveSession.current !== session) {
         // This one, and any others asked into the same document; those
         // asked into the new one go on, there.
@@ -17900,13 +17928,12 @@ export function App() {
         void openNextRawRef.current();
         return;
       }
-      await giveLensProfiles(session);
-      await handsFree(next.name);
       const info = JSON.parse(session.raw_open(packed, next.bytes, next.name)) as RawInfo;
       rawPacked.current = packed;
       rawUndoOpen.current = next.undoOpen ?? null;
       // The pool's workers start while the sliders are moved.
       void startDeveloper();
+      windowComing.current = Date.now();
       setDeveloping({ name: next.name, info, initial: RAW_DEFAULTS, layer: null });
     } catch (err) {
       // The reader is fetched the first time a raw file is opened; with
@@ -18163,12 +18190,8 @@ export function App() {
       // turned the white balance unseen.
       setImporting(null);
       // (Nor under a hand, as there.)
-      do {
-        while (document.querySelector(".modal-scrim, .sheet-scrim")) {
-          await new Promise((r) => setTimeout(r, 200));
-        }
-        await handsFree(layer.name);
-      } while (document.querySelector(".modal-scrim, .sheet-scrim"));
+      await giveLensProfiles(session);
+      await roomForWindow(layer.name, () => !!document.querySelector(".modal-scrim, .sheet-scrim"));
       // Another document came while the file was read: the window would
       // open on a layer that is not in it.
       if (liveSession.current !== session) {
@@ -18182,8 +18205,6 @@ export function App() {
         alert(`${layer.name} was not developed again: it was taken away while its raw file was read.`);
         return;
       }
-      await giveLensProfiles(session);
-      await handsFree(layer.name);
       session.raw_open(packed, file, layer.name);
       rawPacked.current = packed;
       void startDeveloper();
@@ -22956,7 +22977,12 @@ export function App() {
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
-                !(spec.runs ?? []).some((r) => r.size != null || r.baseline != null || r.font != null);
+                !(spec.runs ?? []).some(
+                  (r) =>
+                    r.size != null ||
+                    r.baseline != null ||
+                    (r.font != null && (r.font || "DejaVu Sans") !== (spec.font || "DejaVu Sans")),
+                );
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
@@ -30126,8 +30152,16 @@ function KindProps({
     // (None of them where they are in more than one.)
     const pickedFont = (): string => {
       const range = selection();
+      // (The first of them said by its name and not said are one.)
       const said = range
-        ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "font", t.font ?? "")
+        ? rangeSays(
+            t.text,
+            (t.runs ?? []).map((r) => (r.font === "" ? { ...r, font: fonts[0] } : r)),
+            range[0],
+            range[1],
+            "font",
+            t.font || fonts[0],
+          )
         : (t.font ?? "");
       return said === undefined ? "" : said || t.font || fonts[0];
     };

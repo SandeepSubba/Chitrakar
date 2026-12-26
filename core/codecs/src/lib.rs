@@ -23,6 +23,7 @@ mod subset;
 pub mod svg;
 mod svg_css;
 pub mod svg_import;
+mod svg_vars;
 pub mod tiff_export;
 pub mod tiff_import;
 

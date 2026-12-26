@@ -341,10 +341,10 @@ fn write_node(
         // out: SVG has no clipping to another layer's alpha, so what that
         // layer lets through travels as a mask of its own, on a wrapper
         // outside the layer's own.
-        let (confined, most, varies) = if held {
+        let (confined, most) = if held {
             clip_attrs(doc, child, 1.0, defs)
         } else {
-            (String::new(), 1.0, false)
+            (String::new(), 1.0)
         };
         // A layer's effects travel as a filter on a wrapper outside all
         // of its own: outside its transform, since an offset is written in
@@ -361,23 +361,31 @@ fn write_node(
         // Held and out of focus, the blur is a filter of its own inside
         // what holds it: the engine blurs the whole layer and then cuts it.
         // And held to one that is let through more here and less there, a
-        // shadow inside it goes in with the blur, cast from the layer as it
-        // is: a filter has one number for how whole a layer is, and where
-        // less showed than that its middle was part hole, and shaded.
+        // shadow inside it goes in between, cast from the layer as whole as
+        // it is wherever any of it shows (`edged`), which is how the engine
+        // measures it: a filter has one number for how whole a layer is, and
+        // where less showed than that its middle was part hole, and shaded.
         let inner_blur = !confined.is_empty();
-        // (Over a good part of it: along an edge a little soft the shadow
-        // is the edge's, which only what shows of the layer casts.)
         let inside = inner_blur
-            && varies
             && held_by(doc, child).is_some_and(|b| chitrakar_render::cover_varies(doc, b))
             && node
                 .effects
                 .iter()
                 .any(|e| matches!(e, chitrakar_doc::Effect::InnerShadow { .. }));
         let blurred = if inner_blur {
-            effect_filter(doc, child, defs, Wearing::Inside(inside))
+            effect_filter(doc, child, defs, Wearing::Blur)
         } else {
             None
+        };
+        let shaded = if inside {
+            effect_filter(doc, child, defs, Wearing::Inside)
+        } else {
+            None
+        };
+        let edged = if shaded.is_some() {
+            edge_attrs(doc, child, defs)
+        } else {
+            String::new()
         };
         // And what holds it is made as whole as it is anywhere (`most`): the
         // wrapper round the effects takes the layer a second time, and one
@@ -490,6 +498,11 @@ fn write_node(
         if !confined.is_empty() {
             let blend = std::mem::take(&mut blend);
             let _ = writeln!(out, "{pad}<g{confined}{blend}>");
+        }
+        if let Some(filter) = &shaded {
+            let blend = std::mem::take(&mut blend);
+            let _ = writeln!(out, r#"{pad}<g filter="url(#{filter})"{blend}>"#);
+            let _ = writeln!(out, "{pad}<g{edged}>");
         }
         if let Some(filter) = &blurred {
             let blend = std::mem::take(&mut blend);
@@ -1799,6 +1812,10 @@ fn write_node(
         if blurred.is_some() {
             let _ = writeln!(out, "{pad}</g>");
         }
+        if shaded.is_some() {
+            let _ = writeln!(out, "{pad}</g>");
+            let _ = writeln!(out, "{pad}</g>");
+        }
         if !confined.is_empty() {
             let _ = writeln!(out, "{pad}</g>");
         }
@@ -1819,10 +1836,13 @@ fn write_node(
 #[derive(Clone, Copy)]
 enum Wearing {
     All,
-    /// Its blur, inside what holds the layer; and with it, if so said, the
-    /// shadows inside it and the colours laid over it before them.
-    Inside(bool),
-    /// The rest, round what holds it, which lets this much through at most.
+    /// Its blur, inside what holds the layer.
+    Blur,
+    /// The shadows inside it and the colours laid over it before them,
+    /// between the two.
+    Inside,
+    /// The rest, round what holds it, which lets this much through at most —
+    /// and whether the shadows inside it are among them, or said already.
     Held(f32, bool),
 }
 
@@ -1864,7 +1884,7 @@ fn effect_filter(
     }
     // The most that what it is clipped to lets through of it.
     // (Inside what holds it, it is not held yet.)
-    let base = held_by(doc, id).filter(|_| !matches!(wearing, Wearing::Inside(_)));
+    let base = held_by(doc, id).filter(|_| !matches!(wearing, Wearing::Blur | Wearing::Inside));
     let held = base.map_or(1.0, |base| chitrakar_render::held_at_most(doc, base));
     // Of one that fades across it the least, for where an outline begins: a
     // filter has one number for the whole of a layer.
@@ -1974,11 +1994,11 @@ fn effect_filter(
             // Not this one's to say.
             chitrakar_doc::Effect::ColorOverlay { .. }
             | chitrakar_doc::Effect::InnerShadow { .. } => {
-                if matches!(wearing, Wearing::Inside(false) | Wearing::Held(_, true)) {
+                if matches!(wearing, Wearing::Blur | Wearing::Held(_, true)) {
                     continue;
                 }
             }
-            _ if matches!(wearing, Wearing::Inside(_)) => continue,
+            _ if matches!(wearing, Wearing::Blur | Wearing::Inside) => continue,
             _ => {}
         }
         match effect {
@@ -2206,7 +2226,7 @@ fn effect_filter(
     // alpha beside it, and everything above that read the layer reads
     // these instead.
     let soft = spread(chitrakar_doc::Effect::blur_of(&node.effects));
-    if soft > 0.0 && !matches!(wearing, Wearing::Held(..)) {
+    if soft > 0.0 && matches!(wearing, Wearing::All | Wearing::Blur) {
         let swap = |s: &str| {
             s.replace(r#""SourceGraphic""#, r#""fxsoft""#)
                 .replace(r#""SourceAlpha""#, r#""fxsofta""#)
@@ -2302,16 +2322,11 @@ fn held_by(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The same for a clipped layer, whose mask is the picture the layer
 /// below it makes, let through `gain` times over; and the most of it any
-/// pixel is let through as it stands, and whether a good part of them are
-/// let through less than that. Empty when the layer is not clipped to
-/// anything.
-fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32, bool) {
-    let found = match standing_in(doc, id) {
-        Some(copy) => chitrakar_render::stand_in_clip_pixels(doc, copy, id),
-        None => chitrakar_render::clip_pixels(doc, id),
-    };
-    let Ok(Some(mut m)) = found else {
-        return (String::new(), 1.0, false);
+/// pixel is let through as it stands. Empty when the layer is not clipped
+/// to anything.
+fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32) {
+    let Ok(Some(mut m)) = clip_seen(doc, id) else {
+        return (String::new(), 1.0);
     };
     let most = m
         .rgba8
@@ -2320,21 +2335,39 @@ fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (Stri
         .step_by(4)
         .max()
         .map_or(1.0, |a| *a as f32 / 255.0);
-    let shown = m.rgba8.iter().skip(3).step_by(4).map(|a| *a as f32 / 255.0);
-    let (some, part) = shown.fold((0usize, 0usize), |(some, part), a| {
-        (
-            some + usize::from(a > 0.0),
-            part + usize::from(a > 0.06 * most && a < 0.94 * most),
-        )
-    });
-    let varies = part * 10 > some * 3;
     if gain > 1.0 {
         for a in m.rgba8.iter_mut().skip(3).step_by(4) {
             *a = (*a as f32 * gain).round().min(255.0) as u8;
         }
     }
+    (mask_of(id, &m, defs), most)
+}
+
+/// The same, whole wherever any of it is let through: where the layer has an
+/// edge at all, for what is cast from its edges.
+fn edge_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
+    let Ok(Some(mut m)) = clip_seen(doc, id) else {
+        return String::new();
+    };
+    for a in m.rgba8.iter_mut().skip(3).step_by(4) {
+        *a = if *a > 0 { 255 } else { 0 };
+    }
+    mask_of(id, &m, defs)
+}
+
+fn clip_seen(
+    doc: &Document,
+    id: NodeId,
+) -> Result<Option<chitrakar_render::PaintedPixels>, chitrakar_doc::DocError> {
+    match standing_in(doc, id) {
+        Some(copy) => chitrakar_render::stand_in_clip_pixels(doc, copy, id),
+        None => chitrakar_render::clip_pixels(doc, id),
+    }
+}
+
+fn mask_of(id: NodeId, m: &chitrakar_render::PaintedPixels, defs: &mut String) -> String {
     let Ok(png) = crate::encode_png(m.width, m.height, &m.rgba8) else {
-        return (String::new(), 1.0, false);
+        return String::new();
     };
     let (w, h) = (m.width, m.height);
     let [x, y] = m.origin;
@@ -2346,7 +2379,7 @@ fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (Stri
         r#"<mask id="{name}" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></mask>"#,
         base64(&png)
     );
-    (format!(r#" mask="url(#{name})""#), most, varies)
+    format!(r#" mask="url(#{name})""#)
 }
 
 /// What cuts a closed path's doubled stroke down to the band lying on one
@@ -7490,6 +7523,78 @@ mod tests {
             if matches!(effect, chitrakar_doc::Effect::Outline { .. }) {
                 let a = read[(50 * 140 + 37) * 4 + 3] as f32 / 255.0;
                 assert!(a > 0.55, "outlined over its base: {a}");
+            }
+        }
+    }
+
+    /// A glow inside a layer held to one that fades at its end stays at the
+    /// edges the layer has: it lay all through the fade.
+    #[test]
+    fn a_glow_inside_what_is_held_to_a_fading_layer_stays_at_its_edges() {
+        let ink = |r: f32, b: f32| chitrakar_color::AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b,
+            a: 1.0,
+        };
+        for from in [150.0, 100.0, 0.0] {
+            let mut doc = Document::new(220, 120, ColorMode::Rgb);
+            let root = doc.root();
+            for i in 0..2 {
+                let mut n = Node::vector(
+                    "n",
+                    VectorShape::Rect {
+                        width: if i == 0 { 200.0 } else { 220.0 },
+                        height: if i == 0 { 100.0 } else { 120.0 },
+                        radius: 0.0,
+                    },
+                );
+                if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                    *fill = Some(ink(0.0, 1.0));
+                }
+                if i == 0 {
+                    n.transform = Transform::translation(10.0, 10.0);
+                    n.mask = Some(chitrakar_doc::Mask {
+                        kind: chitrakar_doc::MaskKind::Gradient {
+                            radial: false,
+                            from: [10.0 + from, 0.0],
+                            to: [210.0, 0.0],
+                        },
+                        invert: false,
+                        feather: 0.0,
+                    });
+                } else {
+                    n.clipped = true;
+                    n.effects = vec![chitrakar_doc::Effect::InnerShadow {
+                        dx: 0.0,
+                        dy: 0.0,
+                        blur: 6.0,
+                        spread: 0.0,
+                        color: ink(1.0, 0.0),
+                        opacity: 1.0,
+                    }];
+                }
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index: i,
+                    node: Box::new(n),
+                })
+                .unwrap();
+            }
+            let page = chitrakar_render::render(&doc).unwrap();
+            let read = resvg_pixels(&doc);
+            // (Along the fade's own edge it is fainter on the page.)
+            for (x, y) in [(60usize, 12usize), (60, 60), (180, 60), (190, 60)] {
+                let on = page.get(x as u32, y as u32);
+                let share = on.r / (on.r + on.b).max(1e-3);
+                let at = (y * 220 + x) * 4;
+                let linear = |v: u8| chitrakar_color::srgb_to_linear(v as f32 / 255.0);
+                let (r, b) = (linear(read[at]), linear(read[at + 2]));
+                let theirs = r / (r + b).max(1e-3);
+                assert!(
+                    (share - theirs).abs() < 0.08,
+                    "fading from {from}, at {x},{y}: {share} against {theirs}"
+                );
             }
         }
     }

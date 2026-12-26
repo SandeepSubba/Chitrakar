@@ -63,6 +63,16 @@ fn largest_page_like(width: u32, height: u32) -> Option<(u32, u32)> {
     chitrakar_doc::canvas_fits(page.0, page.1).then_some(page)
 }
 
+/// What two boxes, by their corners, both hold.
+fn overlap(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
 /// `rgba` (straight alpha, `w` by `h`) taken down to `nw` by `nh`: each
 /// new pixel the mean of the old ones under it, weighed by their alpha so
 /// a clear pixel's colour does not darken an edge.
@@ -20303,24 +20313,16 @@ impl Session {
     /// round it. `None` where none of it is. A photograph wider than its
     /// frame was caught on, measured to and picked out where it is cut away.
     pub fn seen_bounds_of(&self, id: NodeId) -> Option<[f32; 4]> {
-        let [x, y, w, h] = self.bounds_of(id)?;
-        let mut seen = [x, y, x + w, y + h];
-        let mut hold = |to: [f32; 4]| {
-            seen = [
-                seen[0].max(to[0]),
-                seen[1].max(to[1]),
-                seen[2].min(to[2]),
-                seen[3].min(to[3]),
-            ];
-        };
+        let mut seen = self.seen_alone(id, 0, &mut 4096)?;
+        let mut hold = |to: [f32; 4]| seen = overlap(seen, to);
         let mut at = id;
         for _ in 0..=chitrakar_doc::MAX_DEPTH {
-            if let Some(m) = chitrakar_render::mask_shows_in(&self.doc, at) {
-                hold(m);
-            }
-            if let Ok(Some(base)) = chitrakar_render::clip_base(&self.doc, at) {
-                if let Some([x, y, w, h]) = self.bounds_of(base) {
-                    hold([x, y, x + w, y + h]);
+            if at != id {
+                if let Some(m) = chitrakar_render::mask_shows_in(&self.doc, at) {
+                    hold(m);
+                }
+                if let Ok(Some(base)) = chitrakar_render::clip_base(&self.doc, at) {
+                    hold(self.seen_alone(base, 0, &mut 4096)?);
                 }
             }
             let Some(up) = self.doc.parent_of(at).filter(|up| *up != at) else {
@@ -20339,6 +20341,51 @@ impl Session {
         }
         let [x0, y0, x1, y1] = seen;
         (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    }
+
+    /// The same as corners, whatever is round it: its box, held to its own
+    /// mask, to what of the layer it is clipped to is seen, and, a group, to
+    /// where its members are.
+    fn seen_alone(&self, id: NodeId, depth: usize, left: &mut usize) -> Option<[f32; 4]> {
+        let [x, y, w, h] = self.bounds_of(id)?;
+        let mut seen = [x, y, x + w, y + h];
+        if depth > chitrakar_doc::MAX_DEPTH || *left == 0 {
+            return Some(seen);
+        }
+        *left -= 1;
+        if let Some(m) = chitrakar_render::mask_shows_in(&self.doc, id) {
+            seen = overlap(seen, m);
+        }
+        if let Ok(Some(base)) = chitrakar_render::clip_base(&self.doc, id) {
+            seen = overlap(seen, self.seen_alone(base, depth + 1, left)?);
+        }
+        let node = self.doc.node(id).ok()?;
+        if matches!(node.kind, NodeKind::Group) {
+            let shown = |k: &&NodeId| self.doc.node(**k).is_ok_and(|n| n.visible);
+            let of: Vec<NodeId> = self
+                .doc
+                .children_of(id)
+                .ok()?
+                .iter()
+                .filter(shown)
+                .copied()
+                .collect();
+            let mut all: Option<[f32; 4]> = None;
+            for k in of {
+                if let Some(b) = self.seen_alone(k, depth + 1, left) {
+                    all = Some(all.map_or(b, |a| {
+                        [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].max(b[3]),
+                        ]
+                    }));
+                }
+            }
+            seen = overlap(seen, all?);
+        }
+        (seen[2] > seen[0] && seen[3] > seen[1]).then_some(seen)
     }
 
     /// Every palette name a colour in the document stands for, the
@@ -26121,6 +26168,27 @@ mod tests {
         .unwrap();
         assert!(s.seen_bounds_of(held).unwrap()[2] <= 200.0);
         assert_eq!(s.document().parent_of(held), Some(root));
+        // A group is where its members show, and what is held to a masked
+        // layer where that shows.
+        let over = add_rect(&mut s, "over", 700.0, 390.0);
+        s.apply(Command::MoveNode {
+            id: over,
+            parent: root,
+            index: s.document().children_of(root).unwrap().len() - 2,
+        })
+        .unwrap();
+        let below = s.document().children_of(root).unwrap().to_vec();
+        let at_over = below.iter().position(|n| *n == over).unwrap();
+        assert_eq!(below[at_over - 1], alone);
+        s.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        assert!(s.seen_bounds_of(over).unwrap()[2] <= 60.0);
+        let g = s.group_nodes(&[alone], "held").unwrap();
+        assert_eq!(s.seen_bounds_of(g).unwrap()[2], 60.0);
+        s.undo().unwrap();
         s.keep_comp("A").unwrap();
         let resize = s.artboard_resize(frame, 320.0, 220.0, 0.0, 0.0).unwrap();
         s.apply(serde_json::from_str(&resize).unwrap()).unwrap();

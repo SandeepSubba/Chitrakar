@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-fifth, a check of the fifty-fourth
+     alone: icon sprites coming in black, their colours now looked up as a
+     browser does; a small damaged TIFF stopping the engine again; and the
+     Develop window opening over a name being typed.
      The hundred-and-fifty-fourth: a raw's
      window waiting for the hand, where it took a stroke or a sentence away; a
      mask brushed on keeping its fade for what is held to it, and a straighten
@@ -13724,6 +13728,29 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-fifth audit (December 2026).** A check of round
+  154 and nothing else, in two passes. An SVG's variables are looked up by a
+  browser's own rules (`svg_vars.rs`: a `Cascade` with selectors, their weight,
+  layers, nesting, `@media`, and the `<use>` that places a part of a symbol),
+  where three rounds of guesses each broke files the last had right: icon
+  sprites, `:root:not(.dark)`, `:is()`, `:nth-child()`, `! important` and a
+  brace in quotes came in black. A letter a carried face lacks is itself again
+  where any words are set apart, and not a box (the cut face keeps its space
+  for the marks of `letters_apart`, which a face with no space goes without);
+  a TIFF said to be in tiles far larger than itself is refused, where round 154
+  let it stop the engine; and a glow inside a layer held to a fading one is at
+  its edges in an SVG however little of it fades (`edge_attrs`, a hard edge
+  inside the soft one). The windows of a raw and a PDF wait for words in any
+  field, for an arrow held down, and for one another (`roomForWindow`), where
+  both came up at once and Escape took the one underneath; a document saved
+  keeps its name when its raw is refused; a figure raised at the start of a line
+  or before its letters is sized with those it touches (`lettersOf`); and a
+  group, or what is held to a masked layer, is caught on and measured to where
+  it shows (`seen_alone`). Limits: a symbol placed in two colours by its
+  variables is in the first; a glow inside what is held to a fading layer is as
+  strong along the fade in an SVG as elsewhere, and fainter on the page; a live
+  copy of a masked layer counts whole; words in bold put the typing box's
+  highlight a little off.
   **A hundred-and-fifty-fourth audit (December 2026).** Its check of
   round 153: an SVG whose variables hold words in quotes comes in, where round 153
   called it not well-formed; a variable said only of some elements is nothing on

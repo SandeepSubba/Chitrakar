@@ -261,6 +261,16 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
   );
   const went = sizeBlock({ text: "x2", size: 30, runs: up }, 60).runs;
   check(went[0].size === 36, `the block's own letters take it along (${JSON.stringify(went)})`);
+  // One that starts a line, or stands before its letters, is theirs and not
+  // of the line or the word before.
+  const note = [{ start: 0, end: 6, size: 120 }, { start: 6, end: 7, size: 28.8, baseline: 0.33 }];
+  const noted = sizeBlock({ text: "Title\n1 Note", size: 48, runs: note }, 100).runs;
+  check(noted[1].size === 60, `a figure that starts a line goes with it (${JSON.stringify(noted)})`);
+  const price = [{ start: 5, end: 6, size: 60, baseline: 0.33 }, { start: 6, end: 8, size: 100 }];
+  const priced = sizeBlock({ text: "Only $19", size: 48, runs: price }, 100).runs;
+  check(priced[0].size === 60, `and one before its letters with those (${JSON.stringify(priced)})`);
+  const whole = styleBlock({ text: "Only $19", size: 48, runs: price }, [0, 8], { size: 100 }).runs;
+  check(whole[0].size === 60, `with all of it picked too (${JSON.stringify(whole)})`);
   const flat = styleRange("x2", [], 1, 2, { baseline: 0 }, block);
   check(flat.length === 0, "a shift of nothing is no run");
 }

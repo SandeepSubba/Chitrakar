@@ -17865,6 +17865,24 @@ assert(
     under === 0 && drew.length === 3 && drew.some((n) => /^Ellipse/.test(n)),
     `the develop window waits for the hand, and what it drew is there (${under}; ${drew})`,
   );
+  // Nor over words being typed in the panel, or a layer walked along by its
+  // arrows: "temple" chose the light.
+  const row = page.locator(".layer-list li .layer-name").first();
+  await row.dblclick();
+  await page.waitForTimeout(150);
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "later.dng", mimeType: "", buffer: card });
+  for (const c of "a small temple, seen late") await page.keyboard.type(c, { delay: 90 });
+  const overWords = await win.count();
+  await page.keyboard.press("Enter");
+  const typedName = (await layerNames())[0];
+  await win.waitFor();
+  const light = await win.locator("select").first().inputValue();
+  await win.locator('button:text-is("Cancel")').click();
+  await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="Develop"]'));
+  assert(
+    overWords === 0 && typedName === "a small temple, seen late" && /shot/i.test(light),
+    `nor over a name being typed (${overWords}; ${typedName}; ${light})`,
+  );
   await page.keyboard.press("v");
 }
 

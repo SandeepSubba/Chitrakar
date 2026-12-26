@@ -406,14 +406,6 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
-    let parted;
-    let data = match letters_apart(data) {
-        Some(q) => {
-            parted = q;
-            &parted[..]
-        }
-        None => data,
-    };
     let placed;
     let data = match shapes_as_styled(data) {
         Some(q) => {
@@ -700,6 +692,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     type Cuts =
         std::collections::HashMap<(usvg::fontdb::ID, usvg::fontdb::ID), Option<usvg::fontdb::ID>>;
     let cuts: std::sync::Mutex<(Cuts, usize)> = Default::default();
+    let ours = bundled.clone();
     opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
         let first = *used.first()?;
         let list = lists
@@ -726,7 +719,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                             glyphs(*before, &lacking).into_iter().map(|p| p.0).collect();
                         lacking.retain(|c| !has.contains(&(*c as u32)));
                     }
-                    let pairs = glyphs(face, &lacking);
+                    let mut pairs = glyphs(face, &lacking);
+                    // Its space with them, which is what a mark on a letter
+                    // (`letters_apart`) is drawn as where a face has one, and
+                    // is taken out where it has none: the two lines did not
+                    // match, and the letter was a box.
+                    if !pairs.is_empty() && !glyphs(first, &[' ']).is_empty() {
+                        pairs.extend(glyphs(face, &[' ']));
+                    }
                     // Not past what the faces of one file are read up to.
                     let cut = db
                         .with_face_data(face, |data, index| {
@@ -789,6 +789,21 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     COARSER.with(|c| c.set(false));
     FILTER_NOTES.with(|n| n.borrow_mut().clear());
     FILTERS_LEFT.with(|n| n.set(0));
+    // (A mark goes by a face's own space, and a face carried without one has
+    // it counted here and not in the next face: a letter taken from that one
+    // came out as a box.)
+    let spaceless = opt.fontdb.faces().any(|f| {
+        let has = |data: &[u8], index| chitrakar_render::text::face_has_char(data, index, ' ');
+        !ours.contains(&f.id) && opt.fontdb.with_face_data(f.id, has) == Some(false)
+    });
+    let parted;
+    let data = match (!spaceless).then(|| letters_apart(data)).flatten() {
+        Some(q) => {
+            parted = q;
+            &parted[..]
+        }
+        None => data,
+    };
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
     let mut got = Gathered::default();
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
@@ -7407,6 +7422,38 @@ mod tests {
         assert_eq!(fills(some).0, [[0, 255, 0], [255, 0, 0]]);
         let quoted = r##"<style>:root{--p:red} .g{--p:url("#none") blue} rect{fill:var(--p)}</style><rect class="g" style="stroke:none" width="40" height="40"/>"##;
         assert_eq!(fills(quoted).0, [[0, 0, 255]]);
+        // Said by any selector, in a block that is so, of the drawing that
+        // places a part of it, or for good; and a sheet of things a quick
+        // reading trips over.
+        let r = r#"<rect class="a" width="40" height="40"/>"#;
+        let icon = format!(
+            r##"<symbol id="s" viewBox="0 0 40 40">{r}</symbol><use class="ok" href="#s" width="40" height="40"/>"##
+        );
+        for (css, body) in [
+            (":root:not(.dark){--c:lime} .a{fill:var(--c)}", r),
+            (":is(svg,html){--c:lime} .a{fill:var(--c)}", r),
+            (":where(:root){--c:lime} .a{fill:var(--c)}", r),
+            ("svg|svg{--c:lime} .a{fill:var(--c)}", r),
+            ("rect:nth-child(2n){--c:lime} .a{fill:var(--c)}", r),
+            ("rect:last-of-type{--c:lime} .a{fill:var(--c)}", r),
+            (".ok{--c:lime} .a{fill:var(--c)}", icon.as_str()),
+            ("@media all{.a{--c:lime}} .a{fill:var(--c,red)}", r),
+            ("@media print{.a{--c:red}} .a{fill:var(--c,lime)}", r),
+            (
+                ".a{--c:lime} @layer x{rect.a{--c:red}} .a{fill:var(--c)}",
+                r,
+            ),
+            ("rect.a{--c:lime} .a{--c:red} .a{fill:var(--c)}", r),
+            (".a{--c:lime ! important} #x,.a{--c:red;fill:var(--c)}", r),
+            (":root{--f:\"}\";--c:lime} .a{fill:var(--c)}", r),
+            (":root{--c:{a:b};--d:lime} .a{fill:var(--d)}", r),
+            (":root{--c:var(--g,lime)} .a{--g:red;fill:var(--c)}", r),
+            (".k{--c:red} .a{--c:var(--c);fill:var(--c,lime)}", r),
+            ("svg{.a{--c:lime}} .a{fill:var(--c,red)}", r),
+        ] {
+            let body = format!("<style>{css}</style>{body}");
+            assert_eq!(fills(&body).0, [[0, 255, 0]], "{css}");
+        }
         let (_, notes) = fills(&format!(
             r#"<rect {shape} fill="color-mix(in srgb, red, blue)"/>"#
         ));
@@ -9252,6 +9299,9 @@ mod tests {
             set_in(&sheet, &all).1,
             alone("One") * 2 + alone("Two") + set_in(&sheet, default).1
         );
+        // And with its letters set apart, where it was a box.
+        let apart = line(20, "One").replace("<text ", "<text letter-spacing=\"2\" ");
+        assert_eq!(set_in(&sheet, &apart).1, alone("One"));
     }
 
     /// A family's name is the same however it is capitalled, and a letter

@@ -101,6 +101,9 @@ fn jpeg_says(bytes: &[u8]) -> Option<[usize; 2]> {
     }
 }
 
+/// The largest a tile is made of a picture smaller than it, in pixels.
+const TILE_MOST: usize = 4096 * 4096;
+
 /// The first picture in a TIFF, as 8-bit sRGB with straight alpha.
 pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     let (mut dec, nth) = decoder_at(bytes)?;
@@ -277,6 +280,15 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
                 .unwrap_or(height)
                 .min(height.max(16) * 2)
         });
+        // (And no larger than a tile is made: one of the size a small damaged
+        // file said, its JPEG with it, stopped the engine.)
+        let large = (across as usize).saturating_mul(down as usize);
+        let picture = (width as usize).saturating_mul(height as usize);
+        if large > picture.saturating_mul(2).max(TILE_MOST) {
+            return Err(bad(
+                "it is damaged: it says it is in parts far larger than the picture is",
+            ));
+        }
         let most = (across as usize)
             .saturating_mul(down as usize)
             .saturating_mul(2)
@@ -909,6 +921,21 @@ mod tests {
             (278, 16),
         ];
         assert_eq!(decode_tiff(&written(&[(tags, &jpeg)])).unwrap().width, 16);
+        // Nor does a tile as large as that have room made for it, said by the
+        // file as well.
+        let tiled: &[(u16, u32)] = &[
+            (256, 16),
+            (257, 16),
+            (258, 8),
+            (259, 7),
+            (262, 1),
+            (277, 1),
+            (322, 65520),
+            (323, 65520),
+        ];
+        assert!(decode_tiff(&written(&[(tiled, &jpeg)]))
+            .err()
+            .is_some_and(|e| e.to_string().contains("far larger")));
         let at = jpeg
             .windows(2)
             .position(|w| w == [0xff, 0xc0])
