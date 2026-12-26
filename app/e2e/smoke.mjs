@@ -29975,7 +29975,7 @@ assert(
   await page.locator(".layer-list li", { hasText: "Text 2" }).locator(".layer-name").click({ modifiers: [MOD] });
   await page.waitForTimeout(200);
   const note = await page.locator(".props-note").first().innerText();
-  assert(/a colour changed to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
+  assert(/a fill or stroke colour to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
 }
 
 // 9fo. The same audit's files pass. A document that finishes being read in
@@ -30318,6 +30318,71 @@ assert(
     `a level line drawn is taken by Enter (${level})`,
   );
   assert(Math.abs(is - was - 3 * k) < 1.01 && is !== was, `a shape with another held in it moves by a little (${was} to ${is})`);
+  await page.keyboard.press("Escape");
+}
+
+// 9ft. The hundred-and-fifty-seventh audit. A finger that lands on an ink of
+// several picked shapes and goes on to scroll changes none of them: the first
+// one's ink was given to them all.
+{
+  await newDocument(400, 300, "cmyk");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 400) * b.width, b.y + (y / 300) * b.height];
+  for (const x of [30, 200]) {
+    await page.keyboard.press("r");
+    await page.mouse.move(...at(x, 40));
+    await page.mouse.down();
+    await page.mouse.move(...at(x + 120, 200), { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+  }
+  const ink = page.locator('input[aria-label="K ink"]');
+  const rows = page.locator(".layer-list li .layer-name");
+  await rows.nth(0).click();
+  await ink.focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press("PageUp");
+  await page.waitForTimeout(150);
+  const dark = await ink.inputValue();
+  await rows.nth(1).click();
+  const light = await ink.inputValue();
+  await rows.nth(0).click({ modifiers: ["Control"] });
+  await page.waitForTimeout(150);
+  const steps = await page.locator(".history li").count();
+  await ink.evaluate((el) => {
+    const p = { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true };
+    el.dispatchEvent(new PointerEvent("pointerdown", p));
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(el, "0.7");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new PointerEvent("pointercancel", p));
+  });
+  await page.waitForTimeout(250);
+  const after = await page.locator(".history li").count();
+  await rows.nth(0).click();
+  await page.waitForTimeout(150);
+  const is = await ink.inputValue();
+  assert(
+    dark !== light && is === dark && after === steps,
+    `a scroll begun on an ink of two shapes leaves both as they were (${light}, ${dark} to ${is}; ${after - steps} steps)`,
+  );
+  // A feather taken with Enter is what the box has, rubbed out after.
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("m");
+  await page.mouse.move(...at(60, 60));
+  await page.mouse.down();
+  await page.mouse.move(...at(220, 180), { steps: 5 });
+  await page.mouse.up();
+  const soft = page.locator('input[aria-label="Selection feather"]');
+  await soft.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("20");
+  await page.keyboard.press("Enter");
+  await soft.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Delete");
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(150);
+  assert((await soft.inputValue()) === "20", `a feather rubbed out after Enter stays (${await soft.inputValue()})`);
+  await page.keyboard.press("Control+d");
   await page.keyboard.press("Escape");
 }
 

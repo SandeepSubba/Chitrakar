@@ -241,6 +241,9 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
   const settle = (text: string) => {
     setDraft(null);
     const v = read(text);
+    // (What was taken is what it has now: rubbed out after an Enter, a
+    // feather went back to what it was before the number Enter took.)
+    if (v !== null) had.current = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, v));
     if (v === null) {
       if (text.trim() === "" && blankAs !== undefined && blankAs !== value) give(blankAs);
       return;
@@ -264,6 +267,9 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
         const text = e.target.value;
         setDraft(text);
         const v = read(text);
+        // (A step of the box's arrows is a number whole, as one typed is once
+        // it is taken: rubbed out after two of them, it went back past both.)
+        if (v !== null && fits(v) && !(e.nativeEvent instanceof InputEvent)) had.current = v;
         if (v !== null && fits(v) && v !== value) give(v);
         // Past the most, the most is what Enter will take, so it is what
         // the window is told now: kept at the last number that fitted, a

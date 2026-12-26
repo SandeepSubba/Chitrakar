@@ -1703,7 +1703,7 @@ fn lacks_letters(cut: &'static Fonts, face: &'static Fonts, words: &str) -> bool
         .any(|c| cut.font.glyph_id(c).0 == 0 && face.font.glyph_id(c).0 != 0);
     KNOWN.with(|k| {
         let mut k = k.borrow_mut();
-        if k.len() >= 512 {
+        if k.len() >= 8192 {
             k.clear();
         }
         k.insert(key, lacks);

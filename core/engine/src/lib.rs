@@ -504,9 +504,17 @@ fn blended_gradient(
     use chitrakar_doc::{Gradient, GradientStop};
     let at = |x: f32, y: f32| x + (y - x) * t;
     let pt = |x: [f32; 2], y: [f32; 2]| [at(x[0], y[0]), at(x[1], y[1])];
+    // In the order the ramps have them, which is not the lists' where a stop
+    // was dragged past another: two ramps alike came out as mud between.
+    let along = |of: &[GradientStop]| {
+        let mut of = of.to_vec();
+        of.sort_by(|p, q| p.offset.total_cmp(&q.offset));
+        of
+    };
     let stops = |x: &[GradientStop], y: &[GradientStop]| -> Vec<GradientStop> {
-        x.iter()
-            .zip(y)
+        along(x)
+            .iter()
+            .zip(&along(y))
             .map(|(p, q)| GradientStop {
                 offset: at(p.offset, q.offset),
                 color: blended_color(&p.color, &q.color, t),
@@ -13923,7 +13931,15 @@ impl Session {
                 "this layer sits in a space with no thickness".into(),
             ));
         };
-        self.pick_mask(self.back_to_the_page(out), how)
+        let region = self.back_to_the_page(out);
+        // One that shows nothing is no region: picked, there was nothing to
+        // see of it, and it held every stroke to nowhere until let go of.
+        if how == "replace" && self.region_rings(&region)?.is_empty() {
+            return Err(EngineError::BadCommand(
+                "that mask shows nothing on the page".into(),
+            ));
+        }
+        self.pick_mask(region, how)
     }
 
     /// The page's own space seen from `space` — the transform that
@@ -14663,11 +14679,11 @@ impl Session {
     /// "outside") — Photoshop's Edit › Stroke, made as artwork rather
     /// than paint, so the line's colour and width stay numbers to change.
     ///
-    /// A path is stroked down the middle of its line, so a line to one
-    /// side of the edge is a centred line along the edge moved half a
-    /// width that way (`offset_outline`): inside, its outer side runs
-    /// along the edge, corners and all; outside, its inner side does,
-    /// and its outer corners come out round, as Photoshop's do. A
+    /// The edge itself is what is stroked, whichever side the line lies:
+    /// moved half a width out first, a hole or a gap as narrow as the line
+    /// had no edge left to be stroked, and white slits stood between the
+    /// letters of a word. Outside, its corners come out round, as
+    /// Photoshop's do. A
     /// softened region is stroked along its outline, the softness being
     /// no part of where its edge runs. One step; the answer is the new
     /// layer.
@@ -14698,60 +14714,14 @@ impl Session {
         // round every step of it stands off a slanted edge by its corners:
         // ten pixels were fourteen at 45 degrees. Round, it is as far from
         // the edge all along.
-        let join = if traced_from_pixels(&outline, width) {
+        let outside = align == chitrakar_doc::StrokeAlign::Outside;
+        let join = if outside || traced_from_pixels(&outline, width) {
             chitrakar_doc::StrokeJoin::Round
         } else {
             chitrakar_doc::StrokeJoin::Miter
         };
-        // Inside is the edge itself stroked inside it, held to the
-        // region: moved in by half a width, a region narrower than the
-        // stroke had no edge left and was stroked across its edge, half
-        // the ink outside, and a thin arm of it was dropped from the
-        // moved edge and got none.
-        let by = match align {
-            chitrakar_doc::StrokeAlign::Inside => 0.0,
-            chitrakar_doc::StrokeAlign::Centre => 0.0,
-            chitrakar_doc::StrokeAlign::Outside => width / 2.0,
-        };
-        let laid = if align == chitrakar_doc::StrokeAlign::Inside {
-            chitrakar_doc::StrokeAlign::Inside
-        } else {
-            chitrakar_doc::StrokeAlign::Centre
-        };
-        // The edge moved half a width to the side asked for, anchored at
-        // its own corner as every path is.
-        let (shape, [ox, oy]) = match chitrakar_render::offset_outline(&outline, by) {
-            Some(rings) if by != 0.0 && rings.iter().any(|r| r.len() >= 3) => {
-                let rings: Vec<Vec<[f32; 2]>> =
-                    rings.into_iter().filter(|r| r.len() >= 3).collect();
-                let (mut mx, mut my) = (f32::MAX, f32::MAX);
-                for p in rings.iter().flatten() {
-                    mx = mx.min(p[0]);
-                    my = my.min(p[1]);
-                }
-                let mut rings = rings.into_iter().map(|r| {
-                    r.into_iter()
-                        .map(|p| [p[0] - mx, p[1] - my])
-                        .collect::<Vec<_>>()
-                });
-                let points = rings.next().expect("checked above");
-                (
-                    VectorShape::Path {
-                        points,
-                        closed: true,
-                        smooth: false,
-                        handles: Vec::new(),
-                        subpaths: rings.collect(),
-                    },
-                    [mx, my],
-                )
-            }
-            // Asked across the edge, or too narrow a region to move the
-            // edge inside at all: the edge itself.
-            _ => (outline, [0.0, 0.0]),
-        };
-        let mut node = Node::vector("Stroked region", shape);
-        node.transform = Transform::translation(x0 + ox, y0 + oy);
+        let mut node = Node::vector("Stroked region", outline);
+        node.transform = Transform::translation(x0, y0);
         if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
             *fill = None;
             *stroke = Some(chitrakar_doc::Stroke {
@@ -14762,7 +14732,7 @@ impl Session {
                 join,
                 dash: Vec::new(),
                 dash_offset: 0.0,
-                align: Some(laid),
+                align: Some(align),
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
@@ -15686,7 +15656,7 @@ impl Session {
                     stroke: Some(own),
                 } if paints && style.stroke.is_none() => {
                     let shown = match &style.gradient {
-                        Some(g) => g.stops().first().map(|s| s.color.clone()),
+                        Some(g) => g.first_color().cloned(),
                         None => style.fill.clone(),
                     };
                     let mut line = own.clone();
@@ -15733,7 +15703,7 @@ impl Session {
                     // fill the gradient hides, which the panel does not
                     // even offer while a gradient is on.
                     let shown = match &style.gradient {
-                        Some(g) => g.stops().first().map(|s| s.color.clone()),
+                        Some(g) => g.first_color().cloned(),
                         None => style.fill.clone(),
                     };
                     if let (true, Some(fill)) = (paints, shown) {
@@ -23742,6 +23712,40 @@ mod tests {
     /// purpling on the way, in a group between the two, as one step.
     /// Blend steps between two shapes in the same palette colour are in
     /// that colour by name, and follow it.
+    /// Two ramps alike, one with its stops in another order in its list,
+    /// have the same between them.
+    #[test]
+    fn a_blend_takes_stops_by_where_they_are() {
+        use chitrakar_doc::{Gradient, GradientStop};
+        let stop = |offset: f32, r: f32, g: f32| GradientStop {
+            offset,
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r,
+                g,
+                b: 0.0,
+                a: 1.0,
+            },
+        };
+        let ramp = |stops: Vec<GradientStop>| Gradient::Linear {
+            from: [0.0, 0.0],
+            to: [1.0, 0.0],
+            stops,
+            spread: Default::default(),
+        };
+        let a = ramp(vec![
+            stop(0.0, 1.0, 0.0),
+            stop(0.5, 0.0, 1.0),
+            stop(1.0, 0.0, 0.0),
+        ]);
+        let b = ramp(vec![
+            stop(0.5, 0.0, 1.0),
+            stop(0.0, 1.0, 0.0),
+            stop(1.0, 0.0, 0.0),
+        ]);
+        assert_eq!(blended_gradient(&a, &b, 0.5), a);
+        assert_eq!(b.first_color(), a.first_color());
+    }
+
     #[test]
     fn a_blend_between_one_palette_colour_keeps_its_name() {
         let red = chitrakar_color::AuthoredColor::Srgb {
@@ -48250,6 +48254,59 @@ mod tests {
                 "one undo takes it away"
             );
         }
+    }
+
+    /// A line outside an edge fills the holes and gaps no wider than it is;
+    /// and a mask that shows nothing is no region.
+    #[test]
+    fn a_line_outside_fills_a_narrow_hole() {
+        let mut s = Session::new(120, 60, ColorMode::Rgb);
+        let ink = chitrakar_color::AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        for (x, y, width, height, how) in [
+            (20.0, 20.0, 40.0, 20.0, "replace"),
+            (36.0, 26.0, 8.0, 8.0, "subtract"),
+            (66.0, 20.0, 30.0, 20.0, "union"),
+        ] {
+            let shape = VectorShape::Rect {
+                width,
+                height,
+                radius: 0.0,
+            };
+            s.pick_region(shape, Transform::translation(x, y), how)
+                .unwrap();
+        }
+        s.stroke_selection(ink, 12.0, "outside").unwrap();
+        let page = s.render().unwrap();
+        for (x, y, on) in [
+            (40, 30, true),
+            (63, 30, true),
+            (28, 30, false),
+            (80, 30, false),
+            (12, 12, true),
+            (10, 10, false),
+        ] {
+            assert_eq!(page.get(x, y).a > 0.5, on, "at {x}, {y}");
+        }
+        s.apply(Command::SetSelection { selection: None }).unwrap();
+        let id = add_rect(&mut s, "hidden", 40.0, 30.0);
+        s.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Painted {
+                    strokes: Vec::new(),
+                },
+                invert: true,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        assert!(s.pick_layer_mask(id, "replace").is_err());
+        assert!(s.document().selection().is_none());
     }
 
     /// Hide selection on a layer whose mask was brushed keeps the brush's

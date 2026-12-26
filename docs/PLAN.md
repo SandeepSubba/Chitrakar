@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-seventh: a press
+     made as a document opened moving a layer of the new one; a finger scrolling
+     past an ink giving it to every shape picked; white slits in a line stroked
+     outside a word; and icon fonts coming in as words, the fifty-sixth's own.
      The hundred-and-fifty-sixth: a small SVG
      that held the page a minute, the fifty-fifth's own; an A2 poster that could
      be exported once; letters that went to boxes at Italic; and a shape with a
@@ -13732,6 +13736,38 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-seventh audit (December 2026).** Its check of
+  round 156: letters are kept apart only in text whose own face lacks one
+  (`Carried`, the face found by `Cascade::family`), where an icon font beside
+  another face came in as the names of its icons; a shade inside a held layer is
+  laid over it again in an SVG, so that it is read back, and with an outline round
+  it as round 154 had it; an SVG's page colour may be a variable; a shorthand and
+  its parts are weighed together (`TOGETHER`); what a value costs the reader is
+  counted (`work`), where 32 KB held the page 25 seconds; a sheet that asks what is
+  not known here is read, and sizes in any unit are; and a number taken with Enter
+  is what a box rubbed out goes back to. Limits: 9,000 elements each given twenty
+  properties by a variable take five seconds; the first of two `!important` rules
+  wins; bold or italic made of the face itself is not read back from an SVG; a
+  pixel-wide line of a tint along a shape's edge is taken for the edge by Picture
+  to shapes.
+  Its editing pass, selections and masks: a line outside what is picked is
+  the edge itself stroked outside, where holes and gaps no wider than it had no ink
+  and a box's corners were notched; and a mask that shows nothing is refused as a
+  region, where it could not be seen and held every stroke to nowhere. Limits: a
+  wand's region of a grainy 24-megapixel picture hides, turns and hides in twenty
+  seconds; an Eraser stroke on a gradient mask is called what it did to the mask.
+  Its files pass, drafts and tabs: a document opened or restored waits for
+  the hand up to the moment it is read, and what was pressed or typed before it was
+  on the page is not taken for it (`shownSince`), where a drag moved the layer of the
+  same number in the opened file; and a Save pressed then is made after
+  (`saveOwed`). Limits: Ctrl+S in the middle of a drag then called off leaves the
+  file as the drag had it, counted as saved; an empty new page is offered back.
+  Its interface pass, colour and styles: a finger that goes on to scroll
+  from a slider takes its edit back (`takeBackPreview`) rather than giving the first
+  shape's value to them all; Blend shapes, and a style laid on text, take a ramp's
+  stops by where they are (`first_color`); the ramp's strip shows what is
+  see-through; and the note over several picked says which colours reach them all.
+  Limits: effects' colours and a gradient's stops are the first shape's alone.
   **A hundred-and-fifty-sixth audit (December 2026).** Its check of
   round 155: an SVG's variables are worked out once for all the elements the same
   rules lie on, of the properties a drawing is drawn by, and what is asked and

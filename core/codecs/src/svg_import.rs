@@ -727,8 +727,13 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                     // (`letters_apart`) is drawn as where a face has one, and
                     // is taken out where it has none: the two lines did not
                     // match, and the letter was a box.
-                    if !pairs.is_empty() && !glyphs(first, &[' ']).is_empty() {
-                        pairs.extend(glyphs(face, &[' ']));
+                    // (Any glyph will do for a face with none: a space is the
+                    // first's to set, and this one's is never laid down.)
+                    if let Some(&(_, any)) = pairs.first() {
+                        if !glyphs(first, &[' ']).is_empty() {
+                            let own = glyphs(face, &[' ']).first().map(|p| p.1);
+                            pairs.push((' ' as u32, own.unwrap_or(any)));
+                        }
                     }
                     // Not past what the faces of one file are read up to.
                     let cut = db
@@ -799,8 +804,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // is as long: with "ffi" joined in the one and in three in the other, a
     // tick beside an "office" was a box. So the letters are kept apart there
     // too.
-    let mut spaceless = std::collections::HashSet::new();
-    let mut lacked = std::collections::HashSet::new();
+    let mut carried: std::collections::HashMap<String, Carried> = Default::default();
     for f in opt.fontdb.faces().filter(|f| !ours.contains(&f.id)) {
         let named = |n: &String| asked_for.contains(&n.to_lowercase());
         if !f.families.iter().any(|(n, _)| named(n)) {
@@ -815,14 +819,15 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
             .into_iter()
             .map(|(c, _)| c)
             .collect();
-        if has.contains(&(' ' as u32)) {
-            lacked.extend(letters.iter().filter(|c| !has.contains(&(**c as u32))));
-        } else {
-            spaceless.extend(f.families.iter().map(|(n, _)| n.to_lowercase()));
+        let lacks = letters.iter().filter(|c| !has.contains(&(**c as u32)));
+        for (n, _) in &f.families {
+            let of = carried.entry(n.to_lowercase()).or_default();
+            of.spaceless |= !has.contains(&(' ' as u32));
+            of.lacked.extend(lacks.clone());
         }
     }
     let parted;
-    let data = match letters_apart(data, &spaceless, &lacked) {
+    let data = match letters_apart(data, &carried) {
         Some(q) => {
             parted = q;
             &parted[..]
@@ -2132,6 +2137,15 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
+/// What a family of faces a file carries has not.
+#[derive(Default)]
+struct Carried {
+    /// No space, in one of its faces.
+    spaceless: bool,
+    /// The letters of the file that one of its faces has none for.
+    lacked: std::collections::HashSet<char>,
+}
+
 /// The file with the letters of a word set apart kept apart where a face
 /// would join them: `ffi` spaced out is three letters and two gaps, as a
 /// browser sets it, and the reader shaped it as one and gave it one gap. A
@@ -2139,16 +2153,17 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
 /// and is part of it, with no gap of its own. `None` where no words are set
 /// apart.
 ///
-/// Nor for text in a face of `spaceless` (families in small letters, which
-/// have no space for a mark to go by); and for text with a letter of `lacked`
-/// whether set apart or not.
+/// Nor for text in a face with no space, for a mark to go by; and for text
+/// with a letter its own face lacks, whether set apart or not.
 fn letters_apart(
     data: &[u8],
-    spaceless: &std::collections::HashSet<String>,
-    lacked: &std::collections::HashSet<char>,
+    carried: &std::collections::HashMap<String, Carried>,
 ) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
-    if !text.contains("letter-spacing") && lacked.is_empty() {
+    let wanting = carried
+        .values()
+        .any(|c| c.spaceless || c.lacked.iter().any(|c| !c.is_whitespace()));
+    if !text.contains("letter-spacing") && !wanting {
         return None;
     }
     let options = usvg::roxmltree::ParsingOptions {
@@ -2178,31 +2193,35 @@ fn letters_apart(
         let number = said.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
         Some(number.parse::<f32>().is_ok_and(|v| v != 0.0))
     };
-    // The families a text asks for, said on it or round it; a sheet's own
-    // are taken to be any text's.
-    let family = |n: usvg::roxmltree::Node| -> Option<bool> {
-        let styled = n.attribute("style").and_then(|css| {
-            css.split(';')
-                .filter_map(|d| d.split_once(':'))
-                .filter(|(k, _)| matches!(k.trim(), "font-family" | "font"))
-                .map(|(_, v)| v)
-                .next_back()
-        });
-        let said = styled
-            .or_else(|| n.attribute("font-family"))?
-            .to_lowercase();
-        Some(spaceless.iter().any(|name| said.contains(name.as_str())))
+    // The carried face a text is set in: the first its list of families
+    // names, said on it, by a sheet or round it.
+    let sheets: Vec<String> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .map(|n| n.children().filter_map(|c| c.text()).collect())
+        .collect();
+    let cascade = wanting.then(|| {
+        let css: Vec<&str> = sheets.iter().map(String::as_str).collect();
+        crate::svg_vars::Cascade::of(&doc, &css, &["font-family", "font"])
+    });
+    let mut set_in: std::collections::HashMap<usvg::roxmltree::NodeId, Option<&Carried>> =
+        Default::default();
+    let mut face = |n: usvg::roxmltree::Node| -> Option<&Carried> {
+        let cascade = cascade.as_ref()?;
+        let n = n.ancestors().find(|a| a.is_element())?;
+        *set_in.entry(n.id()).or_insert_with(|| {
+            let said = n
+                .ancestors()
+                .filter(|a| a.is_element())
+                .find_map(|a| cascade.family(doc.get_node(a.id())?))?
+                .to_lowercase();
+            carried
+                .iter()
+                .filter_map(|(name, of)| Some((said.find(name.as_str())?, of)))
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, of)| of)
+        })
     };
-    let styled = !spaceless.is_empty()
-        && doc
-            .descendants()
-            .filter(|n| n.has_tag_name("style"))
-            .flat_map(|n| n.children())
-            .filter_map(|c| c.text())
-            .flat_map(|css| css.split('}'))
-            .filter(|rule| !rule.contains("@font-face"))
-            .map(str::to_lowercase)
-            .any(|rule| spaceless.iter().any(|name| rule.contains(name.as_str())));
     let mut lacking = std::collections::HashMap::new();
     let mut at: Vec<usize> = Vec::new();
     for node in doc.descendants().filter(|n| n.is_text()) {
@@ -2218,8 +2237,7 @@ fn letters_apart(
                 || ["x", "y", "dx", "dy", "rotate"]
                     .iter()
                     .any(|k| a.attribute(*k).is_some_and(counted))
-        }) || styled
-            || up().find_map(family).unwrap_or(false)
+        }) || face(node).is_some_and(|f| f.spaceless)
         {
             continue;
         }
@@ -2227,14 +2245,16 @@ fn letters_apart(
             let Some(whole) = up().find(|a| a.tag_name().name() == "text") else {
                 return false;
             };
+            // (Of the whole of it: each part's face is laid over them all.)
             *lacking.entry(whole.id()).or_insert_with(|| {
-                whole
-                    .descendants()
-                    .filter_map(|n| n.text().filter(|_| n.is_text()))
-                    .any(|t| t.chars().any(|c| lacked.contains(&c)))
+                whole.descendants().filter(|n| n.is_text()).any(|n| {
+                    let said = n.text().unwrap_or("");
+                    face(n).is_some_and(|f| said.chars().any(|c| f.lacked.contains(&c)))
+                })
             })
         };
-        if !up().find_map(spacing).unwrap_or(sheet) && (lacked.is_empty() || !lacks()) {
+        let apart = up().find_map(spacing).unwrap_or(sheet) || (wanting && lacks());
+        if !apart {
             continue;
         }
         let range = node.range();
@@ -7497,6 +7517,19 @@ mod tests {
         // And a sheet for another screen is none.
         let two = r##"<style>rect{fill:lime}</style><style media="(prefers-color-scheme: dark)">rect{fill:red}</style><rect width="40" height="40"/>"##;
         assert_eq!(fills(two).0, [[0, 255, 0]]);
+        // One that asks what is so of this, or what is not known here, is read.
+        for media in [
+            "(orientation:portrait) or (min-width:1cm)",
+            "(never-heard-of:it)",
+        ] {
+            let body = format!(
+                r#"<style media="{media}">rect{{fill:lime}}</style><rect width="40" height="40"/>"#
+            );
+            assert_eq!(fills(&body).0, [[0, 255, 0]], "{media}");
+        }
+        // A part of what another says all at once is weighed against it.
+        let whole = r##"<style>.k{--m:url(#m)} .a{marker-end:var(--m);fill:none;stroke:red} path.a{marker:none}</style><marker id="m" markerWidth="4" markerHeight="4"><rect width="4" height="4" fill="blue"/></marker><g class="k"><path class="a" d="M0 0L20 20"/></g>"##;
+        assert_eq!(fills(whole).0.len(), 0);
         let quoted = r##"<style>:root{--p:red} .g{--p:url("#none") blue} rect{fill:var(--p)}</style><rect class="g" style="stroke:none" width="40" height="40"/>"##;
         assert_eq!(fills(quoted).0, [[0, 0, 255]]);
         // Said by any selector, in a block that is so, of the drawing that
@@ -7532,6 +7565,10 @@ mod tests {
                 r,
             ),
             ("svg{.a{--c:lime}} .a{fill:var(--c,red)}", r),
+            (
+                "@media (min-height:20px) and (max-width:10cm){.a{--c:lime}} .a{fill:var(--c,red)}",
+                r,
+            ),
         ] {
             let body = format!("<style>{css}</style>{body}");
             assert_eq!(fills(&body).0, [[0, 255, 0]], "{css}");
@@ -9384,6 +9421,20 @@ mod tests {
         // And with its letters set apart, where it was a box.
         let apart = line(20, "One").replace("<text ", "<text letter-spacing=\"2\" ");
         assert_eq!(set_in(&sheet, &apart).1, alone("One"));
+        // And only its own text is set so for a letter it lacks: another
+        // face's "ffi" is joined as it is with no such face there.
+        let joined = |sheet: &str| {
+            let text = r#"<text y="50" font-size="20" font-family="Two">office</text><text y="20" font-size="9" font-family="Cut">Ti</text>"#;
+            set_in(sheet, text).0
+        };
+        let beside_it = format!(
+            "{sheet}{}",
+            rule("Cut", "", &{
+                let asked = chitrakar_render::text::glyphs_a_reader_may_ask(FACE, "Ti ");
+                crate::subset::subset_ttf_for_web(FACE, &asked).unwrap()
+            })
+        );
+        assert_eq!(joined(&sheet), joined(&beside_it));
         // Nor is it one beside letters its own face joins, and the next does
         // not have.
         let beside = format!(r#"<text y="50" font-size="20" font-family="Two">office {c}</text>"#);

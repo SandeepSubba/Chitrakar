@@ -249,7 +249,9 @@ function download(bytes: Uint8Array, name: string, type: string) {
   a.href = url;
   a.download = name;
   a.click();
-  URL.revokeObjectURL(url);
+  // Let go of once it has been taken: Safari reads it after the click, and
+  // finds nothing where it was let go of in the same breath.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 /** What a picture is, by its name — for a file arriving by path, which

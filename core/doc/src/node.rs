@@ -367,6 +367,16 @@ impl Gradient {
         }
     }
 
+    /// The colour the ramp begins in: the stop nearest its start, wherever
+    /// it is in the list, which a stop dragged past another leaves as it was.
+    pub fn first_color(&self) -> Option<&AuthoredColor> {
+        let first = self
+            .stops()
+            .iter()
+            .min_by(|a, b| a.offset.total_cmp(&b.offset))?;
+        Some(&first.color)
+    }
+
     pub fn stops(&self) -> &[GradientStop] {
         match self {
             Gradient::Linear { stops, .. }

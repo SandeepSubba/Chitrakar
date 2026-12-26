@@ -81,12 +81,12 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         .collect();
     // One for paper, or for a dark screen, or in no language of a browser's,
     // is none: every one was read, and a drawing with two came in dark.
-    let wide = crate::svg_vars::page_wide(&doc);
+    let size = crate::svg_vars::page_size(&doc);
     let elsewhere = |n: &usvg::roxmltree::Node| {
         let kind = n.attribute("type").unwrap_or("").trim();
         let media = n.attribute("media").unwrap_or("").trim();
         !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
-            || !(media.is_empty() || crate::svg_vars::on_a_screen(media, wide))
+            || !(media.is_empty() || crate::svg_vars::on_a_screen(media, size, true))
     };
     let (sheets, away): (Vec<_>, Vec<_>) = sheets.into_iter().partition(|(n, _)| !elsewhere(n));
     for (n, _) in &away {
@@ -101,10 +101,7 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         crate::svg_vars::Cascade::new(&doc, &css)
     });
     let one_for_all = cascade.as_ref().is_none_or(|c| c.of_the_page());
-    let of_the_page = |v: &str| {
-        let said = cascade.as_ref()?.variable(doc.root_element(), v)?;
-        Some(said.to_string())
-    };
+    let of_the_page = |v: &str| cascade.as_ref()?.put_on(doc.root_element(), v);
     for (n, css) in &sheets {
         let put = rewritten(css, false, &mut |name, value| {
             // (Said on each of the elements below, a sheet being one for all.)
@@ -124,7 +121,7 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         edits.push((first.range().start..last.range().end, escaped(css)));
     }
     for n in doc.descendants().filter(|n| n.is_element()) {
-        let variable = |v: &str| Some(cascade.as_ref()?.variable(n, v)?.to_string());
+        let variable = |v: &str| cascade.as_ref()?.put_on(n, v);
         let given = match &cascade {
             Some(c) if !one_for_all => given(c, n, &variable, &mut unread),
             _ => String::new(),

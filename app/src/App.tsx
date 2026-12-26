@@ -1578,6 +1578,10 @@ function proofingTrouble(err: unknown): string {
  * put back on the page. */
 const emptied = new WeakSet<WasmSession>();
 
+/** Take back the edit a slider in hand has shown the document and not
+ * kept, and whether there was one. */
+let takeBackPreview: () => boolean = () => false;
+
 /** A slider stretched to take a value past its ends — a blur Resize page
  * carried to 160 — so a nudge moves it a step from where it is rather
  * than back to the end. The stretch holds while the slider is being
@@ -1633,11 +1637,13 @@ function StretchRange({
         dragging.current = false;
         // A finger that came down on the slider and went on to scroll the
         // panel: the browser moved the thumb to where it landed, and that
-        // went to the picture with no step for it. Put back, and the
-        // gesture ended with nothing to keep.
+        // went to the picture with no step for it. Taken back, and the
+        // gesture ended with nothing to keep. (Not the old value given
+        // again, which is an edit: of several shapes it was the first's,
+        // and a scroll over an ink gave it to them all.)
         const was = before.current;
         before.current = null;
-        if (was !== null && was !== value) onValue(was);
+        if (was !== null && !takeBackPreview() && was !== value) onValue(was);
         if (onPointerCancel) onPointerCancel(e);
         else onPointerUp?.(e as unknown as React.PointerEvent<HTMLInputElement>);
       }}
@@ -3489,6 +3495,27 @@ export function App() {
    * develop window opened on a document with nothing to develop. */
   const liveSession = useRef(session);
   liveSession.current = session;
+  /** When the document on screen came up, by the clock events go by, and
+   * never while another is on its way to it: what was pressed or typed before
+   * then was meant for the one before. The page is held as a document is read,
+   * and a press made then came after it — a drag of a layer no longer there
+   * moved the one of that number in the new one across the page. */
+  const shownSince = useRef(0);
+  /** A Save asked for in that time, which is made once it can be. */
+  const saveOwed = useRef(false);
+  const saveNow = useRef<() => unknown>(() => undefined);
+  useLayoutEffect(() => {
+    if (shownSince.current !== Infinity) return;
+    shownSince.current = performance.now();
+    if (!saveOwed.current) return;
+    saveOwed.current = false;
+    window.setTimeout(() => void saveNow.current(), 0);
+  }, [session]);
+  /** The document on its way to the screen: the one in hand from now on. */
+  const comesUp = (s: WasmSession) => {
+    if (s !== session) shownSince.current = Infinity;
+    liveSession.current = s;
+  };
   /** The document an Open of another program's file replaced, kept until
    * the file is read, to go back to if it cannot be. */
   const openedOver = useRef<{
@@ -4305,6 +4332,19 @@ export function App() {
   /** The chords as they are now, for handlers made before a rebinding. */
   const chordsRef = useRef(chords);
   chordsRef.current = chords;
+  useEffect(() => {
+    const early = (e: Event) => {
+      if (e.timeStamp >= shownSince.current || !e.isTrusted) return;
+      if (e instanceof KeyboardEvent && e.type === "keydown" && chordsRef.current.byChord[chordFromEvent(e)] === "save") saveOwed.current = true;
+      e.stopImmediatePropagation();
+      if (e.cancelable) e.preventDefault();
+    };
+    const kinds = ["pointerdown", "mousedown", "click", "dblclick", "contextmenu", "keydown"];
+    for (const k of kinds) window.addEventListener(k, early, true);
+    return () => {
+      for (const k of kinds) window.removeEventListener(k, early, true);
+    };
+  }, []);
   textChords = new Set(
     (["undo", "redo", "select-all", "cut", "copy", "paste"] as CommandId[])
       .map((id) => chords.of[id])
@@ -4588,6 +4628,13 @@ export function App() {
     const kept = s.commit_preview();
     if (was && !kept) setSettled((n) => n + 1);
     return kept;
+  };
+  takeBackPreview = () => {
+    if (!session?.previewing()) return false;
+    session.cancel_preview();
+    setSettled((n) => n + 1);
+    refresh(session);
+    return true;
   };
   /** What this document is called: the name it was opened under, or the
    * one typed in the bar. Every save and every export is named after it,
@@ -11256,7 +11303,8 @@ export function App() {
         previewStraighten(by);
         // And on to the window, whose Enter it is now: left on the page,
         // Enter let the window go and the straightening with it.
-        document.querySelector<HTMLElement>(".straighten-panel .primary")?.focus({ preventScroll: true });
+        // (The window itself and not its button, which Space would press.)
+        document.querySelector<HTMLElement>(".straighten-panel")?.focus({ preventScroll: true });
       }
       return;
     }
@@ -17060,6 +17108,7 @@ export function App() {
     }
   };
 
+  saveNow.current = () => saveFile();
   const saveFile = async () => {
     // Not a document another has already taken the place of (an open
     // still being shown): its file is the work just left behind.
@@ -17229,14 +17278,26 @@ export function App() {
   /** A large document's opening said on the page before it starts: the
    * page cannot draw while the engine reads, and a 190 MB document held
    * it still for seconds with nothing to say why. */
-  const saidOpening = async (name: string, size: number, open: () => boolean): Promise<boolean> => {
-    if (size < 8e6) return open();
-    setImporting(`Opening ${name}…`);
-    await nextPaint();
+  /** And then opened, with nothing between the last look and the opening: a
+   * press made as the line was drawn went on in the document that came, on
+   * whichever layer of it had the pressed one's number. `null` where it may
+   * not be opened after all. */
+  const saidOpening = async (
+    name: string,
+    size: number,
+    still: () => boolean | Promise<boolean>,
+    open: () => boolean,
+  ): Promise<boolean | null> => {
     try {
+      if (size >= 8e6) {
+        setImporting(`Opening ${name}…`);
+        await nextPaint();
+      }
+      await handsFree(name, true);
+      if (!(await still())) return null;
       return open();
     } finally {
-      setImporting(null);
+      if (size >= 8e6) setImporting(null);
     }
   };
   const openDocumentBytes = (
@@ -17273,7 +17334,7 @@ export function App() {
       // The live document at once, ahead of the render that shows it: a
       // Ctrl+S pressed while the file was read reached a handler still
       // holding the old one, and wrote the work left behind into its file.
-      liveSession.current = s;
+      comesUp(s);
       setSession(s);
       setDocumentSize(s.width, s.height, true);
       // Nor an anchor pressed there: Delete took the same-numbered
@@ -17335,18 +17396,18 @@ export function App() {
       if (/not found|no such file|cannot find|os error 2\b|os error 3\b/i.test(String(err))) forget(path);
       return false;
     }
-    await handsFree(baseName(path), true);
-    if (!(await still())) return null;
     if (importKind(path, bytes.subarray(0, 1024)) !== "document") {
+      await handsFree(baseName(path), true);
+      if (!(await still())) return null;
       openForeign(new File([bytes as BlobPart], baseName(path), { type: imageType(path) ?? "" }));
       return false;
     }
-    if (openDocumentBytes(bytes, baseName(path))) {
+    const opened = await saidOpening(baseName(path), bytes.length, still, () => openDocumentBytes(bytes, baseName(path)));
+    if (opened) {
       setDocPath(path);
       remember(path);
-      return true;
     }
-    return false;
+    return opened;
   };
 
   /** Open something that is not a document of the editor's own — a
@@ -17484,11 +17545,11 @@ export function App() {
       // same id in the file went on with it, and the first step in the
       // opened document's history was a move nobody had made there. And
       // what the drag did is then asked about, being a step by now.
-      await handsFree(file.name, true);
-      if (!(await still())) return;
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
-        await saidOpening(file.name, bytes.length, () => openDocumentBytes(bytes, file.name));
+        await saidOpening(file.name, bytes.length, still, () => openDocumentBytes(bytes, file.name));
       } else {
+        await handsFree(file.name, true);
+        if (!(await still())) return;
         openForeign(file);
         // On its page, before what was asked for next is taken up.
         for (let i = 0; i < 20 && (i < 2 || pendingOpen.current); i++) await nextPaint();
@@ -17799,7 +17860,7 @@ export function App() {
             mayComeBack.current = null;
             // An anchor pressed on the page that goes is not this one's.
             setPenPoints([]);
-            liveSession.current = s;
+            comesUp(s);
             setSession(s);
             setDocumentSize(s.width, s.height);
             setCmyk(s.cmyk);
@@ -18571,11 +18632,6 @@ export function App() {
       alert(`The draft could not be read: ${said(err)}`);
       return;
     }
-    // Kept, and still offered.
-    if (!(await still())) {
-      restoring.current = null;
-      return;
-    }
     // Said, as a big file's opening is, by the size of what
     // comes back with its pictures: twelve photographs held
     // the page ten seconds under a bar whose buttons did
@@ -18588,8 +18644,11 @@ export function App() {
       setRecoverable(null);
       return true;
     };
-    if (!(await saidOpening(name, size, open))) {
+    const opened = await saidOpening(name, size, still, open);
+    if (!opened) {
       restoring.current = null;
+      // Kept, and still offered.
+      if (opened === null) return;
       // Kept: let go of, it stood in this tab's own slot, and the
       // next edit wrote the page over it. It moves out of the way
       // and is offered again on the next visit — or here, if
@@ -18815,10 +18874,10 @@ export function App() {
           alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
         }
         // What was drawn while it was read is asked about, as Open asks.
-        if (bytes !== null) await handsFree(named(doc), true);
-        if (bytes !== null && !(await still())) return;
         const all = bytes;
-        opened = all !== null && (await saidOpening(doc.name, all.length, () => openDocumentBytes(all, doc.name)));
+        const got = all && (await saidOpening(named(doc), all.length, still, () => openDocumentBytes(all, doc.name)));
+        if (all && got === null) return;
+        opened = !!got;
         if (!opened) {
           files = files.filter((_, i) => i !== at);
           kinds.splice(at, 1);
@@ -23463,19 +23522,26 @@ export function App() {
                       </svg>
                       {knob("from", a, "from", "grad-handle")}
                       {knob("to", b, "to", "grad-handle")}
-                      {stops
-                        .slice(1, -1)
-                        .map((st, i) =>
+                      {/* Every stop between the ends, by the list or by where
+                          they are: one dragged past an end left the one it
+                          passed with no knob. */}
+                      {stops.map((st, i) => {
+                        const inside =
+                          (i > 0 && i < stops.length - 1) ||
+                          (stops.some((o) => o.offset < st.offset) && stops.some((o) => o.offset > st.offset));
+                        return (
+                          inside &&
                           knob(
-                            `stop${i + 1}`,
+                            `stop${i}`,
                             at(
                               from[0] + (to[0] - from[0]) * st.offset,
                               from[1] + (to[1] - from[1]) * st.offset,
                             ),
-                            i + 1,
+                            i,
                             "grad-stop",
-                          ),
-                        )}
+                          )
+                        );
+                      })}
                     </>
                   );
                 }
@@ -24581,7 +24647,7 @@ export function App() {
               {selBox && !wholePageLayer && selectionSet.length > 1 && (
                 <p className="props-note" role="note">
                   For {clipName(selectedLayer.name)}, the layer picked first. Opacity and blend go to all{" "}
-                  {selectionSet.length} picked{colourGoesTo ? `, and a colour changed to ${colourGoesTo}` : ""}.
+                  {selectionSet.length} picked{colourGoesTo ? `, and a fill or stroke colour to ${colourGoesTo}` : ""}.
                 </p>
               )}
               {selBox && !wholePageLayer && (
@@ -27585,7 +27651,7 @@ function StraightenDialog({
     // Over the canvas rather than in front of it: a horizon is laid
     // level against the page itself, so the page has to stay reachable
     // while the angle is chosen.
-    <div className="straighten-panel" role="dialog" aria-label="Straighten">
+    <div className="straighten-panel" role="dialog" aria-label="Straighten" tabIndex={-1}>
       <div>
         <h2>Straighten</h2>
         <label className="row">
@@ -29136,13 +29202,19 @@ function StopList({
   // past another drew one gradient here and another on the canvas.
   const rampCss = `linear-gradient(90deg, ${[...stops]
     .sort((a, b) => a.offset - b.offset)
-    .map((s) => `${colorToHex(s.color)} ${Math.round(s.offset * 100)}%`)
+    .map((s) => `${colorToHex(s.color)}${alphaHex(s.color)} ${Math.round(s.offset * 100)}%`)
     .join(", ")})`;
   return (
     <>
       <div
         className="ramp-preview"
-        style={{ background: rampCss }}
+        // Over a chequer where it can be seen through: a ramp fading to
+        // nothing was as solid here as one that does not.
+        style={{
+          background: stops.some((s) => alphaHex(s.color) !== "ff")
+            ? `${rampCss}, repeating-conic-gradient(#9a9a9a 0 25%, #e6e6e6 0 50%) 0 0 / 10px 10px`
+            : rampCss,
+        }}
         aria-hidden="true"
       />
       {stops.map((stop, i) => (
@@ -30820,7 +30892,8 @@ function KindProps({
       if (next === "solid") {
         // One drawn on a shape that had no fill has none under it: given
         // none, the shape was emptied.
-        const fill = v.fill ?? gradStops[0]?.color ?? authored("#6c8cff");
+        const starts = [...gradStops].sort((a, b) => a.offset - b.offset)[0];
+        const fill = v.fill ?? starts?.color ?? authored("#6c8cff");
         if (layer != null) putAway.set(layer, { ...was, ramps, last: { stops: gradStops, solid: JSON.stringify(fill) } });
         return patch({ gradient: null, fill });
       }

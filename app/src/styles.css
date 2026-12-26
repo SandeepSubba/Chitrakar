@@ -1740,6 +1740,10 @@ body {
   box-shadow: 0 12px 32px var(--shadow);
 }
 
+.straighten-panel:focus {
+  outline: none;
+}
+
 .straighten-panel h2 {
   margin: 0 0 0.4rem;
   font-size: 0.9rem;

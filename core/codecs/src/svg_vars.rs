@@ -16,15 +16,16 @@ use usvg::roxmltree::{Document, Node, NodeId};
 /// How many steps the selectors may take in all, and what is asked of them
 /// after; how far a variable may be named by another, how many bytes may be
 /// made of them, and how many rules may lie in rules.
-const STEPS_MOST: usize = 12_000_000;
+const STEPS_MOST: usize = 40_000_000;
 const ASKED_MOST: usize = 2_000_000;
 const DEEP_MOST: usize = 32;
 const MADE_MOST: usize = 16 << 20;
 const NESTED_MOST: usize = 8;
 /// The properties a drawing is drawn by. (No other is worth saying on each
 /// element: a small sheet of thousands of made-up ones was a minute's work.)
-const KNOWN: [&str; 68] = [
+const KNOWN: [&str; 71] = [
     "alignment-baseline",
+    "background-color",
     "baseline-shift",
     "clip-path",
     "clip-rule",
@@ -47,9 +48,11 @@ const KNOWN: [&str; 68] = [
     "font-family",
     "font-kerning",
     "font-size",
+    "font-size-adjust",
     "font-stretch",
     "font-style",
     "font-variant",
+    "font-variation-settings",
     "font-weight",
     "height",
     "image-rendering",
@@ -166,24 +169,31 @@ pub(crate) struct Cascade<'a, 'i> {
 
 impl<'a, 'i> Cascade<'a, 'i> {
     pub(crate) fn new(doc: &'a Document<'i>, sheets: &[&str]) -> Self {
-        let wide = page_wide(doc);
+        Self::of(doc, sheets, &[])
+    }
+
+    /// The same, of the properties `also` too, by a variable or not.
+    pub(crate) fn of(doc: &'a Document<'i>, sheets: &[&str], also: &[&str]) -> Self {
+        let wide = page_size(doc);
         let mut rules = Vec::new();
         for css in sheets {
             read(&bare(css), None, false, 0, wide, &mut rules);
         }
-        let asked: HashSet<String> = rules
+        let mut asked: HashSet<String> = rules
             .iter()
             .flat_map(|r| &r.said)
             .filter(|s| KNOWN.contains(&s.name.as_str()) && crate::svg_css::asks(&s.value))
             .map(|s| s.name.clone())
+            .chain(also.iter().map(|n| n.to_string()))
             .collect();
-        // (And what says one part of what one of them says whole.)
+        for group in TOGETHER {
+            if group.iter().any(|n| asked.contains(*n)) {
+                asked.extend(group.iter().map(|n| n.to_string()));
+            }
+        }
         rules.retain(|r| {
-            r.said.iter().any(|s| {
-                s.name.starts_with("--")
-                    || asked.contains(&s.name)
-                    || whole_of(&s.name).is_some_and(|w| asked.contains(w))
-            })
+            let says = |s: &Said| s.name.starts_with("--") || asked.contains(&s.name);
+            r.said.iter().any(says)
         });
         let mut all = Cascade {
             doc,
@@ -284,6 +294,30 @@ impl<'a, 'i> Cascade<'a, 'i> {
         !elsewhere || self.spent()
     }
 
+    /// The families `n` is given itself: by its own style, by a sheet or by
+    /// its attribute.
+    pub(crate) fn family(&self, n: Node<'a, 'i>) -> Option<String> {
+        let is = |name: &str| matches!(name, "font-family" | "font");
+        let styled = n.attribute("style").and_then(|css| {
+            let said = declarations(&bare(css));
+            said.into_iter().rfind(|s| is(&s.name))
+        });
+        if let Some(said) = styled {
+            return Some(said.value.to_string());
+        }
+        let given = self.given(n);
+        if let Some((_, value)) = given
+            .iter()
+            .rfind(|(name, _)| is(name))
+            .and_then(|(_, values)| values.first())
+        {
+            return crate::svg_css::with_variables(value, &|v| {
+                self.variable(n, v).map(|v| v.to_string())
+            });
+        }
+        n.attribute("font-family").map(str::to_string)
+    }
+
     /// Whether the selectors took more than they may.
     fn spent(&self) -> bool {
         self.steps.get() == 0
@@ -373,6 +407,12 @@ impl<'a, 'i> Cascade<'a, 'i> {
         left > 0
     }
 
+    /// A variable's value to be written out on `n`, while there is room.
+    pub(crate) fn put_on(&self, n: Node<'a, 'i>, name: &str) -> Option<String> {
+        let value = self.variable(n, name)?;
+        self.room_for(work(&value)).then(|| value.to_string())
+    }
+
     /// Whether so many bytes more may be made.
     pub(crate) fn room_for(&self, bytes: usize) -> bool {
         let left = self.made.get().checked_sub(bytes);
@@ -433,11 +473,7 @@ impl<'a, 'i> Cascade<'a, 'i> {
             }
             let mut given: Vec<_> = all
                 .iter()
-                .filter(|(name, _)| {
-                    self.asked.contains(*name)
-                        || whole_of(name)
-                            .is_some_and(|w| self.asked.contains(w) && all.contains_key(w))
-                })
+                .filter(|(name, _)| self.asked.contains(*name))
                 .collect();
             given.sort_by_key(|(_, of)| of.last().map(|(important, at, _)| (*important, *at)));
             let given = given
@@ -594,22 +630,63 @@ impl<'a, 'i> Cascade<'a, 'i> {
     }
 }
 
-/// How wide a drawing is shown, for what its sheets ask of that.
-pub(crate) fn page_wide(doc: &Document) -> f32 {
-    doc.root_element()
-        .attribute("width")
-        .and_then(|w| w.trim().trim_end_matches("px").parse::<f32>().ok())
-        .unwrap_or(1000.0)
+/// How large a drawing is shown, for what its sheets ask of that.
+pub(crate) fn page_size(doc: &Document) -> (f32, f32) {
+    let root = doc.root_element();
+    let boxed: Vec<f32> = root
+        .attribute("viewBox")
+        .unwrap_or("")
+        .split([' ', ','])
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let side = |name: &str, i: usize| {
+        root.attribute(name)
+            .and_then(length)
+            .or(boxed.get(i).copied())
+            .unwrap_or(1000.0)
+    };
+    (side("width", 2), side("height", 3))
 }
 
-/// The property that says a part of its own and others with it, all at once.
-fn whole_of(name: &str) -> Option<&'static str> {
-    match name {
-        "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant"
-        | "font-stretch" => Some("font"),
-        "marker-start" | "marker-mid" | "marker-end" => Some("marker"),
-        _ => None,
-    }
+/// A length in pixels, or `None` for one that goes by something else.
+fn length(text: &str) -> Option<f32> {
+    let text = text.trim();
+    let at = text
+        .rfind(|c: char| c.is_ascii_digit() || c == '.')
+        .map_or(0, |i| i + 1);
+    let by = match text[at..].trim() {
+        "" | "px" => 1.0,
+        "em" | "rem" => 16.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        _ => return None,
+    };
+    text[..at].trim().parse::<f32>().ok().map(|v| v * by)
+}
+
+/// Properties that one of them says all at once: what any is given by a
+/// variable is weighed against what the rest are given.
+const TOGETHER: [&[&str]; 2] = [
+    &[
+        "font",
+        "font-size",
+        "font-family",
+        "font-weight",
+        "font-style",
+        "font-variant",
+        "font-stretch",
+    ],
+    &["marker", "marker-start", "marker-mid", "marker-end"],
+];
+
+/// How much work the reader has in a value: a time over each of its words
+/// that grows with the whole of it.
+fn work(value: &str) -> usize {
+    let words = value.bytes().filter(|b| matches!(b, b' ' | b',')).count();
+    value.len() + words.saturating_mul(value.len()) / 32
 }
 
 fn word(value: &str) -> String {
@@ -772,7 +849,7 @@ fn read(
     within: Option<&str>,
     layered: bool,
     depth: usize,
-    wide: f32,
+    wide: (f32, f32),
     out: &mut Vec<Rule>,
 ) {
     if depth > NESTED_MOST {
@@ -797,7 +874,7 @@ fn read(
         if let Some(at) = head.strip_prefix('@') {
             let (what, asks) = at.split_at(at.find([' ', '(', '\t', '\n']).unwrap_or(at.len()));
             let (reads, layer) = match what.to_ascii_lowercase().as_str() {
-                "media" => (on_a_screen(asks, wide), false),
+                "media" => (on_a_screen(asks, wide, false), false),
                 "supports" => (!asks.trim().to_ascii_lowercase().starts_with("not"), false),
                 "layer" => (true, true),
                 _ => (false, false),
@@ -846,7 +923,14 @@ fn within_it(of: &str, head: &str) -> Option<String> {
 }
 
 /// One rule: what it says itself, and the rules in it.
-fn rule(head: &str, body: &str, layered: bool, depth: usize, wide: f32, out: &mut Vec<Rule>) {
+fn rule(
+    head: &str,
+    body: &str,
+    layered: bool,
+    depth: usize,
+    wide: (f32, f32),
+    out: &mut Vec<Rule>,
+) {
     if depth > NESTED_MOST {
         return;
     }
@@ -932,42 +1016,65 @@ fn split(css: &str, at: u8) -> Vec<&str> {
     }
 }
 
-/// Whether what a `@media` asks is so of a picture on a light screen.
-pub(crate) fn on_a_screen(asks: &str, wide: f32) -> bool {
+/// Whether what a `@media` asks is so of a picture of this size on a light
+/// screen, and `otherwise` where it asks what is not known here.
+pub(crate) fn on_a_screen(asks: &str, size: (f32, f32), otherwise: bool) -> bool {
     let asks = asks.split_whitespace().collect::<Vec<_>>().join(" ");
     let asks = asks.to_ascii_lowercase();
+    let one = |one: &str| -> bool {
+        let one = one.trim();
+        let (not, one) = match one.strip_prefix("not ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, one),
+        };
+        let Some(of) = one.strip_prefix('(').and_then(|o| o.strip_suffix(')')) else {
+            return match one {
+                "all" | "screen" | "" => !not,
+                "print" | "speech" | "aural" | "braille" | "embossed" | "tty" | "handheld"
+                | "tv" | "projection" => not,
+                _ => otherwise,
+            };
+        };
+        feature(of, size).map_or(otherwise, |so| so != not)
+    };
     asks.split(',').any(|part| {
         let part = part.trim();
+        // (What is not so of a kind of screen and what it can do together.)
         let (not, part) = match part.strip_prefix("not ") {
-            Some(rest) => (true, rest),
-            None => (false, part.trim_start_matches("only ")),
+            Some(rest) if rest.contains(" and ") => (true, rest),
+            _ => (false, part.trim_start_matches("only ")),
         };
-        let so = part.split(" and ").all(|one| {
-            let one = one.trim();
-            let Some(of) = one.strip_prefix('(').and_then(|o| o.strip_suffix(')')) else {
-                return matches!(one, "all" | "screen" | "");
-            };
-            let (what, is) = of.split_once(':').unwrap_or((of, ""));
-            let (what, is) = (what.trim(), is.trim());
-            let length = || match is.strip_suffix("em") {
-                Some(ems) => ems
-                    .trim_end_matches('r')
-                    .parse::<f32>()
-                    .ok()
-                    .map(|v| v * 16.0),
-                None => is.trim_end_matches("px").trim().parse::<f32>().ok(),
-            };
-            match what {
-                "prefers-color-scheme" => is == "light" || is.is_empty(),
-                "forced-colors" | "inverted-colors" => is == "none",
-                "min-width" => length().is_some_and(|v| wide >= v),
-                "max-width" => length().is_some_and(|v| wide <= v),
-                "color" | "hover" => true,
-                what if what.starts_with("prefers-") => is == "no-preference",
-                _ => false,
-            }
-        });
+        let so = part.split(" or ").any(|any| any.split(" and ").all(one));
         so != not
+    })
+}
+
+/// One thing asked of a screen, or `None` for what is not known here.
+fn feature(of: &str, (wide, tall): (f32, f32)) -> Option<bool> {
+    let (what, is) = of.split_once(':').unwrap_or((of, ""));
+    let (what, is) = (what.trim(), is.trim());
+    let dots = || {
+        let number = is.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let number: f32 = number.trim().parse().ok()?;
+        Some(if is.ends_with("dpi") {
+            number / 96.0
+        } else {
+            number
+        })
+    };
+    Some(match what {
+        "prefers-color-scheme" => is == "light" || is.is_empty(),
+        "forced-colors" | "inverted-colors" => is == "none",
+        "min-width" => wide >= length(is)?,
+        "max-width" => wide <= length(is)?,
+        "min-height" => tall >= length(is)?,
+        "max-height" => tall <= length(is)?,
+        "orientation" => (is == "portrait") == (tall >= wide),
+        "min-resolution" | "-webkit-min-device-pixel-ratio" => dots()? <= 1.0,
+        "max-resolution" | "-webkit-max-device-pixel-ratio" => dots()? >= 1.0,
+        "color" | "hover" => true,
+        what if what.starts_with("prefers-") => is == "no-preference",
+        _ => return None,
     })
 }
 
