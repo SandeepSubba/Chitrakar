@@ -879,7 +879,9 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     };
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| e.to_string())?;
     let mut got = Gathered::default();
+    MASK_REGIONS.with(|r| r.borrow_mut().clear());
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
+    MASK_REGIONS.with(|r| r.borrow_mut().clear());
     match REFUSED_PICTURES.with(|n| n.replace(0)) {
         0 => {}
         // Or past the memory left for them: sound pictures dropped for
@@ -2203,8 +2205,21 @@ struct Carried {
 fn handed_down(data: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
     let turned = text.contains("gradientTransform") || text.contains("patternTransform");
-    if !(turned || text.contains("tspan")) || text.contains("<!ENTITY") {
+    if !(turned || text.contains("tspan")) {
         return None;
+    }
+    // (Illustrator says its namespaces so, which moves nothing. One with an
+    // element in it does, and what is where is not known.)
+    if text.contains("<!ENTITY") {
+        let within = text.split_once('[').and_then(|(_, t)| t.split_once("]>"));
+        let plain = within.is_some_and(|(said, _)| {
+            !said.contains("&#")
+                && !said.contains("&lt;")
+                && said.matches('<').count() == said.matches("<!").count()
+        });
+        if !plain {
+            return None;
+        }
     }
     let options = usvg::roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -2261,7 +2276,25 @@ fn handed_down(data: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
+    // What a sheet says of it outranks its attribute, and is not looked for.
+    let sheets: String = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("style"))
+        .flat_map(|n| n.children())
+        .filter_map(|c| c.text())
+        .collect::<Vec<_>>()
+        .concat()
+        .to_ascii_lowercase();
     let said = |n: &usvg::roxmltree::Node, what: &str| -> Option<String> {
+        let short = what.split('-').next().unwrap_or(what);
+        if sheets.contains(what) || sheets.contains(&format!("{short}:")) {
+            return None;
+        }
+        let css = n.attribute("style").unwrap_or("").to_ascii_lowercase();
+        let shorthand = css.split(';').filter_map(|d| d.split_once(':'));
+        if short != what && shorthand.into_iter().any(|(k, _)| k.trim() == short) {
+            return None;
+        }
         let styled = n.attribute("style").and_then(|css| {
             css.split(';')
                 .filter_map(|d| d.split_once(':'))
@@ -2296,7 +2329,9 @@ fn handed_down(data: &[u8]) -> Option<Vec<u8>> {
                 && !n.descendants().any(|d| {
                     let placed = ["x", "y", "dx", "dy", "textLength"];
                     placed.iter().any(|a| d.attribute(*a).is_some())
-                        || (d != n && said(&d, "font-size").is_some())
+                        || (d != n
+                            && (d.has_attribute("font-size")
+                                || d.attribute("style").is_some_and(|s| s.contains("font"))))
                 });
             if !(hidden || sizeless) {
                 break;
@@ -3538,6 +3573,27 @@ fn is_region(m: &usvg::Mask) -> bool {
 /// followed through as shapes.
 const TURNS_MOST: usize = 64;
 
+/// And how many pieces, of how many points in all, it is cut out in.
+const PIECES_MOST: usize = 96;
+const POINTS_MOST: usize = 4000;
+
+fn within_reason(group: &usvg::Group, left: &mut (usize, usize)) -> bool {
+    group.children().iter().all(|child| match child {
+        usvg::Node::Group(g) => within_reason(g, left),
+        usvg::Node::Path(p) => {
+            let points = p.data().points().len();
+            match (left.0.checked_sub(1), left.1.checked_sub(points)) {
+                (Some(pieces), Some(points)) => {
+                    *left = (pieces, points);
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    })
+}
+
 /// The region of a mask that holds some of it back again: a white box with
 /// a badge in black on it, which is how icons cut one shape out of another.
 /// Each piece in the order it is painted, the white added and the black
@@ -3551,6 +3607,11 @@ fn cut_region(m: &usvg::Mask) -> Option<Vec<Vec<[f32; 2]>>> {
     if m.kind() != usvg::MaskType::Luminance {
         return None;
     }
+    // Asked before any of it is worked out: a halftone's thousands of dots
+    // cut out of a page held it for minutes, and as a picture are as well
+    // seen.
+    let mut left = (PIECES_MOST, POINTS_MOST);
+    within_reason(m.root(), &mut left).then_some(())?;
     let mut pieces = Vec::new();
     painted_pieces(m.root(), &mut pieces).then_some(())?;
     let mut acc: Vec<Vec<[f32; 2]>> = Vec::new();
@@ -3775,6 +3836,14 @@ fn joined(pieces: Vec<Vec<Vec<[f32; 2]>>>) -> Vec<Vec<[f32; 2]>> {
     clusters.into_values().flat_map(|c| one_of(&c)).collect()
 }
 
+type Region = Vec<Vec<[f32; 2]>>;
+thread_local! {
+    /// What each mask of the file being read is as a region, by where it is
+    /// in the tree, and `None` for one that is not.
+    static MASK_REGIONS: std::cell::RefCell<std::collections::HashMap<usize, Option<Region>>> =
+        Default::default();
+}
+
 /// One mask's region placed by `at`, the referring group's placement, and
 /// narrowed by the mask on it, if that is a region too.
 ///
@@ -3782,14 +3851,24 @@ fn joined(pieces: Vec<Vec<Vec<[f32; 2]>>>) -> Vec<Vec<[f32; 2]>> {
 /// the same space as the first. It used to be looked for on the mask's
 /// *contents* instead, where usvg never puts it, so it was never applied.
 fn mask_region(m: &usvg::Mask, at: usvg::Transform) -> Option<Vec<Vec<[f32; 2]>>> {
-    let mut acc = if is_region(m) {
-        let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
-        collect_clip(m.root(), true, &mut rings);
-        joined(rings)
-    } else if m.mask().is_none() {
-        cut_region(m)?
-    } else {
-        return None;
+    // Once for all that wear it: worked out for each, a mask of a hundred
+    // pieces on two hundred tiles took half a minute.
+    let key = std::ptr::from_ref(m) as usize;
+    let mut acc = match MASK_REGIONS.with(|r| r.borrow().get(&key).cloned()) {
+        Some(known) => known?,
+        None => {
+            let made = if is_region(m) {
+                let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
+                collect_clip(m.root(), true, &mut rings);
+                Some(joined(rings))
+            } else if m.mask().is_none() {
+                cut_region(m)
+            } else {
+                None
+            };
+            MASK_REGIONS.with(|r| r.borrow_mut().insert(key, made.clone()));
+            made?
+        }
     };
     // Nothing drawn in it lets nothing through.
     if acc.is_empty() {
@@ -7474,27 +7553,43 @@ fn stroke_rings(
     s: &usvg::Stroke,
     abs: usvg::Transform,
 ) -> Option<Vec<Vec<[f32; 2]>>> {
-    let mut rings = rings_in(path, abs);
-    if rings.is_empty() {
+    // Drawn as large as it is seen and then squashed as it is, pen and all:
+    // by a pen of the mean width, a line under an uneven scale or a slant
+    // was as wide one way as the other.
+    let (sx, sy) = abs.get_scale();
+    let k = sx.abs().max(sy.abs());
+    if !(k > 0.0 && k.is_finite()) {
         return None;
     }
-    let main = rings.remove(0);
-    let shape = VectorShape::Path {
-        points: main.points,
-        closed: main.closed,
-        smooth: false,
-        handles: main.handles,
-        subpaths: rings.iter().map(Ring::flattened).collect(),
-    };
-    let (sx, sy) = abs.get_scale();
+    let (straight, uneven) = (
+        usvg::Transform::from_scale(k, k),
+        abs.pre_scale(1.0 / k, 1.0 / k),
+    );
+    let rings = rings_in(path, straight);
     let black = AuthoredColor::Srgb {
         r: 0.0,
         g: 0.0,
         b: 0.0,
         a: 1.0,
     };
-    let pen = pen_of(s, black, (sx.abs() + sy.abs()) / 2.0)?;
-    chitrakar_render::stroke_outline(&shape, &pen)
+    let pen = pen_of(s, black, k)?;
+    // Each line of it on its own: a path's others are read as closed, and
+    // an icon's eyes and open smile had the smile filled in.
+    let lines: Option<Vec<_>> = rings
+        .into_iter()
+        .map(|line| {
+            let shape = VectorShape::Path {
+                points: line.points,
+                closed: line.closed,
+                smooth: false,
+                handles: line.handles,
+                subpaths: Vec::new(),
+            };
+            chitrakar_render::stroke_outline(&shape, &pen)
+        })
+        .collect();
+    let lines = lines.filter(|l| !l.is_empty())?;
+    Some(placed(joined(lines), uneven))
 }
 
 /// A file's stroke as the engine's: its pen, dashes, ends and corners,
@@ -8766,6 +8861,33 @@ mod tests {
         // Black first holds nothing back, and black alone lets nothing by.
         assert_eq!(seen(&format!("{slash}{box_}")), (false, 255, 255, 255));
         assert_eq!(seen(slash).1, 0);
+        // Two lines of one path, neither closed: an eye and a mouth, whose
+        // middle is not filled in.
+        let two =
+            r##"<path d="M6 8h4M7 13q5 7 10 0" fill="none" stroke="#000" stroke-width="2"/>"##;
+        let frame = {
+            let doc = brought_in(&icon(&format!("{box_}{two}")), 24, 24);
+            assert!(!format!("{doc:?}").contains("Raster {"));
+            chitrakar_render::render(&doc).unwrap()
+        };
+        assert!(frame.get(12, 14).a > 0.9, "the mouth is a line");
+        assert!(frame.get(12, 16).a < 0.3 && frame.get(8, 7).a < 0.6);
+        // A pen squashed with its shape: twenty wide and two tall.
+        let squashed = r##"<path d="M12 0V24M0 12H24" transform="translate(12 12) scale(5 .5) translate(-12 -12)" fill="none" stroke="#000" stroke-width="2"/>"##;
+        let frame =
+            chitrakar_render::render(&brought_in(&icon(&format!("{box_}{squashed}")), 24, 24))
+                .unwrap();
+        assert!(
+            frame.get(8, 7).a < 0.05 && frame.get(5, 8).a > 0.9,
+            "ten across"
+        );
+        // Thousands of holes are a picture, and at once.
+        let dots: String = (0..3000)
+            .map(|i| format!(r#"<circle cx="{}" cy="{}" r=".2"/>"#, i % 24, i / 125))
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(seen(&format!("{box_}{dots}")).0);
+        assert!(started.elapsed().as_secs() < 20);
         // A grey is a shade still.
         let grey = r##"<circle cx="12" cy="12" r="6" fill="#888"/>"##;
         assert!(seen(&format!("{box_}{grey}")).0);
@@ -8909,6 +9031,21 @@ mod tests {
             assert_eq!(at(&placed(t), x, y), [255, 0, 0, 255], "{t}");
             assert_eq!(at(&placed(t), 90, 50)[3], 0, "{t}");
         }
+
+        // Said in a file that names its namespaces as Illustrator does.
+        let named = format!(
+            r##"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x" [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]>
+              <svg xmlns="&ns_svg;" width="100" height="60"><linearGradient id="a" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="160" gradientTransform="translate(0 -100)">{stops}</linearGradient>
+              <linearGradient id="b" href="#a" x1="0" y1="100" x2="0" y2="160"/><rect width="100" height="60" fill="url(#b)"/></svg>"##
+        );
+        let frame = chitrakar_render::render(&brought_in(&named, 100, 60)).unwrap();
+        assert!(frame.get(50, 10).r > 0.9 && frame.get(50, 50).b > 0.9);
+        // Turned about its own box, which is not read, it stays in its place.
+        let own_box = r##"<rect style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)" x="60" y="10" width="20" height="20" fill="#f00"/>"##;
+        assert_eq!(at(own_box, 70, 20), [255, 0, 0, 255]);
+        // Words a sheet shows are shown, whatever their attribute says.
+        let shown = r##"<style>.on{display:inline}</style><text x="10" y="50" font-size="40" font-family="DejaVu Sans"><tspan class="on" display="none">████</tspan></text>"##;
+        assert_eq!(at(shown, 20, 40)[3], 255);
 
         let words = |head: &str| {
             format!(

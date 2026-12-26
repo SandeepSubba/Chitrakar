@@ -101,7 +101,7 @@ pub fn glyphs_by_stretch(spec: &TextSpec) -> HashMap<String, std::collections::B
         let mut joined: Option<(usize, usize, TextSpec)> = None;
         // (Offsets into the line, as `pieces_in` gives them.)
         for (from, to, run) in pieces_in(spec, *at, line.len()) {
-            let look = styled(spec, run.map(|i| &spec.runs[i]));
+            let look = spec.styling_under(run.map(|i| &spec.runs[i]));
             stretches.push((from, to, look.clone()));
             joined = match joined.take() {
                 Some((a, b, was))
@@ -1643,72 +1643,9 @@ struct Setting {
     lean: bool,
     /// The rasterizer thickens them itself.
     thicken: bool,
-}
-
-/// The styling of one piece of a block (`TextSpec::styling_under`), and with
-/// it, where it is bold or italic, the words set so: what says whether the
-/// family's own cut has the letters for them (`setting`).
-fn styled(spec: &TextSpec, run: Option<&chitrakar_doc::StyleRun>) -> TextSpec {
-    let mut styling = spec.styling_under(run);
-    if styling.bold || styling.italic {
-        styling.text = match run {
-            Some(run) => spec.text.get(run.start..run.end).unwrap_or("").to_string(),
-            None => own_words(spec).into_owned(),
-        };
-    }
-    styling
-}
-
-/// The words of a block that no run of it is over.
-fn own_words(spec: &TextSpec) -> std::borrow::Cow<'_, str> {
-    if spec.runs.is_empty() {
-        return (&spec.text).into();
-    }
-    let (mut out, mut from) = (String::new(), 0usize);
-    for run in &spec.runs {
-        out.push_str(spec.text.get(from..run.start).unwrap_or(""));
-        from = from.max(run.end);
-    }
-    out.push_str(spec.text.get(from..).unwrap_or(""));
-    out.into()
-}
-
-/// Whether `cut` has no glyph for some letter of `words` that `face` has one
-/// for: Italic pressed on Arabic in DejaVu Sans Mono made a row of boxes of
-/// it, its oblique having none.
-fn lacks_letters(cut: &'static Fonts, face: &'static Fonts, words: &str) -> bool {
-    use std::hash::{Hash, Hasher};
-    type Known = std::collections::HashMap<(usize, usize, u64), bool>;
-    thread_local! {
-        static KNOWN: std::cell::RefCell<Known> = Default::default();
-    }
-    if words.is_empty() || std::ptr::eq(cut, face) {
-        return false;
-    }
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    words.hash(&mut hash);
-    let key = (
-        std::ptr::from_ref(cut) as usize,
-        std::ptr::from_ref(face) as usize,
-        hash.finish(),
-    );
-    if let Some(known) = KNOWN.with(|k| k.borrow().get(&key).copied()) {
-        return known;
-    }
-    let mut seen = std::collections::HashSet::new();
-    let lacks = words
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .filter(|c| seen.insert(*c))
-        .any(|c| cut.font.glyph_id(c).0 == 0 && face.font.glyph_id(c).0 != 0);
-    KNOWN.with(|k| {
-        let mut k = k.borrow_mut();
-        if k.len() >= 8192 {
-            k.clear();
-        }
-        k.insert(key, lacks);
-    });
-    lacks
+    /// What a letter the twin has none for is made from: the block's own
+    /// face, with what the rasterizer then supplies (lean, thicken).
+    made: Option<(&'static Fonts, bool, bool)>,
 }
 
 fn setting(spec: &TextSpec) -> Setting {
@@ -1717,6 +1654,7 @@ fn setting(spec: &TextSpec) -> Setting {
         twin: None,
         lean,
         thicken,
+        made: None,
     };
     if !spec.bold && !spec.italic {
         return own(false, false);
@@ -1750,18 +1688,15 @@ fn setting(spec: &TextSpec) -> Setting {
         (false, true) => &[(&["Bold"], false, false)],
         (false, false) => &[(&["Italic", "Oblique"], false, false)],
     };
+    let made = (upright_for(spec), lean, thicken);
     for (cuts, thicken, lean) in candidates {
         if let Some((name, fonts)) = twin_of(base, cuts) {
-            // (One without the letters is no cut of theirs: made from the
-            // face itself, as where there is none.)
-            if lacks_letters(fonts, upright_for(spec), &own_words(spec)) {
-                continue;
-            }
             return Setting {
                 fonts,
                 twin: Some(name),
                 lean: *lean,
                 thicken: *thicken,
+                made: Some(made),
             };
         }
     }
@@ -1842,7 +1777,7 @@ fn upright_for(spec: &TextSpec) -> &'static Fonts {
 pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
     let mut names = Vec::new();
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-        let styling = styled(spec, run);
+        let styling = spec.styling_under(run);
         let base = if styling.font.is_empty() {
             DEFAULT_FONT
         } else {
@@ -1869,7 +1804,7 @@ pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
 pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut families = Vec::new();
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-        let styling = styled(spec, run);
+        let styling = spec.styling_under(run);
         let base = styling.font.as_str();
         if base.is_empty() || base == DEFAULT_FONT || families.iter().any(|f| f == base) {
             continue;
@@ -1903,7 +1838,7 @@ pub fn faces_used(spec: &TextSpec) -> Vec<String> {
     // The block's own face and twin, then each style run's — a run can
     // name a face of its own, and it has to travel with the file too.
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-        let styling = styled(spec, run);
+        let styling = spec.styling_under(run);
         let mut add = |name: String| {
             if !name.is_empty() && !names.contains(&name) {
                 names.push(name);
@@ -1969,10 +1904,9 @@ fn lean_room(spec: &TextSpec, font: &impl ScaleFont<&'static FontRef<'static>>) 
     // block does: asked of the block alone, the room was none, and the
     // top of a leaning "d" at the line's end was cut off flat.
     let leans = synthesized_lean(spec)
-        || spec
-            .runs
-            .iter()
-            .any(|run| run.italic == Some(true) && synthesized_lean(&styled(spec, Some(run))));
+        || spec.runs.iter().any(|run| {
+            run.italic == Some(true) && synthesized_lean(&spec.styling_under(Some(run)))
+        });
     if leans {
         (SLANT * -font.descent(), SLANT * font.ascent())
     } else {
@@ -2040,6 +1974,9 @@ struct Shaped {
     /// A list item's marker rather than its text: drawn as any glyph is,
     /// but standing for no byte of the block, and under no band.
     marker: bool,
+    /// Its cut has no such letter: it is one of the block's own face, leaned
+    /// or thickened (`Setting::made`).
+    made: bool,
 }
 
 /// Shape one line: the font decides which glyphs the text becomes and where
@@ -2097,9 +2034,9 @@ fn shape_line_in(
     let mut k = 0;
     while k < pieces.len() {
         let (from, to, run, rtl) = pieces[k];
-        let styling = styled(spec, run.map(|i| &spec.runs[i]));
+        let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
         let alike = |other: Option<usize>| {
-            let theirs = styled(spec, other.map(|i| &spec.runs[i]));
+            let theirs = spec.styling_under(other.map(|i| &spec.runs[i]));
             std::ptr::eq(fonts_for(&theirs), fonts_for(&styling))
                 && theirs.size == styling.size
                 && theirs.letter_spacing == styling.letter_spacing
@@ -2475,7 +2412,8 @@ fn shape_piece(
     pen: &mut f32,
     glyphs: &mut Vec<Shaped>,
 ) {
-    let fonts = fonts_for(spec);
+    let set = setting(spec);
+    let fonts = set.fonts;
     let face = &fonts.face;
     let px = spec.size.max(0.1) * scale;
     // `size` is ab_glyph's scale — pixels per ascent-to-descent height, not
@@ -2501,7 +2439,69 @@ fn shape_piece(
         breaks,
     );
     glyphs.reserve(out.len());
+    let lacking = match set.made {
+        Some((own, ..)) if out.iter().any(|g| g.glyph == 0) => lacking_in(piece, &out, own),
+        _ => Vec::new(),
+    };
+    let mut lacking = lacking.into_iter().peekable();
     for (i, g) in out.iter().enumerate() {
+        // Letters the cut has none for, from the face itself, a stretch of
+        // them at once so that they join: a peso sign in a bold headline was
+        // a box, and Arabic in a face whose italic is Latin a row of them.
+        // (Made of that face whole for the one sign, every other letter of
+        // the headline changed.)
+        if let Some((first, last, lo, hi)) = lacking.peek().copied() {
+            if i > first {
+                if i == last {
+                    lacking.next();
+                }
+                continue;
+            }
+            if i == first {
+                if i == last {
+                    lacking.next();
+                }
+                let Some((own, _, thicken)) = set.made else {
+                    continue;
+                };
+                let unit = px / own.font.height_unscaled();
+                let heavier = if thicken { WEIGHT * px } else { 0.0 };
+                let within: Vec<usize> = breaks
+                    .iter()
+                    .filter(|b| **b > lo && **b < hi)
+                    .map(|b| b - lo)
+                    .collect();
+                let (before, after) = context;
+                let near = shaped(
+                    own,
+                    &own.face,
+                    &piece[lo..hi],
+                    (
+                        &format!("{before}{}", &piece[..lo]),
+                        &format!("{}{after}", &piece[hi..]),
+                    ),
+                    spec.letter_spacing == 0.0,
+                    rtl,
+                    &within,
+                );
+                for (k, g) in near.iter().enumerate() {
+                    let ends = near.get(k + 1).is_none_or(|n| n.cluster != g.cluster);
+                    let extra = if ends { heavier } else { 0.0 };
+                    glyphs.push(Shaped {
+                        id: ab_glyph::GlyphId(g.glyph as u16),
+                        x: *pen + g.x_offset as f32 * unit,
+                        y: -(g.y_offset as f32) * unit,
+                        advance: g.x_advance as f32 * unit + extra,
+                        cluster: from + lo + g.cluster as usize,
+                        run,
+                        marker: false,
+                        made: true,
+                    });
+                    *pen += g.x_advance as f32 * unit + extra + if ends { track } else { 0.0 };
+                }
+                continue;
+            }
+        }
         // Tracking, and a thickened glyph's extra width, come once a
         // letter as it is read — after the last glyph of its cluster — not
         // after every glyph: a face that sets "é" as an e and an accent
@@ -2517,9 +2517,57 @@ fn shape_piece(
             cluster: from + g.cluster as usize,
             run,
             marker: false,
+            made: false,
         });
         *pen += g.x_advance as f32 * unit + extra + if ends { track } else { 0.0 };
     }
+}
+
+/// The stretches of `piece`, shaped as `out`, that its cut has no letters for
+/// and `own` has: the first and the last glyph of each, and the bytes it is.
+fn lacking_in(
+    piece: &str,
+    out: &[Placed],
+    own: &'static Fonts,
+) -> Vec<(usize, usize, usize, usize)> {
+    let mut starts: Vec<usize> = out.iter().map(|g| g.cluster as usize).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let bytes = |c: usize| {
+        let next = starts.partition_point(|&s| s <= c);
+        (c, starts.get(next).copied().unwrap_or(piece.len()))
+    };
+    let mut stretches: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < out.len() {
+        let mut last = i;
+        while out
+            .get(last + 1)
+            .is_some_and(|g| g.cluster == out[i].cluster)
+        {
+            last += 1;
+        }
+        let (lo, hi) = bytes(out[i].cluster as usize);
+        let lacks = out[i..=last].iter().any(|g| g.glyph == 0)
+            && piece.get(lo..hi).is_some_and(|text| {
+                !text.is_empty()
+                    && text
+                        .chars()
+                        .all(|c| own.font.glyph_id(c).0 != 0 || joins_the_last(c))
+            });
+        if lacks {
+            match stretches.last_mut() {
+                // (Rightward the next begins where the last ended, and
+                // leftward it ends where that began.)
+                Some(s) if s.1 + 1 == i && (s.3 == lo || s.2 == hi) => {
+                    *s = (s.0, last, s.2.min(lo), s.3.max(hi));
+                }
+                _ => stretches.push((i, last, lo, hi)),
+            }
+        }
+        i = last + 1;
+    }
+    stretches
 }
 
 /// One glyph as the shaper places it, in the face's own units.
@@ -2885,7 +2933,7 @@ fn line_metrics(spec: &TextSpec, line: &str, at: usize, scale: f32) -> (f32, f32
     let pieces = pieces_in(spec, at, len);
     let mut best: Option<(f32, f32)> = None;
     for (_, _, run) in pieces {
-        let styling = styled(spec, run.map(|i| &spec.runs[i]));
+        let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
         let m = measure(&styling);
         // Raised, a run stands that much taller over the baseline, which
         // moves the baseline down; lowered, it hangs that much further
@@ -2989,7 +3037,7 @@ fn list_marks(spec: &TextSpec, scale: f32) -> (Vec<Option<Mark>>, f32) {
             para_at += paragraph.len() + 1;
             let text = marker?;
             let run = pieces_in(spec, at, 1).first().and_then(|p| p.2);
-            let styling = styled(spec, run.map(|i| &spec.runs[i]));
+            let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
             let (mut pen, mut glyphs) = (0f32, Vec::new());
             shape_piece(
                 &text,
@@ -3054,7 +3102,7 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
         // up out of advances.
         let across = stretches(spec, &glyphs, left, width);
         for (k, &(x0, x1, run)) in across.iter().enumerate() {
-            let styling = styled(spec, run.map(|i| &spec.runs[i]));
+            let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
             // As far as the next begins, where that has the same line and only
             // the letters' own spacing lies between: a line under spaced
             // letters broke at each end of a word in another colour. (A
@@ -3063,7 +3111,7 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
                 Some(&(next, _, after))
                     if next > x1
                         && next - x1 <= tracking(&styling, scale) + 0.01 * scale
-                        && on(&styled(spec, after.map(|i| &spec.runs[i]))) =>
+                        && on(&spec.styling_under(after.map(|i| &spec.runs[i]))) =>
                 {
                     next
                 }
@@ -3193,6 +3241,8 @@ impl Guide {
 struct AlongGlyph {
     /// Which of the block's style runs set this glyph, if any.
     run: Option<usize>,
+    /// Made from the block's own face, its cut lacking it (`Shaped::made`).
+    made: bool,
     id: ab_glyph::GlyphId,
     origin: [f32; 2],
     angle: f32,
@@ -3231,6 +3281,7 @@ fn along_glyphs(spec: &TextSpec, scale: f32) -> (Vec<AlongGlyph>, String) {
             angle: t[1].atan2(t[0]),
             cluster: g.cluster,
             run: g.run,
+            made: g.made,
         });
     }
     (out, line)
@@ -3306,7 +3357,7 @@ fn along_outlines(
     let mut out = Vec::with_capacity(glyphs.len());
     let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     for g in glyphs {
-        let cut = cuts.cut(g.run);
+        let cut = cuts.cut(g.run, g.made);
         let px = cut.px;
         let font = cut.fonts.font.as_scaled(px);
         // A glyph on a guide is turned to follow it, so the thickening
@@ -3692,9 +3743,15 @@ pub struct PlacedText {
 
 /// The name of the face a block draws with.
 fn face_name(spec: &TextSpec) -> String {
-    if let Some(twin) = setting(spec).twin {
-        return twin;
+    match setting(spec).twin {
+        Some(twin) => twin,
+        None => own_face_name(spec),
     }
+}
+
+/// The name of the face a block asks for by its own, whatever cut of it is
+/// drawn.
+fn own_face_name(spec: &TextSpec) -> String {
     if !spec.font.is_empty() && spec.font != DEFAULT_FONT && has_font(&spec.font) {
         spec.font.clone()
     } else {
@@ -3751,9 +3808,9 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
     // out of a PDF read "The quick fox … brown", and a search for "brown
     // fox" found nothing.
     let last_run = spec.runs.len();
-    let mut by_run: Vec<(usize, Vec<PlacedGlyph>)> = Vec::new();
-    let mut push = |run: Option<usize>, glyph: PlacedGlyph| {
-        let at = run.map_or(0, |i| i + 1).min(last_run);
+    let mut by_run: Vec<((usize, bool), Vec<PlacedGlyph>)> = Vec::new();
+    let mut push = |run: Option<usize>, made: bool, glyph: PlacedGlyph| {
+        let at = (run.map_or(0, |i| i + 1).min(last_run), made);
         match by_run.last_mut() {
             Some((was, glyphs)) if *was == at => glyphs.push(glyph),
             _ => by_run.push((at, vec![glyph])),
@@ -3765,6 +3822,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
         for (g, text) in along.iter().zip(cluster_texts(&line, &clusters)) {
             push(
                 g.run,
+                g.made,
                 PlacedGlyph {
                     id: g.id.0,
                     x: g.origin[0],
@@ -3798,6 +3856,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
             for (g, text) in shaped.iter().zip(texts) {
                 push(
                     g.run,
+                    g.made,
                     PlacedGlyph {
                         id: g.id.0,
                         x: start + g.x,
@@ -3811,10 +3870,18 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
     }
 
     let mut runs = Vec::new();
-    for (at, glyphs) in by_run {
+    for ((at, made), glyphs) in by_run {
         let which = (at > 0).then(|| &spec.runs[at - 1]);
-        let styling = styled(spec, which);
-        let fonts = fonts_for(&styling);
+        let styling = spec.styling_under(which);
+        let set = setting(&styling);
+        let (fonts, lean, thicken) = match set.made {
+            Some(own) if made => own,
+            _ => (set.fonts, set.lean, set.thicken),
+        };
+        let name = match set.made {
+            Some(_) if made => own_face_name(&styling),
+            _ => face_name(&styling),
+        };
         let upem = fonts.font.units_per_em().unwrap_or(1000.0);
         runs.push(PlacedRun {
             face: FaceFile {
@@ -3824,16 +3891,16 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
                 ascent: fonts.font.ascent_unscaled(),
                 descent: fonts.font.descent_unscaled(),
                 glyph_count: fonts.font.glyph_count(),
-                name: face_name(&styling),
+                name,
             },
             em: styling.size.max(0.1) * upem / fonts.font.height_unscaled(),
             fill: styling.fill.clone(),
-            lean: if synthesized_lean(&styling) {
-                SLANT
+            lean: if lean { SLANT } else { 0.0 },
+            thicken: if thicken {
+                WEIGHT * styling.size.max(0.1)
             } else {
                 0.0
             },
-            thicken: smear(&styling, 1.0),
             family: if styling.font.is_empty() {
                 DEFAULT_FONT.to_string()
             } else {
@@ -3850,7 +3917,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
         } else {
             decoration_bands(spec, &l, 1.0)
                 .into_iter()
-                .map(|(band, run)| (band, styled(spec, run.map(|i| &spec.runs[i])).fill))
+                .map(|(band, run)| (band, spec.styling_under(run.map(|i| &spec.runs[i])).fill))
                 .collect()
         },
         runs,
@@ -4077,6 +4144,28 @@ pub fn em_of(spec: &TextSpec) -> f32 {
     spec.size.max(0.1) * fonts.font.units_per_em().unwrap_or(1000.0) / fonts.font.height_unscaled()
 }
 
+/// What a block's own words are set in, for the box typed in over them: the
+/// face drawn from and the block's own, by the names they are registered
+/// under, the em, and whether the letters are leaned and thickened here.
+pub struct WordsFace {
+    pub face: String,
+    pub own: String,
+    pub em: f32,
+    pub lean: bool,
+    pub thicken: bool,
+}
+
+pub fn words_face(spec: &TextSpec) -> WordsFace {
+    let set = setting(spec);
+    WordsFace {
+        face: face_name(spec),
+        own: own_face_name(spec),
+        em: em_of(spec),
+        lean: set.lean,
+        thicken: set.thicken,
+    }
+}
+
 /// [`SetLine::turns`]. None in a line with anything read right to left in
 /// it, whose places on the page are not in the order it is written.
 fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)> {
@@ -4090,7 +4179,7 @@ fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)
     // the italic is another face, which it does not kern across, and the
     // rest of the line stood several pixels out of its place, off its own
     // underline.
-    let leans = |run: Option<usize>| styled(spec, run.map(|i| &spec.runs[i])).italic;
+    let leans = |run: Option<usize>| spec.styling_under(run.map(|i| &spec.runs[i])).italic;
     let mut at: Vec<usize> = pieces_in(spec, l.lines[line_no].1, line.len())
         .windows(2)
         .filter(|w| leans(w[0].2) != leans(w[1].2))
@@ -4831,6 +4920,9 @@ struct Cut {
 /// block's own styling, which is what a piece under no run uses.
 struct Palette {
     cuts: Vec<Cut>,
+    /// What each cut's letters that it has none for are made of, where that
+    /// is another face.
+    made: Vec<Option<Cut>>,
     /// The colour each cut inks in, in the same order.
     colors: Vec<AuthoredColor>,
 }
@@ -4838,9 +4930,10 @@ struct Palette {
 impl Palette {
     fn of(spec: &TextSpec, scale: f32) -> Palette {
         let mut cuts = Vec::with_capacity(spec.runs.len() + 1);
+        let mut made = Vec::with_capacity(spec.runs.len() + 1);
         let mut colors: Vec<AuthoredColor> = Vec::new();
         for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-            let styling = styled(spec, run);
+            let styling = spec.styling_under(run);
             // Colours are pooled: two runs asking for the same red share
             // one entry, so a block coloured in two shades keeps two.
             let tint = colors
@@ -4850,26 +4943,32 @@ impl Palette {
                     colors.push(styling.fill.clone());
                     colors.len() - 1
                 });
-            cuts.push(Cut {
-                fonts: fonts_for(&styling),
-                px: styling.size.max(0.1) * scale,
-                slant: if synthesized_lean(&styling) {
-                    SLANT
-                } else {
-                    0.0
-                },
-                passes: smear_passes(smear(&styling, scale)),
+            let px = styling.size.max(0.1) * scale;
+            let cut = |fonts: &'static Fonts, lean: bool, thicken: bool| Cut {
+                fonts,
+                px,
+                slant: if lean { SLANT } else { 0.0 },
+                passes: smear_passes(if thicken { WEIGHT * px } else { 0.0 }),
                 tint: tint.min(u16::MAX as usize) as u16,
-            });
+            };
+            let set = setting(&styling);
+            cuts.push(cut(set.fonts, set.lean, set.thicken));
+            made.push(set.made.map(|(own, lean, thicken)| cut(own, lean, thicken)));
         }
-        Palette { cuts, colors }
+        Palette { cuts, made, colors }
     }
 
-    fn cut(&self, run: Option<usize>) -> &Cut {
+    /// The cut a glyph is drawn from: its run's, or what stands in for that
+    /// where it has no such letter.
+    fn cut(&self, run: Option<usize>, made: bool) -> &Cut {
         // A run index past the end cannot happen — the pieces come from
         // the block's own runs — but reading the block's styling is the
         // right answer if it ever did.
-        &self.cuts[run.map_or(0, |i| i + 1).min(self.cuts.len() - 1)]
+        let at = run.map_or(0, |i| i + 1).min(self.cuts.len() - 1);
+        match &self.made[at] {
+            Some(cut) if made => cut,
+            _ => &self.cuts[at],
+        }
     }
 
     /// Whether the block is set in more than one colour, and so needs
@@ -5008,7 +5107,7 @@ pub fn rasterize_on_grid(spec: &TextSpec, scale: f32, phase: [f32; 2]) -> TextRa
         let (glyphs, start, _) = set_line(spec, &l, line_no, scale);
         let start = start + phase[0] + pad;
         for g in glyphs {
-            let cut = cuts.cut(g.run);
+            let cut = cuts.cut(g.run, g.made);
             let face = cut.fonts.font.as_scaled(cut.px);
             for shift in &cut.passes {
                 let glyph = g.id.with_scale_and_position(
@@ -5052,7 +5151,7 @@ pub fn rasterize_on_grid(spec: &TextSpec, scale: f32, phase: [f32; 2]) -> TextRa
             band[2] + phase[0] + pad,
             band[3] + phase[1] + pad,
         ];
-        let tint = cuts.cut(whose).tint;
+        let tint = cuts.cut(whose, false).tint;
         for y in (y0.floor().max(0.0) as u32)..(y1.ceil().max(0.0) as u32).min(height) {
             let cy = share(y, y0, y1);
             for x in (x0.floor().max(0.0) as u32)..(x1.ceil().max(0.0) as u32).min(width) {
@@ -6753,8 +6852,8 @@ mod tests {
                 "{font} {bold} {italic}"
             );
         }
-        // A cut with none of the letters is none of theirs, and one of the
-        // words that has them still is.
+        // A letter its cut has none for is made from the face itself, and
+        // the rest of the words are the cut's still.
         register_font("Wide", FONT_BYTES.to_vec()).unwrap();
         const OBLIQUE: &[u8] =
             include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
@@ -6762,11 +6861,23 @@ mod tests {
         let mut words = spec("\u{633}\u{644} ok", 32.0);
         words.font = "Wide".into();
         words.italic = true;
-        let s = setting(&words);
-        assert_eq!((s.twin, s.lean), (None, true));
-        words.text = "ok".into();
-        assert_eq!(setting(&words).twin, twin("Wide Italic"));
-        words.text = "\u{633}\u{644} ok".into();
+        let faces = |words: &TextSpec| -> Vec<(String, bool, String)> {
+            let said = |r: &PlacedRun| r.glyphs.iter().map(|g| g.text.as_str()).collect();
+            placed(words)
+                .runs
+                .iter()
+                .map(|r| (r.face.name.clone(), r.lean > 0.0, said(r)))
+                .collect()
+        };
+        let own = |lean: bool, text: &str| ("Wide".to_string(), lean, text.to_string());
+        let cut = |text: &str| ("Wide Italic".to_string(), false, text.to_string());
+        // (Read leftward, the Arabic stands last.)
+        assert_eq!(faces(&words), [cut("ok "), own(true, "\u{644}\u{633}")]);
+        assert!(placed(&words).runs[1].glyphs.iter().all(|g| g.id != 0));
+        let mut one = words.clone();
+        one.text = "a\u{633}b".into();
+        let drawn = faces(&one);
+        assert_eq!(drawn, [cut("a"), own(true, "\u{633}"), cut("b")]);
         words.runs = vec![chitrakar_doc::StyleRun {
             start: 5,
             end: 7,
@@ -6779,11 +6890,8 @@ mod tests {
             size: None,
             baseline: None,
         }];
-        assert_eq!(
-            setting(&styled(&words, Some(&words.runs[0]))).twin,
-            twin("Wide Italic")
-        );
-        assert_eq!(setting(&styled(&words, None)).twin, None);
+        let last = faces(&words).pop();
+        assert_eq!(last, Some(own(true, "\u{644}\u{633}")));
         // A family whose own name ends in none of these is what it is.
         assert_eq!(cut_of("Acme"), ("Acme", false, false));
         assert_eq!(

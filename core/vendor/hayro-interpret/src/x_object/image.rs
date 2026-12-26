@@ -166,8 +166,15 @@ impl<'a> ImageXObject<'a> {
             soft_mask = None;
         }
 
+        // Chitrakar: a stencil's paint is as opaque as what is painted now
+        // is already, and it was faded twice.
+        let alpha = if self.kind.is_mask() {
+            1.0
+        } else {
+            context.get().graphics_state.non_stroke_alpha
+        };
         device.push_transparency_group(
-            context.get().graphics_state.non_stroke_alpha,
+            alpha,
             std::mem::take(&mut soft_mask),
             blend_mode,
         );

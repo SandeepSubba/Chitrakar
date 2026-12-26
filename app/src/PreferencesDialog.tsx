@@ -347,7 +347,7 @@ export function PreferencesDialog({
       // editor reads it when a tool is picked by it.
       const latin = /^Key([A-Z])$/.exec(e.code);
       const pressed =
-        latin && e.key.length === 1 && !/^[\x20-\x7e]$/.test(e.key)
+        latin && !/[\x20-\x7e]/.test(e.key)
           ? latin[1].toLowerCase()
           : // And a digit's key is that digit, on a French keyboard too.
             /^Digit[0-9]$/.test(e.code)

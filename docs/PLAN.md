@@ -235,6 +235,11 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-ninth: a long bold
+     text taking seconds a key and one missing sign changing a whole headline, both
+     the fifty-sixth's own; a press in the typing box landing two letters off in a
+     font the person added; a PSD of a large photograph stopping the engine; and a
+     smile cut out of an icon filled in, the fifty-eighth's.
      The hundred-and-fifty-eighth: a pinch leaving a
      stub of the crop frame; Find edges leaving letters without theirs; a mask's
      cut-out in an SVG icon coming in as 24 pixels; and a Save pressed as a
@@ -13740,6 +13745,37 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-ninth audit (December 2026).** Its check of
+  round 158: a mask cut out by lines strokes each line of a path on its own, as it
+  is squashed (`stroke_rings`), where an open smile was filled in, and one of more
+  than a hundred pieces is a picture again (`within_reason`), where a halftone held
+  the page for minutes; an element placed by its own box is left where it is; words
+  a sheet shows are not taken out for their attribute; Illustrator's files, which
+  name their namespaces by entities, have their gradients' transforms; a rule that
+  fades a little keeps its outline; and a stencil in a PDF fades once. Limits: words
+  hidden by a class at the head of a text still send the rest to the corner.
+  Its editing pass, text: a letter a bold or an italic cut has none for is
+  made from the family's own face, a stretch at a time (`Setting::made`,
+  `lacking_in`), and the rest of the words stay the cut's; the words are no longer
+  gone through for every piece of every line, where 10,000 of them in bold were 23
+  seconds a key; and the box typed in is set in the face the page's letters are in,
+  one added or carried by the file handed to the browser for it (`pageFonts.ts`,
+  `words_face`). Limits: Add font sets the whole block, whatever is picked in it; a
+  sign made so is another face's in an SVG shown elsewhere.
+  Its files pass, PSD: the layers are let go of as they are written and
+  their room asked for whole, where a 45-megapixel photograph with two adjustments
+  was over four gigabytes; a shape whose path has a feather or a density of its own
+  is that colour cut to the path so (`one_colour`), and one of more colours is said
+  to come in sharp; and a file placed is seen no further than its own canvas
+  (`runs_over`), by a group within it that goes where it is taken. Limits: an SVG
+  placed is still seen past its page.
+  Its interface pass, the keys: a bracket typed with AltGr or Option picks
+  the curve's next point; Paste given another chord takes a picture as Edit › Paste
+  does; Escape on a panel's control keeps the layer where its row is folded away
+  (`listForFocus`); a button of Preferences that goes as it is pressed hands the
+  focus to its neighbour; an Arabic keyboard's B is the Brush; and a menu's
+  shortcuts are read under the pointer. Limits: showing one layer alone has no key
+  but Alt+Space on its eye.
   **A hundred-and-fifty-eighth audit (December 2026).** Its check of
   round 157: a Save heard once the document is up is made then (`owe`), where it
   waited for the next one and saved that; an icon's name stays joined beside words

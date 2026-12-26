@@ -80,6 +80,23 @@ pub struct PsdPixels {
     pub mask: Option<PsdMask>,
 }
 
+impl PsdFile {
+    /// Whether any layer in it goes on past the file's own canvas, where
+    /// Photoshop shows nothing of it.
+    pub fn runs_over(&self) -> bool {
+        fn over(items: &[PsdItem], w: i64, h: i64) -> bool {
+            items.iter().any(|item| match item {
+                PsdItem::Pixels(p) => {
+                    let (x, y) = (i64::from(p.left), i64::from(p.top));
+                    x < 0 || y < 0 || x + i64::from(p.width) > w || y + i64::from(p.height) > h
+                }
+                PsdItem::Group { children, .. } => over(children, w, h),
+            })
+        }
+        over(&self.items, i64::from(self.width), i64::from(self.height))
+    }
+}
+
 /// A layer mask, as the editor's raster masks read one: grey whose
 /// luminance in linear light is the coverage, over a rectangle of the
 /// document, nothing outside it.
@@ -345,12 +362,14 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
 
 /// A layer record's place in the stack: a group opening or closing, or
 /// a layer of pixels.
+#[derive(Clone)]
 enum Section {
     Pixels,
     Opens,
     Closes,
 }
 
+#[derive(Clone)]
 struct Record {
     name: String,
     top: i32,
@@ -428,6 +447,7 @@ fn wide_key(key: &[u8; 4]) -> bool {
 /// before it and a run of knots (the control point coming in, the
 /// anchor, the control point going out, as x and y in fractions of the
 /// page); whether it is inverted; its own Density and Feather.
+#[derive(Clone)]
 struct VectorMask {
     paths: Vec<(i16, Vec<[f64; 6]>)>,
     invert: bool,
@@ -732,6 +752,23 @@ fn plain_name(raw: &[u8]) -> String {
     }
 }
 
+/// The one colour a layer's planes are wherever anything of them shows, by
+/// channel, or `None` where they are of more than one.
+fn one_colour(planes: &[(i16, Vec<f32>)]) -> Option<Vec<(i16, f32)>> {
+    let alpha = planes.iter().find(|(id, _)| *id == -1).map(|(_, p)| p);
+    let shows = |i: usize| alpha.is_none_or(|a| a.get(i).is_some_and(|v| *v > 0.5));
+    planes
+        .iter()
+        .filter(|(id, _)| *id >= 0)
+        .map(|(id, plane)| {
+            let mut seen = (0..plane.len()).filter(|&i| shows(i)).map(|i| plane[i]);
+            let first = seen.next()?;
+            seen.all(|v| (v - first).abs() < 1.5 / 255.0)
+                .then_some((*id, first))
+        })
+        .collect()
+}
+
 fn mask_box(
     rec: &Record,
     page: (i32, i32, i32, i32),
@@ -899,6 +936,57 @@ fn read_layers(
             match decode_plane(&mut ch, compression, cw, chh, h.depth, h.big) {
                 Ok(plane) => planes.push((id, coverage_plane(id < 0, h.depth, plane))),
                 Err(e) => lost.push(format!("a channel of \"{}\" ({e})", rec.name)),
+            }
+        }
+        // A shape whose path has a Feather or a Density of its own: its
+        // pixels are the path drawn sharp and whole, and Photoshop softens
+        // that as it shows it. Of one colour, it is that colour all over
+        // (as far as it can show) and cut to the path as any other layer
+        // is; of more, it stays as it is and is said to be.
+        let (mut w, mut hh) = (w, hh);
+        let laid;
+        let mut rec = rec;
+        let eased = rec
+            .vector
+            .as_ref()
+            .filter(|v| rec.fills && (v.density < 1.0 || v.feather > 0.01) && w * hh > 0);
+        if let Some(v) = eased {
+            let reach = (3.0 * v.feather).ceil().min(4000.0) as i32;
+            let (l, t, rr, b) = if v.density < 1.0 {
+                (0, 0, h.width as i32, h.height as i32)
+            } else {
+                (
+                    rec.left - reach,
+                    rec.top - reach,
+                    rec.right + reach,
+                    rec.bottom + reach,
+                )
+            };
+            let (nw, nh) = ((rr - l).max(0) as usize, (b - t).max(0) as usize);
+            let one = one_colour(&planes)
+                .filter(|_| area(t, l, b, rr) <= chitrakar_doc::MAX_CANVAS_PIXELS)
+                .filter(|c| chitrakar_render::can_have_each(&vec![nw * nh * 4; c.len() + 3]));
+            match one {
+                Some(colour) => {
+                    planes.retain(|(id, _)| *id < -1);
+                    for (id, v) in colour {
+                        planes.push((id, vec![v; nw * nh]));
+                    }
+                    (w, hh) = (nw, nh);
+                    laid = Record {
+                        left: l,
+                        top: t,
+                        right: rr,
+                        bottom: b,
+                        fills: false,
+                        ..rec.clone()
+                    };
+                    rec = &laid;
+                }
+                None => lost.push(format!(
+                    "the feather or density of the path of \"{}\" (it comes in sharp and whole)",
+                    rec.name
+                )),
             }
         }
         let get = |id: i16| {
@@ -2748,6 +2836,54 @@ mod tests {
             });
             assert!(p.mask.is_none(), "cut by the path it was drawn from");
         }
+    }
+
+    /// But a path with a Density or a Feather of its own softens the shape,
+    /// whose pixels are drawn sharp and whole: the shape is its one colour
+    /// all over, cut to the path so. Of more than one it is said to be left.
+    #[test]
+    fn a_shapes_path_softens_it() {
+        let shape = |params: Vec<u8>, many: bool| {
+            let mut pixels = solid(40, 30, [200, 30, 30, 255]);
+            if many {
+                pixels[0] = 10;
+            }
+            let mut l = layer("Shape 1", [0, 0, 30, 40], pixels);
+            l.blocks.push((*b"SoCo", vec![0; 8]));
+            l.blocks.push((
+                *b"vmsk",
+                vector_mask_of(40.0, 30.0, &[([10.0, 10.0, 30.0, 20.0], 1)]),
+            ));
+            // (As pixels too, which are the same path's.)
+            l.mask = Some(([0, 0, 0, 0], 255, vec![]));
+            l.mask_params = params;
+            read_psd(&write(40, 30, &[l], &solid(40, 30, [0, 0, 0, 255]))).unwrap()
+        };
+        let pixels = |f: &PsdFile| match &f.items[0] {
+            PsdItem::Pixels(p) => (p.left, p.width, p.rgba[..4].to_vec()),
+            _ => panic!(),
+        };
+        let mask = |f: &PsdFile, x: i32, y: i32| match &f.items[0] {
+            PsdItem::Pixels(p) => shows(p.mask.as_ref().unwrap(), x, y),
+            _ => panic!(),
+        };
+        // Half density: half of it shows all over the page.
+        let thin = shape(vec![4, 128], false);
+        assert_eq!(pixels(&thin), (0, 40, vec![200, 30, 30, 255]));
+        assert!((mask(&thin, 1, 1) - 0.5).abs() < 0.01);
+        assert!((mask(&thin, 20, 15) - 1.0).abs() < 0.01);
+        assert!(thin.lost.is_empty());
+        // Feathered: it is there past its own edge for the fade to show in.
+        let mut params = vec![8];
+        params.extend_from_slice(&4.0f64.to_be_bytes());
+        let soft = shape(params.clone(), false);
+        let PsdItem::Pixels(p) = &soft.items[0] else {
+            panic!()
+        };
+        assert!(p.left <= -12 && p.mask.as_ref().unwrap().feather == 4.0);
+        assert!(p.rgba.chunks_exact(4).all(|c| c == [200, 30, 30, 255]));
+        let many = shape(params, true);
+        assert!(many.lost[0].contains("feather"), "{:?}", many.lost);
     }
 
     /// Photoshop writes a softened or thinned vector mask out as pixels

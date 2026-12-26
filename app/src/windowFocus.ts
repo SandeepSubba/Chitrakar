@@ -321,7 +321,11 @@ export function watchWindowFocus(doc: Document = document): void {
 }
 
 /** The layers panel, whose rows and buttons go away under the focus. */
-const KEPT_IN = "aside.panel";
+const SIDE = "aside.panel";
+/** And a page of Preferences, where a button pressed goes as what it did is
+ * done (a lens file forgotten, a download begun): Tab began again from the
+ * window's first page each time. */
+const KEPT_IN = `${SIDE}, .prefs-pane`;
 
 let keeping = false;
 
@@ -407,7 +411,9 @@ export function keepPanelFocus(doc: Document = document): void {
     // effect's left the focus on the comps' "+" or the proportion lock,
     // where the next Enter or Space did something nobody asked for —
     // and only then the panel's wider parts.
-    const list = doc.querySelector<HTMLElement>(`${KEPT_IN} .layer-list`);
+    const list = chain.some((part) => part.matches(SIDE))
+      ? doc.querySelector<HTMLElement>(`${SIDE} .layer-list`)
+      : null;
     const near = chain.slice(0, 2).filter((part) => !part.matches(KEPT_IN));
     const wider = chain.slice(near.length).filter((part) => !near.includes(part));
     const parts = [...near, ...(list ? [list] : []), ...wider];

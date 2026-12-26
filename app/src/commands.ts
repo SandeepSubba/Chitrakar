@@ -170,7 +170,8 @@ export function chordFromEvent(e: KeyboardEvent): string {
   // And a digit the same, which a Mac's Option turns into a sign of its
   // own: Cmd+Opt+1 was recorded as Cmd+Opt+¡.
   const latin = /^Key([A-Z])$/.exec(e.code) ?? /^Digit([0-9])$/.exec(e.code);
-  const typed = e.key.length === 1 ? e.key.toLowerCase() : "";
+  // (Arabic has two letters on the key B is.)
+  const typed = e.key.length === 1 || (latin && !/[\x20-\x7e]/.test(e.key)) ? e.key.toLowerCase() : "";
   // A digit is the digit on its key, whatever shift or the layout makes
   // of it: French keyboards give "&" for 1 unshifted, so Ctrl+1 did not
   // reach Actual size, and Shift+1 read as "!" was free for a command to
@@ -178,7 +179,7 @@ export function chordFromEvent(e: KeyboardEvent): string {
   const digit = /^Digit([0-9])$/.exec(e.code);
   const letter = digit
     ? digit[1]
-    : latin && typed && !/^[\x20-\x7e]$/.test(typed)
+    : latin && typed && !/[\x20-\x7e]/.test(typed)
       ? latin[1].toLowerCase()
       : typed;
   // By what the key types before where it is: a letter, or one of the

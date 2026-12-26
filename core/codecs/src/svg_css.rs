@@ -39,6 +39,12 @@ const VARIABLES_MOST: usize = 512;
 /// How many brackets in brackets a value is read through.
 const BRACKETS_MOST: usize = 32;
 
+thread_local! {
+    /// Whether anything in the file is placed by its own box
+    /// (`transform-box: fill-box`).
+    static BOXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What becomes of one declaration.
 enum Said {
     Kept,
@@ -58,6 +64,12 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     if text.contains("<!ENTITY") {
         return nothing;
     }
+    let lower = text.to_ascii_lowercase();
+    BOXED.set(
+        ["fill-box", "stroke-box", "content-box", "border-box"]
+            .iter()
+            .any(|b| lower.contains(b)),
+    );
     let options = usvg::roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
@@ -419,7 +431,10 @@ fn declared(
     }
     // Placed the CSS way, `rotate(30deg)` and `translate(40px, 20px)`,
     // which is not the attribute's.
-    if name == "transform" {
+    // (Not of an element turned about its own box, which is not read: turned
+    // about the page's corner or middle it went across the page, and left as
+    // it is it is in its place.)
+    if name == "transform" && !BOXED.get() {
         if let Some(plain) = plain_transform(now) {
             return put(&plain);
         }
@@ -493,13 +508,19 @@ fn plain_transform(value: &str) -> Option<String> {
         let name = rest[..open].trim().to_ascii_lowercase();
         let end = closing(&rest[open + 1..])?;
         let inside = rest[open + 1..open + 1 + end].trim();
-        // (Commas are CSS's; spaces are the attribute's, which are let be.)
+        // (Commas are CSS's; spaces are the attribute's, which are let be
+        // where nothing is in units. With them, and with a comma between two,
+        // it is neither's, and is not read.)
         let args: Vec<&str> = if inside.contains(',') {
             inside.split(',').collect()
         } else {
             inside.split_whitespace().collect()
         };
-        rest = rest[open + end + 2..].trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let units = args.iter().any(|a| number(a).is_none());
+        rest = rest[open + end + 2..].trim_start();
+        if (args.len() > 1 && units && !inside.contains(',')) || rest.starts_with(',') {
+            return None;
+        }
         let all = |read: &dyn Fn(&str) -> Option<f64>| -> Option<Vec<f64>> {
             args.iter().map(|v| read(v)).collect()
         };

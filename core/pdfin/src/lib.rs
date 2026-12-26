@@ -1098,7 +1098,7 @@ mod tests {
                 "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 40] /Contents 4 0 R /Resources << \
                  /ExtGState << /H << /ca 0.5 >> /L << /CA 0.5 >> /F << /ca 1 /CA 1 >> >> \
-                 /Pattern << /G 5 0 R /T 6 0 R >> >> >>"
+                 /Pattern << /G 5 0 R /T 6 0 R >> /XObject << /S 7 0 R >> >> >>"
                     .to_string(),
                 form("", body),
                 "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
@@ -1109,6 +1109,12 @@ mod tests {
                     "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] \
                      /XStep 10 /YStep 10 /Resources << >>",
                     "1 0 0 rg 0 0 10 10 re f 0 0 10 10 re f",
+                ),
+                // A stencil, all of it painted.
+                form(
+                    "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true \
+                     /BitsPerComponent 1 /Decode [1 0] /Filter /ASCIIHexDecode",
+                    "FF>",
                 ),
             ];
             let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
@@ -1129,6 +1135,10 @@ mod tests {
             whole(format!("/Pattern cs {name} scn /H gs /F gs {fill}"));
             whole(format!("/Pattern cs {name} scn q /H gs Q {fill}"));
             whole(format!("/Pattern CS {name} SCN /H gs {line}"));
+            let stencil = "q 60 0 0 40 0 0 cm /S Do Q";
+            half(drawn(&format!("/Pattern cs {name} scn /H gs {stencil}")));
+            half(drawn(&format!("1 0 0 rg /H gs {stencil}")));
+            whole(format!("1 0 0 rg {stencil}"));
             // One after the other, each as it was painted.
             half(drawn(&format!(
                 "/Pattern cs {name} scn /H gs {fill} /F gs 0 0 5 5 re f"

@@ -17177,7 +17177,10 @@ impl Session {
         // stopped the engine. Counted as eight bytes a pixel of layers and
         // forty-eight of page, as round 43 had it, a single 40-megapixel
         // photograph was refused that went out in seconds.
-        let need = kept * 12 + page * 24;
+        // (And of ones that do not compress, a photograph's grain: what is
+        // written is as large as what it is written from, and both are held
+        // for a moment.)
+        let need = kept * 10 + page * 24;
         const PSD_BUDGET: u64 = 3_000_000_000;
         // And beside what the document's own pictures hold, with the smaller
         // copies the canvas draws from: twenty-four photographs on one page
@@ -17218,7 +17221,7 @@ impl Session {
         let items = self.psd_items(self.doc.root(), &mut notes, 0)?;
         let composite = self.drawn_with_room(1.0, None)?.to_srgb8();
         let bytes =
-            chitrakar_codecs::psd_export::write_psd(w, h, self.doc.meta.dpi, &items, &composite)
+            chitrakar_codecs::psd_export::write_psd(w, h, self.doc.meta.dpi, items, &composite)
                 .map_err(|e| EngineError::BadCommand(e.to_string()))?;
         Ok((bytes, notes))
     }
@@ -19789,7 +19792,33 @@ impl Session {
                 index,
                 node: Box::new(group),
             });
-            cmds.extend(file.into_commands(&mut self.doc, first, 0, NodeId(first.0 + 1)));
+            // Seen no further than its own canvas, as a file placed in
+            // Photoshop is: a photograph moved part way off it covered what
+            // stood beside it on the page. By a group within, whose mask is
+            // laid in the first one's space and goes where that is taken.
+            let (mut into, mut next) = (first, NodeId(first.0 + 1));
+            if file.runs_over() {
+                let mut canvas = Node::group("Canvas");
+                canvas.mask = Some(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Vector {
+                        shape: VectorShape::Rect {
+                            width: width as f32,
+                            height: height as f32,
+                            radius: 0.0,
+                        },
+                        transform: Transform::default(),
+                    },
+                    invert: false,
+                    feather: 0.0,
+                });
+                cmds.push(Command::AddNode {
+                    parent: first,
+                    index: 0,
+                    node: Box::new(canvas),
+                });
+                (into, next) = (next, NodeId(next.0 + 1));
+            }
+            cmds.extend(file.into_commands(&mut self.doc, into, 0, next));
         }
         let label = if opening || taken_down.is_some() {
             format!("Open {name}")
@@ -50384,6 +50413,40 @@ mod tests {
                 (page[c] as i32 - again[c] as i32).abs() <= 6,
                 "{page:?} on the page, {again:?} from the file"
             );
+        }
+    }
+
+    /// A Photoshop file placed on a page is seen no further than its own
+    /// canvas, whatever of its layers lies past it.
+    #[test]
+    fn a_placed_psd_ends_at_its_own_canvas() {
+        use chitrakar_codecs::psd_export::{write_psd, PsdOutItem, PsdOutLayer};
+        let wide = |over: i32| {
+            let (w, h) = ((40 + 2 * over) as u32, (20 + 2 * over) as u32);
+            let red = [200, 0, 0, 255].repeat((w * h) as usize);
+            let mut layer = PsdOutLayer::trimmed("Ground", w, h, &red);
+            (layer.left, layer.top) = (-over, -over);
+            let page = [200, 0, 0, 255].repeat(40 * 20);
+            write_psd(40, 20, 72.0, vec![PsdOutItem::Layer(layer)], &page).unwrap()
+        };
+        for over in [0, 15] {
+            let mut s = Session::new(100, 80, ColorMode::Rgb);
+            add_rect(&mut s, "Beside", 5.0, 5.0);
+            let id = s.place_psd(&wide(over), "card").unwrap();
+            let red = |s: &Session| {
+                let page = chitrakar_render::render(s.document()).unwrap();
+                let shows = |r: f32, g: f32, a: f32| a > 0.5 && r > 0.4 && g < 0.1;
+                let lit = page.pixels.iter().filter(|p| shows(p.r, p.g, p.a));
+                lit.count()
+            };
+            // (And the square beside it, as red.)
+            assert_eq!(red(&s), 825, "the file is 40 by 20, {over} over");
+            // Taken somewhere else, it is all there still.
+            let mut transform = s.document().node(id).unwrap().transform;
+            transform.e += 12.0;
+            transform.f += 9.0;
+            s.apply(Command::SetTransform { id, transform }).unwrap();
+            assert_eq!(red(&s), 825, "moved, {over} over");
         }
     }
 

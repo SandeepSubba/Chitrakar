@@ -19,7 +19,8 @@ marked "Chitrakar" where it is made:
   fewer, is a colour all the same (`src/color/mod.rs`, `with_as_many`);
 - a gradient or a tile is as opaque as the state says when it is painted, a
   stroke's by `CA`, and a tile by its opacity at all (`src/pattern.rs`,
-  `src/context.rs`);
+  `src/context.rs`), and a stencil fades with what paints it once
+  (`src/x_object/image.rs`);
 - a colour profile whose table counts past four bytes is refused before it is
   read (`src/color/icc.rs`).
 

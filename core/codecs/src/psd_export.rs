@@ -288,6 +288,8 @@ fn channel_data(plane: &[u8], w: usize, h: usize) -> Vec<u8> {
         }
         data.extend(rows);
     }
+    // (Grown as it was filled, it may hold twice what is in it.)
+    data.shrink_to_fit();
     data
 }
 
@@ -311,7 +313,9 @@ fn mask_channel(
     ))
 }
 
-fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
+/// Each layer is let go of as its record is made: held to the end, every
+/// one was in memory twice.
+fn records(items: Vec<PsdOutItem>, out: &mut Vec<Record>) {
     for item in items {
         match item {
             PsdOutItem::Layer(l) => {
@@ -321,6 +325,11 @@ fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
                     .map(|(id, c)| (id, channel_data(&plane_of(&l.rgba, c), w, h)))
                     .collect();
                 let mask = mask_channel(&l.mask, &mut channels);
+                let l = PsdOutLayer {
+                    rgba: Vec::new(),
+                    mask: None,
+                    ..l
+                };
                 out.push(Record {
                     rect: [
                         l.top,
@@ -333,7 +342,7 @@ fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
                     opacity: (l.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
                     clipped: l.clipped,
                     hidden: !l.visible,
-                    name: l.name.clone(),
+                    name: l.name,
                     section: None,
                     mask,
                 });
@@ -367,16 +376,16 @@ fn records(items: &[PsdOutItem], out: &mut Vec<Record>) {
                 });
                 records(children, out);
                 let mut channels = empty();
-                let mask = mask_channel(mask, &mut channels);
+                let mask = mask_channel(&mask, &mut channels);
                 out.push(Record {
                     rect: [0; 4],
                     channels,
-                    blend: *blend_key(*blend),
+                    blend: *blend_key(blend),
                     opacity: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
                     clipped: false,
                     hidden: !visible,
-                    name: name.clone(),
-                    section: Some((1, *blend_key(*blend))),
+                    name,
+                    section: Some((1, *blend_key(blend))),
                     mask,
                 });
             }
@@ -390,7 +399,7 @@ pub fn write_psd(
     width: u32,
     height: u32,
     dpi: f32,
-    items: &[PsdOutItem],
+    items: Vec<PsdOutItem>,
     composite: &[u8],
 ) -> Result<Vec<u8>, CodecError> {
     if width == 0 || height == 0 || width > PSD_SIDE_MOST || height > PSD_SIDE_MOST {
@@ -446,7 +455,6 @@ pub fn write_psd(
     // Negative: the flattened picture's first extra channel is its
     // transparency.
     info.extend_from_slice(&(-(recs.len() as i16)).to_be_bytes());
-    let mut data = Vec::new();
     for r in &recs {
         for v in r.rect {
             info.extend_from_slice(&v.to_be_bytes());
@@ -498,13 +506,6 @@ pub fn write_psd(
         }
         info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
         info.extend(extra);
-        for (_, d) in &r.channels {
-            data.extend_from_slice(d);
-        }
-    }
-    info.extend(data);
-    if info.len() % 2 == 1 {
-        info.push(0);
     }
     // No layers at all is no layer section at all, its length nought: a
     // section holding a count of nought is refused by ImageMagick as
@@ -512,12 +513,33 @@ pub fn write_psd(
     if recs.is_empty() {
         info.clear();
     }
-    let mut lm = Vec::new();
-    lm.extend_from_slice(&(info.len() as u32).to_be_bytes());
-    lm.extend(info);
-    lm.extend_from_slice(&0u32.to_be_bytes()); // no global mask
-    f.extend_from_slice(&(lm.len() as u32).to_be_bytes());
-    f.extend(lm);
+    // The pixels go straight into the file, whose room is asked for whole,
+    // and each layer's go as they are in it: gathered first, then put into
+    // the section, and that into the file, a photograph that would not
+    // compress and two adjustments on it were three gigabytes, and the
+    // engine stopped.
+    let pixels: usize = recs
+        .iter()
+        .flat_map(|r| &r.channels)
+        .map(|(_, d)| d.len())
+        .sum();
+    let odd = (info.len() + pixels) % 2;
+    let section = info.len() + pixels + odd;
+    let too_long = || {
+        CodecError::Format("its layers come to more than the 4 GB a Photoshop file holds".into())
+    };
+    let whole = u32::try_from(section + 8).map_err(|_| too_long())?;
+    f.reserve_exact(section + 12);
+    f.extend_from_slice(&whole.to_be_bytes());
+    f.extend_from_slice(&(section as u32).to_be_bytes());
+    f.extend(info);
+    for r in recs {
+        for (_, d) in r.channels {
+            f.extend(d);
+        }
+    }
+    f.extend(std::iter::repeat_n(0u8, odd));
+    f.extend_from_slice(&0u32.to_be_bytes()); // no global mask
 
     // The flattened picture: every channel's row lengths, then every
     // channel's rows.
@@ -575,7 +597,7 @@ mod tests {
     fn the_merged_picture_is_kept_over_white() {
         let half = solid(2, 2, [200, 20, 20, 128]);
         let layer = PsdOutLayer::trimmed("Half", 2, 2, &half);
-        let bytes = write_psd(2, 2, 72.0, &[PsdOutItem::Layer(layer)], &half).unwrap();
+        let bytes = write_psd(2, 2, 72.0, vec![PsdOutItem::Layer(layer)], &half).unwrap();
         // Each plane's rows are two bytes written as they are (a run
         // header of 1): the red stored is the red laid over white.
         let tail = &bytes[bytes.len() - 4 * 2 * 3..];
@@ -650,7 +672,7 @@ mod tests {
                 children: vec![PsdOutItem::Layer(red)],
             },
         ];
-        let bytes = write_psd(8, 6, 300.0, &items, &solid(8, 6, [1, 2, 3, 255])).unwrap();
+        let bytes = write_psd(8, 6, 300.0, items.clone(), &solid(8, 6, [1, 2, 3, 255])).unwrap();
         let f = read_psd(&bytes).unwrap();
         assert_eq!((f.width, f.height), (8, 6));
         assert!(f.lost.is_empty(), "{:?}", f.lost);
@@ -699,7 +721,7 @@ mod tests {
             6,
             4,
             72.0,
-            &[PsdOutItem::Layer(layer)],
+            vec![PsdOutItem::Layer(layer)],
             &solid(6, 4, [0; 4]),
         )
         .unwrap();
@@ -729,7 +751,7 @@ mod tests {
             6,
             4,
             72.0,
-            &[PsdOutItem::Layer(layer)],
+            vec![PsdOutItem::Layer(layer)],
             &solid(6, 4, [0; 4]),
         )
         .unwrap();
@@ -762,7 +784,8 @@ mod tests {
             mask: Some(PsdOutMask::from_coverage(4, 4, &coverage)),
             children: vec![PsdOutItem::Layer(inside)],
         }];
-        let f = read_psd(&write_psd(4, 4, 72.0, &items, &solid(4, 4, [0; 4])).unwrap()).unwrap();
+        let f = read_psd(&write_psd(4, 4, 72.0, items.to_vec(), &solid(4, 4, [0; 4])).unwrap())
+            .unwrap();
         let PsdItem::Group { mask, children, .. } = &f.items[0] else {
             panic!()
         };
@@ -775,7 +798,7 @@ mod tests {
     fn a_layer_that_draws_nothing_is_written_and_read_as_empty() {
         let none = PsdOutLayer::trimmed("Nothing", 4, 4, &[0; 64]);
         assert_eq!((none.width, none.height), (0, 0));
-        let bytes = write_psd(4, 4, 72.0, &[PsdOutItem::Layer(none)], &[0; 64]).unwrap();
+        let bytes = write_psd(4, 4, 72.0, vec![PsdOutItem::Layer(none)], &[0; 64]).unwrap();
         assert!(read_psd(&bytes).is_ok());
     }
 
@@ -783,7 +806,7 @@ mod tests {
     /// count of nought stopped ImageMagick, and the file read as nothing.
     #[test]
     fn no_layers_is_no_layer_section() {
-        let psd = write_psd(4, 3, 72.0, &[], &solid(4, 3, [255, 0, 0, 255])).unwrap();
+        let psd = write_psd(4, 3, 72.0, Vec::new(), &solid(4, 3, [255, 0, 0, 255])).unwrap();
         let len = |at: usize| u32::from_be_bytes(psd[at..at + 4].try_into().unwrap()) as usize;
         // Past the header, the colour mode data and the resources.
         let mut at = 26;
@@ -798,7 +821,7 @@ mod tests {
 
     #[test]
     fn a_page_too_big_for_the_format_is_said_so() {
-        let err = write_psd(40_000, 10, 72.0, &[], &[])
+        let err = write_psd(40_000, 10, 72.0, Vec::new(), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("30000"), "{err}");

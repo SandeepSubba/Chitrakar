@@ -6931,7 +6931,9 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
                 let a = s.color.alpha();
                 (l.min(a), m.max(a))
             });
-            least < most - 1e-3
+            // (Only where it goes past the cover an outline begins at: a rule
+            // a pixel wide that fades to seven tenths lost half of its own.)
+            least < 0.6 * most
         }
         _ => false,
     };
@@ -33361,6 +33363,56 @@ mod tests {
                     assert!(r < 0.1, "outlined at {x},{y} at {scale}: {r}");
                 }
             }
+        }
+    }
+
+    /// A rule a pixel wide that fades a little keeps its outline all along,
+    /// wherever it lies between the rows.
+    #[test]
+    fn a_fading_rule_keeps_its_outline() {
+        let ink = |a: f32| AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a,
+        };
+        let mut rule = filled_rect("rule", 200.0, 1.0, ink(1.0));
+        rule.transform = Transform::translation(20.0, 20.5);
+        if let NodeKind::Vector { fill, gradient, .. } = &mut rule.kind {
+            *fill = None;
+            *gradient = Some(chitrakar_doc::Gradient::Linear {
+                from: [0.0, 0.0],
+                to: [1.0, 0.0],
+                stops: [(0.0, 1.0), (1.0, 0.7)]
+                    .map(|(offset, a)| chitrakar_doc::GradientStop {
+                        offset,
+                        color: ink(a),
+                    })
+                    .to_vec(),
+                spread: Default::default(),
+            });
+        }
+        rule.effects = vec![Effect::Outline {
+            width: 5.0,
+            color: AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+        }];
+        let mut doc = Document::new(240, 42, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: rule,
+        })
+        .unwrap();
+        let page = render(&doc).unwrap();
+        for x in (24..216).step_by(8) {
+            assert!(page.get(x, 17).r > 0.9, "none at {x}");
         }
     }
 

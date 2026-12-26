@@ -124,6 +124,7 @@ import {
   lensProfileTexts,
 } from "./lensProfiles";
 import { developElsewhere, startDeveloper } from "./developer";
+import { isPagesOwn, pageFamily } from "./pageFonts";
 import { SUBJECT_MODEL, fetchSubjectModel, hasSubjectModel, stopSubjectFetch, subjectFetching, subjectMatte, wasStopped } from "./subject";
 import {
   Adjustment,
@@ -2242,6 +2243,14 @@ if (typeof document !== "undefined") {
   );
 }
 
+/** The layer list itself, to take the focus where the picked layer's row is
+ * not in it: its group folded, or passed over by Find layers. */
+function listForFocus(): HTMLElement | null {
+  const list = document.querySelector<HTMLElement>("aside.panel .layer-list");
+  if (list && !list.hasAttribute("tabindex")) list.tabIndex = -1;
+  return list;
+}
+
 function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   settlesOnLeave.add(e.currentTarget);
   // Space in a number's field means nothing, and goes on to the editor,
@@ -2263,7 +2272,7 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
       el.select();
       return;
     }
-    const row = document.querySelector<HTMLElement>(".layer-list li.selected");
+    const row = document.querySelector<HTMLElement>(".layer-list li.selected") ?? listForFocus();
     if (row) row.focus({ preventScroll: true });
     else el.blur();
     return;
@@ -7121,7 +7130,8 @@ export function App() {
             ? e.code.slice(5)
             : // A tool's letter on a Cyrillic or Greek keyboard is the key
               // where that letter would be.
-              /^Key[A-Z]$/.test(e.code) && e.key.length === 1 && !/^[\x20-\x7e]$/.test(e.key)
+              // (Two letters to a key, as Arabic has where B is.)
+              /^Key[A-Z]$/.test(e.code) && !/[\x20-\x7e]/.test(e.key)
               ? e.code.slice(3).toLowerCase()
               : e.key.toLowerCase();
         const shortcut = keys.byKey[pressed];
@@ -7272,8 +7282,11 @@ export function App() {
           (at instanceof HTMLInputElement || at instanceof HTMLSelectElement || at instanceof HTMLTextAreaElement)
         ) {
           const row = document.querySelector<HTMLElement>("aside.panel .layer-list li[aria-current=true]");
-          if (row) {
-            row.focus();
+          // Where the row is out of the list — its group folded, or passed
+          // over by Find layers — the list itself.
+          const to = row ?? (selectionSet.length > 0 ? listForFocus() : null);
+          if (to) {
+            to.focus();
             return;
           }
         }
@@ -8597,7 +8610,10 @@ export function App() {
     if (kept.pts.length >= 2 && putDown.current !== kept.pts) finishPath(false, undefined, kept);
   }, [tool]);
 
-  const abandonGesture = () => {
+  /** `still` is a pointer the system has just taken back: up already by the
+   * page's count of them, and what its press did is still its own. */
+  const abandonGesture = (still?: number) => {
+    const isDown = (id: number) => pointersDown.current.has(id) || id === still;
     // A finger's press still being held back is let go of with it: it
     // never reached the tool, so there is nothing to take back.
     dropHeldPress();
@@ -8626,10 +8642,10 @@ export function App() {
       session &&
       dropped &&
       dropped.pointer !== null &&
-      pointersDown.current.has(dropped.pointer) &&
+      isDown(dropped.pointer) &&
       performance.now() - dropped.at < 1000 &&
       session.history_mark() === dropped.mark;
-    if (session && acted && pointersDown.current.has(acted.pointer) && performance.now() - acted.at < 400) {
+    if (session && acted && isDown(acted.pointer) && performance.now() - acted.at < 400) {
       if (!dropUndone && acted.mark !== null && session.history_mark() === acted.mark) {
         session.take_back();
         refresh(session);
@@ -8921,7 +8937,8 @@ export function App() {
     // before it stays: the path so far, the crop frame.
     if (!ignoredRef.current.has(e.pointerId) && [...pointersDown.current.keys()].every((id) => id === e.pointerId)) {
       takeAnchorBack();
-      if (handleHeld() || zoomBoxRef.current !== null || heldActed.current || justDropped.current) abandonGesture();
+      if (handleHeld() || zoomBoxRef.current !== null || heldActed.current || justDropped.current)
+        abandonGesture(e.pointerId);
     }
     onHostPointerUp(e);
   };
@@ -14001,6 +14018,13 @@ export function App() {
           // A webview that never fires the event on a non-editable
           // target (WKWebView) reaches the same place by the same road.
           case "paste":
+            // Given another chord, there is no such event to wait for: the
+            // clipboard is read, as Edit › Paste reads it.
+            if (pressedNow !== "mod+v") {
+              e.preventDefault();
+              pasteFromMenuRef.current();
+              return;
+            }
             pasteSeen.current = false;
             window.setTimeout(() => {
               if (!pasteSeen.current) pasteClipboard();
@@ -20184,7 +20208,7 @@ export function App() {
         sub("grid", "fit", "Grid", [
           item("grid-none", grid === 0 ? "check" : "fit", "No grid", () => setGrid(0),
             grid === 0 ? "✓" : undefined),
-          ...[8, 16, 32].map((size) =>
+          ...[8, 16, 32, 64].map((size) =>
             item(
               `grid-${size}`,
               grid === size ? "check" : "fit",
@@ -21057,7 +21081,7 @@ export function App() {
           className="menu-pop context-menu"
           ref={contextRef}
           role="menu"
-          aria-label="Layer"
+          aria-label={selectionSet.length > 0 && !contextBare ? "Layer" : "Page"}
           style={{ left: contextAt[0], top: contextAt[1] }}
           onClickCapture={(e) => {
             if (contextHeldBy.current === null) return;
@@ -23139,6 +23163,16 @@ export function App() {
               // above: at a line height of two the caret stood half a line
               // below its letters.
               const lift = mirrored ? (spec.size * (spec.line_height - 1)) / 2 : 0;
+              // The face the page's letters are in, so that these lie over
+              // them, one added or carried by the file too.
+              const [face, own, em, leaned, thickened] = JSON.parse(
+                session.words_face(selected) || `["DejaVu Sans","DejaVu Sans",${spec.size * 0.86},false,false]`,
+              ) as [string, string, number, boolean, boolean];
+              const handed = isPagesOwn(face)
+                ? []
+                : [face, own]
+                    .map((n) => (isPagesOwn(n) ? n : pageFamily(n, (f) => session.font_file(f))))
+                    .filter((n) => n !== null);
               return (
                 <textarea
                   ref={inlineRef}
@@ -23194,10 +23228,11 @@ export function App() {
                       padBefore +
                       (spec.width > 0 ? Math.max(0, across - wide - along) : 0),
                     height: selLocal[3] - selLocal[1] + spec.size + Math.max(0, lift),
-                    fontFamily: `"${spec.font || "DejaVu Sans"}", sans-serif`,
+                    fontFamily: `${(handed.length > 0 ? handed : [own]).map((n) => `"${n}"`).join(", ")}, sans-serif`,
                     // The document's size is the ascent-to-descent height;
-                    // CSS wants the em, which in these faces is 0.86 of it.
-                    fontSize: spec.size * 0.86,
+                    // CSS wants the em, which in the page's own faces is
+                    // 0.86 of it.
+                    fontSize: handed.length > 0 ? em : spec.size * 0.86,
                     lineHeight: `${spec.size * spec.line_height}px`,
                     letterSpacing: spec.letter_spacing * spec.size,
                     textAlign:
@@ -23224,8 +23259,9 @@ export function App() {
                     // A justified paragraph's last line sits where the
                     // paragraph reads from, here as on the page.
                     textAlignLast: spec.align === "Justify" && spec.width > 0 ? "start" : undefined,
-                    fontStyle: spec.italic ? "italic" : "normal",
-                    fontWeight: spec.bold ? "bold" : "normal",
+                    // (A cut handed over is bold or italic already.)
+                    fontStyle: (handed.length > 0 ? leaned : spec.italic) ? "italic" : "normal",
+                    fontWeight: (handed.length > 0 ? thickened : spec.bold) ? "bold" : "normal",
                     caretColor: caret,
                     // Typed in a box of its own, the words are in their own
                     // colour on whichever of near-black and white they read
@@ -28914,8 +28950,14 @@ function CurveEditor({
    * no point of it could be put or moved without a mouse. */
   const onKeyDown = (e: React.KeyboardEvent) => {
     // The page's chords are the page's: Ctrl+= to see it larger put a
-    // point on the curve.
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // point on the curve. (Not a bracket that takes AltGr or Option to type,
+    // as on a German keyboard: it went on to the brush, and the middle point
+    // could not be picked.)
+    const bracketed =
+      (e.key === "[" || e.key === "]") &&
+      !e.metaKey &&
+      (e.getModifierState("AltGraph") || (e.ctrlKey && e.altKey) || (onAMac() && e.altKey && !e.ctrlKey));
+    if ((e.ctrlKey || e.metaKey || e.altKey) && !bracketed) return;
     const pts = sorted(points);
     if (pts.length === 0) return;
     const at = Math.min(keyed, pts.length - 1);

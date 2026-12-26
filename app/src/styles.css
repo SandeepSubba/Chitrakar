@@ -555,6 +555,13 @@ body {
   color: var(--text);
 }
 
+/* What is quiet at rest is read on the ground a row under the pointer has:
+   its shortcut fell to 3.4 to 1 there. */
+.menu-item:hover:not(:disabled) .menu-item-hint,
+.menu-sub.open > .menu-item .menu-item-hint {
+  color: var(--text);
+}
+
 /* Nothing it could act on now: still read, not pressed. */
 .menu-item:disabled {
   color: var(--muted);

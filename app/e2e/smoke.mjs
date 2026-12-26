@@ -29522,7 +29522,7 @@ assert(
   await p.keyboard.press("Escape");
   await p.locator(".layer-list li", { hasText: "Rect" }).first().click();
   await p.mouse.click(g.x + g.width - 20, g.y + g.height - 20, { button: "right" });
-  const bare = await p.locator('[role="menu"][aria-label="Layer"]').innerText();
+  const bare = await p.locator('[role="menu"]').innerText();
   await p.keyboard.press("Escape");
   await p.mouse.click(g.x + 100, g.y + 80, { button: "right" });
   const on = await p.locator('[role="menu"][aria-label="Layer"]').innerText();
@@ -30489,6 +30489,89 @@ assert(
   await p.keyboard.press("Delete");
   await p.waitForTimeout(250);
   assert(many > 2 && (await anchors.count()) === many - 1, `Delete after a pinch takes the anchor and not the path (${many} to ${await anchors.count()})`);
+  await ctx.close();
+}
+
+// 9fv. The hundred-and-fifty-ninth audit. A bracket typed with AltGr picks
+// the curve's next point and not a wider brush; Escape on one of the panel's
+// controls keeps the layer and the keys where its group is folded; Paste given
+// another chord still places a picture; and a press in the typing box finds the
+// letter under it in a font the person added.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, permissions: ["clipboard-read", "clipboard-write"] });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept());
+  await p.addInitScript(() => {
+    if (!localStorage.getItem("chitrakar:prefs")) localStorage.setItem("chitrakar:prefs", JSON.stringify({ commandKeys: { paste: "mod+b" } }));
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  await p.evaluate(async () => {
+    const c = new OffscreenCanvas(8, 8);
+    c.getContext("2d").fillRect(0, 0, 8, 8);
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": await c.convertToBlob() })]);
+  });
+  await p.keyboard.press("Control+b");
+  await p.waitForTimeout(700);
+  const pasted = await names();
+  assert(pasted.length === 1, `Paste by a chord of the person's own places a picture (${pasted})`);
+  // The curve, by a keyboard that types its brackets with AltGr.
+  await p.locator('select[aria-label="Add adjustment"], .panel select').first().selectOption({ label: "Curves" });
+  await p.waitForTimeout(300);
+  const graph = p.locator('[aria-label="Tone curve"]').first();
+  await graph.focus();
+  const said = () => p.locator('[aria-label="Tone curve"]').first().evaluate((el) => el.closest("div")?.parentElement?.textContent ?? "");
+  const before = await said();
+  await graph.evaluate((el) =>
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "]", code: "Digit9", ctrlKey: true, altKey: true, bubbles: true, cancelable: true })),
+  );
+  await p.waitForTimeout(150);
+  const after = await said();
+  assert(/Point 1 of 2/.test(before) && /Point 2 of 2/.test(after), `AltGr's bracket picks the next point (${before.match(/Point \d of \d/)}, ${after.match(/Point \d of \d/)})`);
+  // A group folded over the layer picked in it.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(250);
+  await p.locator(".panel ul li .layer-name", { hasText: "Curves" }).first().click();
+  await p.waitForTimeout(150);
+  await p.locator('button[aria-label^="Fold"], button[aria-label^="Collapse"]').first().click();
+  await p.waitForTimeout(150);
+  const folded = await names();
+  const opacity = p.locator('.panel input[aria-label="Layer opacity"]').first();
+  await opacity.focus();
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  const kept = await p.evaluate(() => [document.activeElement?.className ?? "", document.querySelectorAll('.panel input[aria-label="Layer opacity"]').length]);
+  assert(folded.length === 1 && /layer-list/.test(kept[0]) && kept[1] === 1, `Escape keeps the layer and the focus where its row is folded away (${folded}; ${kept})`);
+  // A font added, and a word pressed in it.
+  await p.locator('.panel button.fold').first().click();
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await p.locator('input[type=file][accept*=".ttf"]').first().waitFor({ state: "attached" });
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + 60, r.y + 120);
+  await p.waitForTimeout(250);
+  await p.keyboard.type("Concert at the old harbour on Friday evening");
+  await p.keyboard.press("Control+Enter");
+  await p.waitForTimeout(250);
+  const serif = readFileSync(new URL("../public/fonts/DejaVuSerif.ttf", import.meta.url));
+  await p.locator('input[type=file][accept*=".ttf"]').first().setInputFiles({ name: "Leaflet.ttf", mimeType: "font/ttf", buffer: serif });
+  await p.waitForTimeout(900);
+  const chosen = await p.locator("#text-font").inputValue();
+  await p.keyboard.press("Escape");
+  await p.locator(".panel ul li .layer-name", { hasText: /^Text/ }).first().click();
+  await p.mouse.dblclick(r.x + 80, r.y + 130);
+  await p.waitForTimeout(500);
+  const family = await p.locator(".inline-text").evaluate((el) => getComputedStyle(el).fontFamily);
+  const there = await p.evaluate(async (f) => {
+    await document.fonts.ready;
+    return document.fonts.check(`20px ${f.split(",")[0]}`) && [...document.fonts].some((x) => f.includes(x.family.replace(/"/g, "")) && x.status === "loaded");
+  }, family);
+  assert(chosen === "Leaflet" && /chitrakar-face/.test(family) && there, `the typing box is in the font added (${chosen}; ${family}; ${there})`);
   await ctx.close();
 }
 
