@@ -3089,6 +3089,32 @@ body {
   background: color-mix(in srgb, var(--text) 12%, transparent);
 }
 
+/* The one shown on its own. */
+.visibility.active {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+.layer-solo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 4px 10px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.layer-solo span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.layer-solo button {
+  flex: none;
+}
+
 .layer-kind-icon {
   display: grid;
   place-items: center;

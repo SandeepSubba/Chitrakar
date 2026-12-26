@@ -177,6 +177,10 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
   const [draft, setDraft] = useState<string | null>(null);
   /** Escape let go of the box: what was typed is dropped, not settled. */
   const dropping = useRef(false);
+  /** The value the box had as it was gone into: a number begun in it and
+   * rubbed out again is not one, and the window was left at its first digit
+   * — a page five pixels wide, from a box with nothing in it. */
+  const had = useRef(value);
   /** The value this box last handed on: a value that comes back as
    * anything else was changed from outside — an Undo, a preset, a
    * double-click on the slider — and the box shows it rather than what
@@ -253,6 +257,7 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
       value={draft ?? shown}
       onFocus={(e) => {
         setDraft(e.currentTarget.value);
+        had.current = value;
         onFocus?.(e);
       }}
       onChange={(e) => {
@@ -266,7 +271,10 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
         // a page 30000 wide. (Below the least is a number not yet typed
         // out — 5 on the way to 50 — and Enter does nothing with it.)
         else if (v !== null && max !== undefined && v > max && max !== value) give(max);
-        else if (text.trim() === "" && blankAs !== undefined && blankAs !== value && e.target.validity.valid) give(blankAs);
+        else if (text.trim() === "" && e.target.validity.valid) {
+          const blank = blankAs ?? had.current;
+          if (!Object.is(blank, value)) give(blank);
+        }
       }}
       onBlur={(e) => {
         if (dropping.current) {

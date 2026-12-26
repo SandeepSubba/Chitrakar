@@ -13,13 +13,87 @@ use std::rc::Rc;
 
 use usvg::roxmltree::{Document, Node, NodeId};
 
-/// How many steps the selectors may take in all, how far a variable may be
-/// named by another, how many bytes may be made of them, and how many rules
-/// may lie in rules.
+/// How many steps the selectors may take in all, and what is asked of them
+/// after; how far a variable may be named by another, how many bytes may be
+/// made of them, and how many rules may lie in rules.
 const STEPS_MOST: usize = 12_000_000;
+const ASKED_MOST: usize = 2_000_000;
 const DEEP_MOST: usize = 32;
-const MADE_MOST: usize = 32 << 20;
+const MADE_MOST: usize = 16 << 20;
 const NESTED_MOST: usize = 8;
+/// The properties a drawing is drawn by. (No other is worth saying on each
+/// element: a small sheet of thousands of made-up ones was a minute's work.)
+const KNOWN: [&str; 68] = [
+    "alignment-baseline",
+    "baseline-shift",
+    "clip-path",
+    "clip-rule",
+    "color",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "cx",
+    "cy",
+    "d",
+    "direction",
+    "display",
+    "dominant-baseline",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flood-color",
+    "flood-opacity",
+    "font",
+    "font-family",
+    "font-kerning",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "height",
+    "image-rendering",
+    "isolation",
+    "kerning",
+    "letter-spacing",
+    "lighting-color",
+    "marker",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask",
+    "mask-type",
+    "mix-blend-mode",
+    "opacity",
+    "overflow",
+    "paint-order",
+    "r",
+    "rx",
+    "ry",
+    "shape-rendering",
+    "stop-color",
+    "stop-opacity",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "text-anchor",
+    "text-decoration",
+    "text-rendering",
+    "transform",
+    "transform-origin",
+    "visibility",
+    "width",
+    "word-spacing",
+    "writing-mode",
+    "x",
+    "y",
+];
+
 /// The longest selector made of one rule in another.
 const SELECTOR_MOST: usize = 16384;
 
@@ -44,8 +118,23 @@ type Weight = (bool, u32, usize);
 /// which it is.
 type Lying = Rc<Vec<(Weight, usize)>>;
 
-/// A variable, on an element.
-type Asked = (NodeId, String);
+/// What the rules on an element say of each property, the least first, with
+/// where each stands among all they say: made once for all the elements that
+/// the same rules lie on.
+struct Sayings {
+    all: HashMap<String, Vec<(bool, usize, Rc<str>)>>,
+    /// Those some rule gives by a variable, and their parts, in the order
+    /// they weigh: each with its values from the heaviest down.
+    given: Vec<Given>,
+}
+
+/// A property, and its values with whether each is important.
+pub(crate) type Given = (String, Vec<(bool, Rc<str>)>);
+
+type Saying = Rc<Sayings>;
+
+/// A variable, by its place among those said anywhere, on an element.
+type Asked = (NodeId, u32);
 
 pub(crate) struct Cascade<'a, 'i> {
     doc: &'a Document<'i>,
@@ -58,9 +147,18 @@ pub(crate) struct Cascade<'a, 'i> {
     uses: HashMap<&'a str, Node<'a, 'i>>,
     places: OnceCell<HashMap<NodeId, [usize; 4]>>,
     lying: RefCell<HashMap<NodeId, Lying>>,
+    saying: RefCell<HashMap<Vec<usize>, Saying>>,
+    said_on: RefCell<HashMap<NodeId, Saying>>,
+    /// The variables said anywhere.
+    names: HashMap<String, u32>,
+    /// What each element's own style says of them.
+    own: HashMap<NodeId, Vec<Said>>,
     known: RefCell<HashMap<Asked, Option<Rc<str>>>>,
     asking: RefCell<HashSet<Asked>>,
+    /// Those found to be asked for by themselves.
+    looped: RefCell<HashSet<Asked>>,
     steps: Cell<usize>,
+    questions: Cell<usize>,
     made: Cell<usize>,
     /// The properties some rule gives a value with a variable in it.
     pub(crate) asked: HashSet<String>,
@@ -68,11 +166,7 @@ pub(crate) struct Cascade<'a, 'i> {
 
 impl<'a, 'i> Cascade<'a, 'i> {
     pub(crate) fn new(doc: &'a Document<'i>, sheets: &[&str]) -> Self {
-        let wide = doc
-            .root_element()
-            .attribute("width")
-            .and_then(|w| w.trim().trim_end_matches("px").parse::<f32>().ok())
-            .unwrap_or(1000.0);
+        let wide = page_wide(doc);
         let mut rules = Vec::new();
         for css in sheets {
             read(&bare(css), None, false, 0, wide, &mut rules);
@@ -80,13 +174,16 @@ impl<'a, 'i> Cascade<'a, 'i> {
         let asked: HashSet<String> = rules
             .iter()
             .flat_map(|r| &r.said)
-            .filter(|s| !s.name.starts_with("--") && crate::svg_css::asks(&s.value))
+            .filter(|s| KNOWN.contains(&s.name.as_str()) && crate::svg_css::asks(&s.value))
             .map(|s| s.name.clone())
             .collect();
+        // (And what says one part of what one of them says whole.)
         rules.retain(|r| {
-            r.said
-                .iter()
-                .any(|s| s.name.starts_with("--") || asked.contains(&s.name))
+            r.said.iter().any(|s| {
+                s.name.starts_with("--")
+                    || asked.contains(&s.name)
+                    || whole_of(&s.name).is_some_and(|w| asked.contains(w))
+            })
         });
         let mut all = Cascade {
             doc,
@@ -98,9 +195,15 @@ impl<'a, 'i> Cascade<'a, 'i> {
             uses: HashMap::new(),
             places: OnceCell::new(),
             lying: Default::default(),
+            saying: Default::default(),
+            said_on: Default::default(),
+            names: HashMap::new(),
+            own: HashMap::new(),
             known: Default::default(),
             asking: Default::default(),
+            looped: Default::default(),
             steps: Cell::new(STEPS_MOST),
+            questions: Cell::new(ASKED_MOST),
             made: Cell::new(MADE_MOST),
             asked,
         };
@@ -131,6 +234,25 @@ impl<'a, 'i> Cascade<'a, 'i> {
                 }
             }
         }
+        for n in doc.descendants() {
+            let Some(style) = n.attribute("style").filter(|s| s.contains("--")) else {
+                continue;
+            };
+            let mut said = declarations(&bare(style));
+            said.retain(|s| s.name.starts_with("--"));
+            if !said.is_empty() {
+                all.own.insert(n.id(), said);
+            }
+        }
+        for said in rules
+            .iter()
+            .flat_map(|r| &r.said)
+            .chain(all.own.values().flatten())
+            .filter(|s| s.name.starts_with("--"))
+        {
+            let next = all.names.len() as u32;
+            all.names.entry(said.name.clone()).or_insert(next);
+        }
         all.rules = rules;
         for n in doc.descendants().filter(|n| n.has_tag_name("use")) {
             let to = n
@@ -148,7 +270,7 @@ impl<'a, 'i> Cascade<'a, 'i> {
     pub(crate) fn of_the_page(&self) -> bool {
         let root = self.doc.root_element();
         let says = |n: Node<'a, 'i>| {
-            n.attribute("style").is_some_and(|s| s.contains("--"))
+            self.own.contains_key(&n.id())
                 || self.lying(n).iter().any(|(_, r)| {
                     let said = &self.rules[*r].said;
                     said.iter().any(|s| s.name.starts_with("--"))
@@ -169,11 +291,15 @@ impl<'a, 'i> Cascade<'a, 'i> {
 
     /// What a variable stands for on `n`.
     pub(crate) fn variable(&self, n: Node<'a, 'i>, name: &str) -> Option<Rc<str>> {
+        let id = *self.names.get(name)?;
         let mut passed: Vec<NodeId> = Vec::new();
         let mut found = None;
         let (mut at, mut hops) = (Some(n), 0usize);
         while let Some(up) = at {
-            if let Some(known) = self.known.borrow().get(&(up.id(), name.to_string())) {
+            if !self.one_more() {
+                return None;
+            }
+            if let Some(known) = self.known.borrow().get(&(up.id(), id)) {
                 found = known.clone();
                 break;
             }
@@ -183,7 +309,7 @@ impl<'a, 'i> Cascade<'a, 'i> {
                 }
                 Some(v) if word(&v) == "initial" => break,
                 Some(v) => {
-                    found = self.settled(up, name, v);
+                    found = self.settled(up, id, v);
                     break;
                 }
                 None => {}
@@ -191,8 +317,8 @@ impl<'a, 'i> Cascade<'a, 'i> {
             at = self.round(up, &mut hops);
         }
         let mut known = self.known.borrow_mut();
-        for id in passed {
-            known.insert((id, name.to_string()), found.clone());
+        for on in passed {
+            known.insert((on, id), found.clone());
         }
         found
     }
@@ -217,57 +343,116 @@ impl<'a, 'i> Cascade<'a, 'i> {
 
     /// A variable's value with those it names in place of their names, as
     /// they stand where it is said.
-    fn settled(&self, n: Node<'a, 'i>, name: &str, value: Rc<str>) -> Option<Rc<str>> {
+    fn settled(&self, n: Node<'a, 'i>, name: u32, value: Rc<str>) -> Option<Rc<str>> {
         if !crate::svg_css::asks(&value) {
             return Some(value);
         }
-        let key = (n.id(), name.to_string());
-        if self.asking.borrow().len() >= DEEP_MOST || !self.asking.borrow_mut().insert(key.clone())
-        {
+        let key = (n.id(), name);
+        if self.asking.borrow().len() >= DEEP_MOST {
+            return None;
+        }
+        if !self.asking.borrow_mut().insert(key) {
+            self.looped.borrow_mut().insert(key);
             return None;
         }
         let made =
             crate::svg_css::with_variables(&value, &|v| self.variable(n, v).map(|v| v.to_string()));
         self.asking.borrow_mut().remove(&key);
+        // (Nothing at all, whatever it says to take instead.)
+        if self.looped.borrow_mut().remove(&key) {
+            return None;
+        }
         let made = made?;
-        self.made.set(self.made.get().checked_sub(made.len())?);
-        Some(made.into())
+        self.room_for(made.len()).then(|| made.into())
+    }
+
+    /// Whether one more thing may be asked.
+    pub(crate) fn one_more(&self) -> bool {
+        let left = self.questions.get();
+        self.questions.set(left.saturating_sub(1));
+        left > 0
+    }
+
+    /// Whether so many bytes more may be made.
+    pub(crate) fn room_for(&self, bytes: usize) -> bool {
+        let left = self.made.get().checked_sub(bytes);
+        self.made.set(left.unwrap_or(0));
+        left.is_some()
     }
 
     /// What is said of a variable, or of a property, on `n` itself: by the
     /// heaviest rule, or by its own style.
     fn said(&self, n: Node<'a, 'i>, name: &str) -> Option<Rc<str>> {
-        let mut found: Option<(bool, Rc<str>)> = self.given(n, name);
-        if let Some(style) = n.attribute("style").filter(|s| s.contains(name)) {
-            for said in declarations(&bare(style)) {
-                if said.name == name
-                    && (said.important || !found.as_ref().is_some_and(|(kept, _)| *kept))
-                {
-                    found = Some((said.important, said.value));
-                }
+        let of_rules = self.saying(n);
+        let mut found = of_rules
+            .all
+            .get(name)
+            .and_then(|all| all.last())
+            .map(|(important, _, value)| (*important, value.clone()));
+        for said in self.own.get(&n.id()).into_iter().flatten() {
+            if said.name == name
+                && (said.important || !found.as_ref().is_some_and(|(kept, _)| *kept))
+            {
+                found = Some((said.important, said.value.clone()));
             }
         }
         found.map(|(_, v)| v)
     }
 
-    /// What the sheets give `n` for a property, and whether as important.
-    pub(crate) fn given(&self, n: Node<'a, 'i>, name: &str) -> Option<(bool, Rc<str>)> {
-        let mut found: Option<(bool, Rc<str>)> = None;
-        for (_, r) in self.lying(n).iter() {
-            for said in self.rules[*r].said.iter().filter(|s| s.name == name) {
-                if said.important || !found.as_ref().is_some_and(|(kept, _)| *kept) {
-                    found = Some((said.important, said.value.clone()));
-                }
+    /// What the sheets say on `n` of the properties some rule gives by a
+    /// variable (`Sayings::given`).
+    pub(crate) fn given(&self, n: Node<'a, 'i>) -> impl std::ops::Deref<Target = [Given]> {
+        struct Of(Saying);
+        impl std::ops::Deref for Of {
+            type Target = [Given];
+            fn deref(&self) -> &[Given] {
+                &self.0.given
             }
         }
-        found
+        Of(self.saying(n))
     }
 
-    /// Whether the sheets say more than one thing of a property on `n`.
-    pub(crate) fn says_twice(&self, n: Node<'a, 'i>, name: &str) -> bool {
-        let lying = self.lying(n);
-        let said = lying.iter().flat_map(|(_, r)| &self.rules[*r].said);
-        said.filter(|s| s.name == name).count() > 1
+    fn saying(&self, n: Node<'a, 'i>) -> Saying {
+        if let Some(known) = self.said_on.borrow().get(&n.id()) {
+            return known.clone();
+        }
+        let by: Vec<usize> = self.lying(n).iter().map(|(_, r)| *r).collect();
+        let known = self.saying.borrow().get(&by).cloned();
+        let made = known.unwrap_or_else(|| {
+            let mut all: HashMap<String, Vec<(bool, usize, Rc<str>)>> = HashMap::new();
+            let said = by.iter().flat_map(|r| &self.rules[*r].said);
+            for (at, said) in said.enumerate() {
+                if !self.one_more() {
+                    break;
+                }
+                let of = all.entry(said.name.clone()).or_default();
+                of.push((said.important, at, said.value.clone()));
+            }
+            for of in all.values_mut() {
+                of.sort_by_key(|(important, at, _)| (*important, *at));
+            }
+            let mut given: Vec<_> = all
+                .iter()
+                .filter(|(name, _)| {
+                    self.asked.contains(*name)
+                        || whole_of(name)
+                            .is_some_and(|w| self.asked.contains(w) && all.contains_key(w))
+                })
+                .collect();
+            given.sort_by_key(|(_, of)| of.last().map(|(important, at, _)| (*important, *at)));
+            let given = given
+                .into_iter()
+                .map(|(name, of)| {
+                    let of = of.iter().rev().map(|(i, _, v)| (*i, v.clone()));
+                    (name.clone(), of.collect())
+                })
+                .collect();
+            let made: Saying = Rc::new(Sayings { all, given });
+            self.saying.borrow_mut().insert(by, made.clone());
+            made
+        });
+        self.said_on.borrow_mut().insert(n.id(), made.clone());
+        made
     }
 
     fn lying(&self, n: Node<'a, 'i>) -> Lying {
@@ -358,9 +543,11 @@ impl<'a, 'i> Cascade<'a, 'i> {
             Simple::Never => false,
             Simple::Type(tag) => n.tag_name().name() == tag,
             Simple::Id(id) => n.attribute("id") == Some(id),
-            Simple::Class(class) => n
-                .attribute("class")
-                .is_some_and(|c| c.split_whitespace().any(|c| c == class)),
+            Simple::Class(class) => n.attribute("class").is_some_and(|c| {
+                let left = self.steps.get();
+                self.steps.set(left.saturating_sub(c.len() / 8));
+                c.split_whitespace().any(|c| c == class)
+            }),
             Simple::Attribute(name, how, value) => n
                 .attributes()
                 .find(|a| a.name() == name)
@@ -404,6 +591,24 @@ impl<'a, 'i> Cascade<'a, 'i> {
             }
             all
         })
+    }
+}
+
+/// How wide a drawing is shown, for what its sheets ask of that.
+pub(crate) fn page_wide(doc: &Document) -> f32 {
+    doc.root_element()
+        .attribute("width")
+        .and_then(|w| w.trim().trim_end_matches("px").parse::<f32>().ok())
+        .unwrap_or(1000.0)
+}
+
+/// The property that says a part of its own and others with it, all at once.
+fn whole_of(name: &str) -> Option<&'static str> {
+    match name {
+        "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant"
+        | "font-stretch" => Some("font"),
+        "marker-start" | "marker-mid" | "marker-end" => Some("marker"),
+        _ => None,
     }
 }
 
@@ -728,7 +933,8 @@ fn split(css: &str, at: u8) -> Vec<&str> {
 }
 
 /// Whether what a `@media` asks is so of a picture on a light screen.
-fn on_a_screen(asks: &str, wide: f32) -> bool {
+pub(crate) fn on_a_screen(asks: &str, wide: f32) -> bool {
+    let asks = asks.split_whitespace().collect::<Vec<_>>().join(" ");
     let asks = asks.to_ascii_lowercase();
     asks.split(',').any(|part| {
         let part = part.trim();
@@ -743,13 +949,20 @@ fn on_a_screen(asks: &str, wide: f32) -> bool {
             };
             let (what, is) = of.split_once(':').unwrap_or((of, ""));
             let (what, is) = (what.trim(), is.trim());
-            let length = || is.trim_end_matches("px").trim().parse::<f32>().ok();
+            let length = || match is.strip_suffix("em") {
+                Some(ems) => ems
+                    .trim_end_matches('r')
+                    .parse::<f32>()
+                    .ok()
+                    .map(|v| v * 16.0),
+                None => is.trim_end_matches("px").trim().parse::<f32>().ok(),
+            };
             match what {
                 "prefers-color-scheme" => is == "light" || is.is_empty(),
                 "forced-colors" | "inverted-colors" => is == "none",
                 "min-width" => length().is_some_and(|v| wide >= v),
                 "max-width" => length().is_some_and(|v| wide <= v),
-                "color" | "hover" | "min-resolution" => true,
+                "color" | "hover" => true,
                 what if what.starts_with("prefers-") => is == "no-preference",
                 _ => false,
             }

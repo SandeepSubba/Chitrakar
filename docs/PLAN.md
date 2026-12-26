@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-sixth: a small SVG
+     that held the page a minute, the fifty-fifth's own; an A2 poster that could
+     be exported once; letters that went to boxes at Italic; and a shape with a
+     picture held in it that would not be nudged by the mouse.
      The hundred-and-fifty-fifth, a check of the fifty-fourth
      alone: icon sprites coming in black, their colours now looked up as a
      browser does; a small damaged TIFF stopping the engine again; and the
@@ -13728,6 +13732,36 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-sixth audit (December 2026).** Its check of
+  round 155: an SVG's variables are worked out once for all the elements the same
+  rules lie on, of the properties a drawing is drawn by, and what is asked and
+  written is held to a budget (`ASKED_MOST`, `MADE_MOST`), where 80 KB held the
+  page a minute and 46 KB filled its memory; a sheet for a dark screen or paper is
+  none; a letter a carried face lacks is itself beside letters that face joins
+  (`letters_apart` with `lacked`), and one face with no space no longer joins the
+  spaced words of the rest; an outline round a layer with a shadow inside is not
+  grown by it in an SVG; and a PDF's Reading window stays from under a raw's.
+  Limits: layers of CSS in a declared order, `:has()`, `@property`, ranges in
+  `@media` and `color-mix` are not read; a letter lacked by a face with no space
+  is still a box beside a joined pair.
+  Its editing pass, drawing: a layer clipped to the one dragged or sized
+  is not caught on (`withHeld`), nor worked out again for every layer held to the
+  same group (`seen_bounds_of_all`), both round 155's own; and Picture to shapes
+  knows an edge blended by its light, as this editor's own pictures are
+  (`Way::light`), where nine rectangles in ten lost a corner. Limits: one in six
+  still does; a closed path of two anchors cannot be split at one; the Node tool
+  presses through to a picture clipped over its shape.
+  Its files pass, export and fonts: room for an export is asked for surface
+  by surface (`export_room`), where an A2 poster of shadows, a title and a blur
+  went out once and was refused from then on; a family's bold or italic with no
+  glyph for the words is passed over for one made of the face itself
+  (`lacks_letters`), where Arabic and ticks went to boxes; and a thin picture says
+  its resolution by its longer side.
+  Its interface pass, every row and window: Enter after a level line is
+  drawn straightens the page, where it threw the line away; a number begun in a
+  window's box and rubbed out is not acted on (`had` in NumberField); and a layer
+  shown on its own is said to be, with a way back beside it. Limits: a press
+  profile loaded cannot be taken off; zooming by keys closes Straighten.
   **A hundred-and-fifty-fifth audit (December 2026).** A check of round
   154 and nothing else, in two passes. An SVG's variables are looked up by a
   browser's own rules (`svg_vars.rs`: a `Cascade` with selectors, their weight,

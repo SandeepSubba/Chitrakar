@@ -101,7 +101,7 @@ pub fn glyphs_by_stretch(spec: &TextSpec) -> HashMap<String, std::collections::B
         let mut joined: Option<(usize, usize, TextSpec)> = None;
         // (Offsets into the line, as `pieces_in` gives them.)
         for (from, to, run) in pieces_in(spec, *at, line.len()) {
-            let look = spec.styling_under(run.map(|i| &spec.runs[i]));
+            let look = styled(spec, run.map(|i| &spec.runs[i]));
             stretches.push((from, to, look.clone()));
             joined = match joined.take() {
                 Some((a, b, was))
@@ -1645,6 +1645,72 @@ struct Setting {
     thicken: bool,
 }
 
+/// The styling of one piece of a block (`TextSpec::styling_under`), and with
+/// it, where it is bold or italic, the words set so: what says whether the
+/// family's own cut has the letters for them (`setting`).
+fn styled(spec: &TextSpec, run: Option<&chitrakar_doc::StyleRun>) -> TextSpec {
+    let mut styling = spec.styling_under(run);
+    if styling.bold || styling.italic {
+        styling.text = match run {
+            Some(run) => spec.text.get(run.start..run.end).unwrap_or("").to_string(),
+            None => own_words(spec).into_owned(),
+        };
+    }
+    styling
+}
+
+/// The words of a block that no run of it is over.
+fn own_words(spec: &TextSpec) -> std::borrow::Cow<'_, str> {
+    if spec.runs.is_empty() {
+        return (&spec.text).into();
+    }
+    let (mut out, mut from) = (String::new(), 0usize);
+    for run in &spec.runs {
+        out.push_str(spec.text.get(from..run.start).unwrap_or(""));
+        from = from.max(run.end);
+    }
+    out.push_str(spec.text.get(from..).unwrap_or(""));
+    out.into()
+}
+
+/// Whether `cut` has no glyph for some letter of `words` that `face` has one
+/// for: Italic pressed on Arabic in DejaVu Sans Mono made a row of boxes of
+/// it, its oblique having none.
+fn lacks_letters(cut: &'static Fonts, face: &'static Fonts, words: &str) -> bool {
+    use std::hash::{Hash, Hasher};
+    type Known = std::collections::HashMap<(usize, usize, u64), bool>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Known> = Default::default();
+    }
+    if words.is_empty() || std::ptr::eq(cut, face) {
+        return false;
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut hash);
+    let key = (
+        std::ptr::from_ref(cut) as usize,
+        std::ptr::from_ref(face) as usize,
+        hash.finish(),
+    );
+    if let Some(known) = KNOWN.with(|k| k.borrow().get(&key).copied()) {
+        return known;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let lacks = words
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .filter(|c| seen.insert(*c))
+        .any(|c| cut.font.glyph_id(c).0 == 0 && face.font.glyph_id(c).0 != 0);
+    KNOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() >= 512 {
+            k.clear();
+        }
+        k.insert(key, lacks);
+    });
+    lacks
+}
+
 fn setting(spec: &TextSpec) -> Setting {
     let own = |lean: bool, thicken: bool| Setting {
         fonts: upright_for(spec),
@@ -1686,6 +1752,11 @@ fn setting(spec: &TextSpec) -> Setting {
     };
     for (cuts, thicken, lean) in candidates {
         if let Some((name, fonts)) = twin_of(base, cuts) {
+            // (One without the letters is no cut of theirs: made from the
+            // face itself, as where there is none.)
+            if lacks_letters(fonts, upright_for(spec), &own_words(spec)) {
+                continue;
+            }
             return Setting {
                 fonts,
                 twin: Some(name),
@@ -1771,7 +1842,7 @@ fn upright_for(spec: &TextSpec) -> &'static Fonts {
 pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
     let mut names = Vec::new();
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-        let styling = spec.styling_under(run);
+        let styling = styled(spec, run);
         let base = if styling.font.is_empty() {
             DEFAULT_FONT
         } else {
@@ -1798,7 +1869,7 @@ pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
 pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut families = Vec::new();
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-        let styling = spec.styling_under(run);
+        let styling = styled(spec, run);
         let base = styling.font.as_str();
         if base.is_empty() || base == DEFAULT_FONT || families.iter().any(|f| f == base) {
             continue;
@@ -1832,7 +1903,7 @@ pub fn faces_used(spec: &TextSpec) -> Vec<String> {
     // The block's own face and twin, then each style run's — a run can
     // name a face of its own, and it has to travel with the file too.
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-        let styling = spec.styling_under(run);
+        let styling = styled(spec, run);
         let mut add = |name: String| {
             if !name.is_empty() && !names.contains(&name) {
                 names.push(name);
@@ -1898,9 +1969,10 @@ fn lean_room(spec: &TextSpec, font: &impl ScaleFont<&'static FontRef<'static>>) 
     // block does: asked of the block alone, the room was none, and the
     // top of a leaning "d" at the line's end was cut off flat.
     let leans = synthesized_lean(spec)
-        || spec.runs.iter().any(|run| {
-            run.italic == Some(true) && synthesized_lean(&spec.styling_under(Some(run)))
-        });
+        || spec
+            .runs
+            .iter()
+            .any(|run| run.italic == Some(true) && synthesized_lean(&styled(spec, Some(run))));
     if leans {
         (SLANT * -font.descent(), SLANT * font.ascent())
     } else {
@@ -2025,9 +2097,9 @@ fn shape_line_in(
     let mut k = 0;
     while k < pieces.len() {
         let (from, to, run, rtl) = pieces[k];
-        let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
+        let styling = styled(spec, run.map(|i| &spec.runs[i]));
         let alike = |other: Option<usize>| {
-            let theirs = spec.styling_under(other.map(|i| &spec.runs[i]));
+            let theirs = styled(spec, other.map(|i| &spec.runs[i]));
             std::ptr::eq(fonts_for(&theirs), fonts_for(&styling))
                 && theirs.size == styling.size
                 && theirs.letter_spacing == styling.letter_spacing
@@ -2813,7 +2885,7 @@ fn line_metrics(spec: &TextSpec, line: &str, at: usize, scale: f32) -> (f32, f32
     let pieces = pieces_in(spec, at, len);
     let mut best: Option<(f32, f32)> = None;
     for (_, _, run) in pieces {
-        let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
+        let styling = styled(spec, run.map(|i| &spec.runs[i]));
         let m = measure(&styling);
         // Raised, a run stands that much taller over the baseline, which
         // moves the baseline down; lowered, it hangs that much further
@@ -2917,7 +2989,7 @@ fn list_marks(spec: &TextSpec, scale: f32) -> (Vec<Option<Mark>>, f32) {
             para_at += paragraph.len() + 1;
             let text = marker?;
             let run = pieces_in(spec, at, 1).first().and_then(|p| p.2);
-            let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
+            let styling = styled(spec, run.map(|i| &spec.runs[i]));
             let (mut pen, mut glyphs) = (0f32, Vec::new());
             shape_piece(
                 &text,
@@ -2982,7 +3054,7 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
         // up out of advances.
         let across = stretches(spec, &glyphs, left, width);
         for (k, &(x0, x1, run)) in across.iter().enumerate() {
-            let styling = spec.styling_under(run.map(|i| &spec.runs[i]));
+            let styling = styled(spec, run.map(|i| &spec.runs[i]));
             // As far as the next begins, where that has the same line and only
             // the letters' own spacing lies between: a line under spaced
             // letters broke at each end of a word in another colour. (A
@@ -2991,7 +3063,7 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
                 Some(&(next, _, after))
                     if next > x1
                         && next - x1 <= tracking(&styling, scale) + 0.01 * scale
-                        && on(&spec.styling_under(after.map(|i| &spec.runs[i]))) =>
+                        && on(&styled(spec, after.map(|i| &spec.runs[i]))) =>
                 {
                     next
                 }
@@ -3707,7 +3779,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
     let mut runs = Vec::new();
     for (at, glyphs) in by_run {
         let which = (at > 0).then(|| &spec.runs[at - 1]);
-        let styling = spec.styling_under(which);
+        let styling = styled(spec, which);
         let fonts = fonts_for(&styling);
         let upem = fonts.font.units_per_em().unwrap_or(1000.0);
         runs.push(PlacedRun {
@@ -3744,7 +3816,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
         } else {
             decoration_bands(spec, &l, 1.0)
                 .into_iter()
-                .map(|(band, run)| (band, spec.styling_under(run.map(|i| &spec.runs[i])).fill))
+                .map(|(band, run)| (band, styled(spec, run.map(|i| &spec.runs[i])).fill))
                 .collect()
         },
         runs,
@@ -3984,7 +4056,7 @@ fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)
     // the italic is another face, which it does not kern across, and the
     // rest of the line stood several pixels out of its place, off its own
     // underline.
-    let leans = |run: Option<usize>| spec.styling_under(run.map(|i| &spec.runs[i])).italic;
+    let leans = |run: Option<usize>| styled(spec, run.map(|i| &spec.runs[i])).italic;
     let mut at: Vec<usize> = pieces_in(spec, l.lines[line_no].1, line.len())
         .windows(2)
         .filter(|w| leans(w[0].2) != leans(w[1].2))
@@ -4734,7 +4806,7 @@ impl Palette {
         let mut cuts = Vec::with_capacity(spec.runs.len() + 1);
         let mut colors: Vec<AuthoredColor> = Vec::new();
         for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
-            let styling = spec.styling_under(run);
+            let styling = styled(spec, run);
             // Colours are pooled: two runs asking for the same red share
             // one entry, so a block coloured in two shades keeps two.
             let tint = colors
@@ -6647,6 +6719,37 @@ mod tests {
                 "{font} {bold} {italic}"
             );
         }
+        // A cut with none of the letters is none of theirs, and one of the
+        // words that has them still is.
+        register_font("Wide", FONT_BYTES.to_vec()).unwrap();
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        register_font("Wide Italic", OBLIQUE.to_vec()).unwrap();
+        let mut words = spec("\u{633}\u{644} ok", 32.0);
+        words.font = "Wide".into();
+        words.italic = true;
+        let s = setting(&words);
+        assert_eq!((s.twin, s.lean), (None, true));
+        words.text = "ok".into();
+        assert_eq!(setting(&words).twin, twin("Wide Italic"));
+        words.text = "\u{633}\u{644} ok".into();
+        words.runs = vec![chitrakar_doc::StyleRun {
+            start: 5,
+            end: 7,
+            fill: None,
+            bold: Some(false),
+            italic: None,
+            underline: None,
+            strike: None,
+            font: None,
+            size: None,
+            baseline: None,
+        }];
+        assert_eq!(
+            setting(&styled(&words, Some(&words.runs[0]))).twin,
+            twin("Wide Italic")
+        );
+        assert_eq!(setting(&styled(&words, None)).twin, None);
         // A family whose own name ends in none of these is what it is.
         assert_eq!(cut_of("Acme"), ("Acme", false, false));
         assert_eq!(

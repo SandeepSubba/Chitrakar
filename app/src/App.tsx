@@ -7750,6 +7750,33 @@ export function App() {
     return out;
   };
 
+  /** `related` with what is clipped to any of it, whose edges as seen are
+   * its own: a circle with a photograph held in it caught on where it had
+   * been itself, and would not be moved or sized by a few pixels. */
+  const withHeld = (related: Set<number>): Set<number> => {
+    const out = new Set(related);
+    const base = new Map<number, number>();
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const l = layers[i];
+      if (!l.clipped) base.set(l.parent, l.id);
+      else if (related.has(base.get(l.parent) ?? -1)) out.add(l.id);
+    }
+    for (const l of layers) if (out.has(l.parent) && !related.has(l.parent)) out.add(l.id);
+    return out;
+  };
+
+  /** Where each of `ids` is seen, by its corners, but for those that are not
+   * (`seen_bounds_of_all`, which works out what they share once). */
+  const seenBoxes = (ids: number[]): Map<number, Box> => {
+    const all = session?.seen_bounds_of_all(new Float64Array(ids)) ?? [];
+    const out = new Map<number, Box>();
+    ids.forEach((id, i) => {
+      const [x, y, w, h] = [all[i * 4], all[i * 4 + 1], all[i * 4 + 2], all[i * 4 + 3]];
+      if (Number.isFinite(x)) out.set(id, [x, y, x + w, y + h]);
+    });
+    return out;
+  };
+
   /** Turn a document-space displacement into one SetTransform per layer,
    * each expressed in that layer's own parent space. Layers that would not
    * actually move are left out. */
@@ -7828,17 +7855,13 @@ export function App() {
     }
     if (!session) return [xs, ys];
     const seen = seenLayers();
-    const related = relatedToAny(moving, true);
-    for (const layer of layers) {
-      const id = layer.id as NodeId;
-      if (!seen.has(layer.id)) continue;
-      if (related.has(id)) continue;
-      // (Where it is seen: cut away by its mask or its frame, an edge is
-      // not there to be caught on any more than a hidden layer's is.)
-      const b = session.seen_bounds_of(id);
-      if (b.length !== 4) continue;
-      xs.push(...snapLines(b[0], b[0] + b[2]));
-      ys.push(...snapLines(b[1], b[1] + b[3]));
+    const related = withHeld(relatedToAny(moving, true));
+    // (Where each is seen: cut away by its mask or its frame, an edge is
+    // not there to be caught on any more than a hidden layer's is.)
+    const still = layers.filter((l) => seen.has(l.id) && !related.has(l.id)).map((l) => l.id);
+    for (const [x0, y0, x1, y1] of seenBoxes(still).values()) {
+      xs.push(...snapLines(x0, x1));
+      ys.push(...snapLines(y0, y1));
     }
     return [xs, ys];
   };
@@ -7856,7 +7879,7 @@ export function App() {
     const members: Box[] = [];
     const units: Box[] = [];
     const seen = seenLayers();
-    const related = relatedToAny(moving);
+    const related = withHeld(relatedToAny(moving));
     const parent = new Map<number, number>();
     const groups = new Set<number>();
     for (const l of layers) {
@@ -7873,13 +7896,11 @@ export function App() {
       }
       return false;
     };
-    for (const layer of layers) {
-      const id = layer.id as NodeId;
-      if (!seen.has(layer.id)) continue;
-      if (related.has(id)) continue;
-      const b = session.seen_bounds_of(id);
-      if (b.length !== 4) continue;
-      const box: Box = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
+    const still = layers.filter((l) => seen.has(l.id) && !related.has(l.id));
+    const boxes = seenBoxes(still.map((l) => l.id));
+    for (const layer of still) {
+      const box = boxes.get(layer.id);
+      if (!box) continue;
       if (layer.kind !== "group") members.push(box);
       if (!inGroup(layer.id)) units.push(box);
     }
@@ -9098,7 +9119,7 @@ export function App() {
     // group: a band over the bare page picked what nobody could see, for
     // an arrow or Delete.
     const seen = seenLayers();
-    return layers
+    const over = layers
       .filter(
         (l) =>
           l.depth === 0 &&
@@ -9106,13 +9127,15 @@ export function App() {
           seen.has(l.id) &&
           l.kind !== "adjustment" &&
           l.kind !== "filter",
-      )
+      );
+    const boxes = seenBoxes(over.map((l) => l.id));
+    return over
       .filter((l) => {
         // (Where it is seen; and a live copy of an adjustment is one, which
         // a band over any bare corner picked.)
-        const b = session.seen_bounds_of(l.id);
-        if (b.length !== 4 || (l.kind === "instance" && session.reaches_page(l.id))) return false;
-        return b[0] < x1 && b[0] + b[2] > x0 && b[1] < y1 && b[1] + b[3] > y0;
+        const b = boxes.get(l.id);
+        if (!b || (l.kind === "instance" && session.reaches_page(l.id))) return false;
+        return b[0] < x1 && b[2] > x0 && b[1] < y1 && b[3] > y0;
       })
       .map((l) => l.id);
   };
@@ -11231,6 +11254,9 @@ export function App() {
         const by = Math.max(-45, Math.min(45, straightenBy - off));
         setStraightenBy(by);
         previewStraighten(by);
+        // And on to the window, whose Enter it is now: left on the page,
+        // Enter let the window go and the straightening with it.
+        document.querySelector<HTMLElement>(".straighten-panel .primary")?.focus({ preventScroll: true });
       }
       return;
     }
@@ -17571,10 +17597,18 @@ export function App() {
             // Shown only once it takes a moment: a small file's flashed up
             // and away on every open.
             const reading = readPdfPageSizes(raw);
-            // And not under a hand, whose stroke or words it took away.
+            // And not under a hand, whose stroke or words it took away, nor
+            // under a raw's window, let go of by the same hand.
             let readIt = false;
             const shown = window.setTimeout(
-              () => void handsFree("", false, true).then(() => !readIt && setPdfDrawing({ name, stop: reading.stop, reading: true })),
+              () =>
+                void handsFree("", false, true).then(
+                  () =>
+                    !readIt &&
+                    !document.querySelector(".modal-scrim, .sheet-scrim") &&
+                    Date.now() - windowComing.current >= 400 &&
+                    setPdfDrawing({ name, stop: reading.stop, reading: true }),
+                ),
               300,
             );
             let sizes: [number, number][];
@@ -24007,6 +24041,23 @@ export function App() {
           </div>
           {searching && found.size === 0 && (
             <p className="layer-search-none">No layer matches.</p>
+          )}
+          {/* The rest is not gone: with nothing said, a page emptied by an
+              alt-click on an eye could not be told from one lost. */}
+          {solo !== null && layers.some((l) => l.id === solo) && (
+            <p className="layer-solo" role="status">
+              <span>Only {layers.find((l) => l.id === solo)?.name} is shown.</span>
+              <button
+                className="mask-button"
+                onClick={() => {
+                  session?.set_solo(-1);
+                  setSolo(null);
+                  if (session) refresh(session);
+                }}
+              >
+                Show all
+              </button>
+            </p>
           )}
           <ul ref={layerListRef} className="layer-list">
             {panelRows.map((l) => (

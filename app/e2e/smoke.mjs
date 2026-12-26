@@ -30263,6 +30263,64 @@ assert(
   assert(shown === 1, `and over what shows of it, it (${shown})`);
 }
 
+// 9fs. The hundred-and-fifty-sixth audit. A shape with another held in it is
+// moved by a few pixels like any: it caught on its own old edges, which what
+// was held in it had as seen.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 600) * b.width, b.y + (y / 400) * b.height];
+  const drag = async (from, to, steps = 6) => {
+    await page.mouse.move(...at(...from));
+    await page.mouse.down();
+    await page.mouse.move(...at((from[0] + to[0]) / 2, (from[1] + to[1]) / 2), { steps });
+    await page.mouse.move(...at(...to), { steps });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+  };
+  await page.keyboard.press("r");
+  await drag([203, 103], [331, 221]);
+  await page.keyboard.press("r");
+  await drag([253, 53], [400, 330]);
+  await menuClick("Layer", "Clip to layer below");
+  await page.waitForTimeout(200);
+  await pickTool("Move");
+  await page.locator(".layer-list li .layer-name").last().click();
+  const X = page.locator('input[aria-label="X position"]');
+  const was = Number(await X.inputValue());
+  const k = 600 / b.width;
+  await drag([215, 160], [215 + 3 * k, 160]);
+  const is = Number(await X.inputValue());
+  await page.keyboard.press("Escape");
+  // One shown on its own is said to be, and the rest a press away.
+  await page.locator(".layer-list li .visibility").last().click({ modifiers: ["Alt"] });
+  const alone = page.locator(".layer-solo");
+  const says = await alone.innerText();
+  await alone.locator("button").click();
+  assert(/^Only .+ is shown/.test(says) && (await alone.count()) === 0, `a layer on its own is said to be (${says})`);
+  // A number begun and rubbed out is not one.
+  await menuClick("Page", "Resize page…");
+  const wide = page.locator('[role=dialog] [aria-label="Scale to width"]');
+  await wide.click();
+  for (const k of ["Control+a", "5", "Backspace"]) await page.keyboard.press(k);
+  const out = await page.locator("[role=dialog] .primary").isDisabled();
+  await page.keyboard.press("Escape");
+  assert(out, "a digit typed and rubbed out leaves the size as it was");
+  // Enter after a level line is the window's.
+  await menuClick("Page", "Straighten…");
+  await page.locator('button[aria-label="Draw a level line"]').click();
+  await drag([100, 200], [500, 230]);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  const level = await page.locator(".history li:not(.future)").last().innerText();
+  assert(
+    (await page.locator(".straighten-panel").count()) === 0 && /straighten/i.test(level),
+    `a level line drawn is taken by Enter (${level})`,
+  );
+  assert(Math.abs(is - was - 3 * k) < 1.01 && is !== was, `a shape with another held in it moves by a little (${was} to ${is})`);
+  await page.keyboard.press("Escape");
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

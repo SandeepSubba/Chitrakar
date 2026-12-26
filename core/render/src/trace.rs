@@ -293,6 +293,76 @@ fn despeckle(label: &mut [Option<usize>], w: usize, h: usize) {
     }
 }
 
+/// The way from one colour to another through their blends.
+struct Way {
+    from: [f32; 3],
+    to: [f32; 3],
+    light: bool,
+}
+
+impl Way {
+    fn shown(from: [f32; 3], to: [f32; 3]) -> Self {
+        Way {
+            from,
+            to,
+            light: false,
+        }
+    }
+
+    fn light(from: [f32; 3], to: [f32; 3]) -> Self {
+        let lit = |c: [f32; 3]| c.map(|v| chitrakar_color::srgb_to_linear(v / 255.0));
+        Way {
+            from: lit(from),
+            to: lit(to),
+            light: true,
+        }
+    }
+
+    /// The colour `t` of the way along, as shown.
+    fn at(&self, t: f32) -> [f32; 3] {
+        let c: [f32; 3] = std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * t);
+        if self.light {
+            c.map(|v| chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0)
+        } else {
+            c
+        }
+    }
+
+    /// How far along it `c` is nearest, and how far off it there.
+    fn nearest(&self, c: [f32; 3]) -> (f32, f32) {
+        let far = |t: f32| apart(self.at(t), c);
+        let (mut best, mut step) = (0.5f32, 0.25f32);
+        // (Not halved from the middle alone: the light's way is bent.)
+        for k in 0..=8 {
+            let t = k as f32 / 8.0;
+            if far(t) < far(best) {
+                best = t;
+            }
+        }
+        while step > 1e-3 {
+            for t in [best - step, best + step] {
+                let t = t.clamp(0.0, 1.0);
+                if far(t) < far(best) {
+                    best = t;
+                }
+            }
+            step *= 0.5;
+        }
+        (best, far(best))
+    }
+
+    /// How far the colour of a corner of an edge covered by `t` is from the
+    /// edge's own: a part of a part, short of the part.
+    fn cornered(&self, t: f32) -> f32 {
+        let edge = self.at(t);
+        apart(self.at(t * t), edge).min(apart(self.at(1.0 - (1.0 - t) * (1.0 - t)), edge))
+    }
+}
+
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|j| (a[j] - b[j]).powi(2)).sum::<f32>().sqrt()
+}
+
 /// The colours that are only where two others blend, given back to those
 /// two: the soft edge a program draws round every shape, a pixel wide, had
 /// a colour of its own where there were colours to spare, traced as slivers
@@ -347,18 +417,24 @@ fn settle_blends(
             let mut pairs = Vec::new();
             for a in (0..n).filter(|&a| solid[a]) {
                 for b in (a + 1..n).filter(|&b| solid[b]) {
-                    let (p, q, c) = (palette[a], palette[b], palette[k]);
-                    let d: [f32; 3] = std::array::from_fn(|i| q[i] - p[i]);
-                    let long = d.iter().map(|v| v * v).sum::<f32>().max(1.0);
-                    let t = (0..3).map(|i| (c[i] - p[i]) * d[i]).sum::<f32>() / long;
-                    let off = (0..3)
-                        .map(|i| (p[i] + d[i] * t - c[i]).powi(2))
-                        .sum::<f32>()
-                        .sqrt();
-                    if (0.05..0.95).contains(&t) && off < 24.0 {
-                        pairs.push((a, b));
-                        astray[k] = astray[k].min(off);
-                        corner[k] = corner[k].max(t * (1.0 - t) * long.sqrt());
+                    // As numbers shown, which most programs do, or as light,
+                    // which this editor does: read as the first alone, every
+                    // edge of its own pictures was a border's colour.
+                    for way in [
+                        Way::shown(palette[a], palette[b]),
+                        Way::light(palette[a], palette[b]),
+                    ] {
+                        let (t, off) = way.nearest(palette[k]);
+                        if !(0.05..0.95).contains(&t) || off >= 24.0 {
+                            continue;
+                        }
+                        if !pairs.contains(&(a, b)) {
+                            pairs.push((a, b));
+                        }
+                        if off < astray[k] {
+                            astray[k] = off;
+                            corner[k] = way.cornered(t);
+                        }
                     }
                 }
             }
@@ -418,8 +494,6 @@ fn settle_blends(
             };
             one(1).zip(one(2)).map(|(a, _)| a)
         };
-        let far =
-            |a: [f32; 3], b: [f32; 3]| (0..3).map(|j| (a[j] - b[j]).powi(2)).sum::<f32>().sqrt();
         // (Nor does a crossing: two soft-edged tiles that touch at a corner
         // cover a quarter of its pixel each, the half their edges are.)
         let crossing = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -429,7 +503,7 @@ fn settle_blends(
             let along = line(1, 0).or_else(|| line(-1, 0));
             let down = line(0, 1).or_else(|| line(0, -1));
             if let (Some(p), Some(q)) = (along, down) {
-                if far(p, c).max(far(q, c)) < corner[k] / 3.0 {
+                if apart(p, c).max(apart(q, c)) < corner[k] / 3.0 {
                     kept[k] += 1;
                 } else {
                     lost[k] += 1;
@@ -850,11 +924,15 @@ mod tests {
     /// A rectangle whose edges fall between two pixels is a rectangle.
     #[test]
     fn a_soft_edged_rectangle_has_four_corners() {
-        for (w, h) in [
-            (50.25f32, 40.0f32),
-            (50.5, 40.0),
-            (50.3, 40.7),
-            (20.4, 12.4),
+        for (w, h, light) in [
+            (50.25f32, 40.0f32, false),
+            (50.5, 40.0, false),
+            (50.3, 40.7, false),
+            (20.4, 12.4, false),
+            (50.25, 40.0, true),
+            (50.5, 40.0, true),
+            (50.3, 40.7, true),
+            (20.4, 12.4, true),
         ] {
             let px = flat(128, |x, y| {
                 let on = |p: f32, a: f32, b: f32| {
@@ -862,7 +940,16 @@ mod tests {
                     ((p + 1.0).min(b) - p.max(a)).clamp(0.0, 1.0)
                 };
                 let c = on(x, 40.0, 40.0 + w) * on(y, 30.0, 30.0 + h);
-                [126.0f32, 50.0, 153.0].map(|v| (255.0 + (v - 255.0) * c).round() as u8)
+                [126.0f32, 50.0, 153.0].map(|v| {
+                    if light {
+                        // As this editor blends, which is by the light.
+                        let v = chitrakar_color::srgb_to_linear(v / 255.0);
+                        let shown = chitrakar_color::linear_to_srgb(1.0 + (v - 1.0) * c);
+                        (shown * 255.0).round() as u8
+                    } else {
+                        (255.0 + (v - 255.0) * c).round() as u8
+                    }
+                })
             });
             let traced = trace_picture(&px, 128, 128, 6, 1.0);
             assert_eq!(traced.len(), 2, "{w} by {h}: the ground and it");

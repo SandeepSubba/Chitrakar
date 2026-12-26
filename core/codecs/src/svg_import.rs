@@ -693,6 +693,9 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         std::collections::HashMap<(usvg::fontdb::ID, usvg::fontdb::ID), Option<usvg::fontdb::ID>>;
     let cuts: std::sync::Mutex<(Cuts, usize)> = Default::default();
     let ours = bundled.clone();
+    let asked_for = asked.clone();
+    let mut letters = written.clone();
+    letters.push(' ');
     opt.font_resolver.select_fallback = Box::new(move |c, used, db| {
         let first = *used.first()?;
         let list = lists
@@ -792,12 +795,34 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // (A mark goes by a face's own space, and a face carried without one has
     // it counted here and not in the next face: a letter taken from that one
     // came out as a box.)
-    let spaceless = opt.fontdb.faces().any(|f| {
-        let has = |data: &[u8], index| chitrakar_render::text::face_has_char(data, index, ' ');
-        !ours.contains(&f.id) && opt.fontdb.with_face_data(f.id, has) == Some(false)
-    });
+    // And a letter some face lacks is taken only where the next face's line
+    // is as long: with "ffi" joined in the one and in three in the other, a
+    // tick beside an "office" was a box. So the letters are kept apart there
+    // too.
+    let mut spaceless = std::collections::HashSet::new();
+    let mut lacked = std::collections::HashSet::new();
+    for f in opt.fontdb.faces().filter(|f| !ours.contains(&f.id)) {
+        let named = |n: &String| asked_for.contains(&n.to_lowercase());
+        if !f.families.iter().any(|(n, _)| named(n)) {
+            continue;
+        }
+        let has: std::collections::HashSet<u32> = opt
+            .fontdb
+            .with_face_data(f.id, |data, index| {
+                chitrakar_render::text::glyphs_of(data, index, &letters)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        if has.contains(&(' ' as u32)) {
+            lacked.extend(letters.iter().filter(|c| !has.contains(&(**c as u32))));
+        } else {
+            spaceless.extend(f.families.iter().map(|(n, _)| n.to_lowercase()));
+        }
+    }
     let parted;
-    let data = match (!spaceless).then(|| letters_apart(data)).flatten() {
+    let data = match letters_apart(data, &spaceless, &lacked) {
         Some(q) => {
             parted = q;
             &parted[..]
@@ -2113,9 +2138,17 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
 /// mark that shows nothing goes on each letter, which keeps it from the next
 /// and is part of it, with no gap of its own. `None` where no words are set
 /// apart.
-fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
+///
+/// Nor for text in a face of `spaceless` (families in small letters, which
+/// have no space for a mark to go by); and for text with a letter of `lacked`
+/// whether set apart or not.
+fn letters_apart(
+    data: &[u8],
+    spaceless: &std::collections::HashSet<String>,
+    lacked: &std::collections::HashSet<char>,
+) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
-    if !text.contains("letter-spacing") {
+    if !text.contains("letter-spacing") && lacked.is_empty() {
         return None;
     }
     let options = usvg::roxmltree::ParsingOptions {
@@ -2145,6 +2178,32 @@ fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
         let number = said.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
         Some(number.parse::<f32>().is_ok_and(|v| v != 0.0))
     };
+    // The families a text asks for, said on it or round it; a sheet's own
+    // are taken to be any text's.
+    let family = |n: usvg::roxmltree::Node| -> Option<bool> {
+        let styled = n.attribute("style").and_then(|css| {
+            css.split(';')
+                .filter_map(|d| d.split_once(':'))
+                .filter(|(k, _)| matches!(k.trim(), "font-family" | "font"))
+                .map(|(_, v)| v)
+                .next_back()
+        });
+        let said = styled
+            .or_else(|| n.attribute("font-family"))?
+            .to_lowercase();
+        Some(spaceless.iter().any(|name| said.contains(name.as_str())))
+    };
+    let styled = !spaceless.is_empty()
+        && doc
+            .descendants()
+            .filter(|n| n.has_tag_name("style"))
+            .flat_map(|n| n.children())
+            .filter_map(|c| c.text())
+            .flat_map(|css| css.split('}'))
+            .filter(|rule| !rule.contains("@font-face"))
+            .map(str::to_lowercase)
+            .any(|rule| spaceless.iter().any(|name| rule.contains(name.as_str())));
+    let mut lacking = std::collections::HashMap::new();
     let mut at: Vec<usize> = Vec::new();
     for node in doc.descendants().filter(|n| n.is_text()) {
         let up = || node.ancestors().filter(|a| a.is_element());
@@ -2159,8 +2218,23 @@ fn letters_apart(data: &[u8]) -> Option<Vec<u8>> {
                 || ["x", "y", "dx", "dy", "rotate"]
                     .iter()
                     .any(|k| a.attribute(*k).is_some_and(counted))
-        }) || !up().find_map(spacing).unwrap_or(sheet)
+        }) || styled
+            || up().find_map(family).unwrap_or(false)
         {
+            continue;
+        }
+        let mut lacks = || {
+            let Some(whole) = up().find(|a| a.tag_name().name() == "text") else {
+                return false;
+            };
+            *lacking.entry(whole.id()).or_insert_with(|| {
+                whole
+                    .descendants()
+                    .filter_map(|n| n.text().filter(|_| n.is_text()))
+                    .any(|t| t.chars().any(|c| lacked.contains(&c)))
+            })
+        };
+        if !up().find_map(spacing).unwrap_or(sheet) && (lacked.is_empty() || !lacks()) {
             continue;
         }
         let range = node.range();
@@ -7420,6 +7494,9 @@ mod tests {
         // variable says may be in quotes.
         let some = r##"<style>.x{--c:red} .a{fill:var(--c,lime)}</style><rect class="a" width="40" height="40"/><g class="x"><rect class="a" width="40" height="40"/></g>"##;
         assert_eq!(fills(some).0, [[0, 255, 0], [255, 0, 0]]);
+        // And a sheet for another screen is none.
+        let two = r##"<style>rect{fill:lime}</style><style media="(prefers-color-scheme: dark)">rect{fill:red}</style><rect width="40" height="40"/>"##;
+        assert_eq!(fills(two).0, [[0, 255, 0]]);
         let quoted = r##"<style>:root{--p:red} .g{--p:url("#none") blue} rect{fill:var(--p)}</style><rect class="g" style="stroke:none" width="40" height="40"/>"##;
         assert_eq!(fills(quoted).0, [[0, 0, 255]]);
         // Said by any selector, in a block that is so, of the drawing that
@@ -7449,6 +7526,11 @@ mod tests {
             (":root{--c:{a:b};--d:lime} .a{fill:var(--d)}", r),
             (":root{--c:var(--g,lime)} .a{--g:red;fill:var(--c)}", r),
             (".k{--c:red} .a{--c:var(--c);fill:var(--c,lime)}", r),
+            (".a{--c:var(--c,red);fill:var(--c,lime)}", r),
+            (
+                ".a{--c:lime;fill:color-mix(in lch,red,var(--c))} .a{fill:var(--c)}",
+                r,
+            ),
             ("svg{.a{--c:lime}} .a{fill:var(--c,red)}", r),
         ] {
             let body = format!("<style>{css}</style>{body}");
@@ -9302,6 +9384,21 @@ mod tests {
         // And with its letters set apart, where it was a box.
         let apart = line(20, "One").replace("<text ", "<text letter-spacing=\"2\" ");
         assert_eq!(set_in(&sheet, &apart).1, alone("One"));
+        // Nor is it one beside letters its own face joins, and the next does
+        // not have.
+        let beside = format!(r#"<text y="50" font-size="20" font-family="Two">office {c}</text>"#);
+        let with = set_in(&sheet, &beside).1;
+        let of = |said: &str| {
+            set_in(
+                &sheet,
+                &format!(r#"<text y="50" font-size="20" font-family="{said}</text>"#),
+            )
+            .1
+        };
+        assert_eq!(
+            with,
+            of(r#"Two" letter-spacing="0.01">office"#) + of(&format!(r#"DejaVu Sans">{c}"#))
+        );
     }
 
     /// A family's name is the same however it is capitalled, and a letter

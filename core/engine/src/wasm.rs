@@ -1579,6 +1579,17 @@ impl WasmSession {
             .unwrap_or_default()
     }
 
+    /// The same of many layers at once: four numbers each, in order, none
+    /// of them a number where none of the layer is seen.
+    pub fn seen_bounds_of_all(&self, ids: Vec<f64>) -> Vec<f32> {
+        let ids: Vec<NodeId> = ids.iter().map(|id| NodeId(*id as u64)).collect();
+        self.inner
+            .seen_bounds_of_all(&ids)
+            .into_iter()
+            .flat_map(|b| b.unwrap_or([f32::NAN; 4]))
+            .collect()
+    }
+
     /// The same, held to where its mask lets it be seen.
     pub fn shown_bounds_of(&self, id: f64) -> Vec<f32> {
         self.inner

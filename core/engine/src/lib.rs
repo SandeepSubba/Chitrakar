@@ -63,6 +63,9 @@ fn largest_page_like(width: u32, height: u32) -> Option<(u32, u32)> {
     chitrakar_doc::canvas_fits(page.0, page.1).then_some(page)
 }
 
+/// Where layers are seen, by their corners, as far as it is worked out.
+type Seen = std::collections::HashMap<NodeId, Option<[f32; 4]>>;
+
 /// What two boxes, by their corners, both hold.
 fn overlap(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [
@@ -18047,12 +18050,16 @@ impl Session {
         // is still held (with a region's coverage beside it): a picked
         // region at the largest size offered stopped the engine without
         // it.
-        let bytes = drawn
-            .saturating_mul(2 + deep)
-            .saturating_add(out * 16)
-            .saturating_add(if sharpening { out * 16 } else { 0 })
-            .saturating_add(out * 4);
-        chitrakar_render::can_have(bytes)
+        //
+        // Each asked for as it will be: what is free may be enough and in
+        // pieces, and pieces of a gigabyte asked of it refused an A2 poster
+        // at its second export, with room for every surface of it.
+        let mut pieces = vec![drawn; 2 + deep.min(256)];
+        pieces.extend([out * 16, out * 4]);
+        if sharpening {
+            pieces.push(out * 16);
+        }
+        chitrakar_render::can_have_each(&pieces)
     }
 
     /// Whether a picture of `w` × `h` can be drawn now to be read rather
@@ -18065,11 +18072,9 @@ impl Session {
     /// And what a filter works in beside its copy (`works_in`).
     fn drawing_room(w: u32, h: u32, deep: usize, beside: usize) -> bool {
         let out = w as usize * h as usize;
-        chitrakar_render::can_have(
-            out.saturating_mul(16)
-                .saturating_mul(1 + deep)
-                .saturating_add(out.saturating_mul(6 + beside)),
-        )
+        let mut pieces = vec![out.saturating_mul(16); 1 + deep.min(256)];
+        pieces.extend([out.saturating_mul(4), out.saturating_mul(2 + beside)]);
+        chitrakar_render::can_have_each(&pieces)
     }
 
     /// The most bytes a pixel that a filter in `id` works in beside the copy
@@ -18568,7 +18573,7 @@ impl Session {
     ) -> Result<Vec<u8>, EngineError> {
         let surface = self.render_scaled(scale, region)?;
         kind.encode(surface.width, surface.height, &surface.to_srgb8())
-            .map(|bytes| self.at_density(bytes, surface.width, region, scale))
+            .map(|bytes| self.at_density(bytes, (surface.width, surface.height), region, scale))
             .map_err(|e| EngineError::BadCommand(e.to_string()))
     }
 
@@ -18581,23 +18586,29 @@ impl Session {
     ) -> Result<Vec<u8>, EngineError> {
         let surface = self.render_scaled(scale, region)?;
         chitrakar_codecs::encode_jpeg(surface.width, surface.height, &surface.pixels, quality)
-            .map(|bytes| self.at_density(bytes, surface.width, region, scale))
+            .map(|bytes| self.at_density(bytes, (surface.width, surface.height), region, scale))
             .map_err(|e| EngineError::BadCommand(e.to_string()))
     }
 
     /// An export's file told the document's resolution, as many pixels an
     /// inch as the export has for each of the page's: a page at 300 dpi
     /// written at a half is 150, and opens elsewhere the same size on
-    /// paper. Worked from the pixels it came to across the width it is
-    /// of, which a long edge or a rounding makes other than the scale.
+    /// paper. Worked from the pixels it came to along the longer side of
+    /// what it is of, which a long edge or a rounding makes other than the
+    /// scale: by its width alone, a strip five pixels wide at a half said a
+    /// fifth more than it was.
     fn at_density(
         &self,
         bytes: Vec<u8>,
-        pixels: u32,
+        (width, height): (u32, u32),
         region: Option<[f32; 4]>,
         scale: f32,
     ) -> Vec<u8> {
-        let across = region.map_or(self.doc.meta.width as f32, |r| r[2]);
+        let (w, h) = region.map_or(
+            (self.doc.meta.width as f32, self.doc.meta.height as f32),
+            |r| (r[2], r[3]),
+        );
+        let (pixels, across) = if h > w { (height, h) } else { (width, w) };
         let per = if across > 0.0 {
             pixels as f32 / across
         } else {
@@ -20313,7 +20324,21 @@ impl Session {
     /// round it. `None` where none of it is. A photograph wider than its
     /// frame was caught on, measured to and picked out where it is cut away.
     pub fn seen_bounds_of(&self, id: NodeId) -> Option<[f32; 4]> {
-        let mut seen = self.seen_alone(id, 0, &mut 4096)?;
+        self.seen_bounds_with(id, &mut Seen::new())
+    }
+
+    /// The same of many layers, each worked out once: four hundred clipped to
+    /// one group of many had it gone through for each of them, and a drag
+    /// waited seconds to begin.
+    pub fn seen_bounds_of_all(&self, ids: &[NodeId]) -> Vec<Option<[f32; 4]>> {
+        let mut known = Seen::new();
+        ids.iter()
+            .map(|id| self.seen_bounds_with(*id, &mut known))
+            .collect()
+    }
+
+    fn seen_bounds_with(&self, id: NodeId, known: &mut Seen) -> Option<[f32; 4]> {
+        let mut seen = self.seen_alone(id, 0, known)?;
         let mut hold = |to: [f32; 4]| seen = overlap(seen, to);
         let mut at = id;
         for _ in 0..=chitrakar_doc::MAX_DEPTH {
@@ -20322,7 +20347,7 @@ impl Session {
                     hold(m);
                 }
                 if let Ok(Some(base)) = chitrakar_render::clip_base(&self.doc, at) {
-                    hold(self.seen_alone(base, 0, &mut 4096)?);
+                    hold(self.seen_alone(base, 0, known)?);
                 }
             }
             let Some(up) = self.doc.parent_of(at).filter(|up| *up != at) else {
@@ -20346,18 +20371,26 @@ impl Session {
     /// The same as corners, whatever is round it: its box, held to its own
     /// mask, to what of the layer it is clipped to is seen, and, a group, to
     /// where its members are.
-    fn seen_alone(&self, id: NodeId, depth: usize, left: &mut usize) -> Option<[f32; 4]> {
+    fn seen_alone(&self, id: NodeId, depth: usize, known: &mut Seen) -> Option<[f32; 4]> {
+        if let Some(seen) = known.get(&id) {
+            return *seen;
+        }
+        let seen = self.seen_alone_afresh(id, depth, known);
+        known.insert(id, seen);
+        seen
+    }
+
+    fn seen_alone_afresh(&self, id: NodeId, depth: usize, known: &mut Seen) -> Option<[f32; 4]> {
         let [x, y, w, h] = self.bounds_of(id)?;
         let mut seen = [x, y, x + w, y + h];
-        if depth > chitrakar_doc::MAX_DEPTH || *left == 0 {
+        if depth > chitrakar_doc::MAX_DEPTH {
             return Some(seen);
         }
-        *left -= 1;
         if let Some(m) = chitrakar_render::mask_shows_in(&self.doc, id) {
             seen = overlap(seen, m);
         }
         if let Ok(Some(base)) = chitrakar_render::clip_base(&self.doc, id) {
-            seen = overlap(seen, self.seen_alone(base, depth + 1, left)?);
+            seen = overlap(seen, self.seen_alone(base, depth + 1, known)?);
         }
         let node = self.doc.node(id).ok()?;
         if matches!(node.kind, NodeKind::Group) {
@@ -20372,7 +20405,7 @@ impl Session {
                 .collect();
             let mut all: Option<[f32; 4]> = None;
             for k in of {
-                if let Some(b) = self.seen_alone(k, depth + 1, left) {
+                if let Some(b) = self.seen_alone(k, depth + 1, known) {
                     all = Some(all.map_or(b, |a| {
                         [
                             a[0].min(b[0]),

@@ -79,6 +79,21 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
             (n, css)
         })
         .collect();
+    // One for paper, or for a dark screen, or in no language of a browser's,
+    // is none: every one was read, and a drawing with two came in dark.
+    let wide = crate::svg_vars::page_wide(&doc);
+    let elsewhere = |n: &usvg::roxmltree::Node| {
+        let kind = n.attribute("type").unwrap_or("").trim();
+        let media = n.attribute("media").unwrap_or("").trim();
+        !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
+            || !(media.is_empty() || crate::svg_vars::on_a_screen(media, wide))
+    };
+    let (sheets, away): (Vec<_>, Vec<_>) = sheets.into_iter().partition(|(n, _)| !elsewhere(n));
+    for (n, _) in &away {
+        if let (Some(first), Some(last)) = (n.first_child(), n.last_child()) {
+            edits.push((first.range().start..last.range().end, String::new()));
+        }
+    }
     // What the variables stand for, where any is asked for: one for the whole
     // page, or another on each element.
     let cascade = asks(text).then(|| {
@@ -172,39 +187,48 @@ fn given<'a, 'i>(
     variable: &dyn Fn(&str) -> Option<String>,
     unread: &mut bool,
 ) -> String {
-    let mut names: Vec<&String> = cascade.asked.iter().collect();
-    names.sort_unstable();
     let mut out = String::new();
-    for name in names {
-        let Some((important, value)) = cascade.given(n, name) else {
+    for (name, values) in cascade.given(n).iter() {
+        // The heaviest that is read: of a kind not read, what a lesser rule
+        // says is nearer.
+        let mut said = None;
+        for (important, value) in values {
+            if !cascade.one_more() {
+                return out;
+            }
+            let mut new = false;
+            let put = match declared(name, value, variable, &mut new) {
+                Said::Put(v) => v,
+                Said::Kept => value.to_string(),
+                Said::Dropped if new || !asks(value) => {
+                    *unread |= new;
+                    continue;
+                }
+                // Found to be nothing once its variables are in it, it is as
+                // though it had not been said — nor anything lesser.
+                Said::Dropped => match name.as_str() {
+                    "fill" | "stroke" | "color" | "fill-opacity" | "stroke-opacity"
+                    | "stroke-width" => "inherit",
+                    "opacity" | "stop-opacity" | "flood-opacity" => "1",
+                    "stop-color" | "flood-color" => "#000000",
+                    _ => break,
+                }
+                .to_string(),
+            };
+            said = Some((*important, put));
+            break;
+        }
+        let Some((important, said)) = said else {
             continue;
-        };
-        let mut new = false;
-        let said = match declared(name, &value, variable, &mut new) {
-            Said::Put(v) => v,
-            Said::Kept => value.to_string(),
-            // (Of a kind not read, what a lesser rule says is nearer.)
-            Said::Dropped if new || !asks(&value) => {
-                *unread |= new;
-                continue;
-            }
-            // Found to be nothing once its variables are in it, it is as
-            // though it had not been said — nor anything lesser.
-            Said::Dropped => match name.as_str() {
-                "fill" | "stroke" | "color" | "fill-opacity" | "stroke-opacity"
-                | "stroke-width" => "inherit",
-                "opacity" | "stop-opacity" | "flood-opacity" => "1",
-                "stop-color" | "flood-color" => "#000000",
-                _ => continue,
-            }
-            .to_string(),
         };
         // (What is only what is round it is not said where nothing else is:
         // the reader takes the first place it is written for what is round
         // a part of a symbol, and not the place it is put.)
-        if said == "inherit" && !cascade.says_twice(n, name) && n.attribute(name.as_str()).is_none()
-        {
+        if said == "inherit" && values.len() < 2 && n.attribute(name.as_str()).is_none() {
             continue;
+        }
+        if !cascade.room_for(name.len() + said.len()) {
+            return out;
         }
         let tail = if important { " !important" } else { "" };
         out.push_str(&format!("{name}:{said}{tail};"));

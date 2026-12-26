@@ -1980,6 +1980,16 @@ fn effect_filter(
             format!("{name}o")
         }
     };
+    // A shade inside a layer that has more to come from its cover, an outline
+    // or a shadow round it, is laid on what is there and adds none to it: the
+    // outline along a fade began where the shade had made it whole.
+    let within = matches!(wearing, Wearing::Inside)
+        && node.effects.iter().any(|e| {
+            matches!(
+                e,
+                chitrakar_doc::Effect::DropShadow { .. } | chitrakar_doc::Effect::Outline { .. }
+            )
+        });
     let mut body = String::new();
     let (mut under, mut over) = (Vec::new(), Vec::new());
     // What goes down between them: the layer, or the layer in its colour
@@ -2138,9 +2148,15 @@ fn effect_filter(
                 let shape = gained(&mut body, &name, *hard, 1.0);
                 let _ = write!(
                     body,
-                    r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}s"/><feComposite in="{name}s" in2="SourceAlpha" operator="in" result="{name}"/>"#,
+                    r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}s"/>"#,
                     tint(color, *opacity)
                 );
+                if !within {
+                    let _ = write!(
+                        body,
+                        r#"<feComposite in="{name}s" in2="SourceAlpha" operator="in" result="{name}"/>"#
+                    );
+                }
                 over.push(name);
             }
             chitrakar_doc::Effect::Bevel { .. } => {
@@ -2219,6 +2235,15 @@ fn effect_filter(
                     over.push(format!("{name}{part}"));
                 }
             }
+        }
+    }
+    if within {
+        for name in std::mem::take(&mut over) {
+            let _ = write!(
+                body,
+                r#"<feComposite in="{name}s" in2="{source}" operator="atop" result="{name}"/>"#
+            );
+            source = name;
         }
     }
     // Out of focus before anything is made of it, as the engine does
