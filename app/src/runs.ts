@@ -1,0 +1,441 @@
+/** Style runs: the algebra of styling part of a text block.
+ *
+ * The engine holds a block's runs as byte ranges into its text, sorted,
+ * non-overlapping, and saying only what they change. A textarea hands
+ * out UTF-16 offsets instead, so everything here converts on the way in
+ * and rebuilds the whole list on the way out — a block's text is short
+ * enough that rebuilding is simpler and safer than patching ranges in
+ * place, and it keeps the list in the shape the engine expects. */
+import type { AuthoredColor, StyleRun, TextSpec } from "./engine";
+
+/** What one run can say. `null` clears a choice back to the block's. */
+export type Styling = {
+  fill?: AuthoredColor | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  strike?: boolean | null;
+  font?: string | null;
+  /** A size of the run's own, in document pixels as the block's is. */
+  size?: number | null;
+  /** How far the run is raised off the line, in its own size; lowered
+   * when negative. */
+  baseline?: number | null;
+};
+
+const KEYS = ["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline"] as const;
+
+/** The byte offset of a UTF-16 index into `text`: the engine counts
+ * bytes and a textarea counts code units, and they part company at the
+ * first character that is not ASCII. */
+export function byteAt(text: string, index: number): number {
+  return new TextEncoder().encode(text.slice(0, index)).length;
+}
+
+function says(run: Styling): boolean {
+  return KEYS.some((k) => run[k] !== undefined && run[k] !== null);
+}
+
+function same(a: Styling, b: Styling): boolean {
+  return KEYS.every((k) => JSON.stringify(a[k] ?? null) === JSON.stringify(b[k] ?? null));
+}
+
+/** A run reduced to what it actually changes: choices it does not make,
+ * and choices that are the block's own anyway, are dropped.
+ *
+ * The second half matters more than it looks. A run saying "not bold"
+ * over a block that is not bold reads as saying nothing — but it is not
+ * nothing to the engine, which lets a run override the block. Left
+ * behind, it would quietly swallow a later Bold pressed on the block. */
+function styling(run: Styling, block: Styling): Styling {
+  const out: Styling = {};
+  for (const k of KEYS) {
+    const v = run[k];
+    if (v === undefined || v === null) continue;
+    if (JSON.stringify(v) === JSON.stringify(block[k] ?? null)) continue;
+    (out as Record<string, unknown>)[k] = v;
+  }
+  return out;
+}
+
+/** Every point in the text where the styling can change. */
+function marks(runs: StyleRun[], len: number, extra: number[]): number[] {
+  const points = new Set<number>([0, len, ...extra]);
+  for (const r of runs) {
+    points.add(r.start);
+    points.add(r.end);
+  }
+  return [...points].filter((p) => p >= 0 && p <= len).sort((a, b) => a - b);
+}
+
+/** The run governing `start..end`, if one covers the whole of it. */
+function governing(runs: StyleRun[], start: number, end: number): StyleRun | undefined {
+  return runs.find((r) => r.start <= start && r.end >= end);
+}
+
+/** The block's runs with `change` laid over the bytes `start..end`.
+ *
+ * The list is rebuilt from the boundaries out, so runs that overlapped
+ * the range are split, ones that end up saying nothing are dropped, and
+ * neighbours saying the same thing are joined back together — which
+ * keeps styling a word and then unstyling it from leaving debris.
+ *
+ * `block` is the block's own styling, so a run that would only repeat it
+ * is dropped rather than kept as a run that says nothing. */
+export function styleRange(
+  text: string,
+  runs: StyleRun[],
+  start: number,
+  end: number,
+  change: Styling,
+  block: Styling = {},
+): StyleRun[] {
+  const len = new TextEncoder().encode(text).length;
+  const cuts = marks(runs, len, [start, end]);
+  const out: StyleRun[] = [];
+  // A size given to letters and what is raised or lowered among them is the
+  // letters': a superscript stays the part of them it was. (Picked alone, it
+  // is given the size itself.)
+  const sizeOf = (a: number, b: number) => governing(runs, a, b)?.size ?? block.size ?? null;
+  const raised = (a: number, b: number) => !!governing(runs, a, b)?.baseline;
+  const picked = cuts
+    .slice(0, -1)
+    .map((a, i): [number, number] => [a, cuts[i + 1]])
+    .filter(([a, b]) => a < b && a >= start && b <= end);
+  const sized = (a: number, b: number): Styling => {
+    if (typeof change.size !== "number" || !raised(a, b)) return change;
+    const at = picked.findIndex(([from]) => from === a);
+    const on = at < 0 ? undefined : lettersOf(text, picked, at, raised);
+    const [was, letters] = [sizeOf(a, b), on ? sizeOf(...on) : null];
+    if (!was || !letters) return change;
+    return { ...change, size: Math.round((was / letters) * change.size * 100) / 100 };
+  };
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const [a, b] = [cuts[i], cuts[i + 1]];
+    if (a >= b) continue;
+    let piece: Styling = styling(governing(runs, a, b) ?? {}, block);
+    if (a >= start && b <= end) piece = styling({ ...piece, ...sized(a, b) }, block);
+    if (!says(piece)) continue;
+    const last = out[out.length - 1];
+    if (last && last.end === a && same(last, piece)) last.end = b;
+    else out.push({ ...piece, start: a, end: b });
+  }
+  return out;
+}
+
+/** Which of `pieces` (byte ranges, the text's own order) a raised or
+ * lowered one belongs to: the letters it touches, those before it first,
+ * and otherwise the nearest of its line. A "1" that starts a line went by
+ * the heading over it, and the "$" of "Only $19" by "Only". */
+function lettersOf(
+  text: string,
+  pieces: [number, number][],
+  at: number,
+  raised: (a: number, b: number) => boolean,
+): [number, number] | undefined {
+  const bytes = new TextEncoder().encode(text);
+  let [first, last] = [at, at];
+  while (first > 0 && raised(...pieces[first - 1])) first--;
+  while (last + 1 < pieces.length && raised(...pieces[last + 1])) last++;
+  const [before, after] = [pieces[first - 1], pieces[last + 1]];
+  if (!before || !after) return before ?? after;
+  const [start, end] = [pieces[first][0], pieces[last][1]];
+  const space = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
+  if (!space(bytes[start - 1])) return before;
+  if (!space(bytes[end])) return after;
+  // Set apart on both sides: those of its own line.
+  const line = (c: number) => c === 0x0a || c === 0x0d;
+  let k = start - 1;
+  while (k >= 0 && space(bytes[k]) && !line(bytes[k])) k--;
+  return k < 0 || line(bytes[k]) ? after : before;
+}
+
+/** The size of the letters a raised or lowered run stands among, and
+ * whether it is one of their own rather than the block's. */
+function lettersBy(t: TextSpec, r: StyleRun): { size: number; own: boolean } {
+  const runs = t.runs ?? [];
+  const cuts = marks(runs, new TextEncoder().encode(t.text).length, []);
+  const pieces = cuts.slice(0, -1).map((a, i): [number, number] => [a, cuts[i + 1]]);
+  const at = pieces.findIndex(([a]) => a >= r.start);
+  const on = at < 0 ? undefined : lettersOf(t.text, pieces, at, (a, b) => !!governing(runs, a, b)?.baseline);
+  const size = on && governing(runs, ...on)?.size;
+  return typeof size === "number" ? { size, own: true } : { size: t.size, own: false };
+}
+
+/** The block given a size with none of its text picked: its superscripts
+ * and subscripts go with the letters they are among, which are the block's
+ * unless they have a size of their own. */
+export function sizeBlock(t: TextSpec, size: number): TextSpec {
+  const runs = (t.runs ?? []).map((r) => {
+    if (!r.baseline || typeof r.size !== "number") return r;
+    const letters = lettersBy(t, r);
+    if (letters.own || !(letters.size > 0)) return r;
+    return { ...r, size: Math.round(((r.size * size) / letters.size) * 100) / 100 };
+  });
+  return { ...t, size, runs };
+}
+
+/** A text block with `change` made to the bytes picked in it, or to the
+ * block where none are.
+ *
+ * The whole of it picked is the block: written as a run over every letter,
+ * the change outranked the block for good, and what the block was given
+ * after showed nothing. What runs said of it goes, so the block's word is
+ * the one that shows — sizes of their own scaled with it, so a superscript
+ * stays a superscript. */
+export function styleBlock(t: TextSpec, range: [number, number] | null, change: Styling): TextSpec {
+  const whole = range !== null && range[0] <= 0 && range[1] >= new TextEncoder().encode(t.text).length;
+  if (range && !whole) {
+    return {
+      ...t,
+      runs: styleRange(t.text, t.runs ?? [], range[0], range[1], change, {
+        fill: t.fill,
+        bold: !!t.bold,
+        italic: !!t.italic,
+        underline: !!t.underline,
+        strike: !!t.strike,
+        font: t.font ?? "",
+        size: t.size,
+        baseline: 0,
+      }),
+    };
+  }
+  const block: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(change)) block[k] = v ?? (k === "font" ? "" : false);
+  if (!range) return { ...t, ...block };
+  const keys = Object.keys(change) as (keyof Styling)[];
+  const runs = (t.runs ?? [])
+    .map((r) => {
+      const out: StyleRun = { ...r };
+      for (const k of keys) {
+        if (k === "size" && typeof r.size === "number" && typeof change.size === "number" && t.size > 0) {
+          out.size = r.baseline ? Math.round(((r.size * change.size) / (lettersBy(t, r).size || t.size)) * 100) / 100 : null;
+        } else {
+          (out as unknown as Record<string, unknown>)[k] = null;
+        }
+      }
+      return out;
+    })
+    .filter((r) => KEYS.some((k) => r[k] !== null && r[k] !== undefined));
+  return { ...t, ...block, runs };
+}
+
+/** What the whole of `start..end` says for one property, or `undefined`
+ * when it is not all of one mind — which is what a toggle needs to know
+ * to decide whether pressing it turns the property on or off. */
+export function rangeSays<K extends keyof Styling>(
+  text: string,
+  runs: StyleRun[],
+  start: number,
+  end: number,
+  key: K,
+  block: NonNullable<Styling[K]>,
+): Styling[K] | undefined {
+  const len = new TextEncoder().encode(text).length;
+  if (start >= end) return undefined;
+  const cuts = marks(runs, len, [start, end]).filter((p) => p >= start && p <= end);
+  let answer: Styling[K] | undefined;
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const [a, b] = [cuts[i], cuts[i + 1]];
+    if (a >= b) continue;
+    const run = governing(runs, a, b);
+    const here = (run?.[key] ?? block) as Styling[K];
+    if (i > 0 && JSON.stringify(here) !== JSON.stringify(answer)) return undefined;
+    answer = here;
+  }
+  return answer;
+}
+
+/** The bytes `start..end` cut where the runs change, each piece with the
+ * run that styles it (none where the block's own styling holds): for a
+ * change that depends on what each piece already is, such as making the
+ * picked text a superscript a size smaller than each part's own. */
+export function rangePieces(
+  text: string,
+  runs: StyleRun[],
+  start: number,
+  end: number,
+): { start: number; end: number; run: StyleRun | undefined }[] {
+  const len = new TextEncoder().encode(text).length;
+  if (start >= end) return [];
+  const cuts = marks(runs, len, [start, end]).filter((p) => p >= start && p <= end);
+  const out: { start: number; end: number; run: StyleRun | undefined }[] = [];
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const [a, b] = [cuts[i], cuts[i + 1]];
+    if (a < b) out.push({ start: a, end: b, run: governing(runs, a, b) });
+  }
+  return out;
+}
+
+/** The runs carried across an edit to the block's text.
+ *
+ * An edit is read as one replaced stretch — everything between the
+ * common prefix and the common suffix — which is what a keystroke, a
+ * paste or a deletion actually is. Offsets before it stand, offsets
+ * after it move by the change in length, and offsets inside it collapse
+ * to where it began. Without this, typing a word in front of a bold one
+ * would leave the bold on whatever letters happened to land there. */
+export function shiftRuns(
+  before: string,
+  after: string,
+  runs: StyleRun[],
+  /** Where in `before` the edit was, `[from, to)` in its characters
+   * (UTF-16), when the caller knows: worked out from the two texts it is
+   * a guess, and where the text cut or put in shares letters with what
+   * is beside it ("the " taken from "Take the theme") the guess put the
+   * edit in the wrong place and the styling slid. */
+  edit?: [number, number],
+): StyleRun[] {
+  if (before === after || runs.length === 0) return runs;
+  const enc = new TextEncoder();
+  if (edit) {
+    const [from, to] = edit;
+    const kept = before.length - to;
+    if (
+      from >= 0 &&
+      from <= to &&
+      to <= before.length &&
+      after.length >= from + kept &&
+      after.startsWith(before.slice(0, from)) &&
+      after.endsWith(before.slice(to))
+    ) {
+      const head = enc.encode(before.slice(0, from)).length;
+      const cutEnd = enc.encode(before.slice(0, to)).length;
+      const delta = enc.encode(after).length - enc.encode(before).length;
+      const moveStart = (i: number) => (i < head ? i : i >= cutEnd ? i + delta : head);
+      const moveEnd = (i: number) => (i <= head ? i : i >= cutEnd ? i + delta : head);
+      return runs
+        .map((r) => ({ ...r, start: moveStart(r.start), end: moveEnd(r.end) }))
+        .filter((r) => r.end > r.start);
+    }
+  }
+  const [b, a] = [enc.encode(before), enc.encode(after)];
+  // A byte that is not a UTF-8 continuation byte starts a character.
+  const starts = (u: Uint8Array, i: number) => i >= u.length || (u[i] & 0xc0) !== 0x80;
+  let head = 0;
+  while (head < b.length && head < a.length && b[head] === a[head]) head++;
+  while (head > 0 && !(starts(b, head) && starts(a, head))) head--;
+  let tail = 0;
+  while (
+    tail < b.length - head &&
+    tail < a.length - head &&
+    b[b.length - 1 - tail] === a[a.length - 1 - tail]
+  )
+    tail++;
+  while (tail > 0 && !(starts(b, b.length - tail) && starts(a, a.length - tail))) tail--;
+
+  const cutEnd = b.length - tail;
+  const delta = a.length - b.length;
+  // The two ends of a run answer differently where the edit lands
+  // exactly on one of them, and it is only text *inserted* there that
+  // can tell them apart. A start is attached to the character after it,
+  // so text typed at a run's start belongs before the run and pushes it
+  // along; an end is attached to the character before it, so text typed
+  // at a run's end belongs after the run and leaves it where it is.
+  //
+  // Treating both ends the same is how typing a word in front of a bold
+  // one made the new word bold as well — which is the thing this
+  // function exists to prevent.
+  const moveStart = (i: number) => (i < head ? i : i >= cutEnd ? i + delta : head);
+  const moveEnd = (i: number) => (i <= head ? i : i >= cutEnd ? i + delta : head);
+  return runs
+    .map((r) => ({ ...r, start: moveStart(r.start), end: moveEnd(r.end) }))
+    .filter((r) => r.end > r.start);
+}
+
+/** The runs after one edit of a text box, as `shiftRuns` moves them —
+ * and with a look typed on carried on. Text typed over a picked stretch
+ * takes that stretch's look (the run is cut down to what replaced it),
+ * and what is typed straight after it is more of the same word: by
+ * `shiftRuns` alone, text typed at a run's end is outside the run, so
+ * retyping a bold word bolded its first letter only. `carry` is where,
+ * in bytes, such a run ends now, kept by the box between edits; any
+ * other edit lets it go. */
+export function typedRuns(
+  before: string,
+  after: string,
+  runs: StyleRun[],
+  edit: [number, number] | undefined,
+  carry: { at: number | null },
+): StyleRun[] {
+  let out = shiftRuns(before, after, runs, edit);
+  if (!edit) {
+    carry.at = null;
+    return out;
+  }
+  const [from, to] = edit;
+  const inserted = after.length - (before.length - (to - from));
+  if (inserted <= 0) {
+    carry.at = null;
+    return out;
+  }
+  const enc = new TextEncoder();
+  const at = enc.encode(before.slice(0, from)).length;
+  const end = at + enc.encode(after.slice(from, from + inserted)).length;
+  if (from < to) {
+    // What replaced a picked stretch: carried on if a run ends with it.
+    carry.at = out.some((r) => r.end === end && r.start < end) ? end : null;
+  } else if (carry.at === at) {
+    out = out.map((r) => (r.end === at && r.start < at ? { ...r, end } : r));
+    carry.at = end;
+  } else {
+    carry.at = null;
+  }
+  return out;
+}
+
+/** What a text box that shows tabs as spaces says now, with the tabs of
+ * what it said before put back wherever the edit left them alone. `shown`
+ * is the box's own words after an edit made with `selection` picked, the
+ * caret then standing at `caret`. */
+export function withTabs(before: string, shown: string, selection: [number, number], caret: number): string {
+  if (!before.includes("\t")) return shown;
+  const flat = before.replace(/\t/g, " ");
+  if (flat === shown) return before;
+  let [from, to] = editOf(flat, shown, selection, caret) ?? [-1, -1];
+  if (from < 0) {
+    // Edited some other way (a word put right by the keyboard): all that is
+    // the same at either end.
+    const most = Math.min(flat.length, shown.length);
+    from = 0;
+    while (from < most && flat[from] === shown[from]) from++;
+    let end = 0;
+    while (end < most - from && flat[flat.length - 1 - end] === shown[shown.length - 1 - end]) end++;
+    to = flat.length - end;
+  }
+  return before.slice(0, from) + shown.slice(from, shown.length - (before.length - to)) + before.slice(to);
+}
+
+/** Where in `before` one edit of a text box was, from the selection it
+ * had before the edit (`[start, end)`) and the caret after it: what was
+ * picked replaced, a character taken back before the caret or after it,
+ * or text put in, which ends at the caret: at the old one where it was
+ * typed, anywhere where it was dropped (a word dragged to a place before
+ * the caret read as a backspace, and took the bold of the word it was
+ * dropped before). `undefined` where the two texts do not agree
+ * with that reading (a paste the browser reshaped, an undo), and the
+ * edit is worked out from the texts alone. */
+export function editOf(
+  before: string,
+  after: string,
+  selection: [number, number],
+  caret: number,
+): [number, number] | undefined {
+  const [s0, e0] = selection;
+  const fits = (from: number, to: number) =>
+    from >= 0 &&
+    to <= before.length &&
+    after.length >= from + (before.length - to) &&
+    after.startsWith(before.slice(0, from)) &&
+    after.endsWith(before.slice(to));
+  if (s0 !== e0) return fits(s0, e0) ? [s0, e0] : undefined;
+  const put = caret - (after.length - before.length);
+  if (put < caret && fits(put, put)) return [put, put];
+  if (caret < s0) return fits(caret, s0) ? [caret, s0] : undefined;
+  if (caret === s0 && after.length < before.length) {
+    const to = s0 + (before.length - after.length);
+    return fits(s0, to) ? [s0, to] : undefined;
+  }
+  if (caret > s0) return fits(s0, s0) ? [s0, s0] : undefined;
+  return undefined;
+}
