@@ -200,6 +200,9 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
         return;
       }
       setDraft(null);
+      // And is what the box goes back to when it is rubbed out: undone after
+      // an Enter, the number Enter took came back.
+      had.current = value;
     }
   }, [value]);
   /** The window's own key handler as it stands after the latest render:

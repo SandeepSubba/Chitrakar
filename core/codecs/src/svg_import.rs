@@ -398,6 +398,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    let handed;
+    let data = match handed_down(data) {
+        Some(q) => {
+            handed = q;
+            &handed[..]
+        }
+        None => data,
+    };
     let spaced;
     let data = match spaces_before_spans(data) {
         Some(q) => {
@@ -533,12 +541,18 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // its capitals: a face carried as "Inter" and asked for as "inter"
         // was not found, and the text came in in the bundled face.
         let written = families_written(data);
+        // One with a space before one without: of a family carried in parts
+        // the first is what its text is shaped in, and a mark on a letter
+        // (`letters_apart`) goes by that one's space. A Cyrillic part with
+        // none first, and the Latin words went.
+        let mut faces = carried_faces(data);
+        faces.sort_by_key(|f| chitrakar_render::text::glyphs_of(&f.bytes, 0, &[' ']).is_empty());
         for CarriedFace {
             family,
             weight,
             style,
             bytes: face,
-        } in carried_faces(data)
+        } in faces
         {
             // Not a face whose glyphs open out past drawing: one carried
             // in a style sheet took the engine's memory to over a gigabyte
@@ -804,7 +818,8 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // is as long: with "ffi" joined in the one and in three in the other, a
     // tick beside an "office" was a box. So the letters are kept apart there
     // too.
-    let mut carried: std::collections::HashMap<String, Carried> = Default::default();
+    type Weighed = std::collections::HashMap<(u16, bool), Carried>;
+    let mut weighed: std::collections::HashMap<String, Weighed> = Default::default();
     for f in opt.fontdb.faces().filter(|f| !ours.contains(&f.id)) {
         let named = |n: &String| asked_for.contains(&n.to_lowercase());
         if !f.families.iter().any(|(n, _)| named(n)) {
@@ -820,12 +835,40 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
             .map(|(c, _)| c)
             .collect();
         let lacks = letters.iter().filter(|c| !has.contains(&(**c as u32)));
+        let icons = opt
+            .fontdb
+            .with_face_data(f.id, chitrakar_render::text::joins_words)
+            .unwrap_or(false);
+        let leans = f.style != usvg::fontdb::Style::Normal;
         for (n, _) in &f.families {
-            let of = carried.entry(n.to_lowercase()).or_default();
-            of.spaceless |= !has.contains(&(' ' as u32));
+            let of = weighed.entry(n.to_lowercase()).or_default();
+            let of = of.entry((f.weight.0, leans)).or_insert_with(|| Carried {
+                spaceless: true,
+                ..Default::default()
+            });
+            of.spaceless &= !has.contains(&(' ' as u32));
             of.lacked.extend(lacks.clone());
+            of.icons |= icons;
         }
     }
+    let carried: std::collections::HashMap<String, Carried> = weighed
+        .into_iter()
+        .map(|(name, of)| {
+            let all = of.into_values().reduce(|a, b| {
+                let icons = a.icons || b.icons;
+                Carried {
+                    spaceless: a.spaceless || b.spaceless,
+                    lacked: if icons {
+                        a.lacked.intersection(&b.lacked).copied().collect()
+                    } else {
+                        a.lacked.union(&b.lacked).copied().collect()
+                    },
+                    icons,
+                }
+            });
+            (name, all.unwrap_or_default())
+        })
+        .collect();
     let parted;
     let data = match letters_apart(data, &carried) {
         Some(q) => {
@@ -2140,10 +2183,144 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
 /// What a family of faces a file carries has not.
 #[derive(Default)]
 struct Carried {
-    /// No space, in one of its faces.
+    /// No space, in any of the faces of one of its weights.
     spaceless: bool,
-    /// The letters of the file that one of its faces has none for.
+    /// The letters of the file that one of its faces has none for — in every
+    /// weight of it, of a family of icons, each cut to its own.
     lacked: std::collections::HashSet<char>,
+    /// It joins words to pictures (`joins_words`): a mark in one, and the
+    /// picture is its name.
+    icons: bool,
+}
+
+/// The file with what a gradient or a pattern has by the one it refers to
+/// said on it, where the reader looks for it on the thing itself: its
+/// `gradientTransform` or `patternTransform`, without which Illustrator's
+/// second and third gradients stood off the page and filled with their last
+/// colour. And without the words that are not shown at the head of a text:
+/// the reader took its place from them, and the rest went to the page's
+/// corner. `None` where there is neither.
+fn handed_down(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let turned = text.contains("gradientTransform") || text.contains("patternTransform");
+    if !(turned || text.contains("tspan")) || text.contains("<!ENTITY") {
+        return None;
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(text, options).ok()?;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let transform_of = |n: &usvg::roxmltree::Node| match n.tag_name().name() {
+        "linearGradient" | "radialGradient" => Some("gradientTransform"),
+        "pattern" => Some("patternTransform"),
+        _ => None,
+    };
+    if turned {
+        let mut servers = std::collections::HashMap::new();
+        for n in doc.descendants().filter(|n| transform_of(n).is_some()) {
+            if let Some(id) = n.attribute("id") {
+                servers.entry(id).or_insert(n);
+            }
+        }
+        const XLINK: &str = "http://www.w3.org/1999/xlink";
+        let refers = |n: &usvg::roxmltree::Node| {
+            let to = n
+                .attribute("href")
+                .or_else(|| n.attribute((XLINK, "href")))?;
+            servers.get(to.trim().strip_prefix('#')?).copied()
+        };
+        for n in doc.descendants() {
+            let Some(name) = transform_of(&n) else {
+                continue;
+            };
+            let mut at = n;
+            for _ in 0..16 {
+                if at.attribute(name).is_some() {
+                    break;
+                }
+                match refers(&at).filter(|to| transform_of(to) == Some(name)) {
+                    Some(to) => at = to,
+                    None => break,
+                }
+            }
+            let Some(said) = at.attribute(name).filter(|_| at != n) else {
+                continue;
+            };
+            let start = n.range().start + 1;
+            let end = text
+                .get(start..)?
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/');
+            if let Some(at) = end.map(|e| start + e) {
+                let said = said
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('"', "&quot;");
+                edits.push((at..at, format!(" {name}=\"{said}\"")));
+            }
+        }
+    }
+    let said = |n: &usvg::roxmltree::Node, what: &str| -> Option<String> {
+        let styled = n.attribute("style").and_then(|css| {
+            css.split(';')
+                .filter_map(|d| d.split_once(':'))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(what))
+                .map(|(_, v)| v.split('!').next().unwrap_or(v))
+                .next_back()
+        });
+        let value = styled.or_else(|| n.attribute(what))?;
+        Some(value.trim().to_ascii_lowercase())
+    };
+    for t in doc.descendants().filter(|n| n.has_tag_name("text")) {
+        // One place for the whole of it, or none: a list is one for each
+        // letter, and those of no size have theirs.
+        let listed = ["x", "y", "dx", "dy", "rotate"].iter().any(|a| {
+            t.attribute(*a)
+                .is_some_and(|v| v.trim().contains(|c: char| c.is_whitespace() || c == ','))
+        });
+        let mut kids = t.children();
+        for n in &mut kids {
+            if n.is_comment() || n.text().is_some_and(|w| n.is_text() && w.trim().is_empty()) {
+                continue;
+            }
+            if !n.has_tag_name("tspan") {
+                break;
+            }
+            let hidden = said(&n, "display").is_some_and(|d| d == "none");
+            let sizeless = !listed
+                && said(&n, "font-size").is_some_and(|s| {
+                    let number = s.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+                    number.trim().parse::<f32>().is_ok_and(|v| v == 0.0)
+                })
+                && !n.descendants().any(|d| {
+                    let placed = ["x", "y", "dx", "dy", "textLength"];
+                    placed.iter().any(|a| d.attribute(*a).is_some())
+                        || (d != n && said(&d, "font-size").is_some())
+                });
+            if !(hidden || sizeless) {
+                break;
+            }
+            edits.push((n.range(), String::new()));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut from = 0;
+    for (range, put) in &edits {
+        // (A pattern in a text that is not shown goes with it.)
+        if range.start < from {
+            continue;
+        }
+        out.push_str(text.get(from..range.start)?);
+        out.push_str(put);
+        from = range.end;
+    }
+    out.push_str(text.get(from..)?);
+    Some(out.into_bytes())
 }
 
 /// The file with the letters of a word set apart kept apart where a face
@@ -2177,7 +2354,17 @@ fn letters_apart(
         .descendants()
         .filter(|n| n.has_tag_name("style"))
         .flat_map(|n| n.children())
-        .any(|c| c.text().is_some_and(|t| t.contains("letter-spacing")));
+        .filter_map(|c| c.text())
+        .any(|css| {
+            // (Google's sheet for its icons says it is `normal`.)
+            css.split("letter-spacing").skip(1).any(|said| {
+                let end = said.find([';', '}']).unwrap_or(said.len());
+                let said = said[..end].trim_start_matches([':', ' ', '\t', '\n', '\r']);
+                let said = said.split('!').next().unwrap_or("").trim();
+                let number = said.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+                said != "normal" && number.parse::<f32>() != Ok(0.0)
+            })
+        });
     let spacing = |n: usvg::roxmltree::Node| -> Option<bool> {
         let styled = n.attribute("style").and_then(|css| {
             css.split(';')
@@ -2215,11 +2402,21 @@ fn letters_apart(
                 .filter(|a| a.is_element())
                 .find_map(|a| cascade.family(doc.get_node(a.id())?))?
                 .to_lowercase();
-            carried
-                .iter()
-                .filter_map(|(name, of)| Some((said.find(name.as_str())?, of)))
-                .min_by_key(|(at, _)| *at)
-                .map(|(_, of)| of)
+            // (A name in another's, "Material Icons" in "Material Icons
+            // Outlined", is not that one; and the first of the list may have
+            // a size and a weight before it.)
+            said.split(',').find_map(|one| {
+                let one = one.trim().trim_matches(['"', '\'']).trim();
+                carried
+                    .iter()
+                    .filter(|(name, _)| {
+                        one.strip_suffix(name.as_str()).is_some_and(|before| {
+                            before.is_empty() || before.ends_with([' ', '"', '\''])
+                        })
+                    })
+                    .max_by_key(|(name, _)| name.len())
+                    .map(|(_, of)| of)
+            })
         })
     };
     let mut lacking = std::collections::HashMap::new();
@@ -2241,6 +2438,7 @@ fn letters_apart(
         {
             continue;
         }
+        let own = face(node);
         let mut lacks = || {
             let Some(whole) = up().find(|a| a.tag_name().name() == "text") else {
                 return false;
@@ -2253,7 +2451,17 @@ fn letters_apart(
                 })
             })
         };
-        let apart = up().find_map(spacing).unwrap_or(sheet) || (wanting && lacks());
+        // (An icon's name is one picture, whatever the words beside it lack:
+        // apart only where it cannot be made of this face at all.)
+        let apart = match own.filter(|f| f.icons) {
+            Some(f) => {
+                up().find_map(spacing).unwrap_or(false)
+                    || node
+                        .text()
+                        .is_some_and(|t| t.chars().any(|c| f.lacked.contains(&c)))
+            }
+            None => up().find_map(spacing).unwrap_or(sheet) || (wanting && lacks()),
+        };
         if !apart {
             continue;
         }
@@ -3326,6 +3534,115 @@ fn is_region(m: &usvg::Mask) -> bool {
     region_only(m.root(), m.kind()) && m.mask().is_none_or(is_region)
 }
 
+/// How many turns from letting through to holding back and again a mask is
+/// followed through as shapes.
+const TURNS_MOST: usize = 64;
+
+/// The region of a mask that holds some of it back again: a white box with
+/// a badge in black on it, which is how icons cut one shape out of another.
+/// Each piece in the order it is painted, the white added and the black
+/// taken away. `None` where anything in it is a shade.
+///
+/// (It came in as a picture of the mask before, as fine as the page: an
+/// icon 24 pixels wide was cut in steps a pixel tall however large it was
+/// then drawn.)
+fn cut_region(m: &usvg::Mask) -> Option<Vec<Vec<[f32; 2]>>> {
+    use chitrakar_render::boolean::{combine_or_nudge, BoolOp};
+    if m.kind() != usvg::MaskType::Luminance {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    painted_pieces(m.root(), &mut pieces).then_some(())?;
+    let mut acc: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut turns = 0;
+    let mut pieces = pieces.into_iter().peekable();
+    while let Some((shows, first)) = pieces.next() {
+        let mut run = vec![first];
+        while let Some((_, more)) = pieces.next_if(|(s, _)| *s == shows) {
+            run.push(more);
+        }
+        turns += 1;
+        if turns > TURNS_MOST {
+            return None;
+        }
+        acc = match (acc.is_empty(), shows) {
+            (true, true) => joined(run),
+            (true, false) => acc,
+            (false, true) => {
+                let mut all = vec![acc];
+                all.append(&mut run);
+                joined(all)
+            }
+            (false, false) => combine_or_nudge(&acc, &joined(run), BoolOp::Subtract)?,
+        };
+    }
+    Some(acc)
+}
+
+/// Everything painted in a mask, in order: whether it lets through or
+/// holds back, and where it is. `false` where any of it does neither
+/// wholly.
+fn painted_pieces(group: &usvg::Group, out: &mut Vec<(bool, Vec<Vec<[f32; 2]>>)>) -> bool {
+    if group.opacity().get() < 1.0 || !group.filters().is_empty() || group.mask().is_some() {
+        return false;
+    }
+    let outright = |paint: &usvg::Paint, opacity: f32| match paint {
+        usvg::Paint::Color(c) if opacity >= 1.0 => match (c.red, c.green, c.blue) {
+            (255, 255, 255) => Some(true),
+            (0, 0, 0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(g) => {
+                if g.blend_mode() != usvg::BlendMode::Normal {
+                    return false;
+                }
+                let from = out.len();
+                if !painted_pieces(g, out) {
+                    return false;
+                }
+                if let Some(clip) = clip_rings(g, None) {
+                    for (_, piece) in &mut out[from..] {
+                        *piece = narrowed(std::mem::take(piece), clip.clone()).unwrap_or_default();
+                    }
+                }
+            }
+            usvg::Node::Path(p) if !p.is_visible() => {}
+            usvg::Node::Path(p) => {
+                let fill = match p.fill() {
+                    None => None,
+                    Some(f) => match outright(f.paint(), f.opacity().get()) {
+                        Some(shows) => Some((shows, fill_region(p))),
+                        None => return false,
+                    },
+                };
+                let line = match p.stroke() {
+                    None => None,
+                    Some(s) => {
+                        let Some(shows) = outright(s.paint(), s.opacity().get()) else {
+                            return false;
+                        };
+                        let Some(rings) = stroke_rings(p, s, p.abs_transform()) else {
+                            return false;
+                        };
+                        Some((shows, rings))
+                    }
+                };
+                let both = match p.paint_order() {
+                    usvg::PaintOrder::FillAndStroke => [fill, line],
+                    usvg::PaintOrder::StrokeAndFill => [line, fill],
+                };
+                out.extend(both.into_iter().flatten().filter(|(_, r)| !r.is_empty()));
+            }
+            usvg::Node::Text(_) | usvg::Node::Image(_) => return false,
+        }
+    }
+    true
+}
+
 /// Regions as one that shows wherever any of them does. Pieces that do not
 /// reach each other are only put side by side, and those that do are joined
 /// by halves: joined one after another into all that came before, a clip of
@@ -3465,16 +3782,19 @@ fn joined(pieces: Vec<Vec<Vec<[f32; 2]>>>) -> Vec<Vec<[f32; 2]>> {
 /// the same space as the first. It used to be looked for on the mask's
 /// *contents* instead, where usvg never puts it, so it was never applied.
 fn mask_region(m: &usvg::Mask, at: usvg::Transform) -> Option<Vec<Vec<[f32; 2]>>> {
-    if !is_region(m) {
+    let mut acc = if is_region(m) {
+        let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
+        collect_clip(m.root(), true, &mut rings);
+        joined(rings)
+    } else if m.mask().is_none() {
+        cut_region(m)?
+    } else {
         return None;
-    }
-    let mut rings: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
-    collect_clip(m.root(), true, &mut rings);
+    };
     // Nothing drawn in it lets nothing through.
-    if rings.is_empty() {
-        return Some(Vec::new());
+    if acc.is_empty() {
+        return Some(acc);
     }
-    let mut acc = joined(rings);
     // A mask has a region of its own outside which it lets nothing
     // through, whatever is drawn in it.
     let r = m.rect();
@@ -3688,23 +4008,7 @@ fn collect_clip(group: &usvg::Group, masks: bool, out: &mut Vec<Vec<Vec<[f32; 2]
             }
             usvg::Node::Path(p) if !p.is_visible() => {}
             usvg::Node::Path(p) => {
-                let rings: Vec<Vec<[f32; 2]>> = rings_of(p)
-                    .into_iter()
-                    .map(|ring| ring.flattened())
-                    .filter(|flat| flat.len() >= 3)
-                    .collect();
-                let even_odd = p
-                    .fill()
-                    .is_some_and(|f| f.rule() == usvg::FillRule::EvenOdd);
-                // Nonzero, the default, is said as the even-odd rings that
-                // fill the same: a counter wound against its letter, or a
-                // compound path's hole, stays open, and a star drawn in
-                // one stroke keeps its middle.
-                let rings = if even_odd || rings.is_empty() {
-                    rings
-                } else {
-                    chitrakar_render::boolean::nonzero_as_even_odd(&rings).unwrap_or(rings)
-                };
+                let rings = fill_region(p);
                 if rings.len() > 1 {
                     out.push(rings);
                 } else {
@@ -3716,6 +4020,26 @@ fn collect_clip(group: &usvg::Group, masks: bool, out: &mut Vec<Vec<Vec<[f32; 2]
             usvg::Node::Text(t) => collect_clip(t.flattened(), masks, out),
             usvg::Node::Image(_) => {}
         }
+    }
+}
+
+/// What a path's fill covers, as rings read even-odd.
+fn fill_region(p: &usvg::Path) -> Vec<Vec<[f32; 2]>> {
+    let rings: Vec<Vec<[f32; 2]>> = rings_of(p)
+        .into_iter()
+        .map(|ring| ring.flattened())
+        .filter(|flat| flat.len() >= 3)
+        .collect();
+    let even_odd = p
+        .fill()
+        .is_some_and(|f| f.rule() == usvg::FillRule::EvenOdd);
+    // Nonzero, the default, is said as the even-odd rings that fill the
+    // same: a counter wound against its letter, or a compound path's hole,
+    // stays open, and a star drawn in one stroke keeps its middle.
+    if even_odd || rings.is_empty() {
+        rings
+    } else {
+        chitrakar_render::boolean::nonzero_as_even_odd(&rings).unwrap_or(rings)
     }
 }
 
@@ -3868,11 +4192,17 @@ fn effects_of(
             // and what goes over it.
             Kind::Merge(m) => {
                 // The source, or the source in its colour overlays.
-                let inputs = m.inputs();
+                let mut inputs: Vec<&Input> = m.inputs().iter().collect();
+                let mut within = Vec::new();
+                for i in &mut inputs {
+                    let (shades, of) = page.shaded_within(i, &named);
+                    within.extend(shades);
+                    *i = of;
+                }
                 let at_source = inputs
                     .iter()
                     .position(|i| page.graphic(i) || recoloured(i, &named, page).is_some())?;
-                let overlays = recoloured(&inputs[at_source], &named, page)?;
+                let overlays = recoloured(inputs[at_source], &named, page)?;
                 let mut k = 0;
                 while k < inputs.len() {
                     if k == at_source {
@@ -3882,17 +4212,18 @@ fn effects_of(
                     // A bevel is two over the source — its highlight, then
                     // its shadow — lit by the one light.
                     if k > at_source {
-                        if let Some(up) = page.lit_half(named(&inputs[k])?, &named) {
-                            let down = page.lit_half(named(inputs.get(k + 1)?)?, &named)?;
+                        if let Some(up) = page.lit_half(named(inputs[k])?, &named) {
+                            let down = page.lit_half(named(*inputs.get(k + 1)?)?, &named)?;
                             out.push(page.bevel(up, down)?);
                             k += 2;
                             continue;
                         }
                     }
-                    let fx = page.tinted(named(&inputs[k])?, &named, k > at_source)?;
+                    let fx = page.tinted(named(inputs[k])?, &named, k > at_source)?;
                     out.push(fx);
                     k += 1;
                 }
+                out.extend(within);
                 out.extend(overlays);
             }
             // A design tool's: the source blended in over the shadows,
@@ -4189,6 +4520,56 @@ impl Page {
         s
     }
 
+    /// The shades laid on `input` a layer at a time and adding nothing to its
+    /// cover, as the exporter writes them inside a layer that has an outline
+    /// or a shadow round it (`within`): what they are, the lowest first, and
+    /// what they are laid on.
+    fn shaded_within<'a>(
+        &self,
+        input: &'a usvg::filter::Input,
+        named: &dyn Fn(&usvg::filter::Input) -> Option<&'a usvg::filter::Primitive>,
+    ) -> (Vec<chitrakar_doc::Effect>, &'a usvg::filter::Input) {
+        use usvg::filter::{CompositeOperator, Kind};
+        let (mut shades, mut at) = (Vec::new(), input);
+        while let Some(Kind::Composite(c)) = named(at).map(|p| p.kind()) {
+            if c.operator() != CompositeOperator::Atop {
+                break;
+            }
+            let Some(shade) = named(c.input1()).and_then(|p| self.shade(p, named)) else {
+                break;
+            };
+            shades.push(shade);
+            at = c.input2();
+        }
+        shades.reverse();
+        (shades, at)
+    }
+
+    /// An inner shadow, from its colour cut to what it is cast on.
+    fn shade<'a>(
+        &self,
+        p: &'a usvg::filter::Primitive,
+        named: &dyn Fn(&usvg::filter::Input) -> Option<&'a usvg::filter::Primitive>,
+    ) -> Option<chitrakar_doc::Effect> {
+        let (color, opacity, shape) = self.flooded(p, named)?;
+        let Shaped {
+            dx,
+            dy,
+            blur,
+            inverted,
+            grown,
+            spread,
+        } = self.shaped(shape, named)?;
+        (inverted && grown.is_none()).then_some(chitrakar_doc::Effect::InnerShadow {
+            dx,
+            dy,
+            blur,
+            color,
+            opacity,
+            spread,
+        })
+    }
+
     /// One effect from the primitive that makes it, coloured: a flood
     /// cut to a silhouette (this editor's), or a colour matrix laying a
     /// colour over one (a design tool's).
@@ -4205,23 +4586,7 @@ impl Page {
             Kind::Composite(c)
                 if over && c.operator() == CompositeOperator::In && self.alpha(c.input2()) =>
             {
-                let (color, opacity, shape) = self.flooded(named(c.input1())?, named)?;
-                let Shaped {
-                    dx,
-                    dy,
-                    blur,
-                    inverted,
-                    grown,
-                    spread,
-                } = self.shaped(shape, named)?;
-                (inverted && grown.is_none()).then_some(Effect::InnerShadow {
-                    dx,
-                    dy,
-                    blur,
-                    color,
-                    opacity,
-                    spread,
-                })
+                self.shade(named(c.input1())?, named)
             }
             Kind::Composite(_) if !over => {
                 let (color, opacity, shape) = self.flooded(p, named)?;
@@ -8370,6 +8735,194 @@ mod tests {
             r##"<filter id="n"><feTurbulence baseFrequency=".1"/></filter><mask id"##,
         );
         assert_eq!(import_svg(noisy.as_bytes()).unwrap().notes.len(), 1);
+    }
+
+    /// A mask that cuts one shape out of another, white with black on it,
+    /// is a region, and stays an outline rather than a picture as fine as
+    /// the page.
+    #[test]
+    fn a_mask_with_a_piece_cut_out_is_carried_as_shapes() {
+        let icon = |inside: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+                  <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">{inside}</mask>
+                  <g mask="url(#m)"><circle cx="12" cy="12" r="9" fill="#06c"/></g></svg>"##
+            )
+        };
+        let seen = |inside: &str| {
+            let doc = brought_in(&icon(inside), 24, 24);
+            let raster = format!("{doc:?}").contains("Raster {");
+            let frame = chitrakar_render::render(&doc).unwrap().to_srgb8();
+            let at = |x: usize, y: usize| frame[(y * 24 + x) * 4 + 3];
+            (raster, at(12, 12), at(9, 15), at(15, 9))
+        };
+        let box_ = r##"<rect width="24" height="24" fill="#fff"/>"##;
+        // A slash through it, drawn as a line.
+        let slash = r##"<path d="M3 3L21 21" stroke="#000" stroke-width="4"/>"##;
+        assert_eq!(seen(&format!("{box_}{slash}")), (false, 0, 255, 255));
+        // A dot taken out, and a smaller one put back in it.
+        let dot = r##"<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="3" fill="#fff"/>"##;
+        assert_eq!(seen(&format!("{box_}{dot}")), (false, 255, 0, 0));
+        // Black first holds nothing back, and black alone lets nothing by.
+        assert_eq!(seen(&format!("{slash}{box_}")), (false, 255, 255, 255));
+        assert_eq!(seen(slash).1, 0);
+        // A grey is a shade still.
+        let grey = r##"<circle cx="12" cy="12" r="6" fill="#888"/>"##;
+        assert!(seen(&format!("{box_}{grey}")).0);
+    }
+
+    /// The letters of an icon's name stay joined whatever stands beside it:
+    /// another family whose name begins the same, words that lack a letter, a
+    /// sheet that says `letter-spacing: normal`.
+    #[test]
+    fn an_icons_name_stays_joined() {
+        let family = |lacked: &str, icons: bool| Carried {
+            spaceless: false,
+            lacked: lacked.chars().collect(),
+            icons,
+        };
+        let marked = |body: &str| {
+            let carried: std::collections::HashMap<String, Carried> = [
+                ("mat".to_string(), family("é", false)),
+                ("mat out".to_string(), family("q", true)),
+                ("body".to_string(), family("é", false)),
+            ]
+            .into_iter()
+            .collect();
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+            let out = letters_apart(svg.as_bytes(), &carried);
+            let out = out.map_or(svg, |o| String::from_utf8(o).unwrap());
+            // The words told to be apart, by their first two letters.
+            ["star", "cafe"].map(|w| out.contains(&format!("{}\u{180b}", &w[..1])))
+        };
+        for _ in 0..8 {
+            let both =
+                r#"<text font-family="'Mat Out'">star</text><text font-family="Mat">é cafe</text>"#;
+            assert_eq!(marked(both), [false, true]);
+        }
+        let beside =
+            r#"<text font-family="Body">é cafe <tspan font-family="Mat Out">star</tspan></text>"#;
+        assert_eq!(marked(beside), [false, true]);
+        for (say, apart) in [
+            ("normal", false),
+            ("0", false),
+            ("0.0em", false),
+            ("2px", true),
+        ] {
+            let sheet = format!(
+                r#"<style>.i {{ letter-spacing : {say}; }}</style><text class="i" font-family="Mat Out">star</text><text font-family="Other">cafe</text>"#
+            );
+            assert_eq!(marked(&sheet), [false, apart], "{say}");
+        }
+        // Said on the words themselves, or of a letter it lacks, they are
+        // words.
+        let words = r#"<text font-family="Mat Out" letter-spacing="2">star</text>"#;
+        assert!(marked(words)[0]);
+        assert!(marked(r#"<text font-family="Mat Out">q star</text>"#)[0]);
+    }
+
+    /// A sheet for a kind of screen is read where a screen as most are is of
+    /// that kind.
+    #[test]
+    fn a_sheet_for_another_kind_of_screen_is_left() {
+        let read = |media: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="40"><style media="{media}">rect {{ fill: #f00 }}</style><rect width="600" height="40" fill="#00f"/></svg>"##
+            );
+            let page = chitrakar_render::render(&brought_in(&svg, 600, 40)).unwrap();
+            page.get(20, 20).r > 0.5
+        };
+        for so in [
+            "(color-gamut: srgb)",
+            "(pointer: fine)",
+            "(hover)",
+            "(width &gt; 500px)",
+            "(300px &lt; width &lt;= 600px)",
+            "screen and (min-width: 100px)",
+        ] {
+            assert!(read(so), "{so}");
+        }
+        for not in [
+            "(color-gamut: p3)",
+            "(pointer: coarse)",
+            "(hover: none)",
+            "(dynamic-range: high)",
+            "(monochrome)",
+            "(-ms-high-contrast: active)",
+            "(width &gt; 700px)",
+            "(width &lt; 600px)",
+        ] {
+            assert!(!read(not), "{not}");
+        }
+    }
+
+    /// A gradient has its transform by the one it refers to, a style's
+    /// transform its units, and a text its place whatever is not shown at
+    /// the head of it.
+    #[test]
+    fn what_is_said_elsewhere_or_in_units_is_read() {
+        let at = |inside: &str, x: usize, y: usize| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="60">{inside}</svg>"##
+            );
+            let frame = chitrakar_render::render(&brought_in(&svg, 100, 60))
+                .unwrap()
+                .to_srgb8();
+            let i = (y * 100 + x) * 4;
+            [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
+        };
+        let stops =
+            r##"<stop offset=".5" stop-color="#f00"/><stop offset=".5" stop-color="#00f"/>"##;
+        for (kind, turn) in [
+            ("href", "translate(0 -100)"),
+            ("xlink:href", "matrix(1 0 0 1 0 -100)"),
+        ] {
+            let two = format!(
+                r##"<linearGradient id="a" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="160" gradientTransform="{turn}">{stops}</linearGradient>
+                  <linearGradient id="b" x1="0" y1="100" x2="0" y2="160" {kind}="#a"/>
+                  <linearGradient id="c" {kind}="#b"/>
+                  <rect width="100" height="60" fill="url(#c)"/>"##
+            );
+            assert_eq!(at(&two, 50, 10), [255, 0, 0, 255], "{kind}");
+            assert_eq!(at(&two, 50, 50), [0, 0, 255, 255], "{kind}");
+        }
+        // (A pattern as well: a tile of two halves, moved by one of them.)
+        let tiled = r##"<pattern id="p" patternUnits="userSpaceOnUse" width="40" height="40" patternTransform="translate(20 0)"><rect width="20" height="40" fill="#0a0"/></pattern>
+            <pattern id="q" href="#p"/><rect width="100" height="60" fill="url(#q)"/>"##;
+        assert_eq!(at(tiled, 30, 10), [0, 170, 0, 255]);
+        assert_eq!(at(tiled, 10, 10)[3], 0);
+
+        let placed = |t: &str| {
+            format!(r##"<rect style="transform:{t}" width="10" height="10" fill="#f00"/>"##)
+        };
+        for (t, x, y) in [
+            ("translate(40px, 20px)", 45, 25),
+            ("translate(40px,20px) scale(.5)", 42, 22),
+            ("translateX(40px) translatey(20px)", 45, 25),
+            ("translate3d(40px, 20px, 0)", 45, 25),
+            ("translateZ(0) translate(.5in, 15pt)", 53, 25),
+            ("translate(40px, 20px) rotate(90deg)", 35, 25),
+            ("translate(40px, 20px) rotate(.25turn)", 35, 25),
+            ("matrix(1, 0, 0, 1, 40, 20)", 45, 25),
+            ("scale(300%)", 25, 25),
+        ] {
+            assert_eq!(at(&placed(t), x, y), [255, 0, 0, 255], "{t}");
+            assert_eq!(at(&placed(t), 90, 50)[3], 0, "{t}");
+        }
+
+        let words = |head: &str| {
+            format!(
+                r##"<text x="50" y="50" font-size="40" font-family="DejaVu Sans">{head}<tspan>████</tspan></text>"##
+            )
+        };
+        for head in [
+            r#"<tspan style="display:none">xx</tspan>"#,
+            r#"<tspan display="none">xx</tspan>"#,
+            r#"<tspan font-size="0">xx</tspan>"#,
+        ] {
+            assert_eq!(at(&words(head), 60, 40)[3], 255, "{head}");
+            assert_eq!(at(&words(head), 20, 40)[3], 0, "{head}");
+        }
     }
 
     /// What a clip path hides stays hidden.

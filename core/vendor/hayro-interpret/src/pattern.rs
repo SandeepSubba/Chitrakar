@@ -59,6 +59,16 @@ impl<'a> Pattern<'a> {
         }
     }
 
+    /// Chitrakar: how opaque it is painted, which is what the graphics state
+    /// says as the shape is painted, of filling or of stroking, and not what
+    /// it said of filling as the pattern was chosen.
+    pub(crate) fn set_opacity(&mut self, opacity: f32) {
+        match self {
+            Self::Shading(p) => p.opacity = opacity,
+            Self::Tiling(p) => p.opacity = opacity,
+        }
+    }
+
     pub(crate) fn set_transfer_function(&mut self, tf: ActiveTransferFunction) {
         if let Self::Shading(p) = self {
             p.transfer_function = Some(tf);
@@ -115,7 +125,12 @@ impl ShadingPattern {
 
 impl CacheKey for ShadingPattern {
     fn cache_key(&self) -> u128 {
-        hash128(&(self.shading.cache_key(), self.matrix.cache_key()))
+        // Chitrakar: with how opaque it is.
+        hash128(&(
+            self.shading.cache_key(),
+            self.matrix.cache_key(),
+            self.opacity.to_bits(),
+        ))
     }
 }
 
@@ -141,6 +156,8 @@ pub struct TilingPattern<'a> {
     pub(crate) settings: InterpreterSettings,
     pub(crate) xref: &'a XRef,
     nesting_depth: u32,
+    /// Chitrakar: how opaque the whole of a tile is laid down.
+    opacity: f32,
 }
 
 impl Debug for TilingPattern<'_> {
@@ -185,12 +202,13 @@ impl<'a> TilingPattern<'a> {
         let non_stroking_paint = Color::new(
             fill_cs,
             state.graphics_state.non_stroke_color.clone(),
-            state.graphics_state.non_stroke_alpha,
+            // Chitrakar: `opacity` is laid on the tile (`interpret`).
+            1.0,
         );
         let stroke_paint = Color::new(
             stroke_cs,
             state.graphics_state.stroke_color.clone(),
-            state.graphics_state.stroke_alpha,
+            1.0,
         );
         let nesting_depth = ctx.nesting_depth() + 1;
         let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
@@ -211,6 +229,7 @@ impl<'a> TilingPattern<'a> {
             cache: ctx.interpreter_cache.clone(),
             xref: ctx.xref,
             nesting_depth,
+            opacity: 1.0,
         })
     }
 
@@ -242,6 +261,11 @@ impl<'a> TilingPattern<'a> {
             fill: FillRule::NonZero,
         };
         device.push_clip_path(&clip_path);
+        // Chitrakar: a see-through tile is see-through as one.
+        let faded = self.opacity < 1.0;
+        if faded {
+            device.push_transparency_group(self.opacity, None, BlendMode::Normal);
+        }
 
         if self.is_color {
             interpret(iter, &self.resources, &mut context, device);
@@ -256,6 +280,9 @@ impl<'a> TilingPattern<'a> {
             interpret(iter, &self.resources, &mut context, &mut device);
         }
 
+        if faded {
+            device.pop_transparency_group();
+        }
         device.pop_clip();
 
         Some(())
@@ -264,7 +291,8 @@ impl<'a> TilingPattern<'a> {
 
 impl CacheKey for TilingPattern<'_> {
     fn cache_key(&self) -> u128 {
-        self.cache_key
+        // Chitrakar: with how opaque it is.
+        hash128(&(self.cache_key, self.opacity.to_bits()))
     }
 }
 

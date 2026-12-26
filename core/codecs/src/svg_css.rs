@@ -417,6 +417,13 @@ fn declared(
         let ok = number.parse::<f32>().is_ok_and(f32::is_finite) || anywhere(now);
         return if ok { put(now) } else { Said::Dropped };
     }
+    // Placed the CSS way, `rotate(30deg)` and `translate(40px, 20px)`,
+    // which is not the attribute's.
+    if name == "transform" {
+        if let Some(plain) = plain_transform(now) {
+            return put(&plain);
+        }
+    }
     // The colours in it by their numbers, and a bracket in a bracket after
     // that is more than the reader takes. (Nor does it take how far apart
     // lines are, in a font all said at once.)
@@ -433,6 +440,131 @@ fn declared(
         return Said::Dropped;
     }
     put(&now)
+}
+
+/// A CSS `transform` as the attribute says it: no units, and nothing out of
+/// the page. `None` where it is a word, or asks for something not known here
+/// (a share of a box, a turn in depth).
+fn plain_transform(value: &str) -> Option<String> {
+    let number = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    // (A number and what it is in.)
+    let with_unit = |v: &str| {
+        let v = v.trim().to_ascii_lowercase();
+        let at = v
+            .rfind(|c: char| !(c.is_ascii_alphabetic() || c == '%'))
+            .map_or(0, |i| i + 1);
+        Some((number(&v[..at])?, v[at..].to_string()))
+    };
+    let length = |v: &str| {
+        let (n, unit) = with_unit(v)?;
+        Some(match unit.as_str() {
+            "" | "px" => n,
+            "in" => n * 96.0,
+            "cm" => n * 96.0 / 2.54,
+            "mm" => n * 96.0 / 25.4,
+            "q" => n * 96.0 / 101.6,
+            "pt" => n * 96.0 / 72.0,
+            "pc" => n * 16.0,
+            _ => return None,
+        })
+    };
+    let angle = |v: &str| {
+        let (n, unit) = with_unit(v)?;
+        Some(match unit.as_str() {
+            "" | "deg" => n,
+            "rad" => n.to_degrees(),
+            "grad" => n * 0.9,
+            "turn" => n * 360.0,
+            _ => return None,
+        })
+    };
+    let share = |v: &str| {
+        let (n, unit) = with_unit(v)?;
+        match unit.as_str() {
+            "" => Some(n),
+            "%" => Some(n / 100.0),
+            _ => None,
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim().to_ascii_lowercase();
+        let end = closing(&rest[open + 1..])?;
+        let inside = rest[open + 1..open + 1 + end].trim();
+        // (Commas are CSS's; spaces are the attribute's, which are let be.)
+        let args: Vec<&str> = if inside.contains(',') {
+            inside.split(',').collect()
+        } else {
+            inside.split_whitespace().collect()
+        };
+        rest = rest[open + end + 2..].trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let all = |read: &dyn Fn(&str) -> Option<f64>| -> Option<Vec<f64>> {
+            args.iter().map(|v| read(v)).collect()
+        };
+        let one = |read: &dyn Fn(&str) -> Option<f64>| match args[..] {
+            [v] => read(v),
+            _ => None,
+        };
+        out.push(match name.as_str() {
+            "translate" => match all(&length)?[..] {
+                [x] => format!("translate({x} 0)"),
+                [x, y] => format!("translate({x} {y})"),
+                _ => return None,
+            },
+            "translate3d" if args.len() == 3 => {
+                format!("translate({} {})", length(args[0])?, length(args[1])?)
+            }
+            "translatex" => format!("translate({} 0)", one(&length)?),
+            "translatey" => format!("translate(0 {})", one(&length)?),
+            "translatez" => continue,
+            "scale" => match all(&share)?[..] {
+                [s] => format!("scale({s})"),
+                [x, y] => format!("scale({x} {y})"),
+                _ => return None,
+            },
+            "scale3d" if args.len() == 3 => {
+                format!("scale({} {})", share(args[0])?, share(args[1])?)
+            }
+            "scalex" => format!("scale({} 1)", one(&share)?),
+            "scaley" => format!("scale(1 {})", one(&share)?),
+            "scalez" => continue,
+            "rotate" => match args[..] {
+                [a] => format!("rotate({})", angle(a)?),
+                // The attribute's own, about a point.
+                [a, x, y] => format!("rotate({} {} {})", number(a)?, number(x)?, number(y)?),
+                _ => return None,
+            },
+            "rotatez" => format!("rotate({})", one(&angle)?),
+            "skewx" => format!("skewX({})", one(&angle)?),
+            "skewy" => format!("skewY({})", one(&angle)?),
+            "skew" => match all(&angle)?[..] {
+                [x] => format!("skewX({x})"),
+                [x, y] => format!(
+                    "matrix(1 {} {} 1 0 0)",
+                    y.to_radians().tan(),
+                    x.to_radians().tan()
+                ),
+                _ => return None,
+            },
+            "matrix" => match all(&length)?[..] {
+                [a, b, c, d, e, f] => format!("matrix({a} {b} {c} {d} {e} {f})"),
+                _ => return None,
+            },
+            "matrix3d" => match all(&number)?[..] {
+                [a, b, _, _, c, d, _, _, _, _, _, _, x, y, _, 1.0] => {
+                    format!("matrix({a} {b} {c} {d} {x} {y})")
+                }
+                _ => return None,
+            },
+            _ => return None,
+        });
+    }
+    if out.is_empty() {
+        out.push("translate(0 0)".to_string());
+    }
+    (!value.trim().is_empty()).then(|| out.join(" "))
 }
 
 /// `12px/1.5 Arial` as `12px Arial`.

@@ -13934,12 +13934,36 @@ impl Session {
         let region = self.back_to_the_page(out);
         // One that shows nothing is no region: picked, there was nothing to
         // see of it, and it held every stroke to nowhere until let go of.
-        if how == "replace" && self.region_rings(&region)?.is_empty() {
+        if how == "replace" && !self.region_shows(&region)? {
             return Err(EngineError::BadCommand(
                 "that mask shows nothing on the page".into(),
             ));
         }
         self.pick_mask(region, how)
+    }
+
+    /// Whether any of the page is in a region: a shape off it, or one inside
+    /// out that covers all of it, has an outline and nothing in it.
+    fn region_shows(&self, region: &chitrakar_doc::Mask) -> Result<bool, EngineError> {
+        let rings = self.region_rings(region)?;
+        if rings.is_empty() || !matches!(region.kind, chitrakar_doc::MaskKind::Vector { .. }) {
+            return Ok(!rings.is_empty());
+        }
+        let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+        let clip = chitrakar_render::ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        let cover = chitrakar_render::mask_plane_over(
+            &self.doc,
+            region,
+            Transform::default(),
+            clip,
+            (w, h),
+        );
+        Ok(cover.iter().any(|c| *c >= 1.0 / 255.0))
     }
 
     /// The page's own space seen from `space` — the transform that
@@ -44144,6 +44168,140 @@ mod tests {
         assert!(worst < 0.15, "the shapes differ from the text by {worst}");
     }
 
+    /// A shade inside a layer held to one with a narrow soft edge, with a
+    /// shadow or an outline round it as well, is where it was in an SVG
+    /// brought back: a red band stood along the edge.
+    #[test]
+    fn a_shade_inside_a_held_layer_comes_back_from_an_svg() {
+        let ink = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let boxed = |w: f32, h: f32, color: AuthoredColor| {
+            let mut n = chitrakar_doc::Node::vector(
+                "box",
+                chitrakar_doc::VectorShape::Rect {
+                    width: w,
+                    height: h,
+                    radius: 0.0,
+                },
+            );
+            if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                *fill = Some(color);
+            }
+            n
+        };
+        let shade = chitrakar_doc::Effect::InnerShadow {
+            dx: 0.0,
+            dy: 0.0,
+            blur: 4.0,
+            spread: 0.0,
+            color: ink(1.0, 0.0, 0.0),
+            opacity: 1.0,
+        };
+        for round in [
+            chitrakar_doc::Effect::DropShadow {
+                dx: 5.0,
+                dy: 5.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: ink(0.0, 0.0, 0.0),
+                opacity: 0.8,
+            },
+            chitrakar_doc::Effect::Outline {
+                width: 4.0,
+                color: ink(1.0, 1.0, 0.0),
+                opacity: 1.0,
+            },
+        ] {
+            let mut s = Session::new(200, 100, ColorMode::Rgb);
+            let root = s.document().root();
+            let mut base = boxed(160.0, 80.0, ink(1.0, 1.0, 1.0));
+            base.transform = Transform::translation(20.0, 10.0);
+            base.mask = Some(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: chitrakar_doc::VectorShape::Rect {
+                        width: 160.0,
+                        height: 80.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::default(),
+                },
+                invert: false,
+                feather: 2.0,
+            });
+            let mut over = boxed(200.0, 100.0, ink(0.2, 0.4, 0.9));
+            over.clipped = true;
+            over.effects = vec![shade.clone(), round.clone()];
+            for (index, node) in [base, over].into_iter().enumerate() {
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node: Box::new(node),
+                })
+                .unwrap();
+            }
+            let page = chitrakar_render::render(s.document()).unwrap();
+            let svg = s.export_svg().unwrap();
+            assert!(svg.contains(r#"operator="atop""#));
+            let mut back = Session::new(200, 100, ColorMode::Rgb);
+            back.place_svg(svg.as_bytes(), "x").unwrap();
+            let shades = format!("{:?}", back.document())
+                .matches("InnerShadow")
+                .count();
+            assert_eq!(shades, 1, "the shade is read back as one");
+            let again = chitrakar_render::render(back.document()).unwrap();
+            let mut worst = 0.0f32;
+            for x in 20..180 {
+                let (p, q) = (page.get(x, 50), again.get(x, 50));
+                worst = worst.max((p.r - q.r).abs()).max((p.b - q.b).abs());
+            }
+            assert!(worst < 0.17, "{round:?}: off by {worst}");
+        }
+    }
+
+    /// The edges of words with nothing under them are found all round each
+    /// letter, as they are of the same words as shapes: a trace beside a
+    /// letter that nobody could see was read as ink, and there was no edge.
+    #[test]
+    fn the_edges_of_words_are_whole() {
+        let mut s = Session::new(840, 180, ColorMode::Rgb);
+        let root = s.document().root();
+        let blue = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.35,
+            b: 0.9,
+            a: 1.0,
+        };
+        let mut text = chitrakar_doc::Node::text(
+            "t",
+            chitrakar_doc::TextSpec::new("Summer sale", 120.0, blue),
+        );
+        text.transform = Transform::translation(10.0, 5.0);
+        let edges = chitrakar_doc::Filter::FindEdges { amount: 1.0 };
+        for (index, node) in [text, chitrakar_doc::Node::filter("f", edges)]
+            .into_iter()
+            .enumerate()
+        {
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+        }
+        let id = s.document().children_of(root).unwrap()[0];
+        let words = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        s.text_to_outlines(id).unwrap();
+        let shapes = chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        let (mut ink, mut off) = (0, 0);
+        for (p, q) in words.chunks_exact(4).zip(shapes.chunks_exact(4)) {
+            if p[3] < 250 || q[3] < 250 {
+                continue;
+            }
+            ink += 1;
+            off += usize::from((0..3).any(|c| p[c].abs_diff(q[c]) > 60));
+        }
+        assert!(ink > 8000 && off * 25 < ink, "{off} of {ink} differ");
+    }
+
     /// A border kept as a style lies on the same side of the edge on
     /// whatever it is given to: a star's border, across its edge without
     /// being asked, went inside a rect, and a rect's inside one across a
@@ -47727,6 +47885,34 @@ mod tests {
             session.pick_layer_mask(sheet, "replace").is_err(),
             "a layer with no mask has none to hand back"
         );
+
+        // Nor one that shows none of the page: a shape off it, or one over
+        // all of it inside out.
+        for (at, invert) in [([400.0, 0.0], false), ([-50.0, -50.0], true)] {
+            let mask = chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 300.0,
+                        height: 300.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(at[0], at[1]),
+                },
+                invert,
+                feather: 0.0,
+            };
+            session
+                .apply(Command::SetMask {
+                    id: sheet,
+                    mask: Some(Box::new(mask)),
+                })
+                .unwrap();
+            assert!(
+                session.pick_layer_mask(sheet, "replace").is_err(),
+                "nothing of the page is in it"
+            );
+            session.undo().unwrap();
+        }
 
         // Give it one the way the editor does: pick a region and hand it
         // over. Then take it out again and it should be the region.

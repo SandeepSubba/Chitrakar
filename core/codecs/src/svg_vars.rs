@@ -1051,6 +1051,29 @@ pub(crate) fn on_a_screen(asks: &str, size: (f32, f32), otherwise: bool) -> bool
 
 /// One thing asked of a screen, or `None` for what is not known here.
 fn feature(of: &str, (wide, tall): (f32, f32)) -> Option<bool> {
+    // `(width > 500px)`, and `(300px <= width <= 900px)`.
+    if of.contains(['<', '>']) {
+        let mut sides = Vec::new();
+        let mut signs = Vec::new();
+        let mut rest = of;
+        while let Some(at) = rest.find(['<', '>']) {
+            sides.push(&rest[..at]);
+            let or_equal = rest[at + 1..].starts_with('=');
+            signs.push((rest.as_bytes()[at] == b'<', or_equal));
+            rest = &rest[at + 1 + usize::from(or_equal)..];
+        }
+        sides.push(rest);
+        let side = |v: &str| match v.trim() {
+            "width" => Some(wide),
+            "height" => Some(tall),
+            v => length(v),
+        };
+        let sides: Option<Vec<f32>> = sides.into_iter().map(side).collect();
+        let so = |(p, (less, equal)): (&[f32], &(bool, bool))| {
+            (*equal && p[0] == p[1]) || if *less { p[0] < p[1] } else { p[0] > p[1] }
+        };
+        return Some(sides?.windows(2).zip(&signs).all(so));
+    }
     let (what, is) = of.split_once(':').unwrap_or((of, ""));
     let (what, is) = (what.trim(), is.trim());
     let dots = || {
@@ -1072,7 +1095,16 @@ fn feature(of: &str, (wide, tall): (f32, f32)) -> Option<bool> {
         "orientation" => (is == "portrait") == (tall >= wide),
         "min-resolution" | "-webkit-min-device-pixel-ratio" => dots()? <= 1.0,
         "max-resolution" | "-webkit-max-device-pixel-ratio" => dots()? >= 1.0,
-        "color" | "hover" => true,
+        // A screen as most are, with a mouse.
+        "color" => true,
+        "hover" | "any-hover" => is == "hover" || is.is_empty(),
+        "pointer" | "any-pointer" => is == "fine" || is.is_empty(),
+        "color-gamut" => is == "srgb" || is.is_empty(),
+        "dynamic-range" | "video-dynamic-range" => is == "standard" || is.is_empty(),
+        "monochrome" | "color-index" | "grid" => is == "0",
+        "scripting" => is == "none",
+        "display-mode" => is == "browser",
+        "-ms-high-contrast" | "-ms-high-contrast-adjust" => false,
         what if what.starts_with("prefers-") => is == "no-preference",
         _ => return None,
     })

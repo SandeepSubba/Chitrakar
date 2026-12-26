@@ -235,6 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-fifty-eighth: a pinch leaving a
+     stub of the crop frame; Find edges leaving letters without theirs; a mask's
+     cut-out in an SVG icon coming in as 24 pixels; and a Save pressed as a
+     document opened saving the next one, the fifty-seventh's own.
      The hundred-and-fifty-seventh: a press
      made as a document opened moving a layer of the new one; a finger scrolling
      past an ink giving it to every shape picked; white slits in a line stroked
@@ -13736,6 +13740,42 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-fifty-eighth audit (December 2026).** Its check of
+  round 157: a Save heard once the document is up is made then (`owe`), where it
+  waited for the next one and saved that; an icon's name stays joined beside words
+  that lack a letter, in a family cut by weight, and beside one whose name begins
+  the same (`joins_words`), and of a family in parts the one with a space is first;
+  a shade inside a held layer is laid on it adding no cover, and read back
+  (`shaded_within`); a number undone is what its box goes back to; a shape mask off
+  the page, or one inside out over all of it, is refused as a region; and a sheet
+  that asks for a pointer, a gamut or a range of widths is answered. Limits: an
+  icon beside a digit its face lacks comes in as its name; a page's colour said as
+  `background` is not read.
+  Its editing pass, effects and clips: Find edges and Emboss read a pixel
+  nobody could see as nothing (`UNSEEN`), where a trace beside each letter was ink
+  and the letter had no edge there; an outline round a shape filled from solid to
+  faint has no ball on its faint tips; what is held to a picture that fades, soft
+  paint, words of several tints or a copy softened on its own wears its effects as
+  held to a gradient (`picture_fades`, `cover_fades`), where Merge cut the outline
+  of a bar on a banner off half way; and the card hands back a bevel wider than 48
+  pixels, whose slope half the bits drew as contour lines. Limits: Image size moves
+  a lens correction or a vignette that is in a group; a file that clips a layer to
+  nothing, with that layer sent to a PDF as a picture, loses it.
+  Its files pass, SVG and PDF: a gradient or a tile in a PDF fades with what
+  paints it (our copy of `hayro-interpret`); a gradient has its transform by the
+  one it refers to (`handed_down`), without which Illustrator's stood off the page;
+  a mask of white with black on it is a region with a piece out of it
+  (`cut_region`), where an icon's cut-out was a picture 24 pixels wide; a style's
+  `transform` is read in CSS's own units (`plain_transform`); and a text with words
+  not shown at its head keeps its place. Limits: `rem` and `ch` lengths; a share in
+  a CSS transform; a mask with grey in it is as fine as the page, no finer.
+  Its interface pass, a phone and a tablet: a pinch, a palm under a pen or a
+  touch the system takes back puts the crop frame back as it was (`cropHeld`),
+  where it was left a stub, and leaves a picked anchor picked for Delete; a tablet
+  has the crop's buttons the size of a fingertip; and Redo, pressed or tapped with
+  three fingers, puts back an anchor undone from the Pen's path. Limits: a wand's
+  press that is taken back by the system leaves its step; a layer dragged up in the
+  phone's sheet scrolls it only from the grip.
   **A hundred-and-fifty-seventh audit (December 2026).** Its check of
   round 156: letters are kept apart only in text whose own face lacks one
   (`Carried`, the face found by `Cascade::family`), where an icon font beside

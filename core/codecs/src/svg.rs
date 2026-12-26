@@ -341,10 +341,10 @@ fn write_node(
         // out: SVG has no clipping to another layer's alpha, so what that
         // layer lets through travels as a mask of its own, on a wrapper
         // outside the layer's own.
-        let (confined, most, varies) = if held {
+        let (confined, most) = if held {
             clip_attrs(doc, child, 1.0, defs)
         } else {
-            (String::new(), 1.0, false)
+            (String::new(), 1.0)
         };
         // A layer's effects travel as a filter on a wrapper outside all
         // of its own: outside its transform, since an offset is written in
@@ -366,17 +366,7 @@ fn write_node(
         // measures it: a filter has one number for how whole a layer is, and
         // where less showed than that its middle was part hole, and shaded.
         let inner_blur = !confined.is_empty();
-        // (With an outline or a shadow round it as well, only where it is part
-        // way over a good part of it: they are taken from the cover the shade
-        // has added to, and along a narrow fade ran on past their end.)
-        let round = node.effects.iter().any(|e| {
-            matches!(
-                e,
-                chitrakar_doc::Effect::DropShadow { .. } | chitrakar_doc::Effect::Outline { .. }
-            )
-        });
         let inside = inner_blur
-            && (varies || !round)
             && held_by(doc, child).is_some_and(|b| chitrakar_render::cover_varies(doc, b))
             && node
                 .effects
@@ -1990,6 +1980,17 @@ fn effect_filter(
             format!("{name}o")
         }
     };
+    // A shade inside a layer that has more to come from its cover, an outline
+    // or a shadow round it, is laid on what is there and adds none to it: the
+    // outline along a fade began where the shade had made it whole. (Read
+    // back by `shaded_within`.)
+    let within = matches!(wearing, Wearing::Inside)
+        && node.effects.iter().any(|e| {
+            matches!(
+                e,
+                chitrakar_doc::Effect::DropShadow { .. } | chitrakar_doc::Effect::Outline { .. }
+            )
+        });
     let mut body = String::new();
     let (mut under, mut over) = (Vec::new(), Vec::new());
     // What goes down between them: the layer, or the layer in its colour
@@ -2148,9 +2149,15 @@ fn effect_filter(
                 let shape = gained(&mut body, &name, *hard, 1.0);
                 let _ = write!(
                     body,
-                    r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}s"/><feComposite in="{name}s" in2="SourceAlpha" operator="in" result="{name}"/>"#,
+                    r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}s"/>"#,
                     tint(color, *opacity)
                 );
+                if !within {
+                    let _ = write!(
+                        body,
+                        r#"<feComposite in="{name}s" in2="SourceAlpha" operator="in" result="{name}"/>"#
+                    );
+                }
                 over.push(name);
             }
             chitrakar_doc::Effect::Bevel { .. } => {
@@ -2229,6 +2236,15 @@ fn effect_filter(
                     over.push(format!("{name}{part}"));
                 }
             }
+        }
+    }
+    if within {
+        for name in std::mem::take(&mut over) {
+            let _ = write!(
+                body,
+                r#"<feComposite in="{name}s" in2="{source}" operator="atop" result="{name}"/>"#
+            );
+            source = name;
         }
     }
     // Out of focus before anything is made of it, as the engine does
@@ -2332,12 +2348,11 @@ fn held_by(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The same for a clipped layer, whose mask is the picture the layer
 /// below it makes, let through `gain` times over; and the most of it any
-/// pixel is let through as it stands, and whether a good part of them are
-/// let through less than that. Empty when the layer is not clipped to
-/// anything.
-fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32, bool) {
+/// pixel is let through as it stands. Empty when the layer is not clipped
+/// to anything.
+fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32) {
     let Ok(Some(mut m)) = clip_seen(doc, id) else {
-        return (String::new(), 1.0, false);
+        return (String::new(), 1.0);
     };
     let most = m
         .rgba8
@@ -2346,19 +2361,12 @@ fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (Stri
         .step_by(4)
         .max()
         .map_or(1.0, |a| *a as f32 / 255.0);
-    let (mut some, mut part) = (0usize, 0usize);
-    for a in m.rgba8.iter().skip(3).step_by(4) {
-        let a = *a as f32 / 255.0;
-        some += usize::from(a > 0.0);
-        part += usize::from(a > 0.06 * most && a < 0.94 * most);
-    }
-    let varies = part * 10 > some * 3;
     if gain > 1.0 {
         for a in m.rgba8.iter_mut().skip(3).step_by(4) {
             *a = (*a as f32 * gain).round().min(255.0) as u8;
         }
     }
-    (mask_of(id, &m, defs), most, varies)
+    (mask_of(id, &m, defs), most)
 }
 
 /// The same, whole wherever any of it is let through: where the layer has an

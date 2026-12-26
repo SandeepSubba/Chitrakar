@@ -1466,8 +1466,11 @@ fn ripple_sine(at: f32, length: f32) -> f32 {
 // work in), rather than the surface's. Within the texture either way.
 // The CPU's `seen`: a premultiplied texel straight and as a device shows
 // it, held to the display's range.
+// Less cover than is shown anywhere: the CPU renderer's `UNSEEN`.
+const UNSEEN: f32 = 0.5 / 255.0;
+
 fn straight_shown(t: vec4f) -> vec3f {
-    if t.a <= 0.0 {
+    if t.a <= UNSEEN {
         return vec3f(0.0);
     }
     let s = clamp(t.rgb / t.a, vec3f(0.0), vec3f(1.0));
@@ -1476,7 +1479,7 @@ fn straight_shown(t: vec4f) -> vec3f {
 
 // A texel's brightness, straight and as a device shows it.
 fn straight_shown_luma(t: vec4f) -> f32 {
-    if t.a <= 0.0 {
+    if t.a <= UNSEEN {
         return 0.0;
     }
     return to_shown(clamp(dot(vec3f(0.2126, 0.7152, 0.0722), t.rgb) / t.a, 0.0, 1.0));

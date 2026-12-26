@@ -7988,6 +7988,12 @@ fn effect_of(
             if opacity <= 0.0 {
                 return Some(Vec::new());
             }
+            // (Its slope is told between heights kept in half the bits: over
+            // this many pixels one step of those is as much as the slope,
+            // and it was lit as contour lines.)
+            if size > 48.0 {
+                return none!();
+            }
             let lift = light.surface_scale / layer_opacity.max(1e-3);
             let half = |color: &chitrakar_color::AuthoredColor, part: f32| Shading {
                 over: true,

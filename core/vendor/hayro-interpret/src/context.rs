@@ -238,6 +238,8 @@ impl<'a> Context<'a> {
                     pattern.set_transfer_function(tf.clone());
                 }
 
+                // Chitrakar: as opaque as what is painted now is.
+                pattern.set_opacity(data.alpha);
                 pattern.pre_concat_transform(self.root_transform());
 
                 Paint::Pattern(Box::new(pattern))

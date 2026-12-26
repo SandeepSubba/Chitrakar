@@ -17,6 +17,9 @@ marked "Chitrakar" where it is made:
   (`src/x_object/soft_mask.rs`);
 - a spot colour whose function gives more values than its space takes, or
   fewer, is a colour all the same (`src/color/mod.rs`, `with_as_many`);
+- a gradient or a tile is as opaque as the state says when it is painted, a
+  stroke's by `CA`, and a tile by its opacity at all (`src/pattern.rs`,
+  `src/context.rs`);
 - a colour profile whose table counts past four bytes is refused before it is
   read (`src/color/icc.rs`).
 

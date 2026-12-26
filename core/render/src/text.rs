@@ -3394,6 +3394,40 @@ pub fn glyphs_of(data: &[u8], index: u32, chars: &[char]) -> Vec<(u32, u16)> {
         .collect()
 }
 
+/// Whether a face joins whole words to one glyph, as an icon font does:
+/// `star` to a star. More letters than any joined for looks — `ffi`, `ffj` —
+/// and all of them letters a name is written in.
+pub fn joins_words(data: &[u8], index: u32) -> bool {
+    use rustybuzz::ttf_parser::{gsub::SubstitutionSubtable, Face, GlyphId};
+    let Ok(face) = Face::parse(data, index) else {
+        return false;
+    };
+    let Some(gsub) = face.tables().gsub else {
+        return false;
+    };
+    let letters: std::collections::HashSet<GlyphId> = ('a'..='z')
+        .chain('0'..='9')
+        .chain(['_'])
+        .filter_map(|c| face.glyph_index(c))
+        .collect();
+    gsub.lookups.into_iter().any(|lookup| {
+        lookup
+            .subtables
+            .into_iter::<SubstitutionSubtable>()
+            .any(|sub| {
+                let SubstitutionSubtable::Ligature(joins) = sub else {
+                    return false;
+                };
+                joins.ligature_sets.into_iter().any(|set| {
+                    set.into_iter().any(|l| {
+                        l.components.len() >= 3
+                            && l.components.into_iter().all(|g| letters.contains(&g))
+                    })
+                })
+            })
+    })
+}
+
 /// Whether a character is drawn the same whatever stands beside it, so
 /// that it can be taken from another face alone.
 pub fn stands_alone(c: char) -> bool {

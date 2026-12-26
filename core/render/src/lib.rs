@@ -6920,7 +6920,22 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
                 MaskKind::Painted { strokes } => strokes.iter().any(part_way),
             }
     });
-    let own = if masked {
+    // Filled from more to less, it is as one seen through a mask that fades:
+    // the tips of its faint part are smoothed into crests, and a star wore a
+    // ball of its outline on each.
+    let fades = match &node.kind {
+        NodeKind::Vector {
+            gradient: Some(g), ..
+        } => {
+            let (least, most) = g.stops().iter().fold((1.0f32, 0.0f32), |(l, m), s| {
+                let a = s.color.alpha();
+                (l.min(a), m.max(a))
+            });
+            least < most - 1e-3
+        }
+        _ => false,
+    };
+    let own = if masked || fades {
         HAIRLINE_MASKED
     } else {
         HAIRLINE_SHARP
@@ -7038,7 +7053,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
         });
         line.then_some(HAIRLINE_SHARP)
     });
-    match (masked, inside) {
+    match (masked || (fades && inside.is_some()), inside) {
         (true, inside) => Some(own.max(inside.unwrap_or(HAIRLINE_SHARP))),
         (false, inside) => inside,
     }
@@ -7124,6 +7139,50 @@ fn fullest_pixel(id: &str, pic: &chitrakar_doc::Resource) -> f32 {
         k.insert(name, most);
     });
     most
+}
+
+/// Whether a picture goes from more to less of itself over more than an
+/// edge's smoothing, as one with a fade in it does: pixels part covered
+/// with the same all round them, two away. Read once and remembered, as
+/// [`fullest_pixel`] is.
+fn picture_fades(id: &str, pic: &chitrakar_doc::Resource) -> bool {
+    thread_local! {
+        static KEPT: std::cell::RefCell<std::collections::HashMap<(String, usize), bool>> =
+            std::cell::RefCell::default();
+    }
+    let name = (id.to_string(), pic.rgba8.as_ptr() as usize);
+    if let Some(told) = KEPT.with(|k| k.borrow().get(&name).copied()) {
+        return told;
+    }
+    const A_FADE: usize = 64;
+    let most = fullest_pixel(id, pic) * 255.0;
+    let part = |a: u8| (0.06 * most..0.94 * most).contains(&(a as f32));
+    let (w, h) = (pic.width as usize, pic.height as usize);
+    let alpha = |x: usize, y: usize| pic.rgba8.get((y * w + x) * 4 + 3).map_or(0, |a| *a);
+    let mut found = 0;
+    'read: for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            if part(alpha(x, y))
+                && [(x - 2, y), (x + 2, y), (x, y - 2), (x, y + 2)]
+                    .iter()
+                    .all(|(x, y)| part(alpha(*x, *y)))
+            {
+                found += 1;
+                if found >= A_FADE {
+                    break 'read;
+                }
+            }
+        }
+    }
+    let told = found >= A_FADE;
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() >= 256 {
+            k.clear();
+        }
+        k.insert(name, told);
+    });
+    told
 }
 
 /// Whether `bytes` more of memory can be had now. Asked for and let
@@ -7385,6 +7444,43 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
             NodeKind::Vector {
                 gradient: Some(g), ..
             } => across(&mut g.stops().iter().map(|s| (s.color.alpha(), s.color.alpha())))?,
+            // A see-through fill in a solid border, words with a fainter one
+            // among them.
+            NodeKind::Vector {
+                fill: Some(fill),
+                stroke: Some(s),
+                ..
+            } if s.width > 0.0 && fill.alpha() > 0.0 && s.color.alpha() > 0.0 => {
+                let (a, b) = (fill.alpha(), s.color.alpha());
+                (a.min(b), a.max(b))
+            }
+            NodeKind::Text(text) => {
+                let own = text.fill.alpha();
+                let runs = text.runs.iter().filter_map(|r| r.fill.as_ref());
+                runs.map(|c| c.alpha())
+                    .fold((own, own), |(l, m), a| (l.min(a), m.max(a)))
+            }
+            NodeKind::Raster(r) => {
+                let pic = doc.resource(&r.resource_id);
+                let most = pic.map_or(1.0, |p| fullest_pixel(&r.resource_id, p));
+                let soft = pic.is_some_and(|p| picture_fades(&r.resource_id, p));
+                (if soft { 0.0 } else { most }, most)
+            }
+            NodeKind::Paint { strokes } => {
+                let most = fullest_cover(doc, id);
+                let soft = strokes.iter().any(|s| {
+                    s.softness > 0.0
+                        || s.clip
+                            .as_ref()
+                            .is_some_and(|c| c.is_soft() || c.holds_gradient(false))
+                });
+                let least = strokes
+                    .iter()
+                    .filter(|s| !s.erase)
+                    .map(|s| s.color.alpha())
+                    .fold(most, f32::min);
+                (if soft { 0.0 } else { least }, most)
+            }
             NodeKind::Group => held(doc.children_of(id).unwrap_or(&[]))?,
             NodeKind::Instance { of, .. } => {
                 let own = if takes_stand_ins(doc, *of) {
@@ -7439,7 +7535,19 @@ pub fn cover_varies(doc: &Document, base: NodeId) -> bool {
                 .unwrap_or(&[])
                 .iter()
                 .any(|k| soft(doc, *k, depth + 1, left)),
-            NodeKind::Instance { of, .. } => soft(doc, *of, depth + 1, left),
+            // (Its own version of the layer where it has one, as drawn.)
+            NodeKind::Instance { of, .. } => {
+                let own = if takes_stand_ins(doc, *of) {
+                    copy_children(doc, id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if own.is_empty() {
+                    soft(doc, *of, depth + 1, left)
+                } else {
+                    own.iter().any(|k| soft(doc, *k, depth + 1, left))
+                }
+            }
             _ => false,
         }
     }
@@ -14962,7 +15070,7 @@ fn apply_filter(
             // As a device shows it: a relief is read by eye.
             let lum = |x: i64, y: i64| {
                 let p = original[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
-                if p.a <= 0.0 {
+                if p.a <= UNSEEN {
                     return 0.0;
                 }
                 shown_value(
@@ -15379,10 +15487,16 @@ pub fn high_pass(o: LinearRgba, soft: LinearRgba) -> LinearRgba {
     }
 }
 
+/// Less cover than any screen or file shows, half a step of 255. What an
+/// edge or a relief is read in is a pixel's own colour, whole however
+/// little of it is there, and a letter leaves a trace of itself along the
+/// rows beside it: read as ink, the letters had no edge there.
+pub const UNSEEN: f32 = 0.5 / 255.0;
+
 /// A premultiplied pixel's channels straight and as a device shows them,
 /// held to the display's own range: what an edge or a relief is read in.
 pub fn seen(p: LinearRgba) -> [f32; 3] {
-    if p.a <= 0.0 {
+    if p.a <= UNSEEN {
         return [0.0; 3];
     }
     [p.r / p.a, p.g / p.a, p.b / p.a].map(shown_value)
@@ -33180,6 +33294,184 @@ mod tests {
                 assert_eq!(rows.covers(x, y), shape_covers(&shape, x, y), "{x},{y}");
             }
         }
+    }
+
+    /// Filled from solid to faint, a star's outline ends where it is half
+    /// covered, with no ball of it on the faint tips past that.
+    #[test]
+    fn a_fading_fill_wears_no_outline_on_its_tips() {
+        let ink = |r: f32, a: f32| AuthoredColor::Srgb {
+            r,
+            g: 0.0,
+            b: 0.0,
+            a,
+        };
+        let mut tip = Node::vector(
+            "tip",
+            VectorShape::Path {
+                points: vec![[0.0, 0.0], [200.0, 100.0], [0.0, 200.0]],
+                closed: true,
+                smooth: false,
+                handles: vec![[0.0; 4]; 3],
+                subpaths: Vec::new(),
+            },
+        );
+        tip.transform = Transform::translation(20.0, 30.0);
+        if let NodeKind::Vector { fill, gradient, .. } = &mut tip.kind {
+            *fill = None;
+            let stop = |offset: f32, a: f32| chitrakar_doc::GradientStop {
+                offset,
+                color: ink(0.0, a),
+            };
+            *gradient = Some(chitrakar_doc::Gradient::Linear {
+                from: [0.0, 0.0],
+                to: [1.0, 0.0],
+                stops: vec![stop(0.0, 1.0), stop(1.0, 0.2)],
+                spread: Default::default(),
+            });
+        }
+        tip.effects = vec![Effect::Outline {
+            width: 9.0,
+            color: ink(1.0, 1.0),
+            opacity: 1.0,
+        }];
+        let mut doc = Document::new(260, 260, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(tip),
+        })
+        .unwrap();
+        for scale in [1.0f32, 2.0] {
+            let side = (260.0 * scale) as u32;
+            let view = Transform {
+                a: scale,
+                d: scale,
+                ..Transform::default()
+            };
+            let mut page = Surface::new(side, side);
+            let clip = page.full_clip();
+            render_region_at(&doc, &mut page, clip, view).unwrap();
+            let red = |x: f32, y: f32| page.get((x * scale) as u32, (y * scale) as u32).r;
+            assert!(red(60.0, 45.0) > 0.5, "round the solid part");
+            for x in 200..240 {
+                for y in 110..150 {
+                    let r = red(x as f32, y as f32);
+                    assert!(r < 0.1, "outlined at {x},{y} at {scale}: {r}");
+                }
+            }
+        }
+    }
+
+    /// What is held to a picture that fades, or to paint that does, wears
+    /// its effects as it does held to a gradient that fades the same: merged
+    /// to a picture, a banner cut the outline of the bar on it off halfway
+    /// and its glow went over the whole of it.
+    #[test]
+    fn effects_held_to_a_fading_picture_are_as_on_a_gradient() {
+        let ink = |r: f32, g: f32, b: f32, a: f32| AuthoredColor::Srgb { r, g, b, a };
+        let base = |doc: &mut Document, picture: bool| {
+            let mut node = if picture {
+                let mut px = Vec::new();
+                for _ in 0..80 {
+                    for x in 0..200 {
+                        let a = 255.0 * (1.0 - (x as f32 + 0.5) / 200.0);
+                        px.extend([0, 0, 255, a.round() as u8]);
+                    }
+                }
+                let resource_id = doc.add_resource(200, 80, px);
+                Node::raster(
+                    "faded",
+                    chitrakar_doc::RasterRef {
+                        resource_id,
+                        width: 200,
+                        height: 80,
+                        corners: None,
+                        develop: None,
+                    },
+                )
+            } else {
+                filled_rect("faded", 200.0, 80.0, ink(0.0, 0.0, 1.0, 1.0))
+                    .as_ref()
+                    .clone()
+            };
+            if let NodeKind::Vector { fill, gradient, .. } = &mut node.kind {
+                *fill = None;
+                let stop = |offset: f32, a: f32| chitrakar_doc::GradientStop {
+                    offset,
+                    color: ink(0.0, 0.0, 1.0, a),
+                };
+                *gradient = Some(chitrakar_doc::Gradient::Linear {
+                    from: [0.0, 0.0],
+                    to: [1.0, 0.0],
+                    stops: vec![stop(0.0, 1.0), stop(1.0, 0.0)],
+                    spread: Default::default(),
+                });
+            }
+            node.transform = Transform::translation(10.0, 10.0);
+            Box::new(node)
+        };
+        let effects = [
+            Effect::Outline {
+                width: 5.0,
+                color: ink(1.0, 1.0, 0.0, 1.0),
+                opacity: 1.0,
+            },
+            Effect::InnerShadow {
+                dx: 0.0,
+                dy: 0.0,
+                blur: 4.0,
+                spread: 0.0,
+                color: ink(1.0, 1.0, 1.0, 1.0),
+                opacity: 1.0,
+            },
+        ];
+        for effect in effects {
+            let drawn = [false, true].map(|picture| {
+                let mut doc = Document::new(220, 100, ColorMode::Rgb);
+                let root = doc.root();
+                let node = base(&mut doc, picture);
+                let mut bar = filled_rect("bar", 180.0, 40.0, ink(0.0, 0.0, 0.0, 1.0));
+                bar.transform = Transform::translation(20.0, 30.0);
+                bar.clipped = true;
+                bar.effects = vec![effect.clone()];
+                for (index, node) in [node, bar].into_iter().enumerate() {
+                    doc.apply(Command::AddNode {
+                        parent: root,
+                        index,
+                        node,
+                    })
+                    .unwrap();
+                }
+                let id = doc.children_of(root).unwrap()[0];
+                assert!(cover_varies(&doc, id), "picture {picture}");
+                render(&doc).unwrap()
+            });
+            for (i, (p, q)) in drawn[0].pixels.iter().zip(&drawn[1].pixels).enumerate() {
+                let off = (p.r - q.r)
+                    .abs()
+                    .max((p.b - q.b).abs())
+                    .max((p.a - q.a).abs());
+                assert!(
+                    off < 0.02,
+                    "{effect:?} at {},{}: {p:?} {q:?}",
+                    i % 220,
+                    i / 220
+                );
+            }
+        }
+        // One with nothing but smoothed edges does not fade.
+        let mut doc = Document::new(40, 40, ColorMode::Rgb);
+        let px: Vec<u8> = (0..1600)
+            .flat_map(|i| {
+                let (x, y) = ((i % 40) as f32 - 19.5, (i / 40) as f32 - 19.5);
+                let a = (15.0 - x.hypot(y)).clamp(0.0, 1.0);
+                [0, 0, 0, (a * 255.0) as u8]
+            })
+            .collect();
+        let id = doc.add_resource(40, 40, px);
+        assert!(!picture_fades(&id, doc.resource(&id).unwrap()));
     }
 
     /// A star whose border is see-through wears its outline round the solid

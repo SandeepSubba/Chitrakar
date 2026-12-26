@@ -1081,6 +1081,61 @@ mod tests {
         out
     }
 
+    /// A gradient or a tile fades with what paints it (`ca`, and `CA` for a
+    /// line), however the two were said, and does not once it is said to be
+    /// solid again.
+    #[test]
+    fn a_gradient_fades_with_what_paints_it() {
+        let drawn = |body: &str| {
+            let form = |more: &str, body: &str| {
+                format!(
+                    "<< {more} /Length {} >>\nstream\n{body}\nendstream",
+                    body.len()
+                )
+            };
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 40] /Contents 4 0 R /Resources << \
+                 /ExtGState << /H << /ca 0.5 >> /L << /CA 0.5 >> /F << /ca 1 /CA 1 >> >> \
+                 /Pattern << /G 5 0 R /T 6 0 R >> >> >>"
+                    .to_string(),
+                form("", body),
+                "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
+                 /Coords [0 0 60 0] /Extend [true true] /Function << /FunctionType 2 \
+                 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >> >>"
+                    .to_string(),
+                form(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] \
+                     /XStep 10 /YStep 10 /Resources << >>",
+                    "1 0 0 rg 0 0 10 10 re f 0 0 10 10 re f",
+                ),
+            ];
+            let page = render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap();
+            let at = ((20 * page.width + 30) * 4) as usize;
+            let p = &page.rgba8[at..at + 4];
+            // Over white, however the page keeps what is clear.
+            let a = p[3] as f32 / 255.0;
+            (p[1] as f32 * a + 255.0 * (1.0 - a)).round() as i32
+        };
+        let fill = "10 10 40 20 re f";
+        let line = "20 w 0 20 m 60 20 l S";
+        for name in ["/G", "/T"] {
+            let half = |green: i32| assert!((green - 128).abs() < 4, "{name} {green}");
+            half(drawn(&format!("/H gs /Pattern cs {name} scn {fill}")));
+            half(drawn(&format!("/Pattern cs {name} scn /H gs {fill}")));
+            half(drawn(&format!("/Pattern CS {name} SCN /L gs {line}")));
+            let whole = |body: String| assert!(drawn(&body) < 3, "{name}");
+            whole(format!("/Pattern cs {name} scn /H gs /F gs {fill}"));
+            whole(format!("/Pattern cs {name} scn q /H gs Q {fill}"));
+            whole(format!("/Pattern CS {name} SCN /H gs {line}"));
+            // One after the other, each as it was painted.
+            half(drawn(&format!(
+                "/Pattern cs {name} scn /H gs {fill} /F gs 0 0 5 5 re f"
+            )));
+        }
+    }
+
     /// A stamp whose picture is drawn away from the origin at another size
     /// lands in its rectangle; a highlight that multiplies inside a plain
     /// transparency group leaves the words under it to be read, and one

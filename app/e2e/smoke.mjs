@@ -30386,6 +30386,112 @@ assert(
   await page.keyboard.press("Escape");
 }
 
+// 9fu. The hundred-and-fifty-eighth audit. On a tablet a pinch, its second
+// finger a moment late, leaves the crop frame as it was drawn, and the
+// frame's Crop and Cancel are the size of a fingertip; an anchor undone from
+// the Pen's path is put back by the bar's Redo and by three fingers tapped,
+// and a pinch leaves a picked anchor picked for Delete.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => void d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const cdp = await ctx.newCDPSession(p);
+  const send = (type, pts) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: pts.map(([x, y], id) => ({ x: Math.round(x), y: Math.round(y), id })) });
+  const b = await p.locator("#engine-page").boundingBox();
+  const at = (fx, fy) => [b.x + b.width * fx, b.y + b.height * fy];
+  const drag = async (from, to) => {
+    await send("touchStart", [from]);
+    for (let i = 1; i <= 8; i++) {
+      await p.waitForTimeout(16);
+      await send("touchMove", [[from[0] + ((to[0] - from[0]) * i) / 8, from[1] + ((to[1] - from[1]) * i) / 8]]);
+    }
+    await send("touchEnd", []);
+    await p.waitForTimeout(250);
+  };
+  const pinch = async ([x, y]) => {
+    await send("touchStart", [[x, y]]);
+    for (let i = 1; i <= 6; i++) {
+      await p.waitForTimeout(16);
+      await send("touchMove", [[x + i * 2, y + i * 2]]);
+    }
+    const [q, w] = [x + 12, y + 12];
+    await send("touchStart", [[q, w], [q + 120, w + 60]]);
+    for (let i = 1; i <= 6; i++) {
+      await p.waitForTimeout(16);
+      await send("touchMove", [[q - i * 2, w - i], [q + 120 + i * 2, w + 60 + i]]);
+    }
+    await send("touchEnd", []);
+    await p.waitForTimeout(350);
+  };
+  const tap = async (...pts) => {
+    await send("touchStart", [pts[0]]);
+    for (let i = 2; i <= pts.length; i++) {
+      await p.waitForTimeout(30);
+      await send("touchStart", pts.slice(0, i));
+    }
+    await p.waitForTimeout(60);
+    await send("touchEnd", []);
+    await p.waitForTimeout(600);
+  };
+  // The frame by its handles, in the page's own share.
+  const frame = () =>
+    p.evaluate(() => {
+      const g = document.querySelector("#engine-page").getBoundingClientRect();
+      const hs = [...document.querySelectorAll(".crop-handle")].map((h) => h.getBoundingClientRect());
+      return [hs[0], hs[hs.length - 1]]
+        .map((r) => (r ? `${((r.x + r.width / 2 - g.x) / g.width).toFixed(2)},${((r.y + r.height / 2 - g.y) / g.height).toFixed(2)}` : "none"))
+        .join(" to ");
+    });
+  await p.keyboard.press("c");
+  await drag(at(0.2, 0.2), at(0.7, 0.7));
+  const drawn = await frame();
+  const pair = await p.locator(".crop-commit-float button").evaluateAll((bs) => bs.map((x) => Math.round(x.getBoundingClientRect().height)));
+  assert(pair.length === 2 && pair.every((h) => h >= 38), `a tablet's Crop and Cancel are the size of a finger (${pair})`);
+  await pinch(at(0.05, 0.05));
+  const outside = await frame();
+  await pinch(at(0.4, 0.4));
+  const inside = await frame();
+  assert(!drawn.includes("none") && outside === drawn && inside === drawn, `a pinch leaves the crop frame (${drawn}; ${outside}; ${inside})`);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("p");
+  const v = await p.locator("#engine-page").boundingBox();
+  const on = (fx, fy) => [v.x + v.width * fx, v.y + v.height * fy];
+  for (const f of [[0.3, 0.3], [0.6, 0.3], [0.6, 0.6], [0.3, 0.6]]) await tap(on(...f));
+  const dots = () => p.locator(".pen-anchor").count();
+  const four = await dots();
+  const redo = p.locator('button[title^="Redo"]').first();
+  await p.locator('button[title^="Undo"]').first().click();
+  const three = await dots();
+  const live = await redo.getAttribute("aria-disabled");
+  await redo.click();
+  const back = await dots();
+  await p.locator('button[title^="Undo"]').first().click();
+  await tap(on(0.4, 0.4), on(0.5, 0.45), on(0.45, 0.55));
+  assert(
+    four > 0 && three === four - 1 && live === "false" && back === four && (await dots()) === four,
+    `an anchor undone is put back by Redo and by three fingers (${four}, ${three} ${live}, ${back}, ${await dots()})`,
+  );
+  // (Off the button pressed, which Enter would press again.)
+  await p.evaluate(() => document.activeElement?.blur());
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(200);
+  await p.keyboard.press("a");
+  await p.waitForTimeout(200);
+  const anchors = p.locator(".anchor[data-anchor]");
+  const many = await anchors.count();
+  const a = await anchors.nth(1).boundingBox();
+  await tap([a.x + a.width / 2, a.y + a.height / 2]);
+  await pinch(on(0.02, 0.9));
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(250);
+  assert(many > 2 && (await anchors.count()) === many - 1, `Delete after a pinch takes the anchor and not the path (${many} to ${await anchors.count()})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

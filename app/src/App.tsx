@@ -3504,6 +3504,12 @@ export function App() {
   /** A Save asked for in that time, which is made once it can be. */
   const saveOwed = useRef(false);
   const saveNow = useRef<() => unknown>(() => undefined);
+  /** Asked before the document is up, it waits for that; heard after, though
+   * pressed before, there is nothing left to wait for. */
+  const owe = () => {
+    if (shownSince.current === Infinity) saveOwed.current = true;
+    else window.setTimeout(() => void saveNow.current(), 0);
+  };
   useLayoutEffect(() => {
     if (shownSince.current !== Infinity) return;
     shownSince.current = performance.now();
@@ -4335,7 +4341,7 @@ export function App() {
   useEffect(() => {
     const early = (e: Event) => {
       if (e.timeStamp >= shownSince.current || !e.isTrusted) return;
-      if (e instanceof KeyboardEvent && e.type === "keydown" && chordsRef.current.byChord[chordFromEvent(e)] === "save") saveOwed.current = true;
+      if (e instanceof KeyboardEvent && e.type === "keydown" && chordsRef.current.byChord[chordFromEvent(e)] === "save") owe();
       e.stopImmediatePropagation();
       if (e.cancelable) e.preventDefault();
     };
@@ -4584,7 +4590,15 @@ export function App() {
    * them out, as it does in every editor with a pen. */
   const [penHandles, setPenHandles] = useState<[number, number, number, number][]>([]);
   /** The anchor a pen drag is pulling handles out of, and where it is. */
-  const penDragRef = useRef<{ index: number; x: number; y: number; pulled?: boolean } | null>(null);
+  const penDragRef = useRef<{
+    index: number;
+    x: number;
+    y: number;
+    pulled?: boolean;
+    /** What undo had taken back when it was put down, which comes back to be
+     * redone where the press was a pinch's or a palm's. */
+    taken?: typeof penTaken.current;
+  } | null>(null);
   /** The line from the last anchor to the pointer, moved by hand rather
    * than through state so a pointer crossing the canvas does not draw
    * the whole editor again at every step. */
@@ -5096,6 +5110,14 @@ export function App() {
     from: [number, number];
     frame0: [number, number, number, number];
   } | null>(null);
+  /** The frame as it was before the press now down on the page, for a drag
+   * let go of to put back: a pinch to look closer left whatever its first
+   * finger had made of the frame, a stub of one as often as not. */
+  const cropHeld = useRef<{ frame: [number, number, number, number] | null } | null>(null);
+  /** The frame as it stands now, put back or not: a pen landing on a palm
+   * is asked of in the same press that puts the palm's frame back. */
+  const cropNow = useRef(cropFrame);
+  cropNow.current = cropFrame;
   // A frame belongs to the crop tool: putting it down lets it go.
   useEffect(() => {
     if (tool !== "Crop") setCropFrame(null);
@@ -6515,7 +6537,11 @@ export function App() {
     if (!keepWork) {
       setPenPoints([]);
       setCropFrame(null);
+    } else if (cropHeld.current && toolNow.current === "Crop") {
+      cropNow.current = cropHeld.current.frame;
+      setCropFrame(cropHeld.current.frame);
     }
+    cropHeld.current = null;
     cropEditRef.current = null;
     // The words being typed on the canvas live in the preview, and are
     // work in hand, not a drag: a pinch, a long press or a palm put the
@@ -8469,6 +8495,19 @@ export function App() {
     y: number;
   } | null>(null);
 
+  /** The anchor the press now down put on the Pen's path, taken off it
+   * again, and what undo had taken before it left to be redone: three
+   * fingers tapped to redo put one down first, and there was nothing left
+   * to redo. */
+  const takeAnchorBack = () => {
+    const pen = penDragRef.current;
+    if (!pen) return;
+    penDragRef.current = null;
+    setPenPoints((ps) => ps.slice(0, pen.index));
+    setPenHandles((hs) => hs.slice(0, pen.index));
+    if (pen.taken) penTaken.current = pen.taken;
+  };
+
   /** A second finger takes the gesture over. Whatever one finger had
    * begun is abandoned — half a rect dragged out on the way to a pinch is
    * not something anyone meant to draw — and the two carry the view
@@ -8481,12 +8520,7 @@ export function App() {
     // The first finger's press put an anchor down before the second made
     // it a pinch: the view's gesture, not the Pen's, so that anchor (and
     // any handle it was pulling) goes, and the path drawn before stays.
-    const pen = penDragRef.current;
-    if (pen) {
-      penDragRef.current = null;
-      setPenPoints((ps) => ps.slice(0, pen.index));
-      setPenHandles((hs) => hs.slice(0, pen.index));
-    }
+    takeAnchorBack();
     abandonGesture();
     // And the pick as it was before the first finger landed: a pinch on
     // bare canvas to look closer let go of the layers gathered for Align.
@@ -8495,6 +8529,9 @@ export function App() {
     if (was && session && performance.now() - was.at < 400 && session.history_mark() === was.mark) {
       setSelected(was.selected);
       setMultiSel(was.multiSel);
+      // With the anchor picked in it: Delete after the pinch took the whole
+      // path.
+      pickedAnchorRef.current = was.anchor;
     }
     const ids = [...touchesRef.current.keys()] as [number, number];
     pinchRef.current = {
@@ -8517,14 +8554,26 @@ export function App() {
     touchesRef.current.set(e.pointerId, canvasPoint(e));
     if (touchesRef.current.size === 1)
       pickBefore.current = session
-        ? { selected, multiSel, mark: session.history_mark(), at: performance.now() }
+        ? {
+            selected,
+            multiSel,
+            anchor: pickedAnchorRef.current,
+            mark: session.history_mark(),
+            at: performance.now(),
+          }
         : null;
     tapsRef.current.down(e.pointerId, e.clientX, e.clientY, performance.now());
     if (touchesRef.current.size >= 2) secondFingerAt.current = performance.now();
     if (touchesRef.current.size === 2 && !pinchRef.current) beginPinch();
   };
   /** What was picked as the first finger landed, for a pinch to put back. */
-  const pickBefore = useRef<{ selected: NodeId | null; multiSel: NodeId[]; mark: number; at: number } | null>(null);
+  const pickBefore = useRef<{
+    selected: NodeId | null;
+    multiSel: NodeId[];
+    anchor: { id: number; idx: number } | null;
+    mark: number;
+    at: number;
+  } | null>(null);
   /** When a second finger last joined one on the canvas. */
   const secondFingerAt = useRef(-Infinity);
 
@@ -8633,6 +8682,7 @@ export function App() {
         // by that pan, the stroke landing under the heel of the hand.
         panDragRef.current = null;
         clearLong();
+        takeAnchorBack();
         abandonGesture();
       }
       return false;
@@ -8865,19 +8915,13 @@ export function App() {
     // Only a drag that pointer was driving: the one pointer down, with a
     // drag in flight. A second finger taken back wiped the Pen's anchors
     // put down before it, and the crop frame and the knife's line with them.
-    if (
-      !ignoredRef.current.has(e.pointerId) &&
-      (handleHeld() || zoomBoxRef.current !== null) &&
-      [...pointersDown.current.keys()].every((id) => id === e.pointerId)
-    )
-      cancelGesture();
-    // An anchor the Pen put down on this press, taken back with it: the
-    // press is what the system cancelled, and its anchor stayed.
-    const pen = penDragRef.current;
-    if (pen && [...pointersDown.current.keys()].every((id) => id === e.pointerId)) {
-      penDragRef.current = null;
-      setPenPoints((pts) => pts.slice(0, pen.index));
-      setPenHandles((hs) => hs.slice(0, pen.index));
+    //
+    // What the press put down goes with it, as it does for a pinch — the
+    // Pen's anchor, a block of text, a wand's pick — and what was in hand
+    // before it stays: the path so far, the crop frame.
+    if (!ignoredRef.current.has(e.pointerId) && [...pointersDown.current.keys()].every((id) => id === e.pointerId)) {
+      takeAnchorBack();
+      if (handleHeld() || zoomBoxRef.current !== null || heldActed.current || justDropped.current) abandonGesture();
     }
     onHostPointerUp(e);
   };
@@ -9628,14 +9672,15 @@ export function App() {
     }
     // The zoom tool looks closer at where it is pressed, and steps back
     // from there with alt held — the convention every editor shares.
-    if (tool === "Crop" && cropFrame) {
+    if (tool === "Crop") cropHeld.current = { frame: cropNow.current };
+    if (tool === "Crop" && cropNow.current) {
       const [hx, hy] = canvasPoint(e);
       // Within a fingertip's reach for a finger, as an anchor is: within
       // eight pixels, a finger a little off threw the frame away or moved
       // all of it.
       const edges = cropEdgesAt(hx, hy, e.pointerType === "touch" ? 18 : 8);
       if (edges) {
-        cropEditRef.current = { edges, from: [x, y], frame0: cropFrame };
+        cropEditRef.current = { edges, from: [x, y], frame0: cropNow.current };
         (e.target as Element).setPointerCapture(e.pointerId);
         return;
       }
@@ -10215,10 +10260,11 @@ export function App() {
           return;
         }
         // An anchor put down: what undo took back is not coming back.
+        const taken = penTaken.current;
         penTaken.current = [];
         setPenPoints((pts) => [...pts, [ax, ay]]);
         setPenHandles((hs) => [...hs, [0, 0, 0, 0]]);
-        penDragRef.current = { index: penPoints.length, x: ax, y: ay };
+        penDragRef.current = { index: penPoints.length, x: ax, y: ay, taken };
         (e.target as Element).setPointerCapture(e.pointerId);
       }
       return;
@@ -10460,9 +10506,10 @@ export function App() {
   /** What a press does to a kept crop frame: the edges a handle there
    * moves, all four inside it (a move), or null outside (a new frame). */
   const cropEdgesAt = (hx: number, hy: number, reach = 8) => {
-    if (!cropFrame) return null;
-    const [fx, fy] = [view.x + cropFrame[0] * view.zoom, view.y + cropFrame[1] * view.zoom];
-    const [fw, fh] = [cropFrame[2] * view.zoom, cropFrame[3] * view.zoom];
+    const frame = cropNow.current;
+    if (!frame) return null;
+    const [fx, fy] = [view.x + frame[0] * view.zoom, view.y + frame[1] * view.zoom];
+    const [fw, fh] = [frame[2] * view.zoom, frame[3] * view.zoom];
     const near = (v: number, at: number) => Math.abs(v - at) <= reach;
     const within = (v: number, lo: number, hi: number) => v >= lo - reach && v <= hi + reach;
     if (!within(hx, fx, fx + fw) || !within(hy, fy, fy + fh)) return null;
@@ -11201,6 +11248,7 @@ export function App() {
     // A tap: the press it began with reaches the tool first.
     if (e && heldPress.current?.e.pointerId === e.pointerId) releaseHeldPress();
     if (e?.pointerType === "touch") clearLong();
+    cropHeld.current = null;
     if (pinchRef.current) return;
     if (penDragRef.current) {
       penDragRef.current = null;
@@ -16505,6 +16553,10 @@ export function App() {
       // keep empty history on parse issues
     }
   }
+  /** Whether redo has anything to put back: mid-path, only an anchor. */
+  const lastTaken = tool === "Pen" ? penTaken.current[penTaken.current.length - 1] : undefined;
+  const canRedo =
+    (lastTaken !== undefined && lastTaken.at === penPoints.length) || (!penMidPath && history.future.length > 0);
   /** The history as it stands, for the History list's one handler: each
    * row's own handler held the history of the render that drew it, and
    * a row React never redraws kept it — four thousand steps held
@@ -17112,7 +17164,12 @@ export function App() {
   const saveFile = async () => {
     // Not a document another has already taken the place of (an open
     // still being shown): its file is the work just left behind.
-    if (!session || session !== liveSession.current) return;
+    // Asked of the one there now, once it is drawn: pressed as it came up,
+    // the press went to the handler of the one before, and nothing was saved.
+    if (!session || session !== liveSession.current) {
+      if (liveSession.current) owe();
+      return;
+    }
     letHeldGo();
     if (isTauri()) return saveToPath(docPath);
     const at = session.history_mark();
@@ -20185,7 +20242,7 @@ export function App() {
       // are what the rows walk there: greyed by the document's, Undo was
       // dead in a fresh file while Ctrl+Z stepped back, and Redo after it.
       undo: inlineText ? inlineBack.current.length === 0 : history.past.length === 0 && !penMidPath,
-      redo: inlineText ? inlineOn.current.length === 0 : history.future.length === 0,
+      redo: inlineText ? inlineOn.current.length === 0 : !canRedo,
       "fill-picked": noRegion,
       "stroke-picked": noRegion,
       "crop-to-picked": noRegion,
@@ -20798,10 +20855,10 @@ export function App() {
             className="chrome-button icon-only"
             onPointerDown={() => dropUnsettled(document.activeElement)}
             onClick={() => {
-              if (history.future.length > 0) redo();
+              if (canRedo) redo();
             }}
             title={tip("Redo", "redo")}
-            aria-disabled={history.future.length === 0}
+            aria-disabled={!canRedo}
           >
             <Icon name="redo" />
           </button>
@@ -22023,8 +22080,10 @@ export function App() {
             </select>
           )}
           {/* A kept frame is taken, or let go, here as well as by Enter
-              and Escape — for a hand without a keyboard. */}
-          {tool === "Crop" && cropFrame && (
+              and Escape — for a hand without a keyboard. (A finger has
+              the larger pair beside the frame: these are 19 pixels tall and
+              4 apart, and one meant for Crop let the frame go.) */}
+          {tool === "Crop" && cropFrame && (compact || !coarse) && (
             <>
               <button ref={railCrop} type="button" className="tool-commit primary" onClick={applyCrop} title="Crop to the frame (Enter)">
                 Crop
@@ -22627,7 +22686,7 @@ export function App() {
           {/* On a phone the bar's Crop and Cancel are past its end (upright)
               or below the window's foot (on its side), with nothing to say
               they are there: the frame's own pair goes over the canvas. */}
-          {(compact || !railCropSeen) && tool === "Crop" && cropFrame && (
+          {(compact || coarse || !railCropSeen) && tool === "Crop" && cropFrame && (
             <div
               className="crop-commit-float"
               role="group"
@@ -27686,8 +27745,9 @@ function StraightenDialog({
           {levelling ? "Draw along it…" : "Draw a level line"}
         </button>
         <p className="modal-aside">
-          Drag along something that ought to be level — a horizon, a
-          window, the edge of a table — and the angle follows from it.
+          Press the button, then drag along something that ought to be
+          level — a horizon, a window, the edge of a table — and the angle
+          follows from it.
           The page turns about its own middle and is cropped back to the
           shape it was, which takes away the wedges of nothing the turn
           brings in at the corners. Nothing is resampled: what is on the

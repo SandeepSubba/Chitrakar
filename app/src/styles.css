@@ -4165,6 +4165,9 @@ button.fold:hover {
    middle of the window rather than at its left, and the settings take
    the whole width under it. */
 @media (max-width: 640px) {
+  .export-settings .row .hint {
+    white-space: normal;
+  }
   .export-preview {
     flex: 1 1 100%;
     align-items: center;
