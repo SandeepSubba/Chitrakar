@@ -125,6 +125,7 @@ import {
 } from "./lensProfiles";
 import { developElsewhere, startDeveloper } from "./developer";
 import { isPagesOwn, pageFamily } from "./pageFonts";
+import { HEAVY, apart, fileInPieces } from "./chitraFile";
 import { SUBJECT_MODEL, fetchSubjectModel, hasSubjectModel, stopSubjectFetch, subjectFetching, subjectMatte, wasStopped } from "./subject";
 import {
   Adjustment,
@@ -552,6 +553,9 @@ function colorUnder(
 function speedWidth(speed: number): number {
   return Math.max(0.25, Math.min(1, 1 - speed * 0.35));
 }
+
+/** The kinds of layer that are a photograph or work done over one. */
+const PICTORIAL: ReadonlySet<string> = new Set(["raster", "paint", "clone", "adjustment", "filter"]);
 
 /** Is this event going into something that takes text? Only then should a
  * bare letter or Delete mean a character rather than a shortcut. A checkbox
@@ -5594,11 +5598,44 @@ export function App() {
     [session, refresh],
   );
 
+  /** The layer that was picked when an adjustment or a stroke made one of
+   * its own and picked that, for each so made. */
+  const pickedBefore = useRef(new WeakMap<WasmSession, Map<NodeId, NodeId>>());
+  const madeOver = (s: WasmSession, made: NodeId, over: NodeId | null) => {
+    if (over === null) return;
+    const all = pickedBefore.current.get(s) ?? new Map<NodeId, NodeId>();
+    all.set(made, over);
+    pickedBefore.current.set(s, all);
+  };
+
+  // A picked layer that is no longer there is let go of, whichever way it
+  // went: a first stroke taken back with Escape, a copy's own layer when it
+  // follows again. Left picked, the panel was empty, the arrows threw and
+  // Duplicate said it could not duplicate the root. Asked of the engine,
+  // since a layer just made is picked before the list has heard of it.
+  useEffect(() => {
+    if (!session) return;
+    const gone = (id: NodeId) => {
+      if (layers.some((l) => l.id === id)) return false;
+      try {
+        session.kind_json(id);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    if (multiSel.some(gone)) setMultiSel((m) => m.filter((id) => !gone(id)));
+    if (selected !== null && gone(selected)) {
+      const over = pickedBefore.current.get(session)?.get(selected);
+      setSelected(over !== undefined && !gone(over) ? over : null);
+    }
+  }, [session, layers, selected, multiSel]);
+
   /** After an undo or redo, point the selection at the layer it touched —
    * undoing a delete brings the layer back and should bring the selection
    * back with it — and drop it when that layer is gone. */
   const followHistory = useCallback(
-    (s: WasmSession) => {
+    (s: WasmSession, was?: Set<NodeId>) => {
       // The anchor last taken hold of is let go of: undone or redone, it
       // was another anchor by then, and Delete or Split took that one.
       pickedAnchorRef.current = null;
@@ -5610,13 +5647,20 @@ export function App() {
       // to one layer while another is picked should not steal the pick.
       // Only a selection the step took away — a delete undone, an add
       // redone — is pointed at what came back.
-      setSelected((prev) =>
-        prev !== null && alive.has(prev)
-          ? prev
-          : touched === undefined
-            ? null
-            : touched,
-      );
+      // A layer an adjustment or a stroke made goes back to the one that
+      // was picked for it: with nothing picked, the next adjustment after
+      // an undone heal went over the whole page, title and all.
+      const made = pickedBefore.current.get(s);
+      setSelected((prev) => {
+        if (prev !== null && alive.has(prev)) {
+          const again = touched as NodeId | undefined;
+          return again !== undefined && alive.has(again) && made?.get(again) === prev && was?.has(again) === false ? again : prev;
+        }
+        if (touched !== undefined) return touched;
+        let back = prev === null ? undefined : made?.get(prev);
+        for (let hops = 0; back !== undefined && !alive.has(back) && hops < 64; hops++) back = made?.get(back);
+        return back !== undefined && alive.has(back) ? back : null;
+      });
       setMultiSel((prev) => prev.filter((id) => alive.has(id)));
       refresh(s);
     },
@@ -5685,7 +5729,9 @@ export function App() {
       penTaken.current = [];
       if (penPoints.length > 0) return;
     }
-    if (session?.redo()) followHistory(session);
+    if (!session) return;
+    const was = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id as NodeId));
+    if (session.redo()) followHistory(session, was);
   }, [session, followHistory, tool, penPoints, penHandles]);
 
   /** Pick every top-level layer. */
@@ -9304,14 +9350,18 @@ export function App() {
       return picked.id;
     bumpCount(paintCount);
     try {
-      // Into the frame the stroke begins in, as a shape drawn there goes.
+      // Into the frame the stroke begins in, as a shape drawn there goes;
+      // and over the photograph picked, or the work over it, as an
+      // adjustment goes, not over the title above them.
+      const above = picked && PICTORIAL.has(picked.kind) ? picked.id : undefined;
       const id = (
         clone
           ? // A heal is named for what it does: it made "Clone 1".
-            s.add_clone_layer_at(`${tool === "Heal" ? "Heal" : "Clone"} ${paintCount.current}`, at[0], at[1])
-          : s.add_paint_layer_at(`Paint ${paintCount.current}`, at[0], at[1])
+            s.add_clone_layer_at(`${tool === "Heal" ? "Heal" : "Clone"} ${paintCount.current}`, at[0], at[1], above)
+          : s.add_paint_layer_at(`Paint ${paintCount.current}`, at[0], at[1], above)
       ) as NodeId;
       strokeMade.current = true;
+      madeOver(s, id, selected);
       setSelected(id);
       setMultiSel([]);
       return id;
@@ -12655,6 +12705,7 @@ export function App() {
             // Not held, it is still the adjustment asked for.
           }
         }
+        madeOver(session, (inside ? inside.id : group) as NodeId, selected);
         setSelected(inside ? inside.id : group);
         setMultiSel([]);
         refresh(session);
@@ -12676,6 +12727,7 @@ export function App() {
         ...(frameTop ?? adjustmentPlace()),
         JSON.stringify(nodePayload(preset.name, preset.kind)),
       ) as number;
+      madeOver(session, id as NodeId, selected);
       setSelected(id as NodeId);
       setMultiSel([]);
       refresh(session);
@@ -13843,7 +13895,15 @@ export function App() {
     }
     let ids: NodeId[];
     try {
-      ids = Array.from(session.paste()) as NodeId[];
+      // A photograph, or work done over one, goes just above the one
+      // picked, as Duplicate and the Adjust menu put theirs: on top of the
+      // page it covered, or changed, the title set on it.
+      const picked = selected === null ? undefined : layerAt(selected);
+      ids = Array.from(
+        picked && PICTORIAL.has(picked.kind) && session.clipboard_is_pictorial
+          ? session.paste_at(...adjustmentPlace())
+          : session.paste(),
+      ) as NodeId[];
     } catch (err) {
       // A live copy whose original was not copied with it, say: refused
       // in words, where it used to fail with nothing on the page.
@@ -14967,7 +15027,9 @@ export function App() {
     }
     const freed = [
       ...selectionSet.filter((id) => !done.includes(id)),
-      ...layers.filter((l) => done.includes(l.parent as NodeId)).map((l) => l.id),
+      // (Not a group inside another picked with it, gone the same way: one
+      // first in the list, the panel emptied and the arrows moved nothing.)
+      ...layers.filter((l) => done.includes(l.parent as NodeId) && !done.includes(l.id as NodeId)).map((l) => l.id),
     ];
     if (done.length > 0) {
       setSelected(freed[0] ?? null);
@@ -15727,14 +15789,16 @@ export function App() {
   // A layer picked on the canvas inside a folded group has its row shown:
   // the groups above it unfold. Picked with no row, it had handles and a
   // panel of numbers and nothing in the list said which it was.
-  // Only when what is picked changes: folding the group round a picked
+  // Only when what is picked changes, or where it is — dragged on the page
+  // into a folded frame, it lost its row: folding the group round a picked
   // layer by its own button unfolded it again at once.
-  const unfoldedFor = useRef<NodeId | null>(null);
+  const unfoldedFor = useRef("");
   useEffect(() => {
-    if (selected === unfoldedFor.current) return;
-    unfoldedFor.current = selected;
-    if (selected === null || collapsed.length === 0) return;
     const at = layers.findIndex((l) => l.id === selected);
+    const now = `${selected} ${layers[at]?.parent}`;
+    if (now === unfoldedFor.current) return;
+    unfoldedFor.current = now;
+    if (selected === null || collapsed.length === 0) return;
     if (at < 0) return;
     const above: number[] = [];
     let depth = layers[at].depth;
@@ -16381,7 +16445,7 @@ export function App() {
     // came out twelve pixels off the photograph it was made over.
     const pictorial = (id: NodeId, depth = 0): boolean => {
       const k = layerAt(id)?.kind;
-      if (k === "raster" || k === "paint" || k === "clone" || k === "adjustment" || k === "filter") return true;
+      if (k !== undefined && PICTORIAL.has(k)) return true;
       if (k !== "group" || depth > 64) return false;
       const inside = layers.filter((l) => l.parent === id);
       return inside.length > 0 && inside.every((l) => pictorial(l.id, depth + 1));
@@ -17134,7 +17198,7 @@ export function App() {
       return false;
     }
   };
-  const saveAs = (what: string, name: string, type: string, make: () => Uint8Array) =>
+  const saveAs = (what: string, name: string, type: string, make: () => Uint8Array | Uint8Array[]) =>
     saveMany(what, [{ name, type, make }]);
 
   /** A document opened or saved by path goes to the top of File › Open
@@ -17143,6 +17207,11 @@ export function App() {
     setPrefs((p) => ({ recent: withRecent(p.recent, path) }));
   const forget = (path: string) =>
     setPrefs((p) => ({ recent: p.recent.filter((r) => r !== path) }));
+
+  /** The document's file. One of many photographs is had in pieces and joined
+   * here: made whole in the engine, beside the pictures themselves, there was
+   * no room for it, and Save stopped the engine every time. */
+  const fileOf = (s: WasmSession): Uint8Array | Uint8Array[] => (s.weight > HEAVY ? fileInPieces(s) : s.save());
 
   /** One save at a time: a second press of Ctrl+S while the panel of the
    * first is still up would otherwise put up a second panel. */
@@ -17159,7 +17228,7 @@ export function App() {
       // What is saved is the document as it is now, so it is now that
       // is marked saved, whatever is done while the panel is up.
       const at = session.history_mark();
-      const bytes = session.save();
+      const bytes = fileOf(session);
       const target =
         path ?? (await chooseToSave("Save", `${fileName()}.chitra`, docPath, DOCUMENTS));
       if (!target) return;
@@ -17201,7 +17270,7 @@ export function App() {
       "Save",
       `${fileName()}.chitra`,
       "application/zip",
-      () => session.save(),
+      () => fileOf(session),
     );
     if (written) savedOnce.current.add(session);
     if (written && session === liveSession.current) setSavedAt(at);
@@ -17388,7 +17457,10 @@ export function App() {
   ): boolean => {
     try {
       const replace = willReplace();
-      const s = guardSession(guardCall(() => WasmSession.open(bytes)));
+      // One of many photographs a picture at a time, as a draft is: whole, it
+      // is in memory twice over before the first is drawn.
+      const large = !parts && bytes.length > HEAVY ? apart(bytes) : null;
+      const s = guardSession(guardCall(() => WasmSession.open(large?.skeleton ?? bytes)));
       replace();
       nothingComesBack();
       // Its page is one somebody made, as one chosen in the New window is:
@@ -17400,7 +17472,10 @@ export function App() {
       untouchedStart.current = false;
       // A draft's pictures and originals, kept beside it, put back before
       // anything is drawn.
-      for (const [part, b] of parts ?? []) s.restore_part(part, b);
+      const lost: string[] = [];
+      for (const [part, b] of parts ?? large?.parts ?? []) {
+        if (!s.restore_part(part, b) && part.startsWith("originals/")) lost.push(part);
+      }
       fitSession(s, s.width, s.height);
       // Faces the file carried are registered by the open; offer them.
       setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
@@ -17446,6 +17521,11 @@ export function App() {
       const missing = JSON.parse(s.missing_pictures()) as string[];
       const notes = [
         ...missing.map((part) => `${part}, which the file names but does not hold`),
+        ...(lost.length > 0
+          ? [
+              `the original ${lost.length === 1 ? "file of a picture" : `files of ${lost.length} pictures`} in it could not be read back beside the rest: the pictures are here, and saved from here they can no longer be developed again`,
+            ]
+          : []),
         ...(JSON.parse(s.import_notes()) as string[]),
       ];
       setImportNotes(notes.length > 0 ? { name: name ?? "This document", notes } : null);
@@ -23162,12 +23242,16 @@ export function App() {
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
-              const lift = mirrored ? (spec.size * (spec.line_height - 1)) / 2 : 0;
               // The face the page's letters are in, so that these lie over
               // them, one added or carried by the file too.
-              const [face, own, em, leaned, thickened] = JSON.parse(
-                session.words_face(selected) || `["DejaVu Sans","DejaVu Sans",${spec.size * 0.86},false,false]`,
-              ) as [string, string, number, boolean, boolean];
+              // How far its lines step and how much wider made bold stands
+              // are the page's own too: an added face's gap between lines put
+              // the caret a line off, and a bold made of the regular a word.
+              const [face, own, em, leaned, wider, step] = JSON.parse(
+                session.words_face(selected) ||
+                  `["DejaVu Sans","DejaVu Sans",${spec.size * 0.86},false,0,${spec.size * spec.line_height}]`,
+              ) as [string, string, number, boolean, number, number];
+              const lift = mirrored ? (step - spec.size) / 2 : 0;
               const handed = isPagesOwn(face)
                 ? []
                 : [face, own]
@@ -23233,8 +23317,8 @@ export function App() {
                     // CSS wants the em, which in the page's own faces is
                     // 0.86 of it.
                     fontSize: handed.length > 0 ? em : spec.size * 0.86,
-                    lineHeight: `${spec.size * spec.line_height}px`,
-                    letterSpacing: spec.letter_spacing * spec.size,
+                    lineHeight: `${step}px`,
+                    letterSpacing: spec.letter_spacing * spec.size + wider,
                     textAlign:
                       spec.align === "Center"
                         ? "center"
@@ -23261,7 +23345,7 @@ export function App() {
                     textAlignLast: spec.align === "Justify" && spec.width > 0 ? "start" : undefined,
                     // (A cut handed over is bold or italic already.)
                     fontStyle: (handed.length > 0 ? leaned : spec.italic) ? "italic" : "normal",
-                    fontWeight: (handed.length > 0 ? thickened : spec.bold) ? "bold" : "normal",
+                    fontWeight: (handed.length > 0 ? wider > 0 : spec.bold) ? "bold" : "normal",
                     caretColor: caret,
                     // Typed in a box of its own, the words are in their own
                     // colour on whichever of near-black and white they read

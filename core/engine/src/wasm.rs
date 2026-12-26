@@ -200,7 +200,7 @@ impl WasmSession {
     }
 
     /// What a text block's own words are set in, for the box typed in over
-    /// them (`text::words_face`): `[face, own, em, lean, thicken]` in JSON,
+    /// them (`text::words_face`): `[face, own, em, lean, wider, step]` in JSON,
     /// and nothing where the layer is no text.
     pub fn words_face(&self, id: f64) -> String {
         let id = NodeId(id as u64);
@@ -210,7 +210,7 @@ impl WasmSession {
             return String::new();
         };
         let f = chitrakar_render::text::words_face(spec);
-        serde_json::to_string(&(f.face, f.own, f.em, f.lean, f.thicken)).unwrap_or_default()
+        serde_json::to_string(&(f.face, f.own, f.em, f.lean, f.wider, f.step)).unwrap_or_default()
     }
 
     /// The file behind a face registered by name; empty for one that is
@@ -337,18 +337,31 @@ impl WasmSession {
             .map_err(to_js)
     }
 
-    /// The same, into the frame the stroke begins in at (x, y), if any.
-    pub fn add_paint_layer_at(&mut self, name: &str, x: f32, y: f32) -> Result<f64, JsError> {
+    /// The same, into the frame the stroke begins in at (x, y), if any, and
+    /// just above the layer `above` when one is given.
+    pub fn add_paint_layer_at(
+        &mut self,
+        name: &str,
+        x: f32,
+        y: f32,
+        above: Option<f64>,
+    ) -> Result<f64, JsError> {
         self.inner
-            .add_paint_layer_at(name, x, y)
+            .add_paint_layer_above(name, x, y, above.map(|id| NodeId(id as u64)))
             .map(|id| id.0 as f64)
             .map_err(to_js)
     }
 
     /// A clone layer into the frame the stroke begins in at (x, y), if any.
-    pub fn add_clone_layer_at(&mut self, name: &str, x: f32, y: f32) -> Result<f64, JsError> {
+    pub fn add_clone_layer_at(
+        &mut self,
+        name: &str,
+        x: f32,
+        y: f32,
+        above: Option<f64>,
+    ) -> Result<f64, JsError> {
         self.inner
-            .add_clone_layer_at(name, x, y)
+            .add_clone_layer_above(name, x, y, above.map(|id| NodeId(id as u64)))
             .map(|id| id.0 as f64)
             .map_err(to_js)
     }
@@ -1374,6 +1387,20 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// The same, at a place among `parent`'s layers.
+    pub fn paste_at(&mut self, parent: f64, index: usize) -> Result<Vec<f64>, JsError> {
+        self.inner
+            .paste_at(Some(NodeId(parent as u64)), Some(index))
+            .map(|ids| ids.into_iter().map(|i| i.0 as f64).collect())
+            .map_err(to_js)
+    }
+
+    /// Whether the clipboard holds only photographs and work done over them.
+    #[wasm_bindgen(getter)]
+    pub fn clipboard_is_pictorial(&self) -> bool {
+        self.inner.clipboard_is_pictorial()
+    }
+
     #[wasm_bindgen(getter)]
     pub fn has_clipboard(&self) -> bool {
         crate::clipboard_has_content()
@@ -2045,6 +2072,16 @@ impl WasmSession {
     /// Serialize to `.chitra` bytes.
     pub fn save(&self) -> Result<Vec<u8>, JsError> {
         self.inner.save().map_err(to_js)
+    }
+
+    /// What the document's pictures and originals come to in memory, in
+    /// bytes: past some of it a file is had in parts (`chitraFile.ts`).
+    #[wasm_bindgen(getter)]
+    pub fn weight(&self) -> f64 {
+        let doc = self.inner.document();
+        let pictures: usize = doc.resources().map(|(_, r)| r.rgba8.len()).sum();
+        let originals: usize = doc.originals().map(|(_, o)| o.bytes.len()).sum();
+        (pictures + originals) as f64
     }
 
     /// The draft kept after an edit: `.chitra` bytes without the pictures

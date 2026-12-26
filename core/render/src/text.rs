@@ -3729,6 +3729,9 @@ pub struct PlacedRun {
     pub family: String,
     pub bold: bool,
     pub italic: bool,
+    /// Whether these are letters its cut has none for, made from the
+    /// family's own face.
+    pub made: bool,
     pub glyphs: Vec<PlacedGlyph>,
 }
 
@@ -3908,6 +3911,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
             },
             bold: styling.bold,
             italic: styling.italic,
+            made: made && set.made.is_some(),
             glyphs,
         });
     }
@@ -4152,7 +4156,11 @@ pub struct WordsFace {
     pub own: String,
     pub em: f32,
     pub lean: bool,
-    pub thicken: bool,
+    /// How much wider each letter stands for being thickened here, which a
+    /// browser's own does not: none where the face is bold itself.
+    pub wider: f32,
+    /// From one baseline to the next, a face's own gap between lines in it.
+    pub step: f32,
 }
 
 pub fn words_face(spec: &TextSpec) -> WordsFace {
@@ -4162,7 +4170,8 @@ pub fn words_face(spec: &TextSpec) -> WordsFace {
         own: own_face_name(spec),
         em: em_of(spec),
         lean: set.lean,
-        thicken: set.thicken,
+        wider: smear(spec, 1.0),
+        step: line_step(&set.fonts.font.as_scaled(spec.size.max(0.1)), spec),
     }
 }
 

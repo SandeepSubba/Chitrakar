@@ -30575,6 +30575,124 @@ assert(
   await ctx.close();
 }
 
+// 9fw. The hundred-and-sixtieth audit. A stroke painted and a photograph
+// pasted with a photograph picked go just above it, under the title; taking
+// either back picks the photograph again; what is made beside a layer shown
+// alone shows the page; a group and one inside it ungrouped together leave a
+// layer that is there picked; and a bold the engine makes is as wide in the
+// typing box as on the page.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, permissions: ["clipboard-read", "clipboard-write"] });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => {
+    alarms.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const lit = () => p.locator(".panel ul li.selected .layer-name, .panel ul li.multi .layer-name").allTextContents();
+  await p.evaluate(async () => {
+    const c = new OffscreenCanvas(500, 300);
+    const x = c.getContext("2d");
+    x.fillStyle = "#467";
+    x.fillRect(0, 0, 500, 300);
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": await c.convertToBlob() })]);
+  });
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(800);
+  const photo = (await names())[0];
+  const r = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + r.width / 2, r.y + r.height / 2);
+  await p.waitForTimeout(250);
+  await p.keyboard.type("Title");
+  await p.keyboard.press("Control+Enter");
+  await p.waitForTimeout(250);
+  const pick = (name) => p.locator(".panel ul li .layer-name", { hasText: name }).last().click();
+  const stroke = async (up = true) => {
+    await p.mouse.move(r.x + r.width / 2 - 60, r.y + r.height / 2 + 5);
+    await p.mouse.down();
+    await p.mouse.move(r.x + r.width / 2 + 60, r.y + r.height / 2 + 10, { steps: 6 });
+    if (up) await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  await pick(photo);
+  await p.keyboard.press("n");
+  await stroke();
+  const painted = await names();
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(200);
+  const undone = [await names(), await lit()];
+  assert(
+    painted.length === 3 && /^Text/.test(painted[0]) && /^Paint/.test(painted[1]) && painted[2] === photo,
+    `a stroke goes over the photograph picked and under the title (${painted})`,
+  );
+  assert(undone[0].length === 2 && undone[1].join() === photo, `undone, the photograph is picked again (${undone[1]})`);
+  await stroke(false);
+  await p.keyboard.press("Escape");
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  const back = [await names(), await lit()];
+  assert(back[0].length === 2 && back[1].join() === photo, `as it is where the stroke is taken back with Escape (${back[1]})`);
+  await p.keyboard.press("v");
+  await p.keyboard.press("Control+c");
+  await p.waitForTimeout(150);
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(400);
+  const pasted = await names();
+  assert(pasted.length === 3 && /^Text/.test(pasted[0]), `a photograph pasted goes under the title (${pasted})`);
+  // Shown alone, and an adjustment made beside it.
+  await p.locator(".panel ul li button.visibility").last().click({ modifiers: ["Alt"] });
+  await p.waitForTimeout(200);
+  const alone = await p.locator(".layer-solo").count();
+  await p.locator('select[aria-label="Add adjustment"], .panel select').first().selectOption({ label: "Exposure" });
+  await p.waitForTimeout(300);
+  assert(alone === 1 && (await p.locator(".layer-solo").count()) === 0, "an adjustment added beside a layer shown alone shows the page");
+  // A group inside a group, both picked, ungrouped at once.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(200);
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(200);
+  await p.locator(".panel ul li .layer-name").nth(1).click({ modifiers: ["Control"] });
+  await p.waitForTimeout(150);
+  await p.keyboard.press("Control+Shift+g");
+  await p.waitForTimeout(300);
+  const freed = [await names(), await lit()];
+  await p.keyboard.press("ArrowRight");
+  await p.waitForTimeout(150);
+  assert(freed[0].length === 4 && freed[1].length === 4 && alarms.length === 0, `groups ungrouped together leave what was in them picked (${freed[1]}; ${alarms})`);
+  // A bold no face here holds: Sans Mono's, made by the engine.
+  await p.keyboard.press("Escape");
+  await pick(/^Text/);
+  await p.waitForTimeout(150);
+  const fonts = await p.locator("#text-font option").allTextContents();
+  await p.locator("#text-font").selectOption({ label: fonts.find((f) => /Serif/.test(f)) ?? fonts[0] });
+  await p.waitForTimeout(400);
+  const box = async () => {
+    await p.locator("#engine-canvas").focus().catch(() => {});
+    await pick(/^Text/);
+    await p.mouse.dblclick(r.x + r.width / 2 + 10, r.y + r.height / 2 + 12);
+    await p.waitForTimeout(400);
+    const at = await p.locator(".inline-text").evaluate((el) => getComputedStyle(el).letterSpacing);
+    await p.keyboard.press("Control+Enter");
+    await p.waitForTimeout(200);
+    return parseFloat(at) || 0;
+  };
+  const plain = await box();
+  await pick(/^Text/);
+  await p.locator('.panel button[aria-label="Bold"], .panel button[title^="Bold"]').first().click();
+  await p.waitForTimeout(300);
+  const bold = await box();
+  assert(plain === 0 && bold > 0, `a bold the engine makes is as wide in the typing box (${plain}, ${bold})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

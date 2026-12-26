@@ -1155,13 +1155,16 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
             let inside = clamp(c, vec3f(0.0), vec3f(1.0));
             let s = vec3f(to_shown(inside.r), to_shown(inside.g), to_shown(inside.b));
             // floor of a half up, as the CPU rounds: WGSL rounds a half to even.
-            let q = floor(s * p.y + vec3f(0.5)) / p.y;
+            // And a tone on the very edge of a band is in the one above: the
+            // surface holds halves, a hair under the tone it was given.
+            let q = floor((s + vec3f(0.00015)) * p.y + vec3f(0.5)) / p.y;
             return vec3f(to_light(q.r), to_light(q.g), to_light(q.b));
         }
         // Threshold: white or black by the brightness the pixel shows at.
         case 21: {
             let l = clamp(dot(vec3f(0.2126, 0.7152, 0.0722), c), 0.0, 1.0);
-            if to_shown(l) >= p.y {
+            // (Read from halves, a tone on the level itself falls a hair short.)
+            if to_shown(l) + 0.00015 >= p.y {
                 return vec3f(1.0);
             }
             return vec3f(0.0);

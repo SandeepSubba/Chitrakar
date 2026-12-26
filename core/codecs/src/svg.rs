@@ -98,6 +98,28 @@ fn carried_faces(doc: &Document) -> String {
         }
         shown
     };
+    // Where a bold or an italic cut lacks letters that join those beside
+    // them — Arabic, in a face whose italic is Latin — a reader has them from
+    // no other face as they are set, and they were boxes: the cut is not
+    // given at all there, and the reader leans or thickens the family's own
+    // face, which has them.
+    let mut whole: std::collections::HashMap<(String, bool, bool), (String, &'static [u8])> =
+        Default::default();
+    for (id, node) in doc.nodes() {
+        let NodeKind::Text(spec) = &node.kind else {
+            continue;
+        };
+        if !(drawn(*id) && (spec.bold || spec.italic || !spec.runs.is_empty())) {
+            continue;
+        }
+        for run in chitrakar_render::text::placed(spec).runs {
+            let joins = |c: char| !chitrakar_render::text::stands_alone(c);
+            if run.made && run.glyphs.iter().any(|g| g.text.chars().any(joins)) {
+                let own = (run.face.name.clone(), run.face.bytes);
+                whole.insert((run.family.clone(), run.bold, run.italic), own);
+            }
+        }
+    }
     for (id, node) in doc.nodes() {
         let NodeKind::Text(spec) = &node.kind else {
             continue;
@@ -111,6 +133,17 @@ fn carried_faces(doc: &Document) -> String {
         let mut asked: std::collections::HashSet<(usize, String)> = Default::default();
         let by_stretch = chitrakar_render::text::glyphs_by_stretch(spec);
         for run in chitrakar_render::text::placed(spec).runs {
+            let style = (run.family.clone(), run.bold, run.italic);
+            if let Some((name, bytes)) = whole.get(&style).filter(|_| !run.made) {
+                if asked.insert((bytes.as_ptr() as usize, name.clone())) {
+                    let entry = faces
+                        .entry((run.family.clone(), false, false, name.clone()))
+                        .or_insert_with(|| (bytes, Default::default()));
+                    let all = chitrakar_render::text::glyphs_a_reader_may_ask(bytes, &spec.text);
+                    entry.1.extend(all);
+                }
+                continue;
+            }
             let key = (
                 run.family.clone(),
                 run.bold && run.thicken == 0.0,
@@ -3728,6 +3761,38 @@ mod tests {
         let rule = &svg[at..at + svg[at..].find('}').unwrap()];
         assert!(!rule.contains('\n'), "{rule:.60}");
         assert!(rule.contains("Brand New"), "{rule:.60}");
+    }
+
+    /// An italic with no Arabic is not handed over for Arabic words, which
+    /// no reader has from another face as they are joined: the family's own
+    /// face is, for it to lean. For a sign on its own the italic stays.
+    #[test]
+    fn a_cut_without_letters_that_join_is_not_carried() {
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        const FACE: &[u8] = include_bytes!("../../render/assets/DejaVuSans.ttf");
+        chitrakar_render::text::register_font("Joins", FACE.to_vec()).unwrap();
+        chitrakar_render::text::register_font("Joins Italic", OBLIQUE.to_vec()).unwrap();
+        let rules = |words: &str| {
+            let mut doc = Document::new(300, 60, ColorMode::Rgb);
+            let root = doc.root();
+            let mut spec = chitrakar_doc::TextSpec::new(words, 24.0, RED);
+            spec.font = "Joins".into();
+            spec.italic = true;
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(Node::text("t", spec)),
+            })
+            .unwrap();
+            let svg = export_svg(&doc).unwrap();
+            let rules = svg.matches("@font-face").count();
+            (rules, svg.contains("font-style:italic;src"))
+        };
+        assert_eq!(rules("ok go"), (1, true));
+        assert_eq!(rules("ok \u{633}\u{644}\u{627}\u{645} go"), (1, false));
+        // (A sign its cut lacks, which stands alone.)
+        assert_eq!(rules("ok \u{2654} go"), (2, true));
     }
 
     /// A run in a face of other proportions says its own em: the same

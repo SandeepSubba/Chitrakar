@@ -165,7 +165,9 @@ and `app/e2e/brushStroke.test.mjs` over `src/brushStroke.ts`, the anchors
 and handles the vector Brush keeps of a stroke; and
 `app/e2e/imports.test.mjs` over `src/imports.ts`; and
 `app/e2e/develop.test.mjs` over `src/develop.ts`, the develop window's
-temperature scale, histogram and clipping.
+temperature scale, histogram and clipping; and
+`app/e2e/chitraFile.test.mjs` over `src/chitraFile.ts`, which joins and
+takes apart the ZIP of a document too large for the engine to hold twice.
 
 The keyboard has three shared pieces in `app/src`: `windowFocus.ts`
 watches the page for windows (a dialog's scrim, the phone's drawer, the

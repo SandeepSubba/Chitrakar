@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-sixtieth, the last of these: a document of
+     a dozen raw files that could not be saved, a heal over a photograph going over
+     the title above it, pasted retouching landing twelve pixels off.
      The hundred-and-fifty-ninth: a long bold
      text taking seconds a key and one missing sign changing a whole headline, both
      the fifty-sixth's own; a press in the typing box landing two letters off in a
@@ -13745,6 +13748,45 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixtieth audit (December 2026).** Its check of
+  round 159: the box typed in stands as wide as the page's letters where a bold is
+  made of the regular, and steps from line to line as an added face does
+  (`words_face`: `wider`, `step`), where a press landed a word or a line off; a
+  shape in a PSD is one colour cut to its path only where it fills that path, and
+  no more than forty megapixels of them are laid out over the page; and a bold or
+  italic cut without letters that join is not carried in an SVG (`PlacedRun::made`),
+  where Arabic came back as boxes. Limits: a rule that fades past six tenths loses
+  its outline past there; ten thousand words of a made bold are 17 seconds into a
+  PDF.
+  Its photographs pass: a photograph, retouching, an adjustment or a filter is
+  pasted where it was copied from and just above the photograph picked
+  (`ClipNode::pictorial`, `paste_at`), as Duplicate has it; a stroke begun with
+  one of them picked makes its layer there too (`add_paint_layer_above`), where it
+  went over the title; a layer made beside the one shown alone shows the page
+  again; undoing an adjustment or a stroke picks what was picked for it
+  (`madeOver`); a tone on a Threshold's or a Posterize's very step is the same on
+  the graphics card; a `.cube` with a curve and a grid is read, and a curve alone
+  is spread over 65 points.
+  Its files pass, raw files and `.chitra`: a document past 600 MB of pixels and
+  originals is saved a picture at a time and joined in the page
+  (`app/src/chitraFile.ts`), and one that size opened so — thirteen raws of 24
+  megapixels stopped the engine at every save; a picture's PNG is kept only while
+  there is room for it (`ROOM_TO_WORK`), and pictures that will not fit are left
+  unread and said; and a lens profile's terms are read between two focal lengths as
+  lensfun reads them, scaled by the focal length (`interpolate`), where a zoom of
+  few entries was straightened a third too far.
+  Its interface pass, a page of 320 layers: a group ungrouped with one inside it,
+  or a first stroke taken back with Escape, left a layer that was gone picked, the
+  panel empty and the arrows throwing; a layer dragged on the page into a folded
+  frame has its row shown; and Align and Space evenly no longer move by a rounding.
+  Limits written down: a thirteen-raw document takes about ten seconds to save; a
+  file past four gigabytes is refused; a JPEG XL DNG of ten or twelve bits is called
+  damaged; a DNG's DefaultUserCrop is not read; Motion blur in a group takes six to
+  nineteen seconds past 800%; a gamma curve from a `.cube` is still ten levels dark
+  in its two darkest tones; a brush thins with a mouse's speed whatever the tool,
+  and there is no setting for it; several groups ungrouped at once are one step
+  named for the first; Ctrl+A picks layers not shown while one is shown alone; and
+  the layers picked beside a shape made a mask stay picked with what it masks.
   **A hundred-and-fifty-ninth audit (December 2026).** Its check of
   round 158: a mask cut out by lines strokes each line of a path on its own, as it
   is squashed (`stroke_rings`), where an open smile was filled in, and one of more

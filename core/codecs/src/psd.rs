@@ -862,6 +862,10 @@ fn read_layers(
     // The channels' pixels follow every record, in the records' order.
     let mut pixels: Vec<Option<PsdPixels>> = Vec::with_capacity(count);
     let mut group_masks: Vec<Option<PsdMask>> = Vec::with_capacity(count);
+    // How much may be laid out past what the layers came with, for shapes
+    // seen through a density: each is the size of the page, and thirty small
+    // ones on a photograph's were three gigabytes.
+    let mut eased_left: u64 = 40_000_000;
     for rec in &records {
         let (w, hh) = (
             (rec.right as i64 - rec.left as i64).max(0) as usize,
@@ -963,11 +967,31 @@ fn read_layers(
                 )
             };
             let (nw, nh) = ((rr - l).max(0) as usize, (b - t).max(0) as usize);
+            // What the path fills has to be all there is of it: a frame with
+            // no fill came in as a slab.
+            let sharp = VectorMask {
+                density: 1.0,
+                ..v.clone()
+            };
             let one = one_colour(&planes)
+                .filter(|_| eased_left >= area(t, l, b, rr))
+                .filter(|_| {
+                    let page = (h.width as f64, h.height as f64);
+                    let path = sharp.coverage(page, rec.left, rec.top, w, hh);
+                    let alpha = planes.iter().find(|(id, _)| *id == -1).map(|(_, p)| p);
+                    let off = (0..path.len())
+                        .filter(|&i| {
+                            let a = alpha.map_or(1.0, |a| a.get(i).copied().unwrap_or(0.0));
+                            (a - path[i]).abs() > 0.5
+                        })
+                        .count();
+                    off * 50 <= path.len()
+                })
                 .filter(|_| area(t, l, b, rr) <= chitrakar_doc::MAX_CANVAS_PIXELS)
                 .filter(|c| chitrakar_render::can_have_each(&vec![nw * nh * 4; c.len() + 3]));
             match one {
                 Some(colour) => {
+                    eased_left -= area(t, l, b, rr);
                     planes.retain(|(id, _)| *id < -1);
                     for (id, v) in colour {
                         planes.push((id, vec![v; nw * nh]));
@@ -2844,11 +2868,11 @@ mod tests {
     #[test]
     fn a_shapes_path_softens_it() {
         let shape = |params: Vec<u8>, many: bool| {
-            let mut pixels = solid(40, 30, [200, 30, 30, 255]);
+            let mut pixels = solid(20, 10, [200, 30, 30, 255]);
             if many {
                 pixels[0] = 10;
             }
-            let mut l = layer("Shape 1", [0, 0, 30, 40], pixels);
+            let mut l = layer("Shape 1", [10, 10, 20, 30], pixels);
             l.blocks.push((*b"SoCo", vec![0; 8]));
             l.blocks.push((
                 *b"vmsk",
@@ -2880,10 +2904,28 @@ mod tests {
         let PsdItem::Pixels(p) = &soft.items[0] else {
             panic!()
         };
-        assert!(p.left <= -12 && p.mask.as_ref().unwrap().feather == 4.0);
+        assert!(p.left <= -2 && p.mask.as_ref().unwrap().feather == 4.0);
         assert!(p.rgba.chunks_exact(4).all(|c| c == [200, 30, 30, 255]));
         let many = shape(params, true);
         assert!(many.lost[0].contains("feather"), "{:?}", many.lost);
+        // A line round nothing, of one colour, is not that colour all over.
+        let mut l = layer("Frame", [10, 10, 20, 30], {
+            let mut px = solid(20, 10, [200, 30, 30, 255]);
+            for y in 1..9 {
+                for x in 1..19 {
+                    px[(y * 20 + x) * 4 + 3] = 0;
+                }
+            }
+            px
+        });
+        l.blocks.push((*b"SoCo", vec![0; 8]));
+        let path = vector_mask_of(40.0, 30.0, &[([10.0, 10.0, 30.0, 20.0], 1)]);
+        l.blocks.push((*b"vmsk", path));
+        l.mask = Some(([0, 0, 0, 0], 255, vec![]));
+        l.mask_params = vec![4, 128];
+        let f = read_psd(&write(40, 30, &[l], &solid(40, 30, [0, 0, 0, 255]))).unwrap();
+        assert_eq!(pixels(&f).1, 20, "it is as it was drawn");
+        assert_eq!(f.lost.len(), 1);
     }
 
     /// Photoshop writes a softened or thinned vector mask out as pixels

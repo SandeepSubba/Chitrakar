@@ -169,6 +169,24 @@ struct ClipNode {
     framed: bool,
 }
 
+impl ClipNode {
+    /// A photograph, retouching, an adjustment or a filter, or a group of
+    /// nothing else: copied to lie over what it was made over.
+    fn pictorial(&self) -> bool {
+        match self.node.kind {
+            NodeKind::Raster(_)
+            | NodeKind::Paint { .. }
+            | NodeKind::Clone { .. }
+            | NodeKind::Adjustment(_)
+            | NodeKind::Filter(_) => true,
+            NodeKind::Group => {
+                !self.children.is_empty() && self.children.iter().all(ClipNode::pictorial)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// A filter taken from one space into another, `carry` between them, doing
 /// on the page what it did: its lengths and direction are read through the
 /// groups it is in, and its centre in them. In a frame a centre is the
@@ -2625,6 +2643,7 @@ impl Session {
             return self.apply_labeled_if_changed(cmd, label).map(|_| ());
         }
         let clips = self.clips_before(&cmd);
+        let first = self.doc.peek_next_id().0;
         let inverse = self.apply_internal(cmd)?;
         let inverse = self.release_stranded_clips(clips, inverse);
         let serial = self.next_serial();
@@ -2635,6 +2654,20 @@ impl Session {
         });
         self.clear_redo_for(serial);
         self.hold_history_in_memory();
+        // A layer put in beside the one shown alone would go in unseen:
+        // the page is shown again, with it.
+        if let Some(alone) = self.solo() {
+            let beside = (first..self.doc.peek_next_id().0).map(NodeId).any(|made| {
+                let mut at = self.doc.node(made).is_ok().then_some(made);
+                while at.is_some_and(|id| id != alone) {
+                    at = at.and_then(|id| self.doc.parent_of(id));
+                }
+                self.doc.node(made).is_ok() && at.is_none()
+            });
+            if beside {
+                self.set_solo(None);
+            }
+        }
         Ok(())
     }
 
@@ -6450,7 +6483,7 @@ impl Session {
 
     /// Add an empty layer to paint on at the top of the document.
     pub fn add_paint_layer(&mut self, name: &str) -> Result<NodeId, EngineError> {
-        self.add_layer_to_paint(chitrakar_doc::Node::paint(name), None)
+        self.add_layer_to_paint(chitrakar_doc::Node::paint(name), None, None)
     }
 
     /// [`Session::add_paint_layer`], at the top of the frame the stroke
@@ -6464,7 +6497,20 @@ impl Session {
         x: f32,
         y: f32,
     ) -> Result<NodeId, EngineError> {
-        self.add_layer_to_paint(chitrakar_doc::Node::paint(name), Some((x, y)))
+        self.add_paint_layer_above(name, x, y, None)
+    }
+
+    /// The same, just above the layer picked rather than on top of
+    /// everything: painted or healed with a photograph picked, the stroke
+    /// went over the title set on it, and the letters were healed away.
+    pub fn add_paint_layer_above(
+        &mut self,
+        name: &str,
+        x: f32,
+        y: f32,
+        above: Option<NodeId>,
+    ) -> Result<NodeId, EngineError> {
+        self.add_layer_to_paint(chitrakar_doc::Node::paint(name), Some((x, y)), above)
     }
 
     /// [`Session::add_clone_layer`], into the frame the stroke begins in
@@ -6478,23 +6524,50 @@ impl Session {
         x: f32,
         y: f32,
     ) -> Result<NodeId, EngineError> {
+        self.add_clone_layer_above(name, x, y, None)
+    }
+
+    /// [`Session::add_paint_layer_above`], for a clone or a heal.
+    pub fn add_clone_layer_above(
+        &mut self,
+        name: &str,
+        x: f32,
+        y: f32,
+        above: Option<NodeId>,
+    ) -> Result<NodeId, EngineError> {
         let upright = self.frame_at(x, y).is_none_or(|frame| {
             chitrakar_render::own_space(&self.doc, frame)
                 .is_ok_and(|t| t.b.abs() < 1e-6 && t.c.abs() < 1e-6)
         });
         let node = chitrakar_doc::Node::clone_layer(name);
-        self.add_layer_to_paint(node, upright.then_some((x, y)))
+        self.add_layer_to_paint(node, upright.then_some((x, y)), above)
     }
 
     fn add_layer_to_paint(
         &mut self,
         node: chitrakar_doc::Node,
         at: Option<(f32, f32)>,
+        above: Option<NodeId>,
     ) -> Result<NodeId, EngineError> {
         let parent = at
             .and_then(|(x, y)| self.frame_at(x, y))
             .unwrap_or_else(|| self.doc.root());
-        let index = self.doc.children_of(parent)?.len();
+        let children = self.doc.children_of(parent)?;
+        // Over the picked layer, or the group here that holds it, and past
+        // what is clipped to it: between the two, the stroke's layer was
+        // what they were cut to.
+        let mut held = above;
+        while let Some(id) = held.filter(|id| !children.contains(id)) {
+            held = self.doc.node(id).ok().and_then(|_| self.doc.parent_of(id));
+        }
+        let mut index = children.len();
+        if let Some(at) = held.and_then(|id| children.iter().position(|c| *c == id)) {
+            index = at + 1;
+            while index < children.len() && self.doc.node(children[index]).is_ok_and(|n| n.clipped)
+            {
+                index += 1;
+            }
+        }
         self.apply(Command::AddNode {
             parent,
             index,
@@ -9685,7 +9758,7 @@ impl Session {
 
     /// Add an empty layer to clone onto at the top of the document.
     pub fn add_clone_layer(&mut self, name: &str) -> Result<NodeId, EngineError> {
-        self.add_layer_to_paint(chitrakar_doc::Node::clone_layer(name), None)
+        self.add_layer_to_paint(chitrakar_doc::Node::clone_layer(name), None, None)
     }
 
     /// Where the stroke being drawn reads from, as an offset in the
@@ -10312,6 +10385,28 @@ impl Session {
     /// an empty answer when there is nothing to paste. The layers come
     /// back in the order they were in, bottom first.
     pub fn paste(&mut self, parent: Option<NodeId>) -> Result<Vec<NodeId>, EngineError> {
+        self.paste_at(parent, None)
+    }
+
+    /// Whether what is on the clipboard is all photographs, retouching and
+    /// adjustments, which go just above the photograph picked — on top of
+    /// the page, a pasted photograph covered the title set on it — and
+    /// stay where they were copied from (`ClipNode::pictorial`).
+    pub fn clipboard_is_pictorial(&self) -> bool {
+        CLIPBOARD.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|clip| clip.roots.iter().all(ClipNode::pictorial))
+        })
+    }
+
+    /// [`Session::paste`], at a place among the parent's layers (on top of
+    /// them, when none is given).
+    pub fn paste_at(
+        &mut self,
+        parent: Option<NodeId>,
+        index: Option<usize>,
+    ) -> Result<Vec<NodeId>, EngineError> {
         let Some(clip) = CLIPBOARD.with(|c| c.borrow().clone()) else {
             return Ok(Vec::new());
         };
@@ -10346,7 +10441,8 @@ impl Session {
             self.doc.add_unread(id, *width, *height, png.clone());
         }
         let parent = parent.unwrap_or_else(|| self.doc.root());
-        let index = self.doc.children_of(parent)?.len();
+        let top = self.doc.children_of(parent)?.len();
+        let index = index.map_or(top, |at| at.min(top));
         let mut next = self.doc.peek_next_id().0;
         // Which id each copied layer is about to be given. Worked out
         // before anything is emitted, because a copy of another layer
@@ -10375,7 +10471,11 @@ impl Session {
         // Another document's layer of the same number and name is not the
         // original: retouching carried between two versions of a photograph
         // landed twelve pixels off.
+        // Nor a photograph, or work done over one, as Duplicate has it:
+        // twelve pixels off, a dodge fell beside the spot it was brushed
+        // for, and a copy blurred over its original drew everything twice.
         let over_original = !clip.region
+            && !clip.roots.iter().all(ClipNode::pictorial)
             && clip.roots.iter().any(|r| {
                 self.doc.node(r.id).is_ok_and(|n| {
                     // Or the very same layer, in the same file opened again.
@@ -11002,8 +11102,11 @@ impl Session {
         let mut cmds = Vec::new();
         for (id, dx, dy) in deltas {
             // A locked layer among those picked counts toward the box they
-            // line up with and stays where it is.
-            if (dx == 0.0 && dy == 0.0) || self.unlocked(id).is_err() {
+            // line up with and stays where it is. Nor does one move by a
+            // rounding: in a turned frame, layers already spaced evenly were
+            // moved a hundred-thousandth of a pixel at every press, a step
+            // each time, and what redo held went with it.
+            if (dx.abs() < 1e-3 && dy.abs() < 1e-3) || self.unlocked(id).is_err() {
                 continue;
             }
             // A displacement in document space is a vector, so only the
@@ -55343,6 +55446,66 @@ mod save_probe {
             before.get(dab_x as u32, dab_y as u32).a > 0.9
                 && after.get(dab_x as u32, dab_y as u32).a < 0.1,
             "the dab is where it was aimed"
+        );
+    }
+
+    /// A photograph, or work done over one, is pasted where it was, as
+    /// Duplicate leaves it, and at the place asked for; a shape is nudged.
+    #[test]
+    fn a_pasted_photograph_or_retouching_stays_in_register() {
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        let png = chitrakar_codecs::encode_png(20, 20, &[200; 1600]).unwrap();
+        let photo = s.place_image(&png, "photo").unwrap();
+        let heal = s.add_clone_layer("heal").unwrap();
+        let shape = s.add_artboard("frame", 5.0, 5.0, 10.0, 10.0, None).unwrap();
+        let root = s.document().root();
+        for (id, off) in [(photo, 0.0), (heal, 0.0), (shape, DUPLICATE_OFFSET)] {
+            s.copy_nodes(&[id]).unwrap();
+            let was = s.document().node(id).unwrap().transform;
+            assert_eq!(s.clipboard_is_pictorial(), off == 0.0);
+            let made = s.paste_at(None, Some(1)).unwrap()[0];
+            let now = s.document().node(made).unwrap().transform;
+            assert_eq!((now.e - was.e, now.f - was.f), (off, off));
+            assert_eq!(s.document().children_of(root).unwrap()[1], made);
+        }
+    }
+
+    /// Painted or healed with a photograph picked, the stroke's layer goes
+    /// just above it and what is clipped to it; and one made beside a layer
+    /// shown alone shows the page again.
+    #[test]
+    fn a_stroke_goes_over_the_layer_picked_and_is_seen() {
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        let photo = s.add_paint_layer("photo").unwrap();
+        let clip = s.add_paint_layer("clip").unwrap();
+        let title = s.add_paint_layer("title").unwrap();
+        s.apply(Command::SetClipped {
+            id: clip,
+            clipped: true,
+        })
+        .unwrap();
+        assert!(s.set_solo(Some(photo)));
+        let heal = s
+            .add_clone_layer_above("heal", 5.0, 5.0, Some(photo))
+            .unwrap();
+        let root = s.document().root();
+        assert_eq!(
+            s.document().children_of(root).unwrap(),
+            [photo, clip, heal, title]
+        );
+        assert_eq!(s.solo(), None);
+        // An edit to the layer shown alone leaves it so.
+        assert!(s.set_solo(Some(photo)));
+        s.set_opacity_of(&[photo], 0.5).unwrap();
+        assert_eq!(s.solo(), Some(photo));
+        // In a group, the stroke goes over the group.
+        let group = s.group_nodes(&[photo, clip], "g").unwrap();
+        let paint = s
+            .add_paint_layer_above("paint", 5.0, 5.0, Some(photo))
+            .unwrap();
+        assert_eq!(
+            s.document().children_of(root).unwrap(),
+            [group, paint, heal, title]
         );
     }
 

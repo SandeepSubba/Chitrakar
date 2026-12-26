@@ -297,12 +297,13 @@ pub fn draft_part(
     let Some(res) = doc.resource(id).filter(|r| !r.rgba8.is_empty()) else {
         return Ok(None);
     };
-    picture_png(kept, id, res).map(Some)
+    picture_png(doc, kept, id, res).map(Some)
 }
 
 /// A picture's PNG: kept from before if it was made from a picture like
 /// this one, else made now and kept.
 fn picture_png(
+    doc: &Document,
     kept: &mut WrittenPictures,
     id: &str,
     res: &chitrakar_doc::Resource,
@@ -311,12 +312,41 @@ fn picture_png(
     if let Some((_, png)) = kept.by_id.get(id).filter(|(p, _)| *p == print) {
         return Ok(png.clone());
     }
+    // Room for one that does not compress, and for it to be grown into.
+    if !room_for(doc, kept, res.rgba8.len() * 2) {
+        return Err(no_room());
+    }
     let png = std::sync::Arc::new(
         crate::encode_png(res.width, res.height, &res.rgba8)
             .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?,
     );
-    kept.by_id.insert(id.to_string(), (print, png.clone()));
+    // (Made again another time where there is little left beside it.)
+    if room_for(doc, kept, ROOM_TO_WORK) {
+        kept.by_id.insert(id.to_string(), (print, png.clone()));
+    }
     Ok(png)
+}
+
+/// What is left free for the page to be drawn in and edited, in bytes, when
+/// pictures are put back or their PNGs kept.
+const ROOM_TO_WORK: usize = 400_000_000;
+
+/// Whether there is room for `bytes` more beside the document. Asked of the
+/// memory itself only once the document is a large one: the asking takes
+/// what it asks for, and a browser's engine never gives that back, so every
+/// small document saved held four hundred megabytes for nothing.
+fn room_for(doc: &Document, kept: &WrittenPictures, bytes: usize) -> bool {
+    const PLENTY: usize = 1_000_000_000;
+    let held: usize = doc.resources().map(|(_, r)| r.rgba8.len()).sum::<usize>()
+        + doc.originals().map(|(_, o)| o.bytes.len()).sum::<usize>()
+        + kept.by_id.values().map(|(_, png)| png.len()).sum::<usize>();
+    held + bytes < PLENTY || chitrakar_render::can_have(bytes)
+}
+
+fn no_room() -> ContainerError {
+    ContainerError::Io(std::io::Error::other(
+        "there is not enough memory left to put the file together; close what else is open, or take some pictures out",
+    ))
 }
 
 /// Put back a part a skeleton left out — what a whole file would have
@@ -343,7 +373,7 @@ pub fn restore_part_within(
     pictures_most: u64,
 ) -> bool {
     if let Some(id) = name.strip_prefix(ORIGINALS) {
-        return doc.restore_original_bytes(id, bytes);
+        return room_for(doc, kept, bytes.len()) && doc.restore_original_bytes(id, bytes);
     }
     let Some(id) = name
         .strip_prefix("resources/")
@@ -363,7 +393,8 @@ pub fn restore_part_within(
     // draft of a document whose pictures passed the budget stopped the
     // engine at its first frame, every time Restore was pressed.
     let held: u64 = doc.resources().map(|(_, r)| r.rgba8.len() as u64).sum();
-    if held + w * h * 4 > pictures_most {
+    let pixels = (w * h * 4) as usize;
+    if held + w * h * 4 > pictures_most || !room_for(doc, kept, 2 * pixels + ROOM_TO_WORK) {
         doc.keep_unread(id, bytes);
         return true;
     }
@@ -373,7 +404,8 @@ pub fn restore_part_within(
     if !doc.restore_resource_bytes(id, img.rgba8) {
         return false;
     }
-    if let Some(res) = doc.resource(id) {
+    let roomy = room_for(doc, kept, ROOM_TO_WORK);
+    if let Some(res) = doc.resource(id).filter(|_| roomy) {
         kept.by_id.insert(
             id.to_string(),
             (res.fingerprint(), std::sync::Arc::new(bytes)),
@@ -420,7 +452,7 @@ fn write_chitra(
         if res.rgba8.is_empty() {
             continue; // metadata-only entry (bytes were never restored)
         }
-        let png = picture_png(kept, id, res)?;
+        let png = picture_png(doc, kept, id, res)?;
         written.insert(id.to_string(), (res.fingerprint(), png.clone()));
         pictures.push((id, png));
     }
@@ -464,7 +496,9 @@ fn write_chitra(
             "an original is named \"{id}\", which is not a name this editor gives one"
         ))));
     }
-    let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(size)));
+    let mut room = Vec::new();
+    room.try_reserve_exact(size).map_err(|_| no_room())?;
+    let mut zip = ZipWriter::new(Cursor::new(room));
     // A draft's manifest stored rather than deflated, as its fonts are: a
     // document of much brushwork held the page a second after every edit
     // while eighteen megabytes were deflated, every time.

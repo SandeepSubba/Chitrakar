@@ -442,6 +442,12 @@ fn hermite(y1: Option<f32>, y2: f32, y3: f32, y4: Option<f32>, t: f32) -> f32 {
 }
 
 /// A model's terms at `focal`, from its calibrations (sorted by focal).
+///
+/// Each times its focal length, and divided by the one asked for after, as
+/// lensfun has it (`__parameter_scales`): a term falls off about as one over
+/// the focal length, and interpolated as they are, a zoom between two far
+/// apart was fifteen pixels out at the corner. All but a fringe's first two,
+/// which are sizes.
 fn interpolate(list: &[Calibrated], focal: f32) -> Option<Calibrated> {
     if let Some(exact) = list.iter().find(|c| c.focal == focal) {
         return Some(*exact);
@@ -457,14 +463,11 @@ fn interpolate(list: &[Calibrated], focal: f32) -> Option<Calibrated> {
     let before = above.checked_sub(2).map(|i| list[i]);
     let after = list.get(above + 1).copied();
     let t = (focal - lo.focal) / (hi.focal - lo.focal);
+    let sizes = matches!(lo.model, Model::Linear | Model::TcaPoly3);
     let terms = std::array::from_fn(|i| {
-        hermite(
-            before.map(|c| c.terms[i]),
-            lo.terms[i],
-            hi.terms[i],
-            after.map(|c| c.terms[i]),
-            t,
-        )
+        let weight = |f: f32| if sizes && i < 2 { 1.0 } else { f };
+        let term = |c: Calibrated| c.terms[i] * weight(c.focal);
+        hermite(before.map(term), term(lo), term(hi), after.map(term), t) / weight(focal)
     });
     Some(Calibrated {
         focal,
@@ -730,6 +733,21 @@ mod tests {
         // lensfun's slope at an end with no neighbour is the step itself.
         let v = interpolate(&list, 15.0).unwrap().terms[0];
         assert!(v > 0.0 && v < 1.0);
+        // A term that falls off as one over the focal length does so between
+        // two far apart; a fringe's sizes go straight across.
+        let two = |model: Model| {
+            [(18.0, -0.05), (55.0, -0.9 / 55.0)]
+                .map(|(focal, b)| Calibrated {
+                    focal,
+                    model,
+                    terms: [b; 6],
+                })
+                .to_vec()
+        };
+        let at = |model: Model| interpolate(&two(model), 30.0).unwrap().terms;
+        assert!((at(Model::Poly3)[0] + 0.03).abs() < 1e-5);
+        assert!((at(Model::TcaPoly3)[2] + 0.03).abs() < 1e-5);
+        assert!((at(Model::TcaPoly3)[1] + 0.0391).abs() < 1e-3);
     }
 
     #[test]

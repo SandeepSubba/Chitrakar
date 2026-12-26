@@ -9,6 +9,7 @@
  */
 
 import { ask } from "./ask";
+import { joined } from "./chitraFile";
 import { isTauri, onMobile } from "./nativeMenu";
 
 /** One line of a panel's "files of type" list. */
@@ -113,13 +114,13 @@ export const readPath = async (path: string) =>
 
 /** Write a file by path, whole or not at all. The bytes cross as bytes
  * and the path beside them in a header, which has to be ASCII. */
-export const writePath = (path: string, bytes: Uint8Array) =>
-  call<void>("write_path", bytes, { headers: { path: encodeURIComponent(path) } });
+export const writePath = (path: string, bytes: Uint8Array | Uint8Array[]) =>
+  call<void>("write_path", Array.isArray(bytes) ? joined(bytes) : bytes, { headers: { path: encodeURIComponent(path) } });
 
 /** One file to write: its name, its type, and how to make it — made
  * only once it is known where it is going, so a cancelled panel costs
  * no encode. */
-export type Outgoing = { name: string; type: string; make: () => Uint8Array };
+export type Outgoing = { name: string; type: string; make: () => Uint8Array | Uint8Array[] };
 
 /** A name every system will give a file: the characters a path or
  * Windows will not take (a slash would make a folder of a region called
@@ -243,8 +244,9 @@ export function replacing(there: string[]): string {
     : `${there.length} of these files are already in ${folderName(there[0])} (${listed}). Replace them?`;
 }
 
-function download(bytes: Uint8Array, name: string, type: string) {
-  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
+function download(bytes: Uint8Array | Uint8Array[], name: string, type: string) {
+  const pieces = Array.isArray(bytes) ? bytes : [bytes];
+  const url = URL.createObjectURL(new Blob(pieces as BlobPart[], { type }));
   const a = document.createElement("a");
   a.href = url;
   a.download = name;

@@ -25,9 +25,10 @@ pub struct Cube {
 /// table only costs memory, and a file that says more is resampled.
 pub const MOST: u32 = 65;
 
-/// The grid a 1D table is spread over: enough that a smooth curve read
-/// back through trilinear steps is within a hair of the curve itself.
-const FROM_ONE_D: u32 = 33;
+/// The grid a 1D table is spread over: the finest kept, since a curve
+/// steep in the darkest tones (a display's gamma) is read between points
+/// there, and between thirty-three of them came out fifteen levels dark.
+const FROM_ONE_D: u32 = MOST;
 
 /// Read a `.cube` file. Anything it cannot make sense of is refused with
 /// a sentence saying what, rather than read as something else.
@@ -37,6 +38,9 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
     let mut one: Option<u32> = None;
     let mut lo = [0.0f32; 3];
     let mut hi = [1.0f32; 3];
+    // A table that says its own input range, apart from the other's: a
+    // file may hold a curve and the grid it leads into.
+    let (mut range_one, mut range_three) = (None, None);
     let mut rows: Vec<[f32; 3]> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -101,8 +105,12 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
             "DOMAIN_MAX" => hi = triple(words)?,
             "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => match numbers(words)?.as_slice() {
                 [a, b] => {
-                    lo = [*a; 3];
-                    hi = [*b; 3];
+                    let range = Some(([*a; 3], [*b; 3]));
+                    if first == "LUT_1D_INPUT_RANGE" {
+                        range_one = range;
+                    } else {
+                        range_three = range;
+                    }
                 }
                 _ => return Err(format!("line {}: an input range is two numbers", n + 1)),
             },
@@ -116,11 +124,41 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
             _ => {}
         }
     }
-    if (0..3).any(|c| hi[c] <= lo[c]) {
-        return Err("the input range ends before it starts".into());
+    let both = three.is_some() && one.is_some();
+    // Beside a curve, the grid reads what the curve gives, nought to one
+    // unless it says otherwise; the file's own range is the first table's.
+    let (lo3, hi3) = range_three.unwrap_or(if both { ([0.0; 3], [1.0; 3]) } else { (lo, hi) });
+    let (lo1, hi1) = range_one.unwrap_or((lo, hi));
+    for (lo, hi, there) in [(lo3, hi3, three.is_some()), (lo1, hi1, one.is_some())] {
+        if there && (0..3).any(|c| hi[c] <= lo[c]) {
+            return Err("the input range ends before it starts".into());
+        }
     }
+    let curve_of = |rows: &[[f32; 3]], p: [f32; 3]| {
+        [0, 1, 2].map(|c| {
+            let x = ((p[c] - lo1[c]) / (hi1[c] - lo1[c])).clamp(0.0, 1.0) * (rows.len() - 1) as f32;
+            let i = (x.floor() as usize).min(rows.len() - 2);
+            rows[i][c] + (rows[i + 1][c] - rows[i][c]) * (x - i as f32)
+        })
+    };
     let (size, table) = match (three, one) {
-        (Some(_), Some(_)) => return Err("a file is a 3D table or a 1D one, not both".into()),
+        // A curve and then a grid, as Resolve writes one with a shaper.
+        (Some(s), Some(shaper)) => {
+            let want = (s as usize).pow(3) + shaper as usize;
+            if rows.len() != want {
+                return Err(format!(
+                    "a {shaper}-point curve and a {s}-point grid are {want} rows, and this has {}",
+                    rows.len()
+                ));
+            }
+            let (curve, grid) = rows.split_at(shaper as usize);
+            (
+                MOST,
+                resample(MOST, |p| {
+                    chitrakar_doc::lut::trilinear(s, grid, along(curve_of(curve, p), lo3, hi3))
+                }),
+            )
+        }
         (None, None) => return Err("no LUT_3D_SIZE or LUT_1D_SIZE: not a .cube table".into()),
         (Some(s), None) => {
             let want = (s as usize).pow(3);
@@ -130,7 +168,7 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
                     rows.len()
                 ));
             }
-            let plain = lo == [0.0; 3] && hi == [1.0; 3];
+            let plain = lo3 == [0.0; 3] && hi3 == [1.0; 3];
             // Entries past black or white are held to them once read
             // between, and the document keeps a table's entries held: two
             // points at -0.5 and 1.5, held first, were a table that did
@@ -144,7 +182,7 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
                 (
                     to,
                     resample(to, |p| {
-                        chitrakar_doc::lut::trilinear(s, &rows, along(p, lo, hi))
+                        chitrakar_doc::lut::trilinear(s, &rows, along(p, lo3, hi3))
                     }),
                 )
             }
@@ -156,18 +194,7 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
                     rows.len()
                 ));
             }
-            let curve = |c: usize, v: f32| {
-                let x = ((v - lo[c]) / (hi[c] - lo[c])).clamp(0.0, 1.0) * (s - 1) as f32;
-                let i = (x.floor() as usize).min(s as usize - 2);
-                let f = x - i as f32;
-                rows[i][c] + (rows[i + 1][c] - rows[i][c]) * f
-            };
-            (
-                FROM_ONE_D,
-                resample(FROM_ONE_D, |p| {
-                    [curve(0, p[0]), curve(1, p[1]), curve(2, p[2])]
-                }),
-            )
+            (FROM_ONE_D, resample(FROM_ONE_D, |p| curve_of(&rows, p)))
         }
     };
     Ok(Cube { title, size, table })
@@ -198,6 +225,27 @@ fn along(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
     use chitrakar_doc::lut::trilinear;
+
+    /// A curve and the grid it leads into, in one file: each table is read
+    /// over its own range, the curve first.
+    #[test]
+    fn a_curve_and_a_grid_in_one_file_are_read_one_after_the_other() {
+        let mut text = String::from(
+            "LUT_1D_SIZE 3\nLUT_1D_INPUT_RANGE 0 1\nLUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 2\n\
+             0 0 0\n0.5 0.5 0.5\n2 2 2\n",
+        );
+        for i in 0..8 {
+            let v = |bit: usize| 1 - (i >> bit & 1);
+            text += &format!("{} {} {}\n", v(0), v(1), v(2));
+        }
+        let cube = parse_cube(&text).unwrap();
+        let at = |v: f32| trilinear(cube.size, &cube.table, [v; 3])[0];
+        // The curve takes a half to a half and one to two; the grid turns
+        // nought to two over, into one to nought.
+        for (v, want) in [(0.0, 1.0), (0.5, 0.75), (0.75, 0.375), (1.0, 0.0)] {
+            assert!((at(v) - want).abs() < 1e-4, "{v}: {}", at(v));
+        }
+    }
 
     /// A table whose entries pass black and white is held to them where it
     /// crosses them, not at its points: two points at -0.5 and 1.5 double
@@ -307,7 +355,7 @@ mod tests {
             ("", "no LUT_3D_SIZE"),
             ("LUT_3D_SIZE 2\n0 0 0\n", "is 8 rows"),
             ("LUT_3D_SIZE 1\n0 0 0\n", "two or more"),
-            ("LUT_3D_SIZE 2\nLUT_1D_SIZE 2\n", "not both"),
+            ("LUT_3D_SIZE 2\nLUT_1D_SIZE 2\n", "are 10 rows"),
             ("LUT_1D_SIZE 2\n0 0 0\n1 x 1\n", "is not a number"),
             ("LUT_1D_SIZE 2\n0 0\n1 1 1\n", "three numbers"),
             (
