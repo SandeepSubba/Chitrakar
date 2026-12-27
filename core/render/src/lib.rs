@@ -6479,7 +6479,7 @@ fn draw_effect(
                 write,
                 blend,
                 None,
-                Gain::of(*spread, tint, layer_opacity),
+                Gain::of(*spread, *blur, tint, layer_opacity),
                 held,
             );
         }
@@ -6524,7 +6524,7 @@ fn draw_effect(
                 write,
                 blend,
                 Some(layer),
-                Gain::of(*spread, tint, 1.0),
+                Gain::of(*spread, *blur, tint, 1.0),
                 held,
             );
         }
@@ -6814,12 +6814,16 @@ const OUTLINE_STEP: f32 = 0.08;
 /// of them is as covered in the one as in the other, but the rim of a shape
 /// two fifths solid is a crest with the shape itself on one side, and taken
 /// for a line's middle, the outline ran as far in from the rim as out.
+/// By a seventh or so of what the line covers: the rim of a shape that fades has the
+/// shape on one side too, a little less of it two pixels in, and the outline
+/// ran on up the faint side of a label at one zoom and not at the next.
 fn ridge(a: f32, across_x: [f32; 4], across_y: [f32; 4], step: f32) -> bool {
+    let fall = step.max(0.15 * a);
     let crest = |[p, q, pp, qq]: [f32; 4]| {
         a >= p.max(q) - step
             && (a > p + step || a > q + step)
-            && (a > p + step || a > pp + step)
-            && (a > q + step || a > qq + step)
+            && a > p.min(pp) + fall
+            && a > q.min(qq) + fall
     };
     let falls = |[p, q, ..]: [f32; 4]| a - p.min(q);
     let rises = |[p, q, ..]: [f32; 4]| p.max(q) - a;
@@ -6852,7 +6856,33 @@ pub fn outline_edge(layer_opacity: f32, fullest: f32) -> f32 {
 /// painted with a soft brush: a soft shape never half covered has crests all
 /// over it, which a thousandth of its cover makes and unmakes.
 pub fn hairline_share(doc: &Document, id: NodeId) -> f32 {
-    share_within(doc, id, ancestor_space(doc, id), 0).unwrap_or(HAIRLINE_SHARP)
+    share_within(doc, id, ancestor_space(doc, id), 0).unwrap_or_else(|| {
+        // (With no line in it, but a fill that fades, its rim is no line
+        // either.)
+        if doc.node(id).is_ok_and(fill_fades) {
+            HAIRLINE_MASKED
+        } else {
+            HAIRLINE_SHARP
+        }
+    })
+}
+
+/// Whether a shape is filled from more to less by enough to have its rim pass
+/// for a line where it is faint.
+fn fill_fades(node: &chitrakar_doc::Node) -> bool {
+    let NodeKind::Vector {
+        gradient: Some(g), ..
+    } = &node.kind
+    else {
+        return false;
+    };
+    let (least, most) = g.stops().iter().fold((1.0f32, 0.0f32), |(l, m), s| {
+        let a = s.color.alpha();
+        (l.min(a), m.max(a))
+    });
+    // (Only where it goes past the cover an outline begins at: a rule
+    // a pixel wide that fades to seven tenths lost half of its own.)
+    least < 0.6 * most
 }
 
 /// [`hairline_share`] of a layer that is as sharp as it is drawn, seen
@@ -6923,20 +6953,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
     // Filled from more to less, it is as one seen through a mask that fades:
     // the tips of its faint part are smoothed into crests, and a star wore a
     // ball of its outline on each.
-    let fades = match &node.kind {
-        NodeKind::Vector {
-            gradient: Some(g), ..
-        } => {
-            let (least, most) = g.stops().iter().fold((1.0f32, 0.0f32), |(l, m), s| {
-                let a = s.color.alpha();
-                (l.min(a), m.max(a))
-            });
-            // (Only where it goes past the cover an outline begins at: a rule
-            // a pixel wide that fades to seven tenths lost half of its own.)
-            least < 0.6 * most
-        }
-        _ => false,
-    };
+    let fades = fill_fades(node);
     let own = if masked || fades {
         HAIRLINE_MASKED
     } else {
@@ -7783,8 +7800,8 @@ impl Gain {
     /// `full` is as covered as the silhouette is where it is whole — the
     /// layer's own opacity: gained past it, the shadow of a layer faded to
     /// a third was as dark as before.
-    fn of(spread: f32, tint: LinearRgba, full: f32) -> Option<Gain> {
-        let gain = chitrakar_doc::spread_gain(spread);
+    fn of(spread: f32, blur: f32, tint: LinearRgba, full: f32) -> Option<Gain> {
+        let gain = chitrakar_doc::spread_gain(spread, blur);
         (gain > 1.0 && tint.a > 0.0).then_some(Gain {
             gain,
             most: tint.a * full.clamp(0.0, 1.0),
@@ -12771,21 +12788,139 @@ fn paint_shape(
         fill_path_scanlines(dst, doc, &rings, t, inv, paint, mode, bbox, mask);
         return;
     }
+    let mut lay = |px: u32, py: u32| {
+        let a = pixel_coverage(shape, stroke, t, inv, px, py);
+        if a <= 0.0 {
+            return;
+        }
+        let c = a * coverage_at(doc, mask, px, py);
+        if c <= 0.0 {
+            return;
+        }
+        let (lx, ly) = inv.at(px as f32 + 0.5, py as f32 + 0.5);
+        let i = (py * dst.width + px) as usize;
+        dst.pixels[i] = blend_or_over(scale_alpha(paint.at(lx, ly), c), dst.pixels[i], mode);
+    };
+    // A line's own pixels and not all of its box: a curve from corner to
+    // corner was asked about at every pixel of the page, and a map of two
+    // hundred of them took ten seconds a frame.
+    if let Some(rows) = stroke
+        .filter(|s| !s.pieces.is_empty())
+        .and_then(|s| reached_by(s.pieces, t, bbox))
+    {
+        for (py, spans) in (bbox.y0..bbox.y1).zip(rows) {
+            for (from, to) in spans {
+                for px in from..to {
+                    lay(px, py);
+                }
+            }
+        }
+        return;
+    }
     for py in bbox.y0..bbox.y1 {
         for px in bbox.x0..bbox.x1 {
-            let a = pixel_coverage(shape, stroke, t, inv, px, py);
-            if a <= 0.0 {
-                continue;
-            }
-            let c = a * coverage_at(doc, mask, px, py);
-            if c <= 0.0 {
-                continue;
-            }
-            let (lx, ly) = inv.at(px as f32 + 0.5, py as f32 + 0.5);
-            let i = (py * dst.width + px) as usize;
-            dst.pixels[i] = blend_or_over(scale_alpha(paint.at(lx, ly), c), dst.pixels[i], mode);
+            lay(px, py);
         }
     }
+}
+
+/// The pixels of `bbox` a stroke's pieces can reach under `t`, a row at a
+/// time as spans apart from one another: every pixel any of it covers a
+/// part of is in one, and most it does not are in none. `None` where there
+/// are too many to be worth it.
+fn reached_by(
+    pieces: &[StrokePiece],
+    t: Transform,
+    bbox: ClipRect,
+) -> Option<Vec<Vec<(u32, u32)>>> {
+    const MOST: usize = 4_000_000;
+    let scale = max_scale(t);
+    let rows = (bbox.y1 - bbox.y0) as usize;
+    // Each piece as a line on the page and how far round it it reaches, a
+    // pixel over; a corner as the box round it.
+    let on_page = |p: [f32; 2]| to_device(t, p[0], p[1]);
+    type Line = ((f32, f32), (f32, f32), f32);
+    let lines: Vec<Line> = pieces
+        .iter()
+        .map(|p| match *p {
+            StrokePiece::Band { a, b, ha, hb } => {
+                (on_page(a), on_page(b), ha.max(hb).max(0.0) * scale + 1.5)
+            }
+            StrokePiece::Disc { at, r } => {
+                let at = on_page(at);
+                (at, at, r.max(0.0) * scale + 1.5)
+            }
+            StrokePiece::Corner(pts, n) => {
+                let pts = &pts[..n.min(4)];
+                let c = on_page(pts.first().copied().unwrap_or([0.0; 2]));
+                let far = pts
+                    .iter()
+                    .map(|p| {
+                        let q = on_page(*p);
+                        (q.0 - c.0).hypot(q.1 - c.1)
+                    })
+                    .fold(0.0f32, f32::max);
+                (c, c, far + 1.5)
+            }
+        })
+        .collect();
+    let row_of = |y: f32| (y - bbox.y0 as f32).floor().clamp(0.0, rows as f32) as usize;
+    let span =
+        |&((_, ay), (_, by), r): &Line| (row_of(ay.min(by) - r), row_of(ay.max(by) + r + 1.0));
+    let mut asked = 0usize;
+    for line in &lines {
+        let ((ax, ay), (bx, by), r) = *line;
+        if ![ax, ay, bx, by, r].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (from, to) = span(line);
+        asked += to.saturating_sub(from);
+        if asked > MOST {
+            return None;
+        }
+    }
+    let mut out: Vec<Vec<(u32, u32)>> = vec![Vec::new(); rows];
+    for line in &lines {
+        let ((ax, ay), (bx, by), r) = *line;
+        let (from, to) = span(line);
+        for (k, spans) in out.iter_mut().enumerate().take(to).skip(from) {
+            // The part of the line near enough this row to reach it.
+            let y = bbox.y0 as f32 + k as f32;
+            let (lo, hi) = (y - r, y + 1.0 + r);
+            let (mut u, mut v) = (0.0f32, 1.0f32);
+            let dy = by - ay;
+            if dy.abs() > 1e-6 {
+                let (p, q) = ((lo - ay) / dy, (hi - ay) / dy);
+                (u, v) = (u.max(p.min(q)), v.min(p.max(q)));
+                if u > v {
+                    continue;
+                }
+            } else if ay < lo || ay > hi {
+                continue;
+            }
+            let (p, q) = (ax + (bx - ax) * u, ax + (bx - ax) * v);
+            let x0 = (p.min(q) - r).floor().clamp(bbox.x0 as f32, bbox.x1 as f32) as u32;
+            let x1 = (p.max(q) + r).ceil().clamp(bbox.x0 as f32, bbox.x1 as f32) as u32;
+            if x1 > x0 {
+                spans.push((x0, x1));
+            }
+        }
+    }
+    for spans in &mut out {
+        spans.sort_unstable();
+        let mut kept = 0usize;
+        for i in 0..spans.len() {
+            let next = spans[i];
+            if kept > 0 && next.0 <= spans[kept - 1].1 {
+                spans[kept - 1].1 = spans[kept - 1].1.max(next.1);
+            } else {
+                spans[kept] = next;
+                kept += 1;
+            }
+        }
+        spans.truncate(kept);
+    }
+    Some(out)
 }
 
 /// How a page is being read a pixel here and a pixel there: what it is
@@ -13607,11 +13742,35 @@ impl<'a> MaskRef<'a> {
     ) -> Option<MaskPlane> {
         let m = mask?;
         let Some(sigma) = feather_of(m, parent) else {
+            // Softened by less than shows, it is hard here, and read off a
+            // plane all the same as every softened one is: with none it was
+            // no mask at all, on the canvas zoomed far out and in the list.
+            if m.feather > 0.0 {
+                let hard = Mask {
+                    feather: 0.0,
+                    ..m.clone()
+                };
+                let plane = Self::plane_over(doc, Some(&hard), parent, clip, surface);
+                let read = MaskRef {
+                    plane: plane.as_ref(),
+                    ..MaskRef::new(Some(&hard), parent)
+                };
+                let mut cover = Vec::new();
+                for y in clip.y0..clip.y1 {
+                    for x in clip.x0..clip.x1 {
+                        cover.push(match doc {
+                            Some(doc) => coverage_at(doc, read, x, y),
+                            None => bare_coverage(read, x, y),
+                        });
+                    }
+                }
+                return Some(MaskPlane { clip, cover });
+            }
             if let MaskKind::Painted { strokes } = &m.kind {
                 return Some(paint_plane(doc, strokes, parent, clip, surface));
             }
             // A hard path of many edges is read row by row, ahead.
-            let (MaskKind::Vector { shape, .. }, true) = (&m.kind, m.feather <= 0.0) else {
+            let MaskKind::Vector { shape, .. } = &m.kind else {
                 return None;
             };
             let at = MaskRef::new(Some(m), parent);
@@ -19763,6 +19922,73 @@ mod tests {
         let more = (w as u64 + 2 * m as u64 + 2) * (h as u64 + 2 * m as u64 + 2);
         assert!(more > ROOM_PIXELS, "and as wide as the budget lets it be");
         assert_eq!(room_within(4000, 3000, ROOM_PIXELS), 0);
+    }
+
+    /// Every pixel a stroke covers any of is among those its pieces are said
+    /// to reach, however it is laid, turned or squashed.
+    #[test]
+    fn a_strokes_pixels_are_all_among_those_it_reaches() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f32 / (1u64 << 53) as f32
+        };
+        let bbox = ClipRect {
+            x0: 5,
+            y0: 3,
+            x1: 90,
+            y1: 80,
+        };
+        let (mut reached, mut all) = (0usize, 0usize);
+        for case in 0..60 {
+            let mut at = |k: f32| [next() * k, next() * k];
+            let pieces: Vec<StrokePiece> = (0..12)
+                .map(|i| {
+                    let (a, b) = (at(110.0), at(110.0));
+                    let [ha, hb] = at(4.0);
+                    match i % 4 {
+                        0 | 1 => StrokePiece::Band { a, b, ha, hb },
+                        2 => StrokePiece::Disc { at: a, r: ha },
+                        _ => StrokePiece::Corner(
+                            [a, [a[0] + ha * 3.0, a[1]], [a[0], a[1] + hb * 3.0], a],
+                            3,
+                        ),
+                    }
+                })
+                .collect();
+            let turn = case as f32 * 0.37;
+            let (sx, sy) = (0.3 + case as f32 % 5.0 * 0.4, 1.6 - case as f32 % 7.0 * 0.2);
+            let t = Transform {
+                a: turn.cos() * sx,
+                b: turn.sin() * sx,
+                c: -turn.sin() * sy,
+                d: turn.cos() * sy,
+                e: 40.0,
+                f: 30.0,
+            };
+            let inv = Inverse::of(t).unwrap();
+            let rows = reached_by(&pieces, t, bbox).unwrap();
+            for (y, spans) in (bbox.y0..bbox.y1).zip(&rows) {
+                assert!(spans.windows(2).all(|w| w[0].1 < w[1].0), "{spans:?}");
+                for x in bbox.x0..bbox.x1 {
+                    let within = spans.iter().any(|s| (s.0..s.1).contains(&x));
+                    all += 1;
+                    reached += usize::from(within);
+                    let hit = (0..49).any(|k| {
+                        let (i, j) = (k % 7, k / 7);
+                        let (lx, ly) = inv.at(x as f32 + i as f32 / 6.0, y as f32 + j as f32 / 6.0);
+                        pieces.iter().any(|p| p.covers(lx, ly))
+                    });
+                    assert!(
+                        within || !hit,
+                        "case {case}: {x},{y} is covered and not reached"
+                    );
+                }
+            }
+        }
+        assert!(reached * 10 < all * 9, "{reached} of {all}");
     }
 
     /// How much of a pixel is inside a shape, by a fine box of samples.
@@ -28482,7 +28708,7 @@ mod tests {
             for colour in [false, true] {
                 for (keep, gain, held) in [
                     (false, None, None),
-                    (true, Gain::of(0.5, tint, 1.0), None),
+                    (true, Gain::of(0.5, 8.0, tint, 1.0), None),
                     (false, None, Some(&held)),
                 ] {
                     let field = if colour {
@@ -28626,7 +28852,7 @@ mod tests {
                 write,
                 BlendMode::Normal,
                 keep.then_some(&layer),
-                Gain::of(spread, tint, 1.0),
+                Gain::of(spread, sigma, tint, 1.0),
                 None,
             );
             stamp(
@@ -28638,7 +28864,7 @@ mod tests {
                 write,
                 BlendMode::Normal,
                 keep.then_some(&layer),
-                Gain::of(spread, tint, 1.0),
+                Gain::of(spread, sigma, tint, 1.0),
                 None,
             );
             let exact = sigma == 0.0 && offset == (0.0, 0.0);
@@ -36308,6 +36534,164 @@ mod tests {
         let (one, four) = (reach(1), reach(4));
         assert!((one - four).abs() < 3.0, "{one} at 1, {four} at 4");
         assert!(one < 105.0, "and none where it is fainter: {one}");
+    }
+
+    /// Filled from solid to clear, or seen so through a mask in a group with a
+    /// word, a small label is outlined to the same place at every zoom: its
+    /// faint side was taken for a line at one, and not at the next.
+    #[test]
+    fn an_outline_stops_at_the_same_place_on_a_small_fading_label() {
+        for grouped in [false, true] {
+            let mut doc = Document::new(320, 200, ColorMode::Rgb);
+            let mut at = doc.root();
+            let outline = vec![chitrakar_doc::Effect::Outline {
+                width: 5.0,
+                color: BLACK,
+                opacity: 1.0,
+            }];
+            if grouped {
+                let mut group = Node::group("badge");
+                group.effects = outline.clone();
+                let id = doc.peek_next_id();
+                doc.apply(Command::AddNode {
+                    parent: at,
+                    index: 0,
+                    node: Box::new(group),
+                })
+                .unwrap();
+                at = id;
+                let mut word = Node::text("word", chitrakar_doc::TextSpec::new("Sale", 40.0, RED));
+                word.transform = Transform::translation(190.0, 60.0);
+                doc.apply(Command::AddNode {
+                    parent: at,
+                    index: 0,
+                    node: Box::new(word),
+                })
+                .unwrap();
+            }
+            let blue = |a: f32| AuthoredColor::Srgb {
+                r: 0.1,
+                g: 0.4,
+                b: 0.9,
+                a,
+            };
+            let mut label = filled_rect("label", 90.0, 90.0, blue(1.0));
+            label.transform = Transform::translation(40.0, 60.0);
+            if grouped {
+                label.mask = Some(Mask {
+                    kind: MaskKind::Gradient {
+                        radial: false,
+                        from: [-20.0, 110.0],
+                        to: [70.0, 30.0],
+                    },
+                    invert: false,
+                    feather: 0.0,
+                });
+            } else {
+                label.effects = outline;
+                if let NodeKind::Vector { gradient, .. } = &mut label.kind {
+                    *gradient = Some(chitrakar_doc::Gradient::Linear {
+                        from: [-0.2, 1.2],
+                        to: [0.8, 0.3],
+                        stops: [(0.0, 1.0), (1.0, 0.0)]
+                            .map(|(offset, a)| chitrakar_doc::GradientStop {
+                                offset,
+                                color: blue(a),
+                            })
+                            .to_vec(),
+                        spread: Default::default(),
+                    });
+                }
+            }
+            doc.apply(Command::AddNode {
+                parent: at,
+                index: 0,
+                node: label,
+            })
+            .unwrap();
+            // How much of the page the outline round the label covers.
+            let ink = |k: f32| {
+                let mut s = Surface::new((160.0 * k) as u32, (200.0 * k) as u32);
+                let clip = s.full_clip();
+                let view = Transform {
+                    a: k,
+                    d: k,
+                    ..Transform::default()
+                };
+                render_region_at(&doc, &mut s, clip, view).unwrap();
+                let n = s
+                    .pixels
+                    .iter()
+                    .filter(|p| p.a > 0.6 && p.b < 0.2 * p.a)
+                    .count();
+                n as f32 / (k * k)
+            };
+            let large = ink(4.0);
+            for k in [1.0, 1.5, 2.0] {
+                let here = ink(k);
+                assert!(
+                    (here - large).abs() < 0.12 * large,
+                    "{grouped}: {here} at {k}, {large} at 4"
+                );
+            }
+        }
+    }
+
+    /// Softened by less than shows, a mask is the hard one it looks like, all
+    /// kinds of it, either way round: it was no mask at all.
+    #[test]
+    fn a_mask_softened_by_nothing_that_shows_still_masks() {
+        for invert in [false, true] {
+            let kinds = [
+                MaskKind::Vector {
+                    shape: VectorShape::Ellipse { rx: 20.0, ry: 15.0 },
+                    transform: Transform::translation(10.0, 10.0),
+                },
+                MaskKind::Gradient {
+                    radial: false,
+                    from: [10.0, 0.0],
+                    to: [50.0, 0.0],
+                },
+                MaskKind::Painted {
+                    strokes: vec![chitrakar_doc::PaintStroke {
+                        points: vec![[10.0, 20.0], [50.0, 30.0]],
+                        radii: vec![8.0],
+                        color: BLACK,
+                        softness: 0.0,
+                        erase: true,
+                        source: [0.0, 0.0],
+                        heal: false,
+                        clip: None,
+                    }],
+                },
+            ];
+            for kind in kinds {
+                let drawn = |feather: f32| {
+                    let mut doc = Document::new(60, 50, ColorMode::Rgb);
+                    let mut node = filled_rect("r", 60.0, 50.0, BLACK);
+                    node.mask = Some(Mask {
+                        kind: kind.clone(),
+                        invert,
+                        feather,
+                    });
+                    let root = doc.root();
+                    doc.apply(Command::AddNode {
+                        parent: root,
+                        index: 0,
+                        node,
+                    })
+                    .unwrap();
+                    render(&doc).unwrap().to_srgb8()
+                };
+                let (hard, soft) = (drawn(0.0), drawn(0.005));
+                assert!(
+                    hard.chunks(4).any(|p| p[3] < 100),
+                    "{kind:?} {invert} {:?}",
+                    hard.chunks(4).map(|p| p[3]).min()
+                );
+                assert_eq!(hard, soft, "{kind:?} {invert}");
+            }
+        }
     }
 
     /// Outlined and held to a banner that fades across the page, a bar is

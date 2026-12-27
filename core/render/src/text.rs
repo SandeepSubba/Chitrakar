@@ -1810,8 +1810,12 @@ pub fn twins_wanted(spec: &TextSpec) -> Vec<String> {
 
 /// The families whose bold or italic, as a block sets them, would be
 /// drawn here in another cut than among the `carried` faces alone: a cut
-/// this process holds and the block's file does not.
-pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// this process holds and the block's file does not, or has as another face.
+/// `carried` gives the file's own, by name.
+pub fn cut_elsewhere<'a>(
+    spec: &TextSpec,
+    carried: &dyn Fn(&str) -> Option<&'a [u8]>,
+) -> Vec<String> {
     let mut families = Vec::new();
     for run in std::iter::once(None).chain(spec.runs.iter().map(Some)) {
         let styling = spec.styling_under(run);
@@ -1832,12 +1836,25 @@ pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<Str
             .iter()
             .flat_map(|(cuts, ..)| cuts.iter().copied())
             .collect();
-        // The first cut there is, asked for in the order `setting` asks.
+        // The first cut there is, asked for in the order `setting` asks. By
+        // its name and not only which it is: a file's "Acme-Bold" was drawn
+        // in the "Acme Bold" of another, which is asked for before it.
         let first = |held: &dyn Fn(&str) -> bool| {
             cuts.iter()
-                .position(|cut| cut_names(base, cut).iter().any(|name| held(name)))
+                .enumerate()
+                .flat_map(|(i, cut)| cut_names(base, cut).into_iter().map(move |n| (i, n)))
+                .find(|(_, name)| held(name))
         };
-        if first(carried) != first(&|name| carried(name) || has_font(name)) {
+        let own = first(&|name| carried(name).is_some());
+        let here = first(&|name| carried(name).is_some() || has_font(name));
+        let same = match (&own, &here) {
+            (Some((i, own)), Some((j, here))) => {
+                own == here || i == j && carried(here).is_none() && font_bytes(here) == carried(own)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
             families.push(base.to_string());
         }
     }

@@ -3226,6 +3226,16 @@ function inSight(room: DOMRect, left: number, right: number): { bottom: number; 
   return { bottom, right: side };
 }
 
+/** The tallest the window has been at each width: shorter than that by more
+ * than an address bar, on a touch screen, it is a keyboard that is up. */
+const tallest = new Map<number, number>();
+function keyboardUp(): boolean {
+  const [w, h] = [window.innerWidth, window.innerHeight];
+  const most = Math.max(h, tallest.get(w) ?? 0);
+  tallest.set(w, most);
+  return h < most - 100 && window.matchMedia("(pointer: coarse)").matches;
+}
+
 /** The page fitted in the canvas's box: its zoom before any limit, and the
  * middle it is laid on. In the whole of the box; or, where the held keys a
  * touch screen has would lie over the page, in what is beside them or above
@@ -5551,9 +5561,11 @@ export function App() {
     );
   }, []);
 
-  const fitView = useCallback(() => {
-    const host = hostRef.current;
-    if (!host) return;
+  /** The last fit made with a keyboard over half the window, which is made
+   * again as the keyboard goes: a page's size typed on a phone left the new
+   * page fitted in what showed above the keys, tiny and off to one side. */
+  const shortFit = useRef<{ view: View; w: number; h: number } | null>(null);
+  const fittedView = (host: HTMLElement): View => {
     // Held to the zoom's own range: a one-pixel page fitted at 73980%
     // was then "zoomed in" to 800% and shrank.
     const fit = fittedIn(host, docSizeRef.current[0], docSizeRef.current[1]);
@@ -5564,15 +5576,21 @@ export function App() {
         fit.zoom,
       ),
     );
-    setView({
+    const view = {
       zoom,
       // On whole pixels of the screen, as every other way to a zoom
       // leaves it: an icon fitted at 800% sat on half of one, every edge
       // of it soft.
       x: onDevicePixel(fit.cx - (docSizeRef.current[0] * zoom) / 2),
       y: onDevicePixel(fit.cy - (docSizeRef.current[1] * zoom) / 2),
-    });
-  }, []);
+    };
+    shortFit.current = keyboardUp() ? { view, w: window.innerWidth, h: window.innerHeight } : null;
+    return view;
+  };
+  const fitView = useCallback(() => {
+    const host = hostRef.current;
+    if (host) setView(fittedView(host));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Zoom about the centre of the viewport, so the View menu behaves like
    * the wheel does under the cursor. */
@@ -7626,6 +7644,15 @@ export function App() {
       const seen = now[0] > 0 && now[1] > 0;
       const flips = (a: [number, number], b: [number, number]) => a[0] > a[1] !== b[0] > b[1];
       const at = performance.now();
+      keyboardUp();
+      const short = shortFit.current;
+      if (short && seen && win[0] === short.w && win[1] > short.h) {
+        // Where the page still is as it was fitted.
+        const { zoom, x, y } = short.view;
+        const again = fittedView(host);
+        setView((v) => (v.zoom === zoom && v.x === x && v.y === y ? again : v));
+        [turn, within] = [null, win];
+      }
       if (turn && at > turn.until) turn = null;
       if (win[0] !== within[0] || win[1] !== within[1]) {
         if (turn?.turned) turn.until = at + 600;
@@ -8275,10 +8302,33 @@ export function App() {
     // moment before the nib, and was never taken for a palm — it lifted
     // a layer's row and dropped it, or slid the Opacity, as the pen drew.
     const early = new Map<number, { at: number; target: EventTarget | null }>();
+    // A finger on one of the panel's sliders: until it lifts, a press on the
+    // page or in the layers list goes nowhere, as a palm's does. The other
+    // hand's picked another layer, and the slider went on to change that
+    // one, in a step named for the first.
+    let sliding: { id: number; kind: string } | null = null;
+    const picks = (t: EventTarget | null) =>
+      t instanceof Element && !!t.closest(".canvas-host, .layer-list") && !t.closest(".tool-options, .crop-commit-float");
     /** The cancels this sends itself, which end nothing here. */
     const ours = new Set<number>();
     const down = (e: PointerEvent) => {
       if (onKeys(e.target)) return;
+      // (The first of its kind down, there is no other left to be up.)
+      if (sliding && (e.pointerType === "mouse" || sliding.id === e.pointerId || (e.isPrimary && sliding.kind === e.pointerType)))
+        sliding = null;
+      if (sliding && picks(e.target)) {
+        palms.add(e.pointerId);
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        return;
+      }
+      if (
+        e.pointerType !== "mouse" &&
+        e.target instanceof Element &&
+        e.target.closest("input[type='range'], [role='slider']") &&
+        !e.target.closest(".tool-options")
+      )
+        sliding = { id: e.pointerId, kind: e.pointerType };
       if (e.pointerType === "pen") {
         pens.add(e.pointerId);
         const now = performance.now();
@@ -8325,6 +8375,7 @@ export function App() {
     const lifted = (e: PointerEvent) => {
       pens.delete(e.pointerId);
       early.delete(e.pointerId);
+      if (sliding?.id === e.pointerId) sliding = null;
       along(e);
       if (ours.has(e.pointerId)) return;
       palms.delete(e.pointerId);
@@ -8341,7 +8392,7 @@ export function App() {
     };
     const touched = (e: TouchEvent) => {
       if (onKeys(e.target)) return;
-      if ((pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target)) {
+      if ((sliding && picks(e.target)) || ((pens.size > 0 || pensRef.current.size > 0) && offCanvas(e.target))) {
         e.stopImmediatePropagation();
         if (e.cancelable) e.preventDefault();
       }

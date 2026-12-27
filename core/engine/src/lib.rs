@@ -19693,15 +19693,31 @@ impl Session {
         // went in without a word, and no save could be made of them.
         if chitrakar_render::crowded() {
             let own = img.rgba8.len();
-            let mut pieces = vec![own, own * 2];
+            // Twice the picture in one piece, for its PNG, and what the rest
+            // of a save is made in.
+            let mut pieces = vec![own * 2, own.min(100 << 20)];
             pieces.extend([64 << 20; 5]);
-            if !chitrakar_render::can_have_each(&pieces) {
-                chitrakar_render::pyramid::let_go();
-                if !chitrakar_render::can_have_each(&pieces) {
-                    return Err(EngineError::BadCommand(format!(
-                        "there is not enough memory left for a picture of {width} × {height} beside what this document holds, and to save it after: save this one, and place the rest in another"
-                    )));
+            // What can be made again goes first, and then what only Undo
+            // holds, as a save has it: a draft is kept after every edit, and
+            // with the PNGs of one in the way the second of two photographs
+            // was refused, on an empty page too.
+            let room = || chitrakar_render::can_have_each(&pieces);
+            let roomy = room()
+                || {
+                    chitrakar_render::pyramid::let_go();
+                    room()
                 }
+                || {
+                    if let Ok(mut kept) = self.written.lock() {
+                        kept.clear();
+                    }
+                    room()
+                }
+                || (self.let_go_of_spare_pictures() && room());
+            if !roomy {
+                return Err(EngineError::BadCommand(format!(
+                    "there is not enough memory left for a picture of {width} × {height} beside what this document holds, and to save it after: save this one, and place the rest in another"
+                )));
             }
         }
         let resource_id = self.doc.add_resource(width, height, img.rgba8);
@@ -21318,7 +21334,10 @@ impl Session {
         // "Brand Bold" of a file opened earlier — a line of another length
         // — and saved that way.
         let recut: std::collections::BTreeSet<String> = {
-            let carried = |name: &str| opened.fonts.iter().any(|(n, _)| n == name);
+            let bytes_of = |name: &str| {
+                let found = opened.fonts.iter().find(|(n, _)| n == name);
+                found.map(|(_, bytes)| bytes.as_slice())
+            };
             let mut asked = std::collections::HashSet::new();
             let mut found = std::collections::BTreeSet::new();
             let styles = opened.doc.styles().iter().filter_map(style_text);
@@ -21331,9 +21350,9 @@ impl Session {
                 if spec.runs.is_empty() && !asked.insert(plain) {
                     continue;
                 }
-                found.extend(chitrakar_render::text::cut_elsewhere(&spec, &carried));
+                found.extend(chitrakar_render::text::cut_elsewhere(&spec, &bytes_of));
             }
-            found.retain(|family| carried(family));
+            found.retain(|family| bytes_of(family).is_some());
             found
         };
         // Each stem put under another, and the families named by it.
@@ -21366,9 +21385,13 @@ impl Session {
             let more_cuts_here = |to: &str| {
                 held_names.iter().any(|held| {
                     past(held, to).is_some_and(|cut| {
-                        !faces
-                            .iter()
-                            .any(|(name, _)| past(name, stem).as_ref() == Some(&cut))
+                        // (Written another way, "Bold" for "-Bold", it is
+                        // the one found first, and has to be the same.)
+                        !faces.iter().any(|(name, bytes)| {
+                            past(name, stem).as_ref() == Some(&cut)
+                                && (name[stem.len()..] == held[to.len()..]
+                                    || font_bytes(held).is_some_and(|b| b == bytes.as_slice()))
+                        })
                     })
                 })
             };
@@ -21465,7 +21488,7 @@ impl Session {
             .map(|(from, to)| {
                 if recut.contains(from) {
                     format!(
-                        "its font \"{from}\" has fewer cuts than the one already loaded under \
+                        "its font \"{from}\" has other cuts than the one already loaded under \
                          that name, so it is kept as \"{to}\" and its bold and italic text \
                          stay as they were"
                     )
@@ -54512,11 +54535,52 @@ mod tests {
             assert_eq!(page(&again), was, "it opens as it was saved");
             assert_eq!(again.fonts_used(), ["Lone Brand 2"]);
             assert!(
-                again.import_notes()[0].contains("fewer cuts"),
+                again.import_notes()[0].contains("other cuts"),
                 "{:?}",
                 again.import_notes()
             );
         }
+    }
+
+    /// Nor in another file's cut of the same name written another way: the
+    /// "Tern-Bold" a file carries is not the "Tern Bold" held here.
+    #[test]
+    fn a_files_bold_is_not_drawn_in_one_of_a_like_name() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const BOLD: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSans-Bold.ttf");
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        let mut doc = chitrakar_doc::Document::new(400, 80, ColorMode::Rgb);
+        let root = doc.root();
+        let mut bold = text_in("Tern-Regular");
+        if let NodeKind::Text(spec) = &mut bold.kind {
+            spec.bold = true;
+        }
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(bold),
+        })
+        .unwrap();
+        let file = chitrakar_codecs::save_chitra_with_fonts(
+            &doc,
+            &[("Tern-Regular", SERIF), ("Tern-Bold", BOLD)],
+        )
+        .unwrap();
+        let page = |s: &Session| chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        let first = Session::load(&file).unwrap();
+        assert!(first.import_notes().is_empty());
+        let was = page(&first);
+        // The same face under the other name takes nothing from it.
+        Session::register_font("Tern Bold", BOLD.to_vec()).unwrap();
+        let same = Session::load(&file).unwrap();
+        assert!(same.import_notes().is_empty(), "{:?}", same.import_notes());
+        assert_eq!(page(&same), was);
+        Session::register_font("Tern Bold", OBLIQUE.to_vec()).unwrap();
+        let kept = Session::load(&file).unwrap();
+        assert_eq!(page(&kept), was, "its own bold");
+        assert_eq!(kept.fonts_used(), ["Tern 2-Bold", "Tern 2-Regular"]);
+        assert_eq!(kept.import_notes().len(), 1, "{:?}", kept.import_notes());
     }
 
     /// A region kept by name whose picture the file no longer holds is

@@ -1349,6 +1349,34 @@ mod tests {
         );
     }
 
+    /// A TrueType font flagged symbolic that says what its codes stand for is
+    /// read by that, and one that does not by the codes.
+    #[test]
+    fn a_symbolic_fonts_encoding_is_read() {
+        const FONT: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSans.ttf");
+        let hex: String = FONT.iter().map(|b| format!("{b:02x}")).collect();
+        let drawn = |flags: u32, encoding: &str, text: &str| {
+            let content = format!("BT /F1 60 Tf 10 20 Td ({text}) Tj ET");
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+                format!("<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Some {encoding} /FontDescriptor 6 0 R >>"),
+                format!("<< /Type /FontDescriptor /FontName /ABCDEF+Some /Flags {flags} /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>"),
+                format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}>\nendstream", hex.len() + 1),
+            ];
+            render_pdf_page(&pdf_of(&objects), 0, 72.0).unwrap().rgba8
+        };
+        let to_b = "/Encoding << /Type /Encoding /Differences [65 /B] >>";
+        let b = drawn(32, "", "B");
+        assert_ne!(b, drawn(32, "", "A"));
+        assert!(drawn(4, to_b, "A") == b, "by its encoding");
+        assert!(drawn(4, "", "B") == b, "by its codes, with none");
+        let unknown = "/Encoding << /Type /Encoding /Differences [66 /nosuchglyph] >>";
+        assert!(drawn(4, unknown, "B") == b, "and for a name it has not");
+    }
+
     /// Fonts the file names and does not carry are said, the fourteen
     /// every reader has are not, and Chinese, Japanese and Korean ones
     /// are told apart — whatever their names say about sans or serif,

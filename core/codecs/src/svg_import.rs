@@ -2633,13 +2633,17 @@ fn spaces_before_spans(data: &[u8]) -> Option<Vec<u8>> {
 /// a symbol's of the size it has just worked out, a half of a half); a
 /// shape's geometry written in its style, which it passes over; and dashes
 /// a shape measures by a length of its own (`pathLength`, as every ring
-/// chart does), by the length it is. `None` where there is none of it.
+/// chart does), by the length it is; a percentage in a symbol with a
+/// `viewBox`, in that box's units; and a picture's clip said by the parts of
+/// its box, of the box it is given and not of what the picture fills.
+/// `None` where there is none of it.
 fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(data).ok()?;
     let uses = text.contains("<symbol") || text.contains(":symbol");
     let measured = text.contains("pathLength");
     let styled = text.contains("style");
-    if !uses && !measured && !styled {
+    let clipped = text.contains("clipPathUnits") && text.contains("image");
+    if !uses && !measured && !styled && !clipped {
         return None;
     }
     let options = usvg::roxmltree::ParsingOptions {
@@ -2662,6 +2666,7 @@ fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
             .collect()
     };
     let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    pictures_clips(text, &doc, &mut changes);
     // An attribute given a value, in its place or after the element's name.
     let mut say = |node: N, name: &str, value: &str| {
         let value = value
@@ -2703,8 +2708,65 @@ fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
             .zip(root.attribute("height").and_then(number))
             .map(|(w, h)| [w, h]),
     };
+    // The box a percentage is of: a symbol's own, where it has one, and that
+    // of an `svg` in it. (What is in a pattern or a clip is measured from
+    // wherever that is used.)
+    let held_in = |node: N| -> Option<[f64; 2]> {
+        if !uses {
+            return None;
+        }
+        let round = node.ancestors().skip(1).find(|a| {
+            matches!(
+                a.tag_name().name(),
+                "svg" | "symbol" | "pattern" | "marker" | "clipPath" | "mask"
+            )
+        })?;
+        let inside = round.tag_name().name() == "symbol"
+            || round.tag_name().name() == "svg"
+                && round.ancestors().any(|a| a.tag_name().name() == "symbol");
+        if !inside {
+            return None;
+        }
+        let v: Vec<f64> = round
+            .attribute("viewBox")?
+            .split([' ', ',', '\n', '\t', '\r'])
+            .filter(|n| !n.is_empty())
+            .map_while(|n| n.parse().ok())
+            .collect();
+        (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then(|| [v[2], v[3]])
+    };
+    let of_it = |name: &str, value: &str, held: Option<[f64; 2]>| -> Option<String> {
+        let [w, h] = held?;
+        let part: f64 = value.trim().strip_suffix('%')?.trim().parse().ok()?;
+        let whole = match name {
+            "x" | "width" | "cx" | "rx" | "x1" | "x2" => w,
+            "y" | "height" | "cy" | "ry" | "y1" | "y2" => h,
+            _ => ((w * w + h * h) / 2.0).sqrt(),
+        };
+        Some(format!("{}", part / 100.0 * whole))
+    };
     for node in doc.descendants().filter(|n| n.is_element()) {
         let kind = node.tag_name().name();
+        if node != root {
+            let sizes: &[&str] = match kind {
+                "svg" | "rect" | "image" => &["x", "y", "width", "height", "rx", "ry"],
+                "circle" | "ellipse" => &["cx", "cy", "r", "rx", "ry"],
+                "line" => &["x1", "y1", "x2", "y2"],
+                "text" | "tspan" => &["x", "y"],
+                _ => &[],
+            };
+            let held = (!sizes.is_empty()).then(|| held_in(node)).flatten();
+            for name in sizes.iter().filter(|_| held.is_some()) {
+                let said = match node.attribute(*name) {
+                    Some(v) => v,
+                    None if kind == "svg" && matches!(*name, "width" | "height") => "100%",
+                    None => continue,
+                };
+                if let Some(put) = of_it(name, said, held) {
+                    say(node, name, &put);
+                }
+            }
+        }
         if kind == "use" {
             let href = node
                 .attribute(("http://www.w3.org/1999/xlink", "href"))
@@ -2776,6 +2838,12 @@ fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
                     Some(d) => d,
                     None => continue,
                 }
+            } else if let Some(put) = value
+                .ends_with('%')
+                .then(|| of_it(name, &value, held_in(node)))
+                .flatten()
+            {
+                put
             } else if number(&value).is_some()
                 || value
                     .strip_suffix('%')
@@ -2858,6 +2926,148 @@ fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
     }
     out.push_str(&text[kept..]);
     Some(out.into_bytes())
+}
+
+/// A clip said by the parts of a box (`clipPathUnits="objectBoundingBox"`) on
+/// a picture, said again in the picture's own units: the box is what the
+/// picture is given to fill, and the reader took what it was drawn over, so
+/// one that covers its place was cut off centre and too large.
+fn pictures_clips(
+    text: &str,
+    doc: &usvg::roxmltree::Document,
+    changes: &mut Vec<(std::ops::Range<usize>, String)>,
+) {
+    /// How much may be written for them all.
+    const MOST: usize = 4 << 20;
+    if !text.contains("objectBoundingBox") {
+        return;
+    }
+    let clips: std::collections::HashMap<&str, usvg::roxmltree::Node> = doc
+        .descendants()
+        .filter(|n| {
+            n.tag_name().name() == "clipPath"
+                && n.attribute("clipPathUnits") == Some("objectBoundingBox")
+        })
+        .filter_map(|n| Some((n.attribute("id")?, n)))
+        .collect();
+    let mut written = 0;
+    for (i, node) in doc.descendants().enumerate() {
+        // The picture, or a group of nothing else.
+        let picture = match node.tag_name().name() {
+            "image" => node,
+            "g" | "a" => {
+                let mut held = node.children().filter(|c| c.is_element());
+                match (held.next(), held.next()) {
+                    (Some(p), None)
+                        if p.tag_name().name() == "image" && !p.has_attribute("transform") =>
+                    {
+                        p
+                    }
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        if picture
+            .attribute("preserveAspectRatio")
+            .is_some_and(|v| v.trim().starts_with("none"))
+        {
+            continue;
+        }
+        let style = node.attribute("style").unwrap_or("");
+        let in_style = style
+            .split(';')
+            .filter_map(|d| d.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("clip-path"))
+            .map(|(_, v)| v)
+            .next_back();
+        let named = in_style
+            .or_else(|| node.attribute("clip-path"))
+            .and_then(|v| v.trim().strip_prefix("url("))
+            .and_then(|v| v.split_once(')'))
+            .map(|(v, _)| v.trim().trim_matches(['"', '\'']).trim())
+            .and_then(|v| v.strip_prefix('#'));
+        let Some(clip) = named.and_then(|id| clips.get(id)) else {
+            continue;
+        };
+        let at = |name: &str, none: Option<f64>| match picture.attribute(name) {
+            Some(v) => v.trim().trim_end_matches("px").trim().parse().ok(),
+            None => none,
+        };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            at("x", Some(0.0)),
+            at("y", Some(0.0)),
+            at("width", None),
+            at("height", None),
+        ) else {
+            continue;
+        };
+        if !(w > 0.0 && h > 0.0) {
+            continue;
+        }
+        let (Some(first), Some(last)) = (clip.first_child(), clip.last_child()) else {
+            continue;
+        };
+        let Some(inside) = text.get(first.range().start..last.range().end) else {
+            continue;
+        };
+        written += inside.len();
+        if written > MOST {
+            return;
+        }
+        let plain = |v: &str| {
+            v.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('"', "&quot;")
+        };
+        let mut kept = String::new();
+        for a in clip.attributes() {
+            if a.namespace().is_none() && !matches!(a.name(), "id" | "clipPathUnits" | "transform")
+            {
+                kept.push_str(&format!(" {}=\"{}\"", a.name(), plain(a.value())));
+            }
+        }
+        let own = plain(clip.attribute("transform").unwrap_or(""));
+        let id = format!("chitra-clip-{i}");
+        let start = node.range().start;
+        let Some(tag) = text.get(start..) else {
+            continue;
+        };
+        let Some(end) = tag.find(|c: char| c.is_whitespace() || c == '/' || c == '>') else {
+            continue;
+        };
+        // (Named with the prefix the clip has, in a file that gives SVG one.)
+        let Some(called) = text
+            .get(clip.range().start + 1..)
+            .and_then(|t| t.split(|c: char| c.is_whitespace() || c == '>').next())
+        else {
+            continue;
+        };
+        changes.push((
+            start..start,
+            format!(
+                "<{called} id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"{kept} transform=\"translate({x} {y}) scale({w} {h}) {own}\">{inside}</{called}>"
+            ),
+        ));
+        if in_style.is_some() {
+            if let Some(a) = node.attributes().find(|a| a.name() == "style") {
+                changes.push((
+                    a.range_value(),
+                    format!(
+                        "{};clip-path:url(#{id})",
+                        plain(style).trim_end_matches([';', ' '])
+                    ),
+                ));
+            }
+        } else if let Some(a) = node.attributes().find(|a| a.name() == "clip-path") {
+            changes.push((a.range_value(), format!("url(#{id})")));
+        } else {
+            changes.push((
+                start + end..start + end,
+                format!(" clip-path=\"url(#{id})\""),
+            ));
+        }
+    }
 }
 
 /// How long the outline of a shape a file writes is, in its own units.
@@ -13493,6 +13703,28 @@ mod tests {
             r##"<circle style="cx:50px;cy:40px;r:20px" cx="1"/>"##,
             [30.0, 20.0, 70.0, 60.0],
         );
+        // A percentage in a symbol is of the symbol's own box, and so is one
+        // in a drawing inside it.
+        let badge = r##"<symbol id="b" viewBox="0 0 24 24"><rect x="25%" width="50%" height="100%"/></symbol>"##;
+        near(
+            &format!(r##"{badge}<use href="#b" width="96" height="96"/>"##),
+            [24.0, 0.0, 72.0, 96.0],
+        );
+        let within = r##"<symbol id="b" viewBox="0 0 24 24"><svg x="50%" width="50%" height="50%" viewBox="0 0 4 4"><rect style="width:100%;height:50%"/></svg></symbol>"##;
+        near(
+            &format!(r##"{within}<use href="#b" width="96" height="96"/>"##),
+            [48.0, 0.0, 96.0, 24.0],
+        );
+        // A reset's `box-sizing` has nothing to do with where a shape is put.
+        let reset = r##"<style>*{box-sizing:border-box}/* transform-box:fill-box */.a{transform:translate(40px,20px)}</style>"##;
+        near(
+            &format!(r##"{reset}<rect class="a" width="30" height="10"/>"##),
+            [40.0, 20.0, 70.0, 30.0],
+        );
+        near(
+            r##"<rect style="transform-box:fill-box;transform:rotate(9deg)" width="1" height="1"/><rect style="transform:translate(40px,20px)" width="30" height="10"/>"##,
+            [0.0, 0.0, 70.0, 30.0],
+        );
         let ring = sizes_as_meant(
             page(r##"<g stroke-dasharray="25 75"><circle r="50" pathLength="100"/></g><path pathLength="2" d="M0 0H30" style="stroke-dasharray:1;stroke-dashoffset:.5"/>"##)
                 .as_bytes(),
@@ -13508,5 +13740,35 @@ mod tests {
             sizes_as_meant(page(r##"<rect style="fill:red"/>"##).as_bytes()),
             None
         );
+    }
+
+    /// A clip said by the parts of a box is of the box a picture is given, not
+    /// of all it was drawn over to fill it.
+    #[test]
+    fn a_pictures_clip_is_of_the_box_it_is_given() {
+        let png = crate::encode_png(40, 20, &[200u8, 60, 20, 255].repeat(800)).unwrap();
+        let png = crate::svg::base64_for_tests(&png);
+        let clip = r##"<clipPath id="c" clipPathUnits="objectBoundingBox"><rect x=".25" width=".5" height="1"/></clipPath>"##;
+        let ink = |body: &str| -> Vec<u32> {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">{clip}{body}</svg>"##
+            );
+            let doc = brought_in(&svg, 80, 80);
+            let page = chitrakar_render::render(&doc).unwrap();
+            (0..80).filter(|x| page.get(*x, 40).a > 0.5).collect()
+        };
+        let image = |fit: &str, clip: &str| {
+            format!(
+                r##"<image x="20" y="20" width="40" height="40" preserveAspectRatio="{fit}" {clip} href="data:image/png;base64,{png}"/>"##
+            )
+        };
+        let half: Vec<u32> = (30..50).collect();
+        for fit in ["xMidYMid slice", "xMidYMid meet"] {
+            for how in [r##"clip-path="url(#c)""##, r##"style="clip-path:url(#c)""##] {
+                assert_eq!(ink(&image(fit, how)), half, "{fit}, {how}");
+            }
+            let grouped = format!(r##"<g clip-path="url(#c)">{}</g>"##, image(fit, ""));
+            assert_eq!(ink(&grouped), half, "{fit}, in a group");
+        }
     }
 }

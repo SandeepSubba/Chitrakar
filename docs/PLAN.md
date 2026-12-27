@@ -826,6 +826,11 @@ without reading anything else.*
      strokes coming in closed, Join paths moving arrowheads, a butt line's
      box half a width long, Before adjustments wrong at the window's edge.
      ⬜ until a broad pass finds nothing.
+     The hundred-and-sixty-third: a photograph refused with plenty of room once
+     a draft had been kept, a map of curves at ten seconds a frame, every
+     transform in an SVG dropped for a `box-sizing`, a file's bold drawn in
+     another file's, an outline that moved with the zoom on what fades, and a
+     page made with a phone's keyboard up left tiny.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13754,6 +13759,33 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-third audit (December 2026).** Its check of
+  round 162: a photograph is refused only once what can be made again, and then
+  what only Undo holds, has been let go of, where the PNGs of a draft kept after
+  every edit had the second of two large ones refused, on an empty page too; a
+  file's "Acme-Bold" is kept apart from another file's "Acme Bold" (`cut_elsewhere`
+  goes by the name found, not only the cut); and a mask softened by less than shows
+  is a hard one, not none.
+  Its files pass: a stroke asks about the pixels its pieces can reach
+  (`reached_by`), not all of its box, to the same picture: two hundred curves across
+  a page were ten seconds a frame and are one; only a `transform-box` keeps a CSS
+  transform from being read (`by_own_box`), and only for whom it is said; a
+  percentage in a symbol is of the symbol's own box; a clip by the parts of a box
+  on a picture is of the box it is given (`pictures_clips`); and a PDF's TrueType
+  font flagged symbolic is read by its encoding.
+  Its effects pass: the rim of what fades is no line's middle (`ridge`, both
+  renderers), so its outline is the same at every zoom; Spread hardens a shadow's
+  softness and does nothing to one with none (`spread_gain`); the graphics card
+  hands back a bevel its half-width heights would light as contour lines.
+  Its phone pass: a page fitted with the keyboard up is fitted again as it goes
+  (`shortFit`); and while a finger holds one of the panel's sliders, a press on the
+  page or in the layers list goes nowhere, as a palm's does.
+  Limits written down: the tip of a shape that is just under half covered there
+  may wear a ball of its outline at one zoom; a clip on a picture given by a style
+  sheet's class is still of what it was drawn over; words an outline or a bevel
+  goes round take up to a second a frame at 1600%; on an upright phone the Develop
+  window's picture scrolls away with its settings; undoing Duplicate linked or a
+  layer added from the Layer menu leaves nothing picked.
   **A hundred-and-sixty-second audit (December 2026).** Its check of
   round 161: a large document opened within seconds of another breaks off the draft
   still being written of it, and waits (`roomForLarge`); a clone goes on into its

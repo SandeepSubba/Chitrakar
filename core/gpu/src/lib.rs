@@ -7951,7 +7951,7 @@ fn effect_of(
                 },
                 offset: along(*dx, *dy),
                 gain: [
-                    chitrakar_doc::spread_gain(*spread),
+                    chitrakar_doc::spread_gain(*spread, *blur),
                     if inner {
                         tint[3]
                     } else {
@@ -7990,8 +7990,13 @@ fn effect_of(
             }
             // (Its slope is told between heights kept in half the bits: over
             // this many pixels one step of those is as much as the slope,
-            // and it was lit as contour lines.)
-            if size > 48.0 {
+            // and it was lit as contour lines. And over fewer, the deeper it
+            // is and the further the light from half way up, which makes more
+            // of a step on its bright side or its dark one.)
+            let [_, _, up] = light.toward;
+            let told = (1.0 - up * up).max(0.0).sqrt() / up.min(1.0 - up).max(1e-3);
+            let step = light.surface_scale / 2048.0 * told;
+            if size > 48.0 || step > 0.0205 {
                 return none!();
             }
             let lift = light.surface_scale / layer_opacity.max(1e-3);

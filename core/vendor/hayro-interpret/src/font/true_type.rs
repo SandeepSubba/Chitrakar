@@ -295,10 +295,22 @@ impl EmbeddedKind {
 
         let mut glyph = None;
 
-        if self.is_non_symbolic() {
+        // Chitrakar: a font flagged symbolic that says what a code stands for
+        // is read by that, as other readers do, and by the code where the
+        // font has nothing of that name.
+        let named = if self.is_non_symbolic() {
             let Some(lookup) = self.code_to_name(code) else {
                 return GlyphId::NOTDEF;
             };
+            Some(lookup)
+        } else {
+            self.differences
+                .get(&code)
+                .map(|s| s.as_str())
+                .or_else(|| self.encoding.map_code(code))
+        };
+
+        if let Some(lookup) = named {
 
             if let Ok(cmap) = self.base_font.font_ref().cmap() {
                 for record in cmap.encoding_records() {
@@ -339,7 +351,12 @@ impl EmbeddedKind {
                     glyph = Some(GlyphId::new(gid));
                 }
             }
-        } else if let Ok(cmap) = self.base_font.font_ref().cmap() {
+        }
+
+        if glyph.is_none()
+            && !self.is_non_symbolic()
+            && let Ok(cmap) = self.base_font.font_ref().cmap()
+        {
             for record in cmap.encoding_records() {
                 if record.platform_id() == PlatformId::Windows
                     && matches!(record.encoding_id(), 0 | 1)

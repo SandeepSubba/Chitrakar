@@ -227,6 +227,11 @@ impl WrittenPictures {
     pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
+
+    /// Let them go, to be made again when next asked for.
+    pub fn clear(&mut self) {
+        self.by_id.clear();
+    }
 }
 
 /// [`save_chitra_with_fonts`], taking each picture's PNG from `kept` where

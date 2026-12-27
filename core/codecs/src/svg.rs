@@ -1999,8 +1999,8 @@ fn effect_filter(
     //
     // At full is as covered as the layer is where it is whole (`full`),
     // its opacity being in its cover: gained to one there and faded after.
-    let gained = |into: &mut String, name: &str, hard: f32, full: f32| {
-        let gain = chitrakar_doc::spread_gain(hard);
+    let gained = |into: &mut String, name: &str, (hard, blur): (f32, f32), full: f32| {
+        let gain = chitrakar_doc::spread_gain(hard, blur);
         if gain > 1.0 && full < 1.0 {
             let full = full.max(1e-3);
             let _ = write!(
@@ -2087,7 +2087,7 @@ fn effect_filter(
                     body,
                     r#"<feOffset in="{name}b" dx="{dx}" dy="{dy}" result="{name}o"/>"#
                 );
-                let shape = gained(&mut body, &name, *hard, node.opacity);
+                let shape = gained(&mut body, &name, (*hard, *blur), node.opacity);
                 let _ = write!(
                     body,
                     r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}"/>"#,
@@ -2211,7 +2211,7 @@ fn effect_filter(
                     body,
                     r#"<feOffset in="{name}b" dx="{dx}" dy="{dy}" result="{name}o"/>"#
                 );
-                let shape = gained(&mut body, &name, *hard, 1.0);
+                let shape = gained(&mut body, &name, (*hard, *blur), 1.0);
                 let _ = write!(
                     body,
                     r#"<feFlood {}/><feComposite in2="{shape}" operator="in" result="{name}s"/>"#,

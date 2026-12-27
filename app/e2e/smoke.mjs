@@ -30899,6 +30899,98 @@ assert(
   await ctx.close();
 }
 
+// 9fz. The hundred-and-sixty-third audit. A page made with a phone's keyboard
+// up is fitted again as the keyboard goes; and a slider
+// held by one finger stays its layer's when another touches the page.
+{
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, hasTouch: true, isMobile: true });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => void d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const make = async (typing) => {
+    await p.click('button[aria-label="Menus"]');
+    const file = p.locator('.menu-sheet .sheet-menu-label:text-is("File")');
+    if ((await file.getAttribute("aria-expanded")) !== "true") await file.click();
+    await p.locator(".menu-sheet .menu-item", { hasText: /^New document/ }).first().click();
+    await p.waitForTimeout(200);
+    const dialog = p.locator('[role="dialog"]').last();
+    await dialog.locator('input[type="number"]').nth(0).fill("1080");
+    if (typing) await p.setViewportSize({ width: 390, height: 460 });
+    await dialog.locator('input[type="number"]').nth(1).fill("1920");
+    await p.waitForTimeout(150);
+    await dialog.locator("button", { hasText: /^Create/ }).first().click();
+    await p.waitForTimeout(400);
+    if (typing) await p.setViewportSize({ width: 390, height: 760 });
+    await p.waitForTimeout(500);
+    return p.locator("#engine-page").boundingBox();
+  };
+  const plain = await make(false);
+  const typed = await make(true);
+  const near = (a, b) => ["x", "y", "width", "height"].every((k) => Math.abs(a[k] - b[k]) < 2);
+  assert(near(plain, typed), `a page made with the keyboard up is fitted once it goes (${JSON.stringify(plain)}; ${JSON.stringify(typed)})`);
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+{
+  const ctx = await browser.newContext({ viewport: { width: 1024, height: 900 }, hasTouch: true });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + r.width * x, r.y + r.height * y];
+  for (const [a, b] of [[[0.1, 0.1], [0.35, 0.35]], [[0.5, 0.5], [0.8, 0.8]]]) {
+    await p.keyboard.press("r");
+    await p.mouse.move(...at(...a));
+    await p.mouse.down();
+    await p.mouse.move(...at(...b), { steps: 5 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  }
+  await p.keyboard.press("v");
+  const slider = p.locator('.panel input[type="range"][aria-label="Layer opacity"]').first();
+  await slider.scrollIntoViewIfNeeded();
+  await p.waitForTimeout(150);
+  const s = await slider.boundingBox();
+  const cdp = await ctx.newCDPSession(p);
+  const touch = (type, points) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y, id]) => ({ x, y, id })) });
+  const y = s.y + s.height / 2;
+  let x = s.x + s.width * 0.9;
+  await touch("touchStart", [[x, y, 0]]);
+  const slide = async () => {
+    for (let i = 0; i < 4; i++) {
+      x -= s.width * 0.08;
+      await touch("touchMove", [[x, y, 0]]);
+      await p.waitForTimeout(25);
+    }
+  };
+  await slide();
+  const other = at(0.2, 0.2);
+  await touch("touchStart", [[x, y, 0], [...other, 1]]);
+  await p.waitForTimeout(80);
+  await touch("touchEnd", [[...other, 1]]);
+  await p.waitForTimeout(150);
+  await slide();
+  await touch("touchEnd", []);
+  await p.waitForTimeout(400);
+  const layer = async (i) => {
+    await p.locator(".panel ul li .layer-name").nth(i).click();
+    await p.waitForTimeout(200);
+    return Number(await slider.inputValue());
+  };
+  const [second, first] = [await layer(0), await layer(1)];
+  assert(first === 1 && second < 0.6, `a slider held is its own layer's whatever the other hand touches (${second}, ${first})`);
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

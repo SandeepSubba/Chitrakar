@@ -3095,9 +3095,13 @@ pub const SPREAD_MOST: f32 = 0.95;
 /// What a shadow's coverage is multiplied by before it is held at full:
 /// one for no spread, rising to twenty at [`SPREAD_MOST`]. Anything that
 /// is not a number is no spread.
-pub fn spread_gain(spread: f32) -> f32 {
-    let s = if spread.is_finite() {
-        spread.clamp(0.0, SPREAD_MOST)
+///
+/// Of a shadow with no softness (`blur`) to harden, one: gained, the letters'
+/// own smoothing went solid, and a hard shadow came out jagged and up to
+/// four times as heavy zoomed out. Less than a unit of it is taken in part.
+pub fn spread_gain(spread: f32, blur: f32) -> f32 {
+    let s = if spread.is_finite() && blur.is_finite() {
+        spread.clamp(0.0, SPREAD_MOST) * blur.abs().min(1.0)
     } else {
         0.0
     };
@@ -3811,16 +3815,21 @@ mod tests {
         let old = r#"{"DropShadow":{"dx":1.0,"dy":2.0,"blur":3.0,"color":{"Srgb":{"r":0.0,"g":0.0,"b":0.0,"a":1.0}},"opacity":0.5}}"#;
         let effect: super::Effect = serde_json::from_str(old).unwrap();
         assert!(matches!(effect, super::Effect::DropShadow { spread, .. } if spread == 0.0));
-        assert_eq!(super::spread_gain(0.0), 1.0);
-        assert!((super::spread_gain(0.8) - 5.0).abs() < 1e-4);
-        assert_eq!(super::spread_gain(-3.0), 1.0, "no spread below none");
+        assert_eq!(super::spread_gain(0.0, 8.0), 1.0);
+        assert!((super::spread_gain(0.8, 8.0) - 5.0).abs() < 1e-4);
         assert_eq!(
-            super::spread_gain(f32::NAN),
+            super::spread_gain(0.8, 0.0),
+            1.0,
+            "nothing to harden in a hard shadow"
+        );
+        assert_eq!(super::spread_gain(-3.0, 8.0), 1.0, "no spread below none");
+        assert_eq!(
+            super::spread_gain(f32::NAN, 8.0),
             1.0,
             "nor from what is not a number"
         );
         assert!(
-            (super::spread_gain(2.0) - 20.0).abs() < 1e-3,
+            (super::spread_gain(2.0, 8.0) - 20.0).abs() < 1e-3,
             "and at most twenty"
         );
     }

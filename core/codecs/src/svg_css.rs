@@ -40,7 +40,7 @@ const VARIABLES_MOST: usize = 512;
 const BRACKETS_MOST: usize = 32;
 
 thread_local! {
-    /// Whether anything in the file is placed by its own box
+    /// Whether what is being read is placed by its own box
     /// (`transform-box: fill-box`).
     static BOXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -64,12 +64,6 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     if text.contains("<!ENTITY") {
         return nothing;
     }
-    let lower = text.to_ascii_lowercase();
-    BOXED.set(
-        ["fill-box", "stroke-box", "content-box", "border-box"]
-            .iter()
-            .any(|b| lower.contains(b)),
-    );
     let options = usvg::roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
@@ -106,6 +100,16 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
             edits.push((first.range().start..last.range().end, String::new()));
         }
     }
+    // Which are placed by their own boxes. (A rule may be of any element, and
+    // an element of any rule. `box-sizing: border-box` in a page's reset is
+    // neither, and it stopped every transform in the file.)
+    let boxed_by_sheet = sheets.iter().any(|(_, css)| by_own_box(css));
+    let boxed_here = |n: usvg::roxmltree::Node| {
+        n.attribute("style").is_some_and(by_own_box)
+            || n.attribute("transform-box").is_some_and(own_box)
+    };
+    let boxed_by_any =
+        boxed_by_sheet || text.contains("transform-box") && doc.descendants().any(boxed_here);
     // What the variables stand for, where any is asked for: one for the whole
     // page, or another on each element.
     let cascade = asks(text).then(|| {
@@ -114,6 +118,7 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     });
     let one_for_all = cascade.as_ref().is_none_or(|c| c.of_the_page());
     let of_the_page = |v: &str| cascade.as_ref()?.put_on(doc.root_element(), v);
+    BOXED.set(boxed_by_any);
     for (n, css) in &sheets {
         let put = rewritten(css, false, &mut |name, value| {
             // (Said on each of the elements below, a sheet being one for all.)
@@ -134,6 +139,7 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     }
     for n in doc.descendants().filter(|n| n.is_element()) {
         let variable = |v: &str| cascade.as_ref()?.put_on(n, v);
+        BOXED.set(boxed_by_sheet || boxed_here(n));
         let given = match &cascade {
             Some(c) if !one_for_all => given(c, n, &variable, &mut unread),
             _ => String::new(),
@@ -186,6 +192,41 @@ pub(crate) fn as_read(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     }
     out.push_str(&text[from..]);
     (Some(out.into_bytes()), unread)
+}
+
+/// Whether a `transform-box` is of the element's own. (One by a variable may
+/// be.)
+fn own_box(value: &str) -> bool {
+    let value = value.trim_start().to_ascii_lowercase();
+    [
+        "fill-box",
+        "stroke-box",
+        "content-box",
+        "border-box",
+        "var(",
+    ]
+    .iter()
+    .any(|b| value.starts_with(b))
+}
+
+/// Whether CSS places anything by its own box.
+fn by_own_box(css: &str) -> bool {
+    let mut rest = css;
+    let mut plain = String::new();
+    while let Some(at) = rest.find("/*") {
+        plain.push_str(&rest[..at]);
+        rest = rest[at + 2..]
+            .find("*/")
+            .map_or("", |e| &rest[at + 2 + e + 2..]);
+    }
+    plain.push_str(rest);
+    plain.make_ascii_lowercase();
+    plain.match_indices("transform-box").any(|(at, name)| {
+        plain[at + name.len()..]
+            .trim_start()
+            .strip_prefix(':')
+            .is_some_and(own_box)
+    })
 }
 
 /// What the sheets come to on `n` for each property some rule gives by a

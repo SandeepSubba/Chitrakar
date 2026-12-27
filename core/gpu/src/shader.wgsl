@@ -2419,12 +2419,14 @@ fn field_cover(p: vec2i, size: vec2i, alpha: f32) -> f32 {
 // And a crest by more than it is a slope: falling away across further
 // than it rises the other way (the CPU renderer's `ridge`).
 // And falling away on both sides within two pixels (`z` and `w`, the ones
-// past the neighbours), or it is the rim of a shape and not a line.
+// past the neighbours), by a seventh or so of what it covers, or it is the rim of a
+// shape and not a line.
 fn crest(c: f32, n: vec4f, step: f32) -> bool {
+    let fall = max(step, 0.15 * c);
     return c >= max(n.x, n.y) - step
         && (c > n.x + step || c > n.y + step)
-        && (c > n.x + step || c > n.z + step)
-        && (c > n.y + step || c > n.w + step);
+        && c > min(n.x, n.z) + fall
+        && c > min(n.y, n.w) + fall;
 }
 
 fn ridge(c: f32, h: vec4f, v: vec4f, step: f32) -> bool {
