@@ -14,7 +14,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 mkdirSync(join(here, "out"), { recursive: true });
 const tmp = join(here, "out", "chitraFile.generated.mjs");
 await build({ entryPoints: [join(here, "..", "src", "chitraFile.ts")], bundle: true, format: "esm", outfile: tmp, logLevel: "silent" });
-const { apart, crc32, fileInPieces, joined } = await import("file://" + tmp);
+const { apart, apartIfHeavy, crc32, fileInPieces, joined } = await import("file://" + tmp);
 unlinkSync(tmp);
 
 let ran = 0;
@@ -93,6 +93,22 @@ try {
 check(apart(file.subarray(0, file.length - 5)) === null, "a file cut short is not taken apart");
 check(apart(zipOf([["manifest.json", manifest, true], ["resources/r.png", random(500), true]])) === null, "nor one whose pictures are packed");
 check(apart(new Uint8Array(10)) === null, "nor what is no ZIP");
+
+// A small file is opened in parts where its pictures and what is beside them
+// come to more than there is sure to be room for.
+{
+  const head = (w, h) => {
+    const b = Buffer.alloc(33);
+    b.writeUInt32BE(w, 16);
+    b.writeUInt32BE(h, 20);
+    return b;
+  };
+  const shoot = (n) => zipOf([["manifest.json", manifest, true], ...Array.from({ length: n }, (_, i) => [`resources/r${i}.png`, head(6000, 4000), false])]);
+  check(apartIfHeavy(shoot(4), 0) === null, "four photographs are opened whole");
+  check(apartIfHeavy(shoot(4), 1.2e9)?.parts.size === 4, "and beside a dozen others in parts");
+  check(apartIfHeavy(shoot(17), 0)?.parts.size === 17, "seventeen in parts in any case");
+  check(apartIfHeavy(new Uint8Array(10), 4e9) === null, "what is no ZIP is not");
+}
 
 if (fails.length > 0) {
   for (const f of fails) console.error(`FAIL: ${f}`);

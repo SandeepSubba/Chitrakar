@@ -2393,7 +2393,9 @@ impl Document {
                     let len = strokes.len();
                     return Err(DocError::NoSuchStroke { id, index, len });
                 }
-                strokes.insert(index, *stroke);
+                let mut stroke = *stroke;
+                stroke.share_region(index.checked_sub(1).and_then(|i| strokes.get(i)));
+                strokes.insert(index, stroke);
                 Ok(Command::RemoveStroke { id, index, on_mask })
             }
             Command::RemoveStroke { id, index, on_mask } => {
@@ -2424,7 +2426,9 @@ impl Document {
                     let len = strokes.len();
                     return Err(DocError::NoSuchStroke { id, index, len });
                 }
-                let prev = std::mem::replace(&mut strokes[index], *stroke);
+                let mut stroke = *stroke;
+                stroke.share_region(index.checked_sub(1).and_then(|i| strokes.get(i)));
+                let prev = std::mem::replace(&mut strokes[index], stroke);
                 Ok(Command::SetStroke {
                     id,
                     index,
@@ -2518,6 +2522,7 @@ impl Document {
                 let prev = (self.meta.width, self.meta.height);
                 let guides_were = self.guides.clone();
                 let styles_were = self.styles.clone();
+                let comps_were = self.comps.clone();
                 let placed_were: Vec<(NodeId, Transform)> = self
                     .children
                     .get(&self.root)
@@ -2585,6 +2590,9 @@ impl Document {
                 cmds.push(Command::SetStyles {
                     styles: styles_were,
                 });
+                // (And the comps' own, or the one shown was shown no more
+                // once a straighten was tried and let go of.)
+                cmds.push(Command::SetComps { comps: comps_were });
                 cmds.push(Command::SetGuides {
                     guides: guides_were,
                 });
@@ -3692,6 +3700,175 @@ mod tests {
         assert_eq!(sigma, 1e9);
         // And held, nothing more to hold.
         assert_eq!(doc.hold_numbers_in_reason(), 0);
+    }
+
+    /// Strokes laid within one region hold one copy of it: as they are laid,
+    /// written, read back, and carried elsewhere. And a file that wrote it on
+    /// every stroke reads as it did.
+    #[test]
+    fn strokes_in_one_region_share_it() {
+        use std::sync::Arc;
+        let region = |x: f32| {
+            Arc::new(Mask {
+                kind: MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 30.0,
+                        height: 20.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(x, 4.0),
+                },
+                invert: false,
+                feather: 0.0,
+            })
+        };
+        let stroke = |clip: Option<Arc<Mask>>| PaintStroke {
+            points: vec![[5.0, 5.0], [9.0, 7.0]],
+            radii: vec![3.0],
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            softness: 0.0,
+            erase: false,
+            source: [0.0, 0.0],
+            heal: false,
+            clip,
+        };
+        let mut doc = Document::new(64, 48, chitrakar_color::ColorMode::Rgb);
+        let root = doc.root();
+        let kind = NodeKind::Paint {
+            strokes: Vec::new(),
+        };
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node {
+                kind,
+                ..Node::group("painted")
+            }),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        // Three in one region, one in none, two in another: a copy apiece, as
+        // the page sends them.
+        for clip in [
+            Some(region(1.0)),
+            Some(region(1.0)),
+            Some(region(1.0)),
+            None,
+            Some(region(8.0)),
+            Some(region(8.0)),
+        ] {
+            let index = strokes_of(&doc, id).len();
+            doc.apply(Command::AddStroke {
+                id,
+                on_mask: false,
+                index,
+                stroke: Box::new(stroke(clip)),
+            })
+            .unwrap();
+        }
+        fn strokes_of(doc: &Document, id: NodeId) -> &Vec<PaintStroke> {
+            let NodeKind::Paint { strokes } = &doc.node(id).unwrap().kind else {
+                panic!("paint");
+            };
+            strokes
+        }
+        let shared = |s: &[PaintStroke]| {
+            let is = |a: usize, b: usize| {
+                Arc::ptr_eq(s[a].clip.as_ref().unwrap(), s[b].clip.as_ref().unwrap())
+            };
+            is(0, 1) && is(1, 2) && s[3].clip.is_none() && is(4, 5) && !is(2, 4)
+        };
+        assert!(shared(strokes_of(&doc, id)), "as they are laid");
+        let kind = doc.node(id).unwrap().kind.clone();
+        let written = serde_json::to_string(&kind).unwrap();
+        assert_eq!(written.matches("\"Rect\"").count(), 2, "{written}");
+        let read: NodeKind = serde_json::from_str(&written).unwrap();
+        assert_eq!(read, kind);
+        let NodeKind::Paint { strokes } = &read else {
+            panic!("paint");
+        };
+        assert!(shared(strokes), "and read back");
+        // As it was written before, with the region on every stroke.
+        let mut before: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let list = before["Paint"]["strokes"].as_array_mut().unwrap();
+        for i in 0..list.len() {
+            let stroke = list[i].as_object_mut().unwrap();
+            if stroke.remove("clip_as_before").is_some() {
+                let clip = list[i - 1]["clip"].clone();
+                list[i]["clip"] = clip;
+            }
+        }
+        let old: NodeKind = serde_json::from_value(before).unwrap();
+        assert_eq!(old, kind);
+        // A mask's strokes are written and shared the same way.
+        let mask = Mask {
+            kind: MaskKind::Painted {
+                strokes: strokes.clone(),
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        let written = serde_json::to_string(&mask).unwrap();
+        assert_eq!(written.matches("\"Rect\"").count(), 2);
+        assert_eq!(serde_json::from_str::<Mask>(&written).unwrap(), mask);
+        let carried = mask.carried_through(Transform::translation(3.0, 0.0));
+        let MaskKind::Painted { strokes } = &carried.kind else {
+            panic!("painted");
+        };
+        assert!(shared(strokes), "and carried elsewhere");
+    }
+
+    /// A page straightened and put back has its comps exactly as they were: a
+    /// rounding off, the one shown was no longer the one shown.
+    #[test]
+    fn comps_come_back_exactly_from_a_straighten() {
+        let mut doc = Document::new(64, 48, chitrakar_color::ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node::group("one")),
+        })
+        .unwrap();
+        let id = doc.children_of(root).unwrap()[0];
+        let transform = Transform::translation(17.3, 5.7);
+        doc.apply(Command::SetTransform { id, transform }).unwrap();
+        doc.comps = vec![LayerComp {
+            name: "first".into(),
+            layers: vec![CompLayer {
+                id,
+                visible: true,
+                opacity: 1.0,
+                transform,
+                home: None,
+                rank: None,
+                mask: None,
+                clipped_to: None,
+                free: false,
+            }],
+        }];
+        let was = doc.comps.clone();
+        let mut degrees = 0.7;
+        for _ in 0..20 {
+            let back = doc
+                .apply(Command::StraightenCanvas {
+                    degrees,
+                    width: 66,
+                    height: 50,
+                    keep: Vec::new(),
+                })
+                .unwrap();
+            assert_ne!(doc.comps[0].layers[0].transform, transform);
+            doc.apply(back).unwrap();
+            assert_eq!(doc.comps, was);
+            assert_eq!(doc.node(id).unwrap().transform, transform);
+            degrees += 0.37;
+        }
     }
 
     /// A style's border a file puts at 3e38 is held in reason on opening,

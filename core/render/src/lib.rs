@@ -5058,15 +5058,25 @@ fn draw_effected(
             // each surface drawn on the way to it. A picture written near
             // the largest size there is room for, or a Photoshop file of a
             // large photograph in a shadowed group, stopped the engine
-            // here; without the room, a tail is cut at the picture's edge.
-            let wide = (dst.width as usize + 2 * m as usize)
-                * (dst.height as usize + 2 * m as usize)
-                * std::mem::size_of::<LinearRgba>();
-            let held = || {
-                let deep = surfaces_down(doc, child, 0).min(6);
-                can_have_each(&vec![wide; 3 + deep])
+            // here. Half the margin where there is not room for all of it,
+            // and half of that: what is lost is the end of a tail, where
+            // with none an inner shadow round a thirty-megapixel photograph
+            // hardly darkened its edges.
+            let deep = surfaces_down(doc, child, 0).clamp(2, 8);
+            let has_room = |m: u32| {
+                let wide = (dst.width as usize + 2 * m as usize)
+                    * (dst.height as usize + 2 * m as usize)
+                    * std::mem::size_of::<LinearRgba>();
+                let surfaces = vec![wide; 1 + deep];
+                wide < 100_000_000
+                    || can_still_grow(surfaces.iter().sum())
+                    || can_have_each(&surfaces)
             };
-            if past && m > 0 && (wide < 100_000_000 || held()) {
+            let mut m = if past { m } else { 0 };
+            while m > 0 && !has_room(m) {
+                m /= 2;
+            }
+            if m > 0 {
                 return draw_with_room(doc, child, dst, clip, parent, cover, capture, bare, m);
             }
         }
@@ -7238,6 +7248,19 @@ pub fn crowded() -> bool {
     return core::arch::wasm32::memory_size(0) > (2 << 30) >> 16;
     #[cfg(not(target_arch = "wasm32"))]
     false
+}
+
+/// Whether there is plenty of memory a browser has not given yet for `bytes`
+/// more, told without asking for it: what is asked for is never given back,
+/// and a twelve-megapixel export left the engine at four gigabytes.
+fn can_still_grow(bytes: usize) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return (core::arch::wasm32::memory_size(0) as u64 * 65536 + bytes as u64) < 3_500_000_000;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = bytes;
+        true
+    }
 }
 
 /// Whether memory can be had now for pieces of each of these sizes, all
@@ -23520,7 +23543,7 @@ mod tests {
     /// of the question: the region confines the stroke.
     #[test]
     fn a_clone_stroke_laid_in_a_region_stays_in_it() {
-        let build = |clip: Option<Box<chitrakar_doc::Mask>>| {
+        let build = |clip: Option<std::sync::Arc<chitrakar_doc::Mask>>| {
             let mut doc = Document::new(80, 80, ColorMode::Rgb);
             let root = doc.root();
             // A patch of red in one corner to clone from.
@@ -23560,7 +23583,7 @@ mod tests {
 
         // The region is everything above y = 60, so the dab's top half
         // is inside it and its bottom half is not.
-        let region = Box::new(chitrakar_doc::Mask {
+        let region = std::sync::Arc::new(chitrakar_doc::Mask {
             kind: chitrakar_doc::MaskKind::Vector {
                 shape: VectorShape::Rect {
                     width: 80.0,
@@ -24670,7 +24693,7 @@ mod tests {
         let mut s = stroke(&[[40.0, 6.0]], 16.0, RED);
         s.source = [100.0, 0.0];
         s.heal = true;
-        s.clip = Some(Box::new(chitrakar_doc::Mask {
+        s.clip = Some(std::sync::Arc::new(chitrakar_doc::Mask {
             kind: chitrakar_doc::MaskKind::Vector {
                 shape: VectorShape::Rect {
                     width: 200.0,
@@ -24740,7 +24763,7 @@ mod tests {
             s.source = [100.0, 0.0];
             s.heal = true;
             s.softness = softness;
-            s.clip = Some(Box::new(chitrakar_doc::Mask {
+            s.clip = Some(std::sync::Arc::new(chitrakar_doc::Mask {
                 kind: chitrakar_doc::MaskKind::Vector {
                     shape: VectorShape::Rect {
                         width: 44.0,
@@ -32676,7 +32699,7 @@ mod tests {
     /// only what is inside the region.
     #[test]
     fn a_paint_layers_box_is_the_paint_it_shows() {
-        let stroke = |points: Vec<[f32; 2]>, erase: bool, clip: Option<Box<Mask>>| {
+        let stroke = |points: Vec<[f32; 2]>, erase: bool, clip: Option<std::sync::Arc<Mask>>| {
             chitrakar_doc::PaintStroke {
                 points,
                 radii: vec![10.0],
@@ -32704,7 +32727,7 @@ mod tests {
             stroke(
                 vec![[20.0, 50.0], [380.0, 50.0]],
                 false,
-                Some(Box::new(held)),
+                Some(std::sync::Arc::new(held)),
             ),
             stroke(vec![[200.0, 200.0], [390.0, 260.0]], true, None),
         ];
@@ -37884,7 +37907,7 @@ mod tests {
             erase: true,
             source: [0.0, 0.0],
             heal: false,
-            clip: Some(Box::new(fade)),
+            clip: Some(std::sync::Arc::new(fade)),
         };
         brushed.mask = Some(Mask {
             kind: chitrakar_doc::MaskKind::Painted { strokes: vec![dab] },

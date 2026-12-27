@@ -524,7 +524,7 @@ pub fn everything() -> Fixture {
             // stroke is. The region cuts this one partway along, so a
             // clip read in the wrong space draws a different picture
             // rather than the same one.
-            clip: Some(Box::new(Mask {
+            clip: Some(std::sync::Arc::new(Mask {
                 kind: MaskKind::Vector {
                     shape: VectorShape::Rect {
                         width: 18.0,
@@ -3570,7 +3570,7 @@ impl Rng {
                 // things a brush does that are not laying paint down.
                 let second = if self.chance(3) {
                     let clip = self.chance(2).then(|| {
-                        Box::new(Mask {
+                        std::sync::Arc::new(Mask {
                             kind: MaskKind::Vector {
                                 shape: VectorShape::Rect {
                                     width: self.between(8.0, 30.0),

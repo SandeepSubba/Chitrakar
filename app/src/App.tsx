@@ -125,7 +125,7 @@ import {
 } from "./lensProfiles";
 import { developElsewhere, startDeveloper } from "./developer";
 import { isPagesOwn, pageFamily } from "./pageFonts";
-import { type Apart, HEAVY, apart, apartFile, fileInPieces } from "./chitraFile";
+import { type Apart, HEAVY, apart, apartFile, apartIfHeavy, fileInPieces } from "./chitraFile";
 import { SUBJECT_MODEL, fetchSubjectModel, hasSubjectModel, stopSubjectFetch, subjectFetching, subjectMatte, wasStopped } from "./subject";
 import {
   Adjustment,
@@ -1832,20 +1832,58 @@ if (typeof window !== "undefined") {
   }
   window.addEventListener("keydown", () => (swallowing = false), true);
 }
-/** The browser's own undo and redo, held back where no words are being typed:
- * it takes back what was last typed in any field there is, with the focus
- * elsewhere or a window up. Ctrl+Z at Export moved the layer behind it to
- * where it had been, as a new step, and ate the document's name a letter at a
- * time. Nor in a field nothing has been typed in, which has nothing of its own
- * to take back. */
+/** The browser's own undo and redo, held back but where what they would take
+ * back was typed in the field the caret is in. The browser keeps one list for
+ * every field of the page, and takes back the last of it wherever the focus
+ * is: Ctrl+Z at Export moved the layer behind it to where it had been, as a
+ * new step, and ate the document's name a letter at a time; and pressed once
+ * more than had been typed in a window's own box, did it from there. */
 if (typeof window !== "undefined") {
-  const typedIn = new WeakSet<EventTarget>();
-  window.addEventListener("input", (e) => e.isTrusted && e.target && typedIn.add(e.target), true);
+  /** The runs of typing the browser holds, oldest first: the field each was
+   * in, and what it said before. */
+  let typed: { el: EventTarget; was: string }[] = [];
+  /** And the fields of what has been taken back, for redo. */
+  let taken: EventTarget[] = [];
+  const said = (el: EventTarget | null) =>
+    el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : el instanceof HTMLElement ? (el.textContent ?? "") : "";
+  const last = () => {
+    // (A window's box that has gone takes its typing with it.)
+    while (typed.length > 0 && !(typed[typed.length - 1].el as Node).isConnected) typed.pop();
+    return typed[typed.length - 1];
+  };
+  const begins = (el: EventTarget) => {
+    if (last()?.el !== el) typed.push({ el, was: said(el) });
+    if (typed.length > 200) typed = typed.slice(-100);
+  };
+  window.addEventListener(
+    "beforeinput",
+    (e) => {
+      if (!e.isTrusted || !e.target || e.inputType === "historyUndo") return;
+      begins(e.target);
+      if (e.inputType !== "historyRedo") taken = [];
+    },
+    true,
+  );
+  window.addEventListener(
+    "input",
+    (e) => {
+      if (!e.isTrusted || !e.target || !(e instanceof InputEvent)) return;
+      if (e.inputType === "historyUndo") {
+        taken.push(e.target);
+        const run = last();
+        if (run?.el === e.target && run.was === said(e.target)) typed.pop();
+      } else if (e.inputType === "historyRedo") taken.pop();
+    },
+    true,
+  );
   window.addEventListener(
     "keydown",
     (e) => {
-      if ((e.ctrlKey || e.metaKey) && /^mod\+(shift\+)?[zy]$/.test(chordFromEvent(e)) && !(isTextEntry(e.target) && e.target && typedIn.has(e.target)))
-        e.preventDefault();
+      if (!e.ctrlKey && !e.metaKey) return;
+      const chord = chordFromEvent(e);
+      if (!/^mod\+(shift\+)?[zy]$/.test(chord)) return;
+      const own = chord === "mod+z" ? last()?.el : taken[taken.length - 1];
+      if (!isTextEntry(e.target) || own !== e.target) e.preventDefault();
     },
     true,
   );
@@ -2757,6 +2795,9 @@ interface ToolDrag {
   /** The drag began by making copies (alt), so its move and the copying
    * are one step in the history. */
   duplicated?: boolean;
+  /** Move tool: pressed on one of several picked, all of which it drags; let
+   * go of without a drag, that one alone is picked. */
+  among?: boolean;
   /** What was picked before the copies were made, picked again if the
    * drag comes to nothing and the copies go. */
   copiedFrom?: NodeId[];
@@ -5096,10 +5137,10 @@ export function App() {
           // Except one too large for the memory: every edit from then on
           // was in no draft, and a reload brought back the page as it was
           // photographs before.
-          if (/not enough memory/.test(said(err)) && !toldNoRoom.current) {
+          if (/not enough memory|past what a file can hold/.test(said(err)) && !toldNoRoom.current) {
             toldNoRoom.current = true;
             alert(
-              "This document has grown too large for its crash draft to be kept beside it. What is done from here on is only kept when you save it.",
+              "This document has grown too large for its crash draft to be kept. What is done from here on is only kept when you save it.",
             );
           }
           // Except where every slot holds a draft nobody has answered: the
@@ -5367,6 +5408,8 @@ export function App() {
    * since a rounded box, an ellipse and a freehand path each flatten
    * differently and two answers would show as ants off the edge. */
   const [antRings, setAntRings] = useState<[number, number][][]>([]);
+  /** The mark of the outline `antRings` was read from. */
+  const antMark = useRef<string | null>(null);
   /** A feather typed into the bar's box and not yet applied, and what the
    * box said when it was entered. */
   const featherTyped = useRef(false);
@@ -5501,8 +5544,14 @@ export function App() {
       // refresh because a page that turns carries the region round with
       // it: the ants have to follow.
       try {
-        setAntRings(JSON.parse(s.selection_outline_json()) as [number, number][][]);
+        // By its mark first: read whole only when it has changed.
+        const mark = s.selection_outline_mark();
+        if (antMark.current !== mark) {
+          setAntRings(JSON.parse(s.selection_outline_json()) as [number, number][][]);
+          antMark.current = mark;
+        }
       } catch {
+        antMark.current = null;
         setAntRings([]);
       }
       try {
@@ -5746,7 +5795,18 @@ export function App() {
   /** The layer that was picked when an adjustment or a stroke made one of
    * its own and picked that, for each so made. */
   const pickedBefore = useRef(new WeakMap<WasmSession, Map<NodeId, NodeId>>());
-  const madeOver = (s: WasmSession, made: NodeId, over: NodeId | null) => {
+  /** And all that were, where there were several: three layers duplicated
+   * and the copies undone, an arrow moved the first of them alone. */
+  const pickedTogether = useRef(new WeakMap<WasmSession, Map<NodeId, NodeId[]>>());
+  /** What was picked as each step that deleted it was made, by where the
+   * history then stood. */
+  const pickedAsDeleted = useRef(new WeakMap<WasmSession, Map<number, NodeId[]>>());
+  const madeOver = (s: WasmSession, made: NodeId, over: NodeId | null, together?: NodeId[]) => {
+    if (together && together.length > 1) {
+      const sets = pickedTogether.current.get(s) ?? new Map<NodeId, NodeId[]>();
+      sets.set(made, together);
+      pickedTogether.current.set(s, sets);
+    }
     if (over === null) return;
     const all = pickedBefore.current.get(s) ?? new Map<NodeId, NodeId>();
     all.set(made, over);
@@ -5793,8 +5853,10 @@ export function App() {
   /** After an undo or redo, point the selection at the layer it touched —
    * undoing a delete brings the layer back and should bring the selection
    * back with it — and drop it when that layer is gone. */
+  const selectedNow = useRef(selected);
+  selectedNow.current = selected;
   const followHistory = useCallback(
-    (s: WasmSession, was?: Set<NodeId>) => {
+    (s: WasmSession, was?: Set<NodeId>, undone?: number) => {
       // The anchor last taken hold of is let go of: undone or redone, it
       // was another anchor by then, and Delete or Split took that one.
       pickedAnchorRef.current = null;
@@ -5817,7 +5879,17 @@ export function App() {
         }
         return touched !== undefined ? touched : pickedStill(s, prev, alive);
       });
-      setMultiSel((prev) => prev.filter((id) => alive.has(id)));
+      const before = selectedNow.current;
+      const lost = before === null || !alive.has(before);
+      const together =
+        undone === undefined || !lost
+          ? undefined
+          : (before !== null ? pickedTogether.current.get(s)?.get(before) : undefined) ??
+            pickedAsDeleted.current.get(s)?.get(undone);
+      if (together && together.every((id) => alive.has(id))) {
+        setSelected(together[0]);
+        setMultiSel(together);
+      } else setMultiSel((prev) => prev.filter((id) => alive.has(id)));
       const sized = resized(s);
       refresh(s);
       if (sized) fitView();
@@ -5860,12 +5932,13 @@ export function App() {
     // are older than this step, and redo is the document's again — kept,
     // redo put the anchors back and the step undone could not be redone.
     penTaken.current = [];
+    const stood = session?.history_mark();
     if (session?.undo()) {
       // The stroke it ended with may be the one taken back — the vector
       // Brush's as much as the paint brush's.
       strokeEnd.current = null;
       brushEndRef.current = null;
-      followHistory(session);
+      followHistory(session, undefined, stood);
     }
   }, [session, followHistory, penMidPath, penPoints, penHandles, cropFrame]);
   // Nor do they outlive the Pen.
@@ -6396,7 +6469,7 @@ export function App() {
     if (!session || selected === null) return;
     try {
       session.pick_layer_mask(selected, "replace");
-      maskTakenOut.current = { id: selected, region: session.selection_json(), mask: JSON.stringify(selectedMask) };
+      maskTakenOut.current = { id: selected, region: session.selection_json(), mask: session.mask_json(selected) };
       refresh(session);
     } catch (err) {
       alert(`Select: ${said(err)}`);
@@ -6423,7 +6496,7 @@ export function App() {
         taken &&
         taken.id === selected &&
         taken.region === session.selection_json() &&
-        taken.mask === JSON.stringify(selectedMask)
+        taken.mask === session.mask_json(selected)
       ) &&
       !confirmed(`${selectedLayer?.name ?? "The layer"} already wears a mask. Replace it with the selection?`, () =>
         maskFromSelection(hide, deleting),
@@ -10661,6 +10734,7 @@ export function App() {
       // Grabbed by another than the first picked, the first is one of the
       // rest now: let go of, it was left behind by a Delete or a second drag.
       setMultiSel(inPicked ? selectionSet.filter((id) => id !== target) : []);
+      drag.among = inPicked;
       // Alt drags a copy and leaves the original where it was: the copies
       // are made where they stand, and the drag carries them off. Two
       // commands, folded into one step when the drag ends, so one Undo
@@ -10677,7 +10751,7 @@ export function App() {
             session.duplicate_nodes(new Float64Array(copyOf), false),
           );
           drag.duplicated = true;
-          copies.forEach((copy, i) => madeOver(session, copy as NodeId, copyOf[i] ?? null));
+          copies.forEach((copy, i) => madeOver(session, copy as NodeId, copyOf[i] ?? null, copyOf));
           drag.copiedFrom = [target, ...copyOf.filter((id) => id !== target)];
           target = copies[Math.max(0, copyOf.indexOf(target))];
           together = copies.length > 1 ? boxedOnly(copies) : copies;
@@ -11767,6 +11841,11 @@ export function App() {
         // original.
         session.cancel_preview();
         dropCopies(drag);
+      } else if (drag.among && !drag.moved) {
+        // Pressed and let go of where it was: a click on one of several is
+        // of that one. With all of them kept, shift on the next took it out
+        // and Delete took one layer where two were meant.
+        setMultiSel([]);
       }
       return;
     }
@@ -14049,6 +14128,11 @@ export function App() {
       alert(`Delete: ${said(err)}`);
       return;
     }
+    if (ids.length > 1) {
+      const sets = pickedAsDeleted.current.get(session) ?? new Map<number, NodeId[]>();
+      sets.set(session.history_mark(), ids);
+      pickedAsDeleted.current.set(session, sets);
+    }
     refresh(session);
     // A row's own layer deleted keeps what was picked, less it: the
     // panel went empty and the arrows moved nothing.
@@ -14072,6 +14156,38 @@ export function App() {
    * layer to take it from, as the Delete key has long read it. */
   const aboutRegion = () => antRings.length > 0 && selected !== null && selectionSet.length === 1;
 
+  /** The frame what is copied came out of, where all of it came out of one,
+   * for a paste to put it back there as one: the layers of it, as they lay,
+   * up to the topmost copied, and whether it is all adjustments, which may
+   * go over another photograph instead. */
+  const copiedOutOf = useRef<{ from: WasmSession; frame: NodeId; under: NodeId[]; works: boolean } | null>(null);
+  const whereCopied = (s: WasmSession, ids: NodeId[]) => {
+    const up = new Map(layers.map((l) => [l.id as NodeId, l]));
+    /** The frame a layer is in, and the layer of the frame's it is, or is in. */
+    const framed = (id: NodeId): [NodeId, NodeId] | null => {
+      let at = up.get(id);
+      for (let hops = 0; at && hops < 256; hops++) {
+        const over = up.get(at.parent as NodeId);
+        if (over?.kind === "artboard") return [over.id as NodeId, at.id as NodeId];
+        at = over;
+      }
+      return null;
+    };
+    const places = ids.map(framed);
+    const frame = places[0]?.[0];
+    copiedOutOf.current = null;
+    if (frame === undefined || !places.every((p) => p?.[0] === frame)) return;
+    // (The list is topmost first.)
+    const kids = layers.filter((l) => l.parent === frame).map((l) => l.id as NodeId);
+    const top = Math.min(...places.map((p) => kids.indexOf(p![1])));
+    copiedOutOf.current = {
+      from: s,
+      frame,
+      under: kids.slice(Math.max(0, top)),
+      works: ids.every((id) => ["adjustment", "filter"].includes(up.get(id)?.kind ?? "")),
+    };
+  };
+
   const copySelected = (): boolean => {
     if (!session || selectionSet.length === 0) return false;
     try {
@@ -14079,6 +14195,7 @@ export function App() {
       // the layer wearing the region, where the whole layer went.
       if (aboutRegion()) session.copy_region(selected!);
       else session.copy_nodes(new Float64Array(selectionSet));
+      whereCopied(session, withoutNested(selectionSet));
     } catch (err) {
       alert(`Copy: ${said(err)}`);
       return false;
@@ -14128,16 +14245,42 @@ export function App() {
       return;
     }
     let ids: NodeId[];
+    // Back into the frame it was copied out of, all of it: put on the page and
+    // each layer then taken in by itself, an adjustment changed every frame
+    // there is, a header as wide as its frame lay on the page over it, and a
+    // photograph and its adjustment ended in two frames.
+    const out = copiedOutOf.current;
+    const home =
+      out && out.from === session && layerAt(out.frame)?.kind === "artboard" && !heldByLock(out.frame) ? out : null;
+    let together = home !== null;
     try {
       // A photograph, or work done over one, goes just above the one
       // picked, as Duplicate and the Adjust menu put theirs: on top of the
       // page it covered, or changed, the title set on it.
       const picked = selected === null ? undefined : layerAt(selected);
+      const over =
+        picked !== undefined && pictorial(picked.id) && !heldByLock(picked.parent as NodeId) && session.clipboard_is_pictorial;
+      const frameOf = (id: NodeId) => {
+        let at = layerAt(id);
+        for (let hops = 0; at && at.kind !== "artboard" && hops < 256; hops++) at = layerAt(at.parent as NodeId);
+        return at?.id;
+      };
+      /** On top of the frame, or for a photograph and what is done over one,
+       * just above where it was. */
+      const back = (h: NonNullable<typeof home>): [number, number] => {
+        if (!session.clipboard_is_pictorial) return [h.frame, session.child_count(h.frame)];
+        const kids = layers.filter((l) => l.parent === h.frame).map((l) => l.id as NodeId);
+        const below = layerAt(h.under.find((id) => kids.includes(id)) ?? null);
+        return [h.frame, below === undefined ? 0 : overClipped(below)];
+      };
       ids = Array.from(
-        // (Not into a group that is locked.)
-        picked && pictorial(picked.id) && !heldByLock(picked.parent as NodeId) && session.clipboard_is_pictorial
-          ? session.paste_at(...adjustmentPlace())
-          : session.paste(),
+        // (Not into a group that is locked. Nor a photograph into another
+        // frame than its own, where it would not be seen.)
+        over && (!home || home.works || frameOf(picked.id) === home.frame)
+          ? ((together = home !== null), session.paste_at(...adjustmentPlace()))
+          : home
+            ? session.paste_at(...back(home))
+            : session.paste(),
       ) as NodeId[];
     } catch (err) {
       // A live copy whose original was not copied with it, say: refused
@@ -14159,11 +14302,11 @@ export function App() {
     // Put down over a frame, into it, as a shape drawn there goes: a piece
     // cut from a picture in a frame and pasted in place covered the page
     // and left the frame's export a hole.
-    settleIntoFrames(session, ids);
+    if (!together) settleIntoFrames(session, ids);
     // Everything pasted is picked, which is what makes pasting a set of
     // layers and dragging them somewhere one gesture rather than three.
     // Undone, what was picked before is again.
-    for (const id of ids) madeOver(session, id, selected);
+    for (const id of ids) madeOver(session, id, selected, selectionSet);
     setSelected(ids[0]);
     setMultiSel(ids.slice(1));
     refresh(session);
@@ -15048,6 +15191,7 @@ export function App() {
       if (selectionSet.length === 1 && session.history_mark() === before) {
         alert("Merge: a picture alone is pixels already — there is nothing to merge it with.");
       }
+      madeOver(session, id as NodeId, selected, selectionSet);
       setSelected(id);
       setMultiSel([]);
       refresh(session);
@@ -15151,7 +15295,7 @@ export function App() {
         new Float64Array(withoutNested(selectionSet)),
         `Group ${n}`,
       );
-      madeOver(session, id as NodeId, selected);
+      madeOver(session, id as NodeId, selected, selectionSet);
       setSelected(id);
       setMultiSel([]);
       refresh(session);
@@ -16293,11 +16437,14 @@ export function App() {
   let selectedEffects: Effect[] = [];
   if (session && selectedLayer) {
     try {
+      // (Without the strokes of what is brushed, nor the points of a mask
+      // that is an outline, which nothing here reads: what sends the mask
+      // back asks for it whole.)
       selectedKind = JSON.parse(
-        session.kind_json(selectedLayer.id),
+        session.kind_brief_json(selectedLayer.id),
       ) as NodeKind;
       selectedMask = JSON.parse(
-        session.mask_json(selectedLayer.id),
+        session.mask_brief_json(selectedLayer.id),
       ) as Mask | null;
       selectedEffects = JSON.parse(
         session.effects_json(selectedLayer.id),
@@ -16692,7 +16839,7 @@ export function App() {
       ) as NodeId[];
       // The copies are what is picked afterwards, all of them: a
       // duplicate is usually about to be moved somewhere.
-      for (const copy of copies) madeOver(session, copy, selected);
+      for (const copy of copies) madeOver(session, copy, selected, selectionSet);
       setSelected(copies[0] ?? null);
       setMultiSel(copies.slice(1));
       refresh(session);
@@ -17710,6 +17857,21 @@ export function App() {
       setSaveTick((n) => n + 1);
     };
   };
+  /** A document's file, read, opened: in parts where whole there might be no
+   * room for it beside the one here. */
+  const openRead = async (
+    bytes: Uint8Array,
+    name: string,
+    still: () => boolean | Promise<boolean>,
+  ): Promise<boolean | null> => {
+    const taken = apartIfHeavy(bytes, liveSession.current?.weight ?? 0) ?? undefined;
+    const keptUp = taken && (await roomForLarge());
+    const got = await saidOpening(name, bytes.length, still, () =>
+      openDocumentBytes(taken?.skeleton ?? bytes, name, undefined, taken),
+    );
+    if (!got) keptUp?.();
+    return got;
+  };
   const openDocumentBytes = (
     bytes: Uint8Array,
     name?: string,
@@ -17831,7 +17993,7 @@ export function App() {
       openForeign(new File([bytes as BlobPart], baseName(path), { type: imageType(path) ?? "" }));
       return false;
     }
-    const opened = await saidOpening(baseName(path), bytes.length, still, () => openDocumentBytes(bytes, baseName(path)));
+    const opened = await openRead(bytes, baseName(path), still);
     if (opened) {
       setDocPath(path);
       remember(path);
@@ -17986,7 +18148,7 @@ export function App() {
       // opened document's history was a move nobody had made there. And
       // what the drag did is then asked about, being a step by now.
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
-        await saidOpening(file.name, bytes.length, still, () => openDocumentBytes(bytes, file.name));
+        await openRead(bytes, file.name, still);
       } else {
         await handsFree(file.name, true);
         if (!(await still())) return;
@@ -19331,9 +19493,10 @@ export function App() {
         } catch (err) {
           alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
         }
+        if (bytes && !taken) taken = apartIfHeavy(bytes, liveSession.current?.weight ?? 0) ?? undefined;
         const keptUp = taken && (await roomForLarge());
         // What was drawn while it was read is asked about, as Open asks.
-        const all = bytes;
+        const all = taken?.skeleton ?? bytes;
         const got = all && (await saidOpening(named(doc), doc.size, still, () => openDocumentBytes(all, doc.name, undefined, taken)));
         if (!got) keptUp?.();
         if (all && got === null) return;
@@ -25707,10 +25870,12 @@ export function App() {
                     checked={selectedMask.invert}
                     onChange={(e) => {
                       if (maskLocked()) return;
+                      if (!session) return;
+                      const whole = JSON.parse(session.mask_json(selectedLayer.id)) as Mask;
                       run({
                         SetMask: {
                           id: selectedLayer.id,
-                          mask: { ...selectedMask!, invert: e.target.checked },
+                          mask: { ...whole, invert: e.target.checked },
                         },
                       });
                     }}

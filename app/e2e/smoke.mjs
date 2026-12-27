@@ -11,7 +11,7 @@ import { chromium } from "playwright";
 import { createServer } from "http";
 import { readFile, mkdir } from "fs/promises";
 import { readFileSync, readdirSync, statSync } from "fs";
-import { inflateSync } from "zlib";
+import { inflateRawSync, inflateSync } from "zlib";
 
 import { join, extname, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -12444,9 +12444,12 @@ assert(
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
   assert((await rows()) === 3, "one undo takes both copies back");
+  assert((await picked()) === 2, `and what they were copies of is picked again (${await picked()})`);
 
-  // Delete reaches both, in one entry.
+  // Delete reaches both, in one entry. (A click on one of them is of it alone.)
   await page.mouse.click(...at(60, 90));
+  await page.waitForTimeout(200);
+  assert((await picked()) === 1, `a click on one of several picks that one (${await picked()})`);
   await shiftClick(190, 90);
   await page.keyboard.press("Delete");
   await page.waitForTimeout(400);
@@ -31077,6 +31080,112 @@ assert(
   const italic = await wide();
   const leaned = await p.locator(".inline-text").evaluate((el) => el.style.fontStyle);
   assert(leaned === "italic" && Math.abs(italic - upright) < 1, `the box over leaned words is as wide as they are (${upright}, ${italic}, ${leaned})`);
+  await ctx.close();
+}
+
+// 9gb. The hundred-and-sixty-fifth audit. What is copied out of a frame is
+// pasted back into it, an adjustment too, and a shape as wide as it; and
+// several layers' copies undone pick them all again.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => {
+    alarms.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const drag = async (a, b) => {
+    await p.mouse.move(r.x + r.width * a[0], r.y + r.height * a[1]);
+    await p.mouse.down();
+    await p.mouse.move(r.x + r.width * b[0], r.y + r.height * b[1], { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  await p.keyboard.press("f");
+  await drag([0.1, 0.1], [0.4, 0.8]);
+  await p.keyboard.press("r");
+  await drag([0.11, 0.15], [0.39, 0.3]);
+  /** Each row's name and how far in it stands, topmost first. */
+  const rows = () =>
+    p.locator(".layer-list li[data-id]").evaluateAll((els) =>
+      els.map((el) => `${el.getAttribute("aria-level")} ${el.querySelector(".layer-name")?.textContent}`),
+    );
+  const picked = () => p.locator(".layer-list li.selected .layer-name, .layer-list li.multi .layer-name").allTextContents();
+  const row = (name) => p.locator(".layer-list li[data-id]").filter({ has: p.locator(`.layer-name:text-is("${name}")`) }).first();
+  const inside = await rows();
+  assert(inside.length === 2 && inside[1].startsWith("2 Rect"), `a rectangle drawn in a frame is in it (${inside})`);
+  // An adjustment in the frame, cut and pasted.
+  await p.click('.menu-label:text-is("Adjust")');
+  await p.locator(".menu-pop .menu-item", { hasText: /^Exposure/ }).first().click();
+  await p.waitForTimeout(250);
+  const added = await rows();
+  await p.keyboard.press("Control+x");
+  await p.waitForTimeout(200);
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(350);
+  const pasted = await rows();
+  assert(/^2 Exposure/.test(added[1]) && JSON.stringify(pasted) === JSON.stringify(added), `an adjustment cut out of a frame goes back into it (${added}; ${pasted})`);
+  // A shape copied, near its frame's edges, and pasted.
+  const name = inside[1].slice(2);
+  await row(name).locator(".layer-name").click();
+  await p.keyboard.press("Control+c");
+  await p.waitForTimeout(150);
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(350);
+  const twice = await rows();
+  assert(twice.length === 4 && twice.slice(1).every((n) => n.startsWith("2 ")), `and a shape as wide as it (${twice})`);
+  // Both, duplicated and undone.
+  await p.locator(".layer-list li[data-id] .layer-name").nth(1).click();
+  await p.locator(".layer-list li[data-id] .layer-name").nth(3).click({ modifiers: ["Control"] });
+  const two = await picked();
+  await p.keyboard.press("Control+j");
+  await p.waitForTimeout(250);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  const after = await picked();
+  assert(two.length === 2 && JSON.stringify(after) === JSON.stringify(two), `copies undone, what they were copies of is picked (${two}; ${after})`);
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(250);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  assert(JSON.stringify(await picked()) === JSON.stringify(two), `and a Delete undone (${await picked()})`);
+  // Ctrl+Z over a number typed in a window, and once more past it, leaves
+  // the page behind the window as it is.
+  const here = await rows();
+  await p.keyboard.press("Control+Shift+E");
+  const edge = p.locator('input[aria-label="Long edge"]');
+  await edge.click();
+  await p.keyboard.type("700");
+  for (let i = 0; i < 4; i++) await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  assert(
+    (await edge.inputValue()) === "" && JSON.stringify(await rows()) === JSON.stringify(here),
+    `undone at a window, the page behind it is let be (${await edge.inputValue()}; ${await rows()})`,
+  );
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(250);
+  // Brushed three times within what is picked out, and saved: the region is
+  // in the file once.
+  await p.keyboard.press("m");
+  await drag([0.5, 0.2], [0.9, 0.8]);
+  await p.keyboard.press("n");
+  for (const y of [0.3, 0.45, 0.6]) await drag([0.45, y], [0.85, y]);
+  const [download] = await Promise.all([p.waitForEvent("download"), p.keyboard.press("Control+s")]);
+  const zipped = await readFile(await download.path());
+  // Its line in the ZIP's own list, at the end, which has the sizes.
+  const line = zipped.lastIndexOf("manifest.json") - 46;
+  const [method, size, entry] = [zipped.readUInt16LE(line + 10), zipped.readUInt32LE(line + 20), zipped.readUInt32LE(line + 42)];
+  const from = entry + 30 + zipped.readUInt16LE(entry + 26) + zipped.readUInt16LE(entry + 28);
+  const body = zipped.subarray(from, from + size);
+  const manifest = (method === 8 ? inflateRawSync(body) : body).toString("utf8");
+  const [again, whole] = [manifest.match(/"clip_as_before": ?true/g)?.length, manifest.match(/"clip": ?\{/g)?.length];
+  assert(again === 2 && whole === 1, `strokes within one region write it once (${again} say so, ${whole} hold it)`);
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
   await ctx.close();
 }
 

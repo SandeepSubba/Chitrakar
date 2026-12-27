@@ -242,6 +242,25 @@ export function apart(file: Uint8Array): Apart | null {
   return inMemory(takenApart(file.length), file);
 }
 
+/** What a document's file comes to in the engine with what is `beside` it
+ * past which it is opened in parts, however small the file is. */
+const CROWDED = 1_500_000_000;
+
+/** A document's file taken apart where opened whole there might be no room
+ * for it: by what its pictures come to as pixels, and not only by its size.
+ * Thirteen photographs in less than half a gigabyte, opened over thirteen
+ * more, came in with half of them blank, and seventeen stopped the engine. */
+export function apartIfHeavy(file: Uint8Array, beside: number): Apart | null {
+  const all = apart(file);
+  if (!all) return null;
+  let weight = file.length + beside;
+  for (const [name, b] of all.parts) {
+    // A PNG says its width and height in its first two dozen bytes.
+    weight += name.startsWith("resources/") && b.length >= 24 ? view(b).getUint32(16) * view(b).getUint32(20) * 4 : b.length;
+  }
+  return file.length > HEAVY || weight > CROWDED ? all : null;
+}
+
 /** The same of a file still on the disk, read a piece at a time: a browser
  * hands over no more than two gigabytes at once, and a document of two dozen
  * raws was saved and could not be opened again. */

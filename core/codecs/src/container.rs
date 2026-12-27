@@ -228,6 +228,13 @@ impl WrittenPictures {
         self.by_id.is_empty()
     }
 
+    /// Where in memory each is, and how long: what would be free without it.
+    pub fn places(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.by_id
+            .values()
+            .map(|(_, png)| (png.as_ptr() as usize, png.capacity()))
+    }
+
     /// Let them go, to be made again when next asked for.
     pub fn clear(&mut self) {
         self.by_id.clear();
@@ -343,6 +350,26 @@ fn picture_png(
 /// What is left free for the page to be drawn in and edited, in bytes, when
 /// pictures are put back or their PNGs kept.
 const ROOM_TO_WORK: usize = 400_000_000;
+
+/// A manifest being written, no longer than a file's may be.
+struct Bounded(Vec<u8>);
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, more: &[u8]) -> std::io::Result<usize> {
+        if (self.0.len() + more.len()) as u64 > MANIFEST_MOST {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0
+            .try_reserve(more.len())
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        self.0.extend_from_slice(more);
+        Ok(more.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Whether there is room for `bytes` more beside the document, and a picture
 /// of `pixels` bytes made of them. Asked of the memory itself only once much
@@ -514,12 +541,20 @@ fn write_chitra(
         .collect();
     // Compact: an indented manifest is several times the size, and one
     // past what the reader takes made a file that would not open again.
-    let json = doc.leaving_out_unused(|| serde_json::to_string(&manifest))?;
-    if json.len() as u64 > MANIFEST_MOST {
-        return Err(ContainerError::Io(std::io::Error::other(
-            "the document is past what a file can hold and open again",
-        )));
+    // Held to that as it is made, and to what memory there is: made whole
+    // before its size was looked at, one past both stopped the engine.
+    let mut json = Bounded(Vec::new());
+    let made = doc.leaving_out_unused(|| serde_json::to_writer(&mut json, &manifest));
+    if let Err(e) = made {
+        return Err(match e.io_error_kind() {
+            Some(std::io::ErrorKind::FileTooLarge) => ContainerError::Io(std::io::Error::other(
+                "the document is past what a file can hold and open again",
+            )),
+            Some(_) => no_room(),
+            None => e.into(),
+        });
     }
+    let json = json.0;
     let size = json.len()
         + fonts.iter().map(|(_, b)| b.len()).sum::<usize>()
         + pictures.iter().map(|(_, png)| png.len()).sum::<usize>()
@@ -562,7 +597,7 @@ fn write_chitra(
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
         },
     )?;
-    zip.write_all(json.as_bytes())?;
+    zip.write_all(&json)?;
     // A draft (`whole` false) is written after every edit, and its fonts
     // never change between two: deflated each time, four faces held the
     // page half a second after every pause (two at a phone's speed).
@@ -944,8 +979,18 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
         {
             continue;
         }
-        let Ok(img) = crate::decode(&png) else {
-            continue;
+        let img = match crate::decode(&png) {
+            Ok(img) => img,
+            // One there is no room for is kept as it came, and said: left
+            // out, the next save went without it.
+            Err(e) if e.to_string().contains("enough memory") => {
+                if unread_so_far + png.len() as u64 <= UNREAD_MOST {
+                    unread_so_far += png.len() as u64;
+                    doc.keep_unread(&id, png);
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         // Silently ignores entries the manifest doesn't reference or whose
         // size disagrees — the manifest is the source of truth.
@@ -1290,7 +1335,7 @@ mod tests {
             erase: false,
             source: [0.0, 0.0],
             heal: false,
-            clip: Some(Box::new(chitrakar_doc::Mask {
+            clip: Some(std::sync::Arc::new(chitrakar_doc::Mask {
                 kind: chitrakar_doc::MaskKind::Raster {
                     resource_id: id.into(),
                     width: 2,
@@ -4126,7 +4171,7 @@ mod tests {
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
-                clip: Some(Box::new(chitrakar_doc::Mask {
+                clip: Some(std::sync::Arc::new(chitrakar_doc::Mask {
                     kind: chitrakar_doc::MaskKind::Vector {
                         shape: chitrakar_doc::VectorShape::Rect {
                             width: 40.0,

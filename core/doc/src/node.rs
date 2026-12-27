@@ -5,6 +5,7 @@
 use crate::NodeId;
 use chitrakar_color::AuthoredColor;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// How a layer's colour meets what is under it. The names and the
 /// arithmetic are the W3C compositing spec's, which is what SVG's
@@ -443,17 +444,164 @@ pub struct PaintStroke {
     /// off gives back the whole stroke. Additive, so a stroke painted
     /// before selections existed is confined to nothing, which is what
     /// it was.
+    ///
+    /// Shared by the strokes laid within one region: a wand's on a grainy
+    /// photograph is half a million points, and with a copy of it on each
+    /// stroke fifty dabs were a document no file could hold.
     #[serde(default)]
-    pub clip: Option<Box<Mask>>,
+    pub clip: Option<Arc<Mask>>,
+}
+
+/// A run of strokes as it is written: one kept to the very region the stroke
+/// before it is says so (`clip_as_before`), and does not write it again.
+pub mod strokes_written {
+    use super::*;
+    use serde::ser::SerializeSeq;
+
+    /// [`PaintStroke`], as it is written.
+    #[derive(Serialize)]
+    struct Written<'a> {
+        points: &'a [[f32; 2]],
+        radii: &'a [f32],
+        color: &'a AuthoredColor,
+        softness: f32,
+        erase: bool,
+        source: [f32; 2],
+        heal: bool,
+        clip: Option<&'a Mask>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        clip_as_before: bool,
+    }
+
+    /// And as it is read.
+    #[derive(Deserialize)]
+    struct Read {
+        points: Vec<[f32; 2]>,
+        radii: Vec<f32>,
+        color: AuthoredColor,
+        #[serde(default)]
+        softness: f32,
+        #[serde(default)]
+        erase: bool,
+        #[serde(default)]
+        source: [f32; 2],
+        #[serde(default)]
+        heal: bool,
+        #[serde(default)]
+        clip: Option<Mask>,
+        #[serde(default)]
+        clip_as_before: bool,
+    }
+
+    pub fn serialize<S: serde::Serializer>(
+        strokes: &[PaintStroke],
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut out = to.serialize_seq(Some(strokes.len()))?;
+        let mut before: Option<&Arc<Mask>> = None;
+        for s in strokes {
+            let clip = s.clip.as_ref();
+            let same = clip.zip(before).is_some_and(|(a, b)| same_region(a, b));
+            before = clip;
+            out.serialize_element(&Written {
+                points: &s.points,
+                radii: &s.radii,
+                color: &s.color,
+                softness: s.softness,
+                erase: s.erase,
+                source: s.source,
+                heal: s.heal,
+                clip: s.clip.as_deref().filter(|_| !same),
+                clip_as_before: same,
+            })?;
+        }
+        out.end()
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        from: D,
+    ) -> Result<Vec<PaintStroke>, D::Error> {
+        /// One at a time, so that a region is dropped as soon as the stroke
+        /// after it is found to share it.
+        struct Strokes;
+        impl<'de> serde::de::Visitor<'de> for Strokes {
+            type Value = Vec<PaintStroke>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of strokes")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out: Vec<PaintStroke> = Vec::new();
+                while let Some(r) = seq.next_element::<Read>()? {
+                    let before = out.last().and_then(|s| s.clip.clone());
+                    let clip = if r.clip_as_before {
+                        before
+                    } else {
+                        r.clip.map(|c| match before {
+                            Some(b) if *b == c => b,
+                            _ => Arc::new(c),
+                        })
+                    };
+                    out.push(PaintStroke {
+                        points: r.points,
+                        radii: r.radii,
+                        color: r.color,
+                        softness: r.softness,
+                        erase: r.erase,
+                        source: r.source,
+                        heal: r.heal,
+                        clip,
+                    });
+                }
+                Ok(out)
+            }
+        }
+        from.deserialize_seq(Strokes)
+    }
+}
+
+/// Whether two regions are the one, told at once where they are shared.
+fn same_region(a: &Arc<Mask>, b: &Arc<Mask>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
+/// Each region some strokes are kept to put through `f`, once for all that
+/// share it, which go on sharing what it comes to.
+fn each_region(strokes: &mut [PaintStroke], mut f: impl FnMut(&Mask) -> Mask) {
+    let mut last: Option<(Arc<Mask>, Arc<Mask>)> = None;
+    for stroke in strokes {
+        let Some(held) = &mut stroke.clip else {
+            continue;
+        };
+        let now = match &last {
+            Some((was, now)) if Arc::ptr_eq(was, held) => now.clone(),
+            _ => Arc::new(f(held)),
+        };
+        last = Some((std::mem::replace(held, now.clone()), now));
+    }
 }
 
 impl PaintStroke {
+    /// Keep to the region the stroke before is kept to, where it is the same
+    /// one: one copy of it, however many strokes are laid in it.
+    pub fn share_region(&mut self, before: Option<&PaintStroke>) {
+        if let (Some(own), Some(b)) = (&mut self.clip, before.and_then(|b| b.clip.as_ref())) {
+            if !Arc::ptr_eq(own, b) && own == b {
+                *own = b.clone();
+            }
+        }
+    }
+
     /// Every colour written on the stroke: the one it lays down, and the
     /// ones inside the region it is confined to.
     pub fn each_color_mut(&mut self, f: &mut impl FnMut(&mut AuthoredColor)) {
         f(&mut self.color);
         if let Some(held) = &mut self.clip {
-            held.each_color_mut(f);
+            if held.holds_color() {
+                Arc::make_mut(held).each_color_mut(f);
+            }
         }
     }
 
@@ -1986,6 +2134,7 @@ pub enum NodeKind {
     /// off again, and the layer is re-rendered rather than kept as
     /// pixels.
     Paint {
+        #[serde(with = "strokes_written")]
         strokes: Vec<PaintStroke>,
     },
     /// A layer that paints with what is already under it. Each stroke
@@ -1994,6 +2143,7 @@ pub enum NodeKind {
     /// clone follows, which is what makes this non-destructive where a
     /// stamped copy of pixels would not be.
     Clone {
+        #[serde(with = "strokes_written")]
         strokes: Vec<PaintStroke>,
     },
     Vector {
@@ -2547,6 +2697,11 @@ impl Mask {
             }
     }
 
+    /// Whether [`Self::each_color_mut`] has any to go through.
+    fn holds_color(&self) -> bool {
+        matches!(&self.kind, MaskKind::Painted { strokes } if !strokes.is_empty())
+    }
+
     pub fn each_color_mut(&mut self, f: &mut impl FnMut(&mut AuthoredColor)) {
         match &mut self.kind {
             MaskKind::Vector { .. } | MaskKind::Raster { .. } | MaskKind::Gradient { .. } => {}
@@ -2586,10 +2741,9 @@ impl Mask {
         {
             for (stroke, old) in strokes.iter_mut().zip(was) {
                 stroke.radii.clone_from(&old.radii);
-                if let (Some(held), Some(old_held)) = (&mut stroke.clip, &old.clip) {
-                    **held = old_held.moved_through(m);
-                }
+                stroke.clip.clone_from(&old.clip);
             }
+            each_region(strokes, |held| held.moved_through(m));
         }
         out
     }
@@ -2607,11 +2761,11 @@ impl Mask {
         fn soften(mask: &mut Mask, k: f32) {
             mask.feather *= k;
             if let MaskKind::Painted { strokes } = &mut mask.kind {
-                for stroke in strokes {
-                    if let Some(held) = &mut stroke.clip {
-                        soften(held, k);
-                    }
-                }
+                each_region(strokes, |held| {
+                    let mut held = held.clone();
+                    soften(&mut held, k);
+                    held
+                });
             }
         }
         let k = Transform::length_correction(m, from, to);
@@ -2707,7 +2861,7 @@ impl Mask {
             }
             MaskKind::Painted { strokes } => {
                 let k = m.max_scale();
-                for stroke in strokes {
+                for stroke in strokes.iter_mut() {
                     for p in &mut stroke.points {
                         *p = [m.a * p[0] + m.c * p[1] + m.e, m.b * p[0] + m.d * p[1] + m.f];
                     }
@@ -2717,16 +2871,14 @@ impl Mask {
                     for r in &mut stroke.radii {
                         *r *= k;
                     }
-                    // And the region the stroke was confined to is
-                    // another coverage over the same space, so it goes
-                    // the same way. Recursion, but only as deep as a
-                    // region brushed inside a region inside a region —
-                    // and serde will not read a file nested past its own
-                    // limit, so what arrives is as shallow as it looks.
-                    if let Some(held) = &mut stroke.clip {
-                        **held = held.carried_through(m);
-                    }
                 }
+                // And the region the stroke was confined to is
+                // another coverage over the same space, so it goes
+                // the same way. Recursion, but only as deep as a
+                // region brushed inside a region inside a region —
+                // and serde will not read a file nested past its own
+                // limit, so what arrives is as shallow as it looks.
+                each_region(strokes, |held| held.carried_through(m));
             }
         }
         out
@@ -2752,7 +2904,10 @@ pub enum MaskKind {
     /// each stroke either hides what it covers (an eraser) or shows it
     /// again (a brush) — which is how a piece is taken out of a layer
     /// without touching the layer.
-    Painted { strokes: Vec<PaintStroke> },
+    Painted {
+        #[serde(with = "strokes_written")]
+        strokes: Vec<PaintStroke>,
+    },
     /// Coverage that fades: all of it at `from`, none at `to`, eased in
     /// between — along the line from one to the other (`radial` false:
     /// a graduated filter, as for a sky), or outward from `from` to the

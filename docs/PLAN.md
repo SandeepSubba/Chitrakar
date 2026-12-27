@@ -835,6 +835,9 @@ without reading anything else.*
      a page of bold italic captions slow to move, a Photoshop file, a CMYK TIFF
      and a PNG of a large page that stopped the engine, and what the round
      before had broken.
+     The hundred-and-sixty-fifth: each dab in a grainy Wand region slower than
+     the last until no file could hold them, several raws given one look losing
+     pictures, a second large document opened beside the first losing some too.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13763,6 +13766,44 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-fifth audit (December 2026).** Its check of
+  round 164: Ctrl+Z takes back what was typed in the field it is pressed in, a run
+  at a time, and never moves the page behind a window (`typed`, `taken`); Enter in a
+  window whose own button has gone is the window's main button; a photograph takes
+  the kept PNGs and the history only where that is enough (`would_fit`); and a page
+  widened for its effects, short of memory, is widened by less rather than not at
+  all, where an inner shadow round a thirty-megapixel photograph hardly darkened
+  its edges (a forty-five-megapixel one, which stopped the engine, is written).
+  Its retouching pass: strokes laid within one picked region hold one copy of it
+  (`PaintStroke::clip` is an `Arc`; `strokes_written` writes `clip_as_before` for a
+  stroke kept to the region of the one before it). On a wand's region of half a
+  million points each dab took longer than the last, the eighth half a minute, and
+  fifty made a document no file could hold; each now takes under a second and the
+  region is in the file once. The panel reads a layer without its strokes
+  (`kind_brief_json`, `mask_brief_json`), the page reads a region's outline only
+  when it has changed (`selection_outline_mark`), and the manifest is held to its
+  most as it is written (`Bounded`).
+  Its raw files pass: pictures developed and not yet given to their layers count as
+  in use (`pictures_in_use`), where seventeen raws given one look lost some; a
+  document whose pictures were made of more than a gigabyte and a half opens piece
+  by piece beside another (`apartIfHeavy`), and a picture there is no memory to
+  read is kept as it was, not dropped; and a file's font is given another name only
+  where that name and its cuts are free (`taken_by_file`).
+  Its large documents pass: what is copied out of a frame is pasted back into it
+  (`copiedOutOf`), an adjustment too; undoing a duplicate, a group, a merge, a paste
+  or a Delete of several layers picks them all (`followHistory`), and a click on one
+  of several picks that one (`among`); and a page
+  straightened and let go of has its comps exactly as they were.
+  Limits written down: past thirty megapixels a very soft effect may still lose the
+  end of its tail when memory is short; a picture whose clip is of its own box and
+  placed by a style sheet's transform draws nothing; a page can stand thirty pixels
+  off the middle when a phone's keyboard comes and goes in steps; the Straighten and
+  Feather panels lie over the layers panel; a stroke on a photograph in a plain
+  group goes over the group; Before adjustments stays on while the page is worked
+  on; a clipped adjustment copied by itself is pasted unclipped; a lens with two
+  sets of figures in lensfun is given the nearest only; a picture left unread is
+  left out of a PSD, PDF or SVG without a word; Repeat leaves one copy picked; and a
+  build before this one reads a later stroke of a region as kept to none.
   **A hundred-and-sixty-fourth audit (December 2026).** Its check of
   round 163: a pen draws while a heel rests on a slider; a symbol font in a PDF is
   read by its own codes again, and by its encoding only where it has a table of
@@ -17819,9 +17860,8 @@ without reading anything else.*
   (kept and compared whole); wide brushes worked out every segment over
   every pixel in reach, and fell seconds behind (a pixel wholly covered
   already is not asked again — a hard brush keeps up, a soft one of
-  several hundred is still behind). Limits: a stroke painted inside a
-  picked region carries its own copy of the region, so many strokes in a
-  busy Wand region make large files, slow drafts and slow brushing; the
+  several hundred is still behind). Limits (the strokes of a picked region
+  each carried a copy of it until the hundred-and-sixty-fifth): the
   pen's eraser end does nothing; the clone source outlives an opened
   file; a mouse stroke starts with a small blob; a varying-width Brush
   stroke shows seams in a browser's SVG; a paint layer's box counts

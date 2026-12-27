@@ -435,8 +435,6 @@ export function keepPanelFocus(doc: Document = document): void {
         (el) =>
           !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) &&
           !el.isContentEditable &&
-          // (Nor what a window is there to do, for a key still held.)
-          !(inWindow && el.matches(".primary")) &&
           !el.closest(".history") &&
           (!el.closest(".palette") || el.closest(".palette") === ownPalette) &&
           !(part === list && /^(Show|Hide|Lock|Unlock) layer/.test(el.getAttribute("aria-label") ?? "")),
@@ -465,7 +463,9 @@ export function keepPanelFocus(doc: Document = document): void {
         return Math.abs(r.top + r.height / 2 - where[1]) * 4 + Math.abs(r.left + r.width / 2 - where[0]);
       };
       const nearest = stops.reduce((a, b) => (far(b) < far(a) ? b : a));
-      const next = picked ?? nearest;
+      // In a window, what it is there to do: handed to the button beside it,
+      // Enter after "Work out the size" was Cancel's, and nothing was written.
+      const next = picked ?? (inWindow ? stops.find((s) => s.matches(".primary")) : undefined) ?? nearest;
       // A row is the keyboard's (`dataset.keys`) if what was lost was:
       // handed on from one pressed with the pointer, the next Delete is
       // nobody's, where it took the layer beside the one deleted.

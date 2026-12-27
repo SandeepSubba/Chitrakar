@@ -2395,21 +2395,70 @@ impl Session {
         if can(&pieces) {
             return true;
         }
-        if let Ok(mut kept) = self.written.lock() {
-            kept.clear();
+        // Without the PNGs kept, a save makes them again, and the largest
+        // takes twice its picture in one piece: let go of for a photograph
+        // then refused, or for one much smaller, there was no saving after.
+        let spare = self.spare_pictures();
+        let largest = self
+            .doc
+            .resources()
+            .filter(|(id, _)| !spare.contains(id))
+            .map(|(_, r)| r.rgba8.len())
+            .max()
+            .unwrap_or(0);
+        let mut again = pieces.clone();
+        match again.first_mut() {
+            Some(first) => *first = (*first).max(largest * 2),
+            None => return true,
         }
-        if can(&pieces) {
-            return true;
+        for history in [false, true] {
+            if history && spare.is_empty() || !self.would_fit(&again, history) {
+                continue;
+            }
+            if let Ok(mut kept) = self.written.lock() {
+                kept.clear();
+            }
+            loop {
+                if can(&again) {
+                    return true;
+                }
+                let left: usize = self
+                    .spare_pictures()
+                    .iter()
+                    .filter_map(|id| self.doc.resource(id))
+                    .map(|r| r.rgba8.len())
+                    .sum();
+                if !history || left == 0 {
+                    break;
+                }
+                let held = self.spare_pictures().len();
+                self.hold_history_within(left - 1);
+                if self.spare_pictures().len() == held {
+                    self.hold_history_within(0);
+                }
+                self.made_room = true;
+            }
         }
-        // The holes the pictures only steps hold would leave, those with no
-        // picture of the page's between them as one; and whether what does not
-        // fit in them can be had.
+        false
+    }
+
+    /// Whether pieces of these sizes (the largest first) could be had at once
+    /// with the PNGs kept let go of, and with `history` the pictures only
+    /// steps hold: the holes they would leave, those with nothing that stays
+    /// between them as one, and what can be had now for the rest.
+    fn would_fit(&self, pieces: &[usize], history: bool) -> bool {
         let spare = self.spare_pictures();
         let mut held: Vec<(usize, usize, bool)> = self
             .doc
             .resources()
-            .map(|(id, r)| (r.rgba8.as_ptr() as usize, r.rgba8.len(), spare.contains(id)))
+            .map(|(id, r)| {
+                let goes = history && spare.contains(id);
+                (r.rgba8.as_ptr() as usize, r.rgba8.len(), goes)
+            })
             .collect();
+        if let Ok(kept) = self.written.lock() {
+            held.extend(kept.places().map(|(at, size)| (at, size, true)));
+        }
         held.sort_unstable();
         let mut room: Vec<usize> = Vec::new();
         let mut from = None;
@@ -2426,7 +2475,7 @@ impl Session {
                 *last = at + size - start;
             }
         }
-        let mut left = pieces.clone();
+        let mut left = pieces.to_vec();
         left.retain(|piece| match room.iter_mut().find(|r| **r >= *piece) {
             Some(r) => {
                 *r -= piece;
@@ -2434,32 +2483,14 @@ impl Session {
             }
             None => true,
         });
-        if left.len() == pieces.len() || !can(&left) {
-            return false;
-        }
-        while !can(&pieces) {
-            let spare: usize = self
-                .spare_pictures()
-                .iter()
-                .filter_map(|id| self.doc.resource(id))
-                .map(|r| r.rgba8.len())
-                .sum();
-            if spare == 0 {
-                return false;
-            }
-            let held = self.spare_pictures().len();
-            self.hold_history_within(spare - 1);
-            if self.spare_pictures().len() == held {
-                self.hold_history_within(0);
-            }
-            self.made_room = true;
-        }
-        true
+        left.len() < pieces.len() && chitrakar_render::can_have_each(&left)
     }
 
-    /// The pictures only the history holds: neither the page, nor the
-    /// selection, nor a kept region shows them.
-    fn spare_pictures(&self) -> Vec<String> {
+    /// The pictures the document shows — on the page, in the selection or in a
+    /// kept region — and those about to be, developed for layers that are given
+    /// them together (`staged_develop`): held by nothing else yet, and taken
+    /// for spare, most of a shoot developed alike came out blank.
+    fn pictures_in_use(&self) -> std::collections::HashSet<String> {
         let mut used = std::collections::HashSet::new();
         let mut take = |id: &str| {
             used.insert(id.to_string());
@@ -2473,6 +2504,19 @@ impl Session {
         for region in self.doc.regions() {
             region.mask.each_resource(&mut take);
         }
+        for staged in &self.staged_develop {
+            if let Command::SetKind { kind, .. } = staged {
+                if let NodeKind::Raster(r) = &**kind {
+                    used.insert(r.resource_id.clone());
+                }
+            }
+        }
+        used
+    }
+
+    /// The pictures only the history holds.
+    fn spare_pictures(&self) -> Vec<String> {
+        let used = self.pictures_in_use();
         self.doc
             .resources()
             .map(|(id, _)| id)
@@ -2486,19 +2530,7 @@ impl Session {
         if all <= most {
             return;
         }
-        let mut used = std::collections::HashSet::new();
-        let mut take = |id: &str| {
-            used.insert(id.to_string());
-        };
-        for (_, node) in self.doc.nodes() {
-            node.each_resource(&mut take);
-        }
-        if let Some(selection) = self.doc.selection() {
-            selection.each_resource(&mut take);
-        }
-        for region in self.doc.regions() {
-            region.mask.each_resource(&mut take);
-        }
+        let used = self.pictures_in_use();
         // Only when what the page does not show is past the budget is any
         // step read: a page of seventeen photographs read its whole
         // history at every edit.
@@ -8720,7 +8752,7 @@ impl Session {
                     erase: true,
                     source: [0.0, 0.0],
                     heal: false,
-                    clip: Some(Box::new(hidden)),
+                    clip: Some(std::sync::Arc::new(hidden)),
                 };
                 self.apply_labeled(
                     Command::SetMask {
@@ -13162,7 +13194,7 @@ impl Session {
                                 erase: !existing.invert,
                                 source: [0.0, 0.0],
                                 heal: false,
-                                clip: Some(Box::new(confine)),
+                                clip: Some(std::sync::Arc::new(confine)),
                             }],
                         },
                         invert: false,
@@ -13249,7 +13281,7 @@ impl Session {
                     erase: true,
                     source: [0.0, 0.0],
                     heal: false,
-                    clip: Some(Box::new(confine)),
+                    clip: Some(std::sync::Arc::new(confine)),
                 };
                 let mut picked = selection.clone();
                 if how == Holding::Inside {
@@ -13271,7 +13303,7 @@ impl Session {
                 // a box hidden far off widened every brushed hole.
                 if let chitrakar_doc::MaskKind::Painted { strokes } = &mut over.kind {
                     if let Some(mut first) = strokes.first().cloned() {
-                        first.clip = Some(Box::new(chitrakar_doc::Mask {
+                        first.clip = Some(std::sync::Arc::new(chitrakar_doc::Mask {
                             invert: !existing.invert,
                             ..existing
                         }));
@@ -14304,7 +14336,7 @@ impl Session {
 
     /// What is picked out of the page, carried into `space`, ready to
     /// ride on a stroke laid down there.
-    fn region_in(&mut self, space: Transform) -> Option<Box<chitrakar_doc::Mask>> {
+    fn region_in(&mut self, space: Transform) -> Option<std::sync::Arc<chitrakar_doc::Mask>> {
         let picked = self.doc.selection()?.clone();
         // A region painted with strokes that each carry a region of their
         // own — a layer's mask picked out and painted into again — is
@@ -14321,7 +14353,7 @@ impl Session {
         } else {
             self.past_the_page(&picked)
         };
-        Self::carried_into(&region, space).map(Box::new)
+        Self::carried_into(&region, space).map(std::sync::Arc::new)
     }
 
     /// A region as a picture of its coverage over the page, kept as a
@@ -20454,6 +20486,62 @@ impl Session {
             .map_err(|e| EngineError::BadCommand(e.to_string()))
     }
 
+    /// [`Self::kind_json`] for a panel to read, which reads no strokes: a
+    /// layer brushed is given without them.
+    pub fn kind_brief_json(&self, id: NodeId) -> Result<String, EngineError> {
+        match &self.doc.node(id)?.kind {
+            NodeKind::Paint { .. } => Ok(r#"{"Paint":{"strokes":[]}}"#.into()),
+            NodeKind::Clone { .. } => Ok(r#"{"Clone":{"strokes":[]}}"#.into()),
+            _ => self.kind_json(id),
+        }
+    }
+
+    /// [`Self::mask_json`] for a panel to read, which reads how it is turned
+    /// and softened, and where an ellipse's or a gradient's handles go:
+    /// without its strokes, and a path without its points. A wand's region
+    /// on a grainy photograph is eleven megabytes of them, asked for each
+    /// time the panel was drawn.
+    pub fn mask_brief_json(&self, id: NodeId) -> Result<String, EngineError> {
+        use chitrakar_doc::MaskKind;
+        let kind = match self.doc.node(id)?.mask.as_ref() {
+            Some(mask) => match &mask.kind {
+                MaskKind::Painted { .. } => Some((
+                    mask,
+                    MaskKind::Painted {
+                        strokes: Vec::new(),
+                    },
+                )),
+                MaskKind::Vector {
+                    shape: chitrakar_doc::VectorShape::Path { closed, .. },
+                    transform,
+                } => Some((
+                    mask,
+                    MaskKind::Vector {
+                        shape: chitrakar_doc::VectorShape::Path {
+                            points: Vec::new(),
+                            closed: *closed,
+                            smooth: false,
+                            handles: Vec::new(),
+                            subpaths: Vec::new(),
+                        },
+                        transform: *transform,
+                    },
+                )),
+                _ => None,
+            },
+            None => None,
+        };
+        let Some((mask, kind)) = kind else {
+            return self.mask_json(id);
+        };
+        serde_json::to_string(&chitrakar_doc::Mask {
+            kind,
+            invert: mask.invert,
+            feather: mask.feather,
+        })
+        .map_err(|e| EngineError::BadCommand(e.to_string()))
+    }
+
     /// A node's mask as JSON (`null` when unmasked) — edited via `SetMask`.
     pub fn mask_json(&self, id: NodeId) -> Result<String, EngineError> {
         serde_json::to_string(&self.doc.node(id)?.mask)
@@ -21490,8 +21578,11 @@ impl Session {
             // bytes, and not one the file itself uses for something else
             // — a file carrying "Brand" and its own "Brand 2" had both
             // put under "Brand 2", and lost one of them.
+            // Nor one it uses for a cut of: put under "Brand 2" beside its own
+            // "Brand 2 Bold", the bold made of the one was drawn in the other.
             let taken_by_file = |name: &str| {
-                opened.fonts.iter().any(|(n, _)| n == name) || families.iter().any(|f| f == name)
+                let taken = |n: &str| n == name || past(n, name).is_some();
+                opened.fonts.iter().any(|(n, _)| taken(n)) || families.iter().any(|f| taken(f))
             };
             // (Asked of every name tried, whatever the file's own name has
             // here: a "Brand" kept apart from another was put under the
@@ -23000,10 +23091,18 @@ mod tests {
             before[1],
             "nothing changes until it is committed"
         );
+        // Room made meanwhile takes none of what is to be given them, though
+        // no layer names it yet: most of a shoot came out blank.
+        s.let_go_of_spare_pictures();
         assert_eq!(s.commit_staged_develop().unwrap(), 2);
         for id in &ids[1..] {
             assert_eq!(s.developed_settings(*id).unwrap(), look);
         }
+        assert!(
+            s.missing_pictures().is_empty(),
+            "{:?}",
+            s.missing_pictures()
+        );
         assert_eq!(
             s.developed_settings(ids[0]).unwrap(),
             RawDevelop::default(),
@@ -44063,7 +44162,7 @@ mod tests {
             erase: false,
             source: [0.0; 2],
             heal: false,
-            clip: Some(Box::new(chitrakar_doc::Mask {
+            clip: Some(std::sync::Arc::new(chitrakar_doc::Mask {
                 kind: chitrakar_doc::MaskKind::Vector {
                     shape: VectorShape::Rect {
                         width: 100.0,
@@ -54654,6 +54753,42 @@ mod tests {
                 again.import_notes()
             );
         }
+    }
+
+    /// A family kept under another name is not put with one the file has: a
+    /// "Heron" beside its own "Heron 2 Bold" is not "Heron 2", whose bold it
+    /// would be drawn in.
+    #[test]
+    fn a_family_kept_apart_joins_no_other_of_the_files() {
+        const SERIF: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSerif.ttf");
+        const BOLD: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSans-Bold.ttf");
+        const OBLIQUE: &[u8] =
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono-Oblique.ttf");
+        let mut doc = chitrakar_doc::Document::new(400, 160, ColorMode::Rgb);
+        let root = doc.root();
+        let mut bold = text_in("Heron");
+        if let NodeKind::Text(spec) = &mut bold.kind {
+            spec.bold = true;
+        }
+        for (index, node) in [bold, text_in("Heron 2 Bold")].into_iter().enumerate() {
+            doc.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+        }
+        let file = chitrakar_codecs::save_chitra_with_fonts(
+            &doc,
+            &[("Heron", SERIF), ("Heron 2 Bold", BOLD)],
+        )
+        .unwrap();
+        let page = |s: &Session| chitrakar_render::render(s.document()).unwrap().to_srgb8();
+        let was = page(&Session::load(&file).unwrap());
+        Session::register_font("Heron", OBLIQUE.to_vec()).unwrap();
+        let kept = Session::load(&file).unwrap();
+        assert_eq!(page(&kept), was);
+        assert_eq!(kept.fonts_used(), ["Heron 2 Bold", "Heron 3"]);
     }
 
     /// Nor in another file's cut of the same name written another way: the

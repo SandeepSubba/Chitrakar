@@ -34,7 +34,7 @@ chitrakar-codecs = { path = "core/codecs" }
 chitrakar-pdf-in = { path = "core/pdfin" }
 chitrakar-raw-in = { path = "core/rawin" }
 thiserror = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 [profile.release]

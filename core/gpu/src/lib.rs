@@ -16319,7 +16319,7 @@ mod tests {
         // coverages were read, and a feathered one answers that in
         // fractions.
         let band = |x: f32, w: f32| {
-            Box::new(chitrakar_doc::Mask {
+            std::sync::Arc::new(chitrakar_doc::Mask {
                 kind: chitrakar_doc::MaskKind::Vector {
                     shape: VectorShape::Rect {
                         width: w,
@@ -16342,7 +16342,7 @@ mod tests {
             if mask {
                 doc.apply(Command::SetMask {
                     id,
-                    mask: Some(band(0.0, 56.0)),
+                    mask: Some(Box::new((*band(0.0, 56.0)).clone())),
                 })
                 .unwrap();
             }
@@ -16441,7 +16441,7 @@ mod tests {
         // A stroke laid inside a region stays inside it, filled with
         // what it lifts as much as with a colour.
         let mut held = dab(&[[50.0, 36.0]], 12.0, lift);
-        held.clip = Some(Box::new(chitrakar_doc::Mask {
+        held.clip = Some(std::sync::Arc::new(chitrakar_doc::Mask {
             kind: chitrakar_doc::MaskKind::Vector {
                 shape: VectorShape::Rect {
                     width: 80.0,
@@ -16647,7 +16647,7 @@ mod tests {
             );
             doc
         };
-        let heal = |clip: Option<Box<chitrakar_doc::Mask>>| chitrakar_doc::PaintStroke {
+        let heal = |clip: Option<std::sync::Arc<chitrakar_doc::Mask>>| chitrakar_doc::PaintStroke {
             points: vec![[10.0, 32.0], [70.0, 32.0]],
             radii: vec![5.0],
             color: ink(0.0, 0.0, 0.0, 1.0),
@@ -16685,7 +16685,7 @@ mod tests {
         layer(
             &mut held,
             root,
-            heal(Some(Box::new(chitrakar_doc::Mask {
+            heal(Some(std::sync::Arc::new(chitrakar_doc::Mask {
                 kind: chitrakar_doc::MaskKind::Vector {
                     shape: rect(40.0, 48.0),
                     transform: Transform::translation(40.0, 0.0),
@@ -16792,7 +16792,7 @@ mod tests {
         // The left half of the page, with a soft edge down the middle so
         // the region is read as a coverage rather than as a yes or a no.
         let region = |feather: f32, invert: bool| {
-            Box::new(chitrakar_doc::Mask {
+            std::sync::Arc::new(chitrakar_doc::Mask {
                 kind: chitrakar_doc::MaskKind::Vector {
                     shape: VectorShape::Rect {
                         width: 30.0,
@@ -16805,7 +16805,7 @@ mod tests {
                 feather,
             })
         };
-        let stroke = |clip: Option<Box<chitrakar_doc::Mask>>, erase: bool| {
+        let stroke = |clip: Option<std::sync::Arc<chitrakar_doc::Mask>>, erase: bool| {
             chitrakar_doc::PaintStroke {
                 // Right across the page, so half of it is outside the
                 // region whichever way round the region is.
@@ -16936,7 +16936,7 @@ mod tests {
         let (mut both, id) = page(vec![stroke(Some(region(0.0, false)), false)]);
         both.apply(Command::SetMask {
             id,
-            mask: Some(region(0.0, true)),
+            mask: Some(Box::new((*region(0.0, true)).clone())),
         })
         .unwrap();
         assert!(
@@ -16972,7 +16972,7 @@ mod tests {
         agreed
             .apply(Command::SetMask {
                 id,
-                mask: Some(region(8.0, false)),
+                mask: Some(Box::new((*region(8.0, false)).clone())),
             })
             .unwrap();
         let same = gpu.render(&agreed).unwrap();

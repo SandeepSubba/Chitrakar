@@ -1055,6 +1055,24 @@ impl WasmSession {
         serde_json::to_string(&rings).unwrap_or_else(|_| "[]".into())
     }
 
+    /// What tells one outline from another: the same for as long as the
+    /// outline is the same, so the page asks for the outline itself only
+    /// when it has changed. A grainy region's is megabytes of numbers,
+    /// and written, read and laid out again after every dab of a brush
+    /// it was most of what the dab cost.
+    pub fn selection_outline_mark(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut mark = std::collections::hash_map::DefaultHasher::new();
+        for ring in &self.inner.selection_outline() {
+            ring.len().hash(&mut mark);
+            for p in ring {
+                p[0].to_bits().hash(&mut mark);
+                p[1].to_bits().hash(&mut mark);
+            }
+        }
+        format!("{:x}", mark.finish())
+    }
+
     /// Whether the page point is inside what is picked out — which is
     /// what tells dragging the region apart from drawing a new one.
     pub fn selection_covers(&self, x: f64, y: f64) -> bool {
@@ -1488,6 +1506,16 @@ impl WasmSession {
             .mask_feathered(NodeId(id as u64), feather as f32)
             .map_err(to_js)?;
         serde_json::to_string(&mask).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// `kind_json` for the panel to read (`Session::kind_brief_json`).
+    pub fn kind_brief_json(&self, id: f64) -> Result<String, JsError> {
+        self.inner.kind_brief_json(NodeId(id as u64)).map_err(to_js)
+    }
+
+    /// `mask_json` for the panel to read (`Session::mask_brief_json`).
+    pub fn mask_brief_json(&self, id: f64) -> Result<String, JsError> {
+        self.inner.mask_brief_json(NodeId(id as u64)).map_err(to_js)
     }
 
     /// A node's mask as JSON, `null` when unmasked.
