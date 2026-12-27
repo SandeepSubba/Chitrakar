@@ -30810,6 +30810,95 @@ assert(
   await ctx.close();
 }
 
+// 9fy. The hundred-and-sixty-second audit. Enter on the crop's Cancel lets the
+// frame go; an Enter that ends a pen path presses no button clicked before it;
+// the second press of a double-click falls on nothing that came up under it;
+// and an opacity held as layers are grouped is the layer's.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => {
+    alarms.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + r.width * x, r.y + r.height * y];
+  const drag = async (a, b) => {
+    await p.mouse.move(...at(...a));
+    await p.mouse.down();
+    await p.mouse.move(...at(...b), { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  await p.keyboard.press("r");
+  await drag([0.2, 0.2], [0.6, 0.6]);
+  // A frame drawn, Cancel reached with Tab, and Enter.
+  await p.keyboard.press("c");
+  await drag([0.3, 0.3], [0.7, 0.7]);
+  await p.locator(".tool-commit:not(.primary)", { hasText: "Cancel" }).first().waitFor();
+  await p.evaluate(() => [...document.querySelectorAll(".tool-commit.primary")].find((b) => b.offsetParent)?.focus());
+  await p.keyboard.press("Tab");
+  const on = await p.evaluate(() => document.activeElement?.textContent ?? "");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(250);
+  const w = await p.locator("#engine-page").evaluate((el) => el.getBoundingClientRect().width);
+  assert(/Cancel/.test(on) && Math.abs(w - r.width) < 1 && !(await p.locator(".tool-commit").count()), `Enter on Cancel lets the crop frame go (${on}; ${r.width}, ${w})`);
+  // A path, the palette's + clicked, and Enter: a path, and one swatch.
+  await p.keyboard.press("p");
+  await p.mouse.click(...at(0.15, 0.8));
+  await p.waitForTimeout(600);
+  await p.mouse.click(...at(0.45, 0.85));
+  await p.waitForTimeout(150);
+  const swatches = () => p.locator('.palette [aria-label^="Colour "]').count();
+  await p.locator('[aria-label="Add to the palette"]').first().click();
+  await p.waitForTimeout(250);
+  const one = await swatches();
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(250);
+  const ended = [await names(), await swatches()];
+  assert(ended[0].length === 2 && /^Path/.test(ended[0][0]) && one >= 1 && ended[1] === one, `Enter ends the path and presses nothing else (${ended[0]}; ${one}, ${ended[1]})`);
+  // Double presses: an ellipse mask, and a menu's row with Paint in hand.
+  await p.keyboard.press("v");
+  await p.locator(".panel ul li .layer-name", { hasText: /^Rect/ }).first().click();
+  await p.waitForTimeout(150);
+  const ellipse = p.locator(".panel button", { hasText: "Ellipse mask" }).first();
+  await ellipse.scrollIntoViewIfNeeded();
+  await ellipse.dblclick();
+  await p.waitForTimeout(250);
+  const inverted = await p.locator('.panel input[aria-label="Invert mask"]').first().isChecked();
+  assert(inverted === false, "a mask's button pressed twice makes the mask, and does not invert it");
+  await p.waitForTimeout(500);
+  await p.keyboard.press("n");
+  const before = (await names()).length;
+  await p.click('.menu-label:text-is("Edit")');
+  await p.waitForTimeout(120);
+  await p.locator(".menu-item", { hasText: "Copy style" }).first().dblclick();
+  await p.waitForTimeout(300);
+  assert((await names()).length === before && !(await p.locator(".menu-pop").count()), "a menu's row pressed twice lays no paint under it");
+  // The opacity slider held down by a key as the layer is grouped.
+  await p.keyboard.press("v");
+  await p.locator(".panel ul li .layer-name", { hasText: /^Path/ }).first().click();
+  await p.waitForTimeout(150);
+  const opacity = p.locator('.panel input[aria-label="Layer opacity"]').first();
+  await opacity.focus();
+  await p.keyboard.down("PageDown");
+  await p.waitForTimeout(60);
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(200);
+  await p.keyboard.up("PageDown");
+  await p.waitForTimeout(200);
+  const group = await p.locator('.panel input[aria-label="Layer opacity"]').first().inputValue();
+  assert(Number(group) === 1, `the group made is whole (${group})`);
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

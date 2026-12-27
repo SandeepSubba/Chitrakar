@@ -2362,8 +2362,21 @@ impl Session {
     /// only the history needs, the oldest steps go, and a picture neither
     /// the page nor any step left names goes with them.
     fn hold_history_in_memory(&mut self) {
+        self.hold_history_within(HISTORY_PICTURES_MOST);
+    }
+
+    /// Let go of the steps that hold pictures the page no longer shows, for
+    /// room to save in: whether there were any.
+    pub fn let_go_of_spare_pictures(&mut self) -> bool {
+        let count = |s: &Self| s.doc.resources().count();
+        let had = count(self);
+        self.hold_history_within(0);
+        count(self) < had
+    }
+
+    fn hold_history_within(&mut self, most: usize) {
         let all: usize = self.doc.resources().map(|(_, r)| r.rgba8.len()).sum();
-        if all <= HISTORY_PICTURES_MOST {
+        if all <= most {
             return;
         }
         let mut used = std::collections::HashSet::new();
@@ -2388,7 +2401,7 @@ impl Session {
             .filter(|(id, _)| !used.contains(id.as_str()))
             .map(|(_, r)| r.rgba8.len())
             .sum();
-        if spare_size <= HISTORY_PICTURES_MOST {
+        if spare_size <= most {
             return;
         }
         // Each step's inverse is read once, and each spare picture counted
@@ -2427,7 +2440,7 @@ impl Session {
                 }
                 !free
             });
-            if spare.iter().map(|(_, n, _, _)| n).sum::<usize>() <= HISTORY_PICTURES_MOST {
+            if spare.iter().map(|(_, n, _, _)| n).sum::<usize>() <= most {
                 return;
             }
             // Then the redo list a step cleared, which only a step taken
@@ -2443,7 +2456,8 @@ impl Session {
             // just made: past the budget in one step, twelve photographs
             // deleted let go of the whole history, the Delete with it,
             // and could not be brought back.
-            if self.undo.len() <= 1 {
+            // (Unless a save has no room beside it.)
+            if self.undo.len() <= usize::from(most > 0) {
                 return;
             }
             self.forgotten = self.undo.remove(0).serial;
@@ -5746,9 +5760,11 @@ impl Session {
             stack.sort();
             stack.dedup();
             while let Some(id) = stack.pop() {
-                match self.doc.node(id).map(|n| &n.kind) {
-                    Ok(NodeKind::Vector { .. }) => out.push(id),
-                    Ok(NodeKind::Group | NodeKind::Artboard { .. }) => stack.extend(
+                // (Nor what is hidden in it, or not the one shown alone.)
+                match self.doc.node(id).ok().map(|n| &n.kind) {
+                    Some(NodeKind::Vector { .. }) if !shown(id) => {}
+                    Some(NodeKind::Vector { .. }) => out.push(id),
+                    Some(NodeKind::Group | NodeKind::Artboard { .. }) => stack.extend(
                         self.doc
                             .children_of(id)
                             .map(|c| c.to_vec())
@@ -15359,29 +15375,53 @@ impl Session {
             feather: 0.0,
         };
         let label = format!("Mask {} with {}", self.doc.node(below)?.name, node.name);
-        if !node.clipped && !self.doc.node(below)?.clipped {
-            if let Some(parent) = self.doc.parent_of(shape) {
-                self.clips_kept = self
-                    .doc
-                    .children_of(parent)?
-                    .iter()
-                    .skip_while(|id| **id != shape)
-                    .skip(1)
-                    .take_while(|id| self.doc.node(**id).is_ok_and(|n| n.clipped))
-                    .copied()
-                    .collect();
+        let under = self.doc.node(below)?;
+        // What a layer clipped to `below` is cut to: nothing, where it is an
+        // adjustment or a frame, and what `below` is clipped to itself where
+        // it is clipped.
+        let holds = !under.clipped
+            && !matches!(
+                under.kind,
+                NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Artboard { .. }
+            );
+        let parent = self
+            .doc
+            .parent_of(shape)
+            .ok_or_else(|| EngineError::BadCommand("the page is no mask".into()))?;
+        let siblings = self.doc.children_of(parent)?;
+        let at = siblings.iter().position(|id| *id == shape).unwrap_or(0);
+        let run: Vec<NodeId> = siblings[at + 1..]
+            .iter()
+            .take_while(|id| !node.clipped && self.doc.node(**id).is_ok_and(|n| n.clipped))
+            .copied()
+            .collect();
+        let mut cmds = vec![Command::SetMask {
+            id: below,
+            mask: Some(Box::new(mask.clone())),
+        }];
+        if holds {
+            self.clips_kept = run;
+        } else if !run.is_empty() {
+            // There, a group wearing the same outline holds them.
+            let group = self.doc.peek_next_id();
+            let mut holder = Node::group(&node.name);
+            holder.mask = Some(mask);
+            cmds.push(Command::AddNode {
+                parent,
+                index: at,
+                node: Box::new(holder),
+            });
+            for (index, id) in run.into_iter().enumerate() {
+                cmds.push(Command::SetClipped { id, clipped: false });
+                cmds.push(Command::MoveNode {
+                    id,
+                    parent: group,
+                    index,
+                });
             }
         }
-        let done = self.apply_labeled(
-            Command::Batch(vec![
-                Command::SetMask {
-                    id: below,
-                    mask: Some(Box::new(mask)),
-                },
-                Command::RemoveNode { id: shape },
-            ]),
-            Some(label),
-        );
+        cmds.push(Command::RemoveNode { id: shape });
+        let done = self.apply_labeled(Command::Batch(cmds), Some(label));
         self.clips_kept.clear();
         done
     }
@@ -19649,6 +19689,21 @@ impl Session {
     ) -> Result<NodeId, EngineError> {
         self.import_notes.clear();
         let (width, height) = (img.width, img.height);
+        // And room for the document to be saved with it: twenty photographs
+        // went in without a word, and no save could be made of them.
+        if chitrakar_render::crowded() {
+            let own = img.rgba8.len();
+            let mut pieces = vec![own, own * 2];
+            pieces.extend([64 << 20; 5]);
+            if !chitrakar_render::can_have_each(&pieces) {
+                chitrakar_render::pyramid::let_go();
+                if !chitrakar_render::can_have_each(&pieces) {
+                    return Err(EngineError::BadCommand(format!(
+                        "there is not enough memory left for a picture of {width} × {height} beside what this document holds, and to save it after: save this one, and place the rest in another"
+                    )));
+                }
+            }
+        }
         let resource_id = self.doc.add_resource(width, height, img.rgba8);
         if let Some(capture) = capture {
             self.doc.set_capture(&resource_id, capture);
@@ -21209,9 +21264,11 @@ impl Session {
                         .iter()
                         .any(|k| k != name && k.to_lowercase() == name.to_lowercase()))
         };
-        // The families the document names, longest first, so a face is
-        // counted under the most particular family it belongs to ("Brand
-        // Serif Italic" under "Brand Serif" rather than "Brand").
+        // The families the document names, by the name their cuts are named
+        // from ("Brand" for "Brand", "Brand Bold" and "Brand-Italic"): what a
+        // name stands for moves together, and a face renamed still says which
+        // cut it is — "Brand-Bold" kept as "Brand-Bold 2" was taken for a
+        // regular one and thickened again, its own bold italic left behind.
         // Named, not worked out: an italic's twin ("Brand Oblique") is
         // found from its family's name, so it moves with the family.
         let mut families: Vec<String> = opened
@@ -21234,20 +21291,26 @@ impl Session {
             .collect();
         families.sort();
         families.dedup();
-        families.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        // A cut of a family is the family's name and one of the suffixes
-        // a cut is looked up by (`setting` in core/render): any longer
-        // name beginning with it was counted, and a file carrying "Noto
+        let mut stems: Vec<String> = families
+            .iter()
+            .map(|f| chitrakar_render::text::cut_of(f).0.to_string())
+            .collect();
+        stems.sort();
+        stems.dedup();
+        // What a name says past its stem, where it is a cut of it: the
+        // suffixes a cut is looked up by (`cut_names` in core/render), and any
+        // other longer name is another family's — a file carrying "Noto
         // Sans" and "Noto Sans Arabic" had its "Noto Sans" kept as "Noto
         // Sans 2" because another machine's Arabic differed.
-        let of_family = |face: &str, family: &str| {
-            face == family
-                || face.strip_prefix(family).is_some_and(|r| {
-                    matches!(
-                        r,
-                        " Bold" | " Italic" | " Bold Italic" | " Oblique" | " Bold Oblique"
-                    )
-                })
+        let past = |face: &str, stem: &str| -> Option<String> {
+            let rest = face.strip_prefix(stem)?;
+            let cut: String = rest.chars().filter(|c| !" -_".contains(*c)).collect();
+            matches!(
+                cut.as_str(),
+                "" | "Regular" | "Bold" | "Italic" | "BoldItalic" | "Oblique" | "BoldOblique"
+            )
+            .then_some(cut)
+            .filter(|cut| cut.is_empty() == rest.is_empty())
         };
         // Nor may a family's bold or italic text be drawn in a cut the
         // file does not carry and this process happens to hold: made from
@@ -21273,14 +21336,21 @@ impl Session {
             found.retain(|family| carried(family));
             found
         };
-        let mut renamed: Vec<(String, String)> = Vec::new();
-        for family in &families {
+        // Each stem put under another, and the families named by it.
+        let mut moved: Vec<(String, String)> = Vec::new();
+        for stem in &stems {
+            let named: Vec<&String> = families
+                .iter()
+                .filter(|f| chitrakar_render::text::cut_of(f).0 == stem)
+                .collect();
             let faces: Vec<&(String, Vec<u8>)> = opened
                 .fonts
                 .iter()
-                .filter(|(name, _)| of_family(name, family))
+                .filter(|(name, _)| past(name, stem).is_some())
                 .collect();
-            if !faces.iter().any(|(name, bytes)| differs(name, bytes)) && !recut.contains(family) {
+            if !faces.iter().any(|(name, bytes)| differs(name, bytes))
+                && !named.iter().any(|f| recut.contains(*f))
+            {
                 continue;
             }
             // A name of its own: not one a face here holds with other
@@ -21295,47 +21365,55 @@ impl Session {
             // "Brand 2" of a third, whose real bold redrew its made one.)
             let more_cuts_here = |to: &str| {
                 held_names.iter().any(|held| {
-                    held != to
-                        && of_family(held, to)
-                        && !faces
+                    past(held, to).is_some_and(|cut| {
+                        !faces
                             .iter()
-                            .any(|(name, _)| held[to.len()..] == name[family.len()..])
+                            .any(|(name, _)| past(name, stem).as_ref() == Some(&cut))
+                    })
                 })
             };
-            let Some(to) = (2..1000).map(|n| format!("{family} {n}")).find(|to| {
+            let Some(to) = (2..1000).map(|n| format!("{stem} {n}")).find(|to| {
                 faces.iter().all(|(name, bytes)| {
-                    let name = format!("{to}{}", &name[family.len()..]);
+                    let name = format!("{to}{}", &name[stem.len()..]);
                     !differs(&name, bytes) && !taken_by_file(&name)
                 }) && !taken_by_file(to)
                     // Nor one with cuts here the file's does not have.
                     && !more_cuts_here(to)
-                    && !renamed.iter().any(|(_, t)| t == to)
+                    && !moved.iter().any(|(_, t)| t == to)
             }) else {
                 continue;
             };
-            renamed.push((family.clone(), to));
+            moved.push((stem.clone(), to));
         }
+        let renamed: Vec<(String, String)> = families
+            .iter()
+            .filter_map(|f| {
+                let stem = chitrakar_render::text::cut_of(f).0;
+                let (_, to) = moved.iter().find(|(from, _)| from == stem)?;
+                Some((f.clone(), format!("{to}{}", &f[stem.len()..])))
+            })
+            .collect();
         for (name, bytes) in std::mem::take(&mut opened.fonts) {
-            // A cut of a family renamed is that family's cut under its new
-            // name as well, even where text names the cut as a family of
-            // its own ("FreeSerif Bold" picked by name): counted only
-            // under the longest family naming it, the Bold of a "FreeSerif"
-            // kept as "FreeSerif 2" stayed behind, and its bold text was
-            // drawn thickened from the upright.
-            let longest = families.iter().find(|f| of_family(&name, f));
-            for (from, to) in &renamed {
-                if of_family(&name, from) && Some(from) != longest {
-                    let cut = format!("{to}{}", &name[from.len()..]);
-                    if !has_font(&cut) || !differs(&cut, &bytes) {
-                        let _ = register_font(&cut, bytes.clone());
-                    }
+            // Under every name it goes by now: "Acme-SemiBoldItalic" is a cut
+            // of "Acme-SemiBold", and may be a family of its own as well.
+            let own = chitrakar_render::text::cut_of(&name).0;
+            let mut names: Vec<String> = moved
+                .iter()
+                .filter(|(from, _)| past(&name, from).is_some())
+                .map(|(from, to)| format!("{to}{}", &name[from.len()..]))
+                .collect();
+            if !moved.iter().any(|(from, _)| from == own)
+                && (names.is_empty() || families.contains(&name))
+            {
+                names.push(name.clone());
+            }
+            let last = names.pop().unwrap_or_else(|| name.clone());
+            for cut in names {
+                if !has_font(&cut) || !differs(&cut, &bytes) {
+                    let _ = register_font(&cut, bytes.clone());
                 }
             }
-            let name = longest
-                .and_then(|f| renamed.iter().find(|(from, _)| from == f))
-                .map_or(name.clone(), |(from, to)| {
-                    format!("{to}{}", &name[from.len()..])
-                });
+            let name = last;
             if (!has_font(&name) || !differs(&name, &bytes))
                 && register_font(&name, bytes).is_err()
                 && name != chitrakar_render::text::DEFAULT_FONT
@@ -54487,8 +54565,8 @@ mod tests {
     }
 
     /// A file whose family is renamed on opening, because a face here
-    /// already holds its name, brings its Bold cut under the new name too
-    /// — even where other text names that cut as a family of its own. The
+    /// already holds its name, brings its Bold cut under the new name too,
+    /// and the text that names that cut as a family of its own. The
     /// cut was left behind under the old name, and the family's bold text
     /// was drawn thickened from the upright, and saved that way.
     #[test]
@@ -54525,10 +54603,17 @@ mod tests {
             Some(OBLIQUE),
             "the Bold goes with its family"
         );
-        assert_eq!(
-            chitrakar_render::text::font_bytes("Cut Brand Bold"),
-            Some(OBLIQUE),
-            "and stays for the text that names it"
+        let named: Vec<String> = session
+            .doc
+            .nodes()
+            .filter_map(|(_, n)| match &n.kind {
+                NodeKind::Text(spec) => Some(spec.font.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            named.contains(&"Cut Brand 2 Bold".to_string()),
+            "and the text that names it names it so: {named:?}"
         );
     }
 
@@ -55700,6 +55785,57 @@ mod save_probe {
         assert!(s.undo().unwrap());
         assert!(s.document().node(disc).is_ok());
         assert!(s.document().node(photo).unwrap().mask.is_none());
+    }
+
+    /// And over a layer that nothing can be clipped to — an adjustment, or one
+    /// clipped itself — what was clipped to the shape is held by a group
+    /// wearing the same outline.
+    #[test]
+    fn a_shape_masking_an_adjustment_still_holds_its_run() {
+        let (mut s, [photo, disc, stripe]) = disc_and_stripe();
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::adjustment(
+                "invert",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            )),
+        })
+        .unwrap();
+        let invert = s.document().children_of(root).unwrap()[1];
+        s.mask_with_shape(disc, invert).unwrap();
+        let held = s.document().parent_of(stripe).unwrap();
+        let group = s.document().node(held).unwrap();
+        assert!(held != root && group.mask.is_some());
+        assert!(!s.document().node(stripe).unwrap().clipped);
+        assert_eq!(
+            s.document().children_of(root).unwrap(),
+            [photo, invert, held]
+        );
+        assert!(s.undo().unwrap());
+        assert_eq!(
+            s.document().children_of(root).unwrap(),
+            [photo, invert, disc, stripe]
+        );
+        assert!(s.document().node(stripe).unwrap().clipped);
+    }
+
+    /// Pictures only the undo steps hold are let go of when a save has no
+    /// room beside them, and the ones on the page are not.
+    #[test]
+    fn pictures_only_undo_holds_can_be_let_go_of() {
+        let mut s = Session::new(40, 40, ColorMode::Rgb);
+        let mut ids = Vec::new();
+        for v in [10u8, 200] {
+            let png = chitrakar_codecs::encode_png(8, 8, &[v; 256]).unwrap();
+            ids.push(s.place_image(&png, "p").unwrap());
+        }
+        assert!(!s.let_go_of_spare_pictures());
+        s.apply(Command::RemoveNode { id: ids[0] }).unwrap();
+        assert!(s.let_go_of_spare_pictures());
+        assert_eq!(s.document().resources().count(), 1);
+        assert!(s.document().node(ids[1]).is_ok() && s.missing_pictures().is_empty());
     }
 
     /// The knife cuts what is seen, and a shape once however it is picked.

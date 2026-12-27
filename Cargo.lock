@@ -307,6 +307,7 @@ dependencies = [
  "chitrakar-raw-in",
  "chitrakar-render",
  "image-webp",
+ "js-sys",
  "libc",
  "serde",
  "serde_json",

@@ -1676,18 +1676,7 @@ fn setting(spec: &TextSpec) -> Setting {
         return own(false, false);
     }
     let both = (spec.bold || has_bold) && (spec.italic || has_italic);
-    // Most specific first: a family that has the cut asked for supplies
-    // both, one that has only half of it supplies that half.
-    let candidates: &[(&[&str], bool, bool)] = match (both, thicken) {
-        (true, _) if has_bold || has_italic => &[(&["Bold Italic", "Bold Oblique"], false, false)],
-        (true, _) => &[
-            (&["Bold Italic", "Bold Oblique"], false, false),
-            (&["Italic", "Oblique"], true, false),
-            (&["Bold"], false, true),
-        ],
-        (false, true) => &[(&["Bold"], false, false)],
-        (false, false) => &[(&["Italic", "Oblique"], false, false)],
-    };
+    let candidates = cuts_asked(both, thicken, has_bold || has_italic);
     let made = (upright_for(spec), lean, thicken);
     for (cuts, thicken, lean) in candidates {
         if let Some((name, fonts)) = twin_of(base, cuts) {
@@ -1703,10 +1692,31 @@ fn setting(spec: &TextSpec) -> Setting {
     own(lean, thicken)
 }
 
+/// The cuts a face's bold or italic is looked for among, most specific
+/// first: a family that has the cut asked for supplies both, one that has
+/// only half of it supplies that half. With each, whether what it lacks is
+/// then thickened, and leaned. `cut` where the face is a cut itself.
+fn cuts_asked(
+    both: bool,
+    bolder: bool,
+    cut: bool,
+) -> &'static [(&'static [&'static str], bool, bool)] {
+    match (both, bolder) {
+        (true, _) if cut => &[(&["Bold Italic", "Bold Oblique"], false, false)],
+        (true, _) => &[
+            (&["Bold Italic", "Bold Oblique"], false, false),
+            (&["Italic", "Oblique"], true, false),
+            (&["Bold"], false, true),
+        ],
+        (false, true) => &[(&["Bold"], false, false)],
+        (false, false) => &[(&["Italic", "Oblique"], false, false)],
+    }
+}
+
 /// A face's family, and whether its name says it is that family's bold and
 /// its italic: "Acme Bold Italic", and "Acme-BoldItalic" as the files a
 /// family is handed out in are named. "Acme-Regular" is "Acme", neither.
-fn cut_of(name: &str) -> (&str, bool, bool) {
+pub fn cut_of(name: &str) -> (&str, bool, bool) {
     const CUTS: [(&str, bool, bool); 8] = [
         ("Bold Italic", true, true),
         ("BoldItalic", true, true),
@@ -1809,19 +1819,23 @@ pub fn cut_elsewhere(spec: &TextSpec, carried: &dyn Fn(&str) -> bool) -> Vec<Str
         if base.is_empty() || base == DEFAULT_FONT || families.iter().any(|f| f == base) {
             continue;
         }
-        let cuts: &[&str] = match (styling.bold, styling.italic) {
-            (true, true) => &["Bold Italic", "Bold Oblique", "Italic", "Oblique", "Bold"],
-            (true, false) => &["Bold"],
-            (false, true) => &["Italic", "Oblique"],
-            (false, false) => continue,
-        };
+        // As `setting` asks: an italic face set bold is after the bold
+        // italic, and asked for a "Bold" here, the very fonts a file was made
+        // with counted as fewer cuts than it had.
+        let (_, has_bold, has_italic) = cut_of(base);
+        let (lean, thicken) = (styling.italic && !has_italic, styling.bold && !has_bold);
+        if !lean && !thicken {
+            continue;
+        }
+        let both = (styling.bold || has_bold) && (styling.italic || has_italic);
+        let cuts: Vec<&str> = cuts_asked(both, thicken, has_bold || has_italic)
+            .iter()
+            .flat_map(|(cuts, ..)| cuts.iter().copied())
+            .collect();
         // The first cut there is, asked for in the order `setting` asks.
         let first = |held: &dyn Fn(&str) -> bool| {
-            cuts.iter().position(|cut| {
-                let (_, bold, italic) = cut_of(base);
-                (bold, italic) == (cut.contains("Bold"), *cut != "Bold")
-                    || cut_names(base, cut).iter().any(|name| held(name))
-            })
+            cuts.iter()
+                .position(|cut| cut_names(base, cut).iter().any(|name| held(name)))
         };
         if first(carried) != first(&|name| carried(name) || has_font(name)) {
             families.push(base.to_string());

@@ -1177,12 +1177,23 @@ impl Page {
         if (read[2] - read[0]) * (read[3] - read[1]) * over * over > PRINT_PIXELS_MOST {
             return Ok(false);
         }
-        let (rgba, ..) = self.pixels_within(&children[..i], [x0, y0, x1, y1])?;
-        Ok(rgba
-            .as_chunks::<4>()
-            .0
+        let (under, ..) = self.pixels_within(&children[..i], [x0, y0, x1, y1])?;
+        let alphas = |rgba: &[u8]| rgba.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
+        let under = alphas(&under);
+        if under.iter().any(|a| *a != 0 && *a != 255) {
+            return Ok(false);
+        }
+        // And only where the picture covers what was drawn there: over a page
+        // of no ground, a bar blurred by a filter in a frame was a halo round
+        // the same bar, sharp.
+        if under.iter().all(|a| *a == under[0]) {
+            return Ok(true);
+        }
+        let (over, ..) = self.pixels_within(&children[..=i], [x0, y0, x1, y1])?;
+        Ok(under
             .iter()
-            .all(|p| p[3] == 0 || p[3] == 255))
+            .zip(alphas(&over))
+            .all(|(u, o)| *u == 0 || o == 255))
     }
 
     /// The page as `shown` of the top-level layers make it, over the part

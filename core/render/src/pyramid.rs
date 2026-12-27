@@ -173,8 +173,16 @@ pub fn of(id: &str, res: &Resource) -> Option<Arc<Pyramid>> {
     // Where there is no room for them the picture is drawn from its own
     // texels, slowly: two dozen photographs on one page filled the memory,
     // and their levels stopped the engine at the first frame.
+    // (Nor where they would take the last of it, which a save needs.)
     let want = res.rgba8.len() / 3 * 2 + (1 << 20);
-    if !crate::can_have_each(&[want / 4 * 3, want / 4]) {
+    let room = || {
+        let mut pieces = vec![want / 4 * 3, want / 4];
+        if crate::crowded() {
+            pieces.extend([64 << 20; 4]);
+        }
+        crate::can_have_each(&pieces)
+    };
+    if !room() {
         let mut guard = kept();
         let kept = guard.get_or_insert_with(Kept::default);
         let now = frame();
@@ -191,7 +199,7 @@ pub fn of(id: &str, res: &Resource) -> Option<Arc<Pyramid>> {
             }
         }
         drop(guard);
-        if !crate::can_have_each(&[want / 4 * 3, want / 4]) {
+        if !room() {
             return None;
         }
     }

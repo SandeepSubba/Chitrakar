@@ -313,8 +313,16 @@ fn picture_png(
         return Ok(png.clone());
     }
     // Room for one that does not compress, and for it to be grown into.
+    // (Short of it, what can be made again goes first: the smaller copies
+    // pictures are drawn from, then the PNGs kept from the last save.)
     if !room_for(doc, kept, res.rgba8.len() * 2, 0) {
-        return Err(no_room());
+        chitrakar_render::pyramid::let_go();
+        if !room_for(doc, kept, res.rgba8.len() * 2, 0) {
+            kept.by_id.clear();
+            if !room_for(doc, kept, res.rgba8.len() * 2, 0) {
+                return Err(no_room());
+            }
+        }
     }
     let png = std::sync::Arc::new(
         crate::encode_png(res.width, res.height, &res.rgba8)

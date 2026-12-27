@@ -2054,7 +2054,12 @@ fn fs_brush(in: VsOut) -> @location(0) vec4f {
     // ends rather than tucked inside them.
     let w = in.grad.w;
     let in_by = r + 0.5 * w - seg_distance(in.local, a, b);
-    let c = clamp(in_by / (r * in.grad.z + w), 0.0, 1.0);
+    var c = clamp(in_by / (r * in.grad.z + w), 0.0, 1.0);
+    // One thinner than a pixel lays as much as it is wide.
+    if r * (1.0 - in.grad.z) < 0.5 * w {
+        let half = r + 0.5 * w;
+        c *= min(r * (2.0 - in.grad.z) * (r * in.grad.z + w) / (half * half), 1.0);
+    }
     // And as a heal reads its rim, however hard the brush (`HEAL_RIM`).
     let rim = clamp(in_by / (r * max(in.grad.z, min(0.25, 6.0 / r)) + w), 0.0, 1.0);
     return vec4f(rim, c, c, c);

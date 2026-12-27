@@ -235,6 +235,9 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
+     The hundred-and-sixty-second: hair and wires in a mask breaking up on a
+     page seen small, photographs taken in until no save could be made of them,
+     an added font's bold redrawn in a made one, one press doing two things.
      The hundred-and-sixty-first: a document past two gigabytes that saved and
      would not open, frames written with a drag that was then called off, a PSD
      refused for one forgotten copy, an outline in steps in an SVG.
@@ -13751,6 +13754,36 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-second audit (December 2026).** Its check of
+  round 161: a large document opened within seconds of another breaks off the draft
+  still being written of it, and waits (`roomForLarge`); a clone goes on into its
+  layer only where that is over the turned frame; Mask below, over an adjustment, a
+  frame or a layer clipped itself, puts what was clipped to the shape in a group of
+  the same outline; the knife passes over what is hidden in a picked group; an
+  outline is rounded in an SVG by its width on the page, whatever group it is in;
+  a filter in a frame is a patch in a PDF only where it covers what is under it.
+  Its selections pass: a path mask is worked out as a path is filled, exactly along
+  a row (`path_plane`, `scan_polygons`), where a part thinner than the samples —
+  hair, a wire, a wand's grain — came out in dashes on a page seen at Fit or
+  written small; a spot thinner than two pixels is looked for (`slips_between`);
+  and a brush stroke under a pixel wide lays as much as it is wide, on both
+  renderers (`brush_edge`).
+  Its files pass: a photograph is refused where the document could not be saved
+  with it; short of room, a save lets go of the smaller copies pictures are drawn
+  from, the PNGs kept, and at the last the steps that hold pictures taken out, and
+  says so; a draft that no longer fits is said; a dropped document past two
+  gigabytes opens as one opened does; a file's fonts are kept under another name by
+  their family (`cut_of`: "Brand 2-Bold", not "Brand-Bold 2"), and their cuts asked
+  for as they are drawn (`cuts_asked`), where a real bold italic became a made one.
+  Its interface pass: Enter is a button's where it was reached with the keyboard
+  and the editor's where it was clicked (`pressesItself`); the second press of a
+  double-click is not heard where the first closed or moved what it was on; a held
+  opacity is the layers' it began on.
+  Limits written down: a dashed outline drawn small lays up to a quarter more; a
+  piece cut out of a layer clipped to a shape is pasted unclipped; Ctrl+J with a
+  region picked copies the whole layer; a marquee drawn wholly off the page is
+  kept; an effect's arrow pressed again after half a second falls on what has come
+  up under it.
   **A hundred-and-sixty-first audit (December 2026).** Its check of
   round 160: a document's file is read off the disk a stretch at a time
   (`apartFile`), where past two gigabytes the browser would not hand it over; the

@@ -2114,12 +2114,19 @@ impl WasmSession {
         serde_json::to_string(&self.inner.draft_parts()).unwrap_or_else(|_| "[]".into())
     }
 
-    /// One part's bytes, by its name.
-    pub fn draft_part(&self, name: &str) -> Result<Vec<u8>, JsError> {
+    /// One part's bytes, by its name: laid straight into the page's memory,
+    /// since a second copy in the engine's was more than there was room for.
+    pub fn draft_part(&self, name: &str) -> Result<js_sys::Uint8Array, JsError> {
         self.inner
             .draft_part(name)
-            .map(|b| b.to_vec())
+            .map(|b| js_sys::Uint8Array::from(b.as_slice()))
             .map_err(to_js)
+    }
+
+    /// Let go of undo steps holding pictures taken off the page, for room to
+    /// save in (see `Session::let_go_of_spare_pictures`).
+    pub fn let_go_of_spare_pictures(&mut self) -> bool {
+        self.inner.let_go_of_spare_pictures()
     }
 
     /// Put a part back into a document opened from a skeleton.

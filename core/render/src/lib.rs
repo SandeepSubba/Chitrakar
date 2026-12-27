@@ -7200,6 +7200,16 @@ pub fn can_have(bytes: usize) -> bool {
     can_have_each(&pieces)
 }
 
+/// Whether much of the memory a browser gives the engine has been taken,
+/// some of it perhaps let go of since: when to ask what is left, and not to
+/// take the last of it for what can be done without. Never natively.
+pub fn crowded() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return core::arch::wasm32::memory_size(0) > (2 << 30) >> 16;
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
 /// Whether memory can be had now for pieces of each of these sizes, all
 /// at once: what is free may be enough and in no one piece large enough.
 pub fn can_have_each(pieces: &[usize]) -> bool {
@@ -11681,6 +11691,29 @@ fn box_coverage(x0: f32, y0: f32, x1: f32, y1: f32, t: Transform, px: u32, py: u
     span(t.e + x0 * t.a, t.e + x1 * t.a, px) * span(t.f + y0 * t.d, t.f + y1 * t.d, py)
 }
 
+/// Whether a filled ellipse or rectangle is so thin where it is drawn that
+/// it can cross the pixel without touching its corners or its middle, and
+/// is there to: its box meets the pixel's.
+fn slips_between(shape: &VectorShape, t: Transform, inv: Inverse, px: u32, py: u32) -> bool {
+    let (w, h) = match shape {
+        VectorShape::Ellipse { rx, ry } => (rx * 2.0, ry * 2.0),
+        VectorShape::Rect { width, height, .. } => (*width, *height),
+        _ => return false,
+    };
+    let least = (t.a * t.d - t.b * t.c).abs() / t.max_scale().max(1e-9);
+    if w.min(h) * least >= 2.0 {
+        return false;
+    }
+    let (fx, fy) = (px as f32, py as f32);
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let (x, y) = inv.at(fx + dx, fy + dy);
+        lo = [lo[0].min(x), lo[1].min(y)];
+        hi = [hi[0].max(x), hi[1].max(y)];
+    }
+    lo[0] < w && lo[1] < h && hi[0] > 0.0 && hi[1] > 0.0
+}
+
 /// Anti-aliased coverage of a shape over one device pixel, in 0..=1.
 ///
 /// The corners plus the centre are tested first: when all five agree the
@@ -11804,7 +11837,11 @@ fn pixel_coverage(
         .into_iter()
         .all(|(dx, dy)| covers(fx + dx, fy + dy) == inside);
     let fine = stroke.is_some_and(|s| s.fine);
-    if uniform && (!fine || inside) {
+    // One thinner than a couple of pixels can lie between the five points
+    // altogether: a small spot's mask was gone from a page seen at Fit.
+    if uniform && !inside && stroke.is_none() && slips_between(shape, t, inv, px, py) {
+        n = 16;
+    } else if uniform && (!fine || inside) {
         return if inside { 1.0 } else { 0.0 };
     }
     // A fine hairline's pixel far from it, by its neighbourhood: nothing.
@@ -11833,30 +11870,19 @@ fn pixel_coverage(
     hits as f32 / (n * n) as f32
 }
 
-/// How many edges a path mask has before [`path_plane`] reads it: any
-/// that has an inside. It gives the same answer bit for bit, and even a
-/// four-cornered lasso read a pixel at a time over a forty-megapixel page
-/// was most of the second and more a combine of it took.
-const PATH_PLANE_EDGES: usize = 3;
-
-/// A path mask's hard coverage over `clip`, row by row: the same samples
-/// [`pixel_coverage`] takes, and the same even-odd test, so every pixel
-/// comes out as it would one at a time.
+/// A path mask's hard coverage over `clip`, row by row, as a layer of the
+/// same path is filled (`scan_polygons`): how much of each pixel is inside,
+/// even-odd, and not a handful of samples of it. Sampled, a part of it that
+/// fell between them — a wire, a hair, the grain of a wand's region, on a
+/// page seen at Fit or written small — came out in dashes or not at all,
+/// where the same outline drawn as a shape was whole.
 ///
-/// One at a time, every sample of every pixel runs over every edge. A
-/// selection traced back from the page's pixels has thousands, and
-/// reading one over a large page took minutes. Here each row of samples
-/// finds its crossings once and every sample along it looks itself up
-/// among them.
-///
-/// Under a map that turns the path, a row of samples is not a row of
-/// the path, so the path is carried onto the page and read there: the
-/// same answer, give or take a sample that falls on an edge to within
-/// the rounding.
+/// A row at a time, since a selection traced back from the page's pixels
+/// has thousands of edges, and asked of every pixel they took minutes.
 ///
 /// `None` where it does not apply: a shape that is not a path, or one
 /// with no inside.
-fn path_plane(shape: &VectorShape, t: Transform, inv: Inverse, clip: ClipRect) -> Option<Vec<f32>> {
+fn path_plane(shape: &VectorShape, t: Transform, clip: ClipRect) -> Option<Vec<f32>> {
     // Its curves as the layer of the same shape draws them: read by its
     // anchors alone, a circle drawn with the pen masked as a diamond.
     let shape = &*flatten_shape(shape);
@@ -11866,134 +11892,26 @@ fn path_plane(shape: &VectorShape, t: Transform, inv: Inverse, clip: ClipRect) -
     else {
         return None;
     };
-    let turned = inv.b != 0.0 || inv.c != 0.0;
-    let rings: Vec<&[[f32; 2]]> = std::iter::once(points.as_slice())
+    let polys: Vec<Vec<(f32, f32)>> = std::iter::once(points.as_slice())
         .chain(subpaths.iter().map(|r| r.as_slice()))
         .filter(|r| r.len() >= 3)
+        .map(|r| r.iter().map(|p| to_device(t, p[0], p[1])).collect())
         .collect();
-    let edges: Vec<([f32; 2], [f32; 2])> = rings
-        .iter()
-        .flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()])))
-        .collect();
-    if edges.len() < PATH_PLANE_EDGES {
+    if polys.is_empty() {
         return None;
     }
-    let (edges, inv) = if turned {
-        let on_page = |p: [f32; 2]| [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f];
-        let page = Inverse::of(Transform::default())?;
-        (
-            edges
-                .into_iter()
-                .map(|(a, b)| (on_page(a), on_page(b)))
-                .collect(),
-            page,
-        )
-    } else {
-        (edges, inv)
-    };
-    // The edges a row of samples at local `y` crosses, where they cross,
-    // in order — written as `shape_covers` works each one out.
-    let crossings = |y: f32, live: &[usize], out: &mut Vec<f32>| {
-        out.clear();
-        for &k in live {
-            let (a, b) = edges[k];
-            if (a[1] > y) != (b[1] > y) {
-                let t = (y - a[1]) / (b[1] - a[1]);
-                let x = a[0] + t * (b[0] - a[0]);
-                if !x.is_nan() {
-                    out.push(x);
-                }
-            }
-        }
-        out.sort_unstable_by(f32::total_cmp);
-    };
-    // Inside where an odd number of crossings lie strictly beyond `x`.
-    let inside = |row: &[f32], x: f32| (row.len() - row.partition_point(|c| *c <= x)) % 2 == 1;
-    // Edges by where they start down the page, in the path's own space;
-    // a map that flips it reads the rows bottom up.
-    let lo = |k: usize| edges[k].0[1].min(edges[k].1[1]);
-    let hi = |k: usize| edges[k].0[1].max(edges[k].1[1]);
-    // The rows run one way down the path's own space, so the edges they
-    // meet are kept as they go — joined as the rows reach them, let go
-    // once the rows are past — rather than looked for from the first edge
-    // at every row: a wand's grainy region of 165,000 edges took two
-    // minutes to add to at 24 megapixels.
-    let downward = {
-        let at = |sy: f32| inv.at(0.0, sy).1;
-        at(clip.y0 as f32 + 1.0) >= at(clip.y0 as f32)
-    };
-    let mut order: Vec<usize> = (0..edges.len()).collect();
-    if downward {
-        order.sort_unstable_by(|&p, &q| lo(p).total_cmp(&lo(q)));
-    } else {
-        order.sort_unstable_by(|&p, &q| hi(q).total_cmp(&hi(p)));
-    }
-    let mut joined = 0usize;
     let (w, h) = (
         clip.x1.saturating_sub(clip.x0) as usize,
         clip.y1.saturating_sub(clip.y0) as usize,
     );
-    let mut out = Vec::with_capacity(w * h);
-    let mut rows: [Vec<f32>; 7] = Default::default();
-    let mut live: Vec<usize> = Vec::new();
-    const N: u32 = 4;
-    for py in clip.y0..clip.y1 {
-        let fy = py as f32;
-        // The rows a pixel's samples sit on: its top and bottom corners,
-        // its middle, and the four rows of the finer box.
-        let ys = [
-            fy,
-            fy + 1.0,
-            fy + 0.5,
-            fy + 0.5 / N as f32,
-            fy + 1.5 / N as f32,
-            fy + 2.5 / N as f32,
-            fy + 3.5 / N as f32,
-        ];
-        let local = |sy: f32| inv.at(0.0, sy).1;
-        let (top, bottom) = (local(fy), local(fy + 1.0));
-        let (y_lo, y_hi) = (top.min(bottom), top.max(bottom));
-        // The edges that can cross any of them: those reaching into the
-        // rows' span, `lo <= y_hi` and `hi > y_lo`.
-        if downward {
-            while joined < order.len() && lo(order[joined]) <= y_hi {
-                live.push(order[joined]);
-                joined += 1;
+    let mut out = vec![0f32; w * h];
+    if w > 0 && h > 0 {
+        scan_polygons(&polys, clip, |py, cov| {
+            let at = (py - clip.y0) as usize * w;
+            for (o, c) in out[at..at + w].iter_mut().zip(cov) {
+                *o = c.min(1.0);
             }
-            live.retain(|&k| hi(k) > y_lo);
-        } else {
-            while joined < order.len() && hi(order[joined]) > y_lo {
-                live.push(order[joined]);
-                joined += 1;
-            }
-            live.retain(|&k| lo(k) <= y_hi);
-        }
-        for (row, &sy) in rows.iter_mut().zip(&ys) {
-            crossings(local(sy), &live, row);
-        }
-        let row_of = |j: usize| &rows[3 + j];
-        for px in clip.x0..clip.x1 {
-            let fx = px as f32;
-            let lx = |sx: f32, sy: f32| inv.at(sx, sy).0;
-            let mid = inside(&rows[2], lx(fx + 0.5, fy + 0.5));
-            let uniform = [(0.0, 0usize), (1.0, 0), (0.0, 1), (1.0, 1)]
-                .into_iter()
-                .all(|(dx, r)| inside(&rows[r], lx(fx + dx, ys[r])) == mid);
-            if uniform {
-                out.push(if mid { 1.0 } else { 0.0 });
-                continue;
-            }
-            let mut hits = 0;
-            for j in 0..N as usize {
-                for i in 0..N {
-                    let sx = fx + (i as f32 + 0.5) / N as f32;
-                    if inside(row_of(j), lx(sx, ys[3 + j])) {
-                        hits += 1;
-                    }
-                }
-            }
-            out.push(hits as f32 / (N * N) as f32);
-        }
+        });
     }
     Some(out)
 }
@@ -12022,14 +11940,6 @@ fn fill_path_scanlines(
     bbox: ClipRect,
     mask: MaskRef<'_>,
 ) {
-    // Sixteen sub-rows rather than four. A path's edge is exact across
-    // the row and stepped down it, so a near-horizontal edge was drawn in
-    // quarters — the coarsest antialiasing anywhere in this renderer, and
-    // on exactly the shapes a person draws with the pen. It costs nothing
-    // it did not already cost because of the edge table below: only the
-    // edges that reach a row are asked about it, so sixteen sub-rows over
-    // a handful of live edges is less work than four over all of them.
-    const N: u32 = 16;
     if bbox.is_empty() {
         return;
     }
@@ -12044,6 +11954,22 @@ fn fill_path_scanlines(
     if polys.is_empty() {
         return;
     }
+    scan_polygons(&polys, bbox, |py, cov| {
+        blend_row(dst, doc, inv, paint, mode, mask, cov, bbox, py);
+    });
+}
+
+/// What the polygons cover of every row of `bbox` one of them reaches, even-
+/// odd, handed to `row` a row at a time.
+fn scan_polygons(polys: &[Vec<(f32, f32)>], bbox: ClipRect, mut row: impl FnMut(u32, &[f32])) {
+    // Sixteen sub-rows rather than four. A path's edge is exact across
+    // the row and stepped down it, so a near-horizontal edge was drawn in
+    // quarters — the coarsest antialiasing anywhere in this renderer, and
+    // on exactly the shapes a person draws with the pen. It costs nothing
+    // it did not already cost because of the edge table below: only the
+    // edges that reach a row are asked about it, so sixteen sub-rows over
+    // a handful of live edges is less work than four over all of them.
+    const N: u32 = 16;
     // Every segment as the range of rows it spans and where it is at the
     // top of that range, ordered by where it starts. A scanline needs the
     // segments that reach it and no others; walking all of them for every
@@ -12061,7 +11987,7 @@ fn fill_path_scanlines(
         slope: f32,
     }
     let mut edges: Vec<Edge> = Vec::new();
-    for poly in &polys {
+    for poly in polys {
         for i in 0..poly.len() {
             let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
             if a.1 == b.1 {
@@ -12139,7 +12065,7 @@ fn fill_path_scanlines(
             }
             add_spans(&mut cov, &xs, bbox, n);
         }
-        blend_row(dst, doc, inv, paint, mode, mask, &cov, bbox, py);
+        row(py, &cov);
     }
 }
 
@@ -12199,9 +12125,19 @@ fn add_spans(cov: &mut [f32], xs: &[f32], bbox: ClipRect, sub_rows: u32) {
         }
         let first = (lo.floor().max(0.0) as u32).max(bbox.x0);
         let last = (hi.ceil().max(0.0) as u32).min(bbox.x1);
-        for px in first..last {
+        let mut lay = |px: u32| {
             let overlap = (hi.min(px as f32 + 1.0) - lo.max(px as f32)).clamp(0.0, 1.0);
             cov[(px - bbox.x0) as usize] += overlap / sub_rows as f32;
+        };
+        // Its two ends by how much of them it covers, and what lies between
+        // whole, which is most of a page a region holds.
+        lay(first);
+        if last > first + 1 {
+            lay(last - 1);
+            let whole = 1.0 / sub_rows as f32;
+            for c in &mut cov[(first + 1 - bbox.x0) as usize..(last - 1 - bbox.x0) as usize] {
+                *c += whole;
+            }
         }
     }
 }
@@ -13679,7 +13615,10 @@ impl<'a> MaskRef<'a> {
                 return None;
             };
             let at = MaskRef::new(Some(m), parent);
-            return path_plane(shape, at.t, at.inv?, clip).map(|cover| MaskPlane { clip, cover });
+            return at
+                .inv
+                .and_then(|_| path_plane(shape, at.t, clip))
+                .map(|cover| MaskPlane { clip, cover });
         };
         // Worked out over more than is asked for, since the softening
         // pulls in coverage from outside the region being drawn: without
@@ -13749,14 +13688,15 @@ impl<'a> MaskRef<'a> {
             };
             let read = MaskRef::new(Some(&hard), shifted);
             let traced = match (&hard.kind, read.inv) {
-                (MaskKind::Vector { shape, .. }, Some(inv)) => path_plane(shape, read.t, inv, wide)
-                    .map(|cover| {
+                (MaskKind::Vector { shape, .. }, Some(_)) => {
+                    path_plane(shape, read.t, wide).map(|cover| {
                         if hard.invert {
                             cover.into_iter().map(|c| 1.0 - c).collect()
                         } else {
                             cover
                         }
-                    }),
+                    })
+                }
                 _ => None,
             };
             let cover = traced.unwrap_or_else(|| {
@@ -16016,8 +15956,18 @@ pub fn stroke_caps(
 /// was three pixels wide, and grew toward four as the view zoomed in —
 /// a quarter less ink on the page than at 800%, and less than any file
 /// it went into carried.
+///
+/// Thinner than a pixel, the stroke does not fill the ramp, and lays as
+/// much ink as it is wide and no more: two pixels across on a page seen at
+/// an eighth, it was drawn half as heavy again.
 fn brush_edge(r: f32, d: f32, softness: f32, band: f32) -> f32 {
-    ((r + band * 0.5 - d) / (r * softness + band)).clamp(0.0, 1.0)
+    let ramp = r * softness + band;
+    let c = ((r + band * 0.5 - d) / ramp).clamp(0.0, 1.0);
+    if r * (1.0 - softness) >= band * 0.5 {
+        return c;
+    }
+    let half = r + band * 0.5;
+    c * (r * (2.0 - softness) * ramp / (half * half)).min(1.0)
 }
 
 /// Coverage worked out ahead of a mask being read, for a mask that
@@ -19815,8 +19765,67 @@ mod tests {
         assert_eq!(room_within(4000, 3000, ROOM_PIXELS), 0);
     }
 
+    /// How much of a pixel is inside a shape, by a fine box of samples.
+    fn truly_covered(shape: &VectorShape, inv: Inverse, px: u32, py: u32) -> f32 {
+        const N: u32 = 48;
+        let hits = (0..N * N).filter(|k| {
+            let at = |v: u32| (v as f32 + 0.5) / N as f32;
+            let (x, y) = inv.at(px as f32 + at(k % N), py as f32 + at(k / N));
+            shape_covers(shape, x, y)
+        });
+        hits.count() as f32 / (N * N) as f32
+    }
+
+    /// A small round mask and thin wires on a page drawn a fifth of its
+    /// size show as much as is inside them, and a brush stroke as thin lays
+    /// as much as it is wide.
     #[test]
-    fn a_path_mask_read_by_rows_is_read_as_by_pixels() {
+    fn what_is_thinner_than_a_pixel_shows_as_much_as_there_is() {
+        for scale in [0.3f32, 0.2, 0.1] {
+            let t = Transform {
+                a: scale,
+                d: scale,
+                ..Default::default()
+            };
+            let inv = Inverse::of(t).unwrap();
+            let clip = ClipRect {
+                x0: 0,
+                y0: 0,
+                x1: 60,
+                y1: 60,
+            };
+            let spot = VectorShape::Ellipse { rx: 100.0, ry: 1.5 };
+            let sum: f32 = (0..3600)
+                .map(|k| pixel_coverage(&spot, None, t, inv, k % 60, k / 60))
+                .sum();
+            let want = std::f32::consts::PI * 150.0 * scale * scale;
+            assert!((sum - want).abs() < want * 0.1, "{sum} for {want}");
+            let wires = VectorShape::Path {
+                points: vec![[3.0, 4.0], [103.0, 24.0], [103.0, 26.0], [3.0, 6.0]],
+                closed: true,
+                smooth: false,
+                handles: vec![],
+                subpaths: vec![vec![[21.0, 3.0], [23.0, 3.0], [23.0, 103.0], [21.0, 103.0]]],
+            };
+            let sum: f32 = path_plane(&wires, t, clip).unwrap().iter().sum();
+            // (Even-odd: where they cross is out of both.)
+            let want = (400.0 - 2.0 * 4.0) * scale * scale;
+            assert!((sum - want).abs() < want * 0.05, "{sum} for {want}");
+            // Across a stroke two wide, soft or hard.
+            for soft in [0.0f32, 0.5, 1.0] {
+                let band = 1.0 / scale;
+                let step = band / 200.0;
+                let ink: f32 = (-2000..2000)
+                    .map(|k| brush_edge(1.0, (k as f32 * step).abs(), soft, band) * step)
+                    .sum();
+                let want = 2.0 - soft;
+                assert!((ink - want).abs() < 0.03 * want, "{ink} for {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_mask_read_by_rows_covers_what_is_inside_it() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -19876,24 +19885,22 @@ mod tests {
                 x1: 70 + (next() * 30.0) as u32,
                 y1: 70 + (next() * 30.0) as u32,
             };
-            let rows = path_plane(&shape, t, inv, clip).expect("a path of many edges");
+            let rows = path_plane(&shape, t, clip).expect("a path of many edges");
             let mut k = 0;
             for y in clip.y0..clip.y1 {
                 for x in clip.x0..clip.x1 {
-                    let one = pixel_coverage(&shape, None, t, inv, x, y);
-                    assert_eq!(
-                        rows[k].to_bits(),
-                        one.to_bits(),
-                        "case {case} at {x},{y}: {} by rows, {one} by pixels",
+                    let one = truly_covered(&shape, inv, x, y);
+                    let gap = (rows[k] - one).abs();
+                    assert!(
+                        gap <= 0.08,
+                        "case {case} at {x},{y}: {} by rows, {one} in truth",
                         rows[k]
                     );
                     k += 1;
                 }
             }
         }
-        // Turned, it is read on the page: the same answer but for a
-        // sample on an edge to within the rounding, which moves a pixel
-        // by a sample or two at most and only a few of them.
+        // Turned as well.
         for (case, angle) in [0.3f32, 1.1, 2.6, -0.7].into_iter().enumerate() {
             let points: Vec<[f32; 2]> = (0..300).map(|_| [next() * 80.0, next() * 80.0]).collect();
             let shape = VectorShape::Path {
@@ -19919,24 +19926,20 @@ mod tests {
                 x1: 120,
                 y1: 120,
             };
-            let rows = path_plane(&shape, t, inv, clip).expect("turned, read on the page");
-            let (mut differ, mut k) = (0, 0);
+            let rows = path_plane(&shape, t, clip).expect("turned, read on the page");
+            let mut k = 0;
             for y in clip.y0..clip.y1 {
                 for x in clip.x0..clip.x1 {
-                    let one = pixel_coverage(&shape, None, t, inv, x, y);
+                    let one = truly_covered(&shape, inv, x, y);
                     let gap = (rows[k] - one).abs();
                     assert!(
-                        gap <= 0.25,
-                        "turned case {case} at {x},{y}: {} by rows, {one} by pixels",
+                        gap <= 0.08,
+                        "turned case {case} at {x},{y}: {} by rows, {one} in truth",
                         rows[k]
                     );
-                    if gap > 0.0 {
-                        differ += 1;
-                    }
                     k += 1;
                 }
             }
-            assert!(differ <= 30, "turned case {case}: {differ} pixels differ");
         }
         // A path with no inside is left to the pixels.
         let few = VectorShape::Path {
@@ -19953,7 +19956,7 @@ mod tests {
             y1: 4,
         };
         let page = Transform::default();
-        assert!(path_plane(&few, page, Inverse::of(page).unwrap(), one).is_none());
+        assert!(path_plane(&few, page, one).is_none());
         // Fast over a large page: a ring of eight thousand edges.
         let many: Vec<[f32; 2]> = (0..8000)
             .map(|i| {
@@ -19989,7 +19992,7 @@ mod tests {
             },
         ] {
             let started = std::time::Instant::now();
-            let plane = path_plane(&shape, at, Inverse::of(at).unwrap(), page).unwrap();
+            let plane = path_plane(&shape, at, page).unwrap();
             assert_eq!(plane.len(), 4_000_000);
             assert!(
                 started.elapsed().as_secs_f32() < 20.0,
@@ -20130,27 +20133,20 @@ mod tests {
                 if feather > 0.0 {
                     continue;
                 }
-                // Against a pixel at a time.
+                // Against a pixel at a time, which takes one whose corners
+                // agree for whole: near it, and no more.
                 let m = MaskRef::new(Some(&mask), parent);
-                let mut differ = 0;
                 for y in 0..100 {
                     for x in 0..120 {
                         let one = bare_coverage(m, x, y);
                         let gap = (whole[(y * 120 + x) as usize] - one).abs();
                         assert!(
-                            gap <= 0.25,
+                            gap <= 0.35,
                             "{name}, invert {invert}: at {x},{y} {} by rows, {one} by pixels",
                             whole[(y * 120 + x) as usize]
                         );
-                        if gap > 0.0 {
-                            differ += 1;
-                        }
                     }
                 }
-                assert!(
-                    differ <= 40,
-                    "{name}, invert {invert}: {differ} pixels differ"
-                );
             }
         }
     }

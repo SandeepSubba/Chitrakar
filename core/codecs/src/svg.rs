@@ -291,10 +291,10 @@ fn softened_box(
 }
 
 /// How wide an outline is before its corners are rounded past what its boxes
-/// make of them, in the file's units; and how far round the circle a box's
+/// make of them, in the page's pixels; and how far round the circle a box's
 /// two sides are drawn apart to do it, in degrees.
 const OUTLINE_ROUNDED: f32 = 3.0;
-pub(crate) const OUTLINE_CORNERS: f32 = 2.8125;
+pub(crate) const OUTLINE_CORNERS: f32 = 3.75;
 
 /// The blur this layer softens what is under it by, when SVG can say it
 /// exactly — otherwise `None`, and the layer is omitted with a comment.
@@ -2130,15 +2130,15 @@ fn effect_filter(
                 // boxes at their angles round the circle, taken
                 // together, reach within two in a hundred of it along
                 // any edge. Round a corner they are stairs, a quarter of
-                // the band to a step, under a pixel in a thin one. In a
-                // wider, eight, whose corners stand as far outside the
-                // circle as the notches between them fall inside, and a
-                // blur half as wide as a step, made an edge again halfway
-                // up, is the circle.
-                let round = *width >= OUTLINE_ROUNDED;
+                // the band to a step, under a pixel in a thin one. In one
+                // wider on the page, six, whose corners stand as far
+                // outside the circle as the notches between them fall
+                // inside, and a blur half as wide as a step, made an edge
+                // again halfway up, is the circle.
+                let round = *width * scale >= OUTLINE_ROUNDED;
                 let off = if round { OUTLINE_CORNERS } else { 0.0 };
                 let mut grown = Vec::new();
-                let boxes = if round { 8 } else { 4 };
+                let boxes = if round { 6 } else { 4 };
                 for k in 0..boxes {
                     let angle = 90.0 / boxes as f32 * (k as f32 + 0.5);
                     let _ = write!(
@@ -2157,7 +2157,8 @@ fn effect_filter(
                 let edge = if round {
                     let soft = width * 0.11;
                     // As steep as an edge two thirds of a pixel wide.
-                    let gain = (1.5 * soft * std::f32::consts::TAU.sqrt()).clamp(1.0, 900.0);
+                    let gain =
+                        (1.5 * soft * scale * std::f32::consts::TAU.sqrt()).clamp(1.0, 900.0);
                     let _ = write!(
                         body,
                         r#"<feGaussianBlur in="{name}g" stdDeviation="{soft}" result="{name}s"/><feComponentTransfer in="{name}s" result="{name}r"><feFuncA type="linear" slope="{gain}" intercept="{}"/></feComponentTransfer>"#,

@@ -1736,6 +1736,102 @@ if (typeof window !== "undefined") {
  * Tab, an arrow or Home/End, reached; given back by a window, it is
  * what it was. */
 const clickedControls = new WeakSet<Element>();
+/** Whether Enter or Space on what has the focus is its own: a button, a
+ * drop-down or a tick box reached with the keyboard, and any row of a menu.
+ * One only clicked keeps the focus without showing it, and the key is the
+ * editor's. */
+const pressesItself = (at: EventTarget | null): boolean => {
+  if (!(at instanceof Element)) return false;
+  if (at.closest("[role='menu'], [role='menubar']")) return true;
+  const presses =
+    at instanceof HTMLButtonElement ||
+    at instanceof HTMLSelectElement ||
+    at instanceof HTMLAnchorElement ||
+    at.tagName === "SUMMARY" ||
+    (at instanceof HTMLInputElement && ["checkbox", "radio", "color"].includes(at.type));
+  return presses && !clickedControls.has(at);
+};
+
+/** The second press of a double-click, where the first closed or moved what
+ * it was on: a menu's row, a window's button, a mask's Remove, a layer's
+ * arrow. It fell on whatever came up under it — a dab of paint on the page,
+ * an ellipse mask inverted as it was made, another effect's slider. Heard
+ * before anything else is, and not let through. */
+const MOVES = "button, a, [role='menuitem'], [role='menuitemcheckbox'], [role='menuitemradio'], [role='option']";
+if (typeof window !== "undefined") {
+  let last: { el: Element; x: number; y: number; at: number; touch: boolean } | null = null;
+  let swallowing = false;
+  /** A mouse's press held back until the browser says, in the mousedown that
+   * comes straight after it, whether it is a double-click's second: two
+   * clicks meant, however quick the hand, are two. */
+  let held: PointerEvent | null = null;
+  const stop = (e: Event) => {
+    e.stopImmediatePropagation();
+    e.preventDefault();
+  };
+  window.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!e.isTrusted) return;
+      const was = last;
+      last = null;
+      swallowing = false;
+      held = null;
+      if (e.button !== 0) return;
+      const el = e.target instanceof Element ? e.target.closest(MOVES) : null;
+      if (el) last = { el, x: e.clientX, y: e.clientY, at: e.timeStamp, touch: e.pointerType === "touch" };
+      if (!was || e.timeStamp - was.at >= 600 || Math.hypot(e.clientX - was.x, e.clientY - was.y) > (was.touch ? 40 : 12)) return;
+      const r = was.el.getBoundingClientRect();
+      if (was.el.isConnected && was.x >= r.left && was.x <= r.right && was.y >= r.top && was.y <= r.bottom) return;
+      if (e.pointerType === "mouse") {
+        held = e;
+        e.stopImmediatePropagation();
+      } else if (e.timeStamp - was.at < 450) {
+        swallowing = true;
+        last = null;
+        stop(e);
+      }
+    },
+    true,
+  );
+  window.addEventListener(
+    "mousedown",
+    (e) => {
+      const press = held;
+      held = null;
+      if (!press) return;
+      if (e.detail >= 2) {
+        swallowing = true;
+        last = null;
+        stop(e);
+        return;
+      }
+      // Meant: given to what it was on, as it came.
+      const { pointerId, pointerType, isPrimary, pressure, width, height, button, buttons } = press;
+      const { clientX, clientY, screenX, screenY, ctrlKey, shiftKey, altKey, metaKey } = press;
+      const again = new PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        pointerId, pointerType, isPrimary, pressure, width, height, button, buttons,
+        clientX, clientY, screenX, screenY, ctrlKey, shiftKey, altKey, metaKey,
+      });
+      if (!(e.target ?? window).dispatchEvent(again)) stop(e);
+    },
+    true,
+  );
+  for (const kind of ["mousedown", "pointerup", "mouseup", "click", "dblclick"]) {
+    window.addEventListener(
+      kind,
+      (e) => {
+        if (!swallowing) return;
+        stop(e);
+        // (Over with its click: a key pressing a button after it is heard.)
+        if (kind === "click") setTimeout(() => (swallowing = false), 0);
+      },
+      true,
+    );
+  }
+  window.addEventListener("keydown", () => (swallowing = false), true);
+}
 let pressedLast = false;
 let navigating = false;
 /** The tools that paint where they are pressed, which no handle on the
@@ -4706,6 +4802,7 @@ export function App() {
     while (draftOwed.current !== null && Date.now() < until) await new Promise((r) => setTimeout(r, 30));
   };
   /** Whether this tab has said that its work has no draft slot. */
+  const toldNoRoom = useRef(false);
   const toldNoSlot = useRef(false);
   /** The draft whose Restore has been pressed, while it comes back. */
   const restoring = useRef<unknown>(null);
@@ -4965,6 +5062,15 @@ export function App() {
           // A draft that cannot be written is not worth an alert, but the
           // engine stopping must not promise it back (`draftsAreKept`).
           draftsAreKept(false);
+          // Except one too large for the memory: every edit from then on
+          // was in no draft, and a reload brought back the page as it was
+          // photographs before.
+          if (/not enough memory/.test(said(err)) && !toldNoRoom.current) {
+            toldNoRoom.current = true;
+            alert(
+              "This document has grown too large for its crash draft to be kept beside it. What is done from here on is only kept when you save it.",
+            );
+          }
           // Except where every slot holds a draft nobody has answered: the
           // tab's work went without one, unsaid, until the bar was.
           if (err instanceof Error && err.message === "the offered draft has nowhere to go" && !toldNoSlot.current) {
@@ -7399,8 +7505,12 @@ export function App() {
         e.preventDefault();
         setShowKeys((open) => !open);
       }
-      if (e.key === "Enter" && !(e.target instanceof HTMLInputElement)) {
-        finishPath(false); // pen tool: finish as an open (stroked) path
+      // The pen's path put down, open and stroked: by an Enter that is the
+      // page's, and that only — with a button clicked before it, the one
+      // press put the path down and kept a second swatch as well.
+      if (e.key === "Enter" && tool === "Pen" && penPoints.length > 0 && !isTextEntry(e.target) && !pressesItself(e.target)) {
+        e.preventDefault();
+        finishPath(false);
       }
       // Space held is the hand — except on a control reached with the
       // keyboard, where it presses the button or opens the list as it
@@ -9373,8 +9483,17 @@ export function App() {
       return Math.abs(t[1]) > 1e-6 || Math.abs(t[2]) > 1e-6;
     };
     const here = clone && under >= 0 && turned(under) ? -1 : under;
+    // (And over it: cloned on from a photograph the frame stands on, the
+    // strokes went under the frame, where nobody saw them.)
+    const placeOf = (id: NodeId | undefined): number => {
+      let at = layerAt(id);
+      for (let hops = 0; at && at.depth > 0 && hops <= layers.length; hops++) at = layerAt(at.parent);
+      return at?.index ?? -1;
+    };
+    const hidden = here !== under && picked !== undefined && placeOf(picked.id as NodeId) < placeOf(under as NodeId);
     if (
       picked &&
+      !hidden &&
       picked.kind === want &&
       !heldByLock(picked.id as NodeId) &&
       still(picked.id) &&
@@ -10480,6 +10599,7 @@ export function App() {
             session.duplicate_nodes(new Float64Array(copyOf), false),
           );
           drag.duplicated = true;
+          copies.forEach((copy, i) => madeOver(session, copy as NodeId, copyOf[i] ?? null));
           drag.copiedFrom = [target, ...copyOf.filter((id) => id !== target)];
           target = copies[Math.max(0, copyOf.indexOf(target))];
           together = copies.length > 1 ? boxedOnly(copies) : copies;
@@ -14178,7 +14298,8 @@ export function App() {
         }
       }
       // Enter takes a kept crop frame.
-      if (!typing && e.key === "Enter" && tool === "Crop" && cropFrame) {
+      // (Not one pressed on a button reached with Tab, Cancel above all.)
+      if (!typing && e.key === "Enter" && tool === "Crop" && cropFrame && !pressesItself(e.target)) {
         e.preventDefault();
         applyCrop();
         return;
@@ -14952,6 +15073,7 @@ export function App() {
         new Float64Array(withoutNested(selectionSet)),
         `Group ${n}`,
       );
+      madeOver(session, id as NodeId, selected);
       setSelected(id);
       setMultiSel([]);
       refresh(session);
@@ -16172,8 +16294,8 @@ export function App() {
   const colourGoesTo = ((): string | null => {
     const kind = selectedLayer?.kind;
     if (selectionSet.length < 2 || (kind !== "text" && kind !== "vector")) return null;
-    if (selectionSet.every((id) => layerAt(id)?.kind === kind)) return "them all";
-    return kind === "text" ? "the text among them" : "the shapes among them";
+    if (selectionSet.every((id) => layerAt(id)?.kind === kind)) return kind === "text" ? "them all" : "those that have one";
+    return kind === "text" ? "the text among them" : "the shapes among them that have one";
   })();
   /** The palette entry the picked layer's colour stands for, if it stands
    * for one. Shown on the entry itself: a colour reached for by name has
@@ -16516,6 +16638,13 @@ export function App() {
   const addMask = (kind: "ellipse" | "rect" | "linear" | "radial") => {
     if (!session || !selectedLayer) return;
     if (maskLocked()) return;
+    // Pressed with the keyboard, the focus goes on to the mask made and not
+    // to what comes up in the button's place: a second Enter took it off.
+    if (document.activeElement?.closest(".mask-row") && !clickedControls.has(document.activeElement)) {
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>('.panel input[aria-label="Invert mask"]')?.focus({ preventScroll: true }),
+      );
+    }
     // A mask already worn — a dodge layer's brushing, a region hidden —
     // is asked about before it is replaced: Layer › Mask's rows put a new
     // one over it without a word, and the dodging was gone.
@@ -17151,12 +17280,17 @@ export function App() {
   /** Opacity and blend reach every picked layer, not only the one whose
    * properties the panel happens to be showing — one history entry for
    * the lot, named after how many it touched. */
+  /** The layers the opacity being drafted is for: those picked as it began,
+   * whatever is by the time the key comes up. A key held as Ctrl+G was
+   * pressed gave the new group the fade of what is in it. */
+  const opacityFor = useRef<NodeId[]>([]);
   const commitOpacity = () => {
-    if (opacityDraft !== null && session && selectionSet.length > 0) {
+    const still = opacityFor.current.filter((id) => layerAt(id) !== undefined);
+    if (opacityDraft !== null && session && still.length > 0) {
       // What the drag showed goes back, and comes again as the one step
       // named for how many layers it touched.
       session.cancel_preview();
-      session.set_opacity_of(new Float64Array(selectionSet), opacityDraft);
+      session.set_opacity_of(new Float64Array(still), opacityDraft);
       refresh(session);
     }
     setOpacityDraft(null);
@@ -17230,7 +17364,20 @@ export function App() {
   /** The document's file. One of many photographs is had in pieces and joined
    * here: made whole in the engine, beside the pictures themselves, there was
    * no room for it, and Save stopped the engine every time. */
-  const fileOf = (s: WasmSession): Uint8Array | Uint8Array[] => (s.weight > HEAVY ? fileInPieces(s) : s.save());
+  const fileOf = (s: WasmSession): Uint8Array | Uint8Array[] => {
+    const make = () => (s.weight > HEAVY ? fileInPieces(s) : s.save());
+    try {
+      return make();
+    } catch (err) {
+      // No room, with pictures taken off the page kept for Undo: those go,
+      // since what is on the page matters more. "Take some pictures out", it
+      // said, and taken out they were in the way still.
+      if (!/not enough memory/.test(said(err)) || !s.let_go_of_spare_pictures()) throw err;
+      const file = make();
+      alert("Saved. To make room for it, the steps that would bring back pictures taken out were let go of: they can no longer be undone.");
+      return file;
+    }
+  };
 
   /** One save at a time: a second press of Ctrl+S while the panel of the
    * first is still up would otherwise put up a second panel. */
@@ -17468,6 +17615,22 @@ export function App() {
     } finally {
       if (size >= 8e6) setImporting(null);
     }
+  };
+  /** Before a large document is opened over another: the draft being written
+   * of the one here is broken off, since what is being written is held, and
+   * its pictures with it. Opened within seconds of the last, there was no
+   * room for this one's, and the engine stopped. */
+  const roomForLarge = async (): Promise<() => void> => {
+    const old = liveSession.current;
+    if (!old) return () => {};
+    draftRun.current++;
+    for (let i = 0; i < 100 && beingWritten.current.has(old); i++) await new Promise((r) => setTimeout(r, 100));
+    // Owed again, should this one not open after all — and only then: begun
+    // again now, it held the pictures once more.
+    return () => {
+      draftOwed.current ??= Date.now();
+      setSaveTick((n) => n + 1);
+    };
   };
   const openDocumentBytes = (
     bytes: Uint8Array,
@@ -17733,7 +17896,8 @@ export function App() {
       if (head && importKind(file.name, head, file.type) === "document") {
         const taken = await apartFile(file);
         if (taken) {
-          await saidOpening(file.name, file.size, still, () => openDocumentBytes(taken.skeleton, file.name, undefined, taken));
+          const keptUp = await roomForLarge();
+          if (!(await saidOpening(file.name, file.size, still, () => openDocumentBytes(taken.skeleton, file.name, undefined, taken)))) keptUp();
           return;
         }
       }
@@ -19082,14 +19246,18 @@ export function App() {
         // One that goes, or is past what a browser reads, between its first
         // byte and its last is said, and what came with it is still taken.
         let bytes: Uint8Array | null = null;
+        let taken: Apart | undefined;
         try {
-          bytes = new Uint8Array(await doc.arrayBuffer());
+          taken = (doc.size > HEAVY && (await apartFile(doc))) || undefined;
+          bytes = taken?.skeleton ?? new Uint8Array(await doc.arrayBuffer());
         } catch (err) {
           alert(`Could not read ${named(doc)}: ${whyUnread(doc, err)}`);
         }
+        const keptUp = taken && (await roomForLarge());
         // What was drawn while it was read is asked about, as Open asks.
         const all = bytes;
-        const got = all && (await saidOpening(named(doc), all.length, still, () => openDocumentBytes(all, doc.name)));
+        const got = all && (await saidOpening(named(doc), doc.size, still, () => openDocumentBytes(all, doc.name, undefined, taken)));
+        if (!got) keptUp?.();
         if (all && got === null) return;
         opened = !!got;
         if (!opened) {
@@ -25095,6 +25263,7 @@ export function App() {
                     // Shown as it moves, on every picked layer, and kept
                     // as one step when it is let go of (`commitOpacity`).
                     const v = Number(e.target.value);
+                    if (opacityDraft === null) opacityFor.current = selectionSet;
                     setOpacityDraft(v);
                     if (!session || selectionSet.length === 0) return;
                     try {
