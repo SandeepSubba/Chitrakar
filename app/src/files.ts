@@ -192,11 +192,16 @@ export async function writeFiles(
   const named = distinctNames(files.map((f) => fileSafe(f.name)));
   files = files.map((f, i) => ({ ...f, name: named[i] }));
   if (!isTauri()) {
+    // Made before the first is handed over, all of one page: each made as
+    // its turn came, a box dragged while ten frames were written was in
+    // the sixth where the hand had it, and there still when the drag was
+    // called off.
+    const made = files.map((f) => f.make());
     // A breath apart: a browser lets a page start ten downloads at once
     // and quietly drops the rest, so twelve slices wrote ten.
     for (const [i, f] of files.entries()) {
       if (i > 0 && files.length > 1) await new Promise((r) => setTimeout(r, 250));
-      download(f.make(), f.name, f.type);
+      download(made[i], f.name, f.type);
     }
     return true;
   }
@@ -220,7 +225,8 @@ export async function writeFiles(
   // panel to ask, so this does — once, for all of them.
   const there = await call<string[]>("already_there", { paths });
   if (there.length > 0 && !(await ask(replacing(there)))) return false;
-  for (const [i, f] of files.entries()) await writePath(paths[i], f.make());
+  const made = files.map((f) => f.make());
+  for (const [i, path] of paths.entries()) await writePath(path, made[i]);
   return true;
 }
 

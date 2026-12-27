@@ -777,7 +777,7 @@ export function PreferencesDialog({
                   to. One put away is not gone: its key still picks it,
                   and it waits behind the slot at the end of the rail
                   with the others put away. Press a key to change it;
-                  a key another tool holds changes hands, and {onAMac() ? "Delete" : "Backspace"}
+                  a key another tool holds changes hands, and {onAMac() ? "Delete" : "Backspace"}{" "}
                   puts a key back to what it shipped as.
                 </p>
                 {RAIL_ROWS.map((section, i) => (
@@ -916,7 +916,8 @@ export function PreferencesDialog({
                   </span>
                 </label>
                 <p className="modal-aside">
-                  Higher takes in more of what surrounds the subject. Only the
+                  Higher leaves less of the picture a subject; lower takes in more
+                  of what surrounds it. Only the
                   colour pick reads this — a subject model answers on its own
                   terms.
                 </p>

@@ -76,12 +76,18 @@ type Entry = {
 
 const view = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
 
+/** Work that asks for stretches of a file as it goes, `[from, to]`, and is
+ * handed each: the same for one in memory as for one on the disk. */
+type Reading<T> = Generator<[number, number], T, Uint8Array>;
+
 /** A ZIP's entries, or null for one this does not read: one that says its
  * sizes the long way, or anything out of its place. */
-function entriesOf(b: Uint8Array): Entry[] | null {
+function* entriesOf(length: number): Reading<Entry[] | null> {
+  const tail = Math.max(0, length - 22 - 65535);
+  const b = yield [tail, length];
   const v = view(b);
   let end = -1;
-  for (let i = b.length - 22; i >= 0 && i > b.length - 22 - 65536; i--) {
+  for (let i = b.length - 22; i >= 0; i--) {
     if (v.getUint32(i, true) === END && i + 22 + v.getUint16(i + 20, true) === b.length) {
       end = i;
       break;
@@ -89,33 +95,45 @@ function entriesOf(b: Uint8Array): Entry[] | null {
   }
   if (end < 0) return null;
   const count = v.getUint16(end + 10, true);
-  let at = v.getUint32(end + 16, true);
-  if (at === 0xffffffff || count === 0xffff) return null;
+  const start = v.getUint32(end + 16, true);
+  if (start === 0xffffffff || count === 0xffff || start > tail + end) return null;
+  const all = yield [start, tail + end];
+  const d = view(all);
+  let at = 0;
   const out: Entry[] = [];
   const words = new TextDecoder();
   for (let k = 0; k < count; k++) {
-    if (at + 46 > end || v.getUint32(at, true) !== CENTRAL) return null;
-    const flags = v.getUint16(at + 8, true);
-    const [packed, size] = [v.getUint32(at + 20, true), v.getUint32(at + 24, true)];
-    const [n, x, c] = [v.getUint16(at + 28, true), v.getUint16(at + 30, true), v.getUint16(at + 32, true)];
-    const start = v.getUint32(at + 42, true);
+    if (at + 46 > all.length || d.getUint32(at, true) !== CENTRAL) return null;
+    const flags = d.getUint16(at + 8, true);
+    const [packed, size] = [d.getUint32(at + 20, true), d.getUint32(at + 24, true)];
+    const [n, x, c] = [d.getUint16(at + 28, true), d.getUint16(at + 30, true), d.getUint16(at + 32, true)];
+    const place = d.getUint32(at + 42, true);
     const whole = at + 46 + n + x + c;
     // (Encrypted, sized after what it holds, or sized the long way.)
-    if (flags & 0x9 || packed === 0xffffffff || size === 0xffffffff || whole > end) return null;
-    if (start + 30 > end || v.getUint32(start, true) !== LOCAL) return null;
-    const from = start + 30 + v.getUint16(start + 26, true) + v.getUint16(start + 28, true);
-    if (from + packed > end) return null;
+    if (flags & 0x9 || packed === 0xffffffff || size === 0xffffffff || whole > all.length) return null;
+    if (place + 30 > start) return null;
+    const local = view(yield [place, place + 30]);
+    if (local.getUint32(0, true) !== LOCAL) return null;
+    const from = place + 30 + local.getUint16(26, true) + local.getUint16(28, true);
+    if (from + packed > start) return null;
     out.push({
-      record: b.subarray(at, whole),
-      name: words.decode(b.subarray(at + 46, at + 46 + n)),
-      method: v.getUint16(at + 10, true),
-      at: start,
+      record: all.subarray(at, whole),
+      name: words.decode(all.subarray(at + 46, at + 46 + n)),
+      method: d.getUint16(at + 10, true),
+      at: place,
       from,
       to: from + packed,
     });
     at = whole;
   }
   return out;
+}
+
+/** Work done on a file in memory. */
+function inMemory<T>(work: Reading<T>, file: Uint8Array): T {
+  let step = work.next();
+  while (!step.done) step = work.next(file.subarray(...step.value));
+  return step.value;
 }
 
 /** The end of a ZIP of `count` entries, whose directory is `size` long at
@@ -131,13 +149,13 @@ function ending(count: number, size: number, at: number): Uint8Array {
   return end;
 }
 
-const isPart = (name: string) => /^(resources|originals)\//.test(name);
+const isPart = (name: string) => /^(resources|originals)\/[^/]+$/.test(name);
 const lengthOf = (pieces: Uint8Array[]) => pieces.reduce((n, p) => n + p.length, 0);
 
 /** A document's file, in the pieces it is made of, one after another. */
 export function fileInPieces(session: Parted): Uint8Array[] {
   const skeleton = session.save_skeleton();
-  const kept = entriesOf(skeleton);
+  const kept = inMemory(entriesOf(skeleton.length), skeleton);
   if (!kept) throw new Error("the document could not be put into a file");
   const start = Math.min(...kept.map((e) => e.record.byteOffset)) - skeleton.byteOffset;
   const pieces: Uint8Array[] = [skeleton.subarray(0, start)];
@@ -190,13 +208,14 @@ export function joined(pieces: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** A file as its document without the pictures, and each picture and original
- * by its name: what a draft is opened from. Null for one that has to be opened
- * whole. The originals first, which are smaller and have no other way back:
- * a picture there is no room to draw is kept as it is and drawn as nothing. */
-export function apart(file: Uint8Array): { skeleton: Uint8Array; parts: Map<string, Uint8Array> } | null {
-  const entries = entriesOf(file);
-  if (!entries) return null;
+/** A document's file taken apart: the document without its pictures, and
+ * each picture and original by its name. Originals first, as what a picture
+ * is made from. */
+export type Apart = { skeleton: Uint8Array; parts: Map<string, Uint8Array> };
+
+function* takenApart(length: number): Reading<Apart | null> {
+  const entries = yield* entriesOf(length);
+  if (!entries || entries.some((e) => isPart(e.name) && e.method !== 0)) return null;
   const parts = new Map<string, Uint8Array>();
   const pieces: Uint8Array[] = [];
   const directory: Uint8Array[] = [];
@@ -204,11 +223,10 @@ export function apart(file: Uint8Array): { skeleton: Uint8Array; parts: Map<stri
   const last = (e: Entry) => (e.name.startsWith("originals/") ? 0 : 1);
   for (const e of [...entries].sort((a, b) => last(a) - last(b))) {
     if (isPart(e.name)) {
-      if (e.method !== 0) return null;
-      parts.set(e.name, file.subarray(e.from, e.to));
+      parts.set(e.name, yield [e.from, e.to]);
       continue;
     }
-    const piece = file.subarray(e.at, e.to);
+    const piece = yield [e.at, e.to];
     const record = e.record.slice();
     view(record).setUint32(42, at, true);
     pieces.push(piece);
@@ -217,4 +235,21 @@ export function apart(file: Uint8Array): { skeleton: Uint8Array; parts: Map<stri
   }
   pieces.push(...directory, ending(directory.length, lengthOf(directory), at));
   return { skeleton: joined(pieces), parts };
+}
+
+/** Null for a file it does not read, to be opened whole. */
+export function apart(file: Uint8Array): Apart | null {
+  return inMemory(takenApart(file.length), file);
+}
+
+/** The same of a file still on the disk, read a piece at a time: a browser
+ * hands over no more than two gigabytes at once, and a document of two dozen
+ * raws was saved and could not be opened again. */
+export async function apartFile(file: Blob): Promise<Apart | null> {
+  const work = takenApart(file.size);
+  let step = work.next();
+  while (!step.done) {
+    step = work.next(new Uint8Array(await file.slice(...step.value).arrayBuffer()));
+  }
+  return step.value;
 }

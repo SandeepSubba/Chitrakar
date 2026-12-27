@@ -313,7 +313,7 @@ fn picture_png(
         return Ok(png.clone());
     }
     // Room for one that does not compress, and for it to be grown into.
-    if !room_for(doc, kept, res.rgba8.len() * 2) {
+    if !room_for(doc, kept, res.rgba8.len() * 2, 0) {
         return Err(no_room());
     }
     let png = std::sync::Arc::new(
@@ -321,7 +321,7 @@ fn picture_png(
             .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?,
     );
     // (Made again another time where there is little left beside it.)
-    if room_for(doc, kept, ROOM_TO_WORK) {
+    if room_for(doc, kept, 0, ROOM_TO_WORK) {
         kept.by_id.insert(id.to_string(), (print, png.clone()));
     }
     Ok(png)
@@ -331,16 +331,38 @@ fn picture_png(
 /// pictures are put back or their PNGs kept.
 const ROOM_TO_WORK: usize = 400_000_000;
 
-/// Whether there is room for `bytes` more beside the document. Asked of the
-/// memory itself only once the document is a large one: the asking takes
-/// what it asks for, and a browser's engine never gives that back, so every
-/// small document saved held four hundred megabytes for nothing.
-fn room_for(doc: &Document, kept: &WrittenPictures, bytes: usize) -> bool {
+/// Whether there is room for `bytes` more beside the document, and a picture
+/// of `pixels` bytes made of them. Asked of the memory itself only once much
+/// of it is taken: the asking takes what it asks for, and a browser's engine
+/// never gives that back, so every small document saved held four hundred
+/// megabytes for nothing.
+fn room_for(doc: &Document, kept: &WrittenPictures, pixels: usize, bytes: usize) -> bool {
     const PLENTY: usize = 1_000_000_000;
-    let held: usize = doc.resources().map(|(_, r)| r.rgba8.len()).sum::<usize>()
+    // In pieces, but for the picture: what is free after another document
+    // has gone is in as many as it was.
+    const PIECE: usize = 64_000_000;
+    let held: usize = doc
+        .resources()
+        .map(|(id, r)| r.rgba8.len() + doc.unread(id).map_or(0, |png| png.len()))
+        .sum::<usize>()
         + doc.originals().map(|(_, o)| o.bytes.len()).sum::<usize>()
         + kept.by_id.values().map(|(_, png)| png.len()).sum::<usize>();
-    held + bytes < PLENTY || chitrakar_render::can_have(bytes)
+    // (In a browser the document is not all there is: the one it is opened
+    // in place of, or another's frames.)
+    #[cfg(target_arch = "wasm32")]
+    let held = held.max(
+        core::arch::wasm32::memory_size(0)
+            .saturating_mul(1 << 16)
+            .saturating_sub(1_000_000_000),
+    );
+    // (In a browser these are 32 bits, and past four gigabytes together the
+    // sum came round to next to nothing.)
+    if held.saturating_add(pixels).saturating_add(bytes) < PLENTY {
+        return true;
+    }
+    let mut pieces = vec![PIECE; bytes / PIECE];
+    pieces.extend([bytes % PIECE, pixels]);
+    chitrakar_render::can_have_each(&pieces)
 }
 
 fn no_room() -> ContainerError {
@@ -358,8 +380,9 @@ pub fn restore_part(
     kept: &mut WrittenPictures,
     name: &str,
     bytes: Vec<u8>,
+    coming: usize,
 ) -> bool {
-    restore_part_within(doc, kept, name, bytes, PICTURES_MOST)
+    restore_part_within(doc, kept, name, bytes, coming, PICTURES_MOST)
 }
 
 /// [`restore_part`] with another picture budget than the engine's: what a
@@ -370,10 +393,11 @@ pub fn restore_part_within(
     kept: &mut WrittenPictures,
     name: &str,
     bytes: Vec<u8>,
+    coming: usize,
     pictures_most: u64,
 ) -> bool {
     if let Some(id) = name.strip_prefix(ORIGINALS) {
-        return room_for(doc, kept, bytes.len()) && doc.restore_original_bytes(id, bytes);
+        return room_for(doc, kept, bytes.len(), 0) && doc.restore_original_bytes(id, bytes);
     }
     let Some(id) = name
         .strip_prefix("resources/")
@@ -394,7 +418,17 @@ pub fn restore_part_within(
     // engine at its first frame, every time Restore was pressed.
     let held: u64 = doc.resources().map(|(_, r)| r.rgba8.len() as u64).sum();
     let pixels = (w * h * 4) as usize;
-    if held + w * h * 4 > pictures_most || !room_for(doc, kept, 2 * pixels + ROOM_TO_WORK) {
+    // And room for a page of them drawn small: each picture's levels are
+    // two thirds of it again (`chitrakar_render::pyramid`).
+    let levels = |held: usize| held / 3 * 2;
+    if held + w * h * 4 > pictures_most
+        || !room_for(
+            doc,
+            kept,
+            pixels,
+            (pixels + ROOM_TO_WORK + levels(held as usize + pixels)).saturating_add(coming),
+        )
+    {
         doc.keep_unread(id, bytes);
         return true;
     }
@@ -404,7 +438,12 @@ pub fn restore_part_within(
     if !doc.restore_resource_bytes(id, img.rgba8) {
         return false;
     }
-    let roomy = room_for(doc, kept, ROOM_TO_WORK);
+    let roomy = room_for(
+        doc,
+        kept,
+        0,
+        (ROOM_TO_WORK + levels(held as usize + pixels)).saturating_add(coming),
+    );
     if let Some(res) = doc.resource(id).filter(|_| roomy) {
         kept.by_id.insert(
             id.to_string(),
@@ -1107,7 +1146,7 @@ mod tests {
                 .unwrap()
                 .to_vec();
             assert!(
-                restore_part_within(&mut back, &mut kept_back, p, bytes, 64 + 8),
+                restore_part_within(&mut back, &mut kept_back, p, bytes, 0, 64 + 8),
                 "{p}"
             );
         }
@@ -1477,7 +1516,7 @@ mod tests {
         for name in &parts {
             let bytes = draft_part(&doc, &mut kept, name).unwrap().unwrap();
             assert!(
-                restore_part(&mut opened, &mut theirs, name, bytes.to_vec()),
+                restore_part(&mut opened, &mut theirs, name, bytes.to_vec(), 0),
                 "{name}"
             );
         }
@@ -1499,13 +1538,15 @@ mod tests {
             &mut opened,
             &mut theirs,
             &format!("originals/{raw}"),
-            b"else".to_vec()
+            b"else".to_vec(),
+            0
         ));
         assert!(!restore_part(
             &mut opened,
             &mut theirs,
             "manifest.json",
-            Vec::new()
+            Vec::new(),
+            0
         ));
         assert!(draft_part(&doc, &mut kept, "resources/nothing.png")
             .unwrap()

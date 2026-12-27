@@ -235,7 +235,10 @@ without reading anything else.*
      PDF fonts said by the order of names, fast brush strokes drawn as
      polygons, a zoomed brush losing what was drawn, a PSD group's soft
      mask written twice, clipped layers blended as Photoshop's group.
-     The hundred-and-sixtieth, the last of these: a document of
+     The hundred-and-sixty-first: a document past two gigabytes that saved and
+     would not open, frames written with a drag that was then called off, a PSD
+     refused for one forgotten copy, an outline in steps in an SVG.
+     The hundred-and-sixtieth: a document of
      a dozen raw files that could not be saved, a heal over a photograph going over
      the title above it, pasted retouching landing twelve pixels off.
      The hundred-and-fifty-ninth: a long bold
@@ -13748,6 +13751,37 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-first audit (December 2026).** Its check of
+  round 160: a document's file is read off the disk a stretch at a time
+  (`apartFile`), where past two gigabytes the browser would not hand it over; the
+  document a large one is opened in place of is let go of first, and each picture
+  put back with room left for what is still to come (`room_for`, `coming`), where
+  the engine stopped or photographs came in blank (the sum of what is asked for
+  held to 32 bits, and a picture there is no room to keep smaller copies of drawn
+  from itself, `pyramid::of`); a step that made one layer
+  touched it, so a stroke redone is what the next goes into; a clone over a turned
+  frame goes over the frame, not under it, and the next joins it; grouping keeps
+  the layer shown alone; a paste, a duplicate and a dodge undone pick what was
+  picked before; a group of photographs is one for a stroke and a paste.
+  Its drawing pass: a live copy of a deleted layer no longer stops a PSD, a merge
+  or an adjustment; the Knife cuts what is shown where one layer is shown alone,
+  each shape once, through its own corners too, and those in a picked frame; Mask below keeps what was clipped
+  to the shape (`mask_with_shape`).
+  Its files pass: several files are all made before the first is written; an
+  outline of three pixels and more is rounded in an SVG (eight boxes, a blur and an
+  edge again), read back as wide as it was; a font kept under another name is not
+  put with a family whose cuts would redraw its text; a filter in a frame reaches a
+  PDF's bleed.
+  Its interface pass, five thousand random acts: no work lost and nothing stuck;
+  the subject pick's tolerance is said the right way round; undoing a change of the
+  page's size fits it; a file dropped behind a window is said to be waiting. And
+  Heal, Clone, the Eraser and a brush on a mask keep their width at any speed.
+  Limits written down: of two dozen 24-megapixel raws in one document nine are
+  shown when it is opened again, and the rest are said and kept; the Knife cuts a
+  shape that lies wholly outside its frame;
+  a set of exports is made in one go, and holds the page while it is; Select › All
+  layers shows Ctrl+A while a region tool gives that chord to the page; a picture
+  dragged from a web page as an address does nothing.
   **A hundred-and-sixtieth audit (December 2026).** Its check of
   round 159: the box typed in stands as wide as the page's letters where a bold is
   made of the regular, and steps from line to line as an added face does
@@ -13783,10 +13817,7 @@ without reading anything else.*
   file past four gigabytes is refused; a JPEG XL DNG of ten or twelve bits is called
   damaged; a DNG's DefaultUserCrop is not read; Motion blur in a group takes six to
   nineteen seconds past 800%; a gamma curve from a `.cube` is still ten levels dark
-  in its two darkest tones; a brush thins with a mouse's speed whatever the tool,
-  and there is no setting for it; several groups ungrouped at once are one step
-  named for the first; Ctrl+A picks layers not shown while one is shown alone; and
-  the layers picked beside a shape made a mask stay picked with what it masks.
+  in its two darkest tones.
   **A hundred-and-fifty-ninth audit (December 2026).** Its check of
   round 158: a mask cut out by lines strokes each line of a path on its own, as it
   is squashed (`stroke_rings`), where an open smile was filled in, and one of more

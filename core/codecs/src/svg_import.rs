@@ -4908,6 +4908,7 @@ impl Page {
         let (mut dx, mut dy, mut blur, mut inverted, mut grown) = (0.0, 0.0, 0.0, false, None);
         let mut spread = 0.0;
         let mut full: Option<f32> = None;
+        let mut rounded = false;
         for _ in 0..16 {
             let input = match p.kind() {
                 Kind::Offset(o) => {
@@ -4929,10 +4930,13 @@ impl Page {
                 // This exporter's outline: the one silhouette grown by
                 // boxes at angles round a circle and taken together, a
                 // box's corner on the circle — so the circle's radius is
-                // how far it was grown.
+                // how far it was grown. Where its stairs were rounded off
+                // after, the corners are not on it, and the widest box
+                // says it.
                 Kind::Merge(m) => {
                     let mut from = None;
                     let mut radius = 0.0f32;
+                    let mut widest = 0.0f32;
                     for input in m.inputs() {
                         let Kind::Morphology(d) = named(input)?.kind() else {
                             return None;
@@ -4946,6 +4950,11 @@ impl Page {
                             Some(_) => return None,
                         }
                         radius = radius.max(d.radius_x().get().hypot(d.radius_y().get()));
+                        widest = widest.max(d.radius_x().get());
+                    }
+                    if rounded {
+                        radius = widest / crate::svg::OUTLINE_CORNERS.to_radians().cos();
+                        blur = 0.0;
                     }
                     let t = self.at;
                     let scale = (t.sx.hypot(t.ky)).max(t.kx.hypot(t.sy));
@@ -4996,6 +5005,16 @@ impl Page {
                             full = Some(*slope);
                         }
                         // The exporter's hard edge for an outline.
+                        // (And what rounds one's corners, after a blur.)
+                        TransferFunction::Linear { slope, intercept }
+                            if (1.0..=900.0).contains(slope)
+                                && *intercept < 0.0
+                                && (intercept - 0.5 + 0.5 * slope).abs() < 1e-3 * slope
+                                && matches!(named(c.input()).map(|p| p.kind()), Some(Kind::GaussianBlur(g))
+                                    if matches!(named(g.input()).map(|p| p.kind()), Some(Kind::Merge(_)))) =>
+                        {
+                            rounded = true;
+                        }
                         TransferFunction::Linear { slope, intercept } if *slope >= 100.0 => {
                             // Half way up the step is the edge, and how
                             // steep it is says how much of that is what
@@ -13171,6 +13190,28 @@ mod tests {
         // At full opacity there is no fade to give back.
         let svg = crate::export_svg(&outlined_card(1.0)).unwrap();
         assert_eq!(import_svg(svg.as_bytes()).unwrap().shapes[0].opacity, 1.0);
+    }
+
+    /// An outline comes back as wide as it went, thin or wide enough for
+    /// its corners to be rounded off in the file (`export_svg`).
+    #[test]
+    fn an_outline_comes_back_as_wide_as_it_was() {
+        for want in [1.0f32, 2.5, 3.0, 12.0, 60.0, 300.0] {
+            let mut doc = outlined_card(1.0);
+            let id = doc.children_of(doc.root()).unwrap()[0];
+            let mut effects = doc.node(id).unwrap().effects.clone();
+            let chitrakar_doc::Effect::Outline { width, .. } = &mut effects[0] else {
+                panic!("an outline");
+            };
+            *width = want;
+            doc.apply(Command::SetEffects { id, effects }).unwrap();
+            let svg = crate::export_svg(&doc).unwrap();
+            let back = import_svg(svg.as_bytes()).unwrap();
+            let [chitrakar_doc::Effect::Outline { width, .. }] = back.shapes[0].effects[..] else {
+                panic!("one outline at {want}: {:?}", back.shapes[0].effects);
+            };
+            assert!((width - want).abs() < want * 1e-3, "{width} for {want}");
+        }
     }
 
     /// A faded group holding faded shapes comes back as faded as it was:

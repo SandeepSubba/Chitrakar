@@ -134,6 +134,12 @@ pub fn next_frame() {
     FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Every picture's levels let go of: the document they were drawn for has
+/// gone, and another wants the room.
+pub fn let_go() {
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn frame() -> u64 {
     FRAME.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -162,6 +168,31 @@ pub fn of(id: &str, res: &Resource) -> Option<Arc<Pyramid>> {
             kept.order.retain(|k| k != id);
             kept.bytes -= bytes;
             kept.by_id.remove(id);
+        }
+    }
+    // Where there is no room for them the picture is drawn from its own
+    // texels, slowly: two dozen photographs on one page filled the memory,
+    // and their levels stopped the engine at the first frame.
+    let want = res.rgba8.len() / 3 * 2 + (1 << 20);
+    if !crate::can_have_each(&[want / 4 * 3, want / 4]) {
+        let mut guard = kept();
+        let kept = guard.get_or_insert_with(Kept::default);
+        let now = frame();
+        let idle: Vec<String> = kept
+            .by_id
+            .iter()
+            .filter(|(_, (_, used))| *used != now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for gone in idle {
+            kept.order.retain(|k| *k != gone);
+            if let Some((g, _)) = kept.by_id.remove(&gone) {
+                kept.bytes -= g.bytes();
+            }
+        }
+        drop(guard);
+        if !crate::can_have_each(&[want / 4 * 3, want / 4]) {
+            return None;
         }
     }
     // Made without holding the others up: a frame of another picture

@@ -30693,6 +30693,123 @@ assert(
   await ctx.close();
 }
 
+// 9fx. The hundred-and-sixty-first audit. A stroke redone with the layer it
+// made is the one the next stroke goes into; Mask below keeps what was clipped
+// to the shape; frames written as pictures are the page as it was asked for,
+// whatever is under the hand meanwhile; a page made larger and undone is
+// fitted; and a picture dropped behind a window is said to be waiting.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => {
+    alarms.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const names = () => p.locator(".panel ul li .layer-name").allTextContents();
+  const lit = () => p.locator(".panel ul li.selected .layer-name, .panel ul li.multi .layer-name").allTextContents();
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + r.width * x, r.y + r.height * y];
+  const drag = async (a, b, up = true) => {
+    await p.mouse.move(...at(...a));
+    await p.mouse.down();
+    await p.mouse.move(...at(...b), { steps: 6 });
+    if (up) await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const row = async (menu, item) => {
+    await p.click(`.menu-label:text-is("${menu}")`);
+    await p.waitForTimeout(120);
+    if (!(await p.locator(".menu-pop:not(.sub) > .menu-item", { hasText: item }).count())) {
+      for (const sub of await p.locator(".menu-pop:not(.sub) .menu-item.has-sub").all()) {
+        await sub.hover();
+        await p.waitForTimeout(250);
+        if (await p.locator(".menu-pop.sub .menu-item", { hasText: item }).count()) break;
+      }
+    }
+    await p.locator(".menu-item", { hasText: item }).last().click();
+    await p.waitForTimeout(30);
+  };
+  await p.keyboard.press("r");
+  await drag([0.1, 0.1], [0.9, 0.9]);
+  await p.keyboard.press("n");
+  await drag([0.2, 0.3], [0.6, 0.3]);
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+Shift+z");
+  await p.waitForTimeout(200);
+  const redone = await lit();
+  await drag([0.4, 0.2], [0.4, 0.5]);
+  const painted = await names();
+  assert(painted.length === 2 && /^Paint/.test(redone[0] ?? ""), `a stroke redone is the layer the next goes into (${redone}; ${painted})`);
+  // A disc over the shape, a bar clipped to it, and the disc made a mask.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("e");
+  await drag([0.3, 0.3], [0.7, 0.7]);
+  await p.keyboard.press("r");
+  await drag([0.12, 0.45], [0.88, 0.55]);
+  await p.keyboard.press("v");
+  await p.keyboard.press("Control+Alt+g");
+  await p.waitForTimeout(200);
+  const clipped = () => p.locator(".panel ul li .clip-mark").count();
+  const before = await clipped();
+  await p.locator(".panel ul li .layer-name").nth(1).click();
+  await p.locator(".panel button", { hasText: "Mask below" }).first().click();
+  await p.waitForTimeout(300);
+  const after = [await clipped(), await names()];
+  assert(before > 0 && after[0] === before && after[1].length === 3, `what was clipped to a shape made a mask stays clipped (${before}, ${after})`);
+  // The page four times as large, and undone.
+  const zoom = () => p.locator("#engine-page").evaluate((el) => el.getBoundingClientRect().width);
+  const was = await zoom();
+  await p.keyboard.press("Escape");
+  await row("Page", "Canvas size…");
+  await p.waitForTimeout(250);
+  await p.locator('input[aria-label="Canvas width"]').fill("8000");
+  await p.locator('input[aria-label="Canvas height"]').fill("6000");
+  await p.click('button[aria-label="Resize the page"]');
+  await p.waitForTimeout(400);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(400);
+  const now = await zoom();
+  assert(Math.abs(now - was) < was * 0.05, `a page made larger and undone is fitted again (${was}, ${now})`);
+  // A picture dropped with the keys sheet up.
+  await p.keyboard.press("Control+,");
+  await p.waitForTimeout(300);
+  await p.evaluate(async () => {
+    const c = new OffscreenCanvas(8, 8);
+    c.getContext("2d").fillRect(0, 0, 8, 8);
+    const file = new File([await c.convertToBlob()], "spot.png", { type: "image/png" });
+    const data = new DataTransfer();
+    data.items.add(file);
+    document.querySelector("#engine-canvas").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: data }));
+  });
+  await p.waitForTimeout(1100);
+  const told = await p.locator(".importing").allTextContents();
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(900);
+  const placed = [await names(), await p.locator(".importing").count()];
+  assert(/spot\.png is ready/.test(told[0] ?? "") && placed[0].length === 4 && placed[1] === 0, `a picture dropped behind a window is said to wait, and goes in (${told}; ${placed})`);
+  // Two frames written, and taken away before the second's turn.
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Delete");
+  await p.keyboard.press("f");
+  await drag([0.1, 0.1], [0.4, 0.4]);
+  await p.keyboard.press("f");
+  await drag([0.6, 0.6], [0.9, 0.9]);
+  const files = [];
+  p.on("download", (d) => files.push(d.suggestedFilename()));
+  await row("File", "Each frame as a picture");
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Delete");
+  await p.waitForTimeout(1200);
+  assert(files.length === 2 && (await names()).length === 0, `both frames are written, as they were (${files})`);
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

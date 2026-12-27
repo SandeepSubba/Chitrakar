@@ -1941,7 +1941,20 @@ impl Session {
             .unwrap_or_else(|| self.bounds_of_target(post_target))
             .union(self.copies_bounds(post_target, whole))
             .union(self.held_bounds(post_target));
-        self.last_touched = post_target.or(target);
+        // A step of several commands that made one layer touched that one: a
+        // first stroke brings its layer with it, and redone with nothing
+        // said of which, the next went into a layer under it.
+        let made = || {
+            let Command::Batch(back) = &inverse else {
+                return None;
+            };
+            let mut made = back.iter().filter_map(|c| match c {
+                Command::RemoveNode { id } => Some(*id),
+                _ => None,
+            });
+            made.next().filter(|_| made.next().is_none())
+        };
+        self.last_touched = post_target.or(target).or_else(made);
         if batch {
             self.mark_dirty(Bounds::Everything);
         } else {
@@ -2655,9 +2668,17 @@ impl Session {
         self.clear_redo_for(serial);
         self.hold_history_in_memory();
         // A layer put in beside the one shown alone would go in unseen:
-        // the page is shown again, with it.
+        // the page is shown again, with it. (A group only holds what was
+        // there: made round the one shown alone, that is shown still.)
         if let Some(alone) = self.solo() {
             let beside = (first..self.doc.peek_next_id().0).map(NodeId).any(|made| {
+                if self
+                    .doc
+                    .node(made)
+                    .is_ok_and(|n| matches!(n.kind, NodeKind::Group))
+                {
+                    return false;
+                }
                 let mut at = self.doc.node(made).is_ok().then_some(made);
                 while at.is_some_and(|id| id != alone) {
                     at = at.and_then(|id| self.doc.parent_of(id));
@@ -2849,6 +2870,14 @@ impl Session {
             serial,
         });
         true
+    }
+
+    /// Call the newest step what it was: several groups let go of at once,
+    /// joined into one step, went by the name of the first.
+    pub fn name_last(&mut self, label: &str) {
+        if let Some(last) = self.undo.last_mut() {
+            last.label = label.to_string();
+        }
     }
 
     /// A preview still running when another edit comes: ended as one step
@@ -3190,7 +3219,12 @@ impl Session {
             if blend != chitrakar_doc::BlendMode::Normal || !at.effects.is_empty() {
                 break;
             }
-            at = doc.node(*of)?;
+            // (One whose original was deleted draws nothing, in any blend:
+            // refused for it, no PSD came out of the whole document.)
+            let Ok(next) = doc.node(*of) else {
+                break;
+            };
+            at = next;
             blend = at.blend;
         }
         Ok(blend)
@@ -5673,16 +5707,20 @@ impl Session {
                 "a cut is a line between two points".into(),
             ));
         }
-        // Shown, and every group round it shown.
+        // Shown, and every group round it shown; and with one layer shown
+        // alone, that one or what it holds: the knife cut layers nobody saw.
+        let alone = self.solo();
         let shown = |id: NodeId| {
             let mut cur = Some(id);
+            let mut seen = alone.is_none();
             while let Some(c) = cur {
                 if !self.doc.node(c).is_ok_and(|n| n.visible) {
                     return false;
                 }
+                seen |= Some(c) == alone;
                 cur = self.doc.parent_of(c);
             }
-            true
+            seen
         };
         let asked: Vec<NodeId> = if ids.is_empty() {
             // Not a copy's own layers: each stands in for one layer, and
@@ -5702,11 +5740,15 @@ impl Session {
             // A picked group is cut through: the shapes in it, at any
             // depth. It was passed over, and the knife did nothing.
             let mut out = Vec::new();
-            let mut stack: Vec<NodeId> = ids.to_vec();
+            // (Once each, picked with the group round it or not; and a
+            // picked frame's as a group's.)
+            let mut stack: Vec<NodeId> = self.without_nested(ids);
+            stack.sort();
+            stack.dedup();
             while let Some(id) = stack.pop() {
                 match self.doc.node(id).map(|n| &n.kind) {
                     Ok(NodeKind::Vector { .. }) => out.push(id),
-                    Ok(NodeKind::Group) => stack.extend(
+                    Ok(NodeKind::Group | NodeKind::Artboard { .. }) => stack.extend(
                         self.doc
                             .children_of(id)
                             .map(|c| c.to_vec())
@@ -5845,7 +5887,11 @@ impl Session {
                     let side = |o: [f32; 2], u: [f32; 2], v: [f32; 2]| {
                         (v[0] - u[0]) * (o[1] - u[1]) - (v[1] - u[1]) * (o[0] - u[0])
                     };
-                    side(p, pa, pb) * side(q, pa, pb) < 0.0 && side(pa, p, q) * side(pb, p, q) < 0.0
+                    // (A corner on the line itself is on one side of it: cut
+                    // down its middle, an ellipse's own ends were on the
+                    // line, no side of it crossed, and nothing was cut.)
+                    (side(p, pa, pb) < 0.0) != (side(q, pa, pb) < 0.0)
+                        && side(pa, p, q) * side(pb, p, q) < 0.0
                 })
             });
             // And through it: a line ending inside the shape does not
@@ -6314,7 +6360,8 @@ impl Session {
         // inside the frame it copies.
         let mut of = id;
         for _ in 0..64 {
-            match &self.doc.node(of)?.kind {
+            let Ok(node) = self.doc.node(of) else { break };
+            match &node.kind {
                 NodeKind::Instance { of: next, .. } => of = *next,
                 NodeKind::Artboard { .. } if of != id => {
                     return Err(EngineError::BadCommand(format!(
@@ -6540,6 +6587,21 @@ impl Session {
                 .is_ok_and(|t| t.b.abs() < 1e-6 && t.c.abs() < 1e-6)
         });
         let node = chitrakar_doc::Node::clone_layer(name);
+        // Over a turned frame it goes on the page, and over the frame: just
+        // above a photograph the frame stands on, it was under it.
+        let frame = self.frame_at(x, y).filter(|_| !upright);
+        let place = |id: NodeId| {
+            let root = self.doc.children_of(self.doc.root()).ok()?;
+            let mut at = id;
+            while !root.contains(&at) {
+                at = self.doc.parent_of(at)?;
+            }
+            root.iter().position(|c| *c == at)
+        };
+        let above = match (above, frame) {
+            (Some(a), Some(f)) if place(f) > place(a) => Some(f),
+            _ => above,
+        };
         self.add_layer_to_paint(node, upright.then_some((x, y)), above)
     }
 
@@ -15279,6 +15341,51 @@ impl Session {
             .map(|_| ())
     }
 
+    /// Give the layer `below` the shape `shape` for a mask, the shape used
+    /// up, in one step. What was clipped to the shape is clipped to the layer
+    /// under it instead, which now wears its outline: let go of, a stripe
+    /// across a disc ran over the whole page.
+    pub fn mask_with_shape(&mut self, shape: NodeId, below: NodeId) -> Result<(), EngineError> {
+        let node = self.doc.node(shape)?;
+        let NodeKind::Vector { shape: outline, .. } = &node.kind else {
+            return Err(EngineError::BadCommand("only a shape is a mask".into()));
+        };
+        let mask = chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: outline.clone(),
+                transform: node.transform,
+            },
+            invert: false,
+            feather: 0.0,
+        };
+        let label = format!("Mask {} with {}", self.doc.node(below)?.name, node.name);
+        if !node.clipped && !self.doc.node(below)?.clipped {
+            if let Some(parent) = self.doc.parent_of(shape) {
+                self.clips_kept = self
+                    .doc
+                    .children_of(parent)?
+                    .iter()
+                    .skip_while(|id| **id != shape)
+                    .skip(1)
+                    .take_while(|id| self.doc.node(**id).is_ok_and(|n| n.clipped))
+                    .copied()
+                    .collect();
+            }
+        }
+        let done = self.apply_labeled(
+            Command::Batch(vec![
+                Command::SetMask {
+                    id: below,
+                    mask: Some(Box::new(mask)),
+                },
+                Command::RemoveNode { id: shape },
+            ]),
+            Some(label),
+        );
+        self.clips_kept.clear();
+        done
+    }
+
     /// Put the page back as the comp `name` kept it, in one entry: each
     /// layer it knows shown or hidden, placed and faded as it was. A
     /// layer added since is left as it is, and one taken away is passed
@@ -20996,7 +21103,15 @@ impl Session {
     /// Put a part back into a document opened from a skeleton, before it
     /// is drawn. False when the bytes are not what belongs there.
     pub fn restore_part(&mut self, name: &str, bytes: Vec<u8>) -> bool {
-        self.restored(|doc, written| chitrakar_codecs::restore_part(doc, written, name, bytes))
+        self.restore_part_before(name, bytes, 0)
+    }
+
+    /// The same, with `coming` bytes of other parts still to be put back,
+    /// which room is left for.
+    pub fn restore_part_before(&mut self, name: &str, bytes: Vec<u8>, coming: usize) -> bool {
+        self.restored(|doc, written| {
+            chitrakar_codecs::restore_part(doc, written, name, bytes, coming)
+        })
     }
 
     /// A part put back by `put`, and what follows from it.
@@ -21175,15 +21290,17 @@ impl Session {
             let taken_by_file = |name: &str| {
                 opened.fonts.iter().any(|(n, _)| n == name) || families.iter().any(|f| f == name)
             };
+            // (Asked of every name tried, whatever the file's own name has
+            // here: a "Brand" kept apart from another was put under the
+            // "Brand 2" of a third, whose real bold redrew its made one.)
             let more_cuts_here = |to: &str| {
-                recut.contains(family)
-                    && held_names.iter().any(|held| {
-                        held != to
-                            && of_family(held, to)
-                            && !faces
-                                .iter()
-                                .any(|(name, _)| held[to.len()..] == name[family.len()..])
-                    })
+                held_names.iter().any(|held| {
+                    held != to
+                        && of_family(held, to)
+                        && !faces
+                            .iter()
+                            .any(|(name, _)| held[to.len()..] == name[family.len()..])
+                })
             };
             let Some(to) = (2..1000).map(|n| format!("{family} {n}")).find(|to| {
                 faces.iter().all(|(name, bytes)| {
@@ -44584,7 +44701,7 @@ mod tests {
         assert!(back.import_notes.is_empty(), "{:?}", back.import_notes);
         for (name, bytes) in parts {
             assert!(back.restored(|doc, written| {
-                chitrakar_codecs::restore_part_within(doc, written, &name, bytes, 64 + 8)
+                chitrakar_codecs::restore_part_within(doc, written, &name, bytes, 0, 64 + 8)
             }));
         }
         let said: Vec<&String> = back
@@ -55507,6 +55624,164 @@ mod save_probe {
             s.document().children_of(root).unwrap(),
             [group, paint, heal, title]
         );
+    }
+
+    /// A disc with a stripe clipped to it, a photograph's stand-in under both.
+    fn disc_and_stripe() -> (Session, [NodeId; 3]) {
+        let mut s = Session::new(100, 60, ColorMode::Rgb);
+        let root = s.document().root();
+        let ink = |r: f32, g: f32| chitrakar_color::AuthoredColor::Srgb {
+            r,
+            g,
+            b: 0.5,
+            a: 1.0,
+        };
+        for (i, (shape, x, y, c)) in [
+            (
+                chitrakar_doc::VectorShape::Rect {
+                    width: 100.0,
+                    height: 60.0,
+                    radius: 0.0,
+                },
+                0.0,
+                0.0,
+                ink(0.9, 0.2),
+            ),
+            (
+                chitrakar_doc::VectorShape::Ellipse { rx: 20.0, ry: 20.0 },
+                30.0,
+                10.0,
+                ink(0.2, 0.9),
+            ),
+            (
+                chitrakar_doc::VectorShape::Rect {
+                    width: 100.0,
+                    height: 10.0,
+                    radius: 0.0,
+                },
+                0.0,
+                25.0,
+                ink(0.1, 0.1),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut node = Node::vector(["photo", "disc", "stripe"][i], shape);
+            if let NodeKind::Vector { fill, .. } = &mut node.kind {
+                *fill = Some(c);
+            }
+            node.transform = Transform::translation(x, y);
+            s.apply(Command::AddNode {
+                parent: root,
+                index: i,
+                node: Box::new(node),
+            })
+            .unwrap();
+        }
+        let ids: Vec<NodeId> = s.document().children_of(root).unwrap().to_vec();
+        s.apply(Command::SetClipped {
+            id: ids[2],
+            clipped: true,
+        })
+        .unwrap();
+        (s, [ids[0], ids[1], ids[2]])
+    }
+
+    /// Mask below keeps what was clipped to the shape clipped to what now
+    /// wears its outline, in one step.
+    #[test]
+    fn a_shape_made_a_mask_leaves_its_clipped_run_clipped() {
+        let (mut s, [photo, disc, stripe]) = disc_and_stripe();
+        s.mask_with_shape(disc, photo).unwrap();
+        assert!(s.document().node(disc).is_err());
+        assert!(s.document().node(stripe).unwrap().clipped);
+        assert!(s.document().node(photo).unwrap().mask.is_some());
+        assert!(s.undo().unwrap());
+        assert!(s.document().node(disc).is_ok());
+        assert!(s.document().node(photo).unwrap().mask.is_none());
+    }
+
+    /// The knife cuts what is seen, and a shape once however it is picked.
+    #[test]
+    fn the_knife_cuts_what_is_shown_and_once() {
+        let (mut s, [photo, disc, stripe]) = disc_and_stripe();
+        assert!(s.set_solo(Some(disc)));
+        let made = s.knife(&[], [50.0, -5.0], [50.0, 65.0]).unwrap();
+        assert_eq!(made.len(), 2);
+        assert!(s.document().node(photo).is_ok() && s.document().node(stripe).is_ok());
+        assert!(s.undo().unwrap());
+        s.set_solo(None);
+        let group = s.group_nodes(&[photo, disc], "g").unwrap();
+        s.knife(&[group, disc, disc], [50.0, -5.0], [50.0, 65.0])
+            .unwrap();
+        let names: Vec<String> = s
+            .document()
+            .children_of(group)
+            .unwrap()
+            .iter()
+            .map(|id| s.document().node(*id).unwrap().name.clone())
+            .collect();
+        // (The disc in a group, which the stripe is clipped to; and the
+        // stripe, which went into the group with it.)
+        assert_eq!(names, ["photo", "photo", "disc", "stripe", "stripe"]);
+        assert!(s.document().node(disc).is_err());
+        // Through a shape's own corners: a diamond, down its middle.
+        let mut s = Session::new(60, 60, ColorMode::Rgb);
+        let mut node = Node::vector(
+            "diamond",
+            chitrakar_doc::VectorShape::Path {
+                points: vec![[20.0, 0.0], [40.0, 20.0], [20.0, 40.0], [0.0, 20.0]],
+                closed: true,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: Vec::new(),
+            },
+        );
+        node.transform = Transform::translation(10.0, 10.0);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        assert_eq!(s.knife(&[], [30.0, 0.0], [30.0, 60.0]).unwrap().len(), 2);
+        // And past one corner alone it is left whole.
+        assert!(s.undo().unwrap());
+        assert!(s
+            .knife(&[], [10.0, 0.0], [10.0, 60.0])
+            .is_ok_and(|made| made.is_empty()));
+    }
+
+    /// A live copy whose original is gone draws nothing and stops nothing:
+    /// the document exports as a PSD, and an adjustment goes on it.
+    #[test]
+    fn a_copy_of_nothing_is_no_bar_to_a_psd() {
+        let (mut s, [photo, disc, _]) = disc_and_stripe();
+        let copy = s.make_instance(disc).unwrap();
+        s.apply(Command::RemoveNode { id: disc }).unwrap();
+        assert!(s.document().node(copy).is_ok());
+        assert!(s.export_psd().is_ok());
+        assert!(s.merge_layers(&[photo, copy]).is_ok());
+    }
+
+    /// A stroke redone with the layer it made is the layer touched, for the
+    /// next to go into.
+    #[test]
+    fn a_step_that_made_one_layer_touched_it() {
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        let layer = s.add_paint_layer("p").unwrap();
+        let ink: chitrakar_color::AuthoredColor =
+            serde_json::from_str(r#"{"Srgb":{"r":0.0,"g":0.0,"b":1.0,"a":1.0}}"#).unwrap();
+        s.paint_begin(layer, 10.0, 10.0, 6.0, ink, 0.0, false, false)
+            .unwrap();
+        s.commit_preview();
+        assert!(s.merge_last());
+        assert!(s.undo().unwrap());
+        assert_eq!(s.last_touched_node(), None);
+        assert!(s.redo().unwrap());
+        assert_eq!(s.last_touched_node(), Some(layer));
     }
 
     /// A stroke repaints where the stroke is, not where the whole

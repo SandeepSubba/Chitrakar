@@ -125,7 +125,7 @@ import {
 } from "./lensProfiles";
 import { developElsewhere, startDeveloper } from "./developer";
 import { isPagesOwn, pageFamily } from "./pageFonts";
-import { HEAVY, apart, fileInPieces } from "./chitraFile";
+import { type Apart, HEAVY, apart, apartFile, fileInPieces } from "./chitraFile";
 import { SUBJECT_MODEL, fetchSubjectModel, hasSubjectModel, stopSubjectFetch, subjectFetching, subjectMatte, wasStopped } from "./subject";
 import {
   Adjustment,
@@ -5608,6 +5608,15 @@ export function App() {
     pickedBefore.current.set(s, all);
   };
 
+  /** What was picked before the layer `gone` was made, the nearest of it
+   * still there. */
+  const pickedStill = (s: WasmSession, gone: NodeId | null, alive: Set<NodeId>): NodeId | null => {
+    const made = pickedBefore.current.get(s);
+    let back = gone === null ? undefined : made?.get(gone);
+    for (let hops = 0; back !== undefined && !alive.has(back) && hops < 64; hops++) back = made?.get(back);
+    return back !== undefined && alive.has(back) ? back : null;
+  };
+
   // A picked layer that is no longer there is let go of, whichever way it
   // went: a first stroke taken back with Escape, a copy's own layer when it
   // follows again. Left picked, the panel was empty, the arrows threw and
@@ -5630,6 +5639,11 @@ export function App() {
       setSelected(over !== undefined && !gone(over) ? over : null);
     }
   }, [session, layers, selected, multiSel]);
+
+  /** Whether a step through the history made the page another size: it is
+   * fitted then, as the change itself fits it. A page grown tenfold and
+   * undone was left a stamp in the corner. */
+  const resized = (s: WasmSession) => s.width !== docSizeRef.current[0] || s.height !== docSizeRef.current[1];
 
   /** After an undo or redo, point the selection at the layer it touched —
    * undoing a delete brings the layer back and should bring the selection
@@ -5656,15 +5670,14 @@ export function App() {
           const again = touched as NodeId | undefined;
           return again !== undefined && alive.has(again) && made?.get(again) === prev && was?.has(again) === false ? again : prev;
         }
-        if (touched !== undefined) return touched;
-        let back = prev === null ? undefined : made?.get(prev);
-        for (let hops = 0; back !== undefined && !alive.has(back) && hops < 64; hops++) back = made?.get(back);
-        return back !== undefined && alive.has(back) ? back : null;
+        return touched !== undefined ? touched : pickedStill(s, prev, alive);
       });
       setMultiSel((prev) => prev.filter((id) => alive.has(id)));
+      const sized = resized(s);
       refresh(s);
+      if (sized) fitView();
     },
-    [refresh],
+    [refresh, fitView],
   );
 
   /** Anchors of a path still being drawn: undo takes back the last of
@@ -6320,8 +6333,11 @@ export function App() {
       }
       return false;
     };
+    // And with one layer shown alone, that one: the rest are not seen.
     const top = (
-      searching
+      solo !== null && !searching
+        ? layers.filter((l) => l.id === solo)
+        : searching
         ? layers.filter((l) => found.has(l.id as number) && !foundAbove(l))
         : layers.filter((l) => l.depth === 0)
     ).map((l) => l.id as NodeId);
@@ -6329,7 +6345,7 @@ export function App() {
     setSelected(top[0]);
     setMultiSel(top);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layers, layerQuery, layerKind]);
+  }, [layers, layerQuery, layerKind, solo]);
 
   const deselect = useCallback(() => {
     setSelected(null);
@@ -9297,13 +9313,23 @@ export function App() {
   /** A brush stroke in flight: the engine holds the stroke itself, this
    * only remembers that one is being drawn and how thick the last sample
    * was, so the width eases rather than jumping sample to sample. */
-  const paintingRef = useRef<{ width: number; at: number; run?: number } | null>(null);
+  const paintingRef = useRef<{ width: number; at: number; run?: number; even?: boolean } | null>(null);
   /** The stroke in hand had to make what it lands on — a paint or clone
    * layer, or a mask to rub into — which is a step of its own: when the
    * stroke is kept the two are folded into one (one Undo takes the stroke
    * and its layer away together, not the stroke and then an empty layer
    * left behind), and when it is let go of, so is what it made. */
   const strokeMade = useRef(false);
+
+  /** Whether a layer is a photograph or work done over one, or a group of
+   * nothing else. */
+  const pictorial = (id: NodeId, depth = 0): boolean => {
+    const k = layerAt(id)?.kind;
+    if (k !== undefined && PICTORIAL.has(k)) return true;
+    if (k !== "group" || depth > 64) return false;
+    const inside = layers.filter((l) => l.parent === id);
+    return inside.length > 0 && inside.every((l) => pictorial(l.id, depth + 1));
+  };
 
   /** The layer a paint stroke should land on: the picked one when it is a
    * paint layer, and a fresh one when it is not — so the first stroke of a
@@ -9335,11 +9361,18 @@ export function App() {
       return -1;
     };
     // The frame the point is in, whatever is drawn over it there.
-    const here = s.frame_under(
+    const under = s.frame_under(
       at[0],
       at[1],
       new Float64Array(layers.filter((l) => l.kind !== "artboard").map((l) => l.id)),
     );
+    // (A clone over a turned frame goes on the page, and the next with it:
+    // each stroke there made a layer of its own.)
+    const turned = (frame: number) => {
+      const t = Array.from(s.transform_of(frame));
+      return Math.abs(t[1]) > 1e-6 || Math.abs(t[2]) > 1e-6;
+    };
+    const here = clone && under >= 0 && turned(under) ? -1 : under;
     if (
       picked &&
       picked.kind === want &&
@@ -9353,7 +9386,7 @@ export function App() {
       // Into the frame the stroke begins in, as a shape drawn there goes;
       // and over the photograph picked, or the work over it, as an
       // adjustment goes, not over the title above them.
-      const above = picked && PICTORIAL.has(picked.kind) ? picked.id : undefined;
+      const above = picked && pictorial(picked.id) ? picked.id : undefined;
       const id = (
         clone
           ? // A heal is named for what it does: it made "Clone 1".
@@ -10021,7 +10054,9 @@ export function App() {
         alert(`Clone: ${said(err)}`);
         return;
       }
-      paintingRef.current = { width: pressed(e), at: performance.now() };
+      // (Even, however fast the hand goes: a quick pass thinned as ink does
+      // left the rims of a spot unhealed, inside the ring drawn over them.)
+      paintingRef.current = { width: pressed(e), at: performance.now(), even: true };
       lastPaint.current = [x, y];
       (e.target as Element).setPointerCapture?.(e.pointerId);
       refresh(session);
@@ -10152,7 +10187,7 @@ export function App() {
         refresh(session);
         return;
       }
-      paintingRef.current = { width: pressed(e), at: performance.now() };
+      paintingRef.current = { width: pressed(e), at: performance.now(), even: onMask || erasing };
       lastPaint.current = [x, y];
       (e.target as Element).setPointerCapture?.(e.pointerId);
       refresh(session);
@@ -11005,7 +11040,7 @@ export function App() {
         const pen = sample.pointerType === "pen" && sample.pressure > 0;
         const spent = now - painting.at;
         if (pen || spent >= 4) {
-          const want = pen ? 0.25 + sample.pressure * 0.75 : speedWidth((painting.run * view.zoom) / spent);
+          const want = pen ? 0.25 + sample.pressure * 0.75 : painting.even ? 1 : speedWidth((painting.run * view.zoom) / spent);
           painting.width += (want - painting.width) * 0.35;
           painting.at = now;
           painting.run = 0;
@@ -12596,6 +12631,7 @@ export function App() {
           return;
         }
         const id = session.add_dodge_burn(parent, index, key === "dodge") as NodeId;
+        madeOver(session, id, selected);
         setSelected(id);
         setMultiSel([]);
         setTool("Paint");
@@ -13900,7 +13936,8 @@ export function App() {
       // page it covered, or changed, the title set on it.
       const picked = selected === null ? undefined : layerAt(selected);
       ids = Array.from(
-        picked && PICTORIAL.has(picked.kind) && session.clipboard_is_pictorial
+        // (Not into a group that is locked.)
+        picked && pictorial(picked.id) && !heldByLock(picked.parent as NodeId) && session.clipboard_is_pictorial
           ? session.paste_at(...adjustmentPlace())
           : session.paste(),
       ) as NodeId[];
@@ -13927,6 +13964,8 @@ export function App() {
     settleIntoFrames(session, ids);
     // Everything pasted is picked, which is what makes pasting a set of
     // layers and dragging them somewhere one gesture rather than three.
+    // Undone, what was picked before is again.
+    for (const id of ids) madeOver(session, id, selected);
     setSelected(ids[0]);
     setMultiSel(ids.slice(1));
     refresh(session);
@@ -15032,6 +15071,7 @@ export function App() {
       ...layers.filter((l) => done.includes(l.parent as NodeId) && !done.includes(l.id as NodeId)).map((l) => l.id),
     ];
     if (done.length > 0) {
+      if (done.length > 1) session.name_last(`Ungroup ${done.length} groups`);
       setSelected(freed[0] ?? null);
       setMultiSel(freed.slice(1));
       refresh(session);
@@ -15773,9 +15813,11 @@ export function App() {
     // an undo: a jump of one row in the list let go of it, and an arrow
     // key straight after did nothing.
     const alive = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id as NodeId));
-    setSelected((prev) => (prev !== null && alive.has(prev) ? prev : null));
+    setSelected((prev) => (prev !== null && alive.has(prev) ? prev : pickedStill(session, prev, alive)));
     setMultiSel((prev) => prev.filter((id) => alive.has(id)));
+    const sized = resized(session);
     refresh(session);
+    if (sized) fitView();
     // From the keyboard, the focus goes with the step now current: the
     // rows are drawn afresh, and it stayed on the row in the same place,
     // which is another step, so a second Enter stepped again.
@@ -16443,13 +16485,6 @@ export function App() {
     // And a group of them, wherever they are inside it — a photograph
     // with an adjustment Only on it, a frequency-separation pair — which
     // came out twelve pixels off the photograph it was made over.
-    const pictorial = (id: NodeId, depth = 0): boolean => {
-      const k = layerAt(id)?.kind;
-      if (k !== undefined && PICTORIAL.has(k)) return true;
-      if (k !== "group" || depth > 64) return false;
-      const inside = layers.filter((l) => l.parent === id);
-      return inside.length > 0 && inside.every((l) => pictorial(l.id, depth + 1));
-    };
     const inPlace = ids.every((id) => pictorial(id));
     try {
       const copies = Array.from(
@@ -16457,6 +16492,7 @@ export function App() {
       ) as NodeId[];
       // The copies are what is picked afterwards, all of them: a
       // duplicate is usually about to be moved somewhere.
+      for (const copy of copies) madeOver(session, copy, selected);
       setSelected(copies[0] ?? null);
       setMultiSel(copies.slice(1));
       refresh(session);
@@ -16604,33 +16640,16 @@ export function App() {
     if (replace !== true && below.has_mask && !confirmed(`${below.name} already wears a mask. Replace it with the shape?`, over)) return;
     // The shape is used up: copies of it would show nothing, as Delete says.
     if (!copiesAllow([selected], "using the shape as a mask", over)) return;
-    // Named for what it did: "Multiple edits" said nothing.
-    const masked: Command = {
-      Batch: [
-        {
-          SetMask: {
-            id: below.id,
-            mask: {
-              kind: {
-                Vector: {
-                  shape: selectedKind.Vector.shape,
-                  transform: toTransform(session.transform_of(selected)),
-                },
-              },
-              invert: false,
-            },
-          },
-        },
-        { RemoveNode: { id: selected } },
-      ],
-    } as Command;
     try {
-      session.apply_as(commandJson(masked), `Mask ${below.name} with ${selectedLayer?.name ?? "the shape"}`);
+      session.mask_with_shape(selected, below.id);
     } catch (err) {
       alert(`Mask: ${said(err)}`);
     }
     refresh(session);
+    // It alone: the others picked stayed so with it, and the next arrow or
+    // Delete acted on a layer nobody had picked beside them.
     setSelected(below.id);
+    setMultiSel([]);
   };
 
   let history: { past: string[]; future: string[] } = { past: [], future: [] };
@@ -17454,12 +17473,14 @@ export function App() {
     bytes: Uint8Array,
     name?: string,
     parts?: Map<string, Uint8Array>,
+    taken?: Apart,
   ): boolean => {
     try {
+      const old = liveSession.current;
       const replace = willReplace();
       // One of many photographs a picture at a time, as a draft is: whole, it
       // is in memory twice over before the first is drawn.
-      const large = !parts && bytes.length > HEAVY ? apart(bytes) : null;
+      const large = taken ?? (!parts && bytes.length > HEAVY ? apart(bytes) : null);
       const s = guardSession(guardCall(() => WasmSession.open(large?.skeleton ?? bytes)));
       replace();
       nothingComesBack();
@@ -17467,14 +17488,25 @@ export function App() {
       // an empty poster saved with its guides and opened again took the
       // size of the first picture placed on it, guides left off the page.
       s.keep_page();
+      // The one before a large one goes now and not in a while: beside its
+      // pictures there was no room for these, and the engine stopped, or
+      // photographs came in blank.
+      if (large && old) {
+        comesUp(s);
+        letGoOfReplaced(old);
+      }
       // Opened — a file, or a draft taken back from a closed tab, whose
       // old slot lets it go — it is kept in this tab's slot straight away.
       untouchedStart.current = false;
       // A draft's pictures and originals, kept beside it, put back before
       // anything is drawn.
-      const lost: string[] = [];
-      for (const [part, b] of parts ?? large?.parts ?? []) {
-        if (!s.restore_part(part, b) && part.startsWith("originals/")) lost.push(part);
+      const back = parts ?? large?.parts ?? new Map<string, Uint8Array>();
+      let coming = 0;
+      for (const b of back.values()) coming += b.length;
+      for (const [part, b] of back) {
+        coming -= b.length;
+        s.restore_part(part, b, coming);
+        if (large) back.delete(part);
       }
       fitSession(s, s.width, s.height);
       // Faces the file carried are registered by the open; offer them.
@@ -17521,11 +17553,6 @@ export function App() {
       const missing = JSON.parse(s.missing_pictures()) as string[];
       const notes = [
         ...missing.map((part) => `${part}, which the file names but does not hold`),
-        ...(lost.length > 0
-          ? [
-              `the original ${lost.length === 1 ? "file of a picture" : `files of ${lost.length} pictures`} in it could not be read back beside the rest: the pictures are here, and saved from here they can no longer be developed again`,
-            ]
-          : []),
         ...(JSON.parse(s.import_notes()) as string[]),
       ];
       setImportNotes(notes.length > 0 ? { name: name ?? "This document", notes } : null);
@@ -17700,7 +17727,17 @@ export function App() {
     if (waits) starting.current = Promise.all([starting.current, opened]);
   };
   const openFileRead = (file: File, still: () => boolean | Promise<boolean>): Promise<void> =>
-    file.arrayBuffer().then(async (buf) => {
+    (async () => {
+      // One of the editor's own past what a browser hands over at once.
+      const head = file.size > HEAVY ? new Uint8Array(await file.slice(0, 1024).arrayBuffer()) : null;
+      if (head && importKind(file.name, head, file.type) === "document") {
+        const taken = await apartFile(file);
+        if (taken) {
+          await saidOpening(file.name, file.size, still, () => openDocumentBytes(taken.skeleton, file.name, undefined, taken));
+          return;
+        }
+      }
+      const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       // Not under a hand: opened in the middle of a drag, the layer of the
       // same id in the file went on with it, and the first step in the
@@ -17716,7 +17753,7 @@ export function App() {
         for (let i = 0; i < 20 && (i < 2 || pendingOpen.current); i++) await nextPaint();
         await placing.current;
       }
-    }).catch((err) => {
+    })().catch((err) => {
       // A file the browser cannot read — moved since, on a disk gone, held
       // by another program — was passed over without a word.
       alert(`Could not read ${file.name}: ${said(err)}`);
@@ -18917,6 +18954,22 @@ export function App() {
     takeFiles(Array.from(e.dataTransfer.files));
   };
 
+  /** Until the windows are closed, for files that wait on them: said in the
+   * line along the top once it is a wait, or beside Straighten and Feather,
+   * where the page is in sight, a picture dropped was gone without a word. */
+  const waited = async (names: string[]) => {
+    const [only] = names;
+    const what = names.length === 1 ? (only ?? "The file") : `${names.length} files`;
+    const told = `${what} ${names.length === 1 ? "is" : "are"} ready, and ${names.length === 1 ? "goes" : "go"} in when this window is closed.`;
+    const saying = setTimeout(() => setImporting((now) => now ?? told), 600);
+    try {
+      await windowsClosed(() => rawBusy.current || againBusy.current);
+    } finally {
+      clearTimeout(saying);
+      setImporting((now) => (now === told ? null : now));
+    }
+  };
+
   /** Files handed to the page — dropped on it, shared to it from another
    * app, opened with it from a phone's files: a document opens, and
    * every picture is placed. */
@@ -18952,7 +19005,7 @@ export function App() {
       // as the page was then — a photograph placed meanwhile was thrown
       // away without the question.
       if (mustWait(() => rawBusy.current || againBusy.current)) {
-        await windowsClosed(() => rawBusy.current || againBusy.current);
+        await waited(files.map((f) => f.name));
         await nextPaint();
         return takeFilesRef.current(files);
       }

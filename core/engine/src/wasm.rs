@@ -105,6 +105,18 @@ impl WasmSession {
         self.inner.merge_last()
     }
 
+    /// The layer `below` masked with the shape `shape`, which is used up.
+    pub fn mask_with_shape(&mut self, shape: f64, below: f64) -> Result<(), JsError> {
+        self.inner
+            .mask_with_shape(NodeId(shape as u64), NodeId(below as u64))
+            .map_err(to_js)
+    }
+
+    /// Call the newest step what it was (see `Session::name_last`).
+    pub fn name_last(&mut self, label: &str) {
+        self.inner.name_last(label);
+    }
+
     /// Abort the preview gesture, restoring pre-gesture state.
     pub fn cancel_preview(&mut self) -> Result<bool, JsError> {
         self.inner.cancel_preview().map_err(to_js)
@@ -1245,6 +1257,7 @@ impl WasmSession {
     /// would throw at them.
     pub fn let_go(&mut self) {
         self.inner = Session::new(1, 1, ColorMode::Rgb);
+        chitrakar_render::pyramid::let_go();
     }
 
     /// The page is one the person chose in the New window: the first
@@ -2110,8 +2123,10 @@ impl WasmSession {
     }
 
     /// Put a part back into a document opened from a skeleton.
-    pub fn restore_part(&mut self, name: &str, bytes: Vec<u8>) -> bool {
-        self.inner.restore_part(name, bytes)
+    /// `coming` is how many bytes of parts are still to be put back after it.
+    pub fn restore_part(&mut self, name: &str, bytes: Vec<u8>, coming: Option<f64>) -> bool {
+        self.inner
+            .restore_part_before(name, bytes, coming.unwrap_or(0.0) as usize)
     }
 
     /// Render and encode as PNG (export).

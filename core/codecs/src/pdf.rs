@@ -1274,11 +1274,16 @@ impl Page {
         let on = |v: f32, from: f32, lead: u32, most: u32| {
             (((v - from) * over + lead as f32).round().max(0.0) as u32).min(most)
         };
+        // And the bleed on a side the artwork runs into it, as the whole
+        // page has it (`place_rendered`): ended at the trim, a filter in a
+        // frame there left the frame's bleed as it was without it.
+        let bleed = self.marks.bleed();
+        let bled = self.runs_past(&alone).map(|p| if p { bleed } else { 0.0 });
         surface.page = Some(chitrakar_render::ClipRect {
-            x0: on(px0.min(0.0), x0, left, sw),
-            y0: on(py0.min(0.0), y0, top, sh),
-            x1: on(px1.max(self.size[0]), x0, left, sw),
-            y1: on(py1.max(self.size[1]), y0, top, sh),
+            x0: on(px0.min(-bled[0]), x0, left, sw),
+            y0: on(py0.min(-bled[1]), y0, top, sh),
+            x1: on(px1.max(self.size[0] + bled[2]), x0, left, sw),
+            y1: on(py1.max(self.size[1] + bled[3]), y0, top, sh),
         });
         chitrakar_render::render_past_the_page_at(
             &alone,
