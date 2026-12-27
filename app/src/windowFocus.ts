@@ -324,8 +324,9 @@ export function watchWindowFocus(doc: Document = document): void {
 const SIDE = "aside.panel";
 /** And a page of Preferences, where a button pressed goes as what it did is
  * done (a lens file forgotten, a download begun): Tab began again from the
- * window's first page each time. */
-const KEPT_IN = `${SIDE}, .prefs-pane`;
+ * window's first page each time. And any window, for one lost by a key
+ * (the size worked out in Export, the subject model's Download). */
+const KEPT_IN = `${SIDE}, .prefs-pane, ${MODAL}`;
 
 let keeping = false;
 
@@ -402,6 +403,8 @@ export function keepPanelFocus(doc: Document = document): void {
     if (!lost) return;
     const gone = !lost.isConnected || (lost as HTMLButtonElement).disabled === true;
     if (!gone) return;
+    const inWindow = chain.some((part) => part.matches(MODAL)) && !chain.some((part) => part.matches(".prefs-pane"));
+    if (inWindow && pressed) return;
     // Still on the disabled button (the browser lets go of it only when
     // it next draws), or already fallen to the page.
     const active = doc.activeElement;
@@ -432,6 +435,8 @@ export function keepPanelFocus(doc: Document = document): void {
         (el) =>
           !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) &&
           !el.isContentEditable &&
+          // (Nor what a window is there to do, for a key still held.)
+          !(inWindow && el.matches(".primary")) &&
           !el.closest(".history") &&
           (!el.closest(".palette") || el.closest(".palette") === ownPalette) &&
           !(part === list && /^(Show|Hide|Lock|Unlock) layer/.test(el.getAttribute("aria-label") ?? "")),

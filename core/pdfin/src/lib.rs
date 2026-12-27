@@ -1373,6 +1373,11 @@ mod tests {
         assert_ne!(b, drawn(32, "", "A"));
         assert!(drawn(4, to_b, "A") == b, "by its encoding");
         assert!(drawn(4, "", "B") == b, "by its codes, with none");
+        // Said to be the standard one, it says nothing (E9 is there an O with
+        // a stroke, and to this font's own table a capital E with an accent).
+        let e9 = |encoding: &str| drawn(4, encoding, "\\351");
+        assert!(e9("/Encoding /StandardEncoding") == e9(""));
+        assert!(e9("/Encoding /WinAnsiEncoding") != e9(""));
         let unknown = "/Encoding << /Type /Encoding /Differences [66 /nosuchglyph] >>";
         assert!(drawn(4, unknown, "B") == b, "and for a name it has not");
     }

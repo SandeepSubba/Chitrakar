@@ -254,6 +254,11 @@ fn png_gamma(bytes: &[u8]) -> Option<f32> {
 /// twelve thousand pixels square was decoded to half a gigabyte and then
 /// found to be the wrong size.
 pub fn says_size(bytes: &[u8], width: u32, height: u32) -> bool {
+    picture_size(bytes).is_some_and(|(w, h)| (w, h) == (width, height) || (h, w) == (width, height))
+}
+
+/// The size a picture's header says it is, read without decoding a pixel.
+pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
     // Mended first, as `decode` mends it: reading the header reads the
     // chunks before the pixels, a colour profile among them.
     let mended = png_mended(bytes);
@@ -262,7 +267,6 @@ pub fn says_size(bytes: &[u8], width: u32, height: u32) -> bool {
         .with_guessed_format()
         .ok()
         .and_then(|r| r.into_dimensions().ok())
-        .is_some_and(|(w, h)| (w, h) == (width, height) || (h, w) == (width, height))
 }
 
 pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {

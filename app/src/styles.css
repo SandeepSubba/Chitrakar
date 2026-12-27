@@ -893,12 +893,14 @@ body {
 
 /* A button with nothing to do yet — Replace all with nothing found —
    is faded where it stands rather than turned the browser's grey. */
-.mask-button:disabled {
+.mask-button:disabled,
+.mask-button[aria-disabled="true"] {
   opacity: 0.4;
   cursor: default;
 }
 
-.mask-button:disabled:hover {
+.mask-button:disabled:hover,
+.mask-button[aria-disabled="true"]:hover {
   background: none;
 }
 

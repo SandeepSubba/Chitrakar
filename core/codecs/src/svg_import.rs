@@ -2772,9 +2772,32 @@ fn sizes_as_meant(data: &[u8]) -> Option<Vec<u8>> {
                 .attribute(("http://www.w3.org/1999/xlink", "href"))
                 .or_else(|| node.attribute("href"))
                 .and_then(|h| h.trim().strip_prefix('#'));
+            // In a symbol, or a drawing in one, its parts are of that box.
+            let held = held_in(node);
             let Some(symbol) = href.and_then(|h| symbols.get(h)) else {
+                for name in ["x", "y"] {
+                    if let Some(put) = node.attribute(name).and_then(|v| of_it(name, v, held)) {
+                        say(node, name, &put);
+                    }
+                }
                 continue;
             };
+            if held.is_some() {
+                for name in ["x", "y", "width", "height"] {
+                    let sized = matches!(name, "width" | "height");
+                    let given = node.attribute(name).or_else(|| {
+                        let own = symbol.attribute(name).filter(|v| v.trim() != "auto");
+                        sized.then(|| own.unwrap_or("100%"))
+                    });
+                    let Some(value) = given else { continue };
+                    match of_it(name, value, held) {
+                        Some(put) => say(node, name, &put),
+                        None if node.attribute(name).is_none() => say(node, name, value),
+                        None => {}
+                    }
+                }
+                continue;
+            }
             let on_the_page = node
                 .ancestors()
                 .skip(1)
@@ -3021,13 +3044,28 @@ fn pictures_clips(
                 .replace('"', "&quot;")
         };
         let mut kept = String::new();
+        // (Placed by its style, that goes with what is written for it here.)
+        let placed = |d: &&str| {
+            d.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("transform"))
+        };
+        let clips_style = clip.attribute("style").unwrap_or("");
+        let by_style = clips_style.split(';').rfind(placed);
         for a in clip.attributes() {
-            if a.namespace().is_none() && !matches!(a.name(), "id" | "clipPathUnits" | "transform")
+            if a.name() == "style" {
+                let rest: Vec<&str> = clips_style.split(';').filter(|d| !placed(d)).collect();
+                kept.push_str(&format!(" style=\"{}\"", plain(&rest.join(";"))));
+            } else if a.namespace().is_none()
+                && !matches!(a.name(), "id" | "clipPathUnits" | "transform")
             {
                 kept.push_str(&format!(" {}=\"{}\"", a.name(), plain(a.value())));
             }
         }
-        let own = plain(clip.attribute("transform").unwrap_or(""));
+        let own = by_style
+            .and_then(|d| d.split_once(':'))
+            .map(|(_, v)| v.trim())
+            .or(clip.attribute("transform"));
+        let own = plain(own.filter(|v| *v != "none").unwrap_or(""));
         let id = format!("chitra-clip-{i}");
         let start = node.range().start;
         let Some(tag) = text.get(start..) else {
@@ -3043,10 +3081,12 @@ fn pictures_clips(
         else {
             continue;
         };
+        // (Beside the one it is of: before the picture, it was the first of
+        // its group for a style sheet, and the one a `switch` shows.)
         changes.push((
-            start..start,
+            clip.range().end..clip.range().end,
             format!(
-                "<{called} id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"{kept} transform=\"translate({x} {y}) scale({w} {h}) {own}\">{inside}</{called}>"
+                "<{called} id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"{kept} transform=\"{own} translate({x} {y}) scale({w} {h})\">{inside}</{called}>"
             ),
         ));
         if in_style.is_some() {
@@ -13715,6 +13755,12 @@ mod tests {
             &format!(r##"{within}<use href="#b" width="96" height="96"/>"##),
             [48.0, 0.0, 96.0, 24.0],
         );
+        // And one a symbol puts another by.
+        let two = r##"<symbol id="b" viewBox="0 0 24 24"><use href="#d" x="50%" y="25%"/><use href="#t" x="25%" y="50%" width="50%" height="25%"/></symbol><defs><rect id="d" width="6" height="6"/></defs><symbol id="t" viewBox="0 0 2 1"><path d="M0 0H2V1H0Z"/></symbol>"##;
+        near(
+            &format!(r##"{two}<use href="#b" width="96" height="96"/>"##),
+            [24.0, 24.0, 72.0, 72.0],
+        );
         // A reset's `box-sizing` has nothing to do with where a shape is put.
         let reset = r##"<style>*{box-sizing:border-box}/* transform-box:fill-box */.a{transform:translate(40px,20px)}</style>"##;
         near(
@@ -13769,6 +13815,25 @@ mod tests {
             }
             let grouped = format!(r##"<g clip-path="url(#c)">{}</g>"##, image(fit, ""));
             assert_eq!(ink(&grouped), half, "{fit}, in a group");
+            // The one of its group a `switch` shows, and the first of it.
+            let one = image(fit, r##"clip-path="url(#c)""##);
+            assert_eq!(
+                ink(&format!("<switch>{one}</switch>")),
+                half,
+                "{fit}, switched"
+            );
+            // A clip moved in the picture's own space, by a tenth of the page.
+            for moved in [
+                r##"transform="translate(8 0)""##,
+                r##"style="transform:translate(8px,0)""##,
+            ] {
+                let placed = format!(
+                    r##"<clipPath id="d" clipPathUnits="objectBoundingBox" {moved}><rect x=".25" width=".5" height="1"/></clipPath>{}"##,
+                    image(fit, r##"clip-path="url(#d)""##)
+                );
+                let along: Vec<u32> = (38..58).collect();
+                assert_eq!(ink(&placed), along, "{fit}, {moved}");
+            }
         }
     }
 }

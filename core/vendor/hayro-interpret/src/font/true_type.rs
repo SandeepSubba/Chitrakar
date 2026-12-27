@@ -296,18 +296,36 @@ impl EmbeddedKind {
         let mut glyph = None;
 
         // Chitrakar: a font flagged symbolic that says what a code stands for
-        // is read by that, as other readers do, and by the code where the
-        // font has nothing of that name.
+        // is read by that where it can be looked up by the letter, as other
+        // readers do, and by the code where it has no letter of that name or
+        // no such table (a symbol font, or a subset, says WinAnsi of codes
+        // that are its own).
+        let by_letter = || {
+            self.base_font.font_ref().cmap().is_ok_and(|cmap| {
+                // (With no table at all, a letter's name is all there is.)
+                let records = cmap.encoding_records();
+                records.is_empty()
+                    || records
+                        .iter()
+                        .any(|r| r.platform_id() == PlatformId::Windows && r.encoding_id() == 1)
+            })
+        };
         let named = if self.is_non_symbolic() {
             let Some(lookup) = self.code_to_name(code) else {
                 return GlyphId::NOTDEF;
             };
             Some(lookup)
+        } else if !by_letter() {
+            None
         } else {
             self.differences
                 .get(&code)
                 .map(|s| s.as_str())
-                .or_else(|| self.encoding.map_code(code))
+                .or_else(|| match self.encoding {
+                    // (Said outright, it says nothing: no reader goes by it.)
+                    Encoding::Standard => None,
+                    _ => self.encoding.map_code(code),
+                })
         };
 
         if let Some(lookup) = named {
@@ -347,7 +365,9 @@ impl EmbeddedKind {
             if glyph.is_none() {
                 if let Some(gid) = self.glyph_names.get(lookup) {
                     glyph = Some(*gid);
-                } else if let Some(gid) = glyph_num_string(lookup) {
+                } else if self.is_non_symbolic()
+                    && let Some(gid) = glyph_num_string(lookup)
+                {
                     glyph = Some(GlyphId::new(gid));
                 }
             }

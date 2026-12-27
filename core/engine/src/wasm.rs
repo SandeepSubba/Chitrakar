@@ -212,7 +212,8 @@ impl WasmSession {
     }
 
     /// What a text block's own words are set in, for the box typed in over
-    /// them (`text::words_face`): `[face, own, em, lean, wider, step]` in JSON,
+    /// them (`text::words_face`): `[face, own, em, lean, wider, step,
+    /// left, right]` in JSON, the last two the room at its sides,
     /// and nothing where the layer is no text.
     pub fn words_face(&self, id: f64) -> String {
         let id = NodeId(id as u64);
@@ -222,7 +223,9 @@ impl WasmSession {
             return String::new();
         };
         let f = chitrakar_render::text::words_face(spec);
-        serde_json::to_string(&(f.face, f.own, f.em, f.lean, f.wider, f.step)).unwrap_or_default()
+        let (left, right) = f.room;
+        serde_json::to_string(&(f.face, f.own, f.em, f.lean, f.wider, f.step, left, right))
+            .unwrap_or_default()
     }
 
     /// The file behind a face registered by name; empty for one that is

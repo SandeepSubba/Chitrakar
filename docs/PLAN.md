@@ -831,6 +831,10 @@ without reading anything else.*
      transform in an SVG dropped for a `box-sizing`, a file's bold drawn in
      another file's, an outline that moved with the zoom on what fades, and a
      page made with a phone's keyboard up left tiny.
+     The hundred-and-sixty-fourth: Ctrl+Z at a window undoing what is behind it,
+     a page of bold italic captions slow to move, a Photoshop file, a CMYK TIFF
+     and a PNG of a large page that stopped the engine, and what the round
+     before had broken.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13759,6 +13763,33 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-fourth audit (December 2026).** Its check of
+  round 163: a pen draws while a heel rests on a slider; a symbol font in a PDF is
+  read by its own codes again, and by its encoding only where it has a table of
+  letters (560 made fonts against poppler: none worse than before, 42 better); a
+  photograph takes from the history only what makes room for it, nothing where that
+  would not be enough, and says so (`make_room`); a hair in a picture much enlarged
+  keeps its outline (`ridge` asks what falls to nothing on one side and hardly at
+  all on the other); a clip on a picture in an SVG is moved by its own transform
+  and written beside the one it is of; a phone turned after a fit with the keyboard
+  up keeps its page in sight; and a `<use>` in a symbol is of the symbol's box.
+  Its keyboard pass: the browser's own undo is held back where nothing is typed,
+  where it moved the layer behind a window and ate the document's name; the crop's
+  ratio and the wand's reach leave the keys they do not use to the editor, and the
+  PDF window its chords; and a window's button that goes as a key presses it hands
+  the focus on.
+  Its text pass: what a face's bold or italic is drawn in is looked for once
+  (`setting`), where three hundred bold italic captions took a second and a half at
+  each move and take a sixteenth; the typing box over leaned words is their own
+  width (`WordsFace::room`); and Replace all goes over a text once.
+  Its files pass: a layer is drawn on a page widened for its effects only where
+  there is memory for that; a CMYK TIFF is separated a stretch at a time; and a
+  Photoshop file saved without its merged picture does not bring in the blank.
+  Limits written down: a large page's soft mask or shadow exported in bands takes
+  from half a minute to two, and holds the page; a picture picked with a touch
+  screen's handles and pasted over may lose its styling; the text of a live copy is
+  edited in the panel only; Round corners, Remove anchor and Smooth lay a gradient
+  over the shape's new box; Pick grey is a pointer's.
   **A hundred-and-sixty-third audit (December 2026).** Its check of
   round 162: a photograph is refused only once what can be made again, and then
   what only Undo holds, has been let go of, where the PNGs of a draft kept after
@@ -13769,7 +13800,7 @@ without reading anything else.*
   Its files pass: a stroke asks about the pixels its pieces can reach
   (`reached_by`), not all of its box, to the same picture: two hundred curves across
   a page were ten seconds a frame and are one; only a `transform-box` keeps a CSS
-  transform from being read (`by_own_box`), and only for whom it is said; a
+  transform from being read (`by_own_box`), one in a sheet for all of them; a
   percentage in a symbol is of the symbol's own box; a clip by the parts of a box
   on a picture is of the box it is given (`pictures_clips`); and a PDF's TrueType
   font flagged symbolic is read by its encoding.

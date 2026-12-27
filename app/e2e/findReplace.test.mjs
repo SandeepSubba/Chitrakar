@@ -19,6 +19,9 @@ await build({
 });
 const { matchesIn, replaceIn } = await import("file://" + tmp);
 unlinkSync(tmp);
+await build({ entryPoints: [join(here, "..", "src", "runs.ts")], bundle: true, format: "esm", outfile: tmp + ".runs.mjs", logLevel: "silent" });
+const { shiftRuns } = await import("file://" + tmp + ".runs.mjs");
+unlinkSync(tmp + ".runs.mjs");
 
 let ran = 0;
 const fails = [];
@@ -95,6 +98,44 @@ const loose = { matchCase: false, wholeWord: false };
   const t7 = "one two";
   const r7 = replaceIn(t7, [runOver(t7, "two")], "one", "one t", loose);
   check(covered(r7.text, r7.runs[0]) === "two", `and on "two": ${covered(r7.text, r7.runs[0])}`);
+}
+
+// All at once is one after another, as a keystroke moves the runs: over
+// random texts, runs and words, and in good time over a long one.
+{
+  let seed = 164;
+  const next = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const word = (n) => Array.from({ length: next(n) }, () => ["a", "b", "é", "🐟", " "][next(5)]).join("");
+  for (let i = 0; i < 4000; i++) {
+    const text = word(14);
+    const find = word(4);
+    const replace = word(4);
+    const marks = [0];
+    for (const c of text) marks.push(marks[marks.length - 1] + bytes(c));
+    const runs = Array.from({ length: next(4) }, () => {
+      const [a, b] = [marks[next(marks.length)], marks[next(marks.length)]];
+      return { start: Math.min(a, b), end: Math.max(a, b), bold: true };
+    }).filter((r) => r.end > r.start);
+    let [out, carried, shift] = [text, runs, 0];
+    for (const [a, b] of matchesIn(text, find, loose)) {
+      const after = out.slice(0, a + shift) + replace + out.slice(b + shift);
+      carried = shiftRuns(out, after, carried, [a + shift, b + shift]);
+      out = after;
+      shift += replace.length - (b - a);
+    }
+    const r = replaceIn(text, runs, find, replace, loose);
+    if (r.text !== out || JSON.stringify(r.runs) !== JSON.stringify(carried)) {
+      check(false, `one after another: ${JSON.stringify([text, find, replace, runs, r.runs, carried])}`);
+      break;
+    }
+  }
+  ran += 1;
+  const long = "words and more ".repeat(4000);
+  const many = Array.from({ length: 2000 }, (_, i) => ({ start: i * 30, end: i * 30 + 5, bold: true }));
+  const t0 = performance.now();
+  const r = replaceIn(long, many, " ", "  ", loose);
+  const took = performance.now() - t0;
+  check(r.count === 12000 && r.runs.length === 2000 && took < 1500, `a long text in good time (${took.toFixed(0)} ms)`);
 }
 
 if (fails.length) {

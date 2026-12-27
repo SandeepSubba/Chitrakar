@@ -41,22 +41,31 @@ pub fn export_cmyk_tiff(
     // the colour as it is shown, mixed with white by how much of it there
     // is. Mixed in linear light, a soft shadow at 30% printed forty
     // levels paler than the JPEG and the PSD of the same page.
-    let mut srgb = Vec::with_capacity(pixels.len() * 3);
-    for px in pixels {
-        let a = px.a.clamp(0.0, 1.0);
-        let over_white = |v: f32| {
-            let shown = if a > 0.0 {
-                chitrakar_color::linear_to_srgb((v / a).clamp(0.0, 1.0))
-            } else {
-                0.0
+    //
+    // A stretch at a time: the whole page's colours and inks held as floats
+    // beside the page took three times the memory it does, and a page of
+    // ninety megapixels stopped the engine.
+    const STRETCH: usize = 1 << 18;
+    let mut cmyk = Vec::with_capacity(pixels.len() * 4);
+    let mut srgb = Vec::with_capacity(STRETCH.min(pixels.len()) * 3);
+    for stretch in pixels.chunks(STRETCH) {
+        srgb.clear();
+        for px in stretch {
+            let a = px.a.clamp(0.0, 1.0);
+            let over_white = |v: f32| {
+                let shown = if a > 0.0 {
+                    chitrakar_color::linear_to_srgb((v / a).clamp(0.0, 1.0))
+                } else {
+                    0.0
+                };
+                (shown * a + (1.0 - a)).clamp(0.0, 1.0)
             };
-            (shown * a + (1.0 - a)).clamp(0.0, 1.0)
-        };
-        srgb.push(over_white(px.r));
-        srgb.push(over_white(px.g));
-        srgb.push(over_white(px.b));
+            srgb.push(over_white(px.r));
+            srgb.push(over_white(px.g));
+            srgb.push(over_white(px.b));
+        }
+        cmyk.extend(sep.separate(&srgb).map_err(TiffError::Color)?);
     }
-    let cmyk = sep.separate(&srgb).map_err(TiffError::Color)?;
 
     let mut out = Cursor::new(Vec::new());
     {

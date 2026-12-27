@@ -5054,7 +5054,19 @@ fn draw_effected(
                 dst.height,
                 ROOM_PIXELS.max(2 * page),
             ));
-            if past && m > 0 {
+            // And only where there is memory for it: the widened page, and
+            // each surface drawn on the way to it. A picture written near
+            // the largest size there is room for, or a Photoshop file of a
+            // large photograph in a shadowed group, stopped the engine
+            // here; without the room, a tail is cut at the picture's edge.
+            let wide = (dst.width as usize + 2 * m as usize)
+                * (dst.height as usize + 2 * m as usize)
+                * std::mem::size_of::<LinearRgba>();
+            let held = || {
+                let deep = surfaces_down(doc, child, 0).min(6);
+                can_have_each(&vec![wide; 3 + deep])
+            };
+            if past && m > 0 && (wide < 100_000_000 || held()) {
                 return draw_with_room(doc, child, dst, clip, parent, cover, capture, bare, m);
             }
         }
@@ -6814,16 +6826,17 @@ const OUTLINE_STEP: f32 = 0.08;
 /// of them is as covered in the one as in the other, but the rim of a shape
 /// two fifths solid is a crest with the shape itself on one side, and taken
 /// for a line's middle, the outline ran as far in from the rim as out.
-/// By a seventh or so of what the line covers: the rim of a shape that fades has the
-/// shape on one side too, a little less of it two pixels in, and the outline
-/// ran on up the faint side of a label at one zoom and not at the next.
+/// And not to nothing on one side and hardly at all on the other: that is the
+/// rim of a shape that fades, with a little less of it two pixels in, and the
+/// outline ran on up the faint side of a label at one zoom and not at the
+/// next. (A hair in a picture much enlarged falls slowly on both.)
 fn ridge(a: f32, across_x: [f32; 4], across_y: [f32; 4], step: f32) -> bool {
-    let fall = step.max(0.15 * a);
     let crest = |[p, q, pp, qq]: [f32; 4]| {
+        let (left, right) = (a - p.min(pp), a - q.min(qq));
         a >= p.max(q) - step
             && (a > p + step || a > q + step)
-            && a > p.min(pp) + fall
-            && a > q.min(qq) + fall
+            && left.min(right) > step
+            && (left.min(right) > 0.15 * a || left.max(right) < 0.5 * a)
     };
     let falls = |[p, q, ..]: [f32; 4]| a - p.min(q);
     let rises = |[p, q, ..]: [f32; 4]| p.max(q) - a;
@@ -36634,6 +36647,69 @@ mod tests {
                     "{grouped}: {here} at {k}, {large} at 4"
                 );
             }
+        }
+    }
+
+    /// Faint lines in a picture much enlarged are outlined as they are at their
+    /// own size: each falls away slowly, on both sides.
+    #[test]
+    fn faint_lines_enlarged_keep_their_outline() {
+        let (w, h) = (60u32, 40u32);
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let line = [12, 36].contains(&x);
+                let solid = x > 50 && y > 30;
+                let a = if solid {
+                    255
+                } else if line {
+                    110
+                } else {
+                    0
+                };
+                pixels.extend([220u8, 0, 0, a]);
+            }
+        }
+        let share = |k: f32| {
+            let mut doc =
+                Document::new((w as f32 * k) as u32, (h as f32 * k) as u32, ColorMode::Rgb);
+            let resource_id = doc.add_resource(w, h, pixels.clone());
+            let mut node = Node::raster(
+                "p",
+                chitrakar_doc::RasterRef {
+                    resource_id,
+                    width: w,
+                    height: h,
+                    corners: None,
+                    develop: None,
+                },
+            );
+            node.transform = Transform {
+                a: k,
+                d: k,
+                ..Transform::default()
+            };
+            node.effects = vec![chitrakar_doc::Effect::Outline {
+                width: 1.5 * k,
+                color: BLACK,
+                opacity: 1.0,
+            }];
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let page = render(&doc).unwrap();
+            let ink = page.pixels.iter().filter(|p| p.a > 0.9 && p.r < 0.1);
+            ink.count() as f32 / page.pixels.len() as f32
+        };
+        let own = share(1.0);
+        assert!(own > 0.05, "{own}");
+        for k in [3.0, 8.0, 10.0] {
+            let here = share(k);
+            assert!((here - own).abs() < 0.35 * own, "{here} at {k}, {own} at 1");
         }
     }
 

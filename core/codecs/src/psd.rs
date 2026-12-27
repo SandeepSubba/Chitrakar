@@ -254,6 +254,7 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
     let mut res = r.sub(n)?;
     let mut icc: Option<Vec<u8>> = None;
     let mut see_through: Option<usize> = None;
+    let mut merged = true;
     while res.left() >= 12 {
         // Photoshop's own, or ImageReady's and others' written beside them:
         // stopped at the first of those, a file lost its colour profile.
@@ -278,6 +279,12 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
         // palette's colour, an opaque green where nothing was.
         if id == 1047 && data.len() >= 2 {
             see_through = Some(u16::from_be_bytes([data[0], data[1]]) as usize);
+        }
+        // Whether the picture of the whole at its end is one: saved without
+        // "Maximize Compatibility" it is a blank, and was brought in as what
+        // Photoshop drew.
+        if id == 1057 && data.get(4) == Some(&0) {
+            merged = false;
         }
     }
     let mut colour = Colour::new(&h, &palette, icc.as_deref());
@@ -355,7 +362,7 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
         width,
         height,
         items,
-        composite,
+        composite: composite.filter(|_| merged),
         lost,
     })
 }
@@ -3321,6 +3328,30 @@ mod tests {
             panic!()
         };
         assert!(!node.visible && node.name == "As Photoshop drew it");
+    }
+
+    /// Saved without "Maximize Compatibility", the picture of the whole at a
+    /// file's end is a blank, and is not brought in as what Photoshop drew.
+    #[test]
+    fn a_blank_in_place_of_the_whole_is_not_brought_in() {
+        let red = layer("red", [0, 0, 4, 4], solid(4, 4, [200, 0, 0, 255]));
+        let file = write(4, 4, &[red], &solid(4, 4, [255; 4]));
+        assert!(read_psd(&file).unwrap().composite.is_some());
+        for real in [0u8, 1] {
+            // After the header (26 bytes) and an empty colour table (4), the
+            // resources' length and the resources.
+            let mut said = file[..30].to_vec();
+            said.extend(18u32.to_be_bytes());
+            said.extend(b"8BIM");
+            said.extend(1057u16.to_be_bytes());
+            said.extend([0, 0]);
+            said.extend(5u32.to_be_bytes());
+            said.extend([0, 0, 0, 1, real, 0]);
+            said.extend(&file[34..]);
+            let read = read_psd(&said).unwrap();
+            assert_eq!(read.items.len(), 1);
+            assert_eq!(read.composite.is_some(), real == 1);
+        }
     }
 
     #[test]

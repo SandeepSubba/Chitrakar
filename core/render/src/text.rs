@@ -1635,10 +1635,11 @@ fn fonts_for(spec: &TextSpec) -> &'static Fonts {
 /// when only the italic is registered gets the italic face thickened,
 /// which is nearer the request than either giving up or falling back to
 /// the upright.
+#[derive(Clone)]
 struct Setting {
     fonts: &'static Fonts,
     /// The registered name of the twin used, if a twin was used.
-    twin: Option<String>,
+    twin: Option<std::sync::Arc<str>>,
     /// The rasterizer leans the outlines itself.
     lean: bool,
     /// The rasterizer thickens them itself.
@@ -1648,7 +1649,42 @@ struct Setting {
     made: Option<(&'static Fonts, bool, bool)>,
 }
 
+/// [`Setting`] of a block, found once for each face and cut asked for until a
+/// face is added: it is asked of every stretch of every line, and looked for
+/// afresh among ten names a cut it held a page of bold italic captions for a
+/// second and a half at each move of the pointer.
 fn setting(spec: &TextSpec) -> Setting {
+    /// By face: upright, bold, italic and both.
+    type Found = std::collections::HashMap<String, [Option<Setting>; 4]>;
+    thread_local! {
+        static KEPT: std::cell::RefCell<(u64, Found)> = std::cell::RefCell::default();
+    }
+    // (Read before looking: a face is put in before it is counted, so what is
+    // found of an older count is looked for again.)
+    let changed = faces_changed();
+    let cut = usize::from(spec.bold) + 2 * usize::from(spec.italic);
+    let known = KEPT.with(|k| {
+        let (at, found) = &*k.borrow();
+        (*at == changed)
+            .then(|| found.get(spec.font.as_str())?[cut].clone())
+            .flatten()
+    });
+    if let Some(set) = known {
+        return set;
+    }
+    let set = setting_looked_for(spec);
+    KEPT.with(|k| {
+        let (at, found) = &mut *k.borrow_mut();
+        if *at != changed || found.len() >= 256 {
+            *at = changed;
+            found.clear();
+        }
+        found.entry(spec.font.clone()).or_default()[cut] = Some(set.clone());
+    });
+    set
+}
+
+fn setting_looked_for(spec: &TextSpec) -> Setting {
     let own = |lean: bool, thicken: bool| Setting {
         fonts: upright_for(spec),
         twin: None,
@@ -1682,7 +1718,7 @@ fn setting(spec: &TextSpec) -> Setting {
         if let Some((name, fonts)) = twin_of(base, cuts) {
             return Setting {
                 fonts,
-                twin: Some(name),
+                twin: Some(name.into()),
                 lean: *lean,
                 thicken: *thicken,
                 made: Some(made),
@@ -1877,7 +1913,7 @@ pub fn faces_used(spec: &TextSpec) -> Vec<String> {
         };
         add(styling.font.clone());
         if let Some(twin) = setting(&styling).twin {
-            add(twin);
+            add(twin.to_string());
         }
     }
     names
@@ -3778,7 +3814,7 @@ pub struct PlacedText {
 /// The name of the face a block draws with.
 fn face_name(spec: &TextSpec) -> String {
     match setting(spec).twin {
-        Some(twin) => twin,
+        Some(twin) => twin.to_string(),
         None => own_face_name(spec),
     }
 }
@@ -4192,17 +4228,22 @@ pub struct WordsFace {
     pub wider: f32,
     /// From one baseline to the next, a face's own gap between lines in it.
     pub step: f32,
+    /// The room its leaned letters have at its left and its right, which is in
+    /// the block's width and is no part of its lines.
+    pub room: (f32, f32),
 }
 
 pub fn words_face(spec: &TextSpec) -> WordsFace {
     let set = setting(spec);
+    let font = set.fonts.font.as_scaled(spec.size.max(0.1));
     WordsFace {
         face: face_name(spec),
         own: own_face_name(spec),
         em: em_of(spec),
         lean: set.lean,
         wider: smear(spec, 1.0),
-        step: line_step(&set.fonts.font.as_scaled(spec.size.max(0.1)), spec),
+        step: line_step(&font, spec),
+        room: lean_room(spec, &font),
     }
 }
 
@@ -6866,7 +6907,7 @@ mod tests {
             spec.font = font.into();
             (spec.bold, spec.italic) = (bold, italic);
             let s = setting(&spec);
-            (s.twin, s.lean, s.thicken)
+            (s.twin.map(|t| t.to_string()), s.lean, s.thicken)
         };
         let twin = |name: &str| Some(name.to_string());
         assert_eq!(

@@ -1203,6 +1203,9 @@ pub struct Session {
     /// The PNG each picture was last saved as, for the next save (and the
     /// draft kept after every edit) to write again rather than encode.
     written: std::sync::Mutex<chitrakar_codecs::WrittenPictures>,
+    /// Whether steps were let go of for room since that was last said
+    /// ([`Self::make_room`]).
+    made_room: bool,
     /// Soft-proofing (display-only): round-trip presented pixels through the
     /// document's press profile, optionally marking out-of-gamut pixels.
     proof_cms: Option<chitrakar_color::cms::ProofCms>,
@@ -1365,6 +1368,7 @@ impl Session {
             output_sharpen: 0.0,
             output_watermark: None,
             written: Default::default(),
+            made_room: false,
             proof_cms: None,
             soft_proof: false,
             display_cms: None,
@@ -2372,6 +2376,109 @@ impl Session {
         let had = count(self);
         self.hold_history_within(0);
         count(self) < had
+    }
+
+    /// Whether there is room for pieces of these sizes all at once, once what
+    /// is in the way has been let go of: what can be made again first — the
+    /// smaller copies pictures are drawn from, the PNGs of the last save or
+    /// draft — and then the oldest steps that hold pictures the page no longer
+    /// shows, no more of them than it takes, and none where they would not be
+    /// enough: a photograph refused had taken the whole history with it.
+    fn make_room(&mut self, pieces: &[usize]) -> bool {
+        let can = chitrakar_render::can_have_each;
+        let mut pieces = pieces.to_vec();
+        pieces.sort_unstable_by(|a, b| b.cmp(a));
+        if can(&pieces) {
+            return true;
+        }
+        chitrakar_render::pyramid::let_go();
+        if can(&pieces) {
+            return true;
+        }
+        if let Ok(mut kept) = self.written.lock() {
+            kept.clear();
+        }
+        if can(&pieces) {
+            return true;
+        }
+        // The holes the pictures only steps hold would leave, those with no
+        // picture of the page's between them as one; and whether what does not
+        // fit in them can be had.
+        let spare = self.spare_pictures();
+        let mut held: Vec<(usize, usize, bool)> = self
+            .doc
+            .resources()
+            .map(|(id, r)| (r.rgba8.as_ptr() as usize, r.rgba8.len(), spare.contains(id)))
+            .collect();
+        held.sort_unstable();
+        let mut room: Vec<usize> = Vec::new();
+        let mut from = None;
+        for (at, size, goes) in held {
+            if !goes {
+                from = None;
+                continue;
+            }
+            let start = *from.get_or_insert_with(|| {
+                room.push(0);
+                at
+            });
+            if let Some(last) = room.last_mut() {
+                *last = at + size - start;
+            }
+        }
+        let mut left = pieces.clone();
+        left.retain(|piece| match room.iter_mut().find(|r| **r >= *piece) {
+            Some(r) => {
+                *r -= piece;
+                false
+            }
+            None => true,
+        });
+        if left.len() == pieces.len() || !can(&left) {
+            return false;
+        }
+        while !can(&pieces) {
+            let spare: usize = self
+                .spare_pictures()
+                .iter()
+                .filter_map(|id| self.doc.resource(id))
+                .map(|r| r.rgba8.len())
+                .sum();
+            if spare == 0 {
+                return false;
+            }
+            let held = self.spare_pictures().len();
+            self.hold_history_within(spare - 1);
+            if self.spare_pictures().len() == held {
+                self.hold_history_within(0);
+            }
+            self.made_room = true;
+        }
+        true
+    }
+
+    /// The pictures only the history holds: neither the page, nor the
+    /// selection, nor a kept region shows them.
+    fn spare_pictures(&self) -> Vec<String> {
+        let mut used = std::collections::HashSet::new();
+        let mut take = |id: &str| {
+            used.insert(id.to_string());
+        };
+        for (_, node) in self.doc.nodes() {
+            node.each_resource(&mut take);
+        }
+        if let Some(selection) = self.doc.selection() {
+            selection.each_resource(&mut take);
+        }
+        for region in self.doc.regions() {
+            region.mask.each_resource(&mut take);
+        }
+        self.doc
+            .resources()
+            .map(|(id, _)| id)
+            .filter(|id| !used.contains(id.as_str()))
+            .cloned()
+            .collect()
     }
 
     fn hold_history_within(&mut self, most: usize) {
@@ -18154,6 +18261,11 @@ impl Session {
             ));
         };
         let surface = self.drawn_with_room(1.0, None)?;
+        // Its inks, and the file as it grows.
+        Self::room_for(
+            surface.pixels.len().saturating_mul(12),
+            "a CMYK TIFF of this page; make it smaller, or take some layers out",
+        )?;
         chitrakar_codecs::export_cmyk_tiff(
             &surface.pixels,
             surface.width,
@@ -18247,21 +18359,16 @@ impl Session {
     /// Asked for in pieces, all held at once: one request past 2 GB is
     /// refused on 32-bit WebAssembly before any memory is looked at.
     fn room_for(bytes: usize, what: &str) -> Result<(), EngineError> {
-        const PIECE: usize = 1 << 30;
-        let mut held: Vec<Vec<u8>> = Vec::new();
-        let mut left = bytes;
-        while left > 0 {
-            let take = left.min(PIECE);
-            let mut piece: Vec<u8> = Vec::new();
-            if piece.try_reserve_exact(take).is_err() {
-                return Err(EngineError::BadCommand(format!(
-                    "there is not enough memory left for {what}"
-                )));
-            }
-            held.push(piece);
-            left -= take;
+        Self::roomy(chitrakar_render::can_have(bytes), what)
+    }
+
+    fn roomy(there_is: bool, what: &str) -> Result<(), EngineError> {
+        if there_is {
+            return Ok(());
         }
-        Ok(())
+        Err(EngineError::BadCommand(format!(
+            "there is not enough memory left for {what}"
+        )))
     }
 
     /// What writing the page to a PDF or an SVG can draw on the way: a
@@ -19186,12 +19293,28 @@ impl Session {
     }
 
     pub fn place_image(&mut self, bytes: &[u8], name: &str) -> Result<NodeId, EngineError> {
-        let img = chitrakar_codecs::decode_named(bytes, name)
-            .map_err(|e| EngineError::BadCommand(e.to_string()))?;
+        // (Its own pixels, before the reader asks for them and says no.)
+        if chitrakar_render::crowded() {
+            if let Some((w, h)) = chitrakar_codecs::picture_size(bytes) {
+                self.make_room(&[(w as usize).saturating_mul(h as usize).saturating_mul(4)]);
+            }
+        }
         // A camera's JPEG says how it was taken; a JPEG made from the
         // page says it again.
         let capture = chitrakar_codecs::exif::capture_of(bytes);
-        self.place_developed(img, name, None, capture)
+        let mut place = || {
+            let img = chitrakar_codecs::decode_named(bytes, name)
+                .map_err(|e| EngineError::BadCommand(e.to_string()))?;
+            self.place_developed(img, name, None, capture.clone())
+        };
+        match place() {
+            // Its own pixels may have stood in the one place large enough for
+            // what saving it takes: read again, they land in another.
+            Err(e) if chitrakar_render::crowded() && e.to_string().contains("enough memory") => {
+                place()
+            }
+            other => other,
+        }
     }
 
     /// Pixels drawn elsewhere — a PDF's page, drawn by the module the
@@ -19224,8 +19347,9 @@ impl Session {
                     ((width as f64 * k).floor() as u32).max(1),
                     ((height as f64 * k).floor() as u32).max(1),
                 );
-                Self::room_for(
-                    w as usize * h as usize * 4,
+                let room = self.make_room(&[w as usize * h as usize * 4]);
+                Self::roomy(
+                    room,
                     &format!("a picture of {w} × {h}; remove a layer or place a smaller one"),
                 )?;
                 (w, h, taken_down(width, height, &rgba8, w, h))
@@ -19233,8 +19357,9 @@ impl Session {
                 (width, height, rgba8)
             };
         // Copied into the document as it is placed.
-        Self::room_for(
-            rgba8.len().saturating_mul(2),
+        let room = self.make_room(&[rgba8.len(); 2]);
+        Self::roomy(
+            room,
             &format!("a picture of {width} × {height}; remove a layer or place a smaller one"),
         )?;
         self.place_picture(
@@ -19290,8 +19415,9 @@ impl Session {
             .doc
             .children_of(self.doc.root())
             .map_or(true, |c| c.is_empty());
-        Self::room_for(
-            (w as usize).saturating_mul(h as usize).saturating_mul(12),
+        let room = self.make_room(&[(w as usize).saturating_mul(h as usize).saturating_mul(4); 3]);
+        Self::roomy(
+            room,
             &if empty {
                 format!("a photograph of {w} × {h}; it is larger than the editor can develop here")
             } else {
@@ -19697,28 +19823,16 @@ impl Session {
             // of a save is made in.
             let mut pieces = vec![own * 2, own.min(100 << 20)];
             pieces.extend([64 << 20; 5]);
-            // What can be made again goes first, and then what only Undo
-            // holds, as a save has it: a draft is kept after every edit, and
-            // with the PNGs of one in the way the second of two photographs
-            // was refused, on an empty page too.
-            let room = || chitrakar_render::can_have_each(&pieces);
-            let roomy = room()
-                || {
-                    chitrakar_render::pyramid::let_go();
-                    room()
-                }
-                || {
-                    if let Ok(mut kept) = self.written.lock() {
-                        kept.clear();
-                    }
-                    room()
-                }
-                || (self.let_go_of_spare_pictures() && room());
-            if !roomy {
+            if !self.make_room(&pieces) {
                 return Err(EngineError::BadCommand(format!(
                     "there is not enough memory left for a picture of {width} × {height} beside what this document holds, and to save it after: save this one, and place the rest in another"
                 )));
             }
+        }
+        if std::mem::take(&mut self.made_room) {
+            self.import_notes.push(
+                "to make room for it, the oldest steps that would bring back pictures taken out were let go of, and can no longer be undone".into(),
+            );
         }
         let resource_id = self.doc.add_resource(width, height, img.rgba8);
         if let Some(capture) = capture {

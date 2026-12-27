@@ -30991,6 +30991,95 @@ assert(
   await ctx.close();
 }
 
+// 9ga. The hundred-and-sixty-fourth audit. Ctrl+Z at a window changes nothing
+// behind it; the crop's ratio, once chosen, leaves Enter to the crop.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const drag = async (a, b) => {
+    await p.mouse.move(r.x + r.width * a[0], r.y + r.height * a[1]);
+    await p.mouse.down();
+    await p.mouse.move(r.x + r.width * b[0], r.y + r.height * b[1], { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  await p.keyboard.press("r");
+  await drag([0.2, 0.2], [0.5, 0.5]);
+  const X = p.locator('input[aria-label="X position"]').first();
+  const x = async () => X.inputValue();
+  const steps = () => p.locator(".history li:not(.history-start):not(.future)").count();
+  await X.click();
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("99");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(250);
+  const was = [await x(), await steps()];
+  for (const chord of ["Control+Shift+e", "Control+,"]) {
+    await p.keyboard.press(chord);
+    await p.locator('.modal-scrim [role="dialog"]').first().waitFor();
+    await p.waitForTimeout(150);
+    for (let i = 0; i < 3; i++) await p.keyboard.press("Control+z");
+    await p.waitForTimeout(150);
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(250);
+    assert((await x()) === was[0] && (await steps()) === was[1], `Ctrl+Z at a window (${chord}) leaves the layer where it is (${was}; ${await x()}, ${await steps()})`);
+  }
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("c");
+  await drag([0.2, 0.2], [0.8, 0.6]);
+  const ratio = p.locator('select[aria-label="Crop ratio"]').first();
+  await ratio.click();
+  await p.waitForTimeout(150);
+  for (const key of ["ArrowDown", "ArrowDown", "Enter"]) await p.keyboard.press(key);
+  await p.waitForTimeout(150);
+  assert((await ratio.inputValue()) === "1:1", `the ratio chosen (${await ratio.inputValue()})`);
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(400);
+  const now = await p.evaluate(() => {
+    const b = document.querySelector("#engine-page").getBoundingClientRect();
+    return b.width / b.height;
+  });
+  assert(!(await p.locator(".tool-commit").count()) && Math.abs(now - 1) < 0.02, `with a ratio just chosen, Enter takes the crop (${now})`);
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+
+// And the box typed in over leaned words set right is their own width, without
+// the room they lean into: the caret fell a letter out.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + r.width * 0.3, r.y + r.height * 0.4);
+  await p.waitForTimeout(250);
+  await p.keyboard.type("Illicit little tiles");
+  await p.waitForTimeout(150);
+  const wide = () => p.locator(".inline-text").evaluate((el) => parseFloat(el.style.width));
+  const upright = await wide();
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("v");
+  await p.locator(".panel ul li .layer-name").first().click();
+  await p.locator('button[aria-label="Italic"]').first().click();
+  await p.locator('button[aria-label="Align text right"]').first().click();
+  await p.waitForTimeout(200);
+  await p.mouse.dblclick(r.x + r.width * 0.3 + 40, r.y + r.height * 0.4 + 15);
+  await p.locator(".inline-text").waitFor();
+  const italic = await wide();
+  const leaned = await p.locator(".inline-text").evaluate((el) => el.style.fontStyle);
+  assert(leaned === "italic" && Math.abs(italic - upright) < 1, `the box over leaned words is as wide as they are (${upright}, ${italic}, ${leaned})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

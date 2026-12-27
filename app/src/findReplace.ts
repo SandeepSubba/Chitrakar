@@ -4,14 +4,13 @@
  * Pure string work over one block at a time, so it is tested without a
  * browser (`e2e/findReplace.test.mjs`). What makes it more than a string
  * replace is that a block's styling is kept as byte ranges over its text
- * (`StyleRun`), and every replacement moves the ranges after it; each is
- * carried through `shiftRuns`, one replacement at a time, which is the
- * arithmetic a keystroke in the block already goes through — so a bold
- * word replaced is still bold, and the bold word after it is still that
- * word. */
+ * (`StyleRun`), and every replacement moves the ranges after it, as
+ * `shiftRuns` moves them for a keystroke in the block — so a bold word
+ * replaced is still bold, and the bold word after it is still that word.
+ * All of them in one walk: gone through one replacement at a time, a long
+ * text in many styles held the page for ten seconds. */
 
 import type { StyleRun } from "./engine";
-import { shiftRuns } from "./runs";
 
 export interface FindOptions {
   /** `Cat` is not `cat`. */
@@ -58,14 +57,50 @@ export function replaceIn(
   opts: FindOptions,
 ): { text: string; runs: StyleRun[]; count: number } {
   const found = matchesIn(text, find, opts);
-  let [out, carried, shift] = [text, runs, 0];
+  if (found.length === 0) return { text, runs, count: 0 };
+  const enc = new TextEncoder();
+  const bytes = (s: string) => enc.encode(s).length;
+  const put = bytes(replace);
+  const parts: string[] = [];
+  /** Where each edit was, in the block's bytes, and how far what follows it
+   * is moved by it and all before. (What is replaced by itself is no edit.) */
+  const edits: { from: number; to: number; moved: number }[] = [];
+  let [at, here, moved] = [0, 0, 0];
   for (const [start, end] of found) {
-    const [from, to] = [start + shift, end + shift];
-    const next = out.slice(0, from) + replace + out.slice(to);
-    // The match is where the edit is: said, not guessed from the texts.
-    carried = shiftRuns(out, next, carried, [from, to]);
-    out = next;
-    shift += replace.length - (end - start);
+    const was = text.slice(start, end);
+    const between = text.slice(at, start);
+    parts.push(between, replace);
+    const from = here + bytes(between);
+    const to = from + bytes(was);
+    if (was !== replace) {
+      moved += put - (to - from);
+      edits.push({ from, to, moved });
+    }
+    [at, here] = [end, to];
   }
-  return { text: out, runs: carried, count: found.length };
+  parts.push(text.slice(at));
+  // A run's end where it now is: past the edits before it, and brought back
+  // to where an edit it was inside of began.
+  const move = (i: number, inside: (e: { from: number; to: number }) => boolean) => {
+    let [lo, hi] = [0, edits.length];
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (edits[mid].to <= i) lo = mid + 1;
+      else hi = mid;
+    }
+    const before = lo > 0 ? edits[lo - 1].moved : 0;
+    const e = edits[lo];
+    return e && inside(e) ? e.from + before : i + before;
+  };
+  const carried =
+    edits.length === 0
+      ? runs
+      : runs
+          .map((r) => ({
+            ...r,
+            start: move(r.start, (e) => r.start >= e.from),
+            end: move(r.end, (e) => r.end > e.from),
+          }))
+          .filter((r) => r.end > r.start);
+  return { text: parts.join(""), runs: carried, count: found.length };
 }

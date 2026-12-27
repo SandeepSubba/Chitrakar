@@ -1832,6 +1832,24 @@ if (typeof window !== "undefined") {
   }
   window.addEventListener("keydown", () => (swallowing = false), true);
 }
+/** The browser's own undo and redo, held back where no words are being typed:
+ * it takes back what was last typed in any field there is, with the focus
+ * elsewhere or a window up. Ctrl+Z at Export moved the layer behind it to
+ * where it had been, as a new step, and ate the document's name a letter at a
+ * time. Nor in a field nothing has been typed in, which has nothing of its own
+ * to take back. */
+if (typeof window !== "undefined") {
+  const typedIn = new WeakSet<EventTarget>();
+  window.addEventListener("input", (e) => e.isTrusted && e.target && typedIn.add(e.target), true);
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if ((e.ctrlKey || e.metaKey) && /^mod\+(shift\+)?[zy]$/.test(chordFromEvent(e)) && !(isTextEntry(e.target) && e.target && typedIn.has(e.target)))
+        e.preventDefault();
+    },
+    true,
+  );
+}
 let pressedLast = false;
 let navigating = false;
 /** The tools that paint where they are pressed, which no handle on the
@@ -4400,6 +4418,9 @@ export function App() {
   const fontInputRef = useRef<HTMLInputElement>(null);
   const pick = (ref: React.RefObject<HTMLInputElement>) => ref.current?.click();
   const [view, setView] = useState<View>({ zoom: 1, x: 0, y: 0 });
+  /** The view as it was last drawn, for what is heard from the window. */
+  const viewNow = useRef(view);
+  viewNow.current = view;
   /** The open document's resolution, and the units the rulers and the
    * geometry fields read in — the latter remembered across visits. */
   const [docDpi, setDocDpi] = useState(72);
@@ -7647,11 +7668,15 @@ export function App() {
       keyboardUp();
       const short = shortFit.current;
       if (short && seen && win[0] === short.w && win[1] > short.h) {
-        // Where the page still is as it was fitted.
+        // Where the page still is as it was fitted: moved since, by hand or by
+        // a turn, it is anybody's window grown.
         const { zoom, x, y } = short.view;
-        const again = fittedView(host);
-        setView((v) => (v.zoom === zoom && v.x === x && v.y === y ? again : v));
-        [turn, within] = [null, win];
+        const v = viewNow.current;
+        shortFit.current = null;
+        if (v.zoom === zoom && v.x === x && v.y === y) {
+          setView(fittedView(host));
+          [turn, within] = [null, win];
+        }
       }
       if (turn && at > turn.until) turn = null;
       if (win[0] !== within[0] || win[1] !== within[1]) {
@@ -8316,7 +8341,9 @@ export function App() {
       // (The first of its kind down, there is no other left to be up.)
       if (sliding && (e.pointerType === "mouse" || sliding.id === e.pointerId || (e.isPrimary && sliding.kind === e.pointerType)))
         sliding = null;
-      if (sliding && picks(e.target)) {
+      // (Not a pen, whose the page is: a heel resting on a slider lost it its
+      // stroke.)
+      if (sliding && e.pointerType !== "pen" && picks(e.target)) {
         palms.add(e.pointerId);
         e.stopImmediatePropagation();
         e.preventDefault();
@@ -18970,8 +18997,8 @@ export function App() {
       }
       placed(id, was);
       // What its fonts left out, said as any file's import says it.
-      const fontNotes = missingFontNotes(drawn.missing);
-      setImportNotes(fontNotes.length > 0 ? { name: label, notes: fontNotes } : null);
+      const pageNotes = [...(JSON.parse(session.import_notes()) as string[]), ...missingFontNotes(drawn.missing)];
+      setImportNotes(pageNotes.length > 0 ? { name: label, notes: pageNotes } : null);
       // Opened, the page is the PDF's page at the resolution asked for:
       // left at 72, an A4 opened at 300 dpi went back out as a PDF a page
       // four times too large, and every printed size read wrong.
@@ -22341,7 +22368,6 @@ export function App() {
               className="tool-ratio"
               value={wandTouching ? "touching" : "anywhere"}
               onChange={(e) => setWandTouching(e.target.value === "touching")}
-              onKeyDown={(e) => e.stopPropagation()}
               title="Whether to keep to the run of pixels clicked, or take that colour wherever it is on the page"
               aria-label="Wand reach"
             >
@@ -22444,7 +22470,6 @@ export function App() {
                 cropRefit.current = { drawn: f, shown };
                 setCropFrame(shown);
               }}
-              onKeyDown={(e) => e.stopPropagation()}
               title="Hold the crop to a ratio"
               aria-label="Crop ratio"
             >
@@ -23470,7 +23495,19 @@ export function App() {
               // the page: the box is as wide, where it still breaks the
               // lines the same, and else is typed in as what it is, over
               // the panel's colour.
-              const across = selLocal[2] - selLocal[0];
+              // The face the page's letters are in, so that these lie over
+              // them, one added or carried by the file too.
+              // How far its lines step and how much wider made bold stands
+              // are the page's own too: an added face's gap between lines put
+              // the caret a line off, and a bold made of the regular a word.
+              const [face, own, em, leaned, wider, step, roomLeft, roomRight] = JSON.parse(
+                session.words_face(selected) ||
+                  `["DejaVu Sans","DejaVu Sans",${spec.size * 0.86},false,0,${spec.size * spec.line_height},0,0]`,
+              ) as [string, string, number, boolean, number, number, number, number];
+              // Its lines, without the room its leaned letters have at either
+              // side: with it, words set right were typed in a box a sixth of
+              // their size off them, and the caret fell a letter out.
+              const across = selLocal[2] - selLocal[0] - roomLeft - roomRight;
               // By its lines, not by the block, whose width has the room an
               // italic leans into: read as a long word, one line of leaned
               // text was typed over a slab of the panel's colour.
@@ -23499,7 +23536,7 @@ export function App() {
               const trail = spec.letter_spacing * spec.size;
               const past = spec.width > 0 ? extra - trail : 0;
               const before =
-                padBefore + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
+                padBefore - roomLeft + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
@@ -23514,15 +23551,6 @@ export function App() {
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
-              // The face the page's letters are in, so that these lie over
-              // them, one added or carried by the file too.
-              // How far its lines step and how much wider made bold stands
-              // are the page's own too: an added face's gap between lines put
-              // the caret a line off, and a bold made of the regular a word.
-              const [face, own, em, leaned, wider, step] = JSON.parse(
-                session.words_face(selected) ||
-                  `["DejaVu Sans","DejaVu Sans",${spec.size * 0.86},false,0,${spec.size * spec.line_height}]`,
-              ) as [string, string, number, boolean, number, number];
               const lift = mirrored ? (step - spec.size) / 2 : 0;
               const handed = isPagesOwn(face)
                 ? []
@@ -26007,7 +26035,7 @@ const keyHelp = (
       ],
       ["Alt-click a swatch", "Take that colour out of the palette"],
       ["Delete on a chip", "Forget it — a colour, style, comp, brush, region or setup (F2 renames a comp)"],
-      ["Delete", "Delete the picked layers"],
+      ["Delete", "Delete the picked layers; with a region picked out, hide it on the layer"],
       // The ways in for a person with no mouse.
       ["F10", "The menu bar; the arrows walk it, Enter chooses, Escape leaves"],
       ["Shift+F10 or the menu key", "The menu for what is picked, or for the focused row"],
@@ -27505,10 +27533,10 @@ function RawDevelopDialog({
         )}
         <div className="modal-actions">
           <button className="mask-button" onClick={() => setS(RAW_DEFAULTS)}>Reset</button>
-          <button className="mask-button" type="button" disabled={past.current.length === 0} onClick={() => undoRef.current()} title="Undo the last change here">
+          <button className="mask-button" type="button" aria-disabled={past.current.length === 0} onClick={() => undoRef.current()} title="Undo the last change here">
             Undo
           </button>
-          <button className="mask-button" type="button" disabled={future.current.length === 0} onClick={() => redoRef.current()} title="Redo">
+          <button className="mask-button" type="button" aria-disabled={future.current.length === 0} onClick={() => redoRef.current()} title="Redo">
             Redo
           </button>
           <button
@@ -27518,17 +27546,17 @@ function RawDevelopDialog({
             onPointerDown={() => setBefore(true)}
             onPointerUp={() => setBefore(false)}
             onPointerLeave={() => setBefore(false)}
-            // Held from the keyboard as from a pointer: Space down shows
-            // the before, up the after.
+            // Held from the keyboard as from a pointer: Space or Enter down
+            // shows the before, up the after.
             onKeyDown={(e) => {
-              if (e.key === " ") {
+              if (e.key === " " || e.key === "Enter") {
                 e.preventDefault();
                 e.stopPropagation();
                 setBefore(true);
               }
             }}
             onKeyUp={(e) => {
-              if (e.key === " ") {
+              if (e.key === " " || e.key === "Enter") {
                 e.preventDefault();
                 setBefore(false);
               }
@@ -27627,8 +27655,9 @@ function PdfDialog({
   const go = () => ok && onPlace(page - 1, dpi);
   const enter = (e: React.KeyboardEvent) => {
     // The field's keys are its own, but Escape puts the window away from
-    // it too: kept to the field, it did nothing at all.
-    e.stopPropagation();
+    // it too: kept to the field, it did nothing at all. A chord goes on to
+    // what holds the browser's off (Ctrl+S brought up its Save page).
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation();
     if (e.key === "Escape") {
       onCancel();
       return;
