@@ -202,7 +202,10 @@ fn carried_filter(
         || framed
             && matches!(
                 filter,
-                Filter::Twirl { .. } | Filter::Pinch { .. } | Filter::RadialBlur { .. }
+                Filter::Twirl { .. }
+                    | Filter::Pinch { .. }
+                    | Filter::RadialBlur { .. }
+                    | Filter::LensCorrection { .. }
             )
     {
         return filter.clone();
@@ -754,6 +757,69 @@ fn slots_of(cmd: &Command) -> Option<Vec<Slot>> {
     }
 }
 
+/// Where masked layers were, and the masks they wore, before they were moved.
+type Began = std::collections::HashMap<NodeId, (Transform, chitrakar_doc::Mask)>;
+
+/// The layers a command moves and does nothing else to, with where to: what a
+/// drag, a nudge, a typed place or an alignment sends. A layer given another
+/// kind or mask in the same step, or another parent, has its place worked out
+/// with them, and its mask seen to.
+fn only_moved(cmd: &Command) -> Vec<(NodeId, Transform)> {
+    fn walk(
+        cmd: &Command,
+        to: &mut Vec<(NodeId, Transform)>,
+        other: &mut std::collections::HashSet<NodeId>,
+    ) -> bool {
+        match cmd {
+            Command::SetTransform { id, transform } => {
+                to.retain(|(at, _)| at != id);
+                to.push((*id, *transform));
+            }
+            Command::SetOpacity { .. }
+            | Command::SetVisible { .. }
+            | Command::SetLocked { .. }
+            | Command::SetStyleLink { .. }
+            | Command::SetClipped { .. }
+            | Command::SetPinning { .. }
+            | Command::SetBlendMode { .. }
+            | Command::SetName { .. }
+            | Command::SetEffects { .. }
+            | Command::SetGuides { .. }
+            | Command::SetSwatches { .. }
+            | Command::SetStyles { .. }
+            | Command::SetRegions { .. }
+            | Command::SetSelection { .. }
+            | Command::SetComps { .. } => {}
+            Command::SetKind { id, .. }
+            | Command::SetMask { id, .. }
+            | Command::MoveNode { id, .. }
+            | Command::SetStroke { id, .. }
+            | Command::AddStroke { id, .. }
+            | Command::RemoveStroke { id, .. }
+            | Command::RemoveNode { id } => {
+                other.insert(*id);
+            }
+            // (Of a layer put there by the same step, whose number is not
+            // known here, nor the page itself changed.)
+            Command::AddNode { .. }
+            | Command::RestoreSubtree { .. }
+            | Command::ResizeCanvas { .. }
+            | Command::MirrorCanvas { .. }
+            | Command::StraightenCanvas { .. }
+            | Command::ScaleCanvas { .. }
+            | Command::TurnCanvas { .. } => return false,
+            Command::Batch(cmds) => return cmds.iter().all(|c| walk(c, to, other)),
+        }
+        true
+    }
+    let (mut to, mut other) = (Vec::new(), Default::default());
+    if !walk(cmd, &mut to, &mut other) {
+        return Vec::new();
+    }
+    to.retain(|(id, _)| !other.contains(id));
+    to
+}
+
 /// A gesture in flight: what it will take to put the document back, and
 /// what it has already recorded putting back.
 ///
@@ -763,6 +829,8 @@ fn slots_of(cmd: &Command) -> Option<Vec<Slot>> {
 /// after its first sample, so the common case still keeps one command.
 struct Gesture {
     label: String,
+    /// Where each masked layer it moves was, and its mask, as it began.
+    masks: Began,
     inverses: Vec<Command>,
     covered: std::collections::HashSet<Slot>,
 }
@@ -1158,6 +1226,11 @@ pub struct Session {
     /// What it would take to restore the state before the current preview
     /// gesture, with the label captured from the gesture's first command.
     preview_gesture: Option<Gesture>,
+    /// The heals and clones the last crop took the sources of
+    /// (`sources_cut_by`).
+    sources_cut: Vec<NodeId>,
+    /// See [`Session::set_masks_stay`].
+    masks_stay: bool,
     /// Whether the gesture in progress is a window's that stays open
     /// beside the rest of the editor (Straighten, Feather), begun by
     /// `preview_held`: another edit, or another preview, lets it go
@@ -1354,6 +1427,8 @@ impl Session {
             view_origin: (0.0, 0.0),
             viewport: None,
             preview_gesture: None,
+            masks_stay: false,
+            sources_cut: Vec::new(),
             held_gesture: false,
             region_picture: None,
             dropped_preview: false,
@@ -2803,6 +2878,8 @@ impl Session {
         self.refuse_moving_a_copys_own(&cmd)?;
         self.settle_stray_preview(); // a stray preview must not leak into this edit
         let label = label.unwrap_or_else(|| self.describe(&cmd));
+        let cmd = self.with_masks(cmd, &mut Began::new());
+        self.sources_cut = self.sources_cut_by(&cmd);
         // A value set to what it already is — a shape filled with its own
         // colour, a canvas given its own size — is no step.
         if slots_of(&cmd).is_some() {
@@ -2884,16 +2961,90 @@ impl Session {
         Ok(())
     }
 
+    /// `cmd` with the mask of each layer it moves moved along: what was cut
+    /// out of a photograph goes where it is dragged, where the photograph slid
+    /// about behind its cut-out. As it was where `began` has seen it first, so
+    /// that a drag back to where it began is no change at all.
+    fn with_masks(&self, cmd: Command, began: &mut Began) -> Command {
+        if self.masks_stay {
+            return cmd;
+        }
+        let mut along = Vec::new();
+        for (id, to) in only_moved(&cmd) {
+            let Ok(node) = self.doc.node(id) else {
+                continue;
+            };
+            let Some(mask) = &node.mask else {
+                continue;
+            };
+            // (What fills whatever it is in is moved by nothing.)
+            if matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_)) {
+                continue;
+            }
+            let (from, was) = began
+                .entry(id)
+                .or_insert_with(|| (node.transform, mask.clone()));
+            let mask = if to == *from {
+                was.clone()
+            } else {
+                let Some(back) = from.inverted() else {
+                    continue;
+                };
+                let by = to.compose(back);
+                // Grown or shrunk evenly, its soft edge and its brushes are
+                // too; stretched one way they stay as they are.
+                let (across, down) = (by.a.hypot(by.b), by.c.hypot(by.d));
+                if (across - down).abs() <= 1e-3 * across.max(down) {
+                    was.carried_through(by)
+                } else {
+                    was.moved_through(by)
+                }
+            };
+            along.push(Command::SetMask {
+                id,
+                mask: Some(Box::new(mask)),
+            });
+        }
+        if along.is_empty() {
+            return cmd;
+        }
+        match cmd {
+            Command::Batch(mut cmds) => {
+                cmds.append(&mut along);
+                Command::Batch(cmds)
+            }
+            one => {
+                along.insert(0, one);
+                Command::Batch(along)
+            }
+        }
+    }
+
+    /// Whether a layer moved leaves its mask where it is, for a picture slid
+    /// about behind one.
+    pub fn set_masks_stay(&mut self, stay: bool) {
+        self.masks_stay = stay;
+    }
+
     pub fn preview_held_json(&mut self, json: &str) -> Result<(), EngineError> {
         self.preview_held(parse_command(json)?)
     }
 
     fn preview_into_gesture(&mut self, cmd: Command) -> Result<(), EngineError> {
         let label = self.describe(&cmd);
+        let mut masks = match &mut self.preview_gesture {
+            Some(gesture) => std::mem::take(&mut gesture.masks),
+            None => Began::new(),
+        };
+        let cmd = self.with_masks(cmd, &mut masks);
+        if let Some(gesture) = &mut self.preview_gesture {
+            gesture.masks = std::mem::take(&mut masks);
+        }
         let slots = slots_of(&cmd);
         let inverse = self.apply_internal(cmd)?;
         let gesture = self.preview_gesture.get_or_insert_with(|| Gesture {
             label,
+            masks,
             inverses: Vec::new(),
             covered: std::collections::HashSet::new(),
         });
@@ -3684,6 +3835,216 @@ impl Session {
             }
         }
         Ok(Ok((parent, siblings, showing, top)))
+    }
+
+    /// Those of `ids`, taken out of the page together, that would have
+    /// nothing left to work on: an adjustment, a heal or a blend whose layers
+    /// underneath are not among them. And all that lies under them where they
+    /// are, which would have to come too for the page to look as it does.
+    /// Both empty where nothing would change.
+    pub fn works_on_unpicked(&self, ids: &[NodeId]) -> (Vec<NodeId>, Vec<NodeId>) {
+        let none = (Vec::new(), Vec::new());
+        let Some(siblings) = ids
+            .first()
+            .and_then(|id| self.doc.parent_of(*id))
+            .and_then(|p| self.doc.children_of(p).ok())
+        else {
+            return none;
+        };
+        let Some(lowest) = siblings.iter().position(|s| ids.contains(s)) else {
+            return none;
+        };
+        let shown = |id: &NodeId| self.doc.node(*id).is_ok_and(|n| n.visible);
+        // (What a group holds works on the rest of the group, there or here.)
+        let reads = |id: &NodeId| {
+            self.doc.node(*id).is_ok_and(|n| {
+                n.blend != chitrakar_doc::BlendMode::Normal
+                    || matches!(
+                        n.kind,
+                        NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+                    )
+            })
+        };
+        let paints = |id: &NodeId| {
+            self.doc.node(*id).is_ok_and(|n| {
+                !matches!(
+                    n.kind,
+                    NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+                )
+            })
+        };
+        let under: Vec<NodeId> = siblings[..lowest].to_vec();
+        let boxed = |id: &NodeId| chitrakar_render::node_bounds(&self.doc, *id).ok();
+        // (A blend laid over nothing blends with nothing where it is.)
+        let meets = |a: &NodeId| {
+            let over = boxed(a);
+            under
+                .iter()
+                .filter(|u| shown(u) && paints(u))
+                .any(|u| match (over, boxed(u)) {
+                    (Some(Bounds::Rect(a0, b0, a1, b1)), Some(Bounds::Rect(x0, y0, x1, y1))) => {
+                        a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
+                    }
+                    (Some(Bounds::None), _) | (_, Some(Bounds::None)) => false,
+                    _ => true,
+                })
+        };
+        let mut works = Vec::new();
+        for id in siblings.iter().filter(|s| ids.contains(s) && shown(s)) {
+            if reads(id) && meets(id) {
+                works.push(*id);
+            }
+            // From the first that paints for itself up, there is something
+            // in there to work on.
+            if paints(id) {
+                break;
+            }
+        }
+        if works.is_empty() {
+            return none;
+        }
+        (works, under)
+    }
+
+    /// The layers of retouching that a change of page would undo: a clone or
+    /// a heal lays what the page shows somewhere else, and with that cut away
+    /// a healed blemish came back, with nothing said. Bottom first.
+    fn sources_cut_by(&self, cmd: &Command) -> Vec<NodeId> {
+        let Command::ResizeCanvas {
+            width,
+            height,
+            dx,
+            dy,
+        } = cmd
+        else {
+            return Vec::new();
+        };
+        // The page as it is, and what will be left, both as it is now.
+        let page = [
+            0.0,
+            0.0,
+            self.doc.meta.width as f32,
+            self.doc.meta.height as f32,
+        ];
+        let left = [-dx, -dy, *width as f32 - dx, *height as f32 - dy];
+        let meet = |a: [f32; 4], b: [f32; 4]| {
+            [
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+                a[2].min(b[2]),
+                a[3].min(b[3]),
+            ]
+        };
+        let area = |b: [f32; 4]| (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+        let cut = |id: NodeId, strokes: &[chitrakar_doc::PaintStroke]| {
+            let Ok(t) = chitrakar_render::own_space(&self.doc, id) else {
+                return false;
+            };
+            strokes.iter().filter(|s| !s.erase).any(|s| {
+                let r = s.radii.iter().fold(0.0f32, |a, b| a.max(*b)) * t.max_scale();
+                let mut lies = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for p in &s.points {
+                    let x = t.a * p[0] + t.c * p[1] + t.e;
+                    let y = t.b * p[0] + t.d * p[1] + t.f;
+                    lies = [
+                        lies[0].min(x - r),
+                        lies[1].min(y - r),
+                        lies[2].max(x + r),
+                        lies[3].max(y + r),
+                    ];
+                }
+                let (sx, sy) = (
+                    t.a * s.source[0] + t.c * s.source[1],
+                    t.b * s.source[0] + t.d * s.source[1],
+                );
+                let seen = meet(meet(lies, page), left);
+                if area(seen) <= 0.0 {
+                    return false;
+                }
+                let from = [seen[0] + sx, seen[1] + sy, seen[2] + sx, seen[3] + sy];
+                let from = meet(from, page);
+                area(from) - area(meet(from, left)) > 0.5
+            })
+        };
+        let mut order = Vec::new();
+        Self::painter_order(&self.doc, self.doc.root(), &mut order);
+        order
+            .into_iter()
+            .filter(|id| {
+                self.doc.node(*id).is_ok_and(|n| {
+                    n.visible && matches!(&n.kind, NodeKind::Clone { strokes } if cut(*id, strokes))
+                })
+            })
+            .collect()
+    }
+
+    /// Those the last step cut the sources of, told once.
+    pub fn sources_cut(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.sources_cut)
+    }
+
+    /// The letters of a text layer that no face it is set in has, each drawn
+    /// as an empty box: the first dozen. Hindi and Chinese are typed right in
+    /// a browser's own box and turned to boxes on the page, with no word why.
+    pub fn letters_missing(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        if let Ok(NodeKind::Text(spec)) = self.doc.node(id).map(|n| &n.kind) {
+            for run in chitrakar_render::text::placed(spec).runs {
+                for c in run
+                    .glyphs
+                    .iter()
+                    .filter(|g| g.id == 0)
+                    .flat_map(|g| g.text.chars())
+                {
+                    // (Nothing to see, had or not.)
+                    if c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+                        || out.contains(c)
+                    {
+                        continue;
+                    }
+                    if out.chars().count() >= 12 {
+                        return out;
+                    }
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// What of the page no export will have as it should be, by name: layers
+    /// whose pictures are kept unread, too large to open beside the rest, and
+    /// text with letters its faces lack.
+    pub fn export_lacks(&self) -> (Vec<String>, Vec<String>) {
+        let mut order = Vec::new();
+        Self::painter_order(&self.doc, self.doc.root(), &mut order);
+        let shown = |id: NodeId| {
+            let mut at = Some(id);
+            while let Some(i) = at.filter(|i| *i != self.doc.root()) {
+                if !self.doc.node(i).is_ok_and(|n| n.visible) {
+                    return false;
+                }
+                at = self.doc.parent_of(i);
+            }
+            true
+        };
+        let (mut unread, mut boxes) = (Vec::new(), Vec::new());
+        for id in order.into_iter().filter(|id| shown(*id)) {
+            let Ok(node) = self.doc.node(id) else {
+                continue;
+            };
+            let mut kept = false;
+            node.each_resource(&mut |rid| kept |= self.doc.unread(rid).is_some());
+            if kept {
+                unread.push(node.name.clone());
+            }
+            if !self.letters_missing(id).is_empty() {
+                boxes.push(node.name.clone());
+            }
+        }
+        (unread, boxes)
     }
 
     /// Whether merging, combining or joining `ids` is refused, or does
@@ -8264,7 +8625,8 @@ impl Session {
                     let mut out = filter.clone();
                     if let chitrakar_doc::Filter::Twirl { center, .. }
                     | chitrakar_doc::Filter::Pinch { center, .. }
-                    | chitrakar_doc::Filter::RadialBlur { center, .. } = &mut out
+                    | chitrakar_doc::Filter::RadialBlur { center, .. }
+                    | chitrakar_doc::Filter::LensCorrection { center, .. } = &mut out
                     {
                         *center = [
                             (sx * center[0] * w0 + tx) / width,
@@ -8278,6 +8640,9 @@ impl Session {
                         // as the frame does: by the lesser way, a frame
                         // widened and put back shrank it each time.
                         *radius *= (sx * sy).abs().sqrt() * w0.min(*h0) / width.min(height);
+                    }
+                    if let chitrakar_doc::Filter::LensCorrection { reach, .. } = &mut out {
+                        *reach *= (sx * sy).abs().sqrt() * w0.hypot(*h0) / width.hypot(height);
                     }
                     if out != *filter {
                         cmds.push(Command::SetKind {
@@ -18379,6 +18744,29 @@ impl Session {
     /// Export vector layers (and embedded rasters/text) as SVG.
     pub fn export_svg(&self) -> Result<String, EngineError> {
         self.room_to_write()?;
+        // Each layer carries its picture again, written out as letters: past
+        // what one piece of memory can grow to, the engine stopped. A picture
+        // whose PNG is not kept is taken to be half as large as its pixels.
+        let written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        let letters: usize = self
+            .doc
+            .nodes()
+            .filter_map(|(_, n)| match &n.kind {
+                NodeKind::Raster(r) => {
+                    let pixels = self.doc.resource(&r.resource_id)?.rgba8.len();
+                    Some(written.size_of(&r.resource_id).unwrap_or(pixels / 2) / 3 * 4)
+                }
+                _ => None,
+            })
+            .fold(0, usize::saturating_add);
+        drop(written);
+        if letters > 900_000_000
+            || letters > 30_000_000 && !chitrakar_render::can_have_each(&[letters, letters * 2])
+        {
+            return Err(EngineError::BadCommand(
+                "an SVG carries every photograph on the page inside it, and these are more than one can hold: write a PDF, or fewer of them".into(),
+            ));
+        }
         Ok(chitrakar_codecs::export_svg(&self.doc)?)
     }
 
@@ -38260,6 +38648,264 @@ mod tests {
             panic!("a picture")
         };
         assert_eq!((r.width, r.height), (100, 90));
+    }
+
+    /// A layer moved takes its mask along — dragged, nudged, resized — to the
+    /// bit back where the drag comes back, in one step; and leaves it where it
+    /// is when asked to.
+    #[test]
+    fn a_layer_moved_takes_its_mask_along() {
+        use chitrakar_doc::{Mask, MaskKind, VectorShape};
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let id = add_rect(&mut s, "photo", 200.0, 100.0);
+        let mask = Mask {
+            kind: MaskKind::Vector {
+                shape: VectorShape::Rect {
+                    width: 40.0,
+                    height: 30.0,
+                    radius: 0.0,
+                },
+                transform: Transform::translation(50.0, 20.0),
+            },
+            invert: false,
+            feather: 4.0,
+        };
+        s.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(mask.clone())),
+        })
+        .unwrap();
+        let worn = |s: &Session| s.document().node(id).unwrap().mask.clone().unwrap();
+        let at = |s: &Session| {
+            let MaskKind::Vector { transform, .. } = worn(s).kind else {
+                panic!("a shape")
+            };
+            (transform.e, transform.f)
+        };
+        let t0 = s.document().node(id).unwrap().transform;
+        let to = |x: f32, y: f32| Command::SetTransform {
+            id,
+            transform: Transform::translation(x, y).compose(t0),
+        };
+        let steps = s.undo.len();
+        for i in 1..50 {
+            s.preview(to(i as f32 * 0.37, i as f32 * -0.21)).unwrap();
+        }
+        assert!((at(&s).0 - (50.0 + 49.0 * 0.37)).abs() < 1e-3);
+        s.preview(to(30.0, 10.0)).unwrap();
+        assert!(s.commit_preview());
+        assert_eq!(s.undo.len(), steps + 1);
+        assert_eq!(at(&s), (80.0, 30.0));
+        s.undo().unwrap();
+        assert_eq!(worn(&s), mask);
+        // There and back again is no step, and nothing moved.
+        s.preview(to(13.7, 0.3)).unwrap();
+        s.preview(to(0.0, 0.0)).unwrap();
+        assert!(!s.commit_preview());
+        assert_eq!(worn(&s), mask);
+        // Let go of, it is as it was.
+        s.preview(to(13.7, 0.3)).unwrap();
+        s.cancel_preview().unwrap();
+        assert_eq!(worn(&s), mask);
+        // Made twice as large, its edge is twice as soft; undone as one.
+        let twice = Transform {
+            a: 2.0,
+            d: 2.0,
+            ..Transform::default()
+        };
+        s.apply(Command::Batch(vec![Command::SetTransform {
+            id,
+            transform: twice.compose(t0),
+        }]))
+        .unwrap();
+        assert_eq!((at(&s), worn(&s).feather), ((100.0, 40.0), 8.0));
+        s.undo().unwrap();
+        assert_eq!(worn(&s), mask);
+        // A step that says where the mask goes is let say it.
+        s.apply(Command::Batch(vec![
+            to(5.0, 5.0),
+            Command::SetMask {
+                id,
+                mask: Some(Box::new(mask.clone())),
+            },
+        ]))
+        .unwrap();
+        assert_eq!(worn(&s), mask);
+        s.undo().unwrap();
+        s.set_masks_stay(true);
+        s.apply(to(5.0, 5.0)).unwrap();
+        assert_eq!(worn(&s), mask);
+    }
+
+    /// Adjustments grouped or merged without what they are over are known to
+    /// lose it; with it, or over nothing, they lose nothing.
+    #[test]
+    fn what_works_on_layers_not_picked_is_known() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        let photo = add_rect(&mut s, "photo", 200.0, 100.0);
+        let add = |s: &mut Session, node: chitrakar_doc::Node| {
+            let index = s.document().children_of(root).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            *s.document().children_of(root).unwrap().last().unwrap()
+        };
+        let invert = add(
+            &mut s,
+            chitrakar_doc::Node::adjustment(
+                "invert",
+                chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+            ),
+        );
+        let title = add_rect(&mut s, "title", 50.0, 20.0);
+        assert_eq!(
+            s.works_on_unpicked(&[invert, title]),
+            (vec![invert], vec![photo])
+        );
+        assert_eq!(s.works_on_unpicked(&[photo, invert]), (vec![], vec![]));
+        assert_eq!(s.works_on_unpicked(&[title]), (vec![], vec![]));
+        // A blend over what is under it; and moved off it.
+        s.apply(Command::SetBlendMode {
+            id: title,
+            blend: chitrakar_doc::BlendMode::Multiply,
+        })
+        .unwrap();
+        assert_eq!(s.works_on_unpicked(&[title]).0, vec![title]);
+        // A group's own adjustments work inside it, there or here.
+        let group = s.group_nodes(&[photo, invert], "g").unwrap();
+        s.apply(Command::SetVisible {
+            id: title,
+            visible: false,
+        })
+        .unwrap();
+        assert_eq!(s.works_on_unpicked(&[group, title]), (vec![], vec![]));
+    }
+
+    /// A crop that cuts off what a heal was taken from says so; one that
+    /// leaves it does not.
+    #[test]
+    fn a_crop_knows_the_heals_it_undoes() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        add_rect(&mut s, "photo", 400.0, 300.0);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(chitrakar_doc::Node::clone_layer("heal")),
+        })
+        .unwrap();
+        let heal = s.document().children_of(root).unwrap()[1];
+        s.apply(Command::AddStroke {
+            id: heal,
+            index: 0,
+            on_mask: false,
+            stroke: Box::new(chitrakar_doc::PaintStroke {
+                points: vec![[100.0, 100.0], [110.0, 100.0]],
+                radii: vec![10.0],
+                color: AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                softness: 0.0,
+                erase: false,
+                source: [200.0, 0.0],
+                heal: true,
+                clip: None,
+            }),
+        })
+        .unwrap();
+        s.resize_canvas(350, 300, 0.0, 0.0).unwrap();
+        assert!(s.sources_cut().is_empty());
+        s.undo().unwrap();
+        s.resize_canvas(200, 300, 0.0, 0.0).unwrap();
+        assert_eq!(s.sources_cut(), vec![heal]);
+        assert!(s.sources_cut().is_empty(), "told once");
+        s.undo().unwrap();
+        // Both cut away, there is nothing to undo.
+        s.resize_canvas(50, 300, 0.0, 0.0).unwrap();
+        assert!(s.sources_cut().is_empty());
+    }
+
+    /// A lens put right stays right through a crop to one side: the page
+    /// after it is the page before it, cut.
+    #[test]
+    fn a_lens_correction_is_the_same_after_a_crop() {
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        for i in 0..6 {
+            let id = add_rect(&mut s, "bar", 300.0, 8.0);
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(0.0, 10.0 + 34.0 * i as f32),
+            })
+            .unwrap();
+        }
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 6,
+            node: Box::new(chitrakar_doc::Node::filter(
+                "lens",
+                chitrakar_doc::Filter::LensCorrection {
+                    amount: 0.6,
+                    center: [0.5, 0.5],
+                    reach: 1.0,
+                },
+            )),
+        })
+        .unwrap();
+        let page = |s: &Session| chitrakar_render::render(s.document()).unwrap();
+        let before = page(&s);
+        s.resize_canvas(120, 90, -170.0, -100.0).unwrap();
+        let after = page(&s);
+        let mut most = 0.0f32;
+        for y in 4..86u32 {
+            for x in 4..116u32 {
+                let a = before.pixels[((y + 100) * 300 + x + 170) as usize];
+                let b = after.pixels[(y * 120 + x) as usize];
+                most = most.max((a.a - b.a).abs()).max((a.r - b.r).abs());
+            }
+        }
+        assert!(most < 0.02, "{most}");
+        s.undo().unwrap();
+        assert!(page(&s).pixels == before.pixels);
+        // And beside a page grown round it, nothing is folded back.
+        s.resize_canvas(900, 600, 300.0, 200.0).unwrap();
+        let grown = page(&s);
+        assert_eq!(grown.pixels[(40 * 900 + 40) as usize].a, 0.0);
+    }
+
+    /// Letters a block's face lacks are named, once each.
+    #[test]
+    fn letters_a_face_lacks_are_named() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let root = s.document().root();
+        let mut put = |words: &str| {
+            let black = AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            };
+            let spec = chitrakar_doc::TextSpec::new(words, 40.0, black);
+            let index = s.document().children_of(root).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(chitrakar_doc::Node::text("words", spec)),
+            })
+            .unwrap();
+            *s.document().children_of(root).unwrap().last().unwrap()
+        };
+        let (plain, hindi) = (put("Héllo, мир 😀"), put("नमन 日本"));
+        assert_eq!(s.letters_missing(plain), "");
+        assert_eq!(s.letters_missing(hindi), "नम日本");
+        assert_eq!(s.export_lacks().1.len(), 1);
     }
 
     /// A page turned or mirrored takes a pinch, a twirl and a radial blur

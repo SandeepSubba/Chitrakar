@@ -228,6 +228,11 @@ impl WrittenPictures {
         self.by_id.is_empty()
     }
 
+    /// How large the PNG kept of the picture `id` is, where one is.
+    pub fn size_of(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).map(|(_, png)| png.len())
+    }
+
     /// Where in memory each is, and how long: what would be free without it.
     pub fn places(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.by_id

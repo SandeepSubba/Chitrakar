@@ -18,6 +18,30 @@ pub struct Filter {
     pub extensions: Vec<String>,
 }
 
+/// When a file was last written and how long it is, as words to compare.
+pub fn stamp_of(path: &Path) -> Option<String> {
+    let said = fs::metadata(path).ok()?;
+    let when = said
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{}-{}", when.as_nanos(), said.len()))
+}
+
+/// Extensions as they are and in capitals, which Linux's own panel tells
+/// apart: a camera writes `IMG_0001.JPG`, and Open did not list it.
+pub fn either_case(extensions: &[String]) -> Vec<String> {
+    let mut out = extensions.to_vec();
+    for ext in extensions {
+        let up = ext.to_uppercase();
+        if !out.contains(&up) {
+            out.push(up);
+        }
+    }
+    out
+}
+
 /// Write a file so that it is either the old one or the new one, never
 /// half of each. Saving over a document is the one write in the app that
 /// destroys something if it stops halfway — a full disk, a pulled cable,
@@ -361,6 +385,24 @@ fn has_extension(name: &str, ext: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A camera's capitals are listed with the rest, and a file written
+    /// again is told from itself.
+    #[test]
+    fn capitals_are_listed_and_changes_told() {
+        let exts = either_case(&["jpg".into(), "DNG".into()]);
+        assert_eq!(exts, ["jpg", "DNG", "JPG"]);
+        let dir = std::env::temp_dir().join(format!("chitrakar-stamp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.chitra");
+        assert_eq!(stamp_of(&file), None);
+        fs::write(&file, b"one").unwrap();
+        let was = stamp_of(&file);
+        assert!(was.is_some() && was == stamp_of(&file));
+        fs::write(&file, b"longer").unwrap();
+        assert_ne!(was, stamp_of(&file));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Bytes sent as bytes, and as the list of numbers Android's page sends
     /// them as; and nothing else taken for them.

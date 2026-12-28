@@ -120,6 +120,10 @@ jobs:
         working-directory: app
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: shells/tauri/src-tauri
+      # And linked for an Intel Mac, which the release does on this one: the
+      # Swift has to come out for the Mac the app is for.
+      - run: rustup target add x86_64-apple-darwin && cargo build --target x86_64-apple-darwin
+        working-directory: shells/tauri/src-tauri
 
   shell-windows:
     # The release builds Windows installers, and nothing else in CI ever

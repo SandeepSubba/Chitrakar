@@ -246,7 +246,7 @@ export type Filter =
   | { Pinch: { amount: number; radius: number; center: [number, number] } }
   /** A lens's bowing taken out about the page's middle: positive draws
    * the corners in (undoing a barrel), negative pushes them out. */
-  | { LensCorrection: { amount: number } }
+  | { LensCorrection: { amount: number; center?: [number, number]; reach?: number } }
   /** Thick strokes (Kuwahara): each pixel the average of the smoothest
    * of four squares `radius` past it, so edges are kept. */
   | { OilPaint: { radius: number } }

@@ -162,6 +162,8 @@ export type Prefs = {
   /** Select › Subject in the browser picks by colour without offering
    * the subject model (`subject.ts`): asked for, not the default. */
   subjectQuick: boolean;
+  /** A layer moved leaves its mask where it is (`set_masks_stay`). */
+  masksStay: boolean;
   /** The tools put away from the rail. They are still there — behind
    * the slot at the rail's end, and on their keys — but not in the way.
    * A list of what is *hidden* rather than what is shown, so a tool
@@ -253,6 +255,7 @@ export const DEFAULTS: Prefs = {
   feather: 0,
   subjectTolerance: 0.5,
   subjectQuick: false,
+  masksStay: false,
   hiddenTools: [],
   toolKeys: {},
   commandKeys: {},

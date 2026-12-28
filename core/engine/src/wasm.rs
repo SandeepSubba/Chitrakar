@@ -851,6 +851,33 @@ impl WasmSession {
     /// Whether merging ("merge"), combining ("combine") or joining
     /// ("join") these is refused, or does nothing: nothing to ask about
     /// first.
+    /// `Session::sources_cut`.
+    pub fn sources_cut(&mut self) -> Vec<f64> {
+        self.inner
+            .sources_cut()
+            .iter()
+            .map(|i| i.0 as f64)
+            .collect()
+    }
+
+    /// `Session::letters_missing`.
+    pub fn letters_missing(&self, id: f64) -> String {
+        self.inner.letters_missing(NodeId(id as u64))
+    }
+
+    /// `Session::export_lacks`, as JSON: `{unread, boxes}`.
+    pub fn export_lacks(&self) -> String {
+        let (unread, boxes) = self.inner.export_lacks();
+        serde_json::json!({ "unread": unread, "boxes": boxes }).to_string()
+    }
+
+    /// `Session::works_on_unpicked`, as JSON: `{works, under}`.
+    pub fn works_on_unpicked(&self, ids: Vec<f64>) -> String {
+        let ids: Vec<NodeId> = ids.into_iter().map(|i| NodeId(i as u64)).collect();
+        let (works, under) = self.inner.works_on_unpicked(&ids);
+        serde_json::json!({ "works": works, "under": under }).to_string()
+    }
+
     pub fn takes_none(&self, doing: &str, ids: Vec<f64>) -> bool {
         let ids: Vec<NodeId> = ids.into_iter().map(|i| NodeId(i as u64)).collect();
         self.inner.takes_none(doing, &ids)
@@ -1127,6 +1154,11 @@ impl WasmSession {
     /// changes, so nothing goes into the history or the file.
     pub fn set_solo(&mut self, id: f64) -> bool {
         self.inner.set_solo((id >= 0.0).then(|| NodeId(id as u64)))
+    }
+
+    /// See `Session::set_masks_stay`.
+    pub fn set_masks_stay(&mut self, stay: bool) {
+        self.inner.set_masks_stay(stay);
     }
 
     /// Show the picture as it was before the work: the page with every
@@ -2284,8 +2316,13 @@ impl WasmSession {
     }
 
     /// Export as SVG markup.
-    pub fn export_svg(&self) -> Result<String, JsError> {
-        self.inner.export_svg().map_err(to_js)
+    /// (As bytes: a page's string holds half a gigabyte of letters at the
+    /// most, and eight photographs were written as an empty file.)
+    pub fn export_svg(&self) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .export_svg()
+            .map(String::into_bytes)
+            .map_err(to_js)
     }
 
     /// Export a print-ready CMYK TIFF (needs a loaded press profile).

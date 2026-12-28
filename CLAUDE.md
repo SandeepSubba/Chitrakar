@@ -241,6 +241,10 @@ holds for a mask brushed by hand as much as for a layer: a mask is
 brushed with the same tool and the same strokes, so it is confined the
 same way, and both paths read the clip.
 
+A mask is written in its layer's *parent's* space, so a move of the layer
+has to bring it along: `Session::with_masks` adds that to any step that only
+moves layers, and `prefs.masksStay` leaves it out.
+
 A mask can also be a gradient (`MaskKind::Gradient`: all at `from`,
 none at `to`, linear or radial), which is what Lightroom's graduated
 and radial filters are when an adjustment layer wears one. It is a

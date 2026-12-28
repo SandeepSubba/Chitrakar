@@ -1603,7 +1603,7 @@ fn filtered(kind: i32, p: vec4f, g: vec4f, e: vec3f, at: vec2f, was: vec4f, weig
         } else if kind == 30 {
             // A lens correction: `lens_source`, the corner `reach` away.
             let rho2 = (d.x * d.x + d.y * d.y) / (reach * reach);
-            let s = 1.0 - p.y * rho2;
+            let s = 1.0 - p.y * select(rho2, 1.0 / sqrt(max(rho2, 1.0)), rho2 > 1.0);
             src = vec2f(mid.x + d.x * s, mid.y + d.y * s);
         } else if r < reach {
             if kind == 19 {

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Says a .chitra is the editor's: without it Linux reads one as the ZIP it
+     is inside, and a double-click opened an archive manager. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-chitrakar">
+    <comment>Chitrakar document</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.chitra"/>
+  </mime-type>
+</mime-info>

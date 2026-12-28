@@ -1666,7 +1666,19 @@ pub enum Filter {
     /// a barrel, negative pushes them out to undo a pincushion. The
     /// middle stays where it was; past the page's edge the edge is read
     /// again.
-    LensCorrection { amount: f32 },
+    ///
+    /// The middle and the corner are the page's as it was when this was
+    /// laid on: `center` a share of the page's width and height, as a
+    /// twirl's, and `reach` a share of half its diagonal. Read off the page
+    /// as it now is, a crop to one side bowed again what had been made
+    /// straight.
+    LensCorrection {
+        amount: f32,
+        #[serde(default = "page_middle")]
+        center: [f32; 2],
+        #[serde(default = "one")]
+        reach: f32,
+    },
     /// Squares of one colour each, the average of what they covered:
     /// what a face or a number is taken out of a picture with. `size` is
     /// the square's side in document pixels, and the grid is anchored in
@@ -2613,7 +2625,16 @@ impl Filter {
             | Filter::SurfaceBlur { radius, .. } => *radius *= k,
             Filter::Pixelate { size } => *size *= k,
             Filter::Noise { grain, .. } => *grain *= k,
-            Filter::FindEdges { .. } | Filter::LensCorrection { .. } | Filter::Vignette { .. } => {}
+            Filter::LensCorrection {
+                center, reach: far, ..
+            } => {
+                *center = centre(*center);
+                let (was, now) = (ow.hypot(oh), nw.hypot(nh));
+                if now > 0.0 {
+                    *far = share(*far * was * k / now);
+                }
+            }
+            Filter::FindEdges { .. } | Filter::Vignette { .. } => {}
         }
         out
     }

@@ -31189,6 +31189,151 @@ assert(
   await ctx.close();
 }
 
+// 9gc. The hundred-and-sixty-sixth audit. What is cut out goes where it is
+// dragged; adjustments grouped keep what they work on; a frame takes in what it
+// is drawn round, and says what lies over it; a crop keeps the retouching.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const p = await ctx.newPage();
+  const alarms = [];
+  const asked = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => {
+    asked.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (a) => [r.x + r.width * a[0], r.y + r.height * a[1]];
+  const drag = async (a, b) => {
+    await p.mouse.move(...at(a));
+    await p.mouse.down();
+    await p.mouse.move(...at(b), { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  /** The colour in the middle of a PNG. */
+  const middleOf = (bytes) =>
+    p.evaluate(async (b64) => {
+      const img = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+      const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+      c.drawImage(img, 0, 0);
+      return [...c.getImageData(img.width >> 1, img.height >> 1, 1, 1).data].slice(0, 3);
+    }, bytes.toString("base64"));
+  const colour = async (a) =>
+    middleOf(await p.screenshot({ clip: { x: Math.round(at(a)[0]) - 1, y: Math.round(at(a)[1]) - 1, width: 3, height: 3 } }));
+  const near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 3);
+  const rows = () =>
+    p.locator(".layer-list li[data-id]").evaluateAll((els) =>
+      els.map((el) => `${el.getAttribute("aria-level")} ${el.querySelector(".layer-name")?.textContent}`),
+    );
+  const picked = () => p.locator(".layer-list li.selected .layer-name, .layer-list li.multi .layer-name").allTextContents();
+  const white = await colour([0.9, 0.9]);
+  // A shape, cut down to a piece of itself, and dragged.
+  await p.keyboard.press("r");
+  await drag([0.1, 0.1], [0.5, 0.5]);
+  const ink = await colour([0.3, 0.3]);
+  await p.keyboard.press("m");
+  await drag([0.2, 0.2], [0.3, 0.3]);
+  await p.click('.menu-label:text-is("Layer")');
+  await p.locator(".menu-item", { hasText: /^Mask/ }).first().hover();
+  await p.locator(".menu-item", { hasText: /^Reveal selection/ }).first().click();
+  await p.keyboard.press("Control+d");
+  await p.keyboard.press("v");
+  await p.waitForTimeout(250);
+  assert(near(await colour([0.4, 0.4]), white) && near(await colour([0.25, 0.25]), ink), "a piece of a shape shows");
+  await drag([0.25, 0.25], [0.65, 0.25]);
+  assert(
+    near(await colour([0.65, 0.25]), ink) && near(await colour([0.25, 0.25]), white) && near(await colour([0.56, 0.25]), white),
+    `and goes where it is dragged (${await colour([0.65, 0.25])}; ${await colour([0.25, 0.25])})`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  assert(near(await colour([0.25, 0.25]), ink), "and back with one undo");
+  await p.keyboard.press("Control+y");
+  await p.waitForTimeout(250);
+  assert(near(await colour([0.65, 0.25]), ink), "and Ctrl+Y redoes it");
+  // Off, it slides about behind the cut-out.
+  await p.locator('input[aria-label="Mask moves with the layer"]').uncheck();
+  await drag([0.65, 0.25], [0.65, 0.3]);
+  assert(near(await colour([0.65, 0.21]), ink), "asked to stay, the mask stays");
+  await p.keyboard.press("Control+z");
+  await p.locator('input[aria-label="Mask moves with the layer"]').check();
+  // An adjustment grouped alone is asked about, and goes in with what is under it.
+  await p.click('.menu-label:text-is("Adjust")');
+  await p.locator(".menu-pop .menu-item", { hasText: /^Invert/ }).first().click();
+  await p.waitForTimeout(250);
+  const inverted = await colour([0.65, 0.25]);
+  await p.keyboard.press("Control+g");
+  await p.waitForTimeout(250);
+  assert(
+    asked.length === 1 && /change/.test(asked[0]) && near(await colour([0.65, 0.25]), inverted) && !near(inverted, ink),
+    `an adjustment grouped goes on changing what it changed (${asked}; ${inverted})`,
+  );
+  // Undone and redone, the group alone is picked.
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+Shift+z");
+  await p.waitForTimeout(250);
+  const alone = await picked();
+  assert(alone.length === 1 && /^Group/.test(alone[0]), `a group redone is what is picked (${alone})`);
+  // A frame round a shape takes it in; one over the group says it is not in it.
+  await p.keyboard.press("r");
+  await drag([0.1, 0.65], [0.2, 0.75]);
+  await p.keyboard.press("f");
+  await drag([0.05, 0.6], [0.25, 0.8]);
+  const framed = await rows();
+  assert(/^1 Frame/.test(framed.at(-2)) && /^2 Rect/.test(framed.at(-1)), `a frame takes in what it is drawn round (${framed})`);
+  // Its shape cut, and the frame moved before it is pasted: it is in the frame.
+  await p.locator(".layer-list li[data-id] .layer-name").last().click();
+  await p.keyboard.press("Control+x");
+  await p.locator(".layer-list li[data-id] .layer-name").last().click();
+  for (let i = 0; i < 30; i++) await p.keyboard.press("Shift+ArrowRight");
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(400);
+  assert(near(await colour([0.15 + 300 / 1280, 0.7]), ink), `what is cut out of a frame since moved is pasted where it was in it (${await rows()})`);
+  await p.keyboard.press("f");
+  await drag([0.6, 0.18], [0.7, 0.32]);
+  asked.length = 0;
+  await p.click('.menu-label:text-is("File")');
+  await p.locator(".menu-item", { hasText: /^Export frames/ }).first().hover();
+  const [file] = await Promise.all([p.waitForEvent("download"), p.locator(".menu-item", { hasText: /^This frame/ }).first().click()]);
+  const middle = await middleOf(await readFile(await file.path()));
+  assert(asked.length === 1 && /lies over/.test(asked[0]) && near(middle, inverted), `a frame laid over artwork is written as the page shows it (${asked}; ${middle})`);
+  // Letters no font has are said.
+  await p.keyboard.press("t");
+  await p.mouse.click(...at([0.4, 0.9]));
+  await p.waitForTimeout(200);
+  await p.keyboard.type("नमन");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(300);
+  const said = await p.locator(".font-lacks").textContent();
+  assert(/no न म/.test(said) && /Add a font/.test(said), `letters no font here has are said (${said})`);
+  // A paragraph typed in the panel's box, saved, and a slip after it taken
+  // back: the slip alone goes, and comes back.
+  const words = p.locator('textarea[aria-label="Text content"]');
+  await words.fill("Doors");
+  await words.press("End");
+  await p.keyboard.type(" open at nine");
+  await Promise.all([p.waitForEvent("download"), p.keyboard.press("Control+s")]);
+  await p.keyboard.type(" Oops");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  const kept = await words.inputValue();
+  await p.keyboard.press("Control+Shift+z");
+  await p.waitForTimeout(150);
+  const again = await words.inputValue();
+  await p.keyboard.press("Control+Shift+z");
+  await p.waitForTimeout(150);
+  assert(
+    kept === "Doors open at nine" && again === "Doors open at nine Oops" && (await words.inputValue()) === again,
+    `a slip typed after a save is taken back alone, and given back (${kept}; ${again}; ${await words.inputValue()})`,
+  );
+  assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

@@ -838,6 +838,12 @@ without reading anything else.*
      The hundred-and-sixty-fifth: each dab in a grainy Wand region slower than
      the last until no file could hold them, several raws given one look losing
      pictures, a second large document opened beside the first losing some too.
+     The hundred-and-sixty-sixth, of critical faults on a computer alone, phones
+     and tablets paused: limits written down long before that an ordinary person
+     met on the first day (a cut-out that left its mask behind when dragged,
+     adjustments switched off by Ctrl+G, a frame round artwork exported blank, a
+     crop bringing back what was healed), and installers that would not have
+     started on an Intel Mac, an older Mac or most Linux systems.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13766,6 +13772,51 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-sixth audit (December 2026).** Critical faults, on a
+  computer (phones and tablets are paused). Its pass over every limit written down
+  here, for those that an ordinary person meets:
+  a layer moved or resized takes its mask along (`with_masks`: any step that only
+  moves it, in one step with the move, from where the drag began), unless Mask moves
+  with the layer is unticked (`prefs.masksStay`); layers that work on what is under
+  them, grouped without it, ask to take it into the group, and merged without it ask
+  first (`works_on_unpicked`), a group being still a page of its own; a frame drawn
+  round artwork takes in what is wholly inside it and not over something that stays
+  (`takeIntoFrame`), and a frame exported with something lying over it that is not in
+  it asks whether to write what the page shows; a crop, a canvas size or a trim that
+  takes away what a heal or clone was painted from offers to merge it into the
+  picture first (`sources_cut`, `cutPage`); a lens correction keeps the middle and
+  the reach of the page it was laid on (`center`, `reach`, carried as a twirl's are),
+  and past the corner moves everything as far as the corner; letters no font has are
+  named in the Text panel and the Export window, with Add font beside them
+  (`letters_missing`); an SVG crosses to the page as bytes, not a string that holds
+  half a gigabyte at the most, and is refused in words past what it can hold; the
+  Export window names pictures kept unread (`export_lacks`); Ctrl+Y redoes, but on a
+  Mac.
+  Its check of round 165: what was cut out of a frame since moved is pasted where it
+  was in it; and what a redo makes again, a group or copies, is what is picked.
+  Its desktop pass, with the Linux app and its packages built and driven: the Swift
+  is compiled for the Mac the app is for and for macOS 12 on (`build.rs`), asking for
+  the subject model where there is one; the Mac app is signed ad hoc, without which
+  an Apple Silicon Mac calls a downloaded app damaged; the Linux installers are built
+  on Ubuntu 22.04, since on the newest they start on no older system; a tag that is
+  not the app's version stops the release; CI links the Intel app too. A Mac's menu
+  bar has the text boxes' own Cut, Copy, Paste and Select all, without which none of
+  the four worked in one; Open lists a camera's capitals on Linux; a .chitra is known
+  to Linux as the editor's; closing the window asks about the develop window and
+  raws still being developed (`workUnderWay`); and Save asks before writing over a
+  file something else has changed since (`stampOf`).
+  Its pass over whole pieces of work, by hand and at random, found one way to lose
+  any: what is typed in the panel's Text box is written down a run at a time
+  (`typingRun`) and at each save, where Ctrl+Z took all of it since the box was
+  clicked into, for good, and Redo alone did as much.
+  Limits written down: a group is still a page of its own, not passed through; a
+  frame's PDF leaves out what lies over it, and says so; a stroke on a photograph in a
+  plain group goes over the group; Bring forward on a clip's base lets its clip go;
+  Shift-drag on a picked layer lets it go; words copied elsewhere since layers were
+  copied here are passed over by Ctrl+V; a clipped adjustment copied alone is pasted
+  unclipped; Ctrl+S with a brush stroke held, or a window up, does nothing and does
+  not say so; with the browser's storage full there is no crash draft, unsaid; the Mac
+  and Windows faults were found by reading, not on such a machine.
   **A hundred-and-sixty-fifth audit (December 2026).** Its check of
   round 164: Ctrl+Z takes back what was typed in the field it is pressed in, a run
   at a time, and never moves the page behind a window (`typed`, `taken`); Enter in a
@@ -14232,8 +14283,8 @@ without reading anything else.*
   settled (`turn` in `measure`), where a large phone (412 or 430 wide), a tablet
   split in two and a foldable had the page walk off the screen, further at every
   turn. Limits: Develop's smallest targets are the histogram's two at eleven
-  pixels and its headings at twelve; a piece lassoed, copied and pasted leaves its
-  mask behind when dragged, unless it is grouped first; a mask over the whole of a
+  pixels and its headings at twelve; a piece lassoed, copied and pasted left its
+  mask behind when dragged (until the hundred-and-sixty-sixth); a mask over the whole of a
   picture has its handles over the picture's; at 360 wide the brush's options run
   on past the edge without a sign.
   **A hundred-and-fifty-first audit (December 2026).** Its check of
@@ -15995,8 +16046,8 @@ without reading anything else.*
   whole picture it is cut from, and Copy and Delete took a region over
   only what a layer's mask hides (both judged by what the layer shows,
   its own mask cutting its box). Limits: a pasted piece is the picture
-  wearing it as a mask, and a mask stays where it was when its layer
-  moves, so the piece moved by hand leaves itself behind; a piece pasted
+  wearing it as a mask, and a mask stayed where it was when its layer
+  moved (until the hundred-and-sixty-sixth), so the piece moved by hand leaves itself behind; a piece pasted
   onto a page holding a frame it fits is left beside it; edges fall
   between pixels at 125% and 150% screens; Ctrl+J copies the whole layer
   past a region; Cut's refusal says Copy.
@@ -16763,7 +16814,7 @@ without reading anything else.*
   and Send backward stepped a layer into a clipped run, and the clipped
   ones were held to it (past the whole run). Limits: snapping still
   catches a clipped layer's hidden edges; a mask stays where it was when
-  its layer moves (by design, unsaid); ungrouping a skewed group moves a
+  its layer moves (it goes along since the hundred-and-sixty-sixth); ungrouping a skewed group moves a
   shadow by a few levels; a text block is boxed by its layout.
   Its files pass, drafts and tabs: a share or a launch taken before the
   draft offer was read wrote over a closed tab's draft and swept its

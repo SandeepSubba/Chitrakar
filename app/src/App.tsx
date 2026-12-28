@@ -19,6 +19,7 @@ import {
   baseName,
   saysItsName,
   chooseToOpen,
+  stampOf,
   chooseToSave,
   folderName,
   imageType,
@@ -114,7 +115,7 @@ import { focusFirstRow, menuKeyDown } from "./menuKeys";
 import { ActionSelect } from "./ActionSelect";
 import { chipHold, chipKeys, pressedNotReached } from "./chipKeys";
 import { draftsAreKept, engineStopped, guardCall, guardSession, isEngineTrap } from "./engineGuard";
-import { whileHeld } from "./leaving";
+import { whileHeld, workUnderWay } from "./leaving";
 import { shutAway } from "./windowFocus";
 import {
   addLensFiles,
@@ -4469,6 +4470,7 @@ export function App() {
    * The names below are bound so the call sites that used to hold their
    * own state read exactly as they did. */
   const { prefs, set: setPrefs, reset } = usePrefs();
+  useLayoutEffect(() => session?.set_masks_stay(prefs.masksStay), [session, prefs.masksStay]);
   /** Everything put back, the brushes in hand too: they went on as they
    * were, and the next bracket wrote them into the settings again. */
   const resetPrefs = () => {
@@ -4513,7 +4515,12 @@ export function App() {
   /** The command chords as they stand, and what a menu row writes for
    * one: the person's rebindings over what each shipped with. */
   const chords = useMemo(
-    () => boundChords(prefs.commandKeys, prefs.menuKeys),
+    () => {
+      const bound = boundChords(prefs.commandKeys, prefs.menuKeys);
+      // Windows and Linux redo with Ctrl+Y as well, where it is nobody's.
+      if (!onAMac() && bound.of.redo && !bound.byChord["mod+y"] && !bound.menuByChord["mod+y"]) bound.byChord["mod+y"] = "redo";
+      return bound;
+    },
     [prefs.commandKeys, prefs.menuKeys],
   );
   /** The chords as they are now, for handlers made before a rebinding. */
@@ -5890,6 +5897,14 @@ export function App() {
         setSelected(together[0]);
         setMultiSel(together);
       } else setMultiSel((prev) => prev.filter((id) => alive.has(id)));
+      // Made again by a redo — a group, the copies — they are what is picked,
+      // as they were when they were made: the group and one of the layers in
+      // it stayed picked together, and a fade was laid on both.
+      const fresh = was ? [...alive].filter((id) => !was.has(id) && made?.has(id)) : [];
+      if (fresh.length > 0 && (lost || fresh.some((id) => made?.get(id) === before))) {
+        setSelected(fresh[0]);
+        setMultiSel(fresh.slice(1));
+      }
       const sized = resized(s);
       refresh(s);
       if (sized) fitView();
@@ -6376,6 +6391,9 @@ export function App() {
     const h = heldWindows.current;
     if (h.straightenOpen) h.cancelStraighten();
     if (h.featherOpen) h.cancelFeather();
+    // What is typed so far is a step of its own: undone after a save, what
+    // was typed since went with what the file has, and the page read as saved.
+    if (document.activeElement instanceof HTMLTextAreaElement) endGesture();
   };
   useEffect(() => {
     if (!straightenOpen && !featherOpen) return;
@@ -6526,10 +6544,45 @@ export function App() {
       alert(`Fill: ${said(err)}`);
     }
   };
+  /** Cut the page down, unless that takes away what a heal or a clone was
+   * taken from, which undid the retouching with nothing said: then its layer
+   * is offered merged into what it covers first, or nothing is cut. Whether
+   * the page was cut. */
+  const cutPage = (cut: () => unknown, again: () => void): boolean => {
+    if (!session) return false;
+    cut();
+    const lost = Array.from(session.sources_cut()) as NodeId[];
+    if (lost.length === 0) return true;
+    session.take_back();
+    const named = lost.map((id) => `“${layerAt(id)?.name}”`).join(" and ");
+    if (
+      !confirmed(
+        `${named} ${lost.length > 1 ? "were" : "was"} painted with parts of the picture this cuts away, and that retouching would come undone. Merge ${lost.length > 1 ? "them" : "it"} into the picture first, so that it stays?`,
+        again,
+      )
+    )
+      return false;
+    let merged = 0;
+    try {
+      for (const id of lost) {
+        const parent = layerAt(id)?.parent;
+        const beside = layers.filter((l) => l.parent === parent).map((l) => l.id as NodeId);
+        // (The list is topmost first: it, and all under it.)
+        session.merge_layers(new Float64Array(beside.slice(beside.indexOf(id)).filter((b) => b === id || layerAt(b)?.visible)));
+        merged++;
+      }
+      cut();
+      return true;
+    } catch (err) {
+      for (; merged > 0; merged--) session.take_back();
+      throw err;
+    }
+  };
+
   const cropToSelection = () => {
     if (!session) return;
     try {
-      session.crop_to_selection();
+      if (!cutPage(() => session.crop_to_selection(), cropToSelection)) return;
       setDocumentSize(session.width, session.height);
       refresh(session);
       fitView();
@@ -6871,6 +6924,13 @@ export function App() {
     // Only while a pointer is down: a drag's ref outliving its release
     // would otherwise take every later Ctrl+Z for a drag to let go of.
     if (pointersDown.current.size > 0 && (handleHeld() || zoomBoxRef.current !== null)) return cancelGesture();
+    // Words typed in the panel's Text box are a step like any other: undone as
+    // one, for redo to give back, and with nothing to redo left as they are.
+    // Let go of as a drag is, they were gone for good, saved or not.
+    if (document.activeElement instanceof HTMLTextAreaElement && session.previewing()) {
+      session.commit_preview();
+      return false;
+    }
     if (session.cancel_preview()) {
       // The opacity slider keeps what it shows as a draft, kept when it
       // is let go of: gone with the preview, or the key coming up kept it.
@@ -7021,6 +7081,7 @@ export function App() {
           side,
           JSON.stringify(hexColor("#ffffff")),
         );
+        takeIntoFrame(session, id as NodeId);
         setSelected(id);
         setMultiSel([]);
         refresh(session);
@@ -9725,6 +9786,42 @@ export function App() {
    * Left in the frame it came from, which hides what is past its edge,
    * it vanished, the box of nothing left where it had been dropped. In
    * the move's own step in the history. */
+  /** A frame just drawn takes in what lies wholly inside it, as the frame of
+   * a layout drawn round its parts does: left on the page over it, all of it
+   * was seen in the frame and none of it was in the frame's picture. Not a
+   * locked layer; nor one with something under it that stays on the page,
+   * which would cover it from then on. */
+  const takeIntoFrame = (s: WasmSession, frame: NodeId) => {
+    const all = JSON.parse(s.layers_json()) as LayerInfo[];
+    const f = s.bounds_of(frame);
+    if (!f || f.length < 4) return;
+    const meets = (a: ArrayLike<number>, b: ArrayLike<number>) =>
+      a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+    const stay: (ArrayLike<number> | null)[] = [];
+    const into: NodeId[] = [];
+    // Bottom first (the list is topmost first), a base and what is clipped to
+    // it as one.
+    const loose = all.filter((l) => l.parent === s.root_id && l.kind !== "artboard").reverse();
+    for (let i = 0; i < loose.length; ) {
+      let end = i + 1;
+      while (end < loose.length && loose[end].clipped) end++;
+      const run = loose.slice(i, end);
+      i = end;
+      const box = s.shown_bounds_of(run[0].id);
+      const whole =
+        box?.length === 4 &&
+        box[0] >= f[0] - 1e-3 &&
+        box[1] >= f[1] - 1e-3 &&
+        box[0] + box[2] <= f[0] + f[2] + 1e-3 &&
+        box[1] + box[3] <= f[1] + f[3] + 1e-3;
+      // (An adjustment has no box, and changes all there is under it.)
+      if (whole && run[0].visible && !run.some((l) => l.locked) && !stay.some((b) => b === null || meets(b, box))) {
+        into.push(...run.map((l) => l.id as NodeId));
+      } else if (run[0].visible) stay.push(box?.length === 4 ? box : null);
+    }
+    if (into.length > 0) settleIntoFrames(s, into);
+  };
+
   const settleIntoFrames = (s: WasmSession, made?: NodeId[]) => {
     const all = JSON.parse(s.layers_json()) as LayerInfo[];
     const byId = new Map(all.map((l) => [l.id as NodeId, l]));
@@ -10862,10 +10959,16 @@ export function App() {
     try {
       // Said in the history as what it was: a crop, where it read
       // "Resize canvas to 1382x983".
-      session.apply_as(
-        JSON.stringify({ ResizeCanvas: { width: cw, height: ch, dx: -cx, dy: -cy } }),
-        `Crop to ${(cw).toLocaleString()} × ${(ch).toLocaleString()}`,
-      );
+      const cut = () =>
+        session.apply_as(
+          JSON.stringify({ ResizeCanvas: { width: cw, height: ch, dx: -cx, dy: -cy } }),
+          `Crop to ${(cw).toLocaleString()} × ${(ch).toLocaleString()}`,
+        );
+      if (!cutPage(cut, applyCrop)) {
+        // (The frame is kept, to be moved or taken again.)
+        setCropFrame(cropFrame);
+        return;
+      }
     } catch (err) {
       alert(`Crop: ${said(err)}`);
       return;
@@ -11988,6 +12091,7 @@ export function App() {
           tall,
           JSON.stringify(hexColor("#ffffff")),
         );
+        takeIntoFrame(session, id as NodeId);
         setSelected(id);
         setMultiSel([]);
         refresh(session);
@@ -13259,7 +13363,7 @@ export function App() {
   const resizePage = (w: number, h: number, dx: number, dy: number) => {
     if (!session) return;
     try {
-      session.resize_canvas(w, h, dx, dy);
+      if (!cutPage(() => session.resize_canvas(w, h, dx, dy), () => resizePage(w, h, dx, dy))) return;
       pageShifted.current = [dx, dy];
       setDocumentSize(session.width, session.height);
       refresh(session);
@@ -14160,7 +14264,20 @@ export function App() {
    * for a paste to put it back there as one: the layers of it, as they lay,
    * up to the topmost copied, and whether it is all adjustments, which may
    * go over another photograph instead. */
-  const copiedOutOf = useRef<{ from: WasmSession; frame: NodeId; under: NodeId[]; works: boolean } | null>(null);
+  const copiedOutOf = useRef<{ from: WasmSession; frame: NodeId; at: Transform | null; under: NodeId[]; works: boolean } | null>(
+    null,
+  );
+  /** A frame's own space on the page. */
+  const frameSpaceOf = (s: WasmSession, frame: NodeId): Transform | null => {
+    try {
+      const [P, T] = [s.parent_space_of(frame), s.transform_of(frame)];
+      if (P.length < 6 || T.length < 6) return null;
+      const as = (m: ArrayLike<number>): Transform => ({ a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] });
+      return composeT(as(P), as(T));
+    } catch {
+      return null;
+    }
+  };
   const whereCopied = (s: WasmSession, ids: NodeId[]) => {
     const up = new Map(layers.map((l) => [l.id as NodeId, l]));
     /** The frame a layer is in, and the layer of the frame's it is, or is in. */
@@ -14183,6 +14300,7 @@ export function App() {
     copiedOutOf.current = {
       from: s,
       frame,
+      at: frameSpaceOf(s, frame),
       under: kids.slice(Math.max(0, top)),
       works: ids.every((id) => ["adjustment", "filter"].includes(up.get(id)?.kind ?? "")),
     };
@@ -14303,6 +14421,29 @@ export function App() {
     // cut from a picture in a frame and pasted in place covered the page
     // and left the frame's export a hole.
     if (!together) settleIntoFrames(session, ids);
+    // The frame moved since, what was in it goes where it was in it: put
+    // where it had been on the page, it was cut away by the frame, unseen.
+    if (together && home) {
+      const now = frameSpaceOf(session, home.frame);
+      const back = home.at && invertT(home.at);
+      if (now && back && JSON.stringify(now) !== JSON.stringify(home.at)) {
+        const by = composeT(back, now);
+        const at = (id: NodeId): Transform => {
+          const [a, b, c, d, e, f] = session.transform_of(id);
+          return { a, b, c, d, e, f };
+        };
+        session.set_masks_stay(false);
+        session.apply(JSON.stringify({ Batch: ids.map((id) => ({ SetTransform: { id, transform: composeT(by, at(id)) } })) }));
+        session.set_masks_stay(prefs.masksStay);
+        session.merge_last();
+      }
+      // And no longer over the frame at all, made smaller say, it goes on the
+      // page to be seen.
+      if (ids.every((id) => session.shown_bounds_of(id).length >= 4 && session.seen_bounds_of(id).length < 4)) {
+        session.take_back();
+        ids = Array.from(session.paste()) as NodeId[];
+      }
+    }
     // Everything pasted is picked, which is what makes pasting a set of
     // layers and dragging them somewhere one gesture rather than three.
     // Undone, what was picked before is again.
@@ -15183,6 +15324,17 @@ export function App() {
     if (!session || selectionSet.length === 0) return;
     const refused = session.takes_none("merge", new Float64Array(selectionSet));
     if (!refused && !copiesAllow(showingOf(selectionSet), "merging", mergeLayers)) return;
+    // (One layer alone keeps its blend on its picture, and an adjustment
+    // alone is refused.)
+    const alone = refused || selectionSet.length < 2 ? null : worksOnUnpicked(showingOf(selectionSet));
+    if (
+      alone &&
+      !confirmed(
+        `${alone.works} ${alone.works.includes(" and ") || alone.works.includes(" of these ") ? "work" : "works"} on ${alone.said}, not picked, and that is lost in a picture made without ${alone.under.length > 1 ? "them" : "it"}. Merge all the same?`,
+        mergeLayers,
+      )
+    )
+      return;
     try {
       const before = session.history_mark();
       const id = session.merge_layers(new Float64Array(selectionSet));
@@ -15276,12 +15428,45 @@ export function App() {
     ["distribute-v", "distributeV", "Space evenly down"],
   ];
 
+  /** The picked layers that work on what is under them with none of it
+   * picked, and what that is. */
+  const worksOnUnpicked = (ids: NodeId[]): { works: string; under: NodeId[]; said: string } | null => {
+    if (!session) return null;
+    const { works, under } = JSON.parse(session.works_on_unpicked(new Float64Array(ids))) as {
+      works: NodeId[];
+      under: NodeId[];
+    };
+    if (works.length === 0) return null;
+    const names = works.map((id) => `“${layerAt(id)?.name}”`);
+    return {
+      works: names.length > 2 ? `${names.length} of these layers` : names.join(" and "),
+      under,
+      said: under.length === 1 ? `“${layerAt(under[0])?.name}”` : `the ${under.length} layers under ${names.length > 1 || works.length > 1 ? "them" : "it"}`,
+    };
+  };
+
   const groupSelection = () => {
     if (!session || selectionSet.length === 0) return;
     // Said, as the panel's greyed button says it: Ctrl+G did nothing.
     if (!groupable) {
       alert("Group: layers in different groups cannot be grouped together.");
       return;
+    }
+    // Grouped by themselves, adjustments changed nothing any more: a group
+    // keeps to what is in it. What they work on goes in with them, or the
+    // page would change with nothing said.
+    let ids = withoutNested(selectionSet);
+    const alone = worksOnUnpicked(ids);
+    if (alone) {
+      const many = alone.works.includes(" and ") || alone.works.includes(" of these ");
+      if (
+        !confirmed(
+          `${alone.works} ${many ? "change" : "changes"} what is under ${many ? "them" : "it"}, and in a group ${many ? "they" : "it"} would change only what is in the group. Take ${alone.said} into the group too, so the page stays as it is?`,
+          groupSelection,
+        )
+      )
+        return;
+      ids = [...alone.under, ...ids];
     }
     try {
       // Numbered after the groups this document has, not a count kept
@@ -15292,7 +15477,7 @@ export function App() {
       const id = session.group_nodes(
         // Not a layer picked along with the group it is in, which goes
         // with it: asked of both, the row was live and then refused.
-        new Float64Array(withoutNested(selectionSet)),
+        new Float64Array(ids),
         `Group ${n}`,
       );
       madeOver(session, id as NodeId, selected, selectionSet);
@@ -17609,6 +17794,8 @@ export function App() {
   const saving = useRef(false);
   /** The documents that have been written to a file, whose name is theirs. */
   const savedOnce = useRef(new WeakSet<WasmSession>());
+  /** The document's file as it was when it was opened or last saved here. */
+  const fileStamp = useRef<{ path: string; stamp: string | null } | null>(null);
   /** Save the document, to `path` or, with none, to wherever the save
    * panel says. Only the desktop shell has paths. */
   const saveToPath = async (path: string | null) => {
@@ -17623,7 +17810,21 @@ export function App() {
       const target =
         path ?? (await chooseToSave("Save", `${fileName()}.chitra`, docPath, DOCUMENTS));
       if (!target) return;
+      // Written by something else since — another window, a folder kept in
+      // step with another computer — it is not written over unasked.
+      if (path && fileStamp.current?.path === path && fileStamp.current.stamp !== null) {
+        const now = await stampOf(path);
+        if (
+          now !== null &&
+          now !== fileStamp.current.stamp &&
+          !(await ask(
+            `${baseName(path)} has been changed by another program, or in another window, since it was opened here. Save over it? (Save as keeps both.)`,
+          ))
+        )
+          return;
+      }
       await writePath(target, bytes);
+      const stamp = await stampOf(target);
       remember(target);
       // Another document may have been opened while it was written: what
       // follows is said of the one that was saved, and said of the other,
@@ -17631,6 +17832,7 @@ export function App() {
       // yet saved was taken for saved.
       if (session !== liveSession.current) return;
       setDocPath(target);
+      fileStamp.current = { path: target, stamp };
       // A name chosen in the panel is the document's name from now on.
       // Saving back to the file it already has leaves alone whatever
       // has been typed in the bar since.
@@ -17712,6 +17914,48 @@ export function App() {
    * a picture" and the PDF of the frames. */
   const exportsAsFrame = (l: { id: number; kind: string }) =>
     l.kind === "artboard" || (l.kind === "instance" && !!session?.is_frame(l.id));
+  /** What is seen over a frame on the page and is not in it, which its
+   * picture leaves out: a frame drawn on a photograph to cut a banner out of
+   * it was written as an empty white picture, with nothing said. */
+  const lyingOver = (board: { id: number }): LayerInfo[] => {
+    if (!session) return [];
+    const f = session.bounds_of(board.id);
+    const at = layers.findIndex((l) => l.id === board.id);
+    if (!f || f.length < 4 || layerAt(board.id)?.parent !== session.root_id) return [];
+    return layers.filter((l, i) => {
+      if (i > at || l.parent !== session.root_id || !l.visible || l.kind === "artboard") return false;
+      if (["adjustment", "filter"].includes(l.kind)) return false;
+      const b = session.shown_bounds_of(l.id);
+      if (!b || b.length < 4) return false;
+      const w = Math.min(b[0] + b[2], f[0] + f[2]) - Math.max(b[0], f[0]);
+      const h = Math.min(b[1] + b[3], f[1] + f[3]) - Math.max(b[1], f[1]);
+      // (Not one that only reaches over its edge.)
+      return w > 0 && h > 0 && (w * h >= f[2] * f[3] * 0.25 || w * h >= b[2] * b[3] * 0.5);
+    });
+  };
+  const namesOf = (over: LayerInfo[]) => {
+    const said = [...new Set(over.map((l) => `“${l.name}”`))];
+    return said.length > 3 ? `${said.slice(0, 2).join(", ")} and ${said.length - 2} other layers` : said.join(said.length === 2 ? " and " : ", ");
+  };
+  /** Whether frames are written as the page shows them, asked where that is
+   * not what they hold. */
+  const asThePageShows = async (boards: LayerInfo[]): Promise<Set<number>> => {
+    const covered = boards.map((b) => [b, lyingOver(b)] as const).filter(([, over]) => over.length > 0);
+    if (covered.length === 0) return new Set();
+    const over = [...new Map(covered.flatMap(([, o]) => o.map((l) => [l.id, l] as const))).values()];
+    const [be, them] = over.length === 1 ? ["lies", "it"] : ["lie", "them"];
+    const where = covered.length === 1 ? `“${covered[0][0].name}”` : `${covered.length} of the frames`;
+    const yes = await ask(
+      `${namesOf(over)} ${be} over ${where} on the page but ${over.length === 1 ? "is" : "are"} not inside ${covered.length === 1 ? "it" : "them"}. Write what the page shows there, with ${them}? (Cancel writes only what is inside.)`,
+    );
+    return new Set(yes ? covered.map(([b]) => b.id) : []);
+  };
+  /** A frame's picture: what it holds, or the page where it lies. */
+  const framePicture = (board: { id: number }, at: number, shown: Set<number>) => {
+    if (!shown.has(board.id)) return session!.export_artboard_png(board.id, at);
+    const b = session!.bounds_of(board.id);
+    return session!.export_png_at(at, b[0], b[1], b[2], b[3]);
+  };
   const frameFile = (name: string, at: number) =>
     `${exportName()} - ${name}${at !== 1 ? `@${at}x` : ""}.png`;
 
@@ -17723,17 +17967,16 @@ export function App() {
    * (`export_scale`, saved with the document and carried to whoever
    * opens it) and so is the name. The window offers a scale of its own,
    * and the two multiplied together is not a thing anybody means. */
-  const exportArtboard = () => {
+  const exportArtboard = async () => {
     if (!session || selected === null) return;
     const board = layerAt(selected);
     if (!board || !exportsAsFrame(board)) return;
     const at = frameScale(board.id as NodeId);
-    saveAs("PNG export", frameFile(board.name, at), "image/png", () =>
-      session.export_artboard_png(board.id, at),
-    );
+    const shown = await asThePageShows([board]);
+    saveAs("PNG export", frameFile(board.name, at), "image/png", () => framePicture(board, at, shown));
   };
 
-  const exportArtboards = () => {
+  const exportArtboards = async () => {
     if (!session) return;
     // Not a hidden one, as the frames' PDF leaves it out: written, it
     // came out a picture of nothing at all. Nor one in a hidden group,
@@ -17744,6 +17987,7 @@ export function App() {
       if (layers.some(exportsAsFrame)) alert("Every frame is hidden, or in a hidden group: show one to export it.");
       return;
     }
+    const shown = await asThePageShows(boards);
     // One frame that will not come out stops the set: a page of
     // half-written files is worse than a page that says why.
     saveMany(
@@ -17753,7 +17997,7 @@ export function App() {
         return {
           name: frameFile(board.name, at),
           type: "image/png",
-          make: () => session.export_artboard_png(board.id, at),
+          make: () => framePicture(board, at, shown),
         };
       }),
     );
@@ -17769,6 +18013,15 @@ export function App() {
       alert("Every frame is hidden, or in a hidden group: show one to export it.");
       return;
     }
+    const over = [...new Map(framesShown().flatMap((b) => lyingOver(b).map((l) => [l.id, l] as const))).values()];
+    if (
+      over.length > 0 &&
+      !confirmed(
+        `${namesOf(over)} ${over.length === 1 ? "lies" : "lie"} over the frames on the page but ${over.length === 1 ? "is" : "are"} not inside one, so the PDF will be without ${over.length === 1 ? "it" : "them"}. Write it all the same? (Dragged onto its frame in the layers list, a layer goes in.)`,
+        exportPdfFrames,
+      )
+    )
+      return;
     saveAs("PDF export", `${exportName()}-pages.pdf`, "application/pdf", () =>
       // The bleed and marks the export window was last left asking for:
       // a brochure goes to the same press as its pages.
@@ -17978,7 +18231,10 @@ export function App() {
    * (`still`, asked at the press and again once it is read). */
   const openPath = async (path: string, still = stillAsAsked()): Promise<boolean | null> => {
     let bytes: Uint8Array;
+    let stamp: string | null;
     try {
+      // (Asked before it is read: written in between, it is another.)
+      stamp = await stampOf(path);
       bytes = await readPath(path);
     } catch (err) {
       alert(`Could not open ${baseName(path)}: ${said(err)}`);
@@ -17996,6 +18252,7 @@ export function App() {
     const opened = await openRead(bytes, baseName(path), still);
     if (opened) {
       setDocPath(path);
+      fileStamp.current = { path, stamp };
       remember(path);
     }
     return opened;
@@ -18499,6 +18756,8 @@ export function App() {
   // lay under the button once the window went — the panel's Graduated,
   // which put a gradient mask on the photograph, or the next raw's Place.
   const developingWas = useRef(developing);
+  const developingRef = useRef(developing);
+  developingRef.current = developing;
   /** Where the last press anywhere was. */
   const lastPress = useRef<[number, number, boolean]>([-1e9, -1e9, false]);
   useEffect(() => {
@@ -19890,12 +20149,17 @@ export function App() {
       // this, the close box threw work away without a word.
       keep(
         await getCurrentWindow().onCloseRequested(async (e) => {
-          if (
-            unsavedRef.current &&
-            !(await ask("This document has changes that have not been saved. Closing the window leaves them behind."))
-          ) {
-            e.preventDefault();
-          }
+          // (And what no document holds yet: the develop window's settings,
+          // and raws being developed or exported. A browser asks about them
+          // through beforeunload; the window closed and took them.)
+          const why = unsavedRef.current
+            ? "This document has changes that have not been saved. Closing the window leaves them behind."
+            : developingRef.current
+              ? "A raw photograph is open in the develop window. Closing the window leaves its settings behind."
+              : workUnderWay()
+                ? "Photographs are still being developed. Closing the window stops that before it is done."
+                : null;
+          if (why !== null && !(await ask(why))) e.preventDefault();
         }),
       );
       keep(
@@ -20646,10 +20910,12 @@ export function App() {
         // Cut away the edge round the artwork: clear pixels where the
         // corner is clear, the corner's colour where it is painted.
         item("crop-to-picked", "crop", "Crop to selection", cropToSelection),
-        item("trim-page", "crop", "Trim empty edges", () => {
+        item("trim-page", "crop", "Trim empty edges", function trim() {
           if (!session) return;
           try {
-            if (session.trim_page()) {
+            let trimmed = true;
+            if (!cutPage(() => (trimmed = session.trim_page()), trim)) return;
+            if (trimmed) {
               refresh(session);
               fitView();
             } else {
@@ -25634,6 +25900,8 @@ export function App() {
                       (l) => l.kind === "vector" && l.id !== selectedLayer.id,
                     )
                     .map((l) => ({ id: l.id, name: l.name }))}
+                  lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
+                  onAddFont={() => fontInputRef.current?.click()}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
                     if (shape === null) {
@@ -25892,6 +26160,22 @@ export function App() {
                   </button>
                 </label>
               )}
+              {selectedMask !== null &&
+                selectedLayer.kind !== "adjustment" &&
+                selectedLayer.kind !== "filter" && (
+                  <label
+                    className="row"
+                    title="Off, a layer moved or resized leaves its mask where it is: a picture slid about behind its cut-out"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!prefs.masksStay}
+                      onChange={(e) => setPrefs({ masksStay: !e.target.checked })}
+                      aria-label="Mask moves with the layer"
+                    />
+                    Mask moves with the layer
+                  </label>
+                )}
               {/* How far the mask's edge is softened over. A region
                   picked out of a photograph almost never wants the edge
                   the marquee drew, and a layer masked into another wants
@@ -30056,6 +30340,9 @@ interface KindPropsProps {
    * one is picked (null takes the text off its path). */
   shapes: { id: number; name: string }[];
   onAlong: (shape: number | null) => void;
+  /** The letters of a text layer its fonts do not have. */
+  lacking?: string;
+  onAddFont?: () => void;
   /** Set a levels layer's input points from the picture it sees. It
    * needs the engine's own reading of the histogram, which lives a
    * level up. */
@@ -30113,6 +30400,8 @@ function KindProps({
   fonts,
   shapes,
   onAlong,
+  lacking,
+  onAddFont,
   onAutoLevels,
   onPickNeutral,
   pickingNeutral,
@@ -30135,6 +30424,9 @@ function KindProps({
   const [output, setOutput] = useState(0);
   // The layer whose Fill well has its picker open.
   const [wellFor, setWellFor] = useState<NodeId | null>(null);
+  /** The run of typing under way in the Text box: when its last letter came,
+   * and how many have. */
+  const typingRun = useRef({ at: 0, letters: 0 });
   const wellInHand = wellFor !== null && wellFor === layer;
   const setWellInHand = (on: boolean) => setWellFor(on ? (layer ?? null) : null);
   if (typeof kind !== "object") return null;
@@ -30844,7 +31136,8 @@ function KindProps({
     }
     if ("LensCorrection" in filter) {
       return slider("Distortion", filter.LensCorrection.amount, -1, 1, 0.01, (v) => ({
-        Filter: { LensCorrection: { amount: v } },
+        // (About the middle the page had when it was laid on.)
+        Filter: { LensCorrection: { ...filter.LensCorrection, amount: v } },
       }));
     }
     if ("OilPaint" in filter) {
@@ -30956,6 +31249,19 @@ function KindProps({
             rows={2}
             onChange={(e) => {
               const el = e.target;
+              // Typing is written down a run at a time — a breath between two,
+              // a new line, a word's end once there are a few — each a step
+              // to take back. All of it since the box was clicked into was
+              // one, and Ctrl+Z over a slip took a whole paragraph.
+              const run = typingRun.current;
+              const added = el.value.length > t.text.length;
+              const last = el.value[el.selectionStart - 1] ?? "";
+              if (e.timeStamp - run.at > 800 || Math.abs(el.value.length - t.text.length) > 1 || last === "\n" || (run.letters > 20 && added && /\s/.test(last))) {
+                onGestureEnd();
+                run.letters = 0;
+              }
+              run.at = e.timeStamp;
+              run.letters++;
               const was = textSelections.get(el);
               textSelections.set(el, [el.selectionStart, el.selectionEnd]);
               onEdit(
@@ -31263,6 +31569,17 @@ function KindProps({
             ))}
           </select>
         </div>
+        {lacking && (
+          <p className="modal-aside font-lacks" role="status">
+            {/* (Without the marks that sit on another letter.) */}
+            This font has no {(lacking.match(/[^\p{M}]/gu) ?? [...lacking]).slice(0, 8).join(" ")}
+            {[...lacking].length > 8 ? " and more" : ""}, so {[...lacking].length > 1 ? "they show" : "it shows"} as{" "}
+            {[...lacking].length > 1 ? "empty boxes" : "an empty box"} on the page and in what you export.{" "}
+            <button type="button" className="mask-button" onClick={onAddFont}>
+              Add a font…
+            </button>
+          </p>
+        )}
         {/* A guide to run along: picking a shape copies its outline into
             the block, so the block stands alone afterwards. */}
         <div className="row along-row">

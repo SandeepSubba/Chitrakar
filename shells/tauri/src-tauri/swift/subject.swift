@@ -32,6 +32,8 @@ public func chitrakar_subject_matte(
     _ outHeight: UnsafeMutablePointer<Int32>,
     _ outBytes: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>
 ) -> Int32 {
+    // Before macOS 14 there is no such model: 2, and the next way is tried.
+    guard #available(macOS 14.0, *) else { return 2 }
     let data = Data(bytes: png, count: pngLen)
     let handler = VNImageRequestHandler(data: data, options: [:])
     let request = VNGenerateForegroundInstanceMaskRequest()

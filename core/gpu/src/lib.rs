@@ -7469,12 +7469,16 @@ fn filter_of(
             0.0,
         ),
         // A warp about the page's middle, out to its corner.
-        F::LensCorrection { amount } => {
+        F::LensCorrection {
+            amount,
+            center,
+            reach,
+        } => {
             let k = chitrakar_render::lens_k(*amount);
             if k == 0.0 {
                 return Some(Filtering::Nothing);
             }
-            let (mid, far) = chitrakar_render::lens_middle((page[0], page[1]));
+            let (mid, far) = chitrakar_render::lens_middle((page[0], page[1]), *center, *reach);
             point([30.0, k, far, mid[0]], mid[1])
         }
         F::Ripple {
@@ -15791,8 +15795,16 @@ mod tests {
                 amplitude: 12.0,
                 wavelength: 7.5,
             },
-            F::LensCorrection { amount: 0.8 },
-            F::LensCorrection { amount: -1.0 },
+            F::LensCorrection {
+                amount: 0.8,
+                center: [0.5, 0.5],
+                reach: 1.0,
+            },
+            F::LensCorrection {
+                amount: -1.0,
+                center: [0.5, 0.5],
+                reach: 1.0,
+            },
         ];
         for filter in warps {
             for half in [false, true] {
@@ -15935,7 +15947,14 @@ mod tests {
             doc.apply(Command::AddNode {
                 parent: root,
                 index,
-                node: Box::new(Node::filter("lens", F::LensCorrection { amount })),
+                node: Box::new(Node::filter(
+                    "lens",
+                    F::LensCorrection {
+                        amount,
+                        center: [0.5, 0.5],
+                        reach: 1.0,
+                    },
+                )),
             })
             .unwrap();
             let (mean, worst) = difference(
@@ -19714,7 +19733,11 @@ mod tests {
             },
             F::FindEdges { amount: 1.0 },
             F::OilPaint { radius: 2.0 },
-            F::LensCorrection { amount: 0.3 },
+            F::LensCorrection {
+                amount: 0.3,
+                center: [0.5, 0.5],
+                reach: 1.0,
+            },
             F::Pixelate { size: 6.0 },
             F::Median { radius: 2.0 },
             F::SurfaceBlur {

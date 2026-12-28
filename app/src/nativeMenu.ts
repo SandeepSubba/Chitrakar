@@ -166,8 +166,25 @@ export async function setNativeMenu(
       ),
     );
 
+  // A Mac's text boxes answer Cmd+C, X, V and A only through the menu bar's
+  // own rows for them: without these none of the four did anything in a box,
+  // and no paste ever reached the page, a picture from another program
+  // included. In a row of their own, since the ones above act on layers.
+  const inText = /Mac/.test(navigator.platform)
+    ? [
+        await sep(),
+        await Submenu.new({
+          text: "In a text box",
+          items: await Promise.all(
+            (["Cut", "Copy", "Paste", "SelectAll"] as const).map((item) => PredefinedMenuItem.new({ item })),
+          ),
+        }),
+      ]
+    : [];
   const submenus = await Promise.all(
-    menus.map(async (m) => Submenu.new({ text: said(m.label), items: await rows(m.entries) })),
+    menus.map(async (m) =>
+      Submenu.new({ text: said(m.label), items: [...(await rows(m.entries)), ...(m.id === "edit" ? inText : [])] }),
+    ),
   );
 
   // A Window menu, so the window can be minimised and closed the way

@@ -59,7 +59,8 @@ async fn choose_to_open(
     use tauri_plugin_dialog::DialogExt;
     let mut panel = app.dialog().file().set_title(title);
     for f in &filters {
-        let exts: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+        let exts = files::either_case(&f.extensions);
+        let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
         panel = panel.add_filter(&f.name, &exts);
     }
     match panel.blocking_pick_file() {
@@ -227,6 +228,13 @@ fn join_path(folder: String, name: String) -> Result<String, String> {
     files::path_to_string(std::path::Path::new(&folder).join(name))
 }
 
+/// What tells a file from itself changed since: when it was last written, and
+/// how long it is. None for one that is not there, or has only an address.
+#[tauri::command]
+async fn stamp_of(path: String) -> Option<String> {
+    files::stamp_of(std::path::Path::new(&path))
+}
+
 /// Which of these paths something is already at, so an export of
 /// several files into a folder can ask before writing over them.
 #[tauri::command]
@@ -329,6 +337,7 @@ pub fn run() {
             write_path,
             join_path,
             already_there,
+            stamp_of,
             opened_files,
             system_lens_profiles,
             gpu::gpu_start,

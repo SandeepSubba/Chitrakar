@@ -2520,7 +2520,11 @@ pub fn everything() -> Fixture {
             },
             Filter::FindEdges { amount: 0.8 },
             Filter::OilPaint { radius: 2.0 },
-            Filter::LensCorrection { amount: 0.3 },
+            Filter::LensCorrection {
+                amount: 0.3,
+                center: [0.5, 0.5],
+                reach: 1.0,
+            },
             Filter::Pixelate { size: 3.0 },
             Filter::Vignette {
                 amount: 0.5,
@@ -3412,6 +3416,13 @@ impl Rng {
                                     if lens.chance(2) {
                                         Filter::LensCorrection {
                                             amount: lens.between(-1.0, 1.0),
+                                            // (As left by a crop, too.)
+                                            center: if lens.chance(2) {
+                                                [0.5, 0.5]
+                                            } else {
+                                                [lens.between(-0.3, 1.3), lens.between(-0.3, 1.3)]
+                                            },
+                                            reach: lens.between(0.6, 1.8),
                                         }
                                     } else {
                                         ripple

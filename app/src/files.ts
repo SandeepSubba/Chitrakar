@@ -112,6 +112,10 @@ export const chooseToSave = (
 export const readPath = async (path: string) =>
   new Uint8Array(await call<ArrayBuffer>("read_path", { path }));
 
+/** What a file by path was last written as, to be told from it changed
+ * since; null where that cannot be said. */
+export const stampOf = (path: string) => call<string | null>("stamp_of", { path }).catch(() => null);
+
 /** Write a file by path, whole or not at all. The bytes cross as bytes
  * and the path beside them in a header, which has to be ASCII. */
 export const writePath = (path: string, bytes: Uint8Array | Uint8Array[]) =>

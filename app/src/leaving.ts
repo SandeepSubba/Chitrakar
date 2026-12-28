@@ -13,6 +13,10 @@ if (typeof window !== "undefined") {
   });
 }
 
+/** Whether any such work is under way: the desktop app's window never fires
+ * the event above, and asks for itself as it is closed. */
+export const workUnderWay = () => held > 0;
+
 /** Ask before the page is left until the returned function is called. */
 export function holdTheLeave(): () => void {
   held += 1;

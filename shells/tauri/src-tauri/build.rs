@@ -25,8 +25,23 @@ fn build_subject_matte() {
     println!("cargo:rerun-if-changed={src}");
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let lib = format!("{out}/libchitrakarsubject.a");
+    // For the Mac the app is for, not the one it is built on: an Intel app
+    // built on Apple Silicon was handed the wrong library. And for the oldest
+    // system it runs on (`minimumSystemVersion` in tauri.conf.json), so that
+    // what a newer one brought is asked for when it runs, not when it loads.
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        _ => "x86_64",
+    };
+    let target = format!("{arch}-apple-macosx12.0");
     let status = Command::new("swiftc")
         .args([
+            "-target",
+            &target,
+            // Nothing here needs what Swift carries for older systems, which
+            // the linker would have to be told where to find.
+            "-runtime-compatibility-version",
+            "none",
             "-emit-library",
             "-static",
             "-O",

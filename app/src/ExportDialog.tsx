@@ -525,6 +525,16 @@ export function ExportDialog({
       return 0;
     }
   }, [session]);
+  /** What no format will have as it should be: pictures kept unread, and
+   * letters no font here has. */
+  const lacks = useMemo(
+    () => JSON.parse(session.export_lacks()) as { unread: string[]; boxes: string[] },
+    [session],
+  );
+  const listed = (names: string[]) =>
+    names.length > 3
+      ? `${names.slice(0, 2).map((n) => `“${n}”`).join(", ")} and ${names.length - 2} other layers`
+      : names.map((n) => `“${n}”`).join(", ");
   /** The photograph's camera and lens, for the window to say what a JPEG
    * will carry; empty where the page holds no photograph that said. */
   const cameraSummary = useMemo(
@@ -538,7 +548,7 @@ export function ExportDialog({
         // Asked for no bleed and no marks, this is the PDF it always was.
         return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks);
       case "svg":
-        return new TextEncoder().encode(session.export_svg());
+        return session.export_svg();
       // CMYK through the press profile when there is one; RGB, with its
       // transparency, when there is not — offered beside PNG and JPEG,
       // it was a button that could only say no.
@@ -961,6 +971,14 @@ export function ExportDialog({
             ? " This CMYK document has no press profile, so its PDF is in screen colour (RGB): load the printer's profile (Page › Load press profile…) to write inks."
             : ""}
         </p>
+        {(lacks.unread.length > 0 || lacks.boxes.length > 0) && (
+          <p className="modal-aside export-notes" role="alert" aria-label="What is missing">
+            {lacks.unread.length > 0 &&
+              `Not in this file: ${listed(lacks.unread)}, too large to be opened with the rest of the document. `}
+            {lacks.boxes.length > 0 &&
+              `${listed(lacks.boxes)} ${lacks.boxes.length > 1 ? "have" : "has"} letters the font does not, written as empty boxes: File › Add font… adds one that has them.`}
+          </p>
+        )}
         {format === "psd" && psdNotes.length > 0 && (
           <p className="modal-aside export-notes" role="status" aria-label="What changes">
             Not as they are here: {psdNotes.join("; ")}.

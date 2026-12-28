@@ -2565,9 +2565,13 @@ pub fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32
         }
         // The most a point moves is at the corner: a third of the
         // amount of the half diagonal.
-        NodeKind::Filter(Filter::LensCorrection { amount }) => {
+        NodeKind::Filter(Filter::LensCorrection {
+            amount,
+            center,
+            reach,
+        }) => {
             let (page, scale) = measured_on(doc, *id);
-            let (_, far) = lens_middle(page);
+            let (_, far) = lens_middle(page, *center, *reach);
             ((lens_k(*amount).abs() * far * scale).ceil() as u32).saturating_add(2)
         }
         // A square's far corner, the radius away each way.
@@ -15173,10 +15177,14 @@ fn apply_filter(
                 )
             });
         }
-        Filter::LensCorrection { amount } => {
+        Filter::LensCorrection {
+            amount,
+            center,
+            reach,
+        } => {
             let k = lens_k(*amount);
             if k != 0.0 {
-                let (mid, far) = lens_middle(area);
+                let (mid, far) = lens_middle(area, *center, *reach);
                 warp(doc, mask, dst, clip, opacity, area_view, |p| {
                     lens_source(p, mid, far, k)
                 });
@@ -15649,20 +15657,39 @@ pub fn lens_k(amount: f32) -> f32 {
     }
 }
 
-/// The page's middle and how far its corner is from it, which a lens
-/// correction measures every point against.
-pub fn lens_middle(page: (f32, f32)) -> ([f32; 2], f32) {
-    let mid = [page.0 / 2.0, page.1 / 2.0];
-    (mid, (mid[0] * mid[0] + mid[1] * mid[1]).sqrt().max(1e-3))
+/// The middle and how far the corner is from it, which a lens correction
+/// measures every point against: the page's own, or, once it has been cut or
+/// grown, those of the page as it was (`Filter::LensCorrection`).
+pub fn lens_middle(page: (f32, f32), center: [f32; 2], reach: f32) -> ([f32; 2], f32) {
+    let half = [page.0 / 2.0, page.1 / 2.0];
+    let far = (half[0] * half[0] + half[1] * half[1]).sqrt();
+    let share = |c: f32| {
+        if c.is_finite() {
+            c.clamp(-1e3, 1e3)
+        } else {
+            0.5
+        }
+    };
+    let reach = if reach.is_finite() && reach > 0.0 {
+        reach.clamp(1e-3, 1e3)
+    } else {
+        1.0
+    };
+    (
+        [page.0 * share(center[0]), page.1 * share(center[1])],
+        (far * reach).max(1e-3),
+    )
 }
 
 /// Where a lens correction reads the point `here` from: along its line
 /// from `mid`, `1 − k ρ²` of the way, `ρ` its share of the way out to
-/// the corner `far` away. The GPU's own.
+/// the corner `far` away. Past the corner — of a page grown since — all is
+/// moved as far as the corner is: read on, the picture folded back over the
+/// room beside it. The GPU's own.
 pub fn lens_source(here: [f32; 2], mid: [f32; 2], far: f32, k: f32) -> [f32; 2] {
     let (dx, dy) = (here[0] - mid[0], here[1] - mid[1]);
     let rho2 = (dx * dx + dy * dy) / (far * far);
-    let s = 1.0 - k * rho2;
+    let s = 1.0 - k * if rho2 > 1.0 { 1.0 / rho2.sqrt() } else { rho2 };
     [mid[0] + dx * s, mid[1] + dy * s]
 }
 
@@ -38323,7 +38350,11 @@ mod tests {
                 index: 3,
                 node: Box::new(chitrakar_doc::Node::filter(
                     "lens",
-                    Filter::LensCorrection { amount },
+                    Filter::LensCorrection {
+                        amount,
+                        center: [0.5, 0.5],
+                        reach: 1.0,
+                    },
                 )),
             })
             .unwrap();
