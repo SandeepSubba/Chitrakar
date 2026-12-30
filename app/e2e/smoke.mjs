@@ -1198,8 +1198,8 @@ assert(
 // editor groups them. Difference of a colour with what it sits on is the
 // one with an answer that can be checked without knowing either.
 assert(
-  (await page.locator('select[aria-label="Blend mode"] option:not([value=""])').count()) === 16,
-  "every blend mode the spec names is offered",
+  (await page.locator('select[aria-label="Blend mode"] option:not([value=""])').count()) === 23,
+  "every blend mode the spec names is offered, and seven of Photoshop's",
 );
 await page.selectOption('select[aria-label="Blend mode"]', "Screen");
 await page.waitForTimeout(150);
@@ -31852,6 +31852,166 @@ assert(
   const asked = alarms.filter((a) => !/have not been saved/.test(a));
   assert(asked.length === 0, `nothing went wrong (${asked})`);
   await ctx.close();
+}
+
+// 9gg. The hundred-and-sixty-ninth audit. A brush lays as much of itself as
+// its Opacity says; Levels work on the values the graph over them shows; and
+// a Photoshop file's adjustment layers and effects come in as the editor's
+// own, still to be changed, with nothing said where nothing was lost.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 600) * b.width, b.y + (y / 400) * b.height];
+  const drag = async (...points) => {
+    await page.mouse.move(...at(...points[0]));
+    await page.mouse.down();
+    for (const p of points.slice(1)) await page.mouse.move(...at(...p), { steps: 10 });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+  };
+  await pickTool("Paint");
+  await page.fill('input[aria-label="Paint width"]', "40");
+  await setSlider("Brush softness", 0);
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("3");
+  await page.waitForTimeout(100);
+  const opacity = page.locator('input[aria-label="Brush opacity"]');
+  assert((await opacity.inputValue()) === "30", `3 with the brush in hand is 30% (${await opacity.inputValue()})`);
+  // Over itself and back, in one stroke.
+  await drag([100, 100], [500, 100], [100, 100]);
+  const faint = await canvasPixel(300, 100);
+  assert(Math.abs(faint[3] - 77) < 4, `and the stroke is that much of it, once (${faint})`);
+  await drag([100, 100], [500, 100]);
+  const twice = await canvasPixel(300, 100);
+  assert(Math.abs(twice[3] - 130) < 4, `a second stroke builds on it (${twice})`);
+  await pickTool("Eraser");
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("5");
+  await drag([300, 60], [300, 140]);
+  const rubbed = await canvasPixel(300, 100);
+  assert(Math.abs(rubbed[3] - 65) < 4, `and the eraser takes half of it off (${rubbed})`);
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("0");
+  await page.waitForTimeout(100);
+  assert((await opacity.inputValue()) === "100", "0 is all of it again");
+  await setSlider("Brush softness", 50);
+  await page.waitForTimeout(500);
+
+  // Levels as every other editor's: a middle grey with the black point
+  // brought up a fifth.
+  await newDocument(600, 400, "rgb");
+  await setColor("Fill colour", "#808080");
+  await pickTool("Rect");
+  await drag([0, 0], [600, 400]);
+  await menuClick("Adjust", "Levels");
+  await page.waitForTimeout(300);
+  await setSlider("Input black", 0.2);
+  await page.waitForTimeout(300);
+  const grey = await canvasPixel(300, 200);
+  assert(Math.abs(grey[0] - 96) < 4, `128 with black at 51 is 96, as elsewhere (${grey})`);
+
+  // Photoshop's blends the spec has none of: 64 added to 128, and linear
+  // light, which moves it by twice as far as 64 is from the middle.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Rect");
+  await drag([0, 0], [600, 400]);
+  await page.keyboard.press("Escape");
+  await setColor("Fill colour", "#404040");
+  await pickTool("Rect");
+  await drag([100, 100], [500, 300]);
+  const blend = page.locator('select[aria-label="Blend mode"]');
+  await blend.selectOption("LinearDodge");
+  await page.waitForTimeout(300);
+  const added = await canvasPixel(300, 200);
+  await blend.selectOption("LinearLight");
+  await page.waitForTimeout(300);
+  const lit = await canvasPixel(300, 200);
+  assert(Math.abs(added[0] - 192) < 3 && lit[0] < 4, `Add adds and Linear light takes away under the middle (${added}; ${lit})`);
+  await menuClick("File", "Export…");
+  await page.waitForTimeout(400);
+  await page.locator('[role="dialog"] button', { hasText: /^SVG$/ }).first().click();
+  await page.waitForTimeout(400);
+  assert(
+    (await page.locator('[aria-label="What blends otherwise"]').count()) === 1,
+    "and the export window says an SVG has no name for it",
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  // A Photoshop file: a yellow square with a shadow, all of it inverted.
+  const u16 = (v) => { const o = Buffer.alloc(2); o.writeUInt16BE(v); return o; };
+  const u32 = (v) => { const o = Buffer.alloc(4); o.writeUInt32BE(v); return o; };
+  const f64 = (v) => { const o = Buffer.alloc(8); o.writeDoubleBE(v); return o; };
+  const key = (k) => Buffer.concat([u32(k.length === 4 ? 0 : k.length), Buffer.from(k)]);
+  const object = (items) =>
+    Buffer.concat([u32(0), key("null"), u32(items.length), ...items.flatMap(([k, v]) => [key(k), v])]);
+  const held = (items) => Buffer.concat([Buffer.from("Objc"), object(items)]);
+  const px = (v) => Buffer.concat([Buffer.from("UntF#Pxl"), f64(v)]);
+  const number = (v) => Buffer.concat([Buffer.from("doub"), f64(v)]);
+  const shadow = Buffer.concat([
+    u32(0), u32(16),
+    object([
+      ["DrSh", held([
+        ["enab", Buffer.concat([Buffer.from("bool"), Buffer.from([1])])],
+        ["Clr ", held([["Rd  ", number(0)], ["Grn ", number(0)], ["Bl  ", number(0)]])],
+        ["Opct", px(100)], ["lagl", px(180)], ["Dstn", px(20)], ["Ckmt", px(0)], ["blur", px(0)],
+      ])],
+    ]),
+  ]);
+  const psd = (w, h, layers) => {
+    const records = [];
+    const data = [];
+    for (const l of layers) {
+      const [x0, y0, x1, y1] = l.rect;
+      const n = (x1 - x0) * (y1 - y0);
+      let name = Buffer.concat([Buffer.from([l.name.length]), Buffer.from(l.name)]);
+      while (name.length % 4) name = Buffer.concat([name, Buffer.from([0])]);
+      const blocks = (l.blocks ?? []).map(([k, v]) => {
+        const whole = v.length % 2 ? Buffer.concat([v, Buffer.from([0])]) : v;
+        return Buffer.concat([Buffer.from("8BIM"), Buffer.from(k), u32(whole.length), whole]);
+      });
+      const extra = Buffer.concat([u32(0), u32(0), name, ...blocks]);
+      const channels = [[0xffff, l.rgba[3]], [0, l.rgba[0]], [1, l.rgba[1]], [2, l.rgba[2]]];
+      records.push(
+        u32(y0), u32(x0), u32(y1), u32(x1), u16(4),
+        ...channels.flatMap(([id]) => [u16(id), u32(2 + n)]),
+        Buffer.from("8BIMnorm"), Buffer.from([255, 0, 0, 0]), u32(extra.length), extra,
+      );
+      for (const [, v] of channels) data.push(u16(0), Buffer.alloc(n, v));
+    }
+    let info = Buffer.concat([u16(layers.length), ...records, ...data]);
+    if (info.length % 2) info = Buffer.concat([info, Buffer.from([0])]);
+    const section = Buffer.concat([u32(info.length), info, u32(0)]);
+    return Buffer.concat([
+      Buffer.from("8BPS"), u16(1), Buffer.alloc(6), u16(3), u32(h), u32(w), u16(8), u16(3),
+      u32(0), u32(0), u32(section.length), section, u16(0), Buffer.alloc(w * h * 3, 90),
+    ]);
+  };
+  await menuClick("File", "Open…");
+  await page.waitForTimeout(100);
+  await page.locator('input[accept^=".chitra,"]').setInputFiles({
+    name: "graded.psd",
+    mimeType: "image/vnd.adobe.photoshop",
+    buffer: psd(200, 100, [
+      { name: "Ground", rect: [0, 0, 200, 100], rgba: [255, 255, 255, 255] },
+      { name: "Mark", rect: [40, 20, 100, 80], rgba: [255, 220, 0, 255], blocks: [["lfx2", shadow]] },
+      { name: "Negative", rect: [0, 0, 0, 0], rgba: [0, 0, 0, 0], blocks: [["nvrt", Buffer.alloc(0)]] },
+    ]),
+  });
+  await page.waitForTimeout(700);
+  const names = await page.locator(".panel ul li .layer-name").allTextContents();
+  assert(names.join() === "Negative,Mark,Ground", `an adjustment layer is a layer here too (${names})`);
+  assert((await page.locator('[role="status"][aria-label="Import notes"]').count()) === 0, "and nothing is said to be lost");
+  const mark = await canvasPixel(70, 50);
+  const cast = await canvasPixel(110, 50);
+  const ground = await canvasPixel(150, 50);
+  assert(
+    mark[0] < 10 && Math.abs(mark[1] - 35) < 5 && mark[2] > 245 && cast[0] > 245 && ground[0] < 10,
+    `the square, its shadow beside it and the page, all turned round (${mark}; ${cast}; ${ground})`,
+  );
+  await page.locator(".panel ul li", { hasText: "Mark" }).locator(".layer-name").click();
+  await page.waitForTimeout(300);
+  assert((await page.locator('button[aria-label="Remove Drop shadow"]').count()) > 0, "and the shadow is the layer's, to be changed");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

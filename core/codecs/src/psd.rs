@@ -9,11 +9,12 @@
 //! (the Unicode one where there is one), its opacity (times its fill),
 //! whether it shows, its blend mode, whether it is clipped to the layer
 //! under it, and its layer mask — as a mask, still editable, not burnt
-//! into the pixels. Groups come across as groups. Text, smart objects and
-//! shapes come across as the pixels Photoshop drew of them, which is what
-//! the file keeps for a reader that is not Photoshop. What cannot come
-//! across — an adjustment layer, a layer's effects, a blend mode this
-//! editor has no equal of — is said (`lost`), and Photoshop's own picture
+//! into the pixels. Groups come across as groups, and adjustment layers
+//! and layers' effects as the editor's own (`psd_looks`). Text, smart
+//! objects and shapes come across as the pixels Photoshop drew of them,
+//! which is what the file keeps for a reader that is not Photoshop. What
+//! cannot come across — an effect or a blend mode this editor has no
+//! equal of, an adjustment that is only close — is said (`lost`), and Photoshop's own picture
 //! of the whole file comes in beside the layers, hidden, so that nothing
 //! is silently different.
 //!
@@ -22,8 +23,9 @@
 //! uncompressed, run-length, and ZIP with and without prediction; an
 //! embedded colour profile honoured as a photograph's is.
 
+use crate::psd_looks;
 use crate::CodecError;
-use chitrakar_doc::BlendMode;
+use chitrakar_doc::{Adjustment, BlendMode, Effect};
 
 /// Whether the bytes are a Photoshop file.
 pub fn is_psd(b: &[u8]) -> bool {
@@ -59,6 +61,7 @@ pub enum PsdItem {
         /// Photoshop's Pass Through: what is in it blends with what is
         /// under it. Settled once the whole tree is read (`settle_passes`).
         passes: bool,
+        effects: Vec<Effect>,
         /// Bottom first.
         children: Vec<PsdItem>,
     },
@@ -78,6 +81,9 @@ pub struct PsdPixels {
     pub blend: BlendMode,
     pub clipped: bool,
     pub mask: Option<PsdMask>,
+    pub effects: Vec<Effect>,
+    /// An adjustment layer, which has no pixels and is this instead.
+    pub adjustment: Option<Adjustment>,
 }
 
 impl PsdFile {
@@ -255,6 +261,7 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
     let mut icc: Option<Vec<u8>> = None;
     let mut see_through: Option<usize> = None;
     let mut merged = true;
+    let mut light: Option<f32> = None;
     while res.left() >= 12 {
         // Photoshop's own, or ImageReady's and others' written beside them:
         // stopped at the first of those, a file lost its colour profile.
@@ -274,6 +281,12 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
         }
         if id == 1039 {
             icc = Some(data.to_vec());
+        }
+        // The angle the whole file is lit from, which its layers' shadows
+        // and bevels say they take.
+        if id == 1037 && data.len() >= 4 {
+            let angle = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            light = Some(angle.clamp(-360, 360) as f32);
         }
         // An indexed file's see-through entry: its pixels came in the
         // palette's colour, an opaque green where nothing was.
@@ -305,7 +318,7 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
         let mut info = lm.sub(n)?;
         if info.left() > 0 {
             merged_alpha |= says_alpha(&info);
-            items = read_layers(&mut info, &h, &colour, &mut lost)?;
+            items = read_layers(&mut info, &h, &colour, light, &mut lost)?;
         }
         // 16- and 32-bit files keep their layers in a block at the end of
         // the section — and may keep a placeholder list where an 8-bit
@@ -331,7 +344,7 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
             if matches!(&key, b"Lr16" | b"Lr32" | b"Layr") {
                 merged_alpha |= says_alpha(&block);
                 let mut said = Vec::new();
-                items = read_layers(&mut block, &h, &colour, &mut said)?;
+                items = read_layers(&mut block, &h, &colour, light, &mut said)?;
                 lost = said;
             }
         }
@@ -353,6 +366,8 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdFile, CodecError> {
                 blend: BlendMode::Normal,
                 clipped: false,
                 mask: None,
+                effects: Vec::new(),
+                adjustment: None,
             }));
         } else {
             return Err(bad("holds no picture that could be read"));
@@ -404,8 +419,12 @@ struct Record {
     blend_if: bool,
     /// Whether it is kept out of some of the page's channels.
     held_channels: bool,
-    adjustment: bool,
+    /// An adjustment layer: what Photoshop calls it, and what it is here,
+    /// where it is anything.
+    adjustment: Option<(&'static str, Option<psd_looks::Read>)>,
+    /// Whether it wears effects, and those there are here for.
     effects: bool,
+    worn: Option<psd_looks::Effects>,
     /// Its words are text, which come in as the pixels they were drawn in.
     text: bool,
     /// Whether it is a fill, or a shape, which is one cut to a path: its
@@ -716,7 +735,9 @@ fn mask_box_of(
     if !(has_pixels || (empty && default == 0)) {
         return None;
     }
-    let group = !matches!(rec.section, Section::Pixels);
+    // An adjustment layer has no box of its own either, and works on all
+    // of the page its mask lets it.
+    let group = !matches!(rec.section, Section::Pixels) || rec.adjustment.is_some();
     let (mut x0, mut y0, mut x1, mut y1) = if empty {
         // The layer's own box, and a pixel where it has none (a group's
         // record), so a "hide all" has something to be.
@@ -794,12 +815,13 @@ fn read_layers(
     r: &mut R,
     h: &Header,
     colour: &Colour,
+    light: Option<f32>,
     lost: &mut Vec<String>,
 ) -> Result<Vec<PsdItem>, CodecError> {
     let count = r.i16()?.unsigned_abs() as usize;
     let mut records = Vec::with_capacity(count);
     for _ in 0..count {
-        records.push(read_record(r, h.big)?);
+        records.push(read_record(r, h.big, light)?);
     }
     // What the layers will come to, asked before any is decoded: a
     // three-megabyte file of a hundred compressed 3000-pixel layers
@@ -844,11 +866,12 @@ fn read_layers(
                 }
             });
             let vector = (pixel.is_none() && rec.vector.is_some()).then_some({
-                let (x0, y0, x1, y1) = if matches!(rec.section, Section::Pixels) {
-                    (rec.left, rec.top, rec.right, rec.bottom)
-                } else {
-                    page
-                };
+                let (x0, y0, x1, y1) =
+                    if matches!(rec.section, Section::Pixels) && rec.adjustment.is_none() {
+                        (rec.left, rec.top, rec.right, rec.bottom)
+                    } else {
+                        page
+                    };
                 (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
             });
             let built = pixel.or(vector).map_or(0, area);
@@ -1136,11 +1159,12 @@ fn read_layers(
             matches!(rec.section, Section::Closes) || drawn_already,
         ) {
             let (x0, y0, mw, mh, mut out) = cover.take().unwrap_or_else(|| {
-                let (x0, y0, x1, y1) = if matches!(rec.section, Section::Pixels) {
-                    (rec.left, rec.top, rec.right, rec.bottom)
-                } else {
-                    (0, 0, h.width as i32, h.height as i32)
-                };
+                let (x0, y0, x1, y1) =
+                    if matches!(rec.section, Section::Pixels) && rec.adjustment.is_none() {
+                        (rec.left, rec.top, rec.right, rec.bottom)
+                    } else {
+                        (0, 0, h.width as i32, h.height as i32)
+                    };
                 let (x0, y0, x1, y1) = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
                 let (mw, mh) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
                 (x0, y0, mw, mh, vec![1.0; mw * mh])
@@ -1186,18 +1210,24 @@ fn read_layers(
         // page — our own export writes an empty layer for one drawing
         // nothing on the page. One clear pixel stands in for it. (A shape
         // kept as a drawing is said as one, below.)
-        if w == 0 || hh == 0 {
+        // An adjustment layer is one with none, and what is clipped to one
+        // there is nothing here for goes on to the layer under it.
+        if rec.adjustment.is_some() || w == 0 || hh == 0 {
             group_masks.push(None);
-            // Not an adjustment's record, which has no pixels either:
-            // that is said as lost, and what is clipped to it goes on to
-            // the layer under it, as before.
-            pixels.push((!rec.drawn && !rec.adjustment).then(|| PsdPixels {
+            let adjustment = rec.adjustment.as_ref().map(|(_, read)| read.as_ref());
+            let comes = match &adjustment {
+                Some(read) => read.is_some(),
+                None => !rec.drawn,
+            };
+            pixels.push(comes.then(|| PsdPixels {
                 name: rec.name.clone(),
                 left: rec.left,
                 top: rec.top,
                 width: 1,
                 height: 1,
                 rgba: vec![0; 4],
+                effects: Vec::new(),
+                adjustment: adjustment.flatten().map(|read| read.adjustment.clone()),
                 opacity: rec.opacity,
                 visible: rec.visible,
                 blend: rec.blend.unwrap_or_default(),
@@ -1244,6 +1274,12 @@ fn read_layers(
             blend: rec.blend.unwrap_or_default(),
             clipped: rec.clipped,
             mask,
+            effects: rec
+                .worn
+                .as_ref()
+                .map(|w| w.effects.clone())
+                .unwrap_or_default(),
+            adjustment: None,
         }));
     }
 
@@ -1251,6 +1287,9 @@ fn read_layers(
     // (Photoshop's "bounding section divider"), then what is in it, then
     // the record that names it.
     let mut stack: Vec<Vec<PsdItem>> = vec![Vec::new()];
+    // The adjustment layers that are only close to what they were, which
+    // are said together: a graded photograph has a dozen.
+    let mut nearly: Vec<String> = Vec::new();
     // Whether the record above each is clipped to it: a base, which is a
     // layer of pixels not clipped itself. A layer clipped in a chain is
     // not one (what is above it is clipped to the base under it), nor a
@@ -1283,11 +1322,42 @@ fn read_layers(
                 rec.name
             ));
         }
-        if rec.adjustment {
-            lost.push(format!("the adjustment layer \"{}\"", rec.name));
+        match &rec.adjustment {
+            None => {}
+            Some((what, None)) => {
+                lost.push(format!("the adjustment layer \"{}\" ({what})", rec.name));
+            }
+            Some((what, Some(read))) => {
+                if let Some(without) = read.without {
+                    lost.push(format!(
+                        "{without} of the adjustment layer \"{}\" ({what})",
+                        rec.name
+                    ));
+                }
+                if read.close {
+                    nearly.push(rec.name.clone());
+                }
+            }
         }
-        if rec.effects {
-            lost.push(format!("the effects on \"{}\"", rec.name));
+        match &rec.worn {
+            // (Closing a group says nothing of its own.)
+            _ if !rec.effects || matches!(rec.section, Section::Closes) => {}
+            None => lost.push(format!("the effects on \"{}\"", rec.name)),
+            Some(worn) => {
+                if !worn.lost.is_empty() {
+                    lost.push(format!(
+                        "some of the effects on \"{}\" ({})",
+                        rec.name,
+                        worn.lost.join(", ")
+                    ));
+                }
+                if rec.fill < 1.0 && !worn.effects.is_empty() && !base {
+                    lost.push(format!(
+                        "the Fill of \"{}\", taken as its opacity: its effects are faded with it",
+                        rec.name
+                    ));
+                }
+            }
         }
         if rec.text {
             lost.push(format!(
@@ -1341,6 +1411,7 @@ fn read_layers(
                     mask: group_mask,
                     clipped: rec.clipped,
                     passes: matches!(&rec.blend_key, b"pass"),
+                    effects: rec.worn.map(|w| w.effects).unwrap_or_default(),
                     children,
                 };
                 if let Some(top) = stack.last_mut() {
@@ -1353,6 +1424,21 @@ fn read_layers(
                 }
             }
         }
+    }
+    if !nearly.is_empty() {
+        const SAID: usize = 5;
+        let more = nearly.len().saturating_sub(SAID);
+        nearly.truncate(SAID);
+        let names: Vec<String> = nearly.iter().map(|n| format!("\"{n}\"")).collect();
+        lost.push(format!(
+            "what these adjustment layers do, which is the editor's own now and only close: {}{}",
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        ));
     }
     // A group opened and never named folds into what holds it.
     while stack.len() > 1 {
@@ -1424,6 +1510,7 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
             clipped,
             passes,
             children,
+            effects,
             ..
         } = &mut items[i]
         else {
@@ -1432,7 +1519,7 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
         };
         settle_passes(children, lost);
         let blended = children.iter().any(|c| match c {
-            PsdItem::Pixels(p) => p.blend != BlendMode::Normal,
+            PsdItem::Pixels(p) => p.blend != BlendMode::Normal || p.adjustment.is_some(),
             PsdItem::Group { blend, .. } => *blend != BlendMode::Normal,
         });
         if !(*passes && blended) {
@@ -1449,6 +1536,7 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
         if *visible
             && *opacity >= 1.0
             && mask.is_none()
+            && effects.is_empty()
             && !*clipped
             && !above_clips
             && !bottom_clipped
@@ -1469,7 +1557,7 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
     }
 }
 
-fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
+fn read_record(r: &mut R, big: bool, light: Option<f32>) -> Result<Record, CodecError> {
     let top = r.i32()?;
     let left = r.i32()?;
     // One inside out is a layer with nothing in it, which is how Photoshop
@@ -1629,8 +1717,9 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     extra.take(pad.min(extra.left())).ok();
     let mut section = Section::Pixels;
     let mut fill = 1.0f32;
-    let mut adjustment = false;
+    let mut adjustment: Option<(&'static str, Option<psd_looks::Read>)> = None;
     let mut effects = false;
+    let mut worn: Option<psd_looks::Effects> = None;
     let mut text = false;
     let mut drawn = false;
     let mut fills = false;
@@ -1685,7 +1774,15 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
             }
             b"iOpa" => fill = d.u8().unwrap_or(255) as f32 / 255.0,
             b"clbl" => clips_as_group = d.u8().unwrap_or(1) != 0,
-            b"lfx2" | b"lrFX" | b"lmfx" | b"lfxs" => effects = true,
+            // (`lmfx` says those of a layer that wears several of a kind,
+            // and `lfx2` beside it the first of each.)
+            b"lfx2" | b"lmfx" | b"lfxs" => {
+                effects = true;
+                if worn.is_none() || &key == b"lmfx" {
+                    worn = psd_looks::effects(d.b, light).or(worn);
+                }
+            }
+            b"lrFX" => effects = true,
             b"TySh" | b"tySh" => text = true,
             // Which channels it is not drawn into, where there are any.
             b"brst" => held_channels = n > 0,
@@ -1701,10 +1798,16 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
             }
             b"vogk" => drawn = true,
             b"artb" | b"artd" | b"abdd" => artboard = true,
-            b"levl" | b"curv" | b"brit" | b"blnc" | b"hue2" | b"hue " | b"selc" | b"mixr"
-            | b"grdm" | b"phfl" | b"expA" | b"vibA" | b"thrs" | b"post" | b"nvrt" | b"blwh"
-            | b"clrL" => adjustment = true,
-            _ => {}
+            // (`CgEd` says again, and in full, what `brit` says as it was
+            // said before CS3; alone, it is nothing Photoshop writes.)
+            b"brit" if adjustment.is_some() => {}
+            _ => {
+                if let Some(what) = psd_looks::named(&key) {
+                    let read = psd_looks::adjustment(&key, d.b);
+                    let had = adjustment.take().and_then(|(_, read)| read);
+                    adjustment = Some((what, read.or(had)));
+                }
+            }
         }
     }
     let key = group_blend.unwrap_or(blend_key);
@@ -1735,6 +1838,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
         held_channels,
         adjustment,
         effects,
+        worn,
         text,
         drawn,
         fills,
@@ -1755,7 +1859,7 @@ fn area(top: i32, left: i32, bottom: i32, right: i32) -> u64 {
 }
 
 /// Photoshop's blend mode, where the editor has its equal.
-fn blend_of(key: &[u8; 4]) -> Option<BlendMode> {
+pub(crate) fn blend_of(key: &[u8; 4]) -> Option<BlendMode> {
     Some(match key {
         b"norm" | b"pass" => BlendMode::Normal,
         b"mul " => BlendMode::Multiply,
@@ -1773,6 +1877,13 @@ fn blend_of(key: &[u8; 4]) -> Option<BlendMode> {
         b"sat " => BlendMode::Saturation,
         b"colr" => BlendMode::Color,
         b"lum " => BlendMode::Luminosity,
+        b"lbrn" => BlendMode::LinearBurn,
+        b"lddg" => BlendMode::LinearDodge,
+        b"vLit" => BlendMode::VividLight,
+        b"lLit" => BlendMode::LinearLight,
+        b"pLit" => BlendMode::PinLight,
+        b"fsub" => BlendMode::Subtract,
+        b"fdiv" => BlendMode::Divide,
         _ => return None,
     })
 }
@@ -2126,7 +2237,7 @@ impl Colour {
 
 /// Lab as Photoshop stores it (L 0..=1 for 0..=100, a and b 0..=1 for
 /// -128..=127) to sRGB, under D50 adapted to D65.
-fn lab_to_srgb8(l: f32, a: f32, b: f32) -> [u8; 3] {
+pub(crate) fn lab_to_srgb8(l: f32, a: f32, b: f32) -> [u8; 3] {
     let (l, a, b) = (l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0);
     let fy = (l + 16.0) / 116.0;
     let (fx, fz) = (fy + a / 500.0, fy - b / 200.0);
@@ -2191,9 +2302,11 @@ impl PsdFile {
                     mask,
                     clipped,
                     children,
+                    effects,
                     ..
                 } => {
                     let mut node = Node::group(&name);
+                    node.effects = effects;
                     node.visible = visible;
                     node.opacity = opacity;
                     node.blend = blend;
@@ -2211,18 +2324,24 @@ impl PsdFile {
                     }
                 }
                 PsdItem::Pixels(p) => {
-                    let resource_id = doc.add_resource(p.width, p.height, p.rgba);
-                    let mut node = Node::raster(
-                        &p.name,
-                        RasterRef {
-                            resource_id,
-                            width: p.width,
-                            height: p.height,
-                            corners: None,
-                            develop: None,
-                        },
-                    );
-                    node.transform = Transform::translation(p.left as f32, p.top as f32);
+                    let mut node = if let Some(adjustment) = p.adjustment {
+                        Node::adjustment(&p.name, adjustment)
+                    } else {
+                        let resource_id = doc.add_resource(p.width, p.height, p.rgba);
+                        let mut node = Node::raster(
+                            &p.name,
+                            RasterRef {
+                                resource_id,
+                                width: p.width,
+                                height: p.height,
+                                corners: None,
+                                develop: None,
+                            },
+                        );
+                        node.transform = Transform::translation(p.left as f32, p.top as f32);
+                        node
+                    };
+                    node.effects = p.effects;
                     node.opacity = p.opacity;
                     node.visible = p.visible;
                     node.blend = p.blend;
@@ -2792,7 +2911,7 @@ mod tests {
         extra.extend_from_slice(&[0; 4]);
         b.extend_from_slice(&(extra.len() as u32).to_be_bytes());
         b.extend(extra);
-        let rec = read_record(&mut R { b: &b, p: 0 }, true).unwrap();
+        let rec = read_record(&mut R { b: &b, p: 0 }, true, None).unwrap();
         assert!(matches!(rec.section, Section::Opens), "a group");
         assert_eq!(rec.name, "Gr");
     }
@@ -3431,6 +3550,72 @@ mod tests {
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(back, [1000, 1024, 1025]);
+    }
+
+    /// An adjustment layer comes in as one of the editor's own, over all
+    /// of the page though its record has no box, and held to its mask;
+    /// one there is nothing here for is said by its name.
+    #[test]
+    fn adjustment_layers_come_in_as_the_editors_own() {
+        let mut inverts = layer("Negative", [0, 0, 0, 0], Vec::new());
+        inverts.blocks.push((*b"nvrt", Vec::new()));
+        // Hidden over the left two columns, and by its own word (255)
+        // shown everywhere the mask was not painted.
+        inverts.mask = Some(([0, 0, 4, 2], 255, vec![0; 8]));
+        let mut picks = layer("Skin", [0, 0, 0, 0], Vec::new());
+        picks.blocks.push((*b"selc", vec![0, 1, 0, 0]));
+        let mut tints = layer("Sepia", [0, 0, 0, 0], Vec::new());
+        tints.opacity = 128;
+        let mut hue = vec![0, 2, 1, 0];
+        for v in [40i16, 25, 0, 0, 0, 0] {
+            hue.extend(v.to_be_bytes());
+        }
+        hue.resize(100, 0);
+        tints.blocks.push((*b"hue2", hue));
+        let bytes = write(
+            8,
+            4,
+            &[
+                layer("Ground", [0, 0, 4, 8], solid(8, 4, [200, 100, 50, 255])),
+                inverts,
+                picks,
+                tints,
+            ],
+            &solid(8, 4, [0, 0, 0, 255]),
+        );
+        let f = read_psd(&bytes).unwrap();
+        let of = |i: usize| match &f.items[i] {
+            PsdItem::Pixels(p) => p,
+            _ => panic!("a group at {i}"),
+        };
+        assert_eq!(f.items.len(), 3, "{:?}", f.lost);
+        assert_eq!(of(1).adjustment, Some(Adjustment::Invert { amount: 1.0 }));
+        let mask = of(1).mask.as_ref().unwrap();
+        assert_eq!((mask.width, mask.height), (8, 4), "the mask is the page's");
+        assert_eq!((mask.rgba[0], mask.rgba[7 * 4]), (0, 255));
+        assert_eq!(
+            of(2).adjustment,
+            Some(Adjustment::HueSaturation {
+                hue_degrees: 40.0,
+                saturation: -0.5,
+                lightness: 0.0,
+                colorize: true
+            })
+        );
+        assert!((of(2).opacity - 0.5).abs() < 0.01);
+        assert!(
+            f.lost
+                .iter()
+                .any(|l| l == "the adjustment layer \"Skin\" (Selective Color)"),
+            "{:?}",
+            f.lost
+        );
+        assert!(f.lost.iter().any(|l| l.contains("Sepia")), "{:?}", f.lost);
+        assert!(
+            !f.lost.iter().any(|l| l.contains("Negative")),
+            "{:?}",
+            f.lost
+        );
     }
 
     #[test]

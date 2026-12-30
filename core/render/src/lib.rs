@@ -4116,7 +4116,7 @@ fn lay_clone(
             clip,
             blend,
             whole_at(doc, node.opacity, cover),
-            (1.0, HAIRLINE_SHARP),
+            (clone_most(behind.strokes), HAIRLINE_SHARP),
             cover,
         );
     }
@@ -4137,7 +4137,7 @@ fn lay_clone(
             clip,
             blend,
             whole_at(doc, node.opacity, cover),
-            (1.0, HAIRLINE_SHARP),
+            (clone_most(behind.strokes), HAIRLINE_SHARP),
             cover,
         );
     }
@@ -4207,7 +4207,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
-                        (1.0, HAIRLINE_SHARP),
+                        (clone_most(behind.strokes), HAIRLINE_SHARP),
                         None,
                     );
                 }
@@ -4224,7 +4224,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
-                        (1.0, HAIRLINE_SHARP),
+                        (clone_most(behind.strokes), HAIRLINE_SHARP),
                         None,
                     );
                 }
@@ -6947,6 +6947,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
     use chitrakar_doc::MaskKind;
     let part_way = |s: &chitrakar_doc::PaintStroke| {
         s.softness > 0.0
+            || s.laid() < 1.0
             || s.clip
                 .as_ref()
                 .is_some_and(|c| c.is_soft() || c.holds_gradient(false))
@@ -7373,6 +7374,22 @@ pub fn border_under(
         })
 }
 
+/// The most a clone layer's strokes lay where they cover a pixel whole: all
+/// of what they lift, unless every one of them lays in part. Taken for all,
+/// an outline round a stroke laid at two fifths was drawn round nothing.
+pub fn clone_most(strokes: &[chitrakar_doc::PaintStroke]) -> f32 {
+    let most = strokes
+        .iter()
+        .filter(|s| !s.erase)
+        .map(|s| s.laid())
+        .fold(0.0, f32::max);
+    if most > 0.0 {
+        most
+    } else {
+        1.0
+    }
+}
+
 /// The most a layer can cover a pixel before its own opacity, by what it
 /// says of itself: its colours' alphas, its picture's, and its children's
 /// opacities. Read from the document and not from the pixels drawn, which
@@ -7447,11 +7464,11 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
             NodeKind::Paint { strokes } => strokes
                 .iter()
                 .filter(|s| !s.erase)
-                .map(|s| s.color.alpha())
+                .map(|s| s.color.alpha() * s.laid())
                 .fold(0.0, f32::max),
             NodeKind::Clone { strokes } => {
                 if strokes.iter().any(|s| !s.erase) {
-                    1.0
+                    clone_most(strokes)
                 } else {
                     0.0
                 }
@@ -7546,7 +7563,7 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
                 let least = strokes
                     .iter()
                     .filter(|s| !s.erase)
-                    .map(|s| s.color.alpha())
+                    .map(|s| s.color.alpha() * s.laid())
                     .fold(most, f32::min);
                 (if soft { 0.0 } else { least }, most)
             }
@@ -8033,7 +8050,43 @@ fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba 
         BlendMode::Luminosity => non_separable(src, dst, |s, b| {
             set_lum(b.map(|v| v.min(1.0)), lum(s.map(|v| v.min(1.0))))
         }),
+        // Photoshop's own, which the spec has not. What the page has past
+        // white is kept as far as the layer leaves what is under it.
+        BlendMode::LinearBurn => separable(src, dst, |s, d| {
+            let s = s.min(1.0);
+            (s + d.min(1.0) - 1.0).max(0.0) + s * (d - 1.0).max(0.0)
+        }),
+        BlendMode::LinearDodge => {
+            separable(src, dst, |s, d| past_white(s, d, |s, d| (s + d).min(1.0)))
+        }
+        BlendMode::VividLight => separable(src, dst, |s, d| {
+            half_past(s, d, |s, d| {
+                if s <= 0.5 {
+                    burn(2.0 * s, d)
+                } else {
+                    dodge(2.0 * s - 1.0, d)
+                }
+            })
+        }),
+        BlendMode::LinearLight => separable(src, dst, |s, d| {
+            half_past(s, d, |s, d| (d + 2.0 * s - 1.0).clamp(0.0, 1.0))
+        }),
+        BlendMode::PinLight => separable(src, dst, |s, d| {
+            half_past(s, d, |s, d| d.min(2.0 * s).max(2.0 * s - 1.0))
+        }),
+        BlendMode::Subtract => separable(src, dst, |s, d| {
+            let s = s.min(1.0);
+            (d.min(1.0) - s).max(0.0) + (1.0 - s) * (d - 1.0).max(0.0)
+        }),
+        BlendMode::Divide => separable(src, dst, |s, d| past_white(s, d, |s, d| dodge(1.0 - s, d))),
     }
+}
+
+/// [`past_white`] for a blend that darkens by a layer under its middle:
+/// what the page has past white goes as the layer does there.
+#[inline(always)]
+fn half_past(s: f32, d: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    f(s.min(1.0), d.min(1.0)) + (2.0 * s).min(1.0) * (d - 1.0).max(0.0)
 }
 
 /// A blend whose formula is written for nothing to white, over a page that
@@ -16261,6 +16314,7 @@ fn paint_plane(
             // of. This is the one place that used to leave it unread — a
             // stroke on a mask spilled straight past a region that a
             // stroke on a layer respected.
+            let all = stroke.laid();
             let held = stroke.clip.as_deref().map(|m| {
                 let plane = MaskRef::plane_over(doc, Some(m), t, bbox, surface);
                 let r = MaskRef::new(Some(m), t).with_plane(plane.as_ref());
@@ -16278,7 +16332,7 @@ fn paint_plane(
             for py in bbox.y0..bbox.y1 {
                 for px in bbox.x0..bbox.x1 {
                     let at = ((py - bbox.y0) * bw + (px - bbox.x0)) as usize;
-                    let c = laid[at] * held.as_ref().map_or(1.0, |p| p[at]);
+                    let c = laid[at] * all * held.as_ref().map_or(1.0, |p| p[at]);
                     if c <= 0.0 {
                         continue;
                     }
@@ -16414,10 +16468,11 @@ fn lay_strokes(
             .as_deref()
             .map(|m| mask_plane_over(doc, m, t, bbox, (dst.width, dst.height)));
         let color = resolve_color(doc, &stroke.color);
+        let all = stroke.laid();
         for py in bbox.y0..bbox.y1 {
             for px in bbox.x0..bbox.x1 {
                 let at = ((py - bbox.y0) * w + (px - bbox.x0)) as usize;
-                let c = cover[at] * held.as_ref().map_or(1.0, |p| p[at]);
+                let c = cover[at] * all * held.as_ref().map_or(1.0, |p| p[at]);
                 if c <= 0.0 {
                     continue;
                 }
@@ -16701,7 +16756,7 @@ fn draw_clone(
                 if c <= 0.0 {
                     continue;
                 }
-                let weight = c * opacity * coverage_at(doc, mask, px, py);
+                let weight = c * stroke.laid() * opacity * coverage_at(doc, mask, px, py);
                 if weight <= 0.0 {
                     continue;
                 }
@@ -18713,6 +18768,21 @@ pub fn prepare(doc: &Document, adj: &Adjustment) -> Option<Prepared> {
             .and_then(|r| chitrakar_doc::lut::decode(*size, r.width, r.height, &r.rgba8))
             .map(|t| Prepared::Table(*size, t)),
         Adjustment::Exposure { stops } => Some(Prepared::Gain(2f32.powf(*stops))),
+        Adjustment::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+            shown: true,
+        } => {
+            let of = [*in_black, *in_white, *gamma, *out_black, *out_white];
+            let table = through_table(|v| levels_shown_channel(v, of));
+            Some(Prepared::Through(
+                [table.clone(), table.clone(), table],
+                [levels_carry(*out_black, *out_white); 3],
+            ))
+        }
         Adjustment::Levels { gamma, .. } => Some(Prepared::Power(chitrakar_color::Exponent::new(
             levels_exponent(*gamma),
         ))),
@@ -18893,6 +18963,28 @@ pub fn brightness_contrast_channel(v: f32, brightness: f32, contrast: f32) -> (f
         chitrakar_color::srgb_to_linear(brightness_contrast_shown(s, brightness, contrast)),
         over,
     )
+}
+
+/// One channel through levels worked on the values a device shows:
+/// input black and white, the gamma, output black and white. What is above
+/// white is held at it, and carried by [`levels_carry`].
+fn levels_shown_channel(v: f32, of: [f32; 5]) -> f32 {
+    let [in_black, in_white, gamma, out_black, out_white] = of;
+    let span = (in_white - in_black).hi(1e-3);
+    let s = chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0));
+    let s = ((s - in_black) / span).clamp(0.0, 1.0);
+    let s = s.powf(levels_exponent(gamma));
+    chitrakar_color::srgb_to_linear((out_black + s * (out_white - out_black)).clamp(0.0, 1.0))
+}
+
+/// How much of the light above white goes on past levels: all of it where
+/// output white is white, and none under an output that is a ceiling.
+fn levels_carry(out_black: f32, out_white: f32) -> f32 {
+    if out_white >= 1.0 && out_white >= out_black {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// [`brightness_contrast_channel`] on a value as a device shows it.
@@ -19251,6 +19343,23 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             gamma,
             out_black,
             out_white,
+            shown: true,
+        } => match ready {
+            Some(Prepared::Through(tables, over)) => through(tables, over, r, g, b),
+            _ => {
+                let of = [*in_black, *in_white, *gamma, *out_black, *out_white];
+                let k = levels_carry(*out_black, *out_white);
+                let f = |v: f32| levels_shown_channel(v, of) + (v - 1.0).hi(0.0) * k;
+                (f(r), f(g), f(b))
+            }
+        },
+        Adjustment::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+            shown: false,
         } => {
             // An input range that has collapsed still has to map somewhere:
             // hold it a hair wide rather than divide by nothing.
@@ -19934,7 +20043,7 @@ fn hit_child(
                         if s.erase && left <= 0.0 {
                             continue;
                         }
-                        let mut laid = stroke_coverage(s, band, lx, ly);
+                        let mut laid = stroke_coverage(s, band, lx, ly) * s.laid();
                         if laid > 0.0 {
                             if let Some(held) = s.clip.as_deref() {
                                 laid *= match last {
@@ -21038,6 +21147,7 @@ mod tests {
             radii: vec![radius],
             color,
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0, 0.0],
             heal: false,
@@ -23154,6 +23264,88 @@ mod tests {
     }
 
     /// Every stroke can be taken back off, and the layer is what is left.
+    /// A stroke lays as much of itself as its opacity says, once over all
+    /// of it, and an eraser takes off as much; a mask's the same.
+    #[test]
+    fn a_strokes_opacity_is_how_much_of_it_is_laid() {
+        let mut doc = Document::new(40, 40, ColorMode::Rgb);
+        // Crossing itself in the middle.
+        let mut faint = stroke(&[[6.0, 10.0], [34.0, 10.0], [6.0, 10.0]], 4.0, RED);
+        faint.opacity = 0.4;
+        let whole = stroke(&[[6.0, 30.0], [34.0, 30.0]], 4.0, RED);
+        let mut rub = stroke(&[[20.0, 30.0]], 3.0, RED);
+        rub.erase = true;
+        rub.opacity = 0.25;
+        let id = painted(&mut doc, vec![faint.clone(), whole, rub.clone()]);
+        let s = render(&doc).unwrap();
+        for x in [8, 20, 32] {
+            assert!(
+                (s.get(x, 10).a - 0.4).abs() < 1e-3,
+                "{x}: {:?}",
+                s.get(x, 10)
+            );
+        }
+        assert!((s.get(20, 30).a - 0.75).abs() < 1e-3, "{:?}", s.get(20, 30));
+        assert!((s.get(8, 30).a - 1.0).abs() < 1e-3);
+        // Picked where it is, however faint.
+        assert_eq!(hit_test(&doc, 20.0, 10.0).unwrap(), Some(id));
+
+        doc.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(Mask {
+                kind: chitrakar_doc::MaskKind::Painted {
+                    strokes: vec![chitrakar_doc::PaintStroke {
+                        points: vec![[8.0, 30.0]],
+                        ..rub
+                    }],
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let s = render(&doc).unwrap();
+        assert!((s.get(8, 30).a - 0.75).abs() < 1e-3, "{:?}", s.get(8, 30));
+    }
+
+    /// Levels on the values a screen shows: a black point at a level takes
+    /// that level to black and leaves the ones over it evenly spread, as
+    /// other editors' do; by its table and by its formula alike.
+    #[test]
+    fn levels_shown_stretch_what_a_screen_shows() {
+        let adj = Adjustment::Levels {
+            in_black: 0.2,
+            in_white: 0.8,
+            gamma: 1.0,
+            out_black: 0.0,
+            out_white: 1.0,
+            shown: true,
+        };
+        let ready = prepare(&Document::new(1, 1, ColorMode::Rgb), &adj);
+        for (from, to) in [(0.1, 0.0), (0.2, 0.0), (0.35, 0.25), (0.5, 0.5), (0.8, 1.0)] {
+            let v = chitrakar_color::srgb_to_linear(from);
+            let px = LinearRgba {
+                r: v,
+                g: v,
+                b: v,
+                a: 1.0,
+            };
+            for ready in [None, ready.as_ref()] {
+                let got = chitrakar_color::linear_to_srgb(apply_adjustment(&adj, ready, px).r);
+                assert!((got - to).abs() < 0.004, "{from}: {got}, not {to}");
+            }
+        }
+        // What is above white goes on past them, at the neutral setting
+        // and any with white left at white.
+        let bright = LinearRgba {
+            r: 2.0,
+            g: 2.0,
+            b: 2.0,
+            a: 1.0,
+        };
+        assert!((apply_adjustment(&adj, ready.as_ref(), bright).r - 2.0).abs() < 1e-4);
+    }
+
     #[test]
     fn strokes_come_off_the_way_they_went_on() {
         let mut doc = Document::new(40, 40, ColorMode::Rgb);
@@ -23212,6 +23404,7 @@ mod tests {
                     radii: vec![14.0],
                     color: RED,
                     softness: 0.5,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,
@@ -28246,6 +28439,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source,
             heal,
@@ -31979,6 +32173,7 @@ mod tests {
                     gamma: 1.0,
                     out_black: 0.0,
                     out_white: 1.0,
+                    shown: false,
                 },
             ),
             (
@@ -32732,6 +32927,7 @@ mod tests {
                 radii: vec![10.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase,
                 source: [0.0, 0.0],
                 heal: false,
@@ -34203,6 +34399,7 @@ mod tests {
                 radii: vec![5.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -36335,6 +36532,7 @@ mod tests {
                             a: alpha,
                         },
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: false,
                         source: [0.0, 0.0],
                         heal: false,
@@ -36398,6 +36596,7 @@ mod tests {
                     radii: vec![20.0],
                     color: BLACK,
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [-60.0, 0.0],
                     heal: true,
@@ -36439,6 +36638,7 @@ mod tests {
             radii,
             color: BLACK,
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0; 2],
             heal: false,
@@ -36784,6 +36984,7 @@ mod tests {
                         radii: vec![8.0],
                         color: BLACK,
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: true,
                         source: [0.0, 0.0],
                         heal: false,
@@ -37931,6 +38132,7 @@ mod tests {
             radii: vec![1e6],
             color: rgb(0.0, 0.0, 0.0),
             softness: 0.0,
+            opacity: 1.0,
             erase: true,
             source: [0.0, 0.0],
             heal: false,
@@ -40632,6 +40834,7 @@ mod tests {
                 gamma,
                 out_black: 0.02,
                 out_white: 0.97,
+                shown: false,
             };
             let ready = prepare(&Document::new(1, 1, ColorMode::Rgb), &adj);
             assert!(matches!(ready, Some(Prepared::Power(_))));
@@ -42274,6 +42477,7 @@ mod tests {
                         gamma: 1.0,
                         out_black,
                         out_white,
+                        shown: false,
                     },
                 )),
             })
@@ -42315,6 +42519,7 @@ mod tests {
                 gamma,
                 out_black,
                 out_white,
+                shown: false,
             }))
         };
         doc.apply(Command::AddNode {
@@ -42328,6 +42533,7 @@ mod tests {
                     gamma: 1.0,
                     out_black: 0.0,
                     out_white: 1.0,
+                    shown: false,
                 },
             )),
         })
@@ -42876,6 +43082,42 @@ mod tests {
                 B::Saturation => set_lum_(set_sat_(b, sat_(s)), lum_(b)),
                 B::Color => set_lum_(s, lum_(b)),
                 B::Luminosity => set_lum_(b, lum_(s)),
+                // Photoshop's, by what it says of each.
+                B::LinearBurn => sep(&|b: f32, s: f32| (b + s - 1.0).max(0.0)),
+                B::LinearDodge => sep(&|b: f32, s: f32| (b + s).min(1.0)),
+                B::VividLight => sep(&|b: f32, s: f32| {
+                    if s <= 0.5 {
+                        if b >= 1.0 {
+                            1.0
+                        } else if s <= 0.0 {
+                            0.0
+                        } else {
+                            1.0 - ((1.0 - b) / (2.0 * s)).min(1.0)
+                        }
+                    } else if b <= 0.0 {
+                        0.0
+                    } else {
+                        (b / (2.0 - 2.0 * s).max(1e-9)).min(1.0)
+                    }
+                }),
+                B::LinearLight => sep(&|b: f32, s: f32| (b + 2.0 * s - 1.0).clamp(0.0, 1.0)),
+                B::PinLight => sep(&|b: f32, s: f32| {
+                    if s <= 0.5 {
+                        b.min(2.0 * s)
+                    } else {
+                        b.max(2.0 * s - 1.0)
+                    }
+                }),
+                B::Subtract => sep(&|b: f32, s: f32| (b - s).max(0.0)),
+                B::Divide => sep(&|b: f32, s: f32| {
+                    if b <= 0.0 {
+                        0.0
+                    } else if s <= 0.0 {
+                        1.0
+                    } else {
+                        (b / s).min(1.0)
+                    }
+                }),
             }
         };
 
@@ -42907,6 +43149,13 @@ mod tests {
             B::Saturation,
             B::Color,
             B::Luminosity,
+            B::LinearBurn,
+            B::LinearDodge,
+            B::VividLight,
+            B::LinearLight,
+            B::PinLight,
+            B::Subtract,
+            B::Divide,
         ] {
             for (bs, ss) in pairs {
                 // Opaque either side, so the composite is the blend.
@@ -43495,6 +43744,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-20.0, 0.0],
                 heal: false,
@@ -43567,6 +43817,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-20.0, 0.0],
                 heal: false,
@@ -43719,6 +43970,7 @@ mod tests {
                     radii: vec![2.0],
                     color: WHITE,
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 10.0],
                     heal: false,
@@ -43800,6 +44052,7 @@ mod tests {
                     a: 1.0,
                 },
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 // Back into the ground, which is opaque, so what it
                 // lifts is opaque and its silhouette is its coverage.
@@ -44428,6 +44681,7 @@ mod tests {
                     gamma: 1.0,
                     out_black: 0.0,
                     out_white: 1.0,
+                    shown: false,
                 },
             ),
             (

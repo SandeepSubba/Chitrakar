@@ -824,6 +824,11 @@ fn works_on_what_is_under(doc: &Document, id: NodeId) -> bool {
         Ok(NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. })
     ) || chitrakar_render::rewrites_what_is_under_it(doc, id)
         || chitrakar_render::copies_a_clone(doc, id)
+        // Or it meets it by a blend PDF has no name for.
+        || doc.node(id).is_ok_and(|n| {
+            let blend = landing_blend(doc, id, n);
+            blend != blend.in_the_spec()
+        })
 }
 
 /// Whether the engine draws a layer where it stands for what it holds or
@@ -1852,7 +1857,7 @@ impl Page {
             Some((g, read)) => format!(" /SMask << /Type /Mask /S /{read} /G {g} 0 R >>"),
             None => String::new(),
         };
-        let mode = match blend {
+        let mode = match blend.in_the_spec() {
             BlendMode::Normal => "Normal",
             BlendMode::Multiply => "Multiply",
             BlendMode::Screen => "Screen",
@@ -1870,6 +1875,7 @@ impl Page {
             BlendMode::Saturation => "Saturation",
             BlendMode::Color => "Color",
             BlendMode::Luminosity => "Luminosity",
+            _ => "Normal",
         };
         let obj = self.push(
             format!(
@@ -4749,6 +4755,7 @@ mod tests {
                 radii: vec![4.5],
                 color: RED,
                 softness: 0.5,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -6322,6 +6329,7 @@ mod tests {
                 radii: vec![7.0],
                 color: srgb(0.0, 0.0, 0.0),
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-31.0, 0.0],
                 heal: false,
@@ -7772,6 +7780,7 @@ mod tests {
                 a: alpha,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0, 0.0],
             heal: false,
@@ -8839,6 +8848,7 @@ mod tests {
                 radii: vec![30.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-390.0, 0.0],
                 heal: false,

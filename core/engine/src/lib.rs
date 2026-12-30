@@ -987,6 +987,7 @@ fn changed_bounds(
     let appended = n > 0
         && long.color == short.color
         && long.softness == short.softness
+        && long.opacity == short.opacity
         && long.erase == short.erase
         && long.clip == short.clip
         // Where a clone stroke lifts from, and whether it heals, change
@@ -4174,9 +4175,9 @@ impl Session {
                     Some(g) => g.stops().iter().any(|s| part(s.color.alpha())),
                     None => fill.as_ref().is_some_and(|f| part(f.alpha())),
                 },
-                NodeKind::Paint { strokes } => {
-                    strokes.iter().any(|s| !s.erase && part(s.color.alpha()))
-                }
+                NodeKind::Paint { strokes } => strokes
+                    .iter()
+                    .any(|s| !s.erase && part(s.color.alpha() * s.laid())),
                 _ => false,
             };
             let shaded = node.effects.iter().any(|e| {
@@ -9287,6 +9288,7 @@ impl Session {
             radii: vec![self.radius_in_layer(layer, on_mask, radius)?],
             color,
             softness,
+            opacity: 1.0,
             erase,
             source: [0.0, 0.0],
             heal: false,
@@ -9389,6 +9391,7 @@ impl Session {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: true,
                     source: [0.0, 0.0],
                     heal: false,
@@ -9469,6 +9472,7 @@ impl Session {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: true,
                     source: [0.0, 0.0],
                     heal: false,
@@ -10616,6 +10620,29 @@ impl Session {
     /// Add an empty layer to clone onto at the top of the document.
     pub fn add_clone_layer(&mut self, name: &str) -> Result<NodeId, EngineError> {
         self.add_layer_to_paint(chitrakar_doc::Node::clone_layer(name), None, None)
+    }
+
+    /// How much of itself the stroke being drawn lays, or takes off,
+    /// where it covers a pixel whole. Said once it has begun, as where it
+    /// reads from is, and for all of it.
+    pub fn paint_opacity(&mut self, opacity: f32) -> Result<(), EngineError> {
+        if !opacity.is_finite() {
+            return Err(EngineError::BadCommand(
+                "a number past what the editor can hold".into(),
+            ));
+        }
+        let Some(painting) = self.painting.as_mut() else {
+            return Ok(());
+        };
+        painting.stroke.opacity = opacity.clamp(0.0, 1.0);
+        let (id, index, on_mask) = (painting.layer, painting.index, painting.on_mask);
+        let stroke = Box::new(painting.stroke.clone());
+        self.preview(Command::SetStroke {
+            id,
+            index,
+            stroke,
+            on_mask,
+        })
     }
 
     /// Where the stroke being drawn reads from, as an offset in the
@@ -13344,6 +13371,7 @@ impl Session {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: true,
             source: [0.0, 0.0],
             heal: false,
@@ -14008,6 +14036,7 @@ impl Session {
                                 },
                                 softness: 0.0,
                                 // An inverted mask hides what is painted.
+                                opacity: 1.0,
                                 erase: !existing.invert,
                                 source: [0.0, 0.0],
                                 heal: false,
@@ -14095,6 +14124,7 @@ impl Session {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: true,
                     source: [0.0, 0.0],
                     heal: false,
@@ -14257,6 +14287,7 @@ impl Session {
                             a: 1.0,
                         },
                         erase: false,
+                        opacity: 1.0,
                         ..s.clone()
                     })
                     .collect();
@@ -33952,6 +33983,7 @@ mod tests {
                     a: 1.0,
                 },
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-1450.0, 0.0],
                 heal: false,
@@ -34168,6 +34200,7 @@ mod tests {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: true,
                     source: [0.0, 0.0],
                     heal: false,
@@ -34328,6 +34361,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: true,
             source: [0.0; 2],
             heal: false,
@@ -39806,6 +39840,7 @@ mod tests {
                     a: 1.0,
                 },
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [200.0, 0.0],
                 heal: true,
@@ -41422,6 +41457,7 @@ mod tests {
                         radii: vec![15.0],
                         color: srgb(0.0, 0.0, 0.0),
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: true,
                         source: [0.0, 0.0],
                         heal: false,
@@ -41788,6 +41824,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.3,
+            opacity: 1.0,
             erase: true,
             source: [0.0, 0.0],
             heal: false,
@@ -41853,6 +41890,7 @@ mod tests {
                             a: 1.0,
                         },
                         softness: 1.0,
+                        opacity: 1.0,
                         erase: true,
                         source: [0.0, 0.0],
                         heal: false,
@@ -45798,6 +45836,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0; 2],
             heal: false,
@@ -50390,6 +50429,7 @@ mod tests {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [-40.0, 0.0],
                     heal: false,
@@ -50716,6 +50756,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 1.0,
+            opacity: 1.0,
             erase: true,
             source: [0.0; 2],
             heal: false,

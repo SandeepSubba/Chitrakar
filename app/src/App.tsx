@@ -491,10 +491,10 @@ const KIND_ICONS: Record<string, IconName> = {
  * colour and leave the rest. */
 const BLEND_GROUPS: [string, BlendMode[]][] = [
   ["", ["Normal"]],
-  ["Darken", ["Darken", "Multiply", "ColorBurn"]],
-  ["Lighten", ["Lighten", "Screen", "ColorDodge"]],
-  ["Contrast", ["Overlay", "SoftLight", "HardLight"]],
-  ["Compare", ["Difference", "Exclusion"]],
+  ["Darken", ["Darken", "Multiply", "ColorBurn", "LinearBurn"]],
+  ["Lighten", ["Lighten", "Screen", "ColorDodge", "LinearDodge"]],
+  ["Contrast", ["Overlay", "SoftLight", "HardLight", "VividLight", "LinearLight", "PinLight"]],
+  ["Compare", ["Difference", "Exclusion", "Subtract", "Divide"]],
   ["Colour", ["Hue", "Saturation", "Color", "Luminosity"]],
 ];
 /** What each is called in the picker: the spec's CamelCase read as
@@ -505,6 +505,11 @@ const BLEND_NAMES: Partial<Record<BlendMode, string>> = {
   HardLight: "Hard light",
   SoftLight: "Soft light",
   Color: "Colour",
+  LinearBurn: "Linear burn",
+  LinearDodge: "Add (linear dodge)",
+  VividLight: "Vivid light",
+  LinearLight: "Linear light",
+  PinLight: "Pin light",
 };
 /** Minimum travel between recorded brush samples, and how far a simplified
  * stroke may stray from the one that was drawn — both in document units. */
@@ -4364,6 +4369,9 @@ export function App() {
     window.addEventListener("pointercancel", up);
   };
   const [paintSoftness, setPaintSoftness] = useState(() => readPrefs().paintSoftness);
+  /** How much of itself a stroke lays, or takes off: Photoshop's brush
+   * Opacity, for the brush, the eraser, the clone and a mask alike. */
+  const [paintOpacity, setPaintOpacity] = useState(() => readPrefs().paintOpacity);
   /** Rubbing out is the eraser tool rather than a switch on the paint
    * tool, and healing the heal tool rather than a switch on the clone:
    * a person looks for the eraser on the rail, as in every editor, and
@@ -4607,6 +4615,7 @@ export function App() {
     setBrushSize(as.brushWidth);
     setPaintSize(as.paintWidth);
     setPaintSoftness(as.paintSoftness);
+    setPaintOpacity(as.paintOpacity);
     reset();
   };
   // The brushes in hand are kept a breath after they last change, not on
@@ -4615,16 +4624,17 @@ export function App() {
     if (
       prefs.brushWidth === brushSize &&
       prefs.paintWidth === paintSize &&
-      prefs.paintSoftness === paintSoftness
+      prefs.paintSoftness === paintSoftness &&
+      prefs.paintOpacity === paintOpacity
     )
       return;
     const t = setTimeout(
-      () => setPrefs({ brushWidth: brushSize, paintWidth: paintSize, paintSoftness }),
+      () => setPrefs({ brushWidth: brushSize, paintWidth: paintSize, paintSoftness, paintOpacity }),
       400,
     );
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [brushSize, paintSize, paintSoftness]);
+  }, [brushSize, paintSize, paintSoftness, paintOpacity]);
   /** The tool keys as they stand, the person's rebindings over the
    * defaults: what the keyboard handler, the rail's tooltips and the
    * keys sheet all read. */
@@ -7713,6 +7723,13 @@ export function App() {
           // thrown away without a word.
           if (shortcut !== "Pen") setPenPoints([]);
         }
+        // A digit with a paint tool in hand is how strong it lays, tens
+        // of a per cent and 0 for all of it, as in Photoshop — unless the
+        // person has given the digit to a tool.
+        if (!shortcut && !e.shiftKey && /^[0-9]$/.test(pressed) && (painting || cloning)) {
+          e.preventDefault();
+          setPaintOpacity(pressed === "0" ? 1 : Number(pressed) / 10);
+        }
         // Brackets resize the brush, as they do everywhere else. By a
         // ratio rather than a step, so the small sizes stay adjustable
         // and the large ones do not take forever.
@@ -10707,6 +10724,7 @@ export function App() {
           false,
         );
         session.paint_source(from[0] - x, from[1] - y, healing);
+        if (paintOpacity < 1) session.paint_opacity(paintOpacity);
       } catch (err) {
         alert(`Clone: ${said(err)}`);
         return;
@@ -10847,6 +10865,7 @@ export function App() {
           erasing !== inverted,
           onMask,
         );
+        if (paintOpacity < 1) session.paint_opacity(paintOpacity);
         if (from) session.paint_extend(x, y, (paintSize / 2) * pressed(e));
       } catch (err) {
         alert(`Paint: ${said(err)}`);
@@ -13207,6 +13226,7 @@ export function App() {
             gamma: 1,
             out_black: 0,
             out_white: 1,
+            shown: true,
           },
         },
       },
@@ -17995,7 +18015,11 @@ export function App() {
     setKind(
       {
         Adjustment: {
-          Levels: { ...adj.Levels, in_black: points[0], in_white: points[1] },
+          // (Read in light, which is what a document from before
+          // `shown` works its levels in.)
+          Levels: adj.Levels.shown
+            ? { ...adj.Levels, in_black: toShown(points[0]), in_white: toShown(points[1]) }
+            : { ...adj.Levels, in_black: points[0], in_white: points[1] },
         },
       },
       false,
@@ -24094,6 +24118,22 @@ export function App() {
                       {Math.round(paintSoftness * 100)}%
                     </span>
                   </label>
+                  <label className="tool-option">
+                    Opacity
+                    <input
+                      type="range"
+                      min={1}
+                      max={100}
+                      value={Math.round(paintOpacity * 100)}
+                      onChange={(e) => setPaintOpacity(Number(e.target.value) / 100)}
+                      title="How much of itself a stroke lays (1 to 9 set it to 10 to 90%, 0 to all of it)"
+                      aria-label="Brush opacity"
+                      className="paint-opacity"
+                    />
+                    <span className="tool-option-value">
+                      {Math.round(paintOpacity * 100)}%
+                    </span>
+                  </label>
                   <span className="tool-option-sep" />
                   <span className="tool-option-name">Brushes</span>
               {/* The brushes kept by name: a press takes one up, alt
@@ -24104,12 +24144,14 @@ export function App() {
               <div className="palette brushes" role="group" aria-label="Brushes">
                 {prefs.brushes.map((br) => {
                   const inHand =
-                    br.size === Math.round(paintSize) && Math.abs(br.softness - paintSoftness) < 0.005;
+                    br.size === Math.round(paintSize) &&
+                    Math.abs(br.softness - paintSoftness) < 0.005 &&
+                    Math.abs((br.opacity ?? 1) - paintOpacity) < 0.005;
                   return (
                     <button
                       key={br.name}
                       className={inHand ? "swatch brush-chip active" : "swatch brush-chip"}
-                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft — alt-click, Delete or a long press to forget it`)}
+                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft${(br.opacity ?? 1) < 1 ? `, ${Math.round((br.opacity ?? 1) * 100)}% opacity` : ""} — alt-click, Delete or a long press to forget it`)}
                       aria-label={/^brush\b/i.test(br.name) ? br.name : `Brush ${br.name}`}
                       aria-pressed={inHand}
                       // A finger's way to forget one, as a preset's: the
@@ -24126,6 +24168,7 @@ export function App() {
                         }
                         setPaintSize(br.size);
                         setPaintSoftness(br.softness);
+                        setPaintOpacity(br.opacity ?? 1);
                       }}
                     >
                       <span
@@ -24144,7 +24187,7 @@ export function App() {
                   onClick={() => {
                     // The brush in hand kept already is kept once: pressed
                     // twice, it made two chips alike, both marked in hand.
-                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness);
+                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness && (o.opacity ?? 1) === paintOpacity);
                     if (same) {
                       alert(`This brush is kept already, as ${same.name}.`);
                       return;
@@ -24159,11 +24202,11 @@ export function App() {
                     setPrefs({
                       brushes: [
                         ...prefs.brushes,
-                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness },
+                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness, opacity: paintOpacity },
                       ],
                     });
                   }}
-                  title="Keep this brush — its width and softness — by name"
+                  title="Keep this brush — its width, softness and opacity — by name"
                   aria-label="Keep this brush"
                 >
                   +
@@ -27325,6 +27368,7 @@ const keyHelp = (
         [shifted("Clone"), "Heal — the same, laid down in the colour of the place it lands"],
         ["Alt-click (clone, heal)", "Set the place to clone from"],
         ["[  ]", "Thinner, thicker brush"],
+        ["1 to 9, 0", "With a brush in hand, its opacity: 10 to 90%, and all of it"],
         ["Alt-click (Paint)", "Take the colour under the brush"],
         ["Shift-click (brush)", "Paint a straight line on from the last stroke"],
         [k("Text"), "Text"],
@@ -31969,16 +32013,19 @@ function KindProps({
       const set = (patch: Partial<typeof p>) =>
         wrap({ Levels: { ...p, ...patch } });
       // The four points are shown in the encoding the histogram above
-      // them is drawn in, and kept in the linear light the adjustment
-      // works in. A black point set to where the picture starts has to
-      // be read off the graph that says where that is, and linear light
-      // puts the middle of a picture at a fifth of the way along.
+      // them is drawn in, which is how a layer keeps them now; one from
+      // before keeps them in light, and works there. A black point set to
+      // where the picture starts has to be read off the graph that says
+      // where that is, and linear light puts the middle of a picture at
+      // a fifth of the way along.
+      const seen = (v: number) => (p.shown ? v : toShown(v));
+      const kept = (v: number) => (p.shown ? v : toLinear(v));
       // In hundredths, as the slider steps: given whole, off its steps by a
       // millionth after a drag, the browser put the thumb on one, which was
       // heard as another change after the step was kept — and the next Undo
       // took that back and nothing seen. The whole of it goes beside, for a
       // finger that only scrolled the panel from here.
-      const at = (v: number) => Math.round(toShown(v) * 100) / 100;
+      const at = (v: number) => Math.round(seen(v) * 100) / 100;
       return (
         <>
           {/* The tones the sliders are about to move, so the black and
@@ -32002,24 +32049,24 @@ function KindProps({
             Auto
           </button>
           {slider("Input black", at(p.in_black), 0, 1, 0.01, (v) =>
-            set({ in_black: toLinear(v) }),
-            toShown(p.in_black),
+            set({ in_black: kept(v) }),
+            seen(p.in_black),
             255,
           )}
           {slider("Input white", at(p.in_white), 0, 1, 0.01, (v) =>
-            set({ in_white: toLinear(v) }),
-            toShown(p.in_white),
+            set({ in_white: kept(v) }),
+            seen(p.in_white),
             255,
           )}
           {slider("Gamma", p.gamma, 0.2, 3, 0.02, (v) => set({ gamma: v }))}
           {slider("Output black", at(p.out_black), 0, 1, 0.01, (v) =>
-            set({ out_black: toLinear(v) }),
-            toShown(p.out_black),
+            set({ out_black: kept(v) }),
+            seen(p.out_black),
             255,
           )}
           {slider("Output white", at(p.out_white), 0, 1, 0.01, (v) =>
-            set({ out_white: toLinear(v) }),
-            toShown(p.out_white),
+            set({ out_white: kept(v) }),
+            seen(p.out_white),
             255,
           )}
         </>

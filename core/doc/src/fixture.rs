@@ -486,6 +486,7 @@ pub fn everything() -> Fixture {
             a: 1.0,
         },
         softness: 0.25,
+        opacity: 1.0,
         erase: false,
         source: [0.0; 2],
         heal: false,
@@ -1087,6 +1088,7 @@ pub fn everything() -> Fixture {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [-14.0, 20.0],
             heal: false,
@@ -1114,6 +1116,7 @@ pub fn everything() -> Fixture {
                 a: 1.0,
             },
             softness: 0.3,
+            opacity: 1.0,
             erase: false,
             source: [2.0, -24.0],
             heal: true,
@@ -1587,6 +1590,7 @@ pub fn everything() -> Fixture {
                 gamma: 1.4,
                 out_black: 0.2,
                 out_white: 0.9,
+                shown: false,
             },
         )),
     })
@@ -3218,6 +3222,7 @@ impl Rng {
                             gamma: self.between(0.5, 2.0),
                             out_black,
                             out_white: self.between(out_black + 0.5, 1.0),
+                            shown: in_black > 0.1,
                         }
                     }
                     4 => {
@@ -3571,6 +3576,7 @@ impl Rng {
                     } else {
                         0.0
                     },
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,
@@ -3657,11 +3663,13 @@ impl Rng {
                         radii: vec![self.between(2.0, 6.0)],
                         color: self.color(1.0),
                         softness: self.between(0.0, 0.8),
+                        opacity: 1.0,
                         erase: false,
                         source: [self.between(-20.0, 20.0), self.between(-16.0, 16.0)],
                         heal: self.chance(2),
                         clip: None,
                     })
+                    .map(faint)
                     .collect();
                 if let NodeKind::Clone { strokes: s } = &mut node.kind {
                     *s = strokes;
@@ -3813,11 +3821,13 @@ impl Rng {
                             radii: vec![self.between(2.0, 6.0)],
                             color: self.color(1.0),
                             softness: self.between(0.0, 0.8),
+                            opacity: 1.0,
                             erase: self.chance(2),
                             source: [0.0, 0.0],
                             heal: false,
                             clip: None,
                         })
+                        .map(faint)
                         .collect(),
                 },
                 _ => {
@@ -4026,6 +4036,15 @@ impl Rng {
     }
 }
 
+/// Some strokes laid in part, by how soft they are, so that the pages are
+/// the ones they were in everything else.
+fn faint(mut stroke: PaintStroke) -> PaintStroke {
+    if stroke.softness < 0.25 {
+        stroke.opacity = 0.3 + 2.0 * stroke.softness;
+    }
+    stroke
+}
+
 /// The blend modes a page nobody wrote draws from.
 ///
 /// The last four are not more of the first six. A separable blend is one
@@ -4101,6 +4120,7 @@ pub fn opaque_page(seed: u64) -> Document {
         if let NodeKind::Paint { strokes } | NodeKind::Clone { strokes } = &mut m.kind {
             for s in strokes {
                 s.softness = 0.0;
+                s.opacity = 1.0;
             }
         }
         // A picture's own see-through texels are translucent paint as
@@ -4458,6 +4478,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                 gamma: 0.8,
                 out_black: 0.15,
                 out_white: 1.0,
+                shown: false,
             })),
         },
         Command::SetOpacity {

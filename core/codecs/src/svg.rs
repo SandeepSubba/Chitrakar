@@ -2517,8 +2517,10 @@ fn write_bands(doc: &Document, bands: &[([f32; 4], AuthoredColor)], pad: &str, o
 
 /// The CSS name for a blend mode: the spec's, hyphenated where it has
 /// two words.
+/// One of Photoshop's own is the nearest the spec has, which the export
+/// window says.
 fn css_blend(mode: BlendMode) -> &'static str {
-    match mode {
+    match mode.in_the_spec() {
         BlendMode::Normal => "normal",
         BlendMode::Multiply => "multiply",
         BlendMode::Screen => "screen",
@@ -2535,6 +2537,7 @@ fn css_blend(mode: BlendMode) -> &'static str {
         BlendMode::Saturation => "saturation",
         BlendMode::Color => "color",
         BlendMode::Luminosity => "luminosity",
+        _ => "normal",
     }
 }
 
@@ -4732,6 +4735,7 @@ mod tests {
                 radii: vec![36.0, 6.0, 4.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -4835,6 +4839,7 @@ mod tests {
                 radii: vec![4.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [3.3, 5.1],
                 heal: false,
@@ -5014,6 +5019,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [10.0, 0.0],
                 heal: false,
@@ -5303,6 +5309,7 @@ mod tests {
                         radii: vec![10.0],
                         color: RED,
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: true,
                         source: [0.0, 0.0],
                         heal: false,
@@ -6130,6 +6137,7 @@ mod tests {
                 radii: vec![7.0],
                 color: srgb(0.0, 0.0, 0.0),
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-31.0, 0.0],
                 heal: false,
@@ -8065,6 +8073,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-20.0, 0.0],
                 heal: false,
@@ -8170,6 +8179,7 @@ mod tests {
                     radii: radii.to_vec(),
                     color,
                     softness,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,

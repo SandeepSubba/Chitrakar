@@ -852,6 +852,9 @@ without reading anything else.*
      itself, a page made in millimetres, a diagram's labels, and what a photographer
      met in a day, the first of it the round before's: a second Dodge that painted
      blue on the face.
+     The hundred-and-sixty-ninth, of what that one had no room for: a Photoshop
+     file's adjustment layers and effects, a brush's opacity, Add and Linear
+     light, and Levels that do what the graph over them shows.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -11017,7 +11020,8 @@ without reading anything else.*
   masks; 1/8/16/32 bits, raw, RLE and ZIP with prediction; RGB, grey,
   CMYK, Lab, indexed, bitmap, duotone. Opened into an empty page they
   are the page's layers; placed on one, a group named for the file,
-  fitted. What it cannot keep — effects, adjustment layers, a shape
+  fitted. Its adjustment layers and layers' effects are the editor's own
+  (`psd_looks.rs`). What it cannot keep — an effect there is none of, a shape
   kept as a drawing, a blend mode it lacks — is said in one line across
   the top (`Session::import_notes`), and Photoshop's own picture of the
   file comes in beside the layers, hidden, as "As Photoshop drew it", so
@@ -13780,6 +13784,32 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-ninth audit (December 2026).** The limits the last one wrote
+  down. A Photoshop file's adjustment layers come in as the editor's own
+  (`psd_looks.rs`): Levels, Invert, Posterize, Exposure, a gradient map and a mixer
+  that only sends channels about as they are; Curves, Hue/Saturation (or its ranges,
+  where only they are used), Colour balance, Brightness/Contrast (the old kind as the
+  curve it is), Vibrance, Black & white, Photo filter, Threshold and other mixers close
+  to it, and said to be, together; over all of the page, through their masks. Levels
+  with a channel's own come as curves, and so does a curve of a channel's own under one
+  for all three, since Photoshop takes them in the other order. A layer's effects come
+  too: drop and inner shadows and glows, a stroke outside its edge, a colour overlay
+  and an inner bevel, lit from where the file is lit. A pass-through group with an
+  adjustment in it comes in as its layers, as one with a blend in it did. Checked
+  against files written by another program's writer (ag-psd).
+  A stroke has an opacity (`PaintStroke::opacity`): over all of it, once, for the
+  brush, the eraser, the clone and the heal and on a mask, on the strip, with a kept
+  brush, and on the digit keys. Levels made now work on the values a device shows
+  (`Levels::shown`), as the graph over the sliders does and as every other editor's;
+  a document from before keeps its own in light.
+  Seven blends of Photoshop's that the spec has none of: Linear burn, Add, Vivid,
+  Linear and Pin light, Subtract and Divide, on both renderers, in and out of a
+  Photoshop file; a PDF is given a picture of the page to there, and an SVG the nearest
+  it has, which the Export window says (`BlendMode::in_the_spec`).
+  Limits written down: Hard mix, Darker and Lighter colour are not here; Selective colour, a colour lookup's table, a stroke inside or
+  astride its edge, a gradient's or a pattern's stroke or overlay, and satin are only
+  said; a shadow in a colour is laid and not multiplied; a layer's Fill fades its
+  effects with it; there is no brush flow.
   **A hundred-and-sixty-eighth audit (December 2026).** What the round before found
   and had no room for: the Font list ends in the fonts on this computer
   (`localFonts.ts`, `FontDialog.tsx`: Chrome's and Edge's own list, or the shell's,
@@ -13809,8 +13839,9 @@ without reading anything else.*
   before a circle is seen in them, and one there is is cut, where a chart hatched by
   `.bars rect` was refused; and strokes held to one region count it once against the
   history's limit.
-  Limits written down: brushes have no opacity or flow; Levels stretch in light; there
-  is no Linear light, Add or Subtract; Auto white balance on a portrait before leaves
+  Limits written down: brushes have no opacity or flow, and Levels stretch in light (both until
+  the hundred-and-sixty-ninth); there
+  is no Linear light, Add or Subtract (until the hundred-and-sixty-ninth); Auto white balance on a portrait before leaves
   can go purple; a line healed in one drag may be healed with more of the line; a
   Mermaid edge label has no ground behind it; the words of an SVG or a Photoshop file
   come in as outlines or pixels, not as text.
@@ -17314,7 +17345,7 @@ without reading anything else.*
   exported at a 12-megapixel photograph's own size, the whole circle
   counted as room past the page (only what hangs past it). Limits: Hue
   keeps luminance; a clipped adjustment acts on the page under a
-  see-through base; Levels stretch in light; a 1D lookup is resampled to
+  see-through base; Levels stretch in light (until the hundred-and-sixty-ninth); a 1D lookup is resampled to
   33 points; the largest blurs are slow on a 12-megapixel photograph.
   Its files pass, the editor's own files: a 1 MB file naming one zip
   stream a hundred times, each a picture declared 100000 × 100000, held

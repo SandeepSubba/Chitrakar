@@ -231,6 +231,15 @@ export function ExportDialog({
   const canBeClear = format === "png" || format === "webp";
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const halfClear = useMemo(() => JSON.parse(session.half_clear()) as string[], [session]);
+  /** The layers shown whose blend is one of Photoshop's own. */
+  const beyondSvg = useMemo(
+    () =>
+      (JSON.parse(session.layers_json()) as { name: string; blend: string; visible: boolean }[])
+        .filter((l) => l.visible && ["LinearBurn", "LinearDodge", "VividLight", "LinearLight", "PinLight", "Subtract", "Divide"].includes(l.blend))
+        .map((l) => l.name),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session],
+  );
   /** A region goes out in the shape it was picked in, clear round it. */
   const hasRegionShape = (area === "selection" && hasRegion) || area === "regions";
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -535,7 +544,7 @@ export function ExportDialog({
       // seconds after PDF was pressed.
       return (
         JSON.parse(session.layers_json()) as { has_mask?: boolean; has_effects?: boolean; kind?: string }[]
-      ).filter((l) => l.has_mask || l.has_effects || l.kind === "adjustment" || l.kind === "filter").length;
+      ).filter((l) => l.has_mask || l.has_effects || l.kind === "adjustment" || l.kind === "filter" || beyondSvg.length > 0).length;
     } catch {
       return 0;
     }
@@ -1000,6 +1009,12 @@ export function ExportDialog({
             is under them as light does; {format === "psd" ? "Photoshop" : `${/^[AEIOS]/.test(spec.label) ? "an" : "a"} ${spec.label}`}{" "}
             mixes them as the colours are shown, so they come out darker there than here. A PNG or a TIFF has them as they
             look.
+          </p>
+        )}
+        {format === "svg" && beyondSvg.length > 0 && (
+          <p className="modal-aside export-notes" role="status" aria-label="What blends otherwise">
+            {listed(beyondSvg)} {beyondSvg.length > 1 ? "blend" : "blends"} in a way an SVG has no name for, so the file has the
+            nearest it does. A PNG has it as it looks.
           </p>
         )}
         {format === "psd" && psdNotes.length > 0 && (

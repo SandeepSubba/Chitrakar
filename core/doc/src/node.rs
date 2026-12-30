@@ -12,6 +12,10 @@ use std::sync::Arc;
 /// `mix-blend-mode` and PDF's `/BM` say too — so a page blends the same
 /// way in the engine and in what it exports.
 ///
+/// The last seven are Photoshop's and no part of the spec: a file of
+/// either kind says the nearest it has ([`BlendMode::in_the_spec`]), or
+/// is given a picture.
+///
 /// Additive: the three that existed keep their names, and a document
 /// written before the rest still reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,6 +46,38 @@ pub enum BlendMode {
     Saturation,
     Color,
     Luminosity,
+    /// The two added, less white.
+    LinearBurn,
+    /// The two added: light on light. Photoshop's Linear Dodge (Add).
+    LinearDodge,
+    /// Colour burn where the layer is dark and colour dodge where it is
+    /// light.
+    VividLight,
+    /// The backdrop moved by as far as the layer is from its middle: the
+    /// one a picture's detail, kept apart from its tones, is laid back by.
+    LinearLight,
+    /// Darken where the layer is dark and lighten where it is light.
+    PinLight,
+    /// The backdrop less the layer.
+    Subtract,
+    /// The backdrop over the layer.
+    Divide,
+}
+
+impl BlendMode {
+    /// Itself, or for one the spec does not have the nearest it does.
+    pub fn in_the_spec(self) -> BlendMode {
+        match self {
+            BlendMode::LinearBurn => BlendMode::ColorBurn,
+            BlendMode::LinearDodge => BlendMode::Screen,
+            BlendMode::VividLight | BlendMode::LinearLight | BlendMode::PinLight => {
+                BlendMode::HardLight
+            }
+            BlendMode::Subtract => BlendMode::Difference,
+            BlendMode::Divide => BlendMode::ColorDodge,
+            own => own,
+        }
+    }
 }
 
 /// 2D affine transform (row-major 2×3: `[a c e; b d f]` maps column vector
@@ -415,6 +451,12 @@ pub struct PaintStroke {
     /// written before softness existed reads as a hard one.
     #[serde(default)]
     pub softness: f32,
+    /// How much of itself the stroke lays, or takes off, where it covers
+    /// a pixel whole: 1 is all of it. Over the stroke, not a dab at a
+    /// time, so one that crosses itself is no stronger where it did.
+    /// Additive, so a stroke written before it existed lays all.
+    #[serde(default = "PaintStroke::whole")]
+    pub opacity: f32,
     /// Takes paint off the layer instead of laying it down.
     #[serde(default)]
     pub erase: bool,
@@ -465,6 +507,8 @@ pub mod strokes_written {
         radii: &'a [f32],
         color: &'a AuthoredColor,
         softness: f32,
+        #[serde(skip_serializing_if = "PaintStroke::is_whole")]
+        opacity: f32,
         erase: bool,
         source: [f32; 2],
         heal: bool,
@@ -481,6 +525,8 @@ pub mod strokes_written {
         color: AuthoredColor,
         #[serde(default)]
         softness: f32,
+        #[serde(default = "PaintStroke::whole")]
+        opacity: f32,
         #[serde(default)]
         erase: bool,
         #[serde(default)]
@@ -508,6 +554,7 @@ pub mod strokes_written {
                 radii: &s.radii,
                 color: &s.color,
                 softness: s.softness,
+                opacity: s.opacity,
                 erase: s.erase,
                 source: s.source,
                 heal: s.heal,
@@ -549,6 +596,7 @@ pub mod strokes_written {
                         radii: r.radii,
                         color: r.color,
                         softness: r.softness,
+                        opacity: r.opacity,
                         erase: r.erase,
                         source: r.source,
                         heal: r.heal,
@@ -559,6 +607,26 @@ pub mod strokes_written {
             }
         }
         from.deserialize_seq(Strokes)
+    }
+}
+
+impl PaintStroke {
+    fn whole() -> f32 {
+        1.0
+    }
+
+    fn is_whole(v: &f32) -> bool {
+        *v == 1.0
+    }
+
+    /// How much of itself it lays, held to what there can be; a number
+    /// that is no number is all of it.
+    pub fn laid(&self) -> f32 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -1288,16 +1356,24 @@ pub enum Adjustment {
         #[serde(default)]
         colorize: bool,
     },
-    /// Levels, in linear light like every adjustment here: the input
-    /// range `in_black..in_white` is stretched to 0..1, a gamma lifts or
-    /// sinks the midtones (above 1 lightens), and the result lands in
-    /// `out_black..out_white`.
+    /// Levels: the input range `in_black..in_white` is stretched to
+    /// 0..1, a gamma lifts or sinks the midtones (above 1 lightens), and
+    /// the result lands in `out_black..out_white`.
+    ///
+    /// With `shown`, all of it on the values a device shows, which is
+    /// what the graph over the sliders is of and what every other
+    /// editor's does: a black point brought up in light was half as
+    /// strong again in the shadows as the same one in Photoshop. Without
+    /// it, in linear light, which is how a document from before it was
+    /// has its own, and it goes on looking as it did.
     Levels {
         in_black: f32,
         in_white: f32,
         gamma: f32,
         out_black: f32,
         out_white: f32,
+        #[serde(default)]
+        shown: bool,
     },
     /// A tone curve through `points` (input, output), both 0..1 in the
     /// display encoding — the way every photo editor draws one, so the
@@ -2815,7 +2891,7 @@ impl Mask {
     pub fn is_soft(&self) -> bool {
         self.feather > 0.0
             || matches!(&self.kind, MaskKind::Painted { strokes } if strokes.iter().any(|s| {
-                s.softness > 0.0 || s.clip.as_ref().is_some_and(|c| c.is_soft())
+                s.softness > 0.0 || s.laid() < 1.0 || s.clip.as_ref().is_some_and(|c| c.is_soft())
             }))
     }
 

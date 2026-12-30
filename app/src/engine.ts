@@ -14,7 +14,7 @@ import init, {
 
 export type NodeId = number;
 /** The W3C compositing modes, which is what SVG's mix-blend-mode and
- * PDF's /BM name too. */
+ * PDF's /BM name too, and seven of Photoshop's that neither does. */
 export type BlendMode =
   | "Normal"
   | "Multiply"
@@ -31,7 +31,14 @@ export type BlendMode =
   | "Hue"
   | "Saturation"
   | "Color"
-  | "Luminosity";
+  | "Luminosity"
+  | "LinearBurn"
+  | "LinearDodge"
+  | "VividLight"
+  | "LinearLight"
+  | "PinLight"
+  | "Subtract"
+  | "Divide";
 
 /** A colour with components of its own, as opposed to one standing for a
  * swatch. */
@@ -97,6 +104,9 @@ export type Adjustment =
         gamma: number;
         out_black: number;
         out_white: number;
+        /** Worked on the values a device shows; without it, as in a
+         * document from before, in light. */
+        shown?: boolean;
       };
     }
   | {

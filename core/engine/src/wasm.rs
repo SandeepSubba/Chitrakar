@@ -688,6 +688,11 @@ impl WasmSession {
         self.inner.paint_source(dx, dy, heal).map_err(to_js)
     }
 
+    /// How much of itself the stroke being drawn lays or takes off, 0..1.
+    pub fn paint_opacity(&mut self, opacity: f32) -> Result<(), JsError> {
+        self.inner.paint_opacity(opacity).map_err(to_js)
+    }
+
     /// Carry the stroke being drawn on to another point.
     pub fn paint_extend(&mut self, x: f32, y: f32, radius: f32) -> Result<(), JsError> {
         self.inner.paint_extend(x, y, radius).map_err(to_js)

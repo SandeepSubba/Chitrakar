@@ -16,6 +16,7 @@ pub mod pdf;
 mod presence;
 pub mod psd;
 pub mod psd_export;
+mod psd_looks;
 pub mod raw;
 pub mod resolution;
 mod strokes;

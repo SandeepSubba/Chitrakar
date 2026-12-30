@@ -39,7 +39,8 @@ ICC profile (`core/codecs`).
   `core/render` and `adjusted` in `core/gpu/src/shader.wgsl`. Change both
   in one commit; the GPU audits catch drift, and skip without an adapter
   (`apt-get install mesa-vulkan-drivers` gives llvmpipe locally). The
-  tone sliders (brightness, contrast, lightness, shadows/highlights) work
+  tone sliders (brightness, contrast, lightness, shadows/highlights, and
+  Levels made since `Levels::shown`) work
   on the values a device shows and keep black and white; exposure and
   the vignette are gains in light. Sharpen pushes brightness as shown,
   eased before either end (`edged`); grain is laid on as shown,
@@ -373,7 +374,8 @@ by name for a camera's raw file, which is a TIFF inside), read by Place,
 Open (a non-`.chitra` opens as a new document named after it), drops,
 shares and the shell's "Open with". The readers are the engine's, in
 `core/codecs`: `tiff_import.rs` (bits, CMYK, ICC), `psd.rs` (our own:
-layers, groups, masks, blend modes; what it cannot keep goes to
+layers, groups, masks, blend modes, and by `psd_looks.rs` its adjustment
+layers and effects as ours; what it cannot keep goes to
 `Session::import_notes` and Photoshop's composite comes in hidden beside
 the layers), `core/pdfin` (its own WASM module, `chitrakar-pdf-in`,
 which `app/src/pdf.ts` fetches only when a PDF is first opened: `hayro`
