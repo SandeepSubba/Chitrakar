@@ -3600,6 +3600,16 @@ fn gathered(
         }) {
             return none!();
         }
+        // An outline round a faded layer held to another is worked out from
+        // what each lets through at a pixel (`outline_faded`).
+        if under.is_some()
+            && worn_opacity < 1.0
+            && effects_here.iter().any(
+                |e| matches!(e, chitrakar_doc::Effect::Outline { width, opacity, .. } if *width > 0.0 && *opacity > 0.0),
+            )
+        {
+            return none!();
+        }
         let worn_opacity =
             worn_opacity * under.map_or(1.0, |b| chitrakar_render::held_at_most(doc, b));
         let shadings: Vec<Shading> = effects_here
@@ -4666,6 +4676,8 @@ fn gathered(
         NodeKind::Text(spec) => {
             text(doc, spec, t, alpha, out)?;
         }
+        // (One brought down by a blend is the reference's.)
+        NodeKind::Adjustment(_) if node.blend != BlendMode::Normal => return none!(),
         NodeKind::Adjustment(adj) => {
             // An adjustment rewrites what is composited below it,
             // weighted by its own opacity and its mask. It reads
@@ -5460,12 +5472,26 @@ fn gathered(
                 // layer's coverage, so they go on a pass of their own
                 // beforehand and the stamp is left an ordinary picture
                 // to bring down.
+                // An outline fades with its layer (`outline_faded`): it
+                // reads the layer's coverage too, and the layer's whole.
+                let faded = matches!(s.spread, Spread::Band { .. }) && worn_opacity < 1.0;
                 let carried = [
                     s.offset[0],
                     s.offset[1],
-                    if s.inside { 1.0 } else { 0.0 },
+                    if s.inside {
+                        1.0
+                    } else if faded {
+                        2.0
+                    } else {
+                        0.0
+                    },
                     owed,
                 ];
+                let whole_of = if faded {
+                    [worn_opacity, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0; 4]
+                };
                 // The spread goes with the offset: whichever pass reads
                 // the field at it gains what it read.
                 let gain = [s.gain[0], s.gain[1], 0.0];
@@ -5492,7 +5518,7 @@ fn gathered(
                         let (params, tint, extra) = lit_by(lit);
                         out.push(page_quad(on, 1.0, params, tint, extra))
                     }
-                    (true, None) => out.push(page_quad(on, 1.0, carried, [0.0; 4], gain)),
+                    (true, None) => out.push(page_quad(on, 1.0, carried, whole_of, gain)),
                     (false, _) => 0..0,
                 };
                 let quad = match s.lit {
@@ -5508,13 +5534,13 @@ fn gathered(
                         } else {
                             carried
                         },
-                        [0.0; 4],
+                        if blended { [0.0; 4] } else { whole_of },
                         if blended { [0.0; 3] } else { gain },
                     )),
                 };
                 Painted {
                     over: s.over,
-                    inside: s.inside,
+                    inside: s.inside || faded,
                     band: matches!(s.spread, Spread::Band { .. }),
                     settle,
                     field,
@@ -7048,7 +7074,20 @@ fn adjustment_of(doc: &Document, adj: &chitrakar_doc::Adjustment) -> Option<Adju
             [4.0, *in_black, *in_white, *gamma],
             [*out_black, *out_white, if *shown { 1.0 } else { 0.0 }, 0.0],
         ),
-        A::WhiteBalance { temperature, tint } => plain([5.0, *temperature, *tint, 0.0], [0.0; 4]),
+        A::WhiteBalance {
+            temperature,
+            tint,
+            whole: true,
+        } => {
+            // The gains worked out where the CPU works them out.
+            let [r, g, b] = chitrakar_render::balance_gains(*temperature, *tint);
+            plain([5.0, 0.0, 0.0, 1.0], [r, g, b, 0.0])
+        }
+        A::WhiteBalance {
+            temperature,
+            tint,
+            whole: false,
+        } => plain([5.0, *temperature, *tint, 0.0], [0.0; 4]),
         A::Vibrance { amount } => plain([6.0, *amount, 0.0, 0.0], [0.0; 4]),
         A::BlackAndWhite { red, green, blue } => plain([7.0, *red, *green, *blue], [0.0; 4]),
         A::Invert { amount } => plain([8.0, *amount, 0.0, 0.0], [0.0; 4]),
@@ -14755,6 +14794,7 @@ mod tests {
             A::WhiteBalance {
                 temperature: 0.4,
                 tint: -0.2,
+                whole: false,
             },
             A::Vibrance { amount: 0.7 },
             // Weights that do not add to one, so that the normalizing is
@@ -20278,9 +20318,10 @@ mod tests {
             // to build an effect from on a layer that rewrites what is
             // under it. Handing the page back for an effect that changes
             // nothing was a page declined for no reason.
-            [true, true, true, true, true, true], // adjustment
-            [true, true, true, true, true, true], // filter
-            [true, true, true, true, true, true], // copy
+            // (One brought down by a blend is the reference's to work.)
+            [true, true, false, true, true, true], // adjustment
+            [true, true, true, true, true, true],  // filter
+            [true, true, true, true, true, true],  // copy
         ];
         let mut wrong = Vec::new();
         for (k, kind) in KINDS.iter().enumerate() {
@@ -21851,7 +21892,11 @@ mod tests {
         }
         for seed in [830, 1115, 2924, 2956, 3186, 4204] {
             let doc = chitrakar_doc::fixture::page(seed);
-            if lit_apart_somewhere(&doc) {
+            // (3186 has an adjustment brought down by a blend.)
+            let blended = |n: &Node| {
+                matches!(n.kind, NodeKind::Adjustment(_)) && n.blend != BlendMode::Normal
+            };
+            if lit_apart_somewhere(&doc) || doc.nodes().any(|(_, n)| blended(n)) {
                 assert!(!GpuRenderer::can_render(&doc), "page {seed} is handed back");
                 continue;
             }

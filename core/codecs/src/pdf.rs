@@ -209,6 +209,30 @@ const KAPPA: f32 = 0.552_284_8;
 pub struct PrintMarks {
     pub bleed: f32,
     pub crop_marks: bool,
+    /// How good a JPEG a photograph is written as, of a hundred; nought
+    /// writes it exactly, which is six or eight times as large.
+    pub jpeg: u8,
+}
+
+/// Whether pixels are a photograph's, which a JPEG is made for: few of them
+/// the same as the one beside them. A drawing or a screenshot, whose are
+/// nearly all, shows what a JPEG does to an edge and is smaller without.
+fn like_a_photograph(width: usize, height: usize, rgba8: &[u8]) -> bool {
+    if width < 64 || height < 64 {
+        return false;
+    }
+    let (mut pairs, mut same) = (0usize, 0usize);
+    for y in (0..height).step_by((height / 64).max(1)) {
+        let row = &rgba8[y * width * 4..(y + 1) * width * 4];
+        for two in row.windows(8).step_by(4) {
+            if two[3] == 0 || two[7] == 0 {
+                continue;
+            }
+            pairs += 1;
+            same += usize::from(two[..3] == two[4..7]);
+        }
+    }
+    pairs > 0 && same * 2 < pairs
 }
 
 /// The box `t` carries `b` into.
@@ -1803,12 +1827,34 @@ impl Page {
             String::new()
         };
         debug_assert_eq!(alpha.len(), n);
+        // A photograph as a JPEG, unless it is wanted exactly: eight of them
+        // on an A2 page came to 281 MB. (Never one in a press's inks, which
+        // is written for being right.)
+        let jpeg = self.marks.jpeg > 0
+            && self.separate.is_none()
+            && width <= 65_535
+            && height <= 65_535
+            && like_a_photograph(width as usize, height as usize, rgba8);
+        let lossy = jpeg
+            .then(|| {
+                let mut out = std::io::Cursor::new(Vec::new());
+                let quality = self.marks.jpeg.min(100);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+                    .encode(&samples, width, height, image::ExtendedColorType::Rgb8)
+                    .ok()?;
+                Some(out.into_inner())
+            })
+            .flatten();
+        let (filter, bytes) = match lossy {
+            Some(bytes) => ("DCTDecode", bytes),
+            None => ("FlateDecode", deflate(&samples)?),
+        };
         let obj = self.push(&stream_object(
             &format!(
                 "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
-                 /ColorSpace {space} /BitsPerComponent 8 /Interpolate true /Filter /FlateDecode{smask}"
+                 /ColorSpace {space} /BitsPerComponent 8 /Interpolate true /Filter /{filter}{smask}"
             ),
-            &deflate(&samples)?,
+            &bytes,
         ));
         let name = format!("Im{}", self.xobjects.len() + 1);
         self.xobjects.push((name.clone(), obj));
@@ -5852,6 +5898,7 @@ mod tests {
             PrintMarks {
                 bleed: 9.0,
                 crop_marks: true,
+                ..PrintMarks::default()
             },
             "marked",
         );
@@ -5903,6 +5950,7 @@ mod tests {
             PrintMarks {
                 bleed: 9.0,
                 crop_marks: false,
+                ..PrintMarks::default()
             },
             "bled",
         );
@@ -6208,6 +6256,7 @@ mod tests {
             PrintMarks {
                 bleed: 9.0,
                 crop_marks: false,
+                ..PrintMarks::default()
             },
         )
         .unwrap();
@@ -10088,5 +10137,53 @@ mod tests {
             }
         }
         assert!(asked > 1000, "asked of enough of it ({asked})");
+    }
+
+    /// A photograph goes in as a JPEG where it may, and a flat picture and
+    /// one asked for exactly do not.
+    #[test]
+    fn a_photograph_is_written_as_a_jpeg() {
+        let page = |flat: bool| {
+            let mut doc = Document::new(200, 200, chitrakar_color::ColorMode::Rgb);
+            let mut px = Vec::new();
+            for y in 0..200u32 {
+                for x in 0..200u32 {
+                    let v = if flat { 90 } else { x * 7 + y * 3 + x * y / 9 };
+                    px.extend([(v % 251) as u8, (x + y / 2) as u8, (y + x / 3) as u8, 255]);
+                    if flat {
+                        let at = px.len() - 4;
+                        px[at..].copy_from_slice(&[90, 40, 20, 255]);
+                    }
+                }
+            }
+            let id = doc.add_resource(200, 200, px);
+            let raster = chitrakar_doc::RasterRef {
+                resource_id: id,
+                width: 200,
+                height: 200,
+                corners: None,
+                develop: None,
+            };
+            doc.apply(Command::AddNode {
+                parent: doc.root(),
+                index: 0,
+                node: Box::new(chitrakar_doc::Node::raster("photo", raster)),
+            })
+            .unwrap();
+            doc
+        };
+        let has = |pdf: &[u8]| pdf.windows(9).any(|w| w == b"DCTDecode");
+        let write = |doc: &Document, jpeg: u8| {
+            let marks = PrintMarks {
+                jpeg,
+                ..PrintMarks::default()
+            };
+            export_pdf_document_marked(doc, marks).unwrap()
+        };
+        let photo = page(false);
+        let (lossy, exact) = (write(&photo, 92), write(&photo, 0));
+        assert!(has(&lossy) && !has(&exact));
+        assert!(lossy.len() < exact.len());
+        assert!(!has(&write(&page(true), 92)), "a flat one is kept exact");
     }
 }

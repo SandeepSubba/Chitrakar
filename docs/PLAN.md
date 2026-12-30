@@ -855,6 +855,9 @@ without reading anything else.*
      The hundred-and-sixty-ninth, of what that one had no room for: a Photoshop
      file's adjustment layers and effects, a brush's opacity, Add and Linear
      light, and Levels that do what the graph over them shows.
+     The hundred-and-seventieth, a first week's jobs: a change in the panel
+     reaching every layer picked, adjustments with a blend, a PDF of photographs
+     a sixth the size, Print, and an outline that fades with its layer.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13784,6 +13787,43 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventieth audit (December 2026).** The two rounds before were
+  checked again, and a first week's jobs were done on the page: a flyer, a logo, a
+  poster of eight photographs, a retouch, a file from Photoshop and back.
+  *Several at once*: what the Text panel or a shape's changes goes to every picked
+  layer of the kind (`changedLike` in App.tsx: only what was changed, each keeping
+  the rest of its own; never its words or its shape, nor a fill or a line put on or
+  taken off), and an effect to all of them; it changed the first and said nothing
+  loud enough. *Adjustments* take a blend (`blend_onto_itself`; the graphics card
+  hands such a page back), which a Photoshop file has and lost; a folder of
+  adjustments that is faded or masked hands that on to them; and Photoshop's Fill
+  keeps its effects. An *outline* fades with its layer and does not show through
+  it (`outline_faded`, in the GPU and the SVG as well), so a faded, outlined layer
+  of an older document looks different, and so does an adjustment that had been
+  given a blend, which did nothing. New *white balance* layers work the whole
+  picture as a camera's temperature does (`WhiteBalance::whole`); one made before
+  works as it did. *Resize page* is one step with its resolution
+  (`Command::SetDpi`), and an undo puts both back.
+  *Out*: a PDF writes photographs as JPEGs unless told to write them exactly
+  (`PrintMarks::jpeg`, `like_a_photograph`; drawings, flat pictures and a press's
+  inks always exactly); File › Print… (Ctrl+P) prints the page and not the panels
+  round it; Copy as image copies what is picked by itself, as Export does; setups
+  keep whether the page went with it and whether it was on white; the PSD note says
+  text and shapes go as pixels. *In*: an SVG's letters no font here has are said,
+  and one added by any name is used for them; a rule of its style sheet keeps the
+  selectors that are read. A variable font's bold, which is the same file as its
+  plain, is made from the plain. And: lengths past a slider's end can be typed, new
+  effects are of a size with the page, text along a path can be centred on it, a
+  soft selection grown stays soft, and the font window keeps the keyboard.
+  Left, and known: twenty 24-megapixel photographs saved in one document reopen
+  with one not shown (the engine's memory ends at 4 GB); a photograph cannot be
+  replaced in its frame, JPEGs have no batch, and there is no red-eye tool; a
+  variable font has its default weight only; kept fonts cannot be taken off the
+  list; layers do not paste across tabs; Contract pulls a selection in from the
+  page's edge too; a clone from outside a grounded frame is missing in a PSD; a
+  clipped adjustment on a faded base differs from Photoshop's; there is no Hard
+  mix. And half-clear layers mix in light, paler than Photoshop's and a browser's:
+  the owner's to decide, since every document with one would look different.
   **A hundred-and-sixty-ninth audit (December 2026).** The limits the last one wrote
   down. A Photoshop file's adjustment layers come in as the editor's own
   (`psd_looks.rs`): Levels, Invert, Posterize, Exposure, a gradient map and a mixer
@@ -13809,7 +13849,7 @@ without reading anything else.*
   Limits written down: Hard mix, Darker and Lighter colour are not here; Selective colour, a colour lookup's table, a stroke inside or
   astride its edge, a gradient's or a pattern's stroke or overlay, and satin are only
   said; a shadow in a colour is laid and not multiplied; a layer's Fill fades its
-  effects with it; there is no brush flow.
+  effects with it (until the hundred-and-seventieth); there is no brush flow.
   **A hundred-and-sixty-eighth audit (December 2026).** What the round before found
   and had no room for: the Font list ends in the fonts on this computer
   (`localFonts.ts`, `FontDialog.tsx`: Chrome's and Edge's own list, or the shell's,

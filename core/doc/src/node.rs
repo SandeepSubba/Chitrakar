@@ -1400,9 +1400,18 @@ pub enum Adjustment {
     /// other way a light source strays, green against magenta. Both act
     /// on the linear channels, which is where a light's colour actually
     /// lives.
+    ///
+    /// With `whole` they are powers rather than shares: from end to end the
+    /// temperature takes red against blue eight times either way, which is
+    /// as far as candlelight wants, and a grey stays as bright as it was.
+    /// Without it, as in a document from before it was, a channel is taken
+    /// half way up or down at the most and the brightness goes with it: a
+    /// room lit by a lamp could not be made neutral at all.
     WhiteBalance {
         temperature: f32,
         tint: f32,
+        #[serde(default)]
+        whole: bool,
     },
     /// Saturation that leaves the already-vivid alone: the further a
     /// colour is from grey, the less of the change it takes. That is

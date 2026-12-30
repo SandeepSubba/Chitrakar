@@ -362,7 +362,10 @@ put in the document);
 `prefs.exportSetups` keeps a window's answers by name
 as chips above the formats; the area "Each kept region" writes a file per
 region the document keeps by name (`Session::kept_region_png` reads one
-where it is kept, so exporting moves neither the selection nor history). Above four megapixels it waits to be asked. Two exports
+where it is kept, so exporting moves neither the selection nor history). Above four megapixels it waits to be asked. A PDF's photographs are
+JPEGs (`prefs.pdfPictures`, `PrintMarks::jpeg`; told from drawings by
+`like_a_photograph`), and File › Print… prints the page's picture from a
+frame of its own (`printPage`). Two exports
 are still menu rows and should stay that way: a frame's export multiple
 and its name are the *document's* (`export_scale`), which the window's
 own scale cannot express.

@@ -26,6 +26,7 @@ export function FontDialog({
   const [asked, setAsked] = useState("");
   const [picked, setPicked] = useState(0);
   const list = useRef<HTMLUListElement>(null);
+  const find = useRef<HTMLInputElement>(null);
   useEffect(() => {
     let there = true;
     localFamilies().then(
@@ -68,6 +69,7 @@ export function FontDialog({
       >
         <h2>Fonts on this computer</h2>
         <input
+          ref={find}
           type="search"
           autoFocus
           value={asked}
@@ -95,7 +97,13 @@ export function FontDialog({
                 role="option"
                 aria-selected={i === at}
                 className={i === at ? "picked" : ""}
-                onClick={() => setPicked(i)}
+                // (The keys stay with the window: a press on a row took them
+                // to the page, and the arrows and Enter did nothing.)
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setPicked(i);
+                  find.current?.focus({ preventScroll: true });
+                }}
                 onDoubleClick={() => !busy && onUse(f)}
               >
                 <span className="font-name">{f.family}</span>

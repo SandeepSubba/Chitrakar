@@ -130,7 +130,7 @@ const FORMATS: Record<
     scales: false,
     area: false,
     shows: false,
-    note: "Layers for Photoshop: groups, names, opacity, blend modes, hidden layers and clipping, as Photoshop's own.",
+    note: "Layers for Photoshop: groups, names, opacity, blend modes, hidden layers and clipping, as Photoshop's own. Text and shapes go as pixels, and adjustments as pictures of what they do.",
   },
 };
 
@@ -570,7 +570,7 @@ export function ExportDialog({
     switch (format) {
       case "pdf":
         // Asked for no bleed and no marks, this is the PDF it always was.
-        return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks);
+        return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures);
       case "svg":
         return session.export_svg();
       // CMYK through the press profile when there is one; RGB, with its
@@ -627,6 +627,7 @@ export function ExportDialog({
     prefs.jpegQuality,
     prefs.pdfBleed,
     prefs.pdfCropMarks,
+    prefs.pdfPictures,
     session,
     selectionBounds,
   ]);
@@ -733,7 +734,7 @@ export function ExportDialog({
   // any of it puts the question back.
   useEffect(
     () => setMeasure(0),
-    [format, area, scale, prefs.jpegQuality, prefs.pdfBleed, prefs.pdfCropMarks, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, prefs.exportAround, prefs.exportOnWhite],
+    [format, area, scale, prefs.jpegQuality, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, prefs.exportAround, prefs.exportOnWhite],
   );
 
   // Named for its size where a size was asked for — `-2048` — rather
@@ -865,7 +866,11 @@ export function ExportDialog({
               (longEdge > 0 || st.scale === (set ? 0 : scale)) &&
               (format !== "jpeg" || st.jpegQuality === prefs.jpegQuality) &&
               (format !== "pdf" ||
-                (st.pdfBleed === prefs.pdfBleed && st.pdfCropMarks === prefs.pdfCropMarks)) &&
+                (st.pdfBleed === prefs.pdfBleed &&
+                  st.pdfCropMarks === prefs.pdfCropMarks &&
+                  (st.pdfPictures === undefined || st.pdfPictures === prefs.pdfPictures))) &&
+              (area !== "selection" || st.around === undefined || st.around === prefs.exportAround) &&
+              (!canBeClear || st.onWhite === undefined || st.onWhite === prefs.exportOnWhite) &&
               (st.sharpen === undefined || st.sharpen === prefs.exportSharpen) &&
               (st.watermark === undefined || st.watermark === prefs.exportWatermark.on) &&
               (st.cameraData === undefined || st.cameraData === prefs.exportCameraData);
@@ -903,8 +908,15 @@ export function ExportDialog({
                     // A PDF kept for a press brings that press back; any
                     // other setup leaves what the PDF was last asked alone.
                     ...(st.format === "pdf"
-                      ? { pdfBleed: st.pdfBleed, pdfCropMarks: st.pdfCropMarks }
+                      ? {
+                          pdfBleed: st.pdfBleed,
+                          pdfCropMarks: st.pdfCropMarks,
+                          ...(st.pdfPictures !== undefined ? { pdfPictures: st.pdfPictures } : {}),
+                        }
                       : {}),
+                    // (Kept too: a logo kept clear came out on white.)
+                    ...(st.around !== undefined ? { exportAround: st.around } : {}),
+                    ...(st.onWhite !== undefined ? { exportOnWhite: st.onWhite } : {}),
                     // And how it was finished: kept and not given back, a
                     // setup said it was in hand with the watermark and the
                     // sharpening it was kept with both gone.
@@ -963,6 +975,9 @@ export function ExportDialog({
                 sharpen: prefs.exportSharpen,
                 watermark: prefs.exportWatermark.on,
                 cameraData: prefs.exportCameraData,
+                ...(format === "pdf" ? { pdfPictures: prefs.pdfPictures } : {}),
+                ...(area === "selection" ? { around: prefs.exportAround } : {}),
+                ...(canBeClear ? { onWhite: prefs.exportOnWhite } : {}),
               };
               setPrefs({ exportSetups: [...prefs.exportSetups, kept] });
             }}
@@ -1226,6 +1241,19 @@ export function ExportDialog({
               />
               Crop marks
             </label>
+            {/* (In a press's inks they are always exact.) */}
+            {!(session.cmyk && hasIcc) && <label title="How photographs are written: a JPEG is a sixth of the size or less, and drawings and flat pictures are always kept exactly">
+              Photographs
+              <select
+                value={prefs.pdfPictures}
+                onChange={(e) => setPrefs({ pdfPictures: Number(e.target.value) })}
+                aria-label="Photographs"
+              >
+                <option value={92}>High quality</option>
+                <option value={80}>Smaller file</option>
+                <option value={0}>Exact, largest</option>
+              </select>
+            </label>}
           </div>
         )}
 

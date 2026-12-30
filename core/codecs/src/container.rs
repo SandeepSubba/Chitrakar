@@ -4023,6 +4023,7 @@ mod tests {
                 chitrakar_doc::Adjustment::WhiteBalance {
                     temperature: 0.3,
                     tint: -0.2,
+                    whole: false,
                 },
             )),
         );

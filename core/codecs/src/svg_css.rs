@@ -344,7 +344,14 @@ fn rewritten(css: &str, inline: bool, said: &mut dyn FnMut(&str, &str) -> Said) 
             b'(' | b'[' => deep += 1,
             b')' | b']' => deep = deep.saturating_sub(1),
             b'{' if deep == 0 => {
-                out.push_str(&css[from..=i]);
+                match read_of(&css[from..i]) {
+                    Some(some) if !inline => {
+                        skipped = true;
+                        out.push_str(&some);
+                        out.push('{');
+                    }
+                    _ => out.push_str(&css[from..=i]),
+                }
                 from = i + 1;
                 level += 1;
             }
@@ -371,6 +378,48 @@ fn rewritten(css: &str, inline: bool, said: &mut dyn FnMut(&str, &str) -> Said) 
     let whole = deep == 0 && quote.is_none();
     one(&css[from..], &mut out, whole && (inline || level > 0));
     (changed || skipped).then_some(out)
+}
+
+/// A rule's list of selectors without those the reader does not take, an
+/// attribute's by its end or its middle (`[id$="-start"]`), where there are
+/// others: it lets the whole rule go for one, and what a diagram gives its
+/// `.marker` in one breath with such a one was lost, the arrows black.
+/// `None` where every one is read, or none is.
+fn read_of(list: &str) -> Option<String> {
+    if !(list.contains("$=") || list.contains("*=")) || list.trim_start().starts_with('@') {
+        return None;
+    }
+    let (mut deep, mut quote, mut from) = (0usize, None, 0);
+    let mut parts = Vec::new();
+    let mut escaped = false;
+    for (i, c) in list.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (c, quote) {
+            ('\\', _) => escaped = true,
+            (_, Some(q)) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            ('"' | '\'', None) => quote = Some(c),
+            ('(' | '[', None) => deep += 1,
+            (')' | ']', None) => deep = deep.saturating_sub(1),
+            (',', None) if deep == 0 => {
+                parts.push(&list[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&list[from..]);
+    let read: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|p| !(p.contains("$=") || p.contains("*=")))
+        .collect();
+    (!read.is_empty() && read.len() < parts.len()).then(|| read.join(","))
 }
 
 /// One declaration as it is to be written, or `None` as it stands.
@@ -1146,5 +1195,23 @@ mod tests {
         ] {
             assert_eq!(put(css), want, "{css}");
         }
+    }
+
+    /// A selector the reader does not take leaves its rule to the others:
+    /// the whole rule went, and with it a diagram's arrows.
+    #[test]
+    fn a_rule_keeps_the_selectors_that_are_read() {
+        assert_eq!(
+            read_of(r#".a rect, [id$="-x,y"] path , #b"#).as_deref(),
+            Some(".a rect, #b")
+        );
+        assert_eq!(read_of(".a, .b"), None);
+        assert_eq!(read_of(r#"[id$="x"]"#), None);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><style>.a, [id*="q"] path { fill: #ff0000 }</style><rect class="a" width="20" height="20"/></svg>"#;
+        let read = String::from_utf8(as_read(svg.as_bytes()).0.unwrap()).unwrap();
+        assert!(
+            read.contains("<style>.a{") && !read.contains("*="),
+            "{read}"
+        );
     }
 }

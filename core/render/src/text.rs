@@ -3434,6 +3434,50 @@ fn along_glyphs(spec: &TextSpec, scale: f32) -> (Vec<AlongGlyph>, String) {
     (out, line)
 }
 
+/// Where text along a path starts to stand at the path's start, its
+/// middle or its end (`to` nought, a half or one), as `along_offset`. A
+/// closed path has neither end: it starts, is centred or ends at its top,
+/// which is where words round a circle are looked for.
+pub fn along_start(spec: &TextSpec, to: f32) -> Option<f32> {
+    let line = spec.text.replace('\n', " ");
+    let (points, closed) = guide_points(spec)?;
+    let guide = Guide::new(points, closed, 1.0);
+    let total = guide.length();
+    let (shaped, _) = shape_line(&line, 0, spec, 1.0);
+    let wide = shaped
+        .iter()
+        .map(|g| g.x + g.advance)
+        .fold(0.0f32, f32::max);
+    if total <= 0.0 {
+        return None;
+    }
+    if !closed {
+        return Some(((total - wide) * to).max(0.0));
+    }
+    // The highest there is of it, or the middle of a level top: the longest
+    // stretch of it, which may go over where the path starts and ends. (A
+    // rectangle's start is a corner of its top, and words were centred on
+    // the corner.)
+    let high = guide.points.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+    let near = (total * 1e-3).max(1e-3);
+    const PARTS: usize = 1000;
+    let level = |i: usize| {
+        guide
+            .at(total * (i % PARTS) as f32 / PARTS as f32)
+            .is_some_and(|(p, _)| p[1] - high <= near)
+    };
+    let (mut best, mut run) = ((0usize, 0usize), 0usize);
+    for i in 0..PARTS * 2 {
+        run = if level(i) { run + 1 } else { 0 };
+        if run > best.1 && run <= PARTS {
+            best = (i + 1 - run, run);
+        }
+    }
+    let (first, long) = best;
+    let top = total * (first as f32 + long.saturating_sub(1) as f32 / 2.0) / PARTS as f32;
+    Some((top - wide * to).rem_euclid(total))
+}
+
 /// A glyph's outline leaned by `slant` and turned by `angle`, then scaled
 /// and placed like any other. The outline is in font units with y up, so
 /// a turn of `angle` on the page is a turn of `-angle` here.
@@ -7980,6 +8024,39 @@ mod tests {
         // The guide reads back flattened for exporters.
         let (pts, closed) = guide_points(&ring).unwrap();
         assert!(closed && pts.len() >= 16);
+    }
+
+    /// Words centred on a closed shape stand in the middle of its top,
+    /// wherever its outline starts, and between the ends of an open one.
+    #[test]
+    fn words_on_a_path_are_centred_on_its_top() {
+        let middle = |along: VectorShape, to: f32| {
+            let mut spec = spec("Round", 24.0);
+            spec.along = Some(along);
+            spec.along_offset = along_start(&spec, to).unwrap();
+            let b = bounds(&spec);
+            (b[0] + b[2]) / 2.0
+        };
+        let rect = VectorShape::Rect {
+            width: 400.0,
+            height: 200.0,
+            radius: 0.0,
+        };
+        assert!((middle(rect, 0.5) - 200.0).abs() < 4.0);
+        let round = VectorShape::Ellipse {
+            rx: 100.0,
+            ry: 100.0,
+        };
+        assert!((middle(round, 0.5) - 100.0).abs() < 4.0);
+        let line = VectorShape::Path {
+            points: vec![[0.0, 0.0], [300.0, 0.0]],
+            closed: false,
+            smooth: false,
+            handles: Vec::new(),
+            subpaths: Vec::new(),
+        };
+        assert!((middle(line.clone(), 0.5) - 150.0).abs() < 4.0);
+        assert!(middle(line, 1.0) > 250.0);
     }
 
     #[test]

@@ -120,7 +120,15 @@ export type Adjustment =
         blue: [number, number][];
       };
     }
-  | { WhiteBalance: { temperature: number; tint: number } }
+  | {
+      WhiteBalance: {
+        temperature: number;
+        tint: number;
+        /** Its ends as far as candlelight wants, a grey kept as bright;
+         * without it, as in a document from before, half a channel. */
+        whole?: boolean;
+      };
+    }
   | { Vibrance: { amount: number } }
   /** Monochrome, mixed by hand: the weights are normalized by their own
    * total, so moving one changes the mix and not the brightness. */
@@ -591,6 +599,7 @@ export type Command =
   | { SetStyleLink: { id: NodeId; style: string | null } }
   | { SetMask: { id: NodeId; mask: Mask | null } }
   | { SetEffects: { id: NodeId; effects: Effect[] } }
+  | { SetDpi: { dpi: number } }
   | { SetGuides: { guides: ({ Vertical: number } | { Horizontal: number })[] } }
   | { SetSwatches: { swatches: Swatch[] } }
   | { SetSelection: { selection: Mask | null } }

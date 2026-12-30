@@ -784,6 +784,7 @@ fn slots_of(cmd: &Command) -> Option<Vec<Slot>> {
             id, index, on_mask, ..
         } => Some(vec![Slot::Stroke(*id, *index, *on_mask)]),
         Command::SetGuides { .. } => Some(vec![Slot::Page("guides")]),
+        Command::SetDpi { .. } => Some(vec![Slot::Page("dpi")]),
         Command::SetSwatches { .. } => Some(vec![Slot::Page("swatches")]),
         Command::SetStyles { .. } => Some(vec![Slot::Page("styles")]),
         Command::SetRegions { .. } => Some(vec![Slot::Page("regions")]),
@@ -838,6 +839,7 @@ fn only_moved(cmd: &Command) -> Vec<(NodeId, Transform)> {
             | Command::SetName { .. }
             | Command::SetEffects { .. }
             | Command::SetGuides { .. }
+            | Command::SetDpi { .. }
             | Command::SetSwatches { .. }
             | Command::SetStyles { .. }
             | Command::SetRegions { .. }
@@ -1545,6 +1547,7 @@ impl Session {
             // Guides are not artwork: nothing renders them, so nothing
             // needs repainting when they change; nor does a lock.
             | Command::SetGuides { .. }
+            | Command::SetDpi { .. }
             // The palette is not one node's business either: a colour
             // standing for an entry can be anywhere, so a change to it is
             // dirty everywhere (see `apply_internal`) rather than
@@ -2206,6 +2209,7 @@ impl Session {
                 name(id)
             ),
             Command::MoveNode { id, .. } => format!("Move {}", name(id)),
+            Command::SetDpi { dpi } => format!("{dpi} dpi"),
             Command::SetGuides { guides } => {
                 if guides.is_empty() {
                     "Clear guides".into()
@@ -5446,8 +5450,8 @@ impl Session {
     /// what the layer said about itself (blend, mask, effects, place)
     /// and each of the two its fade, so a faded shape with a shadow
     /// still looks and casts as it did. Where a line runs over its fill
-    /// under a blend other than normal, or the shape is faded by half and
-    /// wears an outline, the group blends or fades the two as one
+    /// under a blend other than normal, or the shape is faded and wears an
+    /// outline, the group blends or fades the two as one
     /// picture where the layer did each in turn; that overlap is the
     /// one place the page can differ. One step in the history; the
     /// answer is the layer that took its place.
@@ -5554,13 +5558,10 @@ impl Session {
             // So each of the two fades as the layer did, and the group
             // casts its shadow from the same picture the layer did.
             //
-            // But not under an outline round a shape faded that far: it
-            // is drawn round where a layer is solid, which is half of what
-            // the group holds at most, and two pieces thinner than that
-            // left a hole of it in the middle of the shape. Then the group
-            // keeps the fade, and only the strip where the line runs over
-            // its fill can differ.
-            //
+            // But not under an outline, which fades with the layer that
+            // wears it: over two faded pieces it was whole, and showed
+            // through them. Then the group keeps the fade, and only the
+            // strip where the line runs over its fill can differ.
             let measured = self.fade_stays_on_the_group(&node);
             let mut group = node.clone();
             group.kind = NodeKind::Group;
@@ -5624,29 +5625,7 @@ impl Session {
     /// Whether a shape made two pieces by its stroke's outlining keeps its
     /// fade on the group they are in (`outline_stroke`).
     fn fade_stays_on_the_group(&self, node: &Node) -> bool {
-        let NodeKind::Vector {
-            fill,
-            stroke: Some(stroke),
-            gradient,
-            ..
-        } = &node.kind
-        else {
-            return false;
-        };
-        // Only where a paint the outline counted as solid no longer
-        // would be: one see-through of itself was never counted.
-        // A gradient has every strength between its stops as well: one
-        // from solid to clear had neither end in question, and the
-        // outline inside it moved.
-        let thinned = |(least, most): (f32, f32)| most >= 0.5 && least * node.opacity < 0.5;
-        let one = |c: &chitrakar_color::AuthoredColor| (c.alpha(), c.alpha());
-        let blended = gradient.iter().map(|g| {
-            g.stops().iter().fold((f32::MAX, 0.0f32), |(lo, hi), s| {
-                (lo.min(s.color.alpha()), hi.max(s.color.alpha()))
-            })
-        });
-        let paints = fill.iter().map(one).chain(blended);
-        paints.chain([one(&stroke.color)]).any(thinned)
+        node.opacity < 1.0
             && node
                 .effects
                 .iter()
@@ -7804,9 +7783,10 @@ impl Session {
     ///
     /// White balance is a gain per channel — red up and blue down as it
     /// warms, green against magenta for the tint — so making a colour
-    /// neutral is two equations in two unknowns and has an exact answer.
-    /// It is clamped to what the sliders can say, so a colour further
-    /// off than they reach gets as far as they go.
+    /// neutral is two equations in two unknowns and has an exact answer,
+    /// for a balance worked whole (`Adjustment::WhiteBalance`). It is held
+    /// to what the sliders can say, so a colour further off than they reach
+    /// gets as far as they go.
     ///
     /// `None` where there is nothing to balance: off the page, on a
     /// transparent pixel, or on one so dark that its colour is noise.
@@ -7857,17 +7837,17 @@ impl Session {
         if r + b < 1e-3 || g < 1e-3 {
             return Ok(None);
         }
-        // Red and blue move together and opposite: (1 + warm) and
-        // (1 - warm). Setting the two equal gives the warmth outright.
-        let warm = (b - r) / (b + r);
-        // Both ends then land on the same value, and the tint is what
-        // takes green to meet it.
-        let target = r * (1.0 + warm);
-        let mag = 1.0 - target / g;
-        Ok(Some([
-            (warm * 2.0).clamp(-1.0, 1.0),
-            (mag * 2.0).clamp(-1.0, 1.0),
-        ]))
+        Ok(Some(chitrakar_render::balance_for([r, g, b])))
+    }
+
+    /// The offset that stands a text layer at the start, the middle or the
+    /// end (nought, a half, one) of the path it goes along; `None` for text
+    /// along none.
+    pub fn along_start(&self, id: NodeId, to: f32) -> Option<f32> {
+        match &self.doc.node(id).ok()?.kind {
+            NodeKind::Text(spec) => chitrakar_render::text::along_start(spec, to),
+            _ => None,
+        }
     }
 
     /// The frame under a document point, if any — what a shape drawn
@@ -13130,6 +13110,51 @@ impl Session {
             clip,
             (w, h),
         );
+        // One soft by itself — a matte, a brushed region — is grown as it is
+        // and stays soft: cut at a half and traced, a subject's hair was a
+        // hard edge after losing its fringe by a pixel. (By as far as a
+        // fringe is wide; past that it is read sharp, as a wand's is.)
+        let itself_soft = matches!(
+            region.kind,
+            chitrakar_doc::MaskKind::Raster { .. } | chitrakar_doc::MaskKind::Painted { .. }
+        ) && cover.iter().filter(|c| (0.05..0.95).contains(*c)).count() > 64;
+        if itself_soft && by.abs() <= 12.0 {
+            let grown = chitrakar_render::grown_soft(cover, w, h, by);
+            if grown.iter().all(|c| *c < 0.5) {
+                return Err(EngineError::BadCommand(
+                    "shrinking that far leaves nothing picked out".into(),
+                ));
+            }
+            let mut rgba = Vec::with_capacity(grown.len() * 4);
+            for c in &grown {
+                let g = chitrakar_color::linear_to_srgb8(c.clamp(0.0, 1.0));
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+            let resource_id = self.doc.add_resource(w, h, rgba);
+            self.apply_labeled(
+                Command::SetSelection {
+                    selection: Some(Box::new(chitrakar_doc::Mask {
+                        kind: chitrakar_doc::MaskKind::Raster {
+                            resource_id,
+                            width: w,
+                            height: h,
+                            transform: Transform::default(),
+                        },
+                        invert: false,
+                        feather: region.feather,
+                    })),
+                },
+                Some(
+                    if by > 0.0 {
+                        "Grow what is picked"
+                    } else {
+                        "Shrink what is picked"
+                    }
+                    .into(),
+                ),
+            )?;
+            return Ok(true);
+        }
         let inside: Vec<bool> = cover.iter().map(|c| *c >= 0.5).collect();
         let rings =
             chitrakar_render::trace_pixels(&chitrakar_render::grown(&inside, w, h, by), w, h);
@@ -19215,13 +19240,15 @@ impl Session {
     /// carried `bleed_mm` past its trim, with crop marks at its corners
     /// when asked, and its trim and bleed said in its boxes. Millimetres
     /// because that is how a printer asks for a bleed; the document's
-    /// resolution turns them into its pixels. Asked for neither, it is
-    /// the PDF [`Session::export_pdf`] writes.
+    /// resolution turns them into its pixels. Photographs go in as JPEGs
+    /// of quality `jpeg`, or exactly at nought. Asked for none of it, it
+    /// is the PDF [`Session::export_pdf`] writes.
     pub fn export_pdf_marked(
         &self,
         frames: bool,
         bleed_mm: f32,
         crop_marks: bool,
+        jpeg: u8,
     ) -> Result<Vec<u8>, EngineError> {
         self.room_to_write()?;
         let dpi = if self.doc.meta.dpi.is_finite() && self.doc.meta.dpi > 0.0 {
@@ -19236,6 +19263,7 @@ impl Session {
                 0.0
             },
             crop_marks,
+            jpeg,
         };
         if frames {
             chitrakar_codecs::export_pdf_frames_marked(&self.doc, marks)
@@ -19886,6 +19914,25 @@ impl Session {
             }
             false
         };
+        // Everything a kept copy draws, and whatever holds it.
+        let mut originals: std::collections::HashSet<NodeId> = Default::default();
+        let mut look: Vec<NodeId> = kept.iter().copied().collect();
+        let mut seen: std::collections::HashSet<NodeId> = Default::default();
+        while let Some(id) = look.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Ok(NodeKind::Instance { of, .. }) = self.doc.node(id).map(|n| &n.kind) {
+                look.push(*of);
+                let mut at = Some(*of);
+                while let Some(i) = at {
+                    originals.insert(i);
+                    at = self.doc.parent_of(i);
+                }
+            }
+            look.extend(self.doc.children_of(id).unwrap_or(&[]));
+        }
+        let far = 4.0 * self.doc.meta.width.max(self.doc.meta.height) as f32 + 10_000.0;
         let mut cmds = Vec::new();
         for up in open
             .iter()
@@ -19911,6 +19958,26 @@ impl Session {
             }
             for s in self.doc.children_of(up)? {
                 if !kept.contains(s) && !open.contains(s) && self.doc.node(*s)?.visible {
+                    // What a kept copy is a copy of is put out of sight
+                    // rather than hidden, since a copy of what is hidden is
+                    // hidden with it: a badge duplicated went out as a clear
+                    // picture. A copy draws it where the copy is, wherever
+                    // it stands itself.
+                    if originals.contains(s) {
+                        let node = self.doc.node(*s)?;
+                        let away = Transform::translation(-far, -far);
+                        cmds.push(Command::SetTransform {
+                            id: *s,
+                            transform: away.compose(node.transform),
+                        });
+                        if let Some(mask) = &node.mask {
+                            cmds.push(Command::SetMask {
+                                id: *s,
+                                mask: Some(Box::new(mask.moved_through(away))),
+                            });
+                        }
+                        continue;
+                    }
                     cmds.push(Command::SetVisible {
                         id: *s,
                         visible: false,
@@ -21605,6 +21672,38 @@ impl Session {
             width,
             height,
         })
+    }
+
+    /// The page resampled by `factor` and its resolution set, as one step:
+    /// set outside the history, the resolution stayed when the resample was
+    /// taken back, and the page was a third of the size on paper.
+    pub fn resample(&mut self, factor: f32, dpi: f32) -> Result<(), EngineError> {
+        if !(dpi.is_finite() && (1.0..=9600.0).contains(&dpi)) {
+            return Err(EngineError::BadCommand(format!(
+                "resolution {dpi} is out of range (1..=9600 dpi)"
+            )));
+        }
+        if !(factor.is_finite() && factor > 0.0) {
+            return Err(EngineError::BadCommand(
+                "a scale must be a positive number".into(),
+            ));
+        }
+        let mut cmds = Vec::new();
+        if dpi != self.doc.meta.dpi {
+            cmds.push(Command::SetDpi { dpi });
+        }
+        if (factor - 1.0).abs() > 1e-6 {
+            cmds.push(Command::ScaleCanvas {
+                factor,
+                width: (self.doc.meta.width as f32 * factor).round().max(1.0) as u32,
+                height: (self.doc.meta.height as f32 * factor).round().max(1.0) as u32,
+            });
+        }
+        match cmds.len() {
+            0 => Ok(()),
+            1 => self.apply(cmds.remove(0)),
+            _ => self.apply_labeled(Command::Batch(cmds), Some("Resize page".into())),
+        }
     }
 
     /// The page a straighten by `degrees` would leave: the largest
@@ -42120,15 +42219,21 @@ mod tests {
             let before = shown_page(&s);
             s.outline_stroke(sq).unwrap();
             let after = shown_page(&s);
-            if fade >= 0.5 {
-                // Nothing changes but where the outline's curve meets a corner.
-                let off = before
-                    .iter()
-                    .zip(&after)
-                    .filter(|(p, q)| (0..4).any(|i| p[i].abs_diff(q[i]) > 8))
-                    .count();
-                assert!(off < 60, "{fade}: {off} pixels changed");
-            }
+            // Nothing changes but where the outline's curve meets a corner,
+            // and, faded, the strip where the line runs over its fill.
+            let strip = |i: usize| {
+                let (x, y) = (i as i32 % 200, i as i32 / 200);
+                let inside =
+                    |by: i32| (50 + by..150 - by).contains(&x) && (35 + by..115 - by).contains(&y);
+                fade < 1.0 && inside(-1) && !inside(13)
+            };
+            let off = before
+                .iter()
+                .zip(&after)
+                .enumerate()
+                .filter(|(i, (p, q))| !strip(*i) && (0..4).any(|i| p[i].abs_diff(q[i]) > 8))
+                .count();
+            assert!(off < 60, "{fade}: {off} pixels changed");
             for (x, y, what) in [(100, 75, "middle"), (100, 25, "outline"), (100, 5, "clear")] {
                 let i = y * 200 + x;
                 let far = furthest(&before[i..=i], &after[i..=i]);
@@ -55179,7 +55284,11 @@ mod tests {
                 index,
                 node: Box::new(Node::adjustment(
                     "balance",
-                    chitrakar_doc::Adjustment::WhiteBalance { temperature, tint },
+                    chitrakar_doc::Adjustment::WhiteBalance {
+                        temperature,
+                        tint,
+                        whole: true,
+                    },
                 )),
             })
             .unwrap();
@@ -55329,7 +55438,7 @@ mod tests {
         let mut session = Session::new(300, 300, ColorMode::Rgb);
         session.set_dpi(300.0).unwrap();
         let text = |frames, mm, marks| {
-            String::from_utf8_lossy(&session.export_pdf_marked(frames, mm, marks).unwrap())
+            String::from_utf8_lossy(&session.export_pdf_marked(frames, mm, marks, 0).unwrap())
                 .into_owned()
         };
         let bled = text(false, 3.0, false);

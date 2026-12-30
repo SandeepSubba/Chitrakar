@@ -2173,6 +2173,18 @@ fn effect_filter(
                     r#"<feFlood {}/><feComposite in2="{edge}" operator="in" result="{name}"/>"#,
                     tint(color, *opacity * under_at)
                 );
+                // Round a faded layer it fades with it, and is not under it
+                // (`outline_faded`): as much as the layer at its whole
+                // would have left of it, by its opacity less its cover.
+                let whole = node.opacity * least;
+                if node.opacity < 1.0 {
+                    let _ = write!(
+                        body,
+                        r#"<feComponentTransfer in="SourceAlpha" result="{name}k"><feFuncA type="linear" slope="-1" intercept="{whole}"/></feComponentTransfer><feComposite in="{name}" in2="{name}k" operator="in" result="{name}z"/>"#
+                    );
+                    under.push(format!("{name}z"));
+                    continue;
+                }
                 under.push(name);
             }
             chitrakar_doc::Effect::InnerShadow {

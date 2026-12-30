@@ -2044,6 +2044,7 @@ impl Document {
             | Command::SetBlendMode { .. }
             | Command::SetTransform { .. }
             | Command::SetGuides { .. }
+            | Command::SetDpi { .. }
             // A comp keeps where layers were, and no colour.
             | Command::SetComps { .. }
             // A kept style holds its colours flat, so a palette change
@@ -2761,6 +2762,10 @@ impl Document {
                     styles: styles_were,
                 });
                 Ok(Command::Batch(cmds))
+            }
+            Command::SetDpi { dpi } => {
+                let prev = std::mem::replace(&mut self.meta.dpi, dpi);
+                Ok(Command::SetDpi { dpi: prev })
             }
             Command::SetGuides { guides } => {
                 let prev = std::mem::replace(&mut self.guides, guides);
@@ -3487,6 +3492,12 @@ pub enum Command {
     SetEffects {
         id: NodeId,
         effects: Vec<Effect>,
+    },
+    /// The page's pixels an inch: what a millimetre of it is. Nothing on
+    /// it moves; with the page resampled it is one step, which taken back
+    /// leaves it the size on paper it was.
+    SetDpi {
+        dpi: f32,
     },
     /// Replace the document's guides. Whole-list, like effects: adding,
     /// moving and clearing one are then the same command with the same

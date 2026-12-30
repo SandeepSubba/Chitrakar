@@ -591,9 +591,14 @@ fn gradient_map(r: &mut Be) -> Option<Read> {
     if reverse {
         stops.reverse();
     }
+    // By the brightness of light, where Photoshop's goes by a grey of the
+    // shown values: the same on greys, and apart on strong colours.
+    let greys = stops
+        .iter()
+        .all(|s| matches!(&s.color, AuthoredColor::Srgb { r, g, b, .. } if r == g && g == b));
     Some(Read {
         adjustment: Adjustment::GradientMap { stops },
-        close: !(even && classic),
+        close: !(even && classic && greys),
         without: None,
     })
 }
@@ -659,7 +664,9 @@ pub(crate) fn adjustment(key: &[u8; 4], data: &[u8]) -> Option<Read> {
         b"grdm" => gradient_map(r),
         b"mixr" => mixer(r),
         b"nvrt" => same(Adjustment::Invert { amount: 1.0 }),
-        b"post" => same(Adjustment::Posterize {
+        // (Photoshop's bands are as wide each in what comes in, where these
+        // begin half way between their tones.)
+        b"post" => close(Adjustment::Posterize {
             levels: r.u16()?.clamp(2, 255) as f32,
         }),
         b"thrs" => close(Adjustment::Threshold {

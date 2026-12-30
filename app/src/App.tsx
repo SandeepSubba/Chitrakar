@@ -2673,6 +2673,11 @@ const nextPaint = () =>
  * no more places than it has: 48 rather than 48.00, 0.5 rather than
  * 0.50. In figures of one width, so the value does not shift as it is
  * dragged. */
+/** The sliders whose number is a length on the page, which may be typed
+ * past the slider's end. */
+const FREE_LENGTHS =
+  /^((Drop shadow|Inner shadow|Outer glow|Inner glow) (x|y|blur)|Outline width|Bevel size|Layer blur amount|Mask feather|Blur sigma|Distance|High pass radius|Stroke width|Path offset|Corner radius)$/;
+
 function SliderHead({
   label,
   value,
@@ -2722,7 +2727,11 @@ function SliderHead({
       setTyped(null);
       return;
     }
-    const to = Math.min(Number(slider.max), Math.max(Number(slider.min), at ? at(said) : said));
+    // A length is as long as it is typed: a shadow for a photograph six
+    // thousand pixels wide was held to forty, and nothing said.
+    const far = FREE_LENGTHS.test(slider.getAttribute("aria-label") ?? "") ? 2000 : 0;
+    const [least, most] = [Number(slider.min), Number(slider.max)];
+    const to = Math.min(Math.max(most, far), Math.max(least < 0 ? Math.min(least, -far) : least, at ? at(said) : said));
     if (Math.abs(to - Number(slider.value)) < 1e-9) {
       setTyped(null);
       return;
@@ -2735,6 +2744,8 @@ function SliderHead({
       // (To the number typed, and not the nearest of the slider's own steps.)
       const step = slider.step;
       slider.step = "any";
+      slider.max = String(Math.max(most, to));
+      slider.min = String(Math.min(least, to));
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(slider, String(to));
       slider.dispatchEvent(new Event("input", { bubbles: true }));
       slider.step = step;
@@ -3064,6 +3075,52 @@ const EFFECT_DERIVED: Partial<
   },
 };
 
+/** What was done to one layer's effects, `was` become `now`, done to
+ * another's: null for what does not carry over (their order). */
+function effectsLike(was: Effect[], now: Effect[], theirs: Effect[]): Effect[] | null {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  if (now.length === 0) return theirs.length > 0 ? [] : null;
+  if (now.length > was.length) return [...theirs, ...now.slice(was.length)];
+  /** Which of its kind the effect at `at` is, and where that one is there. */
+  const there = (at: number) => {
+    const kind = effectKind(was[at]);
+    const nth = was.slice(0, at).filter((e) => effectKind(e) === kind).length;
+    return theirs.map((e, i) => [effectKind(e), i] as const).filter(([k]) => k === kind)[nth]?.[1] ?? -1;
+  };
+  const at = was.findIndex((e, i) => !same(e, now[i]));
+  if (at < 0) return null;
+  const its = there(at);
+  if (its < 0) return null;
+  if (now.length < was.length) return theirs.filter((_, i) => i !== its);
+  if (effectKind(was[at]) !== effectKind(now[at]) || was.some((e, i) => i !== at && !same(e, now[i]))) return null;
+  const [a, b] = [effectBody(was[at]), effectBody(now[at])] as Record<string, unknown>[];
+  const body = { ...(effectBody(theirs[its]) as Record<string, unknown>) };
+  for (const k of Object.keys(b)) if (!same(a[k], b[k])) body[k] = b[k];
+  return theirs.map((e, i) => (i === its ? ({ [effectKind(e)]: body } as unknown as Effect) : e));
+}
+
+/** `theirs` with what changed between `was` and `now` changed the same:
+ * each part by itself, so that a border made wider keeps its colour. What a
+ * layer has no such part of is left alone, but for one put on or taken off. */
+function changedLike(was: unknown, now: unknown, theirs: unknown, skip?: ReadonlySet<string>): unknown {
+  const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  if (!plain(was) || !plain(now) || !plain(theirs)) return theirs;
+  const out = { ...theirs };
+  for (const k of new Set([...Object.keys(was), ...Object.keys(now)])) {
+    if (skip?.has(k)) continue;
+    const [a, b] = [was[k], now[k]];
+    if (JSON.stringify(a) === JSON.stringify(b)) continue;
+    if (plain(a) && plain(b)) {
+      if (plain(theirs[k])) out[k] = changedLike(a, b, theirs[k]);
+    } else if (a == null) {
+      if (theirs[k] == null) out[k] = b;
+    } else if (k in was && k in now) {
+      if (k in theirs || !plain(b)) out[k] = b;
+    }
+  }
+  return out;
+}
+
 /** What the picker offers beyond the effects themselves: a glow is a
  * shadow cast nowhere, in a light colour and hardened, so it is offered
  * by name and made as the shadow it is. */
@@ -3084,6 +3141,27 @@ function effectTitle(effect: Effect): string {
 
 /** A newly added effect, with defaults that read as the effect's name at
  * a glance rather than as nothing at all. */
+/** The parts of an effect that are lengths on the page. */
+const EFFECT_LENGTHS = new Set(["dx", "dy", "blur", "width", "size", "sigma"]);
+
+/** How much larger than a screen's a page is, in whole times: what the
+ * sliders' ends and a new effect's sizes go by. A shadow of six pixels on
+ * a camera's photograph could not be seen. */
+const pageTimes = ([w, h]: readonly [number, number]) => Math.max(1, Math.round(Math.max(w, h) / 1500));
+
+/** `newEffect` for a page `times` as large. */
+function newEffectFor(times: number, ...of: Parameters<typeof newEffect>): Effect {
+  const made = newEffect(...of);
+  if (times === 1) return made;
+  const kind = effectKind(made);
+  const body = effectBody(made) as Record<string, unknown>;
+  return {
+    [kind]: Object.fromEntries(
+      Object.entries(body).map(([k, v]) => [k, EFFECT_LENGTHS.has(k) && typeof v === "number" ? v * times : v]),
+    ),
+  } as unknown as Effect;
+}
+
 function newEffect(
   kind: EffectKind | keyof typeof EFFECT_PRESETS,
   color: AuthoredColor,
@@ -3643,7 +3721,7 @@ const COMMAND_ROWS = new Set([
   // The rows' own ids, which are not always their commands': New and the
   // two steps of Arrange were listed again under "Everything else" with
   // no chord, and one given a chord there showed two.
-  "new", "new-doc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "undo", "redo",
+  "new", "new-doc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "print", "undo", "redo",
   "cut", "copy", "paste", "duplicate", "copy-style", "paste-style",
   "find-replace", "select-all", "deselect", "pick-inverse", "bring-front", "send-back",
   "group", "ungroup", "clip", "zoom-in", "zoom-out", "actual-size", "fit",
@@ -5693,6 +5771,8 @@ export function App() {
   const refresh = useCallback(
     (s: WasmSession) => {
       setSaveTick((n) => n + 1);
+      // (An undo of a resize puts the resolution back with the size.)
+      setDocDpi(s.dpi);
       // Another edit made while Straighten or Feather stood open let its
       // preview go (`hold_preview`): the window has nothing left to
       // apply, and goes as its Cancel would.
@@ -10774,9 +10854,14 @@ export function App() {
           (selectedMask !== null &&
             (picked.kind === "adjustment" ||
               picked.kind === "filter" ||
-              ((near) => (picked.painted_mask ? near & 1 : near === 3))(
-                session.mask_near(picked.id, x, y, Math.max(paintSize * 2, (picked.painted_mask ? 12 : 40) / view.zoom)),
-              )) as boolean));
+              // (A mask not brushed by hand, only from where it hides: begun
+              // where the piece shows, a brush as wide as a cut-out is near
+              // its edge wherever it is pressed, and it showed what showed
+              // already, colour after colour, and nothing was seen to come.)
+              (picked.painted_mask
+                ? (session.mask_near(picked.id, x, y, Math.max(paintSize * 2, 12 / view.zoom)) & 1) === 1
+                : session.mask_near(picked.id, x, y, 0) === 1 &&
+                  session.mask_near(picked.id, x, y, Math.max(paintSize * 2, 40 / view.zoom)) === 3))));
       let layer: NodeId | null;
       // The eraser with nothing it can rub at — nothing picked, or a
       // locked layer — does nothing; it used to make an empty paint layer
@@ -13111,7 +13196,7 @@ export function App() {
     },
     "white-balance": {
       name: "White balance",
-      kind: { Adjustment: { WhiteBalance: { temperature: 0, tint: 0 } } },
+      kind: { Adjustment: { WhiteBalance: { temperature: 0, tint: 0, whole: true } } },
     },
     vibrance: {
       name: "Vibrance",
@@ -15176,6 +15261,9 @@ export function App() {
             return;
           case "export-window":
             setExportOpen(true);
+            return;
+          case "print":
+            printPage();
             return;
           case "preferences":
             setPrefsOpen(true);
@@ -17269,8 +17357,9 @@ export function App() {
   const colourGoesTo = ((): string | null => {
     const kind = selectedLayer?.kind;
     if (selectionSet.length < 2 || (kind !== "text" && kind !== "vector")) return null;
-    if (selectionSet.every((id) => layerAt(id)?.kind === kind)) return kind === "text" ? "them all" : "those that have one";
-    return kind === "text" ? "the text among them" : "the shapes among them that have one";
+    if (selectionSet.every((id) => layerAt(id)?.kind === kind))
+      return kind === "text" ? "how the text is set to them all" : "a fill or stroke to those that have one";
+    return kind === "text" ? "how the text is set to the text among them" : "a fill or stroke to the shapes among them that have one";
   })();
   /** The palette entry the picked layer's colour stands for, if it stands
    * for one. Shown on the entry itself: a colour reached for by name has
@@ -17368,7 +17457,22 @@ export function App() {
    * whole drag is one history entry. */
   const setEffects = (effects: Effect[], gesture = false) => {
     if (!selectedLayer) return;
-    const cmd: Command = { SetEffects: { id: selectedLayer.id, effects } };
+    let cmd: Command = { SetEffects: { id: selectedLayer.id, effects } };
+    // The same done to every other picked layer: a shadow added, one taken
+    // off, or one tuned, by what kind it is and which of its kind.
+    const others = selectionSet.filter((id) => id !== selectedLayer.id && blends(id) && layerAt(id)?.kind !== "adjustment");
+    if (session && others.length > 0) {
+      const more = others.flatMap((id): Command[] => {
+        try {
+          const theirs = JSON.parse(session.effects_json(id)) as Effect[];
+          const next = effectsLike(selectedEffects, effects, theirs);
+          return next ? [{ SetEffects: { id, effects: next } }] : [];
+        } catch {
+          return [];
+        }
+      });
+      if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+    }
     if (gesture) preview(cmd);
     else run(cmd);
   };
@@ -17989,6 +18093,41 @@ export function App() {
         if (more.length > 0) cmd = { Batch: [cmd, ...more] };
       }
     }
+    // And everything else set in the panel, given to the others of its kind:
+    // the font of three captions, the width of four lines. Only what was
+    // changed, each keeping the rest of its own; and nothing put on or taken
+    // off, nor what is a layer's own — its words, its shape.
+    if (session && others.length > 0 && was && typeof was === "object" && typeof kind === "object" && !("Batch" in cmd)) {
+      const of = "Vector" in was && "Vector" in kind ? "Vector" : "Text" in was && "Text" in kind ? "Text" : null;
+      if (of) {
+        const [a, b] = [(was as Record<string, object>)[of]!, (kind as Record<string, object>)[of]!];
+        const own = new Set(of === "Text" ? ["text", "runs", "along", "along_offset", "fill"] : ["shape", "fill", "gradient"]);
+        const line = (v: object) => ("stroke" in v ? !!v.stroke : true);
+        if (line(a) !== line(b)) own.add("stroke");
+        const corner = (v: object) => {
+          const shape = "shape" in v ? (v.shape as VectorShape) : null;
+          return shape && typeof shape === "object" && "Rect" in shape ? shape.Rect : null;
+        };
+        const [ra, rb] = [corner(a), corner(b)];
+        const rounded = !!ra && !!rb && ra.radius !== rb.radius && ra.width === rb.width && ra.height === rb.height;
+        const more = others.flatMap((id): Command[] => {
+          if (layerAt(id)?.kind !== (of === "Text" ? "text" : "vector")) return [];
+          try {
+            const k = JSON.parse(session.kind_json(id)) as Record<string, object>;
+            const theirs = k?.[of];
+            if (!theirs) return [];
+            let next = changedLike(a, b, theirs, own) as object;
+            const rect = corner(next);
+            if (rounded && rect) next = { ...next, shape: { Rect: { ...rect, radius: rb!.radius } } };
+            if (JSON.stringify(next) === JSON.stringify(theirs)) return [];
+            return [{ SetKind: { id, kind: { [of]: next } as NodeKind } }];
+          } catch {
+            return [];
+          }
+        });
+        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+      }
+    }
     if (gesture) preview(cmd);
     else run(cmd);
   };
@@ -18093,7 +18232,7 @@ export function App() {
     }
     if (read.length !== 2) return; // nothing there to balance
     setKind(
-      { Adjustment: { WhiteBalance: { temperature: read[0], tint: read[1] } } },
+      { Adjustment: { WhiteBalance: { ...adj.WhiteBalance, temperature: read[0], tint: read[1] } } },
       false,
     );
   };
@@ -18299,12 +18438,11 @@ export function App() {
   /** Whether a layer can be blended: an adjustment or a filter rewrites
    * what is under it and has nothing of its own to blend. */
   const blends = (id: NodeId) => {
-    const kind = layerAt(id)?.kind;
-    return kind !== "adjustment" && kind !== "filter";
+    return layerAt(id)?.kind !== "filter";
   };
   const setBlendOfSelection = (blend: BlendMode) => {
     // Given to the picked layers that can take it: a mode written onto
-    // an adjustment picked beside a shape did nothing, and stayed.
+    // a filter picked beside a shape did nothing, and stayed.
     const ids = selectionSet.filter(blends);
     if (!session || ids.length === 0) return;
     session.set_blend_of(new Float64Array(ids), blend);
@@ -18468,6 +18606,52 @@ export function App() {
     });
   };
 
+  /** The page on paper: its picture, handed to the browser's own print
+   * window on a sheet of the page's size. The browser's Print of the page
+   * it stands in printed the panels. */
+  const printPage = () => {
+    if (!session) return;
+    letHeldGo();
+    let png: Uint8Array;
+    try {
+      png = session.export_png();
+    } catch (err) {
+      alert(`Print: ${said(err)}`);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" }));
+    const dpi = session.dpi > 0 ? session.dpi : 72;
+    const [w, h] = [session.width, session.height].map((v) => `${((v / dpi) * 25.4).toFixed(2)}mm`);
+    const frame = document.createElement("iframe");
+    frame.setAttribute("aria-hidden", "true");
+    frame.title = "Print";
+    frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none";
+    const done = () => {
+      frame.remove();
+      URL.revokeObjectURL(url);
+    };
+    frame.onload = () => {
+      const inside = frame.contentWindow;
+      const picture = inside?.document.querySelector("img");
+      if (!inside || !picture) return done();
+      const print = () => {
+        // (Taken away as the next is printed, where nothing says it is over.)
+        inside.addEventListener("afterprint", () => window.setTimeout(done, 0));
+        inside.focus();
+        inside.print();
+      };
+      picture.decode().then(print, () => {
+        done();
+        alert("Print: the picture of the page could not be read back.");
+      });
+    };
+    document.querySelectorAll("iframe[title=Print]").forEach((old) => old.remove());
+    const title = fileName().replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+    // (A hair under the sheet's height, or a second one comes out blank.)
+    frame.srcdoc = `<!doctype html><title>${title}</title><style>@page{size:${w} ${h};margin:0}html,body{margin:0}img{display:block;width:${w};max-width:100vw;max-height:99.9vh;object-fit:contain}</style><img alt="" src="${url}">`;
+    document.body.append(frame);
+  };
+
   /** Every frame on the page, each as its own PNG at its own size —
    * what having frames is for. Named after the frame, so a page of them
    * comes out as a set of named pictures. */
@@ -18622,7 +18806,7 @@ export function App() {
     saveAs("PDF export", `${exportName()}-pages.pdf`, "application/pdf", () =>
       // The bleed and marks the export window was last left asking for:
       // a brochure goes to the same press as its pages.
-      session.export_pdf_marked(true, prefs.pdfBleed, prefs.pdfCropMarks),
+      session.export_pdf_marked(true, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures),
     );
   };
 
@@ -18652,10 +18836,17 @@ export function App() {
       ? [box[0], box[1], box[2] - box[0], box[3] - box[1]]
       : [0, 0, 0, 0];
     if (!region && !(w > 0 && h > 0)) return;
+    // By themselves, as Export writes them, unless it was last told to have
+    // what is round them too: a logo copied came with the page behind it.
+    const alone = !region && !prefs.exportAround;
     try {
-      const png = region
-        ? session.selection_png(1)
-        : session.export_png_at(1, x, y, w, h);
+      let png: Uint8Array;
+      try {
+        if (alone) session.only_these(new Float64Array(selectionSet));
+        png = region ? session.selection_png(1) : session.export_png_at(1, x, y, w, h);
+      } finally {
+        if (alone) session.all_again();
+      }
       const blob = new Blob([png as BlobPart], { type: "image/png" });
       await navigator.clipboard.write([
         new ClipboardItem({ "image/png": blob }),
@@ -21088,9 +21279,18 @@ export function App() {
       const kept: { name: string; bytes: Uint8Array }[] = [];
       let name = family.family;
       const refused: string[] = [];
+      const files: Uint8Array[] = [];
       for (const { suffix, face } of cutsOf(family.faces)) {
         try {
-          const as = WasmSession.register_font_of(`${suffix === "" ? family.family : name}${suffix}`, await face.read(), face.postscript);
+          const file = await face.read();
+          // A font whose weights are one file of varying letters gives the
+          // same file for each, read at the plain one: its bold was no
+          // bolder. Left out, the bold is made from the plain.
+          // (A collection's file holds each cut apart.)
+          const collection = file[0] === 0x74 && file[1] === 0x74 && file[2] === 0x63 && file[3] === 0x66;
+          if (!collection && files.some((f) => f.length === file.length && f.every((v, i) => v === file[i]))) continue;
+          files.push(file);
+          const as = WasmSession.register_font_of(`${suffix === "" ? family.family : name}${suffix}`, file, face.postscript);
           if (suffix === "") name = as;
           kept.push({ name: as, bytes: session!.font_file(as) });
         } catch (err) {
@@ -21367,6 +21567,7 @@ export function App() {
         // looking: the whole page, as it is, right now.
         // Photoshop's Quick Export as PNG.
         item("export-png", "export", "Quick export as PNG", exportPng, hint("export")),
+        item("print", "export", "Print…", printPage, hint("print")),
         // These stay rows because they are not one file. The window
         // exports a picture; these write a file per frame and a page per
         // frame, which is a different act with a different result. One
@@ -22862,17 +23063,11 @@ export function App() {
             setScalePageOpen(false);
             if (!session) return;
             try {
-              if (dpi !== docDpi) {
-                // Not a step in the history, but the file changes with it.
-                session.set_dpi(dpi);
-                setDocDpi(dpi);
-                setSavedAt(-1);
-              }
+              session.resample(factor, dpi);
               if (Math.abs(factor - 1) <= 1e-6) {
                 refresh(session);
                 return;
               }
-              session.scale_canvas(factor);
               setDocumentSize(session.width, session.height);
               refresh(session);
               fitView();
@@ -26492,8 +26687,8 @@ export function App() {
                   with two picked scaled one, under the box round both. */}
               {selBox && !wholePageLayer && selectionSet.length > 1 && (
                 <p className="props-note" role="note">
-                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity and blend go to all{" "}
-                  {selectionSet.length} picked{colourGoesTo ? `, and a fill or stroke colour to ${colourGoesTo}` : ""}.
+                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity, blend and effects go to all{" "}
+                  {selectionSet.length} picked{colourGoesTo ? `, and ${colourGoesTo}` : ""}.
                 </p>
               )}
               {selBox && !wholePageLayer && (
@@ -26746,7 +26941,7 @@ export function App() {
                   // Layers picked together that blend differently say so:
                   // shown as the first one's mode, choosing that mode
                   // changed nothing, and the others kept theirs.
-                  // And the mode shown is theirs: an adjustment leading
+                  // And the mode shown is theirs: a filter leading
                   // showed its own Normal over two layers on Multiply.
                   value={(() => {
                     const modes = new Set(selectionSet.filter(blends).map((id) => layerAt(id)?.blend));
@@ -26755,13 +26950,14 @@ export function App() {
                   onChange={(e) => {
                     if (e.target.value) setBlendOfSelection(e.target.value as BlendMode);
                   }}
-                  // An adjustment or a filter rewrites what is under it
-                  // and has nothing of its own left to blend: a mode
-                  // chosen for one was kept and did nothing.
+                  // A filter rewrites what is under it and has nothing of
+                  // its own left to blend: a mode chosen for one was kept
+                  // and did nothing. (An adjustment's is how what it makes
+                  // of the page meets the page as it was.)
                   disabled={!selectionSet.some(blends)}
                   title={
                     !selectionSet.some(blends)
-                      ? "An adjustment or a filter changes what is under it, and has nothing of its own to blend"
+                      ? "A filter changes what is under it, and has nothing of its own to blend"
                       : undefined
                   }
                   aria-label="Blend mode"
@@ -26842,6 +27038,7 @@ export function App() {
                   lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
                   onAddFont={askFonts}
                   onFont={(font) => setPrefs({ textFont: font })}
+                  onAlongAt={(to) => session?.along_start(selectedLayer.id, to)}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
                     if (shape === null) {
@@ -26954,8 +27151,8 @@ export function App() {
                           <label key={field}>
                             <SliderHead label={label} value={shown} />
                             <StretchRange
-                              min={min}
-                              max={max}
+                              min={EFFECT_LENGTHS.has(field) && min < 0 ? min * pageTimes(docSize) : min}
+                              max={EFFECT_LENGTHS.has(field) ? max * pageTimes(docSize) : max}
                               step={step}
                               value={shown}
                               onValue={(v) =>
@@ -26985,7 +27182,7 @@ export function App() {
                         inkOf(hex);
                       setEffects([
                         ...selectedEffects,
-                        newEffect(kind, ink("#000000"), ink("#ffe08a"), ink("#ffffff")),
+                        newEffectFor(pageTimes(docSize), kind, ink("#000000"), ink("#ffe08a"), ink("#ffffff")),
                       ]);
                       // The new effect's rows come in above this box, which
                       // went below the panel's foot with the focus in it,
@@ -27165,11 +27362,11 @@ export function App() {
                   so it previews as one history entry like every other
                   slider here. */}
               {selectedMask !== null && (
-                <label className="row">
-                  Feather
+                <label>
+                  <SliderHead label="Feather" value={selectedMask.feather ?? 0} />
                   <StretchRange
                     min={0}
-                    max={40}
+                    max={40 * pageTimes(docSize)}
                     step={0.5}
                     value={selectedMask.feather ?? 0}
                     aria-label="Mask feather"
@@ -27442,6 +27639,7 @@ const keyHelp = (
       [c("save"), "Save"],
       [c("export"), "Export a PNG"],
       [c("export-window"), "Export window — any format, any size"],
+      [c("print"), "Print the page"],
       [c("preferences"), "Preferences"],
       [cs("copy-style", "paste-style"), "Copy, paste a layer's look"],
       [c("clip"), "Clip to layer below"],
@@ -31410,6 +31608,9 @@ interface KindPropsProps {
    * one is picked (null takes the text off its path). */
   shapes: { id: number; name: string }[];
   onAlong: (shape: number | null) => void;
+  /** Where text along a path starts to stand at its start (0), its middle
+   * (0.5) or its end (1). */
+  onAlongAt: (to: number) => number | undefined;
   /** The letters of a text layer its fonts do not have. */
   lacking?: string;
   onAddFont?: () => void;
@@ -31472,6 +31673,7 @@ function KindProps({
   fonts,
   shapes,
   onAlong,
+  onAlongAt,
   lacking,
   onAddFont,
   onFont,
@@ -32443,7 +32645,12 @@ function KindProps({
               aria-pressed={(t.align ?? "Left") === mode}
               // Already so, it is no step.
               onClick={() => {
-                if ((t.align ?? "Left") !== mode) onEdit({ Text: { ...t, align: mode } }, false);
+                // Along a path there is no box to be set in the middle of:
+                // it is started where that puts it on the path.
+                const from =
+                  t.along && mode !== "Justify" ? onAlongAt(mode === "Center" ? 0.5 : mode === "Right" ? 1 : 0) : undefined;
+                if ((t.align ?? "Left") !== mode || (from !== undefined && Math.abs(from - t.along_offset) > 0.01))
+                  onEdit({ Text: { ...t, align: mode, ...(from !== undefined ? { along_offset: from } : {}) } }, false);
               }}
             >
               <Icon name={icon} />

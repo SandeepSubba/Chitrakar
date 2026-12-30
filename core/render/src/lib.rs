@@ -6348,6 +6348,11 @@ fn render_child(
                         }
                         let i = (y * dst.width + x) as usize;
                         let adjusted = apply_adjustment(adj, ready.as_ref(), dst.pixels[i]);
+                        let adjusted = if node.blend == BlendMode::Normal {
+                            adjusted
+                        } else {
+                            blend_onto_itself(adjusted, dst.pixels[i], node.blend)
+                        };
                         dst.pixels[i] = lerp(dst.pixels[i], adjusted, weight);
                     }
                 }
@@ -6627,6 +6632,10 @@ fn draw_effect(
                 share,
                 fading,
             );
+            // By its own opacity: what holds it lets as much through of the
+            // two alike, and is taken at the stamp.
+            let own = layer_opacity / whole_at(doc, 1.0, held).max(1e-3);
+            let band = outline_faded(band, layer, held, origin, own);
             stamp(
                 dst,
                 Field::Cover(&band, layer.width, tint),
@@ -6641,6 +6650,43 @@ fn draw_effect(
             );
         }
     }
+}
+
+/// An outline's coverage where its layer is faded: the layer and its
+/// outline are one thing and fade as one, so what shows is as much of the
+/// outline as the layer at its whole would have left showing. Laid whole,
+/// the outline of a faded word stayed as strong as it was and showed
+/// through the word's own letters. (Under what is laid over it next, the
+/// layer at `whole`: what is left of `whole` where the layer is not, over
+/// what the layer lets through.)
+fn outline_faded(
+    mut band: Vec<f32>,
+    layer: &Surface,
+    held: Option<&Cover>,
+    origin: (u32, u32),
+    whole: f32,
+) -> Vec<f32> {
+    if whole >= 1.0 {
+        return band;
+    }
+    let width = layer.width.max(1);
+    for (i, b) in band.iter_mut().enumerate().filter(|(_, b)| **b > 0.0) {
+        let laid = layer.pixels[i].a;
+        let own = match held {
+            Some(c) => {
+                let (x, y) = (i as u32 % width, i as u32 / width);
+                let through = c.alpha_at(x + origin.0, y + origin.1);
+                if through > 1e-4 {
+                    laid / through
+                } else {
+                    0.0
+                }
+            }
+            None => laid,
+        };
+        *b *= ((whole - own).max(0.0) / (1.0 - laid).max(1e-4)).min(1.0);
+    }
+    band
 }
 
 /// A bevel's light on the layer, before it is kept inside it: the
@@ -7998,6 +8044,30 @@ fn blend_or_over(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgb
         src.over(dst)
     } else {
         blend_pixel(src, dst, mode)
+    }
+}
+
+/// What an adjustment makes of a pixel brought down onto that pixel by a
+/// blend: its colours alone, the pixel as covered as it was. A curve that
+/// changes nothing, in Multiply, darkens a photograph by itself, as every
+/// layer editor's does.
+fn blend_onto_itself(adjusted: LinearRgba, under: LinearRgba, mode: BlendMode) -> LinearRgba {
+    let a = under.a;
+    if a <= 0.0 {
+        return adjusted;
+    }
+    let whole = |p: LinearRgba| LinearRgba {
+        r: p.r / a,
+        g: p.g / a,
+        b: p.b / a,
+        a: 1.0,
+    };
+    let laid = blend_pixel(whole(adjusted), whole(under), mode);
+    LinearRgba {
+        r: laid.r * a,
+        g: laid.g * a,
+        b: laid.b * a,
+        a,
     }
 }
 
@@ -17590,6 +17660,44 @@ fn squared_distance(seed: &[bool], w: usize, h: usize) -> Vec<f64> {
     d
 }
 
+/// A region's coverage grown by `by` pixels, or shrunk by as many where it
+/// is less than nought, its soft edges as soft as they were: each pixel the
+/// most (or the least) there is within that of it. By steps of one, four
+/// ways and eight in turn, which keeps to within a few hundredths of round.
+pub fn grown_soft(cover: Vec<f32>, w: u32, h: u32, by: f32) -> Vec<f32> {
+    let (w, h) = (w as usize, h as usize);
+    let steps = by.abs().round() as usize;
+    if steps == 0 || w == 0 || h == 0 || cover.len() != w * h {
+        return cover;
+    }
+    let pick = |a: f32, b: f32| if by > 0.0 { a.max(b) } else { a.min(b) };
+    let mut now = cover;
+    for step in 0..steps {
+        let aslant = step % 2 == 1;
+        let mut next = now.clone();
+        for y in 0..h {
+            let row = &now[y * w..(y + 1) * w];
+            let out = &mut next[y * w..(y + 1) * w];
+            for (x, o) in out.iter_mut().enumerate() {
+                // (The page's edge is none: past it, as at it.)
+                *o = pick(*o, pick(row[x.saturating_sub(1)], row[(x + 1).min(w - 1)]));
+            }
+        }
+        let beside = aslant.then(|| next.clone());
+        let from = beside.as_ref().unwrap_or(&now);
+        for y in 0..h {
+            let up = &from[y.saturating_sub(1) * w..][..w];
+            let down = &from[(y + 1).min(h - 1) * w..][..w];
+            let out = &mut next[y * w..(y + 1) * w];
+            for ((o, a), b) in out.iter_mut().zip(up).zip(down) {
+                *o = pick(*o, pick(*a, *b));
+            }
+        }
+        now = next;
+    }
+    now
+}
+
 /// A set of pixels grown or shrunk by a distance, exactly.
 ///
 /// A positive `by` takes in every pixel within that distance of the
@@ -18646,6 +18754,8 @@ pub enum Prepared {
     /// curve is monotone, with the formula itself asked only within a
     /// whisker of the level, where the two could round apart.
     Level(f32),
+    /// A white balance's gain for each channel.
+    Gains([f32; 3]),
     /// Levels' gamma as a power fetched once for the pass.
     Power(chitrakar_color::Exponent),
     /// Posterize: where each band ends, in light, and what each is. Read
@@ -18768,6 +18878,11 @@ pub fn prepare(doc: &Document, adj: &Adjustment) -> Option<Prepared> {
             .and_then(|r| chitrakar_doc::lut::decode(*size, r.width, r.height, &r.rgba8))
             .map(|t| Prepared::Table(*size, t)),
         Adjustment::Exposure { stops } => Some(Prepared::Gain(2f32.powf(*stops))),
+        Adjustment::WhiteBalance {
+            temperature,
+            tint,
+            whole: true,
+        } => Some(Prepared::Gains(balance_gains(*temperature, *tint))),
         Adjustment::Levels {
             in_black,
             in_white,
@@ -18963,6 +19078,40 @@ pub fn brightness_contrast_channel(v: f32, brightness: f32, contrast: f32) -> (f
         chitrakar_color::srgb_to_linear(brightness_contrast_shown(s, brightness, contrast)),
         over,
     )
+}
+
+/// How far a white balance's temperature takes red one way and blue the
+/// other, and its tint green, from the middle to an end, in stops.
+const BALANCE_STOPS: f32 = 1.5;
+
+/// A white balance's gain for each channel, over what they do to the
+/// brightness of a grey, which so stays as it was.
+pub fn balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    let held = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let (t, m) = (
+        held(temperature) * BALANCE_STOPS,
+        held(tint) * BALANCE_STOPS,
+    );
+    let g = [2f32.powf(t), 2f32.powf(-m), 2f32.powf(-t)];
+    let grey = chitrakar_doc::LUMA[0] * g[0]
+        + chitrakar_doc::LUMA[1] * g[1]
+        + chitrakar_doc::LUMA[2] * g[2];
+    g.map(|v| v / grey)
+}
+
+/// The temperature and tint that make a colour in light a grey.
+pub fn balance_for([r, g, b]: [f32; 3]) -> [f32; 2] {
+    let [r, g, b] = [r, g, b].map(|v| v.max(1e-5).log2());
+    [
+        ((b - r) / (2.0 * BALANCE_STOPS)).clamp(-1.0, 1.0),
+        ((g - (r + b) / 2.0) / BALANCE_STOPS).clamp(-1.0, 1.0),
+    ]
 }
 
 /// One channel through levels worked on the values a device shows:
@@ -19394,7 +19543,22 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             };
             (f(r), f(g), f(b))
         }
-        Adjustment::WhiteBalance { temperature, tint } => {
+        Adjustment::WhiteBalance {
+            temperature,
+            tint,
+            whole: true,
+        } => {
+            let [gr, gg, gb] = match ready {
+                Some(Prepared::Gains(g)) => *g,
+                _ => balance_gains(*temperature, *tint),
+            };
+            ((r * gr).hi(0.0), (g * gg).hi(0.0), (b * gb).hi(0.0))
+        }
+        Adjustment::WhiteBalance {
+            temperature,
+            tint,
+            whole: false,
+        } => {
             // A light's colour is a gain per channel, and that is what
             // balancing one is: warming lifts red and drops blue, and
             // the tint runs green against magenta. Half the slider's
@@ -23308,6 +23472,75 @@ mod tests {
         assert!((s.get(8, 30).a - 0.75).abs() < 1e-3, "{:?}", s.get(8, 30));
     }
 
+    /// A layer and its outline fade as one: at a half, the ring is half of
+    /// what it was and the fill inside it half of the fill, with none of the
+    /// ring behind it.
+    #[test]
+    fn an_outline_fades_with_its_layer() {
+        let blue = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let at = |opacity: f32| {
+            let mut doc = Document::new(60, 40, ColorMode::Rgb);
+            let mut node = filled_rect("card", 30.0, 20.0, blue.clone());
+            node.transform = Transform::translation(15.0, 10.0);
+            node.opacity = opacity;
+            node.effects = vec![Effect::Outline {
+                width: 4.0,
+                color: RED,
+                opacity: 1.0,
+            }];
+            add(&mut doc, node);
+            let s = render(&doc).unwrap();
+            (s.get(30, 20), s.get(12, 20))
+        };
+        let (inside, ring) = at(1.0);
+        assert!(inside.b > 0.99 && ring.r > 0.99);
+        for o in [0.75, 0.5, 0.1] {
+            let (inside, ring) = at(o);
+            assert!(
+                (inside.a - o).abs() < 0.01 && inside.r < 0.01,
+                "at {o}, the fill alone: {inside:?}"
+            );
+            assert!(
+                (ring.a - o).abs() < 0.01 && (ring.r - o).abs() < 0.01,
+                "at {o}, the ring as faint: {ring:?}"
+            );
+        }
+    }
+
+    /// An adjustment brought down by a blend: curves that change nothing, in
+    /// Multiply, are the page by itself, and see-through stays as it was.
+    #[test]
+    fn an_adjustment_meets_the_page_by_its_blend() {
+        let half = AuthoredColor::Srgb {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 0.5,
+        };
+        let mut doc = Document::new(4, 4, ColorMode::Rgb);
+        add(&mut doc, filled_rect("r", 4.0, 4.0, half));
+        let mut curves = Node::adjustment(
+            "c",
+            Adjustment::Curves {
+                points: vec![],
+                red: vec![],
+                green: vec![],
+                blue: vec![],
+            },
+        );
+        curves.blend = BlendMode::Multiply;
+        add(&mut doc, Box::new(curves));
+        let p = render(&doc).unwrap().get(1, 1);
+        assert!((p.a - 0.5).abs() < 1e-3);
+        let shown = chitrakar_color::linear_to_srgb(p.r / p.a);
+        assert!((shown - 0.25).abs() < 0.005, "a half by itself: {shown}");
+    }
+
     /// Levels on the values a screen shows: a black point at a level takes
     /// that level to black and leaves the ones over it evenly spread, as
     /// other editors' do; by its table and by its formula alike.
@@ -26975,6 +27208,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: 0.5,
                 tint: 0.0,
+                whole: false,
             },
             None,
             under,
@@ -26985,6 +27219,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: -0.5,
                 tint: 0.0,
+                whole: false,
             },
             None,
             under,
@@ -26994,6 +27229,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: 0.0,
                 tint: 0.6,
+                whole: false,
             },
             None,
             under,
@@ -27007,6 +27243,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: 0.0,
                 tint: 0.0,
+                whole: false,
             },
             None,
             under,
@@ -32208,6 +32445,7 @@ mod tests {
                 Adjustment::WhiteBalance {
                     temperature: 0.0,
                     tint: 0.0,
+                    whole: false,
                 },
             ),
             ("no vibrance", Adjustment::Vibrance { amount: 0.0 }),
@@ -36430,8 +36668,8 @@ mod tests {
         .unwrap();
         let s = render(&doc).unwrap();
         assert!(
-            s.get(18, 30).a > 0.9,
-            "a faint layer still gets a solid outline: {:?}",
+            (s.get(18, 30).a - 0.3).abs() < 0.01,
+            "a faint layer still gets an outline, as faint as it is: {:?}",
             s.get(18, 30)
         );
         assert_eq!(s.get(14, 30).a, 0.0, "and it still stops at its width");
@@ -44655,6 +44893,7 @@ mod tests {
                 Adjustment::WhiteBalance {
                     temperature: 0.0,
                     tint: 0.0,
+                    whole: false,
                 },
             ),
             ("Vibrance", Adjustment::Vibrance { amount: 0.0 }),

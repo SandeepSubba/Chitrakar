@@ -2555,6 +2555,7 @@ pub fn everything() -> Fixture {
             Adjustment::WhiteBalance {
                 temperature: 0.3,
                 tint: -0.1,
+                whole: false,
             },
             Adjustment::Vibrance { amount: 0.5 },
             Adjustment::BlackAndWhite {
@@ -3251,6 +3252,7 @@ impl Rng {
                     5 => Adjustment::WhiteBalance {
                         temperature: self.between(-0.8, 0.8),
                         tint: self.between(-0.5, 0.5),
+                        whole: false,
                     },
                     6 => Adjustment::Vibrance {
                         amount: self.between(-0.8, 0.8),
@@ -4717,6 +4719,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                 opacity: 0.5,
             }],
         },
+        Command::SetDpi { dpi: 150.0 },
         Command::SetGuides {
             guides: vec![Guide::Horizontal(4.0), Guide::Vertical(40.0)],
         },
@@ -4993,6 +4996,7 @@ pub fn variant_name(cmd: &Command) -> &'static str {
         Command::SetMask { .. } => "SetMask",
         Command::SetEffects { .. } => "SetEffects",
         Command::SetGuides { .. } => "SetGuides",
+        Command::SetDpi { .. } => "SetDpi",
         Command::SetSwatches { .. } => "SetSwatches",
         Command::SetStyles { .. } => "SetStyles",
         Command::SetSelection { .. } => "SetSelection",
@@ -5035,6 +5039,7 @@ pub const EVERY_VARIANT: &[&str] = &[
     "SetMask",
     "SetEffects",
     "SetGuides",
+    "SetDpi",
     "SetSwatches",
     "SetStyles",
     "SetSelection",

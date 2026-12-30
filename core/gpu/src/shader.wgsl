@@ -1104,6 +1104,9 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
         // White balance: a gain per channel, half the slider's travel at
         // each end so the extremes still hold a picture.
         case 5: {
+            if p.w > 0.5 {
+                return max(c * vec3f(q.x, q.y, q.z), vec3f(0.0));
+            }
             let warm = clamp(p.y, -1.0, 1.0) * 0.5;
             let mag = clamp(p.z, -1.0, 1.0) * 0.5;
             return max(c * vec3f(1.0 + warm, 1.0 - mag, 1.0 - warm), vec3f(0.0));
@@ -2627,6 +2630,20 @@ fn bevel_lit(in: ImageOut) -> vec4f {
     return in.grad * share * textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
 }
 
+// What a field is taken by of the layer it was grown from: by its cover,
+// for a shade kept inside it (`params.z` one), or for the outline of a faded
+// one (two) by as much of it as the layer at its whole, `grad.x`, would have
+// left showing — the CPU renderer's `outline_faded`. `params.w` is what the
+// surface still owes its own silhouette, which is a group's opacity and
+// nothing for anything else.
+fn of_the_layer(in: ImageOut) -> f32 {
+    let laid = textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
+    if in.params.z > 1.5 {
+        return min(max(in.grad.x - laid, 0.0) / max(1.0 - laid, 1e-4), 1.0);
+    }
+    return laid;
+}
+
 @fragment
 fn fs_effect(in: ImageOut) -> @location(0) vec4f {
     if in.extra.z != 0.0 {
@@ -2634,9 +2651,7 @@ fn fs_effect(in: ImageOut) -> @location(0) vec4f {
     }
     var out = gained(field_at(in.uv, vec2f(in.params.x, in.params.y)), in.extra.xy);
     if in.params.z != 0.0 {
-        // `params.w` is what the surface still owes its own silhouette,
-        // which is a group's opacity and nothing for anything else.
-        out = out * textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
+        out = out * of_the_layer(in);
     }
     return out * in.alpha * mask_cover(in.page, in.mask);
 }
@@ -2663,7 +2678,7 @@ fn fs_settle(in: ImageOut) -> @location(0) vec4f {
     }
     var out = gained(field_at(in.uv, vec2f(in.params.x, in.params.y)), in.extra.xy);
     if in.params.z != 0.0 {
-        out = out * textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
+        out = out * of_the_layer(in);
     }
     return out;
 }

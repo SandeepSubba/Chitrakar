@@ -75,7 +75,16 @@ export type ExportSetup = {
   sharpen?: number;
   watermark?: boolean;
   cameraData?: boolean;
+  /** How good a JPEG a PDF's photographs are, 0 for exactly; and whether
+   * what is picked goes with what is round it, and a PNG on white. */
+  pdfPictures?: number;
+  around?: boolean;
+  onWhite?: boolean;
 };
+
+/** What a PDF's photographs can be written as: a JPEG of this quality, or
+ * exactly (0). */
+export const PDF_PICTURES: readonly number[] = [92, 80, 0];
 
 export const EXPORT_FORMATS: readonly ExportFormat[] = ["png", "jpeg", "webp", "pdf", "svg", "tiff", "psd"];
 
@@ -165,6 +174,8 @@ export type Prefs = {
   pdfBleed: number;
   /** Whether a PDF carries crop marks in a slug round its trim. */
   pdfCropMarks: boolean;
+  /** How good a JPEG a PDF's photographs are written as, 0 for exactly. */
+  pdfPictures: number;
   /** How far the edge of a picked region is softened, in pixels. */
   feather: number;
   /** How readily the subject pick lets go of a colour, 0–1. */
@@ -266,6 +277,7 @@ export const DEFAULTS: Prefs = {
   jpegQuality: 92,
   pdfBleed: 0,
   pdfCropMarks: false,
+  pdfPictures: 92,
   feather: 0,
   subjectTolerance: 0.5,
   subjectQuick: false,
@@ -457,6 +469,7 @@ export function clamp(p: Prefs): Prefs {
     // The engine keeps a bleed to 25 mm as well; held here so the field
     // does not show what will not be written.
     pdfBleed: n(p.pdfBleed, 0, 25, 0),
+    pdfPictures: PDF_PICTURES.includes(p.pdfPictures as number) ? (p.pdfPictures as number) : 92,
     feather: n(p.feather, 0, 200, 0),
     subjectTolerance: n(p.subjectTolerance, 0, 1, 0.5),
     // Only names that are tools, each once, and never the one tool the
@@ -559,6 +572,9 @@ export function clamp(p: Prefs): Prefs {
             ...([0, 0.3, 0.6, 1].includes(e.sharpen as number) ? { sharpen: e.sharpen } : {}),
             ...(typeof e.watermark === "boolean" ? { watermark: e.watermark } : {}),
             ...(typeof e.cameraData === "boolean" ? { cameraData: e.cameraData } : {}),
+            ...(PDF_PICTURES.includes(e.pdfPictures as number) ? { pdfPictures: e.pdfPictures } : {}),
+            ...(typeof e.around === "boolean" ? { around: e.around } : {}),
+            ...(typeof e.onWhite === "boolean" ? { onWhite: e.onWhite } : {}),
           }))
       : [],
     // Paths each once, as many as the menu shows.

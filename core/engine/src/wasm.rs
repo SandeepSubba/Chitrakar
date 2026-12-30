@@ -435,6 +435,11 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// The offset that stands text at the start, middle or end of its path.
+    pub fn along_start(&self, id: f64, to: f32) -> Option<f32> {
+        self.inner.along_start(NodeId(id as u64), to)
+    }
+
     /// The temperature and tint that would make the colour at a document
     /// point neutral, read from what the layer is given rather than from
     /// the finished page. Pass -1 for the page itself. Empty where there
@@ -658,6 +663,11 @@ impl WasmSession {
     /// it with it.
     pub fn scale_canvas(&mut self, factor: f32) -> Result<(), JsError> {
         self.inner.scale_canvas(factor).map_err(to_js)
+    }
+
+    /// The page resampled and its resolution set, as one step.
+    pub fn resample(&mut self, factor: f32, dpi: f32) -> Result<(), JsError> {
+        self.inner.resample(factor, dpi).map_err(to_js)
     }
 
     /// Make a rectangle or an ellipse a path, so its anchors can be taken
@@ -2354,9 +2364,10 @@ impl WasmSession {
         frames: bool,
         bleed_mm: f32,
         crop_marks: bool,
+        jpeg: u8,
     ) -> Result<Vec<u8>, JsError> {
         self.inner
-            .export_pdf_marked(frames, bleed_mm, crop_marks)
+            .export_pdf_marked(frames, bleed_mm, crop_marks, jpeg)
             .map_err(to_js)
     }
 

@@ -29991,7 +29991,7 @@ assert(
   await page.locator(".layer-list li", { hasText: "Text 2" }).locator(".layer-name").click({ modifiers: [MOD] });
   await page.waitForTimeout(200);
   const note = await page.locator(".props-note").first().innerText();
-  assert(/a fill or stroke colour to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
+  assert(/a fill or stroke to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
 }
 
 // 9fo. The same audit's files pass. A document that finishes being read in
@@ -32012,6 +32012,136 @@ assert(
   await page.locator(".panel ul li", { hasText: "Mark" }).locator(".layer-name").click();
   await page.waitForTimeout(300);
   assert((await page.locator('button[aria-label="Remove Drop shadow"]').count()) > 0, "and the shadow is the layer's, to be changed");
+}
+
+// 9gh. The hundred-and-seventieth audit. What is set in the panel reaches
+// every picked layer of the kind; an adjustment can meet the page by a blend;
+// an undo of a resize puts the resolution back; a PDF's photographs are
+// JPEGs; and the page can be printed by itself.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [b.x + (x / 600) * b.width, b.y + (y / 400) * b.height];
+  const drag = async (...points) => {
+    await page.mouse.move(...at(...points[0]));
+    await page.mouse.down();
+    for (const p of points.slice(1)) await page.mouse.move(...at(...p), { steps: 10 });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+  };
+  for (const x of [20, 220, 420]) {
+    await pickTool("Rect");
+    await drag([x, 100], [x + 150, 250]);
+    await page.keyboard.press("Escape");
+  }
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(300);
+  await setSlider("Corner radius", 40);
+  await page.waitForTimeout(300);
+  const corners = [];
+  for (const x of [20, 220, 420]) corners.push((await canvasPixel(x + 4, 104))[3]);
+  assert(corners.every((a) => a === 0), `a corner radius goes to every picked rectangle (${corners})`);
+  const note = (await page.locator(".props-note").first().textContent()) ?? "";
+  assert(/effects go to all 3 picked/.test(note) && /a fill or stroke to those that have one/.test(note), `and the panel says so (${note})`);
+  await page.selectOption('select[aria-label="Add effect"]', "Outline").catch(() => {});
+  await page.waitForTimeout(300);
+  if ((await page.locator('input[aria-label="Outline width"]').count()) > 0) {
+    await setSlider("Outline width", 12);
+    await page.waitForTimeout(300);
+    const outlined = [];
+    for (const x of [20, 220, 420]) outlined.push((await canvasPixel(x + 75, 93))[3]);
+    assert(outlined.every((a) => a > 200), `and an outline (${outlined})`);
+  } else assert(false, "the panel offers an outline");
+
+  // An adjustment by a blend: inverted, and multiplied onto what it was.
+  await newDocument(600, 400, "rgb");
+  await setColor("Fill colour", "#c08040");
+  await pickTool("Rect");
+  await drag([0, 0], [600, 400]);
+  await page.keyboard.press("Escape");
+  await menuClick("Adjust", "Invert");
+  await page.waitForTimeout(300);
+  await page.locator('select[aria-label="Blend mode"]').selectOption("Multiply");
+  await page.waitForTimeout(300);
+  const under = await canvasPixel(300, 200);
+  assert(
+    Math.abs(under[0] - 47) < 4 && Math.abs(under[1] - 64) < 4 && Math.abs(under[2] - 48) < 4,
+    `an adjustment set to Multiply multiplies (${under})`,
+  );
+
+  // Printed: the page's picture alone, at the page's size on paper.
+  await page.evaluate(() => {
+    window.__printed = null;
+    const seen = new MutationObserver((all) => {
+      for (const m of all)
+        for (const n of m.addedNodes)
+          if (n instanceof HTMLIFrameElement && n.title === "Print") {
+            const was = n.onload;
+            n.onload = (e) => {
+              n.contentWindow.print = () => {
+                const img = n.contentDocument.querySelector("img");
+                window.__printed = {
+                  size: [img.naturalWidth, img.naturalHeight],
+                  css: n.contentDocument.querySelector("style").textContent,
+                };
+                n.contentWindow.dispatchEvent(new Event("afterprint"));
+                seen.disconnect();
+              };
+              was.call(n, e);
+            };
+          }
+    });
+    seen.observe(document.body, { childList: true });
+  });
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("Control+p");
+  await page.waitForFunction(() => window.__printed, null, { timeout: 10000 });
+  const printed = await page.evaluate(() => window.__printed);
+  assert(printed.size.join() === "600,400" && /@page\{size:[\d.]+mm [\d.]+mm/.test(printed.css), `Ctrl+P prints the page (${JSON.stringify(printed)})`);
+  await page.waitForTimeout(200);
+  assert((await page.locator("iframe[title=Print]").count()) === 0, "and leaves nothing behind");
+
+  // A PDF's photographs, exactly or as JPEGs.
+  await menuClick("File", "Export…");
+  await page.waitForTimeout(400);
+  await page.locator('[role="dialog"] button', { hasText: /^PDF$/ }).first().click();
+  await page.waitForTimeout(400);
+  const photographs = page.locator('select[aria-label="Photographs"]');
+  assert((await photographs.inputValue()) === "92", "a PDF's photographs are good JPEGs unless told otherwise");
+  await photographs.selectOption("0");
+  await page.waitForTimeout(200);
+  assert((await page.evaluate(() => JSON.parse(localStorage.getItem("chitrakar:prefs")).pdfPictures)) === 0, "and exactly when asked");
+  await photographs.selectOption("92");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  // An undo of a resize puts the resolution back with the size.
+  const facts = () => page.locator(".doc-facts").innerText();
+  const before = await facts();
+  await menuClick("Page", "Resize page…");
+  await page.locator('input[aria-label="Page resolution"]').fill("300");
+  await page.locator('input[aria-label="Scale by"]').fill("50");
+  await page.waitForTimeout(150);
+  await page.click('.modal-actions .primary:text-is("Scale")');
+  await page.waitForTimeout(400);
+  const resized = await facts();
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(400);
+  assert(/300×200/.test(resized) && /300 dpi/.test(resized) && (await facts()) === before, `one undo puts back the size and the resolution (${before}; ${resized}; ${await facts()})`);
+
+  // Letters in an SVG that no font here has are said.
+  await page.setInputFiles('input[accept^="image/*,"]', {
+    name: "letters.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><style>.a, [id$="zz"] path { fill: #ff0000 }</style><rect class="a" width="50" height="60"/><text x="60" y="40" font-size="20" font-family="sans-serif">\u8336</text></svg>',
+    ),
+  });
+  const said = page.locator('[role="status"][aria-label="Import notes"]');
+  await said.waitFor({ timeout: 10000 });
+  const words = (await said.textContent()) ?? "";
+  assert(/letters no font here has \(\u8336\)/.test(words), `an SVG's letters no font has are said (${words.slice(0, 200)})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

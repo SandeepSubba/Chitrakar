@@ -106,7 +106,7 @@ impl PsdFile {
 /// A layer mask, as the editor's raster masks read one: grey whose
 /// luminance in linear light is the coverage, over a rectangle of the
 /// document, nothing outside it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PsdMask {
     pub left: i32,
     pub top: i32,
@@ -115,6 +115,8 @@ pub struct PsdMask {
     pub rgba: Vec<u8>,
     /// Photoshop's Feather, in pixels.
     pub feather: f32,
+    /// Turned inside out: whole outside its rectangle.
+    pub invert: bool,
 }
 
 fn bad(what: impl std::fmt::Display) -> CodecError {
@@ -402,8 +404,10 @@ struct Record {
     blend: Option<BlendMode>,
     blend_key: [u8; 4],
     opacity: f32,
-    /// Its Fill, which is folded into `opacity` here.
+    /// Its Fill, which is folded into `opacity` here, and its opacity
+    /// without it.
     fill: f32,
+    whole: f32,
     /// Whether Photoshop blends what is clipped to it as one group in
     /// its mode (`clbl`, on unless the file says otherwise).
     clips_as_group: bool,
@@ -1195,6 +1199,7 @@ fn read_layers(
                 height: mh as u32,
                 rgba,
                 feather: if each_its_own { 0.0 } else { feathered },
+                invert: false,
             }
         });
         // A group's record carries a mask the same way a layer's does,
@@ -1334,7 +1339,8 @@ fn read_layers(
                         rec.name
                     ));
                 }
-                if read.close {
+                // (In Lab they work on its own channels, which are not here.)
+                if read.close || h.mode == Mode::Lab {
                     nearly.push(rec.name.clone());
                 }
             }
@@ -1351,7 +1357,11 @@ fn read_layers(
                         worn.lost.join(", ")
                     ));
                 }
-                if rec.fill < 1.0 && !worn.effects.is_empty() && !base {
+                if rec.fill < 1.0
+                    && !worn.effects.is_empty()
+                    && !base
+                    && px.as_ref().is_none_or(|p| !takes_fill(p))
+                {
                     lost.push(format!(
                         "the Fill of \"{}\", taken as its opacity: its effects are faded with it",
                         rec.name
@@ -1420,7 +1430,11 @@ fn read_layers(
             }
             Section::Pixels => {
                 if let (Some(p), Some(top)) = (px, stack.last_mut()) {
-                    top.push(PsdItem::Pixels(p));
+                    top.push(if rec.fill < 1.0 && !base && takes_fill(&p) {
+                        filled_by(p, rec.fill, rec.whole)
+                    } else {
+                        PsdItem::Pixels(p)
+                    });
                 }
             }
         }
@@ -1533,6 +1547,33 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
                     | PsdItem::Group { clipped: true, .. }
             )
         );
+        // A folder of adjustments alone, faded, masked or put away: each has
+        // the folder's opacity, its mask and whether it shows. Kept as a
+        // group, which is drawn by itself, they changed nothing at all.
+        let alone = effects.is_empty() && !*clipped && !above_clips && !bottom_clipped;
+        let adjusts = |c: &PsdItem| {
+            matches!(c, PsdItem::Pixels(p) if p.adjustment.is_some()
+                && (mask.is_none() || p.mask.is_none()))
+        };
+        let handed_on = alone && children.iter().all(adjusts);
+        let put_away = alone && !*visible && *opacity >= 1.0 && mask.is_none();
+        if handed_on || put_away {
+            for c in children.iter_mut() {
+                match c {
+                    PsdItem::Pixels(p) => {
+                        p.visible &= *visible;
+                        p.opacity *= *opacity;
+                        if p.mask.is_none() {
+                            p.mask = mask.clone();
+                        }
+                    }
+                    PsdItem::Group { visible: shows, .. } => *shows &= *visible,
+                }
+            }
+            *visible = true;
+            *opacity = 1.0;
+            *mask = None;
+        }
         if *visible
             && *opacity >= 1.0
             && mask.is_none()
@@ -1549,10 +1590,111 @@ fn settle_passes(items: &mut Vec<PsdItem>, lost: &mut Vec<String>) {
             items.splice(i..=i, inner);
             i += n;
         } else {
+            let adjusting = children
+                .iter()
+                .any(|c| matches!(c, PsdItem::Pixels(p) if p.adjustment.is_some()));
             lost.push(format!(
-                "how the group \"{name}\" lets its layers blend with what is under it: here they blend inside it"
+                "how the group \"{name}\" lets its layers blend with what is under it: here they blend inside it{}",
+                if adjusting {
+                    ", and its adjustments change only what is in it"
+                } else {
+                    ""
+                }
             ));
             i += 1;
+        }
+    }
+}
+
+/// Whether a layer's Fill can be kept apart from its effects: one with
+/// nothing cutting it that has a colour laid over it whole, which hides what
+/// Fill thins, or effects outside its edge.
+fn takes_fill(p: &PsdPixels) -> bool {
+    p.mask.is_none()
+        && p.effects.iter().any(|e| match e {
+            Effect::ColorOverlay { opacity, .. } => *opacity > 0.99,
+            Effect::DropShadow { .. } | Effect::Outline { .. } => true,
+            _ => false,
+        })
+}
+
+/// A layer whose Fill is less than whole, which thins its pixels and none of
+/// its effects: words drawn as an outline alone are a stroke round a Fill of
+/// nought. Under a colour laid over it whole, the Fill shows nowhere. With
+/// effects outside its edge, those are drawn round the layer with its own
+/// shape cut out of them, and what the Fill leaves of the layer over that.
+fn filled_by(mut p: PsdPixels, fill: f32, whole: f32) -> PsdItem {
+    let covered = |e: &Effect| matches!(e, Effect::ColorOverlay { opacity, .. } if *opacity > 0.99);
+    if p.effects.iter().any(covered) {
+        p.opacity = whole;
+        return PsdItem::Pixels(p);
+    }
+    let hole = PsdMask {
+        left: p.left,
+        top: p.top,
+        width: p.width,
+        height: p.height,
+        rgba: p
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|px| {
+                let g = chitrakar_color::linear_to_srgb8(px[3] as f32 / 255.0);
+                [g, g, g, 255]
+            })
+            .collect(),
+        feather: 0.0,
+        invert: true,
+    };
+    let (name, visible, blend, clipped) = (p.name.clone(), p.visible, p.blend, p.clipped);
+    let group = |name: String, visible, opacity, blend, clipped, mask, children| PsdItem::Group {
+        name,
+        visible,
+        opacity,
+        blend,
+        mask,
+        clipped,
+        passes: false,
+        effects: Vec::new(),
+        children,
+    };
+    let left = (fill > 0.0).then(|| PsdPixels {
+        name: name.clone(),
+        rgba: p.rgba.clone(),
+        effects: Vec::new(),
+        opacity: fill,
+        visible: true,
+        blend: BlendMode::Normal,
+        clipped: false,
+        mask: None,
+        adjustment: None,
+        ..p
+    });
+    p.opacity = 1.0;
+    p.visible = true;
+    p.blend = BlendMode::Normal;
+    p.clipped = false;
+    let shape = vec![PsdItem::Pixels(p)];
+    match left {
+        None => group(name, visible, whole, blend, clipped, Some(hole), shape),
+        Some(left) => {
+            let round = group(
+                format!("{name} effects"),
+                true,
+                1.0,
+                BlendMode::Normal,
+                false,
+                Some(hole),
+                shape,
+            );
+            group(
+                name,
+                visible,
+                whole,
+                blend,
+                clipped,
+                None,
+                vec![round, PsdItem::Pixels(left)],
+            )
         }
     }
 }
@@ -1827,6 +1969,7 @@ fn read_record(r: &mut R, big: bool, light: Option<f32>) -> Result<Record, Codec
         blend_key: key,
         opacity: opacity * fill,
         fill,
+        whole: opacity,
         clips_as_group,
         clipped,
         visible: flags & 2 == 0,
@@ -2281,7 +2424,7 @@ impl PsdFile {
                     height: m.height,
                     transform: Transform::translation(m.left as f32, m.top as f32),
                 },
-                invert: false,
+                invert: m.invert,
                 feather: m.feather,
             }
         }
@@ -3616,6 +3759,98 @@ mod tests {
             "{:?}",
             f.lost
         );
+    }
+
+    /// A folder of adjustments faded or put away: they work on the page all
+    /// the same, each by as much.
+    #[test]
+    fn a_faded_folder_of_adjustments_hands_its_fade_on() {
+        let folder = |hidden: bool| {
+            let mut end = layer("</Layer group>", [0, 0, 0, 0], Vec::new());
+            end.section = Some(3);
+            let mut inner = layer("Negative", [0, 0, 0, 0], Vec::new());
+            inner.blocks.push((*b"nvrt", Vec::new()));
+            let mut top = layer("Grade", [0, 0, 0, 0], Vec::new());
+            top.section = Some(1);
+            top.blend = *b"pass";
+            top.opacity = 153;
+            top.hidden = hidden;
+            let bytes = write(
+                4,
+                4,
+                &[
+                    layer("Ground", [0, 0, 4, 4], solid(4, 4, [200, 100, 50, 255])),
+                    end,
+                    inner,
+                    top,
+                ],
+                &solid(4, 4, [0, 0, 0, 255]),
+            );
+            read_psd(&bytes).unwrap()
+        };
+        for hidden in [false, true] {
+            let f = folder(hidden);
+            let PsdItem::Pixels(p) = &f.items[1] else {
+                panic!("{:?}", f.items)
+            };
+            assert!(p.adjustment.is_some() && (p.opacity - 0.6).abs() < 0.01);
+            assert_eq!(p.visible, !hidden);
+        }
+    }
+
+    /// Words drawn as a stroke alone, their Fill at nought: the stroke whole,
+    /// round a hole the shape of the words.
+    #[test]
+    fn a_fill_of_nought_leaves_the_effects() {
+        let outline = Effect::Outline {
+            width: 2.0,
+            color: chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            opacity: 1.0,
+        };
+        let px = |effects: Vec<Effect>| PsdPixels {
+            name: "Word".into(),
+            left: 5,
+            top: 5,
+            width: 10,
+            height: 10,
+            rgba: [0u8, 0, 0, 255].repeat(100),
+            opacity: 0.0,
+            visible: true,
+            blend: BlendMode::Normal,
+            clipped: false,
+            mask: None,
+            effects,
+            adjustment: None,
+        };
+        let drawn = |item: PsdItem| {
+            let mut doc = chitrakar_doc::Document::new(20, 20, chitrakar_color::ColorMode::Rgb);
+            let (root, first) = (doc.root(), doc.peek_next_id());
+            let f = PsdFile {
+                width: 20,
+                height: 20,
+                items: vec![item],
+                composite: None,
+                lost: Vec::new(),
+            };
+            for c in f.into_commands(&mut doc, root, 0, first) {
+                doc.apply(c).unwrap();
+            }
+            chitrakar_render::render(&doc).unwrap()
+        };
+        let p = px(vec![outline.clone()]);
+        assert!(takes_fill(&p));
+        let s = drawn(filled_by(p, 0.0, 0.5));
+        assert!(s.get(10, 10).a < 0.01, "clear inside: {:?}", s.get(10, 10));
+        let ring = s.get(4, 10);
+        assert!((ring.a - 0.5).abs() < 0.03 && ring.r > 0.4, "{ring:?}");
+        let s = drawn(filled_by(px(vec![outline]), 0.4, 1.0));
+        assert!((s.get(10, 10).a - 0.4).abs() < 0.02 && s.get(10, 10).r < 0.01);
+        assert!(s.get(4, 10).r > 0.95);
     }
 
     #[test]

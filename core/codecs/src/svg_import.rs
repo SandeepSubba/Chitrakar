@@ -544,7 +544,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // to draw".
     // (Said where they are counted, with what else is left out.)
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let bundled: std::collections::HashSet<usvg::fontdb::ID>;
+    let mut bundled: std::collections::HashSet<usvg::fontdb::ID>;
     {
         let fonts = opt.fontdb_mut();
         fonts.load_font_data(FACE.to_vec());
@@ -667,6 +667,41 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 fonts.push_face_info(info);
             }
         }
+        // And one with letters of the file's that the bundled one lacks —
+        // Chinese, Japanese, Arabic — whatever its name: a drawing's labels
+        // ask for "sans-serif", and came in as boxes with a face that has
+        // them added and at hand.
+        let mut without: Vec<char> = written_letters(data)
+            .into_iter()
+            .filter(|c| *c as u32 > 0x24f && !chitrakar_render::text::face_has_char(FACE, 0, *c))
+            .collect();
+        if !without.is_empty() {
+            for (_, face) in chitrakar_render::text::registered() {
+                let has: std::collections::HashSet<u32> =
+                    chitrakar_render::text::glyphs_of(face, 0, &without)
+                        .into_iter()
+                        .map(|p| p.0)
+                        .collect();
+                if has.is_empty() {
+                    continue;
+                }
+                let Some(face) = crate::subset::without_hollow_glyphs(face.to_vec()) else {
+                    continue;
+                };
+                without.retain(|c| !has.contains(&(*c as u32)));
+                let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
+                fonts.load_font_data(face);
+                bundled.extend(
+                    fonts
+                        .faces()
+                        .map(|f| f.id)
+                        .filter(|id| !before.contains(id)),
+                );
+                if without.is_empty() {
+                    break;
+                }
+            }
+        }
         // Text in a face the file cannot supply is set in the bundled one
         // — whatever it asks for. Only text naming no face was: a family
         // named (Arial, "sans-serif") fell back to the generic serif,
@@ -731,12 +766,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // letter asked for, while there is one: the reader stops at the first
     // letter with no answer, and one ideograph no face had took every tick
     // and Greek letter after it.
-    let written: Vec<char> = std::str::from_utf8(data)
-        .map(|t| {
-            let set: std::collections::BTreeSet<char> = entities_read(t).chars().collect();
-            set.into_iter().filter(|c| !c.is_control()).collect()
-        })
-        .unwrap_or_default();
+    let written = written_letters(data);
     type Faces = Vec<usvg::fontdb::ID>;
     let lists: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<usvg::fontdb::ID, Faces>>,
@@ -978,6 +1008,13 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     MASK_REGIONS.with(|r| r.borrow_mut().clear());
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
     MASK_REGIONS.with(|r| r.borrow_mut().clear());
+    let boxes = letters_as_boxes(tree.root());
+    if !boxes.is_empty() {
+        notes.push(format!(
+            "its words hold letters no font here has ({}), which come in as boxes: add a font that has them (File › Add font…) and place the file again",
+            boxes.iter().take(6).map(|c| c.to_string()).collect::<Vec<_>>().join(" "),
+        ));
+    }
     match REFUSED_PICTURES.with(|n| n.replace(0)) {
         0 => {}
         // Or past the memory left for them: sound pictures dropped for
@@ -1781,6 +1818,39 @@ fn face_family(text: &str, lower: &str, at: std::ops::Range<usize>) -> Option<St
     }
     let value = value.split([';', '}']).next()?.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Every letter written anywhere in a file, its names and its style sheet
+/// with its words: more than are drawn, and never fewer.
+fn written_letters(data: &[u8]) -> Vec<char> {
+    std::str::from_utf8(data)
+        .map(|t| {
+            let set: std::collections::BTreeSet<char> = entities_read(t).chars().collect();
+            set.into_iter().filter(|c| !c.is_control()).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The letters of a drawing's words that no face at hand has, each once: the
+/// reader lays down the box a face keeps for what it lacks.
+fn letters_as_boxes(group: &usvg::Group) -> std::collections::BTreeSet<char> {
+    let mut lacked = std::collections::BTreeSet::new();
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => lacked.extend(letters_as_boxes(g)),
+            usvg::Node::Text(t) => {
+                for span in t.layouted().iter().filter(|s| s.visible) {
+                    for g in span.positioned_glyphs.iter().filter(|g| g.id.0 == 0) {
+                        let drawn =
+                            |c: &char| !c.is_whitespace() && !c.is_control() && c.is_alphanumeric();
+                        lacked.extend(g.text.chars().filter(drawn));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lacked
 }
 
 /// The families the file's text asks for by name, in its `font-family`
@@ -5052,7 +5122,8 @@ fn effects_of(
                             continue;
                         }
                     }
-                    let fx = page.tinted(named(inputs[k])?, &named, k > at_source)?;
+                    let fx =
+                        page.tinted(uncut(named(inputs[k])?, &named), &named, k > at_source)?;
                     out.push(fx);
                     k += 1;
                 }
@@ -5075,6 +5146,26 @@ fn effects_of(
         .map(|fade| fade.clamp(0.0, 1.0))
         .filter(|fade| *fade > 1e-3 && *fade < 0.999);
     Some((out, fade))
+}
+
+/// An outline as it was before it was cut by what is left of its faded
+/// layer (`svg::effect_filter`), or the primitive itself.
+fn uncut<'a>(
+    p: &'a usvg::filter::Primitive,
+    named: &dyn Fn(&usvg::filter::Input) -> Option<&'a usvg::filter::Primitive>,
+) -> &'a usvg::filter::Primitive {
+    use usvg::filter::{CompositeOperator, Kind, TransferFunction};
+    let Kind::Composite(c) = p.kind() else {
+        return p;
+    };
+    let turned = named(c.input2()).is_some_and(|k| {
+        matches!(k.kind(), Kind::ComponentTransfer(t)
+            if matches!(t.func_a(), TransferFunction::Linear { slope, .. } if *slope == -1.0))
+    });
+    match named(c.input1()) {
+        Some(whole) if turned && c.operator() == CompositeOperator::In => whole,
+        _ => p,
+    }
 }
 
 /// Whether what a filter is laid on is seen in what it makes: its picture
@@ -14433,5 +14524,19 @@ mod tests {
         assert!(mono > plain * 1.6, "{mono} against {plain}");
         assert!(said.is_empty(), "{said:?}");
         assert!(wide("sans-serif").1.is_empty(), "a kind is no name");
+    }
+
+    /// A letter no font at hand has is said: it is drawn as a box.
+    #[test]
+    fn a_letter_no_font_has_is_said() {
+        let notes = |words: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="40"><text x="4" y="30" font-size="20" font-family="sans-serif">{words}</text></svg>"#
+            );
+            import_svg(svg.as_bytes()).unwrap().notes.join("; ")
+        };
+        let said = notes("Tea \u{8336} \u{8336}");
+        assert!(said.contains("no font here has (\u{8336})"), "{said}");
+        assert_eq!(notes("Tea \u{3b1} \u{416}"), "");
     }
 }
