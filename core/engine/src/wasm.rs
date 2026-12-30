@@ -887,6 +887,12 @@ impl WasmSession {
         self.inner.mask_shows_at(NodeId(id as u64), x, y)
     }
 
+    /// `Session::mask_near`: 1 where it hides, and 2 more where it shows.
+    pub fn mask_near(&self, id: f64, x: f32, y: f32, r: f32) -> u8 {
+        let (hides, shows) = self.inner.mask_near(NodeId(id as u64), x, y, r);
+        u8::from(hides) + 2 * u8::from(shows)
+    }
+
     /// `Session::heal_from`: across and down, or nothing.
     pub fn heal_from(&self, x: f32, y: f32, r: f32) -> Vec<f32> {
         self.inner
@@ -1227,6 +1233,32 @@ impl WasmSession {
     /// export window sets it around its own encodes.
     pub fn set_output_sharpen(&mut self, amount: f32) {
         self.inner.set_output_sharpen(amount);
+    }
+
+    /// The layers that are half clear, as JSON (see `Session::half_clear`).
+    pub fn half_clear(&self) -> String {
+        serde_json::to_string(&self.inner.half_clear()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// White behind what goes out (see `Session::set_output_on_white`).
+    pub fn set_output_on_white(&mut self, on: bool) {
+        self.inner.set_output_on_white(on);
+    }
+
+    /// Whether the page is clear anywhere (see `Session::page_is_clear`).
+    pub fn page_is_clear(&self) -> bool {
+        self.inner.page_is_clear()
+    }
+
+    /// Hide all but these for an export (see `Session::only_these`).
+    pub fn only_these(&mut self, ids: Vec<f64>) -> Result<(), JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner.only_these(&ids).map_err(to_js)
+    }
+
+    /// The page as it is again (see `Session::all_again`).
+    pub fn all_again(&mut self) {
+        self.inner.all_again();
     }
 
     /// A line laid on what goes out, as JSON (`{text, size, corner,
@@ -2122,6 +2154,13 @@ impl WasmSession {
     /// another face already has that name. Answers the name it is under.
     pub fn register_font_beside(name: &str, bytes: &[u8]) -> Result<String, JsError> {
         Session::register_font_beside(name, bytes.to_vec()).map_err(to_js)
+    }
+
+    /// The same of one face of a file that may hold several (a Mac's
+    /// `.ttc`), by its PostScript name.
+    pub fn register_font_of(name: &str, bytes: &[u8], postscript: &str) -> Result<String, JsError> {
+        let face = chitrakar_render::text::face_of_collection(bytes.to_vec(), postscript);
+        Session::register_font_beside(name, face).map_err(to_js)
     }
 
     /// The resolution a picture file says it was made at, or 0 when it

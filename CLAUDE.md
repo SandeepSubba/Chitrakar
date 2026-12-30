@@ -169,6 +169,15 @@ temperature scale, histogram and clipping; and
 `app/e2e/chitraFile.test.mjs` over `src/chitraFile.ts`, which joins and
 takes apart the ZIP of a document too large for the engine to hold twice.
 
+Fonts: the editor carries a few DejaVu faces, and the Font list ends in
+the computer's own. `app/src/localFonts.ts` asks for them (Chrome's
+`queryLocalFonts`, or the shell's `system_fonts.rs`), `FontDialog.tsx`
+shows them, and one used is registered with the engine
+(`register_font_of`, out of a `.ttc` where it is in one) and kept in
+IndexedDB for the next visit. An SVG's text is set in whatever is
+registered, and `core/codecs/src/svg_labels.rs` turns a diagram's
+`<foreignObject>` labels into text before it is read.
+
 The keyboard has three shared pieces in `app/src`: `windowFocus.ts`
 watches the page for windows (a dialog's scrim, the phone's drawer, the
 feather and straighten panels) and moves the focus in, keeps Tab inside

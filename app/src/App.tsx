@@ -2,7 +2,7 @@ import { ask, askFor, asking, confirmed, isGranted } from "./ask";
 import { cloneElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Icon, IconName } from "./icons";
-import { commaIsDecimal, plainDigits, readAmount, readWritten } from "./numberText";
+import { commaIsDecimal, pixelsPer, plainDigits, readAmount, readWritten } from "./numberText";
 import {
   findEntry,
   isTauri,
@@ -64,6 +64,8 @@ import {
   type CommandId,
 } from "./commands";
 import { ExportDialog } from "./ExportDialog";
+import { FontDialog } from "./FontDialog";
+import { canListFonts, cutsOf, forgetFaces, keepFaces, keptFaces, type LocalFamily } from "./localFonts";
 import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
@@ -1987,6 +1989,8 @@ if (typeof window !== "undefined") {
  * canvas's menu — Escape that puts one of those away is not also a
  * deselect, and a layer chord pressed at one does not reach the
  * document behind it. */
+/** The last row of the Font list, which is not a face. */
+const ADD_FONT = "\u0000add";
 const WINDOWS = ".modal-scrim, .sheet-scrim, .straighten-panel, .menu-pop";
 
 /** A press on the page or a ruler that put an open menu away does only
@@ -2600,7 +2604,10 @@ const DOC_PRESETS: [string, number, number, number][] = [
   ["Full HD 1920×1080", 1920, 1080, 72],
   ["Square 1080×1080", 1080, 1080, 72],
   ["A4 at 300dpi", 2480, 3508, 300],
+  ["A5 at 300dpi", 1748, 2480, 300],
+  ["US Letter at 300dpi", 2550, 3300, 300],
   ["Postcard at 300dpi", 1748, 1240, 300],
+  ["Business card at 300dpi", 1004, 650, 300],
 ];
 
 /** Units the rulers and the geometry fields can read in. Pixels are the
@@ -2681,6 +2688,9 @@ function SliderHead({
   /** The number being typed, while one is. */
   const [typed, setTyped] = useState<string | null>(null);
   const head = useRef<HTMLSpanElement>(null);
+  /** The box the number is typed in, and whether it is done with. */
+  const box = useRef<HTMLInputElement | null>(null);
+  const whole = useRef(false);
   const sliderOf = () => head.current?.closest("label")?.querySelector<HTMLInputElement>('input[type="range"]') ?? null;
   // A number begun with the slider in hand is typed for it.
   useEffect(() => {
@@ -2690,6 +2700,7 @@ function SliderHead({
       if (e.ctrlKey || e.metaKey || e.altKey || !/^[-0-9.,]$/.test(e.key)) return;
       e.preventDefault();
       e.stopPropagation();
+      whole.current = false;
       setTyped(e.key);
     };
     slider.addEventListener("keydown", begin);
@@ -2698,26 +2709,55 @@ function SliderHead({
   /** Given to the slider as a hand gives it, so that whatever the slider
    * does — a preview, a step in the history, every picked layer — is done. */
   const give = (text: string) => {
-    setTyped(null);
+    if (!box.current) return;
+    box.current = null;
     const slider = sliderOf();
-    const said = Number(text.replace(",", ".").replace(/[^-0-9.e]/gi, ""));
-    if (!slider || text.trim() === "" || !Number.isFinite(said)) return;
+    const said = Number(text.replace(",", ".").replace(/[^-0-9.]/g, ""));
+    if (!slider || !/\d/.test(text) || !Number.isFinite(said)) {
+      setTyped(null);
+      return;
+    }
     const to = Math.min(Number(slider.max), Math.max(Number(slider.min), at ? at(said) : said));
-    if (Math.abs(to - Number(slider.value)) < 1e-9) return;
-    // (To the number typed, and not the nearest of the slider's own steps.)
-    const step = slider.step;
-    slider.step = "any";
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(slider, String(to));
-    slider.dispatchEvent(new Event("input", { bubbles: true }));
-    slider.step = step;
+    if (Math.abs(to - Number(slider.value)) < 1e-9) {
+      setTyped(null);
+      return;
+    }
+    // Drawn before it is let go of: let go of in the one breath, what keeps
+    // the step had not heard of the number, and an opacity typed was no step,
+    // gone at the next Escape.
+    flushSync(() => {
+      setTyped(null);
+      // (To the number typed, and not the nearest of the slider's own steps.)
+      const step = slider.step;
+      slider.step = "any";
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(slider, String(to));
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      slider.step = step;
+    });
     slider.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "mouse" }));
   };
+  const giveNow = useRef(give);
+  giveNow.current = give;
+  // Taken before a press anywhere else does anything: the press picks another
+  // layer, whose slider this is by the time the box is left, and the number
+  // typed for the one went to the other.
+  useEffect(() => {
+    if (typed === null) return;
+    const away = (e: Event) => {
+      if (box.current && e.target !== box.current) giveNow.current(box.current.value);
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [typed === null]);
   return (
     <span className="slider-head" ref={head}>
       <span>{label}</span>
       {typed === null ? (
-        <button
-          type="button"
+        // (No button: the label round it all gives its presses to the first
+        // there is, and a double-click on a name to put it back typed the old
+        // number in again.)
+        <span
+          role="button"
           // The slider is the stop on the way; a digit there begins this.
           tabIndex={-1}
           className="slider-value"
@@ -2725,14 +2765,18 @@ function SliderHead({
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            whole.current = true;
             setTyped(mixed ? "" : String(Object.is(shown, -0) ? 0 : shown));
           }}
           onDoubleClick={(e) => e.stopPropagation()}
         >
           {mixed ? "Mixed" : `${Object.is(shown, -0) ? 0 : shown}${unit}`}
-        </button>
+        </span>
       ) : (
         <input
+          ref={(el) => {
+            if (el) box.current = el;
+          }}
           className="slider-typed"
           type="text"
           inputMode="decimal"
@@ -2741,7 +2785,7 @@ function SliderHead({
           autoFocus
           data-own-undo=""
           onFocus={(e) => {
-            if (typed.length > 1) e.currentTarget.select();
+            if (whole.current) e.currentTarget.select();
           }}
           onClick={(e) => e.preventDefault()}
           onChange={(e) => setTyped(e.target.value)}
@@ -2752,7 +2796,10 @@ function SliderHead({
             e.stopPropagation();
             const slider = sliderOf();
             if (e.key === "Enter") give(e.currentTarget.value);
-            else setTyped(null);
+            else {
+              box.current = null;
+              setTyped(null);
+            }
             slider?.focus();
           }}
         />
@@ -5319,7 +5366,21 @@ export function App() {
           // A face that will not load is simply not offered.
         }
       }),
-    ).then(() => {
+    ).then(async () => {
+      // And those added on an earlier visit, which were gone at the next.
+      for (const kept of await keptFaces()) {
+        try {
+          WasmSession.register_font(kept.name, kept.bytes);
+        } catch (err) {
+          if (isEngineTrap(err)) {
+            // It is not offered again to stop the next visit too.
+            await forgetFaces([kept.name]);
+            engineStopped(err);
+            return;
+          }
+        }
+      }
+    }).then(() => {
       setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
       // A document opened before the faces arrived is drawn in them.
       const now = liveSession.current;
@@ -6186,6 +6247,28 @@ export function App() {
   };
   /** Pick a kept region up again — with the same modifiers a marquee
    * takes, since it is a region arriving the same way. */
+  /** What is picked, so many pixels further out or in: asked for, since the
+   * box for it stood under the foot of the rail in most windows. */
+  const growAsked = (way: 1 | -1, typed?: string) => {
+    if (!session) return;
+    if (antRings.length === 0) {
+      alert("Nothing is picked out: pick a part of the page first.");
+      return;
+    }
+    const by = typed ?? askFor(way > 0 ? "Expand by how many pixels?" : "Contract by how many pixels?", String(Math.abs(growBy) || 4), (said) => growAsked(way, said));
+    if (by === null) return;
+    const px = Math.round(Number(readWritten(plainDigits(by), commaIsDecimal())));
+    if (!Number.isFinite(px) || px < 1 || px > 200) {
+      alert("Type a whole number of pixels, from 1 to 200.");
+      return;
+    }
+    setGrowBy(px * way);
+    try {
+      if (session.grow_selection(px * way)) refresh(session);
+    } catch (err) {
+      alert(`Select: ${said(err)}`);
+    }
+  };
   const pickKept = (index: number, how: string) => {
     if (!session) return;
     try {
@@ -7109,7 +7192,8 @@ export function App() {
               letter_spacing: 0,
               paragraph_spacing: 0,
               width: pasted?.width ?? 0,
-              font: "",
+              // In the face the last was set in, where it is here still.
+              font: fontNames.includes(prefs.textFont) ? prefs.textFont : "",
               italic: false,
               bold: false,
               underline: false,
@@ -10661,7 +10745,20 @@ export function App() {
         // on what shows already it changed nothing, and no paint came. By
         // whatever mask it is: over a piece cut away by a region, paint was
         // laid on the photograph where the piece was to be brought back.)
-        (erasing || (selectedMask !== null && session.mask_shows_at(picked.id, x, y) < 0.98));
+        // (An adjustment has nothing but its mask to paint in, wherever the
+        // stroke begins: judged by the point pressed, a second Dodge over a
+        // cheek already lightened laid the paint's own blue on the face. Near
+        // what has been rubbed out, a stroke has come to bring it back; and of
+        // a mask not brushed by hand, near its edge, to widen it. Far from
+        // that it is paint: a brush across the page from a small cut-out
+        // changed its mask, and nothing was seen to happen.)
+        (erasing ||
+          (selectedMask !== null &&
+            (picked.kind === "adjustment" ||
+              picked.kind === "filter" ||
+              ((near) => (picked.painted_mask ? near & 1 : near === 3))(
+                session.mask_near(picked.id, x, y, Math.max(paintSize * 2, (picked.painted_mask ? 12 : 40) / view.zoom)),
+              )) as boolean));
       let layer: NodeId | null;
       // The eraser with nothing it can rub at — nothing picked, or a
       // locked layer — does nothing; it used to make an empty paint layer
@@ -18336,9 +18433,15 @@ export function App() {
   const exportPng = () => {
     if (!session) return;
     letHeldGo();
-    saveAs("PNG export", `${exportName()}.png`, "image/png", () =>
-      session.export_png(),
-    );
+    // (On white or clear as the Export window was last told.)
+    saveAs("PNG export", `${exportName()}.png`, "image/png", () => {
+      session.set_output_on_white(prefs.exportOnWhite);
+      try {
+        return session.export_png();
+      } finally {
+        session.set_output_on_white(false);
+      }
+    });
   };
 
   /** Every frame on the page, each as its own PNG at its own size —
@@ -19536,6 +19639,13 @@ export function App() {
         );
         sayRawNotes(d.name);
         rawDone.current += 1;
+        // One that opened the page is a photograph to be printed: at the
+        // screen's 72 to the inch its PDF was a sheet over a yard wide, as
+        // it is not in any program that opens raws.
+        if (session.width !== was[0] || session.height !== was[1]) {
+          session.set_dpi(300);
+          setDocDpi(300);
+        }
         // Dropped on an empty page, the raw opens it, and the document
         // is named after it as a picture's is: it saved as untitled.
         const past = (JSON.parse(session.history_json()) as { past?: string[] }).past ?? [];
@@ -20889,6 +20999,7 @@ export function App() {
         // text set in the old face was drawn in the new one, with no
         // step to undo, and the old face was lost from the file.
         name = WasmSession.register_font_beside(asked, new Uint8Array(buf));
+        void keepFaces([{ name, bytes: new Uint8Array(buf) }]);
       } catch (err) {
         // The engine stopping on it is the engine stopped, not a face
         // turned away: the page went on with an engine left half-written.
@@ -20929,6 +21040,66 @@ export function App() {
         run({ SetKind: { id: forText, kind: { Text: { ...now.Text, font: name } } } });
       }
     }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
+  };
+
+  /** The computer's own fonts, asked for from the Text panel: whether the
+   * window is up, which text it is for, and the family being read. */
+  const [fontsFor, setFontsFor] = useState<{ id: NodeId | null; words: string } | null>(null);
+  const [fontReading, setFontReading] = useState<string | null>(null);
+  const askFonts = () => {
+    if (!canListFonts()) {
+      fontInputRef.current?.click();
+      return;
+    }
+    const kind = selectedKind;
+    const text = kind && typeof kind === "object" && "Text" in kind ? kind.Text.text : null;
+    setFontsFor({ id: text === null ? null : (selectedLayer!.id as NodeId), words: text ?? "" });
+  };
+  /** Set the text in one of them: its plain, bold and italic cuts read and
+   * registered, and kept for the next visit. */
+  const takeLocalFont = async (family: LocalFamily) => {
+    const forText = fontsFor?.id ?? null;
+    setFontReading(family.family);
+    try {
+      const kept: { name: string; bytes: Uint8Array }[] = [];
+      let name = family.family;
+      const refused: string[] = [];
+      for (const { suffix, face } of cutsOf(family.faces)) {
+        try {
+          const as = WasmSession.register_font_of(`${suffix === "" ? family.family : name}${suffix}`, await face.read(), face.postscript);
+          if (suffix === "") name = as;
+          kept.push({ name: as, bytes: session!.font_file(as) });
+        } catch (err) {
+          if (isEngineTrap(err)) {
+            engineStopped(err);
+            return;
+          }
+          if (suffix === "") throw err;
+          refused.push(suffix.trim().toLowerCase());
+        }
+      }
+      void keepFaces(kept.filter((f) => f.bytes.length > 0));
+      setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
+      setPrefs({ textFont: name });
+      setFontsFor(null);
+      session?.invalidate();
+      if (session) refresh(session);
+      if (forText !== null && session && liveSession.current === session) {
+        let now: NodeKind | null = null;
+        try {
+          now = JSON.parse(session.kind_json(forText)) as NodeKind;
+        } catch {
+          // Deleted meanwhile.
+        }
+        if (now && typeof now === "object" && "Text" in now)
+          run({ SetKind: { id: forText, kind: { Text: { ...now.Text, font: name } } } });
+      }
+      if (refused.length > 0) alert(`${family.family}: its ${refused.join(" and ")} could not be read, and is made from the plain one.`);
+    } catch (err) {
+      alert(`Could not use ${family.family}: ${said(err)}`);
+    } finally {
+      setFontReading(null);
+    }
   };
 
   /** A `.cube` file read into the document as a colour lookup's table,
@@ -21155,6 +21326,7 @@ export function App() {
         // Place takes whatever Open can read — a photograph, a camera's
         // raw file, a PDF, a Photoshop file — so it is not "image".
         item("place-image", "image", "Place…", () => pick(placeInputRef)),
+        ...(canListFonts() ? [item("local-fonts", "text", "Fonts on this computer…", askFonts)] : []),
         item("load-font", "text", "Add font…", () => pick(fontInputRef)),
         SEP,
         // Thirteen rows lived here: PNG, PNG at 2×, at 3×, the same
@@ -21280,7 +21452,15 @@ export function App() {
           item("pick-layer-mask", "mask", "Layer's mask", pickLayerMask),
         ]),
         SEP,
-        sub("modify", "feather", "Modify", [item("feather", "mask", "Feather…", openFeather)]),
+        sub("modify", "feather", "Modify", [
+          item("expand", "marquee", "Expand…", () => growAsked(1)),
+          item("contract", "marquee", "Contract…", () => growAsked(-1)),
+          item("feather", "mask", "Feather…", openFeather),
+        ]),
+        item("keep-picked", "marquee", "Save selection…", () => keepSelection()),
+        ...(kept.length > 0
+          ? [sub("kept-regions", "marquee", "Saved selections", kept.map((name, i) => item(`kept-${i}`, "marquee", name, () => pickKept(i, "replace"))))]
+          : []),
       ],
     },
     {
@@ -21633,6 +21813,9 @@ export function App() {
       "clear-guides": docGuides.length === 0,
       "paste-style": styleClip.current === null,
       feather: noRegion,
+      expand: noRegion,
+      contract: noRegion,
+      "keep-picked": noRegion,
       // A region handed to a layer as its mask needs a region; a layer's
       // mask picked out needs the layer to wear one.
       "mask-from-picked": noRegion,
@@ -22651,10 +22834,20 @@ export function App() {
           units={units}
           dpi={docDpi}
           onCancel={() => setScalePageOpen(false)}
-          onScale={(factor) => {
+          onScale={(factor, dpi) => {
             setScalePageOpen(false);
             if (!session) return;
             try {
+              if (dpi !== docDpi) {
+                // Not a step in the history, but the file changes with it.
+                session.set_dpi(dpi);
+                setDocDpi(dpi);
+                setSavedAt(-1);
+              }
+              if (Math.abs(factor - 1) <= 1e-6) {
+                refresh(session);
+                return;
+              }
               session.scale_canvas(factor);
               setDocumentSize(session.width, session.height);
               refresh(session);
@@ -22936,6 +23129,18 @@ export function App() {
           onClose={() => setExportOpen(false)}
         />
       )}
+      {fontsFor && (
+        <FontDialog
+          text={fontsFor.words}
+          busy={fontReading}
+          onUse={(f) => void takeLocalFont(f)}
+          onFile={() => {
+            setFontsFor(null);
+            fontInputRef.current?.click();
+          }}
+          onClose={() => setFontsFor(null)}
+        />
+      )}
       {prefsOpen && (
         <PreferencesDialog
           initialGroup={prefsGroup}
@@ -22983,6 +23188,7 @@ export function App() {
           startW={prefs.newWidth}
           startH={prefs.newHeight}
           startDpi={prefs.newDpi}
+          startUnits={units}
           onCancel={() => setNewDocOpen(false)}
           onCreate={(w, h, useCmyk, dpi) => {
             setNewDocOpen(false);
@@ -23372,7 +23578,7 @@ export function App() {
           {/* Whether to show what is picked as a wash rather than only
               as an outline. The ants cannot say how soft an edge is or
               which side of it is picked; this can. */}
-          {SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+          {compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
             <button
               className={`chrome-button icon-only${veilOn ? " active" : ""}`}
               aria-label="Show what is picked as a wash"
@@ -23391,7 +23597,7 @@ export function App() {
               the region reaches. Applied on Enter rather than as it is
               typed: each press is an edit of its own, so "grow by two"
               twice is four, and 2 on the way to 20 is not. */}
-          {SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+          {compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
             <NumberField
               className="tool-number"
               min={-200}
@@ -23768,7 +23974,8 @@ export function App() {
           {(painting ||
             cloning ||
             tool === "Brush" ||
-            (!compact && ["Fill", "Wand", "Crop", "Polygon", "Star"].includes(tool))) && (
+            (!compact && ["Fill", "Wand", "Crop", "Polygon", "Star"].includes(tool)) ||
+            (!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0)) && (
             <div
               className="tool-options"
               role="toolbar"
@@ -23799,6 +24006,51 @@ export function App() {
                 <>
                   <label className="tool-option">Tolerance {wandToleranceBox}%</label>
                   <label className="tool-option">Take {wandReachBox}</label>
+                </>
+              )}
+              {/* What is done with what is picked, named: at the rail's foot
+                  these were bare boxes under the edge of the window. */}
+              {!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+                <>
+                  <label className="tool-option">
+                    Grow by
+                    <NumberField
+                      min={-200}
+                      max={200}
+                      step={1}
+                      integer
+                      value={growBy}
+                      title="Press Enter to take what is picked this many page pixels further out; a minus sign takes it in"
+                      aria-label="Grow what is picked"
+                      className="brush-size"
+                      onValue={setGrowBy}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        try {
+                          if (session?.grow_selection(growBy)) refresh(session);
+                        } catch (err) {
+                          alert(`Select: ${said(err)}`);
+                        }
+                      }}
+                    />
+                    px
+                  </label>
+                  <button
+                    className={`mask-button${veilOn ? " active" : ""}`}
+                    aria-label="Show what is picked as a wash"
+                    aria-pressed={veilOn}
+                    title="Show what is picked as a wash over the rest"
+                    onClick={() => {
+                      showVeil.current = !veilOn;
+                      setVeilOn(!veilOn);
+                      if (session) refresh(session);
+                    }}
+                  >
+                    Wash
+                  </button>
+                  <button className="mask-button" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
+                    Save selection
+                  </button>
                 </>
               )}
               {!compact && (tool === "Polygon" || tool === "Star") && (
@@ -26545,7 +26797,8 @@ export function App() {
                     )
                     .map((l) => ({ id: l.id, name: l.name }))}
                   lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
-                  onAddFont={() => fontInputRef.current?.click()}
+                  onAddFont={askFonts}
+                  onFont={(font) => setPrefs({ textFont: font })}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
                     if (shape === null) {
@@ -27360,6 +27613,7 @@ function NewDocDialog({
   startW,
   startH,
   startDpi,
+  startUnits,
   onCreate,
   onCancel,
 }: {
@@ -27367,6 +27621,7 @@ function NewDocDialog({
   startW: number;
   startH: number;
   startDpi: number;
+  startUnits: Units;
   onCreate: (w: number, h: number, cmyk: boolean, dpi: number) => void;
   onCancel: () => void;
 }) {
@@ -27374,6 +27629,15 @@ function NewDocDialog({
   const [h, setH] = useState(startH);
   const [dpi, setDpi] = useState(startDpi);
   const [mode, setMode] = useState("rgb");
+  // What the size is typed in: the units things are measured in, or others
+  // for this page. Pixels alone, "148 mm" was a hundred and forty-eight of
+  // them, and a flyer was worked out on a calculator.
+  const [units, setUnits] = useState<Units>(startUnits);
+  /** The size as it was typed, kept as the resolution changes: a page of
+   * 148 mm is one still at another. */
+  const [typed, setTyped] = useState<[number, number] | null>(null);
+  const per = pixelsPer(units, dpi);
+  const shownIn = (px: number) => +(px / per).toFixed(units === "px" ? 0 : units === "mm" ? 1 : 3);
 
   // What will actually be made. A side larger than the ceiling used to
   // be clamped inside the field as you typed, so asking for 30000 got
@@ -27401,11 +27665,23 @@ function NewDocDialog({
     return () => document.removeEventListener("keydown", key);
   }, [create, onCancel]);
 
-  const size = (label: string, value: number, set: (v: number) => void) => (
+  const size = (label: string, which: 0 | 1, value: number, set: (v: number) => void) => (
     <label className="row">
       {label}
-      <NumberField min={1} max={30000} integer value={value} onValue={set} aria-label={label} />
-      <span className="hint unit">px</span>
+      <NumberField
+        key={units}
+        min={units === "px" ? 1 : shownIn(1)}
+        max={units === "px" ? 30000 : shownIn(30000)}
+        step={units === "px" ? 1 : units === "mm" ? 1 : 0.1}
+        integer={units === "px"}
+        value={typed ? typed[which] : shownIn(value)}
+        onValue={(v) => {
+          setTyped(units === "px" ? null : which === 0 ? [v, typed ? typed[1] : shownIn(h)] : [typed ? typed[0] : shownIn(w), v]);
+          set(Math.max(1, Math.round(v * per)));
+        }}
+        aria-label={label}
+      />
+      <span className="hint unit">{units}</span>
     </label>
   );
 
@@ -27429,6 +27705,7 @@ function NewDocDialog({
               }
               aria-pressed={w === pw && h === ph && dpi === pdpi}
               onClick={() => {
+                setTyped(null);
                 setW(pw);
                 setH(ph);
                 setDpi(pdpi);
@@ -27438,8 +27715,26 @@ function NewDocDialog({
             </button>
           ))}
         </div>
-        {size("Width", w, setW)}
-        {size("Height", h, setH)}
+        {size("Width", 0, w, setW)}
+        {size("Height", 1, h, setH)}
+        <label className="row">
+          Units
+          <select
+            value={units}
+            onChange={(e) => {
+              setTyped(null);
+              setUnits(e.target.value as Units);
+            }}
+            aria-label="Units"
+          >
+            {(Object.keys(UNIT_LABELS) as Units[]).map((u) => (
+              <option key={u} value={u}>
+                {UNIT_LABELS[u]}
+              </option>
+            ))}
+          </select>
+          <span className="hint unit" />
+        </label>
         {clamped && (
           <p className="modal-note" role="status">
             A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and{" "}
@@ -27448,13 +27743,31 @@ function NewDocDialog({
         )}
         <label className="row">
           Resolution
-          <NumberField min={1} max={9600} integer value={dpi} onValue={setDpi} aria-label="Resolution" />
+          <NumberField
+            min={1}
+            max={9600}
+            integer
+            value={dpi}
+            onValue={(d) => {
+              setDpi(d);
+              if (units === "px") return;
+              // The size on paper is what was asked for, and is kept.
+              const [aw, ah] = typed ?? [shownIn(w), shownIn(h)];
+              setTyped([aw, ah]);
+              const k = pixelsPer(units, d);
+              setW(Math.max(1, Math.round(aw * k)));
+              setH(Math.max(1, Math.round(ah * k)));
+            }}
+            aria-label="Resolution"
+          />
           <span className="hint unit">dpi</span>
         </label>
         {/* What the resolution means on paper, on a line of its own: beside
             the field it ran past the dialog's edge and lost its "mm". */}
         <p className="modal-aside print-size" role="status">
-          Prints at {inUnits(madeW, "mm", dpi)} × {inUnits(madeH, "mm", dpi)} mm
+          {units === "px"
+            ? `Prints at ${inUnits(madeW, "mm", dpi)} × ${inUnits(madeH, "mm", dpi)} mm`
+            : `${madeW.toLocaleString()} × ${madeH.toLocaleString()} pixels`}
         </p>
         <label className="row">
           Colour
@@ -29346,7 +29659,7 @@ function ScalePageDialog({
   width,
   height,
   units,
-  dpi,
+  dpi: dpiNow,
   onScale,
   onCancel,
 }: {
@@ -29354,10 +29667,13 @@ function ScalePageDialog({
   height: number;
   units: Units;
   dpi: number;
-  onScale: (factor: number) => void;
+  onScale: (factor: number, dpi: number) => void;
   onCancel: () => void;
 }) {
   const [factor, setFactor] = useState(1);
+  /** How many pixels an inch of paper has: its size there, and nothing of
+   * the pixels. It could be said only as a page was made. */
+  const [dpi, setDpi] = useState(dpiNow);
   const per = perPixel(units, dpi);
   const shown = (px: number) => inUnits(px, units, dpi);
   const fromWidth = (w: number) => setFactor(w / per / width);
@@ -29371,9 +29687,9 @@ function ScalePageDialog({
   // Canvas size says it: the window closed and said no after, with
   // what was typed gone.
   const fits = nw <= MAX_SIDE && nh <= MAX_SIDE && nw * nh <= 100e6;
-  const ok = Number.isFinite(factor) && factor > 0 && Math.abs(factor - 1) > 1e-6 && fits;
+  const ok = Number.isFinite(factor) && factor > 0 && (Math.abs(factor - 1) > 1e-6 || dpi !== dpiNow) && fits;
   const apply = () => {
-    if (ok) onScale(factor);
+    if (ok) onScale(factor, dpi);
   };
 
   useEffect(() => {
@@ -29439,6 +29755,26 @@ function ScalePageDialog({
           1,
           0.001,
         )}
+        <label className="row">
+          Resolution
+          <NumberField
+            min={1}
+            max={9600}
+            integer
+            value={dpi}
+            onValue={setDpi}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              e.preventDefault();
+              apply();
+            }}
+            aria-label="Page resolution"
+          />
+          <span className="unit">dpi</span>
+        </label>
+        <p className="modal-aside print-size" role="status">
+          {nw.toLocaleString()} × {nh.toLocaleString()} pixels, printed at {inUnits(nw, "mm", dpi)} × {inUnits(nh, "mm", dpi)} mm
+        </p>
         {Number.isFinite(factor) && !fits && (
           <p className="modal-aside" role="alert">
             A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and {(100).toLocaleString()} megapixels;{" "}
@@ -31033,6 +31369,8 @@ interface KindPropsProps {
   /** The letters of a text layer its fonts do not have. */
   lacking?: string;
   onAddFont?: () => void;
+  /** A face was chosen, which the next block of text is set in too. */
+  onFont?: (name: string) => void;
   /** Set a levels layer's input points from the picture it sees. It
    * needs the engine's own reading of the histogram, which lives a
    * level up. */
@@ -31092,6 +31430,7 @@ function KindProps({
   onAlong,
   lacking,
   onAddFont,
+  onFont,
   onAutoLevels,
   onPickNeutral,
   pickingNeutral,
@@ -31153,9 +31492,17 @@ function KindProps({
     step: number,
     set: (v: number) => NodeKind,
     exact?: number,
+    // What a whole one is said as. A share is said in hundredths, as every
+    // other program says it: shown "0.3" and typed as thirty, the picture
+    // went white at the far end of the slider.
+    whole = step === 0.01 && max >= 0.6 && max <= 2 ? 100 : 1,
   ) => (
     <label key={label}>
-      <SliderHead label={label} value={value} />
+      <SliderHead
+        label={label}
+        value={whole === 1 ? value : Math.round(value * whole * (whole === 100 ? 10 : 1)) / (whole === 100 ? 10 : 1)}
+        at={whole === 1 ? undefined : (said) => said / whole}
+      />
       <StretchRange
         min={min}
         max={max}
@@ -31602,6 +31949,8 @@ function KindProps({
     if ("Threshold" in adj) {
       return slider("Level", adj.Threshold.level, 0, 1, 0.01, (v) =>
         wrap({ Threshold: { level: v } }),
+        undefined,
+        255,
       );
     }
     if ("Curves" in adj) {
@@ -31655,19 +32004,23 @@ function KindProps({
           {slider("Input black", at(p.in_black), 0, 1, 0.01, (v) =>
             set({ in_black: toLinear(v) }),
             toShown(p.in_black),
+            255,
           )}
           {slider("Input white", at(p.in_white), 0, 1, 0.01, (v) =>
             set({ in_white: toLinear(v) }),
             toShown(p.in_white),
+            255,
           )}
           {slider("Gamma", p.gamma, 0.2, 3, 0.02, (v) => set({ gamma: v }))}
           {slider("Output black", at(p.out_black), 0, 1, 0.01, (v) =>
             set({ out_black: toLinear(v) }),
             toShown(p.out_black),
+            255,
           )}
           {slider("Output white", at(p.out_white), 0, 1, 0.01, (v) =>
             set({ out_white: toLinear(v) }),
             toShown(p.out_white),
+            255,
           )}
         </>
       );
@@ -32258,7 +32611,12 @@ function KindProps({
             onChange={(e) => {
               // The face it is shown in already (an unnamed block is in
               // the first): naming it changes nothing to see.
+              if (e.target.value === ADD_FONT) {
+                onAddFont?.();
+                return;
+              }
               if (pickedFont() === e.target.value) return;
+              onFont?.(e.target.value);
               onEdit(styled({ font: e.target.value }), false);
             }}
             aria-label="Font"
@@ -32283,6 +32641,9 @@ function KindProps({
                 {n}
               </option>
             ))}
+            {/* Last, where a list of five faces ended with no word that
+                there could be others. */}
+            {onAddFont && <option value={ADD_FONT}>{canListFonts() ? "More, on this computer…" : "Add a font…"}</option>}
           </select>
         </div>
         {lacking && (

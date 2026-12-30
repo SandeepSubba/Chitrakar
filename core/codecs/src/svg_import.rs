@@ -356,6 +356,15 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    // The words in a diagram's labels, which it keeps as a page's markup.
+    let labelled;
+    let data = match crate::svg_labels::labels_read(data) {
+        Some(q) => {
+            labelled = q;
+            &labelled[..]
+        }
+        None => data,
+    };
     // A colour the reader does not know by name came in black; said by
     // its number instead.
     let renamed;
@@ -555,6 +564,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // none first, and the Latin words went.
         let mut faces = carried_faces(data);
         faces.sort_by_key(|f| chitrakar_render::text::glyphs_of(&f.bytes, 0, &[' ']).is_empty());
+        let carried_names: Vec<String> = faces.iter().filter_map(|f| f.family.clone()).collect();
         for CarriedFace {
             family,
             weight,
@@ -620,11 +630,89 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 fonts.push_face_info(info);
             }
         }
+        // And those the editor has, which text here can be set in as any
+        // other is: the bundled bold and serif, the ones a person has added.
+        // Only what the file asks for by name, or by its family's.
+        for (name, face) in chitrakar_render::text::registered() {
+            let (family, _, _) = chitrakar_render::text::cut_of(&name);
+            let wanted = |n: &str| written.iter().any(|w| w.eq_ignore_ascii_case(n));
+            let own = chitrakar_render::text::family_of(face);
+            let known_as = [Some(name.as_str()), Some(family), own.as_deref()];
+            let known_as: Vec<&str> = known_as.into_iter().flatten().collect();
+            // (One the file carries of that name is what it was made with.)
+            let carries = |n: &&str| carried_names.iter().any(|c| c.eq_ignore_ascii_case(n));
+            if !known_as.iter().any(|n| wanted(n)) || known_as.iter().any(carries) {
+                continue;
+            }
+            let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
+            let Some(face) = crate::subset::without_hollow_glyphs(face.to_vec()) else {
+                continue;
+            };
+            fonts.load_font_data(face);
+            let added: Vec<usvg::fontdb::FaceInfo> = fonts
+                .faces()
+                .filter(|f| !before.contains(&f.id))
+                .cloned()
+                .collect();
+            for mut info in added {
+                fonts.remove_face(info.id);
+                for n in &written {
+                    if known_as.iter().any(|o| n.eq_ignore_ascii_case(o))
+                        && !info.families.iter().any(|(f, _)| f == n)
+                    {
+                        info.families
+                            .push((n.clone(), usvg::fontdb::Language::English_UnitedStates));
+                    }
+                }
+                fonts.push_face_info(info);
+            }
+        }
         // Text in a face the file cannot supply is set in the bundled one
         // — whatever it asks for. Only text naming no face was: a family
         // named (Arial, "sans-serif") fell back to the generic serif,
         // which named a face nobody had, and the text was dropped (a file
         // of nothing but text was refused as holding nothing to draw).
+        // Which is said, where none of the names it asks for is here: words
+        // came in plain and wider than they were, with nothing to say why.
+        const ANY: [&str; 14] = [
+            "serif",
+            "sans-serif",
+            "monospace",
+            "cursive",
+            "fantasy",
+            "system-ui",
+            "ui-serif",
+            "ui-sans-serif",
+            "ui-monospace",
+            "ui-rounded",
+            "-apple-system",
+            "inherit",
+            "initial",
+            "unset",
+        ];
+        let here = |n: &str| {
+            fonts
+                .faces()
+                .any(|f| f.families.iter().any(|(o, _)| o.eq_ignore_ascii_case(n)))
+        };
+        let mut lacking: Vec<&String> = written
+            .iter()
+            .filter(|n| {
+                !ANY.contains(&n.to_ascii_lowercase().as_str()) && !n.contains(['"', '\\', '&'])
+            })
+            .collect();
+        lacking.sort();
+        if !lacking.is_empty()
+            && !lacking.iter().any(|n| here(n))
+            && data.windows(5).any(|w| w == b"<text" || w == b":text")
+        {
+            let named: Vec<String> = lacking.iter().take(3).map(|n| format!("“{n}”")).collect();
+            notes.push(format!(
+                "its words ask for {}, which {} not among the fonts here, and are set in DejaVu Sans: add the font first and place the file again to have them as they were",
+                named.join(" or "),
+                if lacking.len() == 1 { "is" } else { "are" },
+            ));
+        }
         fonts.set_serif_family("DejaVu Sans");
         fonts.set_sans_serif_family("DejaVu Sans");
         fonts.set_cursive_family("DejaVu Sans");
@@ -2208,8 +2296,8 @@ enum Leads<'a> {
     Names(&'a str),
     /// Is painted with it by something round it (`fill`, `stroke`, a marker).
     Handed(&'a str),
-    /// Is given it by a style sheet.
-    Sheet,
+    /// Is given it by a style sheet, as this property.
+    Sheet(&'a str),
 }
 
 /// The file with whatever is drawn with itself cut loose: a clip path that
@@ -2217,7 +2305,7 @@ enum Leads<'a> {
 /// a gradient taking after one that takes after it. The reader looks for the
 /// short circles and follows the long ones round until its stack is out,
 /// which stops the engine for good and the page with it. `Ok(None)` where
-/// there is no circle, and an error where one is made by a style sheet.
+/// there is no circle, and an error where there are too many to cut.
 fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let Ok(text) = std::str::from_utf8(data) else {
         return Ok(None);
@@ -2300,7 +2388,19 @@ fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let mut leads: Vec<Vec<(usize, Leads)>> = vec![Vec::new(); nodes.len()];
     // What a sheet gives, to what is in something named and to what holds
     // such a thing: no circle goes through anything else.
-    let mut given: std::collections::HashMap<usize, Vec<(String, usize)>> = Default::default();
+    let mut given: std::collections::HashMap<usize, Vec<(&'static str, Option<usize>)>> =
+        Default::default();
+    const GIVEN: [&str; 9] = [
+        "fill",
+        "stroke",
+        "marker",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "mask",
+        "clip-path",
+        "filter",
+    ];
     let sheets: Vec<String> = nodes
         .iter()
         .filter(|n| n.tag_name().name() == "style")
@@ -2354,13 +2454,55 @@ fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
                     .flatten()
                     .filter(|k| may_match(selector, nodes[**k]))
                 {
-                    for (property, id) in &found {
-                        if let Some(&to) = ids.get(id) {
-                            given.entry(k).or_default().push((property.to_string(), to));
-                        }
+                    if found.iter().any(|(_, id)| ids.contains_key(id)) {
+                        given.entry(k).or_default();
                     }
                 }
             }
+        }
+        // Read loosely so far, by a selector's last part: those that may be
+        // are asked again as the reader asks, by whole selectors and by
+        // which rule outranks which. By the last part alone, a chart whose
+        // bars were hatched by `.bars rect` was refused for the rectangle
+        // the hatch is made of.
+        let mut rules = simplecss::StyleSheet::new();
+        for sheet in nodes.iter().filter(|n| n.tag_name().name() == "style") {
+            for part in sheet.children().filter_map(|c| c.text()) {
+                rules.parse_more(part);
+            }
+        }
+        let known = |name: &str| GIVEN.iter().copied().find(|p| *p == name);
+        rules
+            .rules
+            .retain(|r| r.declarations.iter().any(|d| known(d.name).is_some()));
+        for (&k, mine) in given.iter_mut() {
+            let mut said: std::collections::BTreeMap<&'static str, (bool, bool, Option<usize>)> =
+                Default::default();
+            let mut give = |d: &simplecss::Declaration<'_>, sheet: bool| {
+                let Some(name) = known(d.name) else { return };
+                if d.important || said.get(name).is_none_or(|(kept, ..)| !*kept) {
+                    let to = references_in(d.value)
+                        .first()
+                        .and_then(|(_, id)| ids.get(id))
+                        .copied();
+                    said.insert(name, (d.important, sheet, to));
+                }
+            };
+            for rule in &rules.rules {
+                if rule.selector.matches(&Styled(nodes[k])) {
+                    rule.declarations.iter().for_each(|d| give(d, true));
+                }
+            }
+            let inline = nodes[k].attribute("style").unwrap_or("");
+            for d in simplecss::DeclarationTokenizer::from(inline) {
+                give(&d, false);
+            }
+            // (What its own style says is read with its attributes.)
+            mine.extend(
+                said.into_iter()
+                    .filter(|(_, (_, sheet, _))| *sheet)
+                    .map(|(name, (_, _, to))| (name, to)),
+            );
         }
     }
     // What each is painted with by what is round it, handed down the file.
@@ -2380,7 +2522,7 @@ fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
                         .any(|d| d.split(':').next().is_some_and(|p| p.trim() == *property))
                 });
             if let Some((_, to)) = sheet {
-                mine[which] = Some(*to);
+                mine[which] = *to;
             } else if let Some((_, _, to)) = here {
                 mine[which] = Some(*to);
             } else if own {
@@ -2399,8 +2541,10 @@ fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
             let a = n.attributes().find(|a| a.name() == attribute);
             leads[k].push((*to, Leads::Names(a.map_or("", |a| a.name()))));
         }
-        for (_, to) in given.get(&k).into_iter().flatten() {
-            leads[k].push((*to, Leads::Sheet));
+        for (property, to) in given.get(&k).into_iter().flatten() {
+            if let Some(to) = to {
+                leads[k].push((*to, Leads::Sheet(property)));
+            }
         }
     }
     // Round from each in turn, by hand: one leading back to something on the
@@ -2436,7 +2580,7 @@ fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
                 .find(|&i| leads[way[i].0][way[i].1 - 1].1 != Leads::Child);
             let Some(i) = named else { continue };
             let (whose, taken) = (way[i].0, leads[way[i].0][way[i].1 - 1]);
-            if taken.1 == Leads::Sheet || cut.len() >= 1000 {
+            if cut.len() >= 1000 {
                 return Err(
                     "something in this SVG is drawn with itself, round in a circle, so it cannot be drawn"
                         .into(),
@@ -2474,19 +2618,34 @@ fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
                 changes.push((end..end, format!(" {property}=\"none\"")));
             }
         }
+        // What a sheet gives is outranked on the element itself.
+        let mut over = String::new();
+        for (_, _, how) in &mine {
+            if let Leads::Sheet(property) = how {
+                over.push_str(&format!(";{property}:none !important"));
+            }
+        }
+        if !over.is_empty() && n.attribute("style").is_none() {
+            let start = n.range().start + 1;
+            let end = text[start..]
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .map_or(start, |e| start + e);
+            changes.push((end..end, format!(" style=\"{}\"", &over[1..])));
+        }
         for a in n.attributes() {
             let gone: Vec<&str> = mine
                 .iter()
                 .filter(|c| c.2 == Leads::Names(a.name()))
                 .filter_map(|c| nodes[c.1].attribute("id"))
                 .collect();
-            if gone.is_empty() {
+            let over = if a.name() == "style" { &over[..] } else { "" };
+            if gone.is_empty() && over.is_empty() {
                 continue;
             }
             let without = if a.name() == "href" {
                 String::new()
             } else {
-                without_named(&without_comments(a.value()), &gone)
+                without_named(&without_comments(a.value()), &gone) + over
             };
             changes.push((a.range_value(), escaped(&without)));
         }
@@ -10839,7 +10998,7 @@ mod tests {
         let bold = include_bytes!("../../../app/public/fonts/DejaVuSans-Bold.ttf");
         let svg = |sheet: &str| {
             format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><style>{sheet}</style><text id="Title" x="0" y="50" font-family="DejaVu Sans" font-weight="bold" font-size="40">Hamburgefonstiv</text></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><style>{sheet}</style><text id="Title" x="0" y="50" font-family="Quill Sans" font-weight="bold" font-size="40">Hamburgefonstiv</text></svg>"##
             )
         };
         let wide = |sheet: &str| {
@@ -10869,7 +11028,7 @@ mod tests {
         };
         let regular = wide("");
         let carried = wide(&format!(
-            r#"@font-face{{font-family:"DejaVu Sans";font-weight:bold;src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
+            r#"@font-face{{font-family:"Quill Sans";font-weight:bold;src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
             crate::svg::base64_for_tests(bold)
         ));
         assert!(
@@ -10878,7 +11037,7 @@ mod tests {
         );
         // Quoted, as other programs write it, the same.
         let quoted = wide(&format!(
-            r#"@font-face{{font-family:"DejaVu Sans";font-weight:bold;src:url("data:font/ttf;base64,{}") format("truetype")}}"#,
+            r#"@font-face{{font-family:"Quill Sans";font-weight:bold;src:url("data:font/ttf;base64,{}") format("truetype")}}"#,
             crate::svg::base64_for_tests(bold)
         ));
         assert!(
@@ -14214,14 +14373,28 @@ mod tests {
             &["a", "c"],
         );
         assert_eq!(kept, "fill:red; stroke:url(#b); clip-path:none");
-        // Said by a style sheet, it is refused in words.
-        let styled = page(
-            r##"<style>.x, g > .y { fill: url(#p) }</style><pattern id="p" width="9" height="9"><rect class="y" width="4" height="4"/></pattern><rect class="x" width="9" height="9"/>"##,
-        );
-        assert!(import_svg(styled.as_bytes()).is_err_and(|e| e.contains("circle")));
+        // Said by a style sheet, it is outranked where it stands.
+        for body in [
+            r##"<style>.x, pattern > .y { fill: url(#p) }</style><pattern id="p" width="9" height="9"><rect class="y" width="4" height="4"/></pattern><rect class="x" width="9" height="9"/>"##,
+            r##"<style>rect { mask: url(#m) !important }</style><mask id="m"><rect style="fill:#fff" width="4" height="4"/></mask><rect width="9" height="9"/>"##,
+        ] {
+            let cut = circles_cut(page(body).as_bytes())
+                .unwrap()
+                .expect("a circle");
+            assert!(
+                circles_cut(&cut).unwrap().is_none(),
+                "{}",
+                String::from_utf8_lossy(&cut)
+            );
+            assert!(import_svg(page(body).as_bytes()).is_ok());
+        }
         for body in [
             r##"<g fill="url(#p)"><pattern id="p" width="4" height="4"><rect width="2" height="2" fill="green"/></pattern><rect width="90" height="90"/></g>"##,
             r##"<clipPath id="a" clip-path="url(#b)"><rect width="9" height="9"/></clipPath><clipPath id="b"><rect width="9" height="9"/></clipPath><g clip-path="url(#a)"><g clip-path="url(#b)"><rect width="9" height="9" clip-path="url(#a)"/></g></g>"##,
+            // Hatched bars, by a rule that is not about the hatch's own.
+            r##"<style>.bars rect{fill:url(#h)} .card > rect, #photo rect{mask:url(#m)}</style><pattern id="h" width="4" height="4"><rect width="2" height="4"/></pattern><mask id="m"><rect width="9" height="9" fill="#fff"/></mask><g class="bars"><rect width="9" height="9"/></g><g class="card"><rect width="9" height="9"/></g>"##,
+            r##"<style>rect{fill:url(#h)} pattern rect{fill:red}</style><pattern id="h" width="4" height="4"><rect width="2" height="4"/></pattern><rect width="9" height="9"/>"##,
+            r##"<style>rect{fill:url(#h)}</style><pattern id="h" width="4" height="4"><rect width="2" height="4" style="fill:blue"/></pattern><rect width="9" height="9"/>"##,
             r##"<style>rect{fill:url(#g)}</style><linearGradient id="g"><stop/></linearGradient><mask id="m"><rect width="9" height="9"/></mask><rect width="9" height="9" mask="url(#m)"/>"##,
         ] {
             assert!(
@@ -14229,5 +14402,36 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// Text in a face the editor has is set in it, by its name or its
+    /// family's; in one that is nowhere, it is said which.
+    #[test]
+    fn text_is_set_in_the_faces_there_are() {
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        chitrakar_render::text::register_font("Svg Ask Mono", MONO.to_vec()).unwrap();
+        let wide = |family: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 60"><text x="5" y="40" font-size="30" font-family="{family}">iiiiiiii</text></svg>"##
+            );
+            let got = import_svg(svg.as_bytes()).unwrap();
+            let mut doc = Document::new(400, 60, chitrakar_color::ColorMode::Rgb);
+            let (root, notes) = (doc.root(), got.notes.clone());
+            let first = doc.peek_next_id();
+            for cmd in got.into_commands(&mut doc, root, 0, first) {
+                doc.apply(cmd).unwrap();
+            }
+            let b = chitrakar_render::node_bounds(&doc, doc.children_of(root).unwrap()[0]).unwrap();
+            let chitrakar_render::Bounds::Rect(x0, _, x1, _) = b else {
+                panic!("nothing drawn");
+            };
+            (x1 - x0, notes)
+        };
+        let (plain, said) = wide("Nowhere Sans");
+        assert!(said.iter().any(|n| n.contains("Nowhere Sans")), "{said:?}");
+        let (mono, said) = wide("svg ask mono, monospace");
+        assert!(mono > plain * 1.6, "{mono} against {plain}");
+        assert!(said.is_empty(), "{said:?}");
+        assert!(wide("sans-serif").1.is_empty(), "a kind is no name");
     }
 }

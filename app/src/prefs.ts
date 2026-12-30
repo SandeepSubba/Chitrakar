@@ -129,6 +129,14 @@ export type Prefs = {
   /** What the export window opens on. */
   exportFormat: ExportFormat;
   exportArea: ExportArea;
+  /** Of what is picked, the page as it shows there rather than the layers by
+   * themselves. */
+  exportAround: boolean;
+  /** White behind a PNG or a WebP where the page has nothing, as it is
+   * shown, rather than clear. */
+  exportOnWhite: boolean;
+  /** The face the last block of text was set in, which the next one is. */
+  textFont: string;
   exportScale: number;
   /** A size asked for as its long edge in pixels — 2048 for the web,
    * whatever the photograph's own — which then stands in for the scale;
@@ -242,6 +250,9 @@ export const DEFAULTS: Prefs = {
   newDpi: 72,
   exportFormat: "png",
   exportArea: "page",
+  exportAround: false,
+  exportOnWhite: false,
+  textFont: "",
   exportScale: 1,
   exportLongEdge: 0,
   batchPreset: "",
@@ -400,6 +411,9 @@ export function clamp(p: Prefs): Prefs {
         ? p.exportArea
         : "page",
     exportFormat: EXPORT_FORMATS.includes(p.exportFormat) ? p.exportFormat : "png",
+    exportAround: p.exportAround === true,
+    exportOnWhite: p.exportOnWhite === true,
+    textFont: typeof p.textFont === "string" ? p.textFont.slice(0, 200) : "",
     theme: p.theme === "dark" || p.theme === "light" ? p.theme : "system",
     // A colour the stylesheet can take whole, or the theme's own.
     accent: HEX.test(p.accent) ? p.accent.toLowerCase() : "",

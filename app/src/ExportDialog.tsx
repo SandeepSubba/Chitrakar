@@ -224,6 +224,17 @@ export function ExportDialog({
   /** Layers picked, and only they going out (no region): their own
    * photograph's camera is what the file carries. */
   const pickedOnly = area === "selection" && !hasRegion;
+  /** The layers by themselves, on nothing: with what lay over and under them
+   * in the box, a logo went out with a piece of the poster behind it, and of
+   * six photographs in a pile each was the top one's picture. */
+  const alone = pickedOnly && !prefs.exportAround;
+  const canBeClear = format === "png" || format === "webp";
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const halfClear = useMemo(() => JSON.parse(session.half_clear()) as string[], [session]);
+  /** A region goes out in the shape it was picked in, clear round it. */
+  const hasRegionShape = (area === "selection" && hasRegion) || area === "regions";
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const pageIsClear = useMemo(() => session.page_is_clear(), [session]);
   /** The names a file each is written for, when the area is one of the
    * two that write several: the regions, or the comps. */
   const many: string[] = area === "regions" ? keptRegions : area === "comps" ? keptComps : [];
@@ -480,12 +491,16 @@ export function ExportDialog({
       // after, so no other export is sharpened by what this window asked.
       session.set_output_sharpen(pixels ? prefs.exportSharpen : 0);
       session.set_output_watermark(pixels ? watermarkJson(prefs.exportWatermark) : "");
+      session.set_output_on_white(canBeClear && prefs.exportOnWhite);
       let bytes: Uint8Array;
       try {
+        if (alone) session.only_these(new Float64Array(pickedIds()));
         bytes = encodePlain(scale, slice);
       } finally {
+        if (alone) session.all_again();
         session.set_output_sharpen(0);
         session.set_output_watermark("");
+        session.set_output_on_white(false);
       }
       // A comp's camera is its own photograph's, asked with the comp shown.
       const out =
@@ -499,7 +514,7 @@ export function ExportDialog({
       made.set(key, out);
       return out;
     };
-  }, [area, encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, session]);
+  }, [area, alone, canBeClear, encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportOnWhite, prefs.exportSharpen, prefs.exportWatermark, session]);
   /** How many layers a Photoshop file draws, each alone over the page. */
   const layerCount = useMemo(() => {
     try {
@@ -709,7 +724,7 @@ export function ExportDialog({
   // any of it puts the question back.
   useEffect(
     () => setMeasure(0),
-    [format, area, scale, prefs.jpegQuality, prefs.pdfBleed, prefs.pdfCropMarks, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark],
+    [format, area, scale, prefs.jpegQuality, prefs.pdfBleed, prefs.pdfCropMarks, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, prefs.exportAround, prefs.exportOnWhite],
   );
 
   // Named for its size where a size was asked for — `-2048` — rather
@@ -979,6 +994,14 @@ export function ExportDialog({
               `${listed(lacks.boxes)} ${lacks.boxes.length > 1 ? "have" : "has"} letters the font does not, written as empty boxes: File › Add font… adds one that has them.`}
           </p>
         )}
+        {!spec.scales && format !== "tiff" && halfClear.length > 0 && (
+          <p className="modal-aside export-notes" role="status" aria-label="What is darker">
+            {listed(halfClear)} {halfClear.length > 1 ? "are" : "is"} partly see-through. The page mixes such layers with what
+            is under them as light does; {format === "psd" ? "Photoshop" : `${/^[AEIOS]/.test(spec.label) ? "an" : "a"} ${spec.label}`}{" "}
+            mixes them as the colours are shown, so they come out darker there than here. A PNG or a TIFF has them as they
+            look.
+          </p>
+        )}
         {format === "psd" && psdNotes.length > 0 && (
           <p className="modal-aside export-notes" role="status" aria-label="What changes">
             Not as they are here: {psdNotes.join("; ")}.
@@ -1014,6 +1037,36 @@ export function ExportDialog({
             <span className="hint">as the box that holds it</span>
           ) : null}
         </label>
+
+        {pickedOnly && (
+          <label
+            className="row check"
+            title="The part of the page they are on, with what lies over them and under them and what adjusts them; otherwise the layers by themselves"
+          >
+            <input
+              type="checkbox"
+              checked={prefs.exportAround}
+              onChange={(e) => setPrefs({ exportAround: e.target.checked })}
+              aria-label="With what is around it"
+            />
+            With what is around it
+          </label>
+        )}
+        {canBeClear && !hasRegionShape && (alone || pageIsClear) && (
+          <label
+            className="row check"
+            title="Where there is no layer the page is shown white, and is clear in the file: tick this to have the white"
+          >
+            <input
+              type="checkbox"
+              checked={prefs.exportOnWhite}
+              onChange={(e) => setPrefs({ exportOnWhite: e.target.checked })}
+              aria-label="White behind it"
+            />
+            White behind it
+            {!prefs.exportOnWhite && <span className="hint">clear where there is nothing</span>}
+          </label>
+        )}
 
         <div className="row export-scale-row" role="group" aria-label="Scale">
           <span>Size</span>

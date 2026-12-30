@@ -658,9 +658,19 @@ impl From<chitrakar_doc::DocError> for EngineError {
     }
 }
 
-/// How many bytes of outline and brushing the masks a command sets hold.
-fn outlines_in(cmd: &Command) -> usize {
-    fn of(mask: &chitrakar_doc::Mask) -> usize {
+/// How many bytes of outline and brushing the masks a command sets hold,
+/// beside what is counted in `seen`: strokes laid within one region hold the
+/// one copy of it between them, in one step or in many. Counted at each,
+/// twenty strokes in a wand's region were twenty regions, and a few moves
+/// let go of a whole history held in no memory.
+fn outlines_in(
+    cmd: &Command,
+    seen: &mut std::collections::HashSet<*const chitrakar_doc::Mask>,
+) -> usize {
+    fn of(
+        mask: &chitrakar_doc::Mask,
+        seen: &mut std::collections::HashSet<*const chitrakar_doc::Mask>,
+    ) -> usize {
         match &mask.kind {
             chitrakar_doc::MaskKind::Vector {
                 shape:
@@ -679,17 +689,21 @@ fn outlines_in(cmd: &Command) -> usize {
             chitrakar_doc::MaskKind::Painted { strokes } => strokes
                 .iter()
                 .map(|s| {
-                    128 + s.points.len() * 8 + s.radii.len() * 4 + s.clip.as_deref().map_or(0, of)
+                    let held = s
+                        .clip
+                        .as_ref()
+                        .filter(|c| seen.insert(std::sync::Arc::as_ptr(c)));
+                    128 + s.points.len() * 8 + s.radii.len() * 4 + held.map_or(0, |c| of(c, seen))
                 })
                 .sum(),
             _ => 0,
         }
     }
     match cmd {
-        Command::Batch(all) => all.iter().map(outlines_in).sum(),
+        Command::Batch(all) => all.iter().map(|c| outlines_in(c, seen)).sum(),
         Command::SetMask {
             mask: Some(mask), ..
-        } => of(mask),
+        } => of(mask, seen),
         _ => 0,
     }
 }
@@ -1312,6 +1326,11 @@ pub struct Session {
     /// photographer's name in a corner. Set by the export windows for
     /// their own encodes, as the sharpening is; never in the document.
     output_watermark: Option<Watermark>,
+    /// White behind what goes out where the page has nothing there.
+    output_on_white: bool,
+    /// What puts the page back as it was before all but some layers were
+    /// hidden for an export (`only_these`).
+    hidden_for_export: Vec<Command>,
     /// The PNG each picture was last saved as, for the next save (and the
     /// draft kept after every edit) to write again rather than encode.
     written: std::sync::Mutex<chitrakar_codecs::WrittenPictures>,
@@ -1481,6 +1500,8 @@ impl Session {
             staged_develop: Vec::new(),
             output_sharpen: 0.0,
             output_watermark: None,
+            output_on_white: false,
+            hidden_for_export: Vec::new(),
             written: Default::default(),
             made_room: false,
             proof_cms: None,
@@ -2492,23 +2513,30 @@ impl Session {
         // Asked only where the step just made holds one: every step's
         // history walked at every edit made a page of layers slower the
         // longer it was worked on.
+        let mut seen = Default::default();
         if self
             .undo
             .last()
-            .is_none_or(|e| outlines_in(&e.inverse) == 0)
+            .is_none_or(|e| outlines_in(&e.inverse, &mut seen) == 0)
         {
             return;
         }
-        let mut held: usize = self.undo.iter().map(|e| outlines_in(&e.inverse)).sum();
-        if held <= most {
+        // The newest first: those that there is room for stay.
+        seen.clear();
+        let mut held = 0;
+        let mut kept = 0;
+        for step in self.undo.iter().rev() {
+            held += outlines_in(&step.inverse, &mut seen);
+            if held > most && kept > 0 {
+                break;
+            }
+            kept += 1;
+        }
+        let gone = self.undo.len() - kept;
+        if gone == 0 {
             return;
         }
         self.cleared_redo = None;
-        let mut gone = 0;
-        while held > most && gone + 1 < self.undo.len() {
-            held -= outlines_in(&self.undo[gone].inverse);
-            gone += 1;
-        }
         for step in self.undo.drain(..gone) {
             self.forgotten = step.serial;
         }
@@ -4113,6 +4141,53 @@ impl Session {
                     }
                     out.push(c);
                 }
+            }
+        }
+        out
+    }
+
+    /// The layers that are half clear, by name, bottom first: faded, painted
+    /// or filled so, or wearing a shadow. The page mixes them with what is
+    /// under them in light; a PDF, an SVG and Photoshop mix the colours as
+    /// they are shown, and come out darker.
+    pub fn half_clear(&self) -> Vec<String> {
+        let part = |a: f32| a > 0.01 && a < 0.99;
+        let mut out = Vec::new();
+        let mut order = Vec::new();
+        Self::painter_order(&self.doc, self.doc.root(), &mut order);
+        for id in order {
+            let Ok(node) = self.doc.node(id) else {
+                continue;
+            };
+            let mut hidden = false;
+            let mut at = Some(id);
+            while let Some(i) = at.filter(|i| *i != self.doc.root()) {
+                hidden |= !self.doc.node(i).is_ok_and(|n| n.visible);
+                at = self.doc.parent_of(i);
+            }
+            let works = matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_));
+            if hidden || works {
+                continue;
+            }
+            let fades = match &node.kind {
+                NodeKind::Vector { fill, gradient, .. } => match gradient {
+                    Some(g) => g.stops().iter().any(|s| part(s.color.alpha())),
+                    None => fill.as_ref().is_some_and(|f| part(f.alpha())),
+                },
+                NodeKind::Paint { strokes } => {
+                    strokes.iter().any(|s| !s.erase && part(s.color.alpha()))
+                }
+                _ => false,
+            };
+            let shaded = node.effects.iter().any(|e| {
+                matches!(
+                    e,
+                    chitrakar_doc::Effect::DropShadow { .. }
+                        | chitrakar_doc::Effect::InnerShadow { .. }
+                )
+            });
+            if part(node.opacity) || fades || shaded {
+                out.push(node.name.clone());
             }
         }
         out
@@ -7834,7 +7909,34 @@ impl Session {
         parent: NodeId,
         index: usize,
     ) -> Result<(), EngineError> {
-        let moving = self.in_document_order(ids);
+        let mut moving = self.in_document_order(ids);
+        // What is clipped to one going somewhere else goes with it, in its
+        // place among them; and what is clipped to one that goes, and goes
+        // itself, is clipped to it there. Let go of as its base left, a
+        // picture dragged along with the shape it was cut to came out whole.
+        let mut held: Vec<NodeId> = Vec::new();
+        for id in moving.clone() {
+            let from = self.doc.parent_of(id);
+            let siblings = match from {
+                Some(up) if !self.doc.node(id)?.clipped => self.doc.children_of(up)?,
+                _ => continue,
+            };
+            let at = siblings.iter().position(|s| *s == id).unwrap_or(0);
+            let mut after = moving.iter().position(|m| *m == id).unwrap_or(0);
+            for run in siblings[at + 1..]
+                .iter()
+                .take_while(|s| self.doc.node(**s).is_ok_and(|n| n.clipped))
+            {
+                if let Some(there) = moving.iter().position(|m| m == run) {
+                    after = there;
+                    held.push(*run);
+                } else if from != Some(parent) && *run != parent {
+                    after += 1;
+                    moving.insert(after, *run);
+                    held.push(*run);
+                }
+            }
+        }
         let there = self.doc.children_of(parent)?;
         let mut below = there[..index.min(there.len())]
             .iter()
@@ -7854,8 +7956,12 @@ impl Session {
                 if was != Some(slot) {
                     self.reparent(id, parent, slot)?;
                 }
+                if held.contains(&id) && !self.doc.node(id)?.clipped {
+                    self.apply(Command::SetClipped { id, clipped: true })?;
+                }
                 below = Some(id);
-                // Over what came along clipped to it.
+                // Over what came along clipped to it, and is not to be put in
+                // its own place after.
                 if was.is_none() {
                     let now = self.doc.children_of(parent)?;
                     let at = now.iter().position(|s| *s == id).unwrap_or(slot);
@@ -7866,6 +7972,7 @@ impl Session {
                             .take_while(|(k, s)| {
                                 *k == 0
                                     || (!siblings.contains(s)
+                                        && !held.contains(s)
                                         && self.doc.node(**s).is_ok_and(|n| n.clipped))
                             })
                             .last()
@@ -13370,6 +13477,42 @@ impl Session {
             .first()
             .copied()
             .unwrap_or(1.0)
+    }
+
+    /// Whether, within `r` of a point of the page, a layer's mask hides any
+    /// of it, and shows any: what a brush begun there may have come to bring
+    /// back, and whether there is an edge there to widen.
+    pub fn mask_near(&self, id: NodeId, x: f32, y: f32, r: f32) -> (bool, bool) {
+        let Ok(node) = self.doc.node(id) else {
+            return (false, true);
+        };
+        let Some(mask) = &node.mask else {
+            return (false, true);
+        };
+        let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+        let within = |v: f32, most: u32| v.clamp(0.0, most as f32) as u32;
+        let clip = ClipRect {
+            x0: within(x - r, w),
+            y0: within(y - r, h),
+            x1: within((x + r).ceil() + 1.0, w),
+            y1: within((y + r).ceil() + 1.0, h),
+        };
+        if clip.is_empty() {
+            return (false, false);
+        }
+        let space = chitrakar_render::ancestor_space(&self.doc, id);
+        let across = (clip.x1 - clip.x0) as usize;
+        chitrakar_render::mask_plane_over(&self.doc, mask, space, clip, (w, h))
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let px = clip.x0 as f32 + (i % across) as f32 + 0.5;
+                let py = clip.y0 as f32 + (i / across) as f32 + 0.5;
+                (px - x).hypot(py - y) <= r + 0.5
+            })
+            .fold((false, false), |(hides, shows), (_, v)| {
+                (hides || *v < 0.98, shows || *v > 0.02)
+            })
     }
 
     /// Where a heal at a point is best taken from, as far as from there: a
@@ -19359,6 +19502,17 @@ impl Session {
         region: Option<[f32; 4]>,
     ) -> Result<Surface, EngineError> {
         let mut surface = self.render_scaled_unmarked(scale, region)?;
+        if self.output_on_white {
+            for px in &mut surface.pixels {
+                let left = 1.0 - px.a.clamp(0.0, 1.0);
+                *px = chitrakar_color::LinearRgba {
+                    r: px.r + left,
+                    g: px.g + left,
+                    b: px.b + left,
+                    a: 1.0,
+                };
+            }
+        }
         if let Some(mark) = &self.output_watermark {
             mark.lay_on(&mut surface)?;
         }
@@ -19644,6 +19798,112 @@ impl Session {
     /// it off after, as with the sharpening.
     pub fn set_output_watermark(&mut self, mark: Option<Watermark>) {
         self.output_watermark = mark.filter(|m| !m.text.trim().is_empty());
+    }
+
+    /// Lay what goes out on white, as the page is shown, rather than leave
+    /// it clear where there is nothing: for the export window, as the
+    /// watermark is.
+    pub fn set_output_on_white(&mut self, on: bool) {
+        self.output_on_white = on;
+    }
+
+    /// Whether the page is clear anywhere: seen at a small size, which is
+    /// what an export says of itself before it is made.
+    pub fn page_is_clear(&self) -> bool {
+        let most = self.doc.meta.width.max(self.doc.meta.height) as f32;
+        self.drawn_with_room((256.0 / most).min(1.0), None)
+            .is_ok_and(|s| s.pixels.iter().any(|p| p.a < 0.996))
+    }
+
+    /// Hide all but `ids`, and what they are in or clipped to, until
+    /// `all_again`: for an export of what is picked by itself. No step in
+    /// the history, and nothing of it is saved. A frame they are in keeps
+    /// its edges and loses its ground.
+    pub fn only_these(&mut self, ids: &[NodeId]) -> Result<(), EngineError> {
+        self.all_again();
+        let mut kept: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let mut open: Vec<NodeId> = Vec::new();
+        for id in ids {
+            let mut at = *id;
+            while let Some(up) = self.doc.parent_of(at) {
+                let siblings = self.doc.children_of(up)?;
+                if self.doc.node(at)?.clipped {
+                    let mine = siblings.iter().position(|s| *s == at).unwrap_or(0);
+                    if let Some(base) = siblings[..mine]
+                        .iter()
+                        .rev()
+                        .find(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
+                    {
+                        kept.insert(*base);
+                    }
+                }
+                if !open.contains(&up) {
+                    open.push(up);
+                }
+                at = up;
+            }
+        }
+        // (What holds one that is kept shows, and what is in one that is
+        // picked itself is that one's.)
+        let within = |s: &Self, id: NodeId| {
+            let mut up = s.doc.parent_of(id);
+            while let Some(at) = up {
+                if ids.contains(&at) {
+                    return true;
+                }
+                up = s.doc.parent_of(at);
+            }
+            false
+        };
+        let mut cmds = Vec::new();
+        for up in open
+            .iter()
+            .copied()
+            .filter(|u| !ids.contains(u) && !within(self, *u))
+        {
+            if let NodeKind::Artboard {
+                width,
+                height,
+                background: Some(_),
+                export_scale,
+            } = &self.doc.node(up)?.kind
+            {
+                cmds.push(Command::SetKind {
+                    id: up,
+                    kind: Box::new(NodeKind::Artboard {
+                        width: *width,
+                        height: *height,
+                        background: None,
+                        export_scale: *export_scale,
+                    }),
+                });
+            }
+            for s in self.doc.children_of(up)? {
+                if !kept.contains(s) && !open.contains(s) && self.doc.node(*s)?.visible {
+                    cmds.push(Command::SetVisible {
+                        id: *s,
+                        visible: false,
+                    });
+                }
+            }
+        }
+        for cmd in cmds {
+            match self.doc.apply(cmd) {
+                Ok(back) => self.hidden_for_export.push(back),
+                Err(e) => {
+                    self.all_again();
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The page as it is, after `only_these`.
+    pub fn all_again(&mut self) {
+        while let Some(back) = self.hidden_for_export.pop() {
+            let _ = self.doc.apply(back);
+        }
     }
 
     /// Sharpen what goes out by `amount` (0 for none, about 0.3 a light
@@ -29249,6 +29509,13 @@ mod tests {
         assert_eq!(s.mask_shows_at(made[0], 120.5, 60.5), 1.0);
         assert_eq!(s.mask_shows_at(made[0], 50.5, 60.5), 0.0);
         assert_eq!(s.mask_shows_at(under, 50.5, 60.5), 1.0, "it wears none");
+        assert_eq!(s.mask_near(made[0], 120.0, 60.0, 5.0), (false, true));
+        assert_eq!(
+            s.mask_near(made[0], 102.0, 60.0, 5.0),
+            (true, true),
+            "its edge"
+        );
+        assert_eq!(s.mask_near(made[0], 50.0, 60.0, 5.0), (true, false));
         let pasted = s.paste(None).unwrap();
         assert!(
             s.document()
@@ -29422,12 +29689,89 @@ mod tests {
         }
         let steps = s.undo.len();
         assert!(steps > 12, "all kept while there is room ({steps})");
+        // A region strokes are held to is one, however many they are.
+        let region = std::sync::Arc::new(s.document().node(id).unwrap().mask.clone().unwrap());
+        let one: chitrakar_doc::PaintStroke = serde_json::from_str(
+            r#"{"points":[[1,1]],"radii":[2],"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}}}"#,
+        )
+        .unwrap();
+        let held = |n: usize| {
+            let strokes = (0..n).map(|_| {
+                let mut stroke = one.clone();
+                stroke.clip = Some(region.clone());
+                stroke
+            });
+            let cmd = Command::SetMask {
+                id,
+                mask: Some(Box::new(chitrakar_doc::Mask {
+                    kind: chitrakar_doc::MaskKind::Painted {
+                        strokes: strokes.collect(),
+                    },
+                    invert: false,
+                    feather: 0.0,
+                })),
+            };
+            outlines_in(&cmd, &mut Default::default())
+        };
+        assert!(held(40) < held(1) + 40 * 200, "{} {}", held(40), held(1));
         s.hold_outlines_within(800_000);
         assert!(s.undo.len() < 7 && s.undo.len() > 3, "{}", s.undo.len());
         s.hold_outlines_within(1);
         assert_eq!(s.undo.len(), 1);
         assert!(s.undo().unwrap());
         assert_eq!(s.document().node(id).unwrap().transform.e, 11.0);
+    }
+
+    /// What is picked goes out by itself: not what lies over it or under it,
+    /// nor the ground of the frame it is in, and the page is as it was after.
+    #[test]
+    fn a_picked_layer_is_exported_alone() {
+        let ink = |r: f32, g: f32, b: f32| -> chitrakar_color::AuthoredColor {
+            serde_json::from_str(&format!(
+                r#"{{"Srgb":{{"r":{r},"g":{g},"b":{b},"a":1.0}}}}"#
+            ))
+            .unwrap()
+        };
+        let mut s = Session::new(80, 60, ColorMode::Rgb);
+        let frame = s
+            .add_artboard("f", 0.0, 0.0, 80.0, 60.0, Some(ink(0.0, 0.0, 1.0)))
+            .unwrap();
+        let star = add_rect(&mut s, "star", 40.0, 40.0);
+        s.reparent(star, frame, 0).unwrap();
+        let over = add_rect(&mut s, "over", 20.0, 60.0);
+        let before = s.save().unwrap();
+        let steps = s.undo.len();
+        let at = |s: &Session, x: u32, y: u32| {
+            let png = s.render_png_at(1.0, None).unwrap();
+            let seen = chitrakar_codecs::decode(&png).unwrap();
+            let i = ((y * seen.width + x) * 4) as usize;
+            [0, 1, 2, 3].map(|k| seen.rgba8[i + k])
+        };
+        let whole = at(&s, 70, 50);
+        assert_eq!(whole, [0, 0, 255, 255], "the frame's ground");
+        s.only_these(&[star]).unwrap();
+        assert_eq!(at(&s, 70, 50), [0, 0, 0, 0], "nothing but the layer");
+        assert_eq!(at(&s, 30, 30)[3], 255);
+        assert!(s.page_is_clear());
+        s.set_output_on_white(true);
+        assert_eq!(at(&s, 70, 50), [255, 255, 255, 255], "on white as asked");
+        s.set_output_on_white(false);
+        s.only_these(&[over]).unwrap();
+        assert_eq!(at(&s, 30, 30)[3], 0, "the one before it is let go of");
+        assert_eq!(at(&s, 10, 50)[3], 255);
+        s.all_again();
+        assert!(!s.page_is_clear());
+        assert_eq!((at(&s, 70, 50), s.undo.len()), (whole, steps));
+        assert_eq!(s.save().unwrap(), before, "and the page is as it was");
+        // A clipped one takes what it is clipped to.
+        s.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        s.only_these(&[over]).unwrap();
+        assert_eq!(at(&s, 10, 50)[3], 255);
+        s.all_again();
     }
 
     /// Several rows dropped together land together, in the order they were
@@ -29472,6 +29816,26 @@ mod tests {
         // And refused, nothing is left half done.
         assert!(s.reparent_all(&[r[0], g], g, 0).is_err());
         assert_eq!(order(&s, root), vec![r[0], r[1], r[2], g]);
+        // A shape and what is clipped to it, past another: clipped still.
+        let clip = |s: &mut Session, id: NodeId| {
+            s.apply(Command::SetClipped { id, clipped: true }).unwrap();
+        };
+        let clipped = |s: &Session, id: NodeId| s.document().node(id).unwrap().clipped;
+        clip(&mut s, r[1]);
+        s.reparent_all(&[r[0], r[1]], root, 3).unwrap();
+        assert_eq!(order(&s, root), vec![r[2], r[0], r[1], g]);
+        assert!(clipped(&s, r[1]), "past another layer");
+        s.undo().unwrap();
+        assert_eq!(order(&s, root), vec![r[0], r[1], r[2], g]);
+        assert!(clipped(&s, r[1]));
+        // Into a group with only the first of the two clipped to it: both
+        // go, in their order.
+        clip(&mut s, r[2]);
+        s.reparent_all(&[r[0], r[1]], g, 0).unwrap();
+        assert_eq!(order(&s, g), vec![r[0], r[1], r[2], r[3], r[4]]);
+        assert!(clipped(&s, r[1]) && clipped(&s, r[2]));
+        s.undo().unwrap();
+        assert_eq!(order(&s, g), vec![r[3], r[4]]);
     }
 
     /// A heal pressed on a spot finds clean skin close by by itself: as

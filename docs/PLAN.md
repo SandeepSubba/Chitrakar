@@ -848,6 +848,10 @@ without reading anything else.*
      did not find (a group taken whole, a run of rows, a typed number, a picture
      landing where it is dropped), a small SVG drawn with itself that took the
      page down, and four faults of the round before.
+     The hundred-and-sixty-eighth: the computer's own fonts, a layer exported by
+     itself, a page made in millimetres, a diagram's labels, and what a photographer
+     met in a day, the first of it the round before's: a second Dodge that painted
+     blue on the face.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13776,6 +13780,40 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-eighth audit (December 2026).** What the round before found
+  and had no room for: the Font list ends in the fonts on this computer
+  (`localFonts.ts`, `FontDialog.tsx`: Chrome's and Edge's own list, or the shell's,
+  `system_fonts.rs`), read when one is chosen, its plain, bold and italic cuts, out of
+  a collection where that is how they are kept (`face_of_collection`); a font added or
+  used is there on the next visit (IndexedDB, 200 MB), and the next text is set in the
+  last one's (`prefs.textFont`); an SVG's text is set in the fonts there are, and one
+  it asks for that is not here is named; a `<foreignObject>` label is its words
+  (`svg_labels.rs`), where a Mermaid chart came in as empty boxes and a draw.io one
+  with its labels cut short; Export › What is picked writes the layers by themselves
+  (`only_these`), or with what is around them as before; a PNG or WebP can have the
+  white the page is shown on (`output_on_white`), and the window says where one will
+  be clear; New document takes millimetres and inches, with A5, US Letter and a
+  business card among its sizes.
+  A photographer's day: the brush with an adjustment picked works its mask wherever
+  the stroke begins (`mask_near`), where a second Dodge over a cheek laid blue paint on
+  it, and over a cut-out it widens the cut near its edge and paints far from it; the
+  sliders say hundredths where a program would say per cent, and Levels and Threshold
+  0 to 255, so that a number typed is the number meant (`whole`); Select has Expand,
+  Contract, Save selection and Saved selections, and the strip over the canvas has
+  what was under the foot of the rail; a raw opens at 300 dpi, and Resize page sets
+  the resolution; and the Export window says which layers a PDF, an SVG or a
+  Photoshop file will show darker (`half_clear`).
+  Its check of round 167: a number typed on a slider is a step, for the layer it was
+  typed for, and Escape lets it go; a shape dragged in the list with what is clipped to
+  it keeps it (`reparent_all`); a style sheet's rules are read as the reader reads them
+  before a circle is seen in them, and one there is is cut, where a chart hatched by
+  `.bars rect` was refused; and strokes held to one region count it once against the
+  history's limit.
+  Limits written down: brushes have no opacity or flow; Levels stretch in light; there
+  is no Linear light, Add or Subtract; Auto white balance on a portrait before leaves
+  can go purple; a line healed in one drag may be healed with more of the line; a
+  Mermaid edge label has no ground behind it; the words of an SVG or a Photoshop file
+  come in as outlines or pixels, not as text.
   **A hundred-and-sixty-seventh audit (December 2026).** On a computer again.
   Its pass by habit, for what anyone used to another editor reaches for without
   thinking: a press on the canvas takes the group a layer is in, whole, a

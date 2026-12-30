@@ -13,6 +13,7 @@ mod gpu;
 mod onnx;
 mod opening;
 mod subject;
+mod system_fonts;
 
 /// Ask the system for the subject of a photograph.
 ///
@@ -340,6 +341,8 @@ pub fn run() {
             stamp_of,
             opened_files,
             system_lens_profiles,
+            system_fonts::system_fonts,
+            system_fonts::read_system_font,
             gpu::gpu_start,
             gpu::gpu_sync,
             gpu::gpu_picture,

@@ -112,6 +112,13 @@ export const chooseToSave = (
 export const readPath = async (path: string) =>
   new Uint8Array(await call<ArrayBuffer>("read_path", { path }));
 
+/** The fonts installed on this computer, and one's file (the shell alone can
+ * say: see `localFonts.ts`). */
+export const listSystemFonts = () =>
+  call<{ family: string; postscript: string; weight: number; italic: boolean; stretch: number; path: string }[]>("system_fonts");
+export const readSystemFont = async (path: string) =>
+  new Uint8Array(await call<ArrayBuffer>("read_system_font", { path }));
+
 /** What a file by path was last written as, to be told from it changed
  * since; null where that cannot be said. */
 export const stampOf = (path: string) => call<string | null>("stamp_of", { path }).catch(() => null);

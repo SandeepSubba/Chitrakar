@@ -322,6 +322,86 @@ pub fn register_font(name: &str, bytes: Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
+/// One face out of a collection (a `.ttc`, which is how a Mac keeps most of
+/// its own fonts, and Windows some): the one of this PostScript name, or the
+/// first, as a file of its own. Anything else as it is.
+pub fn face_of_collection(bytes: Vec<u8>, postscript: &str) -> Vec<u8> {
+    let be32 = |at: usize| -> Option<usize> {
+        let b = bytes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    if !bytes.starts_with(b"ttcf") {
+        return bytes;
+    }
+    // (One that claims more faces than it has room to name stops the parser.)
+    let count = be32(8).unwrap_or(0);
+    if count == 0 || count > bytes.len().saturating_sub(12) / 4 {
+        return bytes;
+    }
+    let count = count.min(256);
+    let index = (0..count)
+        .find(|i| {
+            rustybuzz::ttf_parser::Face::parse(&bytes, *i as u32).is_ok_and(|f| {
+                f.names().into_iter().any(|n| {
+                    n.name_id == rustybuzz::ttf_parser::name_id::POST_SCRIPT_NAME
+                        && n.to_string().is_some_and(|s| s == postscript)
+                })
+            })
+        })
+        .unwrap_or(0);
+    let made = (|| -> Option<Vec<u8>> {
+        let from = be32(12 + 4 * index)?;
+        let head = bytes.get(from..from.checked_add(12)?)?;
+        let tables = usize::from(u16::from_be_bytes([head[4], head[5]]));
+        let mut out = head.to_vec();
+        let mut body: Vec<u8> = Vec::new();
+        let start = 12 + 16 * tables;
+        for t in 0..tables {
+            let at = from + 12 + 16 * t;
+            let entry = bytes.get(at..at.checked_add(16)?)?;
+            let (offset, length) = (be32(at + 8)?, be32(at + 12)?);
+            let table = bytes.get(offset..offset.checked_add(length)?)?;
+            // (Two tables may be one and the same; no face is so large that
+            // it matters, but a file made to grow is not let.)
+            if body.len() + length > FACE_MOST {
+                return None;
+            }
+            out.extend_from_slice(&entry[..8]);
+            out.extend_from_slice(&((start + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(&entry[12..16]);
+            body.extend_from_slice(table);
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        out.extend_from_slice(&body);
+        Some(out)
+    })();
+    made.unwrap_or(bytes)
+}
+
+/// The family a face says it is of.
+pub fn family_of(bytes: &[u8]) -> Option<String> {
+    use rustybuzz::ttf_parser::{name_id, Face};
+    let face = Face::parse(bytes, 0).ok()?;
+    [name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY]
+        .into_iter()
+        .find_map(|id| {
+            face.names()
+                .into_iter()
+                .filter(|n| n.name_id == id && n.is_unicode())
+                .find_map(|n| n.to_string())
+        })
+}
+
+/// Every face registered, by the name it goes by here.
+pub fn registered() -> Vec<(String, &'static [u8])> {
+    let mut all: Vec<_> = registry()
+        .read()
+        .map(|r| r.iter().map(|(n, f)| (n.clone(), f.bytes)).collect())
+        .unwrap_or_default();
+    all.sort_by(|a: &(String, _), b| a.0.cmp(&b.0));
+    all
+}
+
 /// Why a face has no letters to draw, if it has none: a file cut short,
 /// whose tables say they go on past its end, or one that holds pictures of
 /// letters alone. Taken, all the text set in it was gone without a word.
@@ -8389,5 +8469,45 @@ mod composite_bombs {
         assert!(register_font("Bomb", chained(36, 59)).is_err());
         // A short chain — sixty-four pieces — is a face like any other.
         assert_eq!(composites_past_reason(&chained(36, 41)), None);
+    }
+
+    /// A face is taken out of a collection by its name, and is that face.
+    #[test]
+    fn a_face_comes_out_of_a_collection() {
+        const FACES: [&[u8]; 2] = [
+            include_bytes!("../assets/DejaVuSans.ttf"),
+            include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf"),
+        ];
+        // Both one after the other, each table counted from the file's start.
+        let mut all = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02".to_vec();
+        let mut at = 20usize;
+        for f in FACES {
+            all.extend_from_slice(&(at as u32).to_be_bytes());
+            at += f.len().next_multiple_of(4);
+        }
+        for f in FACES {
+            let from = all.len();
+            all.extend_from_slice(f);
+            all.resize(all.len().next_multiple_of(4), 0);
+            let tables = usize::from(u16::from_be_bytes([f[4], f[5]]));
+            for t in 0..tables {
+                let o = from + 12 + 16 * t + 8;
+                let was = u32::from_be_bytes(all[o..o + 4].try_into().unwrap());
+                all[o..o + 4].copy_from_slice(&(was + from as u32).to_be_bytes());
+            }
+        }
+        let mono = face_of_collection(all.clone(), "DejaVuSansMono");
+        assert_eq!(family_of(&mono).as_deref(), Some("DejaVu Sans Mono"));
+        register_font("Out Of A Collection", mono).unwrap();
+        assert!(face_has_char(
+            font_bytes("Out Of A Collection").unwrap(),
+            0,
+            'g'
+        ));
+        let first = face_of_collection(all, "nobody");
+        assert_eq!(family_of(&first).as_deref(), Some("DejaVu Sans"));
+        assert_eq!(face_of_collection(FACES[1].to_vec(), "x"), FACES[1]);
+        let cut = b"ttcf\x00\x01\x00\x00\xff\xff\xff\xff".to_vec();
+        assert_eq!(face_of_collection(cut.clone(), "x"), cut);
     }
 }

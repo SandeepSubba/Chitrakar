@@ -309,6 +309,7 @@ const screenProfile = async (label) => {
 /** Create a document through the New-document dialog. */
 const newDocument = async (w, h, mode, dpi) => {
   await menuClick("File", "New document…");
+  await page.selectOption('[aria-label="New document"] [aria-label="Units"]', "px");
   await page.locator('input[aria-label="Width"]').fill(String(w));
   await page.locator('input[aria-label="Height"]').fill(String(h));
   await page.selectOption('[aria-label="Colour mode"]', mode);
@@ -19066,7 +19067,7 @@ assert(
   await page.waitForTimeout(150);
   assert(
     await page.locator(".menu-pop:not(.sub) .menu-item.has-sub", { hasText: "Modify" }).isDisabled(),
-    "and so is Modify, which holds nothing else",
+    "and so is Modify, whose every row works on an edge",
   );
   await page.keyboard.press("Escape");
   await page.waitForTimeout(150);
@@ -31430,7 +31431,7 @@ assert(
   );
   // Its size, typed.
   const size = p.locator('.layer-props input[type="range"][aria-label="Size"]');
-  await size.locator("xpath=..").locator("button.slider-value").click();
+  await size.locator("xpath=..").locator(".slider-value").click();
   await p.keyboard.type("24");
   await p.keyboard.press("Enter");
   await p.waitForTimeout(250);
@@ -31439,7 +31440,7 @@ assert(
   await p.keyboard.type("36.5");
   await p.keyboard.press("Enter");
   await p.waitForTimeout(250);
-  const shown = await size.locator("xpath=..").locator("button.slider-value").textContent();
+  const shown = await size.locator("xpath=..").locator(".slider-value").textContent();
   await p.keyboard.press("Control+z");
   await p.waitForTimeout(250);
   assert(typed === "24" && shown === "36.5" && (await size.inputValue()) === "24", `a slider takes a number typed, a step each (${typed}; ${shown}; ${await size.inputValue()})`);
@@ -31600,9 +31601,9 @@ assert(
   const rows = (await order()).length;
   await p.locator('.toolbar button[aria-label="Paint"]').click();
   const b = await p.locator("#engine-page").boundingBox();
-  await p.mouse.move(b.x + b.width - 118 * k, b.y + b.height - 78 * k);
+  await p.mouse.move(b.x + b.width - 90 * k, b.y + b.height - 40 * k);
   await p.mouse.down();
-  await p.mouse.move(b.x + b.width - 100 * k, b.y + b.height - 74 * k, { steps: 4 });
+  await p.mouse.move(b.x + b.width - 110 * k, b.y + b.height - 44 * k, { steps: 4 });
   await p.mouse.up();
   await p.waitForTimeout(300);
   assert((await order()).length === rows, `painting where a mask hides brings it back (${await order()})`);
@@ -31653,6 +31654,203 @@ assert(
   await p.waitForTimeout(700);
   assert(before.length === 3 && asked.length === 1 && (await order()).length === 1, `both are merged and the page is cropped (${before}; ${asked}; ${await order()})`);
   assert(alarms.length === 0, `nothing went wrong (${alarms})`);
+  await ctx.close();
+}
+
+// 9gf. The hundred-and-sixty-eighth audit. The computer's own fonts, asked of
+// the browser, set text and are there on the next visit; what is picked is
+// exported by itself, or with what is around it, clear or on white; a page is
+// made in millimetres; and a diagram's labels are its words.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  const alarms = [];
+  p.on("pageerror", (e) => alarms.push(e.message));
+  p.on("dialog", (d) => {
+    alarms.push(d.message());
+    void d.accept();
+  });
+  await p.addInitScript(() => {
+    const face = (family, style, file) => ({
+      family,
+      fullName: `${family} ${style}`,
+      postscriptName: `${family}-${style}`,
+      style,
+      blob: async () => (await fetch(`fonts/${file}.ttf`)).blob(),
+    });
+    window.queryLocalFonts = async () => [
+      face("Quill Hand", "Bold", "DejaVuSans-Bold"),
+      face("Quill Hand", "Regular", "DejaVuSerif"),
+      ...Array.from({ length: 150 }, (_, i) => face(`Other ${i}`, "Regular", "DejaVuSerif")),
+    ];
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1500);
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (a) => [r.x + r.width * a[0], r.y + r.height * a[1]];
+  const drag = async (a, b) => {
+    await p.mouse.move(...at(a));
+    await p.mouse.down();
+    await p.mouse.move(...at(b), { steps: 8 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const font = p.locator('select[aria-label="Font"]');
+  await p.keyboard.press("t");
+  await p.mouse.click(...at([0.1, 0.1]));
+  await p.keyboard.type("Hamburg");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(250);
+  const width = async () => Number(await p.locator('input[aria-label="W size"]').first().inputValue());
+  const plain = await width();
+  await font.selectOption({ label: "More, on this computer…" });
+  await p.waitForSelector('[role="dialog"][aria-label="Fonts on this computer"] li[role="option"]');
+  const listed = await p.locator('.font-list li[role="option"]').count();
+  await p.keyboard.type("quill");
+  await p.waitForTimeout(150);
+  const found = await p.locator(".font-list .font-name").allTextContents();
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(700);
+  assert(
+    listed === 120 && found.join() === "Quill Hand" && (await font.inputValue()) === "Quill Hand" && (await width()) !== plain,
+    `the computer's fonts are listed, found by name and used (${listed}; ${found}; ${await font.inputValue()}; ${plain} -> ${await width()})`,
+  );
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("t");
+  await p.mouse.click(...at([0.1, 0.5]));
+  await p.keyboard.type("Next");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(250);
+  assert((await font.inputValue()) === "Quill Hand", "and the next text is set in it");
+  // A rectangle under the words, and the words exported.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("r");
+  await drag([0.02, 0.4], [0.6, 0.9]);
+  await p.keyboard.press("Control+Shift+[");
+  await p.waitForTimeout(150);
+  await p.locator(".layer-list li[data-id]").filter({ hasText: "Text 2" }).click();
+  const corner = async () => {
+    const [dl] = await Promise.all([p.waitForEvent("download"), p.click(".modal-actions .primary")]);
+    const bytes = Array.from(await readFile(await dl.path()));
+    return await p.evaluate(async (bytes) => {
+      const bmp = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const c = new OffscreenCanvas(bmp.width, bmp.height);
+      const g = c.getContext("2d");
+      g.drawImage(bmp, 0, 0);
+      return Array.from(g.getImageData(1, 1, 1, 1).data).join();
+    }, bytes);
+  };
+  const exported = async (around, white) => {
+    await p.keyboard.press("Control+Shift+E");
+    await p.waitForSelector('[role=dialog][aria-label="Export"]');
+    await p.selectOption('select[aria-label="Area"]', "selection");
+    await p.locator('input[aria-label="With what is around it"]').setChecked(around);
+    if (await p.locator('input[aria-label="White behind it"]').count()) await p.locator('input[aria-label="White behind it"]').setChecked(white);
+    await p.waitForTimeout(500);
+    const c = await corner();
+    await p.waitForTimeout(250);
+    return c;
+  };
+  const [alone, on, around] = [await exported(false, false), await exported(false, true), await exported(true, false)];
+  assert(
+    alone === "0,0,0,0" && on === "255,255,255,255" && around.endsWith(",255") && around !== on,
+    `what is picked goes out by itself, on white, or with what is under it (${alone}; ${on}; ${around})`,
+  );
+  assert((await p.locator(".layer-list button.visibility[aria-pressed='true']").count()) === 3, "and the page is as it was");
+  // A diagram's words, the full ones.
+  await p.setInputFiles('input[accept^="image/*,"]', {
+    name: "flow.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#eee"/><switch><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="display:flex;align-items:unsafe center;justify-content:unsafe center;width:198px;height:1px;padding-top:50px;margin-left:1px"><div style="font-size:20px;font-family:Nobodys;white-space:normal">WWWWWWWWWW</div></div></foreignObject><text x="100" y="54" text-anchor="middle">.</text></switch></svg>',
+    ),
+  });
+  await p.waitForTimeout(900);
+  const noted = (await p.locator('[aria-label="Import notes"]').allTextContents()).join();
+  assert(/Nobodys/.test(noted), `a font a drawing asks for and is not here is named (${noted})`);
+  await p.locator('[aria-label="Import notes"] button').click();
+  const inked = await p.evaluate(() => {
+    const c = document.querySelector("#engine-canvas");
+    const g = document.createElement("canvas");
+    g.width = c.width;
+    g.height = c.height;
+    const x = g.getContext("2d");
+    x.drawImage(c, 0, 0);
+    const d = x.getImageData(0, 0, g.width, g.height).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 200 && d[i] < 40 && d[i + 1] < 40 && d[i + 2] < 40) n++;
+    return n;
+  });
+  assert(inked > 60, `a diagram's label is the words it says (${inked} dark)`);
+  // Dodged twice over, it is dodged twice, and no paint is laid on it.
+  await p.locator('.menubar button:has-text("Adjust")').click();
+  await p.locator('.menu-item:has-text("Dodge")').first().click();
+  await p.waitForTimeout(300);
+  const names = async () => (await p.locator(".layer-list li[data-id] .layer-name").allTextContents()).join();
+  const dodged = await names();
+  await drag([0.1, 0.7], [0.3, 0.7]);
+  await drag([0.15, 0.7], [0.3, 0.72]);
+  assert((await names()) === dodged, `a second Dodge goes on dodging (${dodged}; ${await names()})`);
+  // An opacity typed is a step, for the layer it was typed for.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("v");
+  const rowOf = (name) => p.locator(".layer-list li[data-id]").filter({ hasText: name });
+  const said = () => p.locator("label", { hasText: "Opacity" }).first().locator(".slider-value");
+  await rowOf("Text 1").click();
+  await said().click();
+  await p.keyboard.type("30");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(150);
+  await said().click();
+  await p.keyboard.type("60");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(150);
+  const first = await said().textContent();
+  await said().click();
+  await p.keyboard.type("45");
+  await rowOf("Text 2").click();
+  await p.waitForTimeout(250);
+  const second = await said().textContent();
+  await rowOf("Text 1").click();
+  await p.waitForTimeout(150);
+  const then = await said().textContent();
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(200);
+  assert(
+    first === "30%" && second === "100%" && then === "45%" && (await said().textContent()) === "30%",
+    `a number typed is a step, for the layer it was typed for (${first}; ${second}; ${then}; ${await said().textContent()})`,
+  );
+  // A new page, in millimetres.
+  await p.locator('.menubar button:has-text("File")').click();
+  await p.locator('.menu-item:has-text("New document")').first().click();
+  await p.waitForSelector('[role=dialog][aria-label="New document"]');
+  const win = p.locator('[role=dialog][aria-label="New document"]');
+  await win.locator('[aria-label="Units"]').selectOption("mm");
+  await win.locator('[aria-label="Width"]').fill("148");
+  await win.locator('[aria-label="Height"]').fill("210");
+  await win.locator('[aria-label="Resolution"]').fill("300");
+  await p.waitForTimeout(150);
+  const says = await win.locator(".print-size").textContent();
+  const still = await win.locator('[aria-label="Width"]').inputValue();
+  await win.locator("button.primary").click();
+  await p.waitForTimeout(500);
+  assert(/1,748 × 2,480/.test(says) && still === "148" && (await p.locator("text=1748×2480").count()) > 0, `a page is made in millimetres (${says}; ${still})`);
+  // And on the next visit the font is there.
+  const q = await ctx.newPage();
+  await q.goto("http://localhost:8123/");
+  await q.waitForSelector("#engine-canvas");
+  await q.waitForTimeout(2000);
+  await q.locator(".recover button", { hasText: "Discard" }).first().click({ timeout: 1000 }).catch(() => {});
+  const b = await q.locator("#engine-page").boundingBox();
+  await q.keyboard.press("t");
+  await q.mouse.click(b.x + b.width / 3, b.y + b.height / 3);
+  await q.keyboard.type("Again");
+  await q.keyboard.press("Escape");
+  await q.waitForTimeout(250);
+  assert((await q.locator('select[aria-label="Font"]').inputValue()) === "Quill Hand", `a font used is there on the next visit (${await q.locator('select[aria-label="Font"]').inputValue()})`);
+  const asked = alarms.filter((a) => !/have not been saved/.test(a));
+  assert(asked.length === 0, `nothing went wrong (${asked})`);
   await ctx.close();
 }
 

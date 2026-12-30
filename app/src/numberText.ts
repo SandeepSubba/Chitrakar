@@ -66,7 +66,7 @@ const LENGTH_UNITS = ["px", "mm", "cm", "in", "pt"] as const;
 type LengthUnit = (typeof LENGTH_UNITS)[number];
 
 /** How many pixels one of `unit` is, at `dpi`. */
-function pixelsPer(unit: LengthUnit, dpi: number): number {
+export function pixelsPer(unit: LengthUnit, dpi: number): number {
   return unit === "px" ? 1 : unit === "in" ? dpi : unit === "mm" ? dpi / 25.4 : unit === "cm" ? dpi / 2.54 : dpi / 72;
 }
 
