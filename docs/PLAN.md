@@ -868,6 +868,10 @@ without reading anything else.*
      large photographs on a page without the engine stopping, those there is no
      room for shown at half size instead of not at all, a batch of any length,
      adjustments held to a blended layer, and several anchors at once.
+     The hundred-and-seventy-fourth, with a week of a small business's jobs:
+     text that keeps its middle, sizes that are the em, lists of some of a
+     block's paragraphs, numbers for several layers, red eyes in brown faces,
+     and an SVG or a PDF of what is picked.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13797,6 +13801,32 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-fourth audit (December 2026).** The two rounds before
+  checked, a week of a small business's jobs done on the page, and three gaps.
+  *Text*: a block set to the middle or the right grows from there, typed or set
+  larger (`Session::text_in_place`, for every step that changes one); Escape keeps
+  what was typed; a size is said and typed as the em (`text::em_share`), which is
+  what an SVG, a PDF and every other program call it, another face leaves it the
+  size it is (`inFont`), and new text begins at the size last given; bullets and
+  numbers are of the paragraphs picked (`StyleRun::list`, `runs.ts` listOver), each
+  list counted from one.
+  *Layers*: X, Y, W and H are of all that is picked, where they moved the first;
+  after a number and Enter, Copy, All, Undo and Delete are for the layers; an
+  adjustment made of a region lets the region go; and what is copied or exported by
+  itself has what works on it over it: account numbers blurred out of a screenshot
+  could be read in the picture copied of it.
+  *Exports*: SVG and PDF of what is picked, as a page of that size
+  (`Session::part_of_the_page`).
+  *Of the two rounds before*: anchors deleted from a hole took some of the next
+  outline's (`remove_anchors`); a path the Pen had carried on was a second layer when
+  a change of tool ended it, and an arrow taken up by its tail turned round; red eyes
+  were refused, or a whole face went grey, where the skin is brown; a stroke made a
+  shape was still hundreds of straight steps; the Export window refused a size that
+  there was room for; a name in Latin-1 was spoilt; and a live copy of a blended
+  layer changed how the layer's own run was drawn.
+  Left: a tab is a space wide, so prices typed after tabs do not line up; an edit
+  copied with Ctrl+C is its layers' names to another program (Copy as image is its
+  picture); a red-eye fix stays where it was when its photograph is moved.
   **A hundred-and-seventy-third audit (December 2026).** A photographer's season
   on 24-megapixel files, and the Node tool.
   *Memory*: a picture's PNG is written a piece at a time into memory that is asked
@@ -13862,8 +13892,9 @@ without reading anything else.*
   retouch picked was clear and empty; and Pick a grey on a white balance layer from an
   older document left a cast.
   Left for the rounds after: a shape of more than one outline loses its curves (until
-  the hundred-and-seventy-second); the Node tool holds one anchor; Size is not the em; a list is the whole block's; SVG and
-  PDF are of the whole page.
+  the hundred-and-seventy-second); the Node tool holds one anchor (until the
+  hundred-and-seventy-third); Size is not the em, a list is the whole block's, and SVG
+  and PDF are of the whole page (until the hundred-and-seventy-fourth).
   **A hundred-and-seventieth audit (December 2026).** The two rounds before were
   checked again, and a first week's jobs were done on the page: a flyer, a logo, a
   poster of eight photographs, a retouch, a file from Photoshop and back.
@@ -15089,7 +15120,8 @@ without reading anything else.*
   does; a line of leaned, centred text is typed over its own letters
   (`wrap_room`, which says the widest line too); and a tab beside Hebrew or
   Arabic keeps the order of an SVG's words (`tabs_apart`). Limits: centred and
-  right-set text with no wrap grows from its left edge as it is typed; tracked
+  right-set text with no wrap grows from its left edge as it is typed (until the
+  hundred-and-seventy-fourth); tracked
   Arabic is pulled apart, where Chromium keeps its joins; a raised letter at
   full size loses its kerning.
   Its files pass, PSD and pictures: a faded card with a shadow parked off the

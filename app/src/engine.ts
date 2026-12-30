@@ -419,6 +419,8 @@ export interface StyleRun {
   /** Raised off the line by this share of its own size; lowered when
    * negative. */
   baseline?: number | null;
+  /** What the paragraphs it is in are, where not as the block says. */
+  list?: TextList | null;
 }
 
 export interface TextSpec {

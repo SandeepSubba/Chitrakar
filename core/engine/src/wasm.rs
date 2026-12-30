@@ -1598,12 +1598,27 @@ impl WasmSession {
         self.inner.lay_adjustments(told).map_err(to_js)
     }
 
+    /// Several anchors taken off a path in one step
+    /// (`Session::remove_anchors`): whether anything would be left of it.
+    pub fn remove_anchors(&mut self, id: f64, gone: Vec<u32>) -> Result<bool, JsError> {
+        let gone: Vec<usize> = gone.iter().map(|g| *g as usize).collect();
+        self.inner
+            .remove_anchors(NodeId(id as u64), &gone)
+            .map_err(to_js)
+    }
+
     /// A path's outline given anew (`Session::set_path`), as JSON.
-    pub fn set_path(&mut self, id: f64, shape_json: &str, label: &str) -> Result<(), JsError> {
+    pub fn set_path(
+        &mut self,
+        id: f64,
+        shape_json: &str,
+        label: &str,
+        before: usize,
+    ) -> Result<(), JsError> {
         let shape = serde_json::from_str(shape_json)
             .map_err(|e| JsError::new(&format!("bad shape: {e}")))?;
         self.inner
-            .set_path(NodeId(id as u64), shape, label)
+            .set_path(NodeId(id as u64), shape, label, before)
             .map_err(to_js)
     }
 
@@ -2498,6 +2513,40 @@ impl WasmSession {
             .export_svg()
             .map(String::into_bytes)
             .map_err(to_js)
+    }
+
+    /// The same of a box of the page (`Session::part_of_the_page`).
+    pub fn export_svg_of(&self, x: f32, y: f32, w: f32, h: f32) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .part_of_the_page(x, y, w, h)
+            .and_then(|part| part.export_svg())
+            .map(String::into_bytes)
+            .map_err(to_js)
+    }
+
+    /// A box of the page as a PDF page of its own, bled and marked as the
+    /// whole page is (`export_pdf_marked`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_pdf_of(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        bleed_mm: f32,
+        crop_marks: bool,
+        jpeg: u8,
+    ) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .part_of_the_page(x, y, w, h)
+            .and_then(|part| part.export_pdf_marked(false, bleed_mm, crop_marks, jpeg))
+            .map_err(to_js)
+    }
+
+    /// The em a face is set at for each unit of a text's size
+    /// (`text::em_share`).
+    pub fn em_share(font: &str, bold: bool, italic: bool) -> f32 {
+        chitrakar_render::text::em_share(font, bold, italic)
     }
 
     /// Export a print-ready CMYK TIFF (needs a loaded press profile).

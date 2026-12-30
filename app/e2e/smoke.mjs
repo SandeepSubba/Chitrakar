@@ -2511,9 +2511,12 @@ assert(
   await page.keyboard.press("Escape");
   await page.waitForTimeout(250);
   assert(
-    (await editor.count()) === 0 && (await inkCount(740, 590, 1200, 710)) === inkHello,
-    "Escape closes the editor and puts the old text back",
+    (await editor.count()) === 0 && (await inkCount(740, 590, 1200, 710)) === inkTyped,
+    "Escape closes the editor and keeps what was typed",
   );
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(250);
+  assert((await inkCount(740, 590, 1200, 710)) === inkHello, "and one undo puts the old text back");
   await page.mouse.dblclick(box.x + 780 * sx, box.y + 625 * sy);
   await page.waitForTimeout(250);
   await page.keyboard.press("End");
@@ -4010,7 +4013,6 @@ assert(
   await rows.first().click({ modifiers: ["Control"] });
   await page.waitForTimeout(200);
   const field = (label) => page.locator(`input[aria-label="${label}"]`);
-  const lead = async () => [Number(await field("X position").inputValue()), Number(await field("W size").inputValue())];
   const alignTo = page.locator('select[aria-label="Align to"]');
   assert((await alignTo.count()) === 1, "two picked, the bar asks what to align to");
   // A layer's right edge, read off the page: the last covered column on
@@ -4030,12 +4032,12 @@ assert(
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
   await alignTo.selectOption("key");
-  const before = await lead();
+  const before = [await rightEdge(60), await rightEdge(175)];
   await page.click('button[aria-label="Align right edges"]');
   await page.waitForTimeout(300);
-  const after = await lead();
+  const after = [await rightEdge(60), await rightEdge(175)];
   assert(
-    Math.abs(after[0] - before[0]) < 0.01,
+    after[0] === after[1] && before.includes(after[0]),
     `to the key layer, the key stays (${before} -> ${after})`,
   );
   assert(
@@ -19475,8 +19477,8 @@ assert(
   // says so rather than offering a control that does nothing.
   await page.click('.export-formats .preset:text-is("SVG")');
   assert(
-    await page.isDisabled('select[aria-label="Area"]'),
-    "an SVG carries the whole page, so the area is not a question",
+    (await page.locator('select[aria-label="Area"] option').allTextContents()).join() === "Whole page,What is picked",
+    "an SVG is of the page or of what is picked, and not a file a region",
   );
   const svgShown = await previewShown();
   assert(
@@ -28226,7 +28228,7 @@ assert(
   assert((await p.locator(".layer-list li.selected, .layer-list li.multi").count()) === 1, "and Shift there takes the group out");
 
   // Who leads, by a marquee and by Select all.
-  const leads = () => p.locator("text=/layer picked first/").first().textContent();
+  const leads = () => p.locator(".layer-list li.selected:not(.multi) .layer-name").first().textContent();
   await p.keyboard.press("Escape");
   await p.mouse.move(g.x + 5, g.y + 5);
   await p.mouse.down();
@@ -32626,6 +32628,180 @@ assert(
   const x = Number(await page.locator('input[aria-label="X position"]').inputValue());
   // (A feather left on by the Select tool is seen a little further out.)
   assert(x > 400 && x <= 481, `a cut-out is lined up by what is seen of it (${x})`);
+}
+
+// 9gl. The hundred-and-seventy-fourth audit. A size is the em whatever face
+// text is in; a list is of the paragraphs picked; and an SVG or a PDF can be
+// of what is picked.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const s = b.width / 600;
+  const at = (x, y) => [b.x + x * s, b.y + y * s];
+  const size = page.locator('label:has(input[aria-label="Size"]) .slider-value').first();
+  const said = async () => (await size.textContent())?.trim();
+  const type = async (x, y, words) => {
+    await pickTool("Text");
+    await page.mouse.click(...at(x, y));
+    await page.waitForTimeout(250);
+    await page.keyboard.type(words);
+    await page.keyboard.press("Control+Enter");
+    await page.waitForTimeout(300);
+  };
+  await type(60, 30, "Heading");
+  assert(/^\d+$/.test((await said()) ?? ""), `new text is a whole size (${await said()})`);
+  await size.click();
+  await page.keyboard.type("60");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  assert((await said()) === "60", `and the size typed is the size shown (${await said()})`);
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForTimeout(600);
+  await page.locator('[role="dialog"] .export-formats button', { hasText: "SVG" }).click();
+  await page.waitForTimeout(300);
+  const area = page.locator('[role="dialog"] select[aria-label="Area"]');
+  assert(await area.isEnabled(), "an SVG can be of less than the page");
+  await area.selectOption("selection");
+  await page.waitForTimeout(500);
+  const [file] = await Promise.all([page.waitForEvent("download"), page.locator('[role="dialog"] button', { hasText: /^Export/ }).last().click()]);
+  const svg = readFileSync(await file.path(), "utf8");
+  assert(/font-size="60(\.0+)?"/.test(svg), `an SVG says that size (${svg.match(/font-size="[^"]*"/)?.[0]})`);
+  const wide = Number(svg.match(/<svg[^>]* width="(\d+)"/)?.[1]);
+  assert(wide > 100 && wide < 400, `and is as wide as what is picked (${wide})`);
+  if ((await page.locator('[role="dialog"]').count()) === 0) {
+    await page.keyboard.press("Control+Shift+e");
+    await page.waitForTimeout(500);
+  }
+  await area.selectOption("page");
+  await page.locator('[role="dialog"] .export-formats button', { hasText: "PNG" }).click();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  // Another font, the same size; and the next text begins at it.
+  const fonts = await page.locator('select[aria-label="Font"] option').evaluateAll((all) => all.map((o) => o.value));
+  const mono = fonts.find((f) => /Mono|Serif/.test(f)) ?? fonts[1];
+  await page.selectOption('select[aria-label="Font"]', mono);
+  await page.waitForTimeout(300);
+  assert((await said()) === "60", `another font leaves it the size it is (${mono}, ${await said()})`);
+  await page.keyboard.press("Escape");
+  await type(60, 130, "Buy\nmilk\nbread");
+  assert((await said()) === "60", `and the next text is that size (${await said()})`);
+  await size.click();
+  await page.keyboard.type("40");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+
+  // A heading and two items in the one block.
+  const box = page.locator('textarea[aria-label="Text content"]');
+  await box.focus();
+  await box.evaluate((el) => {
+    el.setSelectionRange(5, el.value.length);
+    el.dispatchEvent(new Event("select", { bubbles: true }));
+  });
+  await page.waitForTimeout(150);
+  await page.selectOption('select[aria-label="List"]', "Bullet");
+  await page.waitForTimeout(400);
+  const lines = [];
+  for (const [x, y] of [[63, 155], [72, 198], [95, 198], [72, 245], [95, 245]]) lines.push((await canvasPixel(x, y))[3] > 120);
+  assert(String(lines) === "true,true,false,true,false", `a bullet before each item and the heading at the edge (${lines})`);
+  assert((await page.locator('select[aria-label="List"]').inputValue()) === "Bullet", "and the list box says what is picked is");
+
+  // Set to the middle, it grows from its middle; Escape keeps what was typed;
+  // and a number typed for two layers is for the two.
+  await newDocument(600, 400, "rgb");
+  const box2 = async () => {
+    const at4 = [];
+    for (const l of ["X position", "Y position", "W size", "H size"]) at4.push(Number(await page.locator(`input[aria-label="${l}"]`).inputValue()));
+    return at4;
+  };
+  await type(200, 60, "Sale");
+  await page.click('button[aria-label="Centre text"]');
+  await page.waitForTimeout(200);
+  const was = await box2();
+  await page.mouse.dblclick(...at(was[0] + was[2] / 2, was[1] + was[3] / 2));
+  await page.waitForTimeout(300);
+  await page.keyboard.press("End");
+  await page.keyboard.type(" today");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+  const now = await box2();
+  assert(now[2] > was[2] * 1.5, `Escape keeps the words typed (${was[2]} then ${now[2]})`);
+  assert(Math.abs(now[0] + now[2] / 2 - was[0] - was[2] / 2) < 1.5, `and centred text keeps its middle (${was}; ${now})`);
+  await page.keyboard.press("Escape");
+  await pickTool("Rect");
+  await page.mouse.move(...at(50, 200));
+  await page.mouse.down();
+  await page.mouse.move(...at(110, 240), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(200);
+  const both = await box2();
+  await page.locator('input[aria-label="Y position"]').fill(String(both[1] + 100));
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  assert((await canvasPixel(80, 320))[3] === 255 && (await canvasPixel(80, 220))[3] === 0, "a place typed for two moves the two");
+  assert(Math.abs((await box2())[3] - both[3]) < 0.5, "as they lie to one another");
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(300);
+  assert((await page.locator(".layer-list .layer-name").count()) === 0, "and after Enter, Delete is for the layers");
+  await page.keyboard.press("Control+z");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+
+  // The Pen's path carried on is one path whatever ends it.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Pen");
+  for (const [x, y] of [[100, 200], [200, 100]]) {
+    await page.mouse.click(...at(x, y));
+    await page.waitForTimeout(550);
+  }
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(200);
+  await page.mouse.click(...at(100, 200));
+  await page.waitForTimeout(550);
+  await page.mouse.click(...at(60, 300));
+  await page.waitForTimeout(200);
+  await page.keyboard.press("v");
+  await page.waitForTimeout(400);
+  assert((await page.locator(".layer-list .layer-name").count()) === 1, "a path carried on and another tool taken up is the one path");
+  assert(Math.abs((await box2())[3] - 200) < 8, `as long as it was drawn (${await box2()})`);
+
+  // What is blurred over a picture is blurred in a picture copied of it, and
+  // the region it was blurred by is let go of.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Rect");
+  await page.mouse.move(...at(100, 100));
+  await page.mouse.down();
+  await page.mouse.move(...at(300, 200), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await pickTool("Select");
+  await page.mouse.move(...at(150, 60));
+  await page.mouse.down();
+  await page.mouse.move(...at(250, 240), { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await menuClick("Adjust", "Invert");
+  await page.waitForTimeout(300);
+  assert((await page.locator(".ants").count()) === 0, "an adjustment made of a region lets the region go");
+  await page.locator(".layer-list .layer-name", { hasText: "Rect" }).click();
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForTimeout(600);
+  await page.locator('[role="dialog"] select[aria-label="Area"]').selectOption("selection");
+  await page.waitForTimeout(300);
+  const [png] = await Promise.all([page.waitForEvent("download"), page.locator('[role="dialog"] button', { hasText: /^Export/ }).last().click()]);
+  const bytes = [...readFileSync(await png.path())];
+  const inside = await page.evaluate(async (b) => {
+    const m = await createImageBitmap(new Blob([new Uint8Array(b)]));
+    const c = new OffscreenCanvas(m.width, m.height);
+    const x = c.getContext("2d");
+    x.drawImage(m, 0, 0);
+    return [[20, 50], [100, 50]].map(([px, py]) => [...x.getImageData(px, py, 1, 1).data]);
+  }, bytes);
+  assert(String(inside[0]) !== String(inside[1]) && inside[1][3] === 255, `what works on a layer goes out with it (${inside.join(" ")})`);
+  if ((await page.locator('[role="dialog"]').count()) > 0) await page.keyboard.press("Escape");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

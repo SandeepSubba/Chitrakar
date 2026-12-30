@@ -166,7 +166,7 @@ pub fn read_tiff(t: &[u8]) -> Option<Capture> {
         (kind == 2).then(|| {
             let raw = &t[at..at + count as usize];
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            String::from_utf8_lossy(&raw[..end]).trim().to_string()
+            read_words(&raw[..end])
         })
     };
     let ratio = |kind: u16, at: usize| -> Option<[u32; 2]> {
@@ -183,7 +183,16 @@ pub fn read_tiff(t: &[u8]) -> Option<Capture> {
             0x010F => c.make = text(kind, count, at).unwrap_or_default(),
             0x0110 => c.model = text(kind, count, at).unwrap_or_default(),
             0x013B => c.artist = text(kind, count, at).unwrap_or_default(),
-            0x8298 => c.copyright = text(kind, count, at).unwrap_or_default(),
+            // (The photographer's, and after it, where there is one, the
+            // editor's.)
+            0x8298 if kind == 2 => {
+                c.copyright = t[at..at + count as usize]
+                    .split(|b| *b == 0)
+                    .map(read_words)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }
             // LONG, or IFD (13), which TIFF/EP and some cameras write
             // for the same offset: read only as LONG, a camera's exposure,
             // aperture, ISO and lens were all dropped.
@@ -234,6 +243,20 @@ fn ascii(tag: u16, s: &str) -> Option<Field> {
         v.push(0);
         Field(tag, 2, v.len() as u32, v)
     })
+}
+
+/// Words as a file has them: UTF-8, or one byte a letter as older programs
+/// wrote them ("©" and "ë" came out as marks for what could not be read).
+fn read_words(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => raw
+            .iter()
+            .map(|b| *b as char)
+            .collect::<String>()
+            .trim()
+            .to_string(),
+    }
 }
 
 /// A person's own words, as they wrote them: a name with an accent in it, a

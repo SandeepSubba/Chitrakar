@@ -2101,6 +2101,12 @@ pub struct StyleRun {
     /// written before this sat on the baseline.
     #[serde(default)]
     pub baseline: Option<f32>,
+    /// Whether the paragraphs the run is in are the items of a list, and how
+    /// each is marked, where that is not as the block says
+    /// ([`TextSpec::paragraph_lists`]): some of a block's paragraphs a list
+    /// and the rest not. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<TextList>,
 }
 
 /// The furthest a run is raised or lowered, in its own size.
@@ -2120,6 +2126,7 @@ impl StyleRun {
             font: None,
             size: None,
             baseline: None,
+            list: None,
         }
     }
 
@@ -2143,6 +2150,7 @@ impl StyleRun {
             || self.font.is_some()
             || self.size.is_some()
             || self.baseline.is_some()
+            || self.list.is_some()
     }
 }
 
@@ -2182,17 +2190,54 @@ impl TextSpec {
         let mut item = 0usize;
         self.text
             .split('\n')
-            .map(|paragraph| {
-                if self.list == TextList::None || paragraph.is_empty() {
+            .zip(self.paragraph_lists())
+            .map(|(paragraph, list)| {
+                if paragraph.is_empty() {
                     return None;
                 }
-                item += 1;
-                Some(match self.list {
-                    TextList::Bullet => "\u{2022}".to_string(),
-                    _ => format!("{item}."),
-                })
+                match list {
+                    // (A paragraph that is no item ends the list: the next
+                    // is counted from one.)
+                    TextList::None => {
+                        item = 0;
+                        None
+                    }
+                    TextList::Bullet => Some("\u{2022}".to_string()),
+                    TextList::Numbered => {
+                        item += 1;
+                        Some(format!("{item}."))
+                    }
+                }
             })
             .collect()
+    }
+
+    /// What each paragraph is, in order: what the first run in it that says
+    /// so says, or else what the block does.
+    pub fn paragraph_lists(&self) -> Vec<TextList> {
+        let mut at = 0usize;
+        self.text
+            .split('\n')
+            .map(|paragraph| {
+                let (from, to) = (at, at + paragraph.len());
+                at = to + 1;
+                self.runs
+                    .iter()
+                    .filter(|r| r.list.is_some() && r.start < to && r.end > from)
+                    .min_by_key(|r| r.start)
+                    .and_then(|r| r.list)
+                    .unwrap_or(self.list)
+            })
+            .collect()
+    }
+
+    /// Whether any paragraph is an item of a list.
+    pub fn has_list(&self) -> bool {
+        self.list != TextList::None
+            || self
+                .runs
+                .iter()
+                .any(|r| r.list.is_some_and(|l| l != TextList::None))
     }
 
     /// The line height actually used, guarded against a zero or negative

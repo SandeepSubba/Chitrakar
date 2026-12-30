@@ -12,7 +12,7 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
+import { byteAt, editOf, inFont, listOver, listSays, listsTyped, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -386,6 +386,12 @@ function withHandles(path: Extract<VectorShape, { Path: unknown }>["Path"]) {
   return path.points.map((_, i) => path.handles[i] ?? zero());
 }
 
+/** A path the Pen has down, and the one it is carrying on, where it is. */
+type PenKept = {
+  pts: [number, number][];
+  hs: [number, number, number, number][];
+  on: { id: NodeId; had: number; front: boolean } | null;
+};
 type PathShape = Extract<VectorShape, { Path: unknown }>["Path"];
 type Bend = [number, number, number, number];
 /** Every anchor a path has, through all its outlines — the first's, then the
@@ -404,6 +410,16 @@ function pathNodes(path: PathShape): { points: [number, number][]; handles: Bend
     });
   }
   return { points, handles, rings };
+}
+/** How many anchors a layer's path has, through all its outlines; none for
+ * any other layer. */
+function anchorCount(s: WasmSession, id: number): number {
+  try {
+    const kind = JSON.parse(s.kind_json(id)) as NodeKind;
+    return typeof kind === "object" && "Vector" in kind && "Path" in kind.Vector.shape ? pathNodes(kind.Vector.shape.Path).points.length : 0;
+  } catch {
+    return 0;
+  }
 }
 /** The path with those anchors and handles in place of its own. */
 function withNodes(path: PathShape, points: [number, number][], handles: Bend[]): PathShape {
@@ -2470,7 +2486,13 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   // Move was typed into X, and Ctrl+G did nothing.
   const entered = e.currentTarget.dataset.entered !== undefined;
   delete e.currentTarget.dataset.entered;
-  const chord = (e.ctrlKey || e.metaKey) && !e.altKey && !/^[acvxyz]$/i.test(e.key) && e.key.length === 1;
+  // (Copy, cut, paste, all, undo and Delete too: after the number is given,
+  // they are meant for the layers. A paste goes on by itself, to the page.)
+  const chord = ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.length === 1) || e.key === "Delete";
+  if (entered && chord && /^v$/i.test(e.key)) {
+    e.currentTarget.blur();
+    return;
+  }
   const letter = !e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/i.test(e.key);
   if (entered && (chord || letter)) {
     e.preventDefault();
@@ -2740,6 +2762,10 @@ const FREE_LENGTHS =
 
 /** The page's resolution, for a length typed in points or millimetres. */
 let typedAt = 72;
+/** The em a face is set at for each unit of a text's size: a size is said,
+ * and typed, as the em, which is what it is everywhere else — 100 written in
+ * the box was a font-size of 86 in the SVG. */
+const emShare = (font: string | null | undefined, bold = false, italic = false): number => WasmSession.em_share(font ?? "", bold, italic) || 1;
 /** A length typed with a unit of its own, in pixels. */
 function withUnit(text: string): number | null {
   const m = /^\s*(-?[\d.,]+)\s*(px|pt|mm|cm|in|")\s*$/i.exec(text);
@@ -6196,7 +6222,10 @@ export function App() {
     (s: WasmSession, was?: Set<NodeId>, undone?: number) => {
       // The anchor last taken hold of is let go of: undone or redone, it
       // was another anchor by then, and Delete or Split took that one.
-      pickedAnchorRef.current = null;
+      // (Not where the path has as many as it had, moved or bent: undone, a
+      // drag of an anchor left none held, and Delete took the whole layer.)
+      const held = pickedAnchorRef.current;
+      if (held && (held.of === undefined || anchorCount(s, held.id) !== held.of)) pickedAnchorRef.current = null;
       const alive = new Set(
         (JSON.parse(s.layers_json()) as LayerInfo[]).map((l) => l.id as NodeId),
       );
@@ -6992,7 +7021,10 @@ export function App() {
     }
   };
 
+  const holdAll = useRef<() => boolean>(() => false);
   const selectAll = useCallback(() => {
+    // With the Node tool and a path in hand, all is its anchors.
+    if (holdAll.current()) return;
     // With the list narrowed by a search, all is what it shows: every
     // layer otherwise, unseen, went too, and Delete took the document.
     // A layer found inside a group found as well goes with the group.
@@ -7348,6 +7380,14 @@ export function App() {
   /** A text block dropped at a point of the page, picked and open for
    * typing — what the Text tool's press does, and the Layer menu's
    * "Add text" in the middle of the view. */
+  const typeSizes = useRef(new WeakMap<WasmSession, number>());
+  const newTypeSize = (): number => {
+    const last = session ? typeSizes.current.get(session) : undefined;
+    if (last) return last;
+    const seen = 30 / Math.max(view.zoom, 0.01);
+    if (units === "px") return Math.min(1000, Math.max(40, Math.round(seen)));
+    return Math.min(1000, (Math.max(12, Math.ceil((seen * 72) / typedAt)) * typedAt) / 72);
+  };
   const dropText = (x: number, y: number, pasted?: { words?: string; size?: number; width: number }) => {
     if (!session) return;
     // A path half drawn goes in before it: put down after, by the change
@@ -7370,7 +7410,9 @@ export function App() {
               // Big enough to be seen where it is dropped: 48 on a
               // phone's photograph shown at a tenth was four pixels
               // tall, under its own handles. At least 36 on the screen.
-              size: pasted?.size ?? Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01)))),
+              // Or the size last given to text in this document; and in
+              // whole points on a page measured for paper.
+              size: pasted?.size ?? newTypeSize() / emShare(fontNames.includes(prefs.textFont) ? prefs.textFont : ""),
               fill: currentInk(),
               align: "Left",
               line_height: 1,
@@ -7605,7 +7647,7 @@ export function App() {
     (
       closed: boolean,
       upTo?: number,
-      given?: { pts: [number, number][]; hs: [number, number, number, number][] },
+      given?: PenKept,
     ) => {
       if (!session) return;
       // Once for what is down: a chord or a menu row puts the path in, and
@@ -7622,8 +7664,16 @@ export function App() {
         if (drawn.length < (closed ? 3 : 2)) return;
         if (!given) putDown.current = penPoints;
         // Carried on, it is the path it was, in its own space and look.
-        const carries = given ? null : penCarries.current;
-        if (carries !== null && layerAt(carries)) {
+        const onto = given ? given.on : penCarries.current;
+        const carries = onto?.id ?? null;
+        // Taken up and nothing put on it, it is as it was.
+        if (onto && !closed && drawn.length === onto.had && !hs[hs.length - 1]!.some((v, k) => k > 1 && v !== 0)) {
+          setPenPoints([]);
+          setPenHandles([]);
+          penDragRef.current = null;
+          return;
+        }
+        if (onto && carries !== null && layerAt(carries)) {
           const back = invertT(composeT(toTransform(session.parent_space_of(carries)), toTransform(session.transform_of(carries))));
           if (back) {
             const put = (p: [number, number]): [number, number] => [
@@ -7632,19 +7682,18 @@ export function App() {
             ];
             const turn = (u: number, v: number): [number, number] => [back.a * u + back.c * v, back.b * u + back.d * v];
             const bends = hs.some((h) => h.some((v) => v !== 0));
+            const [points, bent] = [drawn.map(put), hs.map((h) => [...turn(h[0], h[1]), ...turn(h[2], h[3])])];
+            if (onto.front) {
+              points.reverse();
+              bent.reverse();
+              bent.forEach((h, k) => (bent[k] = [h[2]!, h[3]!, h[0]!, h[1]!]));
+            }
             try {
               session.set_path(
                 carries,
-                JSON.stringify({
-                  Path: {
-                    points: drawn.map(put),
-                    closed,
-                    smooth: false,
-                    handles: bends ? hs.map((h) => [...turn(h[0], h[1]), ...turn(h[2], h[3])]) : [],
-                    subpaths: [],
-                  },
-                }),
+                JSON.stringify({ Path: { points, closed, smooth: false, handles: bends ? bent : [], subpaths: [] } }),
                 "Carry the path on",
+                onto.front ? Math.max(0, drawn.length - onto.had) : 0,
               );
               setSelected(carries);
               setMultiSel([]);
@@ -7742,7 +7791,7 @@ export function App() {
   );
   /** The path the Pen is carrying on, from one of its ends: what is drawn
    * goes on it, and not on a layer of its own. */
-  const penCarries = useRef<NodeId | null>(null);
+  const penCarries = useRef<{ id: NodeId; had: number; front: boolean } | null>(null);
   useEffect(() => {
     if (penPoints.length === 0) penCarries.current = null;
   }, [penPoints]);
@@ -7765,7 +7814,9 @@ export function App() {
       pts = [...pts].reverse();
       hs = [...hs].reverse().map(([a, b, c, d]): Bend => [c, d, a, b]);
     }
-    penCarries.current = selected;
+    // (Its own way round is put back when it is put down: turned round, an
+    // arrow's head jumped to its tail.)
+    penCarries.current = { id: selected, had: pts.length, front: !last };
     setPenPoints(pts);
     setPenHandles(hs);
     const [ex, ey] = pts[pts.length - 1]!;
@@ -9500,15 +9551,15 @@ export function App() {
   // and Escape keep it — every way of changing tool used to throw it
   // away. What the pen had down is remembered while it is in hand, since
   // the switch has already let go of the anchors by the time this runs.
-  const penKept = useRef<{ pts: [number, number][]; hs: [number, number, number, number][] }>({ pts: [], hs: [] });
-  if (tool === "Pen") penKept.current = { pts: penPoints, hs: penHandles };
+  const penKept = useRef<PenKept>({ pts: [], hs: [], on: null });
+  if (tool === "Pen") penKept.current = { pts: penPoints, hs: penHandles, on: penPoints.length > 0 ? penCarries.current : null };
   const toolWas = useRef(tool);
   useEffect(() => {
     const was = toolWas.current;
     toolWas.current = tool;
     if (was !== "Pen" || tool === "Pen") return;
     const kept = penKept.current;
-    penKept.current = { pts: [], hs: [] };
+    penKept.current = { pts: [], hs: [], on: null };
     // (Not one the change of tool came with already put in: a text added
     // from the menu put the path in twice, the second over the text.)
     if (kept.pts.length >= 2 && putDown.current !== kept.pts) finishPath(false, undefined, kept);
@@ -13872,6 +13923,7 @@ export function App() {
           try {
             session.mask_from_selection(inside.id as NodeId, false);
             session.merge_last();
+            letRegionGo();
           } catch {
             // Not held, it is still the adjustment asked for.
           }
@@ -13899,12 +13951,22 @@ export function App() {
         JSON.stringify(nodePayload(preset.name, preset.kind)),
       ) as number;
       madeOver(session, id as NodeId, selected);
+      letRegionGo();
       setSelected(id as NodeId);
       setMultiSel([]);
       refresh(session);
     } catch (err) {
       alert(`Adjust: ${said(err)}`);
     }
+  };
+  /** The region an adjustment or a filter was just made of, let go of in the
+   * same step, as Photoshop has it: it is the layer's mask now. Left standing,
+   * it was what the next copy took — a patch of a screenshot, and not the
+   * page with the patch blurred. */
+  const letRegionGo = () => {
+    if (!session || antRings.length === 0) return;
+    session.apply(JSON.stringify({ SetSelection: { selection: null } }));
+    session.merge_last();
   };
 
   /** Commit the running slider/drag gesture as one undo step. */
@@ -14860,12 +14922,17 @@ export function App() {
           Text: {
             ...was,
             text: value,
-            runs: typedRuns(
-              was.text,
+            runs: listsTyped(
+              was,
               value,
-              was.runs ?? [],
+              typedRuns(
+                was.text,
+                value,
+                was.runs ?? [],
+                caret === undefined ? undefined : editOf(was.text, value, inlineSel.current, caret),
+                typedOn,
+              ),
               caret === undefined ? undefined : editOf(was.text, value, inlineSel.current, caret),
-              typedOn,
             ),
           },
         },
@@ -14929,17 +14996,17 @@ export function App() {
     // taken out) was never wanted.
     const fresh =
       inlineText.fresh !== undefined && session.history_mark() === inlineText.fresh;
-    // Escape on a block just put down keeps what was typed into it, as
-    // Figma and Illustrator do: there is no old text to put back, and the
-    // words were thrown away where no Redo could reach them. On a block
-    // that was already there, Escape still puts its old words back.
+    // Escape keeps what was typed, as Figma, Illustrator and Photoshop do:
+    // thrown away, the words were where no Redo could reach them, and undo
+    // takes them back out for who did not want them. A block emptied has its
+    // old words put back.
     const typed = inlineText.value.trim() !== "" && inlineText.value !== inlineText.start;
     if (fresh && (keep ? inlineText.value.trim() === "" : !typed)) {
       session.cancel_preview();
       session.take_back();
       if (selected === inlineText.id) setSelected(null);
       refresh(session);
-    } else if (keep || fresh || inlineText.kept) {
+    } else if (keep || fresh || inlineText.kept || inlineText.value.trim() !== "") {
       if (session.commit_preview()) {
         if (fresh) session.merge_last();
         refresh(session);
@@ -15076,20 +15143,20 @@ export function App() {
       selectionSet.length < 2
     ) {
       const held = heldAnchors();
-      pickedAnchorRef.current = null;
-      let taken = 0;
+      let left = true;
       try {
-        // From the last back, so those still to go keep their numbers.
-        for (const idx of [...held].sort((a, b) => b - a)) {
-          session.remove_anchor(anchor.id, idx);
-          if (++taken > 1) session.merge_last();
-        }
-        if (taken > 1) session.name_last(`Remove ${taken} anchors`);
+        // Together: one at a time, those of a hole took some of the outline
+        // after it with them.
+        left = session.remove_anchors(anchor.id, Uint32Array.from(held));
       } catch (err) {
         alert(`Remove anchor: ${said(err)}`);
       }
-      refresh(session);
-      return;
+      pickedAnchorRef.current = null;
+      // With none of the path to be left, it is the layer that goes.
+      if (left) {
+        refresh(session);
+        return;
+      }
     }
     const ids = only !== undefined ? [only] : withoutNested(selectionSet);
     if (ids.length === 0 || !session) return;
@@ -16628,7 +16695,7 @@ export function App() {
    * path's points and transform captured at drag start (each move derives
    * from these, so renormalization never accumulates drift). */
   /** The anchor last pressed, on which layer: where Cut the path cuts. */
-  const pickedAnchorRef = useRef<{ id: number; idx: number } | null>(null);
+  const pickedAnchorRef = useRef<{ id: number; idx: number; of?: number } | null>(null);
   // Nor is it held past the Node tool: Round corners from the Move tool
   // rounded the one corner last dragged instead of them all.
   useEffect(() => {
@@ -16651,8 +16718,15 @@ export function App() {
     return anchorsHeld && anchorsHeld.id === last.id && anchorsHeld.at.includes(last.idx) ? anchorsHeld.at : [last.idx];
   };
   const holdAnchors = (id: number, at: number[]) => {
-    pickedAnchorRef.current = at.length > 0 ? { id, idx: at[at.length - 1]! } : null;
+    pickedAnchorRef.current = at.length > 0 ? { id, idx: at[at.length - 1]!, of: session ? anchorCount(session, id) : undefined } : null;
     setAnchorsHeld(at.length > 0 ? { id, at } : null);
+  };
+  holdAll.current = () => {
+    if (tool !== "Node" || !session || selected === null || selectionSet.length > 1) return false;
+    const n = anchorCount(session, selected);
+    if (n === 0) return false;
+    holdAnchors(selected, Array.from({ length: n }, (_, i) => i));
+    return true;
   };
   /** The picked path with its anchors moved, `by` in the path's own space. */
   const anchorsMoved = (path: PathShape, held: ReadonlySet<number>, by: [number, number], t0: Transform) => {
@@ -16724,7 +16798,7 @@ export function App() {
       handles[i] = [-ux * a, -uy * a, ux * b, uy * b];
     }
     try {
-      session.set_path(selected, JSON.stringify({ Path: withNodes(path, points, handles) }), smooth ? "Smooth anchors" : "Corner anchors");
+      session.set_path(selected, JSON.stringify({ Path: withNodes(path, points, handles) }), smooth ? "Smooth anchors" : "Corner anchors", 0);
       refresh(session);
     } catch (err) {
       alert(`${smooth ? "Smooth" : "Corner"}: ${said(err)}`);
@@ -18093,13 +18167,54 @@ export function App() {
     return true;
   };
 
+  /** The box round all of them, where several are picked: what the numbers
+   * say, and what is typed there moves and sizes. */
+  const allBox = ((): [number, number, number, number] | null => {
+    if (selectionSet.length < 2) return null;
+    const b = unionBounds(selectionSet);
+    return b ? [b[0], b[1], b[2] - b[0], b[3] - b[1]] : null;
+  })();
+  const setGeometryOfAll = (field: "x" | "y" | "w" | "h", value: number, [x, y, w, h]: [number, number, number, number]) => {
+    if (!session) return;
+    const ids = boxedOnly(withoutNested(selectionSet)).filter((id) => !heldByLock(id));
+    if (ids.length === 0) {
+      alert(`${field === "x" || field === "y" ? "Move" : "Resize"}: what is picked is locked.`);
+      return;
+    }
+    const from = { x, y, w, h }[field];
+    if ((field === "w" || field === "h") && (!(value > 0) || !(from > 0))) return;
+    const ratio = Math.max(value, 0.1) / from;
+    const [sx, sy] = field === "x" || field === "y" ? [1, 1] : keepRatio ? [ratio, ratio] : field === "w" ? [ratio, 1] : [1, ratio];
+    const by: Transform = {
+      a: sx,
+      b: 0,
+      c: 0,
+      d: sy,
+      e: field === "x" ? value - x : (1 - sx) * x,
+      f: field === "y" ? value - y : (1 - sy) * y,
+    };
+    if (by.a === 1 && by.d === 1 && by.e === 0 && by.f === 0) return;
+    const cmds = ids.flatMap((id): Command[] => {
+      const parent = toTransform(session.parent_space_of(id));
+      const back = invertT(parent);
+      const own = toTransform(session.transform_of(id));
+      return back ? [{ SetTransform: { id, transform: composeT(back, composeT(by, composeT(parent, own))) } }] : [];
+    });
+    run({ Batch: cmds });
+  };
+
   /** Type an exact position or size. Moving is a translation in the
    * layer's own parent space; resizing scales it about its own top-left,
    * exactly as dragging the south-east handle does. For a turned layer the
    * box is the one around it, so a size typed there is the size of that
    * box rather than of the layer's own axes. */
   const setGeometry = (field: "x" | "y" | "w" | "h", value: number) => {
-    if (!session || selected === null || !selBox || lockedAgainst(field === "x" || field === "y" ? "Move" : "Resize")) return;
+    if (!session || selected === null || !selBox) return;
+    if (allBox) {
+      setGeometryOfAll(field, value, allBox);
+      return;
+    }
+    if (lockedAgainst(field === "x" || field === "y" ? "Move" : "Resize")) return;
     const [x, y, w, h] = selBox;
     const t0 = toTransform(session.transform_of(selected));
     if (field === "x" || field === "y") {
@@ -18528,7 +18643,17 @@ export function App() {
   /** A block's settings as another picked block takes them: what was changed
    * from `a` to `b`, a size taking its raised and lowered letters with it. */
   const textLike = (a: TextSpec, b: TextSpec, theirs: TextSpec, own: ReadonlySet<string>): TextSpec =>
-    changedLike(a, b, a.size !== b.size ? sizeBlock(theirs, b.size) : theirs, own) as TextSpec;
+    // (A size as it is seen: another face's is another number. And a face
+    // given to them all leaves each the size it was.)
+    a.font !== b.font
+      ? { ...(changedLike(a, b, theirs, new Set([...own, "size", "font"])) as TextSpec), ...sizedAs(inFont(theirs, null, b.font ?? "", emShare)) }
+      : (changedLike(
+          a,
+          b,
+          a.size !== b.size ? sizeBlock(theirs, (b.size * emShare(b.font, b.bold, b.italic)) / emShare(theirs.font, theirs.bold, theirs.italic)) : theirs,
+          new Set([...own, "size"]),
+        ) as TextSpec);
+  const sizedAs = (t: TextSpec) => ({ font: t.font, size: t.size, runs: t.runs });
   /** A shape's paint and line as another picked shape takes them. A fill, a
    * line or a gradient put on goes on those without one, and taken off
    * comes off them all, each one's kept for if it is put back. */
@@ -21937,7 +22062,7 @@ export function App() {
         return;
       }
       if (typeof now === "object" && "Text" in now) {
-        run({ SetKind: { id: forText, kind: { Text: { ...now.Text, font: name } } } });
+        run({ SetKind: { id: forText, kind: { Text: inFont(now.Text, null, name, emShare) } } });
       }
     }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
   };
@@ -22001,7 +22126,7 @@ export function App() {
           // Deleted meanwhile.
         }
         if (now && typeof now === "object" && "Text" in now)
-          run({ SetKind: { id: forText, kind: { Text: { ...now.Text, font: name } } } });
+          run({ SetKind: { id: forText, kind: { Text: inFont(now.Text, null, name, emShare) } } });
       }
       if (refused.length > 0) alert(`${family.family}: its ${refused.join(" and ")} could not be read, and is made from the plain one.`);
     } catch (err) {
@@ -24808,7 +24933,7 @@ export function App() {
                     }}
                     title={macWords(`${st.name} — give this look to what is picked${
                       st.look.text
-                        ? `, and set text in ${st.look.text.size}px${st.look.text.bold ? " bold" : ""}${
+                        ? `, and set text in ${Math.round(st.look.text.size * emShare(st.look.text.font, st.look.text.bold, st.look.text.italic) * 10) / 10}px${st.look.text.bold ? " bold" : ""}${
                             st.look.text.italic ? " italic" : ""
                           }`
                         : ""
@@ -25785,6 +25910,7 @@ export function App() {
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
+                !(spec.runs ?? []).some((r) => r.list != null && r.list !== "None") &&
                 !(spec.runs ?? []).some(
                   (r) =>
                     r.size != null ||
@@ -27406,7 +27532,7 @@ export function App() {
                   with two picked scaled one, under the box round both. */}
               {selBox && !wholePageLayer && selectionSet.length > 1 && (
                 <p className="props-note" role="note">
-                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity, blend and effects go to all{" "}
+                  Of all {selectionSet.length} picked together. Opacity, blend and effects go to all{" "}
                   {selectionSet.length} picked{colourGoesTo ? `, and ${colourGoesTo}` : ""}.
                 </p>
               )}
@@ -27414,10 +27540,10 @@ export function App() {
                 <div className="geometry" aria-label="Position and size">
                   {(
                     [
-                      ["x", "X", selBox[0]],
-                      ["y", "Y", selBox[1]],
-                      ["w", "W", frameOwn?.[0] ?? selBox[2]],
-                      ["h", "H", frameOwn?.[1] ?? selBox[3]],
+                      ["x", "X", (allBox ?? selBox)[0]],
+                      ["y", "Y", (allBox ?? selBox)[1]],
+                      ["w", "W", allBox?.[2] ?? frameOwn?.[0] ?? selBox[2]],
+                      ["h", "H", allBox?.[3] ?? frameOwn?.[1] ?? selBox[3]],
                     ] as const
                   ).map(([field, label, value]) => (
                     <label key={field} className={`geo-${field}`}>
@@ -27788,6 +27914,7 @@ export function App() {
                   lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
                   onAddFont={askFonts}
                   onFont={(font) => setPrefs({ textFont: font })}
+                  onTypeSize={(em) => session && typeSizes.current.set(session, em)}
                   units={units}
                   anchorsNow={heldAnchors().length}
                   onShapeAnchors={tool === "Node" && heldAnchors().length > 0 ? shapeAnchors : undefined}
@@ -32374,6 +32501,8 @@ interface KindPropsProps {
   onAddFont?: () => void;
   /** A face was chosen, which the next block of text is set in too. */
   onFont?: (name: string) => void;
+  /** The size text was last given, as the em, for the next to begin at. */
+  onTypeSize?: (em: number) => void;
   /** Set a levels layer's input points from the picture it sees. It
    * needs the engine's own reading of the histogram, which lives a
    * level up. */
@@ -32438,6 +32567,7 @@ function KindProps({
   lacking,
   onAddFont,
   onFont,
+  onTypeSize,
   onAutoLevels,
   onPickNeutral,
   pickingNeutral,
@@ -33351,12 +33481,17 @@ function KindProps({
                   Text: {
                     ...t,
                     text: el.value,
-                    runs: typedRuns(
-                      t.text,
+                    runs: listsTyped(
+                      t,
                       el.value,
-                      t.runs ?? [],
+                      typedRuns(
+                        t.text,
+                        el.value,
+                        t.runs ?? [],
+                        was ? editOf(t.text, el.value, was, el.selectionEnd) : undefined,
+                        typedOn,
+                      ),
                       was ? editOf(t.text, el.value, was, el.selectionEnd) : undefined,
-                      typedOn,
                     ),
                   },
                 },
@@ -33386,10 +33521,12 @@ function KindProps({
           // The block's size takes its superscripts and subscripts with
           // it: kept at their old size, a superscript at 96 was a third of
           // the text, and turned off it came back at the old 48.
-          const sized = slider("Size", shown, 8, 1000, 1, (v) =>
-            selection()
-              ? styled({ size: v })
-              : { Text: sizeBlock(t, v) },
+          // Said and typed as the em, whatever face it is in (`emShare`).
+          const share = emShare(range ? pickedFont() : t.font, isOn("bold"), isOn("italic"));
+          const sized = slider("Size", shown * share, 8, 1000, 1, (v) => {
+            onTypeSize?.(v);
+            return selection() ? styled({ size: v / share }) : { Text: sizeBlock(t, v / share) };
+          },
             undefined,
             1,
             // On a page measured in millimetres or inches, in points, as
@@ -33455,12 +33592,18 @@ function KindProps({
         <label className="row">
           List
           <select
-            value={t.list ?? "None"}
-            onChange={(e) =>
-              onEdit({ Text: { ...t, list: e.target.value as TextList } }, false)
-            }
+            // Of the paragraphs picked in, where some are; a heading over a
+            // list was numbered with it, and only two blocks would do.
+            title="Bullets or numbers: for the paragraphs picked, or all of them"
+            value={listSays(t, selection()) ?? ""}
+            onChange={(e) => onEdit({ Text: listOver(t, selection(), e.target.value as TextList) }, false)}
             aria-label="List"
           >
+            {listSays(t, selection()) === undefined && (
+              <option value="" disabled>
+                Some are
+              </option>
+            )}
             <option value="None">None</option>
             <option value="Bullet">Bullets</option>
             <option value="Numbered">Numbers</option>
@@ -33641,7 +33784,7 @@ function KindProps({
               }
               if (pickedFont() === e.target.value) return;
               onFont?.(e.target.value);
-              onEdit(styled({ font: e.target.value }), false);
+              onEdit({ Text: inFont(t, selection(), e.target.value, emShare) }, false);
             }}
             aria-label="Font"
           >

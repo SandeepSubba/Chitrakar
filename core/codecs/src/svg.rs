@@ -3775,6 +3775,7 @@ mod tests {
             font: None,
             size: None,
             baseline: None,
+            list: None,
         }];
         doc.apply(Command::AddNode {
             parent: root,
@@ -3910,6 +3911,7 @@ mod tests {
             font: Some("Svg Run Tall".into()),
             size: None,
             baseline: None,
+            list: None,
         }];
         let block = chitrakar_render::text::em_of(&spec.styling_under(None));
         let run = chitrakar_render::text::em_of(&spec.styling_under(Some(&spec.runs[0])));

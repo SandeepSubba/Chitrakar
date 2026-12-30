@@ -682,6 +682,7 @@ pub fn everything() -> Fixture {
                 font: None,
                 size: None,
                 baseline: None,
+                list: None,
             }];
             spec
         })),
@@ -3107,6 +3108,7 @@ impl Rng {
                         baseline: side
                             .chance(3)
                             .then(|| if side.chance(2) { 0.33 } else { -0.2 }),
+                        list: None,
                     }];
                 }
                 if self.chance(6) {

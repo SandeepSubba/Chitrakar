@@ -1200,14 +1200,14 @@ impl Document {
         if runs.is_empty() {
             return None;
         }
-        for node in self.nodes.values() {
+        let mut copies: Vec<(NodeId, NodeId)> = Vec::new();
+        for (id, node) in &self.nodes {
             if let NodeKind::Instance { of, replaces } = &node.kind {
+                copies.push((*id, *of));
                 runs.retain(|(parent, i, end)| {
-                    self.children.get(parent).is_some_and(|kids| {
-                        !kids[*i..*end]
-                            .iter()
-                            .any(|k| k == of || replaces.contains(k))
-                    })
+                    self.children
+                        .get(parent)
+                        .is_some_and(|kids| !kids[*i..*end].iter().any(|k| replaces.contains(k)))
                 });
             }
         }
@@ -1235,6 +1235,15 @@ impl Document {
             group.blend = std::mem::replace(&mut base.blend, BlendMode::Normal);
             group.opacity = std::mem::replace(&mut base.opacity, 1.0);
             base.clipped = false;
+            // A copy of it alone is drawn as it was, with them its own.
+            for (copy, _) in copies.iter().filter(|(_, of)| *of == run[0]) {
+                if let Some(copy) = doc.nodes.get_mut(copy) {
+                    copy.opacity *= group.opacity;
+                    if copy.blend == BlendMode::Normal {
+                        copy.blend = group.blend;
+                    }
+                }
+            }
             doc.nodes.insert(id, group);
             doc.children.insert(id, run);
         }
@@ -4271,6 +4280,7 @@ mod tests {
             font: None,
             size: Some(size),
             baseline,
+            list: None,
         };
         spec.runs = vec![run(28.8, Some(0.33))];
         let big = TextLook::of(&TextSpec::new("Heading", 96.0, black.clone()));

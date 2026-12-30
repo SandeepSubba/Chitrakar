@@ -25,7 +25,7 @@ const src = readFileSync(join(here, "..", "src", "runs.ts"), "utf8");
 const js = (await transform(src, { loader: "ts", format: "esm" })).code;
 const tmp = join(here, "out", "runs.generated.mjs");
 writeFileSync(tmp, js);
-const { byteAt, shiftRuns, sizeBlock, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns, withTabs } = await import(
+const { byteAt, inFont, listOver, listSays, listsTyped, paragraphLists, shiftRuns, sizeBlock, styleBlock, styleRange, rangeSays, editOf, rangePieces, typedRuns, withTabs } = await import(
   "file://" + tmp
 );
 unlinkSync(tmp);
@@ -392,6 +392,70 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
     // (A space over a tab is no change a box can show.)
     if (shown.slice(from, to) !== put) check(got === want, `${JSON.stringify([text, from, to, put])}: ${JSON.stringify(got)}`);
   }
+}
+
+// Some of a block's paragraphs a list and the rest not; and it goes on being
+// so as they are typed in, joined and parted.
+{
+  const text = "Buy\nmilk\nbread\nThen rest";
+  const at = (word) => [byteAt(text, text.indexOf(word)), byteAt(text, text.indexOf(word) + word.length)];
+  const t = { text, list: "None", runs: [{ start: at("ilk")[0], end: at("ilk")[1], bold: true }] };
+  const lists = (b) => paragraphLists(b.text, b.runs, b.list).map((l) => l[0]).join("");
+  const some = listOver(t, [at("ilk")[0], at("bre")[1]], "Bullet");
+  check(lists(some) === "NBBN", `the two picked in are items (${lists(some)})`);
+  check(some.runs.some((r) => r.bold && r.start === at("ilk")[0] && r.end === at("ilk")[1]), "and what is bold in them is");
+  check(listSays(some, at("milk")) === "Bullet" && listSays(some, null) === undefined, "said of the one, and not of them all");
+  check(lists(listOver(some, null, "Numbered")) === "1".repeat(0) + "NNNN", "nothing picked, it is all of them");
+  check(listOver(some, null, "Numbered").runs.length === 1, "with no run left saying otherwise");
+  const typed = (b, from, to, put) => {
+    const after = b.text.slice(0, from) + put + b.text.slice(to);
+    return { ...b, text: after, runs: listsTyped(b, after, shiftRuns(b.text, after, b.runs, [from, to]), [from, to]) };
+  };
+  const end = text.indexOf("bread") + 5;
+  let more = typed(some, end, end, "\n");
+  check(lists(more) === "NBBBN", `Enter after an item begins another (${lists(more)})`);
+  more = typed(more, end + 1, end + 1, "e");
+  check(lists(more) === "NBBBN", `which is one as it is typed (${lists(more)})`);
+  let over = typed(typed(some, end, end, "\n"), end + 1, end + 1, "\n");
+  over = typed(over, end + 2, end + 2, "x");
+  check(lists(over)[4] === "N", `and after two, the list is over (${lists(over)})`);
+  const start = typed(some, text.indexOf("milk"), text.indexOf("milk"), "oat ");
+  check(lists(start) === "NBBN", "a word put before an item's first is the item's");
+  const joined = typed(some, 3, 4, " ");
+  check(lists(joined) === "NBN", `an item joined to what is over it is that (${lists(joined)})`);
+  let x = 11;
+  const next = (n) => (x = (x * 48271) % 2147483647) % n;
+  for (let i = 0; i < 600; i++) {
+    const words = Array.from({ length: 14 }, () => "ab é\n😀"[next(5)] ?? "a").join("").replace(/[\ud800-\udfff]/g, "z");
+    const len = byteAt(words, words.length);
+    const a = byteAt(words, next(words.length));
+    const b = listOver({ text: words, list: ["None", "Bullet"][next(2)], runs: [] }, [a, Math.min(len, a + 1 + next(6))], "Numbered");
+    const from = next(words.length + 1);
+    const to = Math.min(words.length, from + next(4));
+    const got = typed(b, from, to, ["", "q", "\n", "x\ny"][next(4)]);
+    const size = byteAt(got.text, got.text.length);
+    check(
+      got.runs.every((r, k) => r.start < r.end && r.end <= size && (k === 0 || got.runs[k - 1].end <= r.start)),
+      `runs in order, apart and inside the text: ${JSON.stringify([words, from, to, got.runs])}`,
+    );
+  }
+}
+
+// Another face, at the size it is seen at.
+{
+  const share = (f) => ({ Wide: 0.8, Tall: 1 })[f] ?? 0.9;
+  const t = {
+    text: "one two",
+    font: "Wide",
+    size: 100,
+    runs: [{ start: 4, end: 7, size: 50, bold: true }],
+  };
+  const all = inFont(t, null, "Tall", share);
+  check(all.font === "Tall" && all.size === 80 && all.runs[0].size === 40 && all.runs[0].bold, `each size as it is seen (${JSON.stringify(all)})`);
+  const part = inFont(t, [0, 3], "Tall", share);
+  check(part.font === "Wide" && part.size === 100 && part.runs[0].font === "Tall" && part.runs[0].size === 80, "a word of it alone");
+  const same = inFont({ ...t, runs: [] }, [0, 3], "Wide", share);
+  check(same.runs.length === 0, "the face it is in already is nothing said");
 }
 
 for (const f of fails) console.error("FAIL: " + f);

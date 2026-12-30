@@ -2985,9 +2985,9 @@ fn keep_outlines() -> bool {
 /// lean takes: the x its first glyph's origin lands on. A justified line
 /// starts at the left edge and is widened to the right one instead.
 fn line_start(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
-    let slack = l.width - l.room.0 - l.room.1 - l.indent - l.widths[line_no];
+    let slack = l.width - l.room.0 - l.room.1 - l.indents[line_no] - l.widths[line_no];
     l.room.0
-        + l.indent
+        + l.indents[line_no]
         + match spec.align {
             chitrakar_doc::TextAlign::Left => 0.0,
             // A justified line fills the width; one that is not filled — a
@@ -3041,7 +3041,7 @@ fn word_gap(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
     // To the width it was given, not to a word too long for it, which runs
     // past: spread to that, every other line went past its edge as well, and
     // the box typed in over them did not.
-    let slack = l.wrap - l.indent - l.widths[line_no];
+    let slack = l.wrap - l.indents[line_no] - l.widths[line_no];
     (slack / spaces as f32).max(0.0)
 }
 
@@ -4339,6 +4339,44 @@ pub fn em_of(spec: &TextSpec) -> f32 {
     spec.size.max(0.1) * fonts.font.units_per_em().unwrap_or(1000.0) / fonts.font.height_unscaled()
 }
 
+/// Where across a block, in its own space, it is held as its words change:
+/// the middle of one set to the middle, the right edge of one set to the
+/// right. None for one held at its left, as every other is, for one with a
+/// width of its own to be set in, and for one along a path.
+pub fn held_at(spec: &TextSpec) -> Option<f32> {
+    if spec.width > 0.0 || spec.along.is_some() {
+        return None;
+    }
+    let share = match spec.align {
+        chitrakar_doc::TextAlign::Center => 0.5,
+        chitrakar_doc::TextAlign::Right => 1.0,
+        _ => return None,
+    };
+    let l = layout(spec, 1.0);
+    let at = l.room.0 + (l.width - l.room.0 - l.room.1) * share;
+    at.is_finite().then_some(at)
+}
+
+/// The em a face is set at for each unit of a text's size (`em_of`): what a
+/// size typed in points is divided by.
+pub fn em_share(font: &str, bold: bool, italic: bool) -> f32 {
+    let black = AuthoredColor::Srgb {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let mut spec = TextSpec::new("", 100.0, black);
+    spec.font = font.to_string();
+    (spec.bold, spec.italic) = (bold, italic);
+    let share = em_of(&spec) / 100.0;
+    if share.is_finite() && share > 0.0 {
+        share
+    } else {
+        1.0
+    }
+}
+
 /// What a block's own words are set in, for the box typed in over them: the
 /// face drawn from and the block's own, by the names they are registered
 /// under, the em, and whether the letters are leaned and thickened here.
@@ -4505,9 +4543,9 @@ struct Layout {
     /// the lines: where the first glyph's origin sits, and what the block
     /// holds past the last one's.
     room: (f32, f32),
-    /// How far every line of a list is set in, past its markers; nothing
-    /// for a block that is not a list.
-    indent: f32,
+    /// How far each line is set in, past its markers: those of a list's
+    /// items, all as far; nothing for a line that is in none.
+    indents: Vec<f32>,
     /// The marker each line starts with: a list item's first line has its
     /// item's, every other line none.
     marks: Vec<Option<Mark>>,
@@ -4523,14 +4561,35 @@ fn layout(spec: &TextSpec, scale: f32) -> Layout {
         .iter()
         .map(|(l, at)| line_width(l, *at, spec, scale))
         .collect();
-    let widest = widths.iter().cloned().fold(0f32, f32::max);
+    let lists = spec.paragraph_lists();
+    let indents: Vec<f32> = lines
+        .iter()
+        .map(|(_, at)| {
+            let paragraph = match lists.len() {
+                1 => 0,
+                _ => spec.text.as_bytes()[..*at]
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count(),
+            };
+            match lists.get(paragraph) {
+                Some(chitrakar_doc::TextList::None) | None => 0.0,
+                Some(_) => indent,
+            }
+        })
+        .collect();
+    let widest = widths
+        .iter()
+        .zip(&indents)
+        .map(|(w, i)| w + i)
+        .fold(0f32, f32::max);
     // A wrapping block is as wide as it was told to be, so its right edge
     // holds still while the words inside it change; only a word too long
     // to fit pushes past that.
     let width = if spec.width > 0.0 {
-        (widest + indent).max(spec.width * scale)
+        widest.max(spec.width * scale)
     } else {
-        widest + indent
+        widest
     };
     // A paragraph's marker goes on its first line, which is the one that
     // starts where the paragraph does.
@@ -4570,7 +4629,7 @@ fn layout(spec: &TextSpec, scale: f32) -> Layout {
         width: (width + room.0 + room.1).max(1.0),
         wrap: spec.width.max(0.0) * scale,
         room,
-        indent,
+        indents,
         marks,
     }
 }
@@ -4587,20 +4646,25 @@ fn layout(spec: &TextSpec, scale: f32) -> Layout {
 fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
     // A list's lines are set in past its markers, so they wrap that much
     // sooner.
-    let indent = if spec.list == chitrakar_doc::TextList::None {
-        0.0
-    } else {
+    let indent = if spec.has_list() {
         list_marks(spec, scale).1
-    };
-    let limit = if spec.width > 0.0 {
-        (spec.width * scale - indent).max(1.0)
     } else {
         0.0
     };
+    let lists = spec.paragraph_lists();
     let track = tracking(spec, scale);
     let mut out = Vec::new();
     let mut para_at = 0usize; // where the paragraph begins in the block
-    for paragraph in spec.text.split('\n') {
+    for (paragraph, list) in spec.text.split('\n').zip(lists) {
+        let indent = match list {
+            chitrakar_doc::TextList::None => 0.0,
+            _ => indent,
+        };
+        let limit = if spec.width > 0.0 {
+            (spec.width * scale - indent).max(1.0)
+        } else {
+            0.0
+        };
         if limit <= 0.0 {
             out.push((paragraph.to_string(), para_at));
             para_at += paragraph.len() + 1;
@@ -5588,6 +5652,39 @@ mod tests {
         )
     }
 
+    /// Some paragraphs of a block items of a list and the rest not: a heading
+    /// over them stands where it would with no list, the items hang past their
+    /// markers, and a list after it is counted from one.
+    #[test]
+    fn a_list_can_be_some_of_a_blocks_paragraphs() {
+        let text = "Heading\nOne\nTwo\nBetween\nAgain";
+        let mut s = spec(text, 24.0);
+        for word in ["One\nTwo", "Again"] {
+            let start = text.find(word).unwrap();
+            let mut run = chitrakar_doc::StyleRun::over(start, start + word.len());
+            run.list = Some(chitrakar_doc::TextList::Numbered);
+            s.runs.push(run);
+        }
+        let said: Vec<Option<String>> = s.markers();
+        let said: Vec<&str> = said.iter().map(|m| m.as_deref().unwrap_or("-")).collect();
+        assert_eq!(said, ["-", "1.", "2.", "-", "1."]);
+        let l = layout(&s, 1.0);
+        let at: Vec<f32> = (0..5).map(|k| line_start(&s, &l, k)).collect();
+        assert!(at[0] == at[3] && at[1] == at[2] && at[1] == at[4]);
+        assert!(at[1] > at[0] + 10.0, "{at:?}");
+        // Wrapped, only an item's lines are shorter for it.
+        let mut narrow = s.clone();
+        narrow.width = 90.0;
+        assert!(layout(&narrow, 1.0).lines.len() >= 5);
+        // And a file says it, and one without it is as it was.
+        let run = chitrakar_doc::StyleRun::over(0, 3);
+        assert_eq!(run.list, None);
+        // What a size is said as is the em, whatever the face says of itself.
+        let share = em_share("", false, false);
+        assert!((em_of(&spec("x", 80.0)) - 80.0 * share).abs() < 1e-3);
+        assert!(share > 0.5 && share < 1.2, "{share}");
+    }
+
     /// A list: each item's marker in the margin, and every line of the
     /// block — an item's wrapped lines too — set in one column past the
     /// widest marker, so numbers end together whatever their width. An
@@ -5602,12 +5699,12 @@ mod tests {
         let (lw, _) = measure(&list);
         let l = layout(&list, 1.0);
         assert!(
-            l.indent > 0.0 && (lw - pw - l.indent).abs() < 0.5,
+            l.indents[0] > 0.0 && (lw - pw - l.indents[0]).abs() < 0.5,
             "wider by the indent"
         );
         let starts: Vec<f32> = (0..2).map(|k| line_start(&list, &l, k)).collect();
         assert_eq!(starts[0], starts[1]);
-        assert!((starts[0] - l.room.0 - l.indent).abs() < 1e-4);
+        assert!((starts[0] - l.room.0 - l.indents[0]).abs() < 1e-4);
         // The bullet is inked in the margin, left of where the text starts.
         let r = rasterize(&list);
         let margin: f32 = (0..r.height)
@@ -5705,7 +5802,7 @@ mod tests {
         );
         // Not a list: no indent, no markers, the block it always was.
         let l = layout(&spec("One\nTwo", 24.0), 1.0);
-        assert!(l.indent == 0.0 && l.marks.iter().all(Option::is_none));
+        assert!(l.indents.iter().all(|i| *i == 0.0) && l.marks.iter().all(Option::is_none));
     }
 
     /// A run raised off the baseline inks higher than it would on it,
@@ -7094,6 +7191,7 @@ mod tests {
             font: None,
             size: None,
             baseline: None,
+            list: None,
         }];
         let last = faces(&words).pop();
         assert_eq!(last, Some(own(true, "\u{644}\u{633}")));
@@ -7708,6 +7806,7 @@ mod tests {
             font: None,
             size: None,
             baseline: None,
+            list: None,
         }];
         let by = glyphs_by_stretch(&spec);
         let plain: std::collections::BTreeSet<u16> = "off"

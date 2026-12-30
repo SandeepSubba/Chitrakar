@@ -5543,6 +5543,7 @@ mod tests {
                 font: None,
                 size: None,
                 baseline: None,
+                list: None,
             }];
             add(&mut doc, chitrakar_doc::Node::text("t", spec), [10.0, 10.0]);
             String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string()

@@ -63,6 +63,8 @@ const FORMATS: Record<
     scales: boolean;
     /** Whether it can carry less than the whole page. */
     area: boolean;
+    /** Whether it can carry what is picked, as a page of that size. */
+    picked?: boolean;
     /** Whether a browser can show the file itself, so the preview can
      * be the very bytes that will be written. */
     shows: boolean;
@@ -102,6 +104,7 @@ const FORMATS: Record<
     mime: "application/pdf",
     scales: false,
     area: false,
+    picked: true,
     shows: false,
     note: "Vectors stay vectors.",
   },
@@ -111,6 +114,7 @@ const FORMATS: Record<
     mime: "image/svg+xml",
     scales: false,
     area: false,
+    picked: true,
     shows: true,
     note: "Markup. Adjustment layers, most filters and clone layers cannot go this way.",
   },
@@ -215,7 +219,7 @@ export function ExportDialog({
   const open = useRef(true);
   const format = prefs.exportFormat;
   const spec = FORMATS[format];
-  const asked: ExportArea = spec.area ? prefs.exportArea : "page";
+  const asked: ExportArea = spec.area || (spec.picked && prefs.exportArea === "selection") ? prefs.exportArea : "page";
   // Regions only where there are some, and only in a format that can
   // carry less than the whole page: a setup kept when there were
   // regions must not ask a PDF for one now.
@@ -573,10 +577,25 @@ export function ExportDialog({
   const encodeOne = useCallback((scale: number): Uint8Array => {
     switch (format) {
       case "pdf":
+        {
+          const box = area === "selection" ? selectionBounds() : null;
+          if (box)
+            return session.export_pdf_of(
+              box[0],
+              box[1],
+              box[2] - box[0],
+              box[3] - box[1],
+              prefs.pdfBleed,
+              prefs.pdfCropMarks,
+              prefs.pdfPictures,
+            );
+        }
         // Asked for no bleed and no marks, this is the PDF it always was.
         return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures);
-      case "svg":
-        return session.export_svg();
+      case "svg": {
+        const box = area === "selection" ? selectionBounds() : null;
+        return box ? session.export_svg_of(box[0], box[1], box[2] - box[0], box[3] - box[1]) : session.export_svg();
+      }
       // CMYK through the press profile when there is one; RGB, with its
       // transparency, when there is not — offered beside PNG and JPEG,
       // it was a button that could only say no.
@@ -635,6 +654,17 @@ export function ExportDialog({
     session,
     selectionBounds,
   ]);
+  /** A picture of what goes out, for a format no browser shows. */
+  const pictureOfIt = (): Uint8Array => {
+    const box = area === "selection" ? selectionBounds() : null;
+    if (!box) return session.export_png_at(1, 0, 0, 0, 0);
+    try {
+      if (alone) session.only_these(new Float64Array(pickedIds()));
+      return session.export_png_at(1, box[0], box[1], box[2] - box[0], box[3] - box[1]);
+    } finally {
+      if (alone) session.all_again();
+    }
+  };
   /** The bytes at the one scale shown — the set's first, or the first
    * slice when a slice each is what is being written. */
   const encode = useCallback(
@@ -715,7 +745,7 @@ export function ExportDialog({
         const shown = spec.shows
           ? { bytes, mime: spec.mime, standIn: false }
           : {
-              bytes: session.export_png_at(1, 0, 0, 0, 0),
+              bytes: pictureOfIt(),
               mime: "image/png",
               standIn: true,
             };
@@ -1046,7 +1076,7 @@ export function ExportDialog({
           Area
           <select
             value={area}
-            disabled={!spec.area}
+            disabled={!spec.area && !spec.picked}
             onChange={(e) =>
               setPrefs({ exportArea: e.target.value as ExportArea })
             }
@@ -1054,20 +1084,20 @@ export function ExportDialog({
           >
             <option value="page">Whole page</option>
             <option value="selection">What is picked</option>
-            {keptRegions.length > 0 && (
+            {spec.area && keptRegions.length > 0 && (
               <option value="regions">
                 {/* How many will be written, of how many kept: the ones off
                     the page are left out, and seven said here wrote two. */}
                 Each kept region ({onPageRegions < keptRegions.length ? `${onPageRegions} of ${keptRegions.length}` : keptRegions.length})
               </option>
             )}
-            {keptComps.length > 0 && (
+            {spec.area && keptComps.length > 0 && (
               <option value="comps">Each layer comp ({keptComps.length})</option>
             )}
           </select>
-          {!spec.area ? (
+          {!spec.area && !spec.picked ? (
             <span className="hint">{spec.label} carries the whole page</span>
-          ) : format === "jpeg" && (area === "selection" || area === "regions") ? (
+          ) : (format === "jpeg" && (area === "selection" || area === "regions")) || (spec.picked && area === "selection" && hasRegion) ? (
             <span className="hint">as the box that holds it</span>
           ) : null}
         </label>
