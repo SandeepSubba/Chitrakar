@@ -50,8 +50,7 @@ pub struct TracedShape {
     /// As a path keeps them: `[in_x, in_y, out_x, out_y]` from each
     /// anchor. Empty for a shape whose outline came out straight.
     pub handles: Vec<[f32; 4]>,
-    /// Straight-sided, as a path's subpaths are.
-    pub holes: Vec<Vec<[f32; 2]>>,
+    pub holes: Vec<chitrakar_doc::Ring>,
 }
 
 /// Trace a picture of `w` by `h` straight eight-bit RGBA pixels in
@@ -663,17 +662,12 @@ fn islands(rings: &[Vec<[f32; 2]>], least: f32, tolerance: f32, scale: f32) -> V
                 holes: holes
                     .into_iter()
                     .map(|h| {
-                        // A hole has no handles to be curved by, so it is
-                        // its curves said in steps too short to see.
                         let (points, sides) = through_the_steps(h);
-                        crate::fit::stepped(&crate::fit::fit_looking(
-                            &points, &sides, true, tolerance, look,
-                        ))
-                        .into_iter()
-                        .map(scaled)
-                        .collect()
+                        let (anchors, handles) =
+                            crate::fit::fit_looking(&points, &sides, true, tolerance, look);
+                        chitrakar_doc::Ring::new(anchors, handles).mapped(scaled)
                     })
-                    .filter(|h: &Vec<[f32; 2]>| h.len() > 2)
+                    .filter(|h| h.points.len() > 2 || h.curved())
                     .collect(),
             }
         })
@@ -974,7 +968,10 @@ mod tests {
         // round it is laid over it with a hole.
         let traced = trace_picture(&px, 240, 240, 2, 1.0);
         let round = &traced.iter().find(|t| t.color == [250; 3]).unwrap().shapes[0];
-        let hole = &round.holes[0];
+        let hole = &crate::fit::stepped(&(
+            round.holes[0].points.clone(),
+            round.holes[0].handles.clone(),
+        ));
         for (i, a) in hole.iter().enumerate() {
             let b = hole[(i + 1) % hole.len()];
             for t in [0.0, 0.5] {
@@ -1018,13 +1015,13 @@ mod tests {
         let frame = &blue.shapes[0];
         assert_eq!(frame.holes.len(), 1, "the frame keeps its hole");
         assert!(
-            frame.anchors.len() == 4 && frame.holes[0].len() == 4,
+            frame.anchors.len() == 4 && frame.holes[0].points.len() == 4,
             "a square is its four corners, outside and in: {:?} and {:?}",
             frame.anchors,
             frame.holes[0]
         );
         assert!(
-            frame.anchors.contains(&[52.0, 10.0]) && frame.holes[0].contains(&[58.0, 16.0]),
+            frame.anchors.contains(&[52.0, 10.0]) && frame.holes[0].points.contains(&[58.0, 16.0]),
             "exactly where they were: {:?} / {:?}",
             frame.anchors,
             frame.holes[0]

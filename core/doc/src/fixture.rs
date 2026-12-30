@@ -1469,7 +1469,7 @@ pub fn everything() -> Fixture {
                     closed: true,
                     smooth: false,
                     handles: vec![[0.0, 10.0, 0.0, -10.0], [0.0, -10.0, 0.0, 10.0]],
-                    subpaths: vec![vec![[7.0, 5.0], [13.0, 5.0], [13.0, 11.0], [7.0, 11.0]]],
+                    subpaths: vec![vec![[7.0, 5.0], [13.0, 5.0], [13.0, 11.0], [7.0, 11.0]].into()],
                 },
             );
             if let NodeKind::Vector { fill, .. } = &mut node.kind {
@@ -4416,7 +4416,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                     closed: true,
                     smooth: false,
                     handles: vec![[0.0, 4.0, 0.0, -4.0], [0.0, -4.0, 0.0, 4.0]],
-                    subpaths: vec![vec![[7.0, 5.0], [13.0, 5.0], [13.0, 11.0], [7.0, 11.0]]],
+                    subpaths: vec![vec![[7.0, 5.0], [13.0, 5.0], [13.0, 11.0], [7.0, 11.0]].into()],
                 },
                 fill: Some(chitrakar_color::AuthoredColor::Srgb {
                     r: 0.85,

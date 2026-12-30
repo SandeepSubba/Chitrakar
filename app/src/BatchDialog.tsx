@@ -76,8 +76,11 @@ export async function developToJpeg(
       const dpi = WasmSession.picture_dpi(raw);
       if (dpi > 0) temp.set_dpi(dpi);
     }
-    // One larger than a page can be was placed taken down to fit.
-    const taken = (JSON.parse(temp.import_notes()) as string[]).length > 0;
+    // One larger than a page can be was placed taken down to fit; and one
+    // whose file is cut short is said, or it went out half grey unseen.
+    const notes = JSON.parse(temp.import_notes()) as string[];
+    const cut = notes.find((n) => n.startsWith("its file ends"));
+    const taken = notes.some((n) => n !== cut);
     if (packed) temp.raw_close();
     if (opts.adjustments) temp.lay_adjustments(opts.adjustments);
     const long = Math.max(temp.width, temp.height, 1);
@@ -88,8 +91,9 @@ export async function developToJpeg(
     if (opts.cameraData) bytes = temp.jpeg_with_capture(bytes);
     const base = file.name.replace(/\.[^.]+$/, "");
     const edge = opts.longEdge > 0 && scale < 1 ? `-${opts.longEdge}` : "";
-    const smaller =
-      taken && scale === 1
+    const smaller = cut
+      ? `${file.name}: ${cut}`
+      : taken && scale === 1
         ? `${file.name}: larger than a page can be, so it is written taken down to ${temp.width} × ${temp.height}`
         : null;
     return { name: `${base}${edge}.jpg`, type: "image/jpeg", make: () => bytes, smaller };

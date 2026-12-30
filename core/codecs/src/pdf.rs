@@ -4196,12 +4196,26 @@ fn path_ops(shape: &VectorShape) -> String {
                 d.push_str("h\n");
             }
             for ring in subpaths {
-                if ring.is_empty() {
+                let (points, handles, n) = (&ring.points, &ring.handles, ring.points.len());
+                if n == 0 {
                     continue;
                 }
-                p(&mut d, "m", &[ring[0]]);
-                for q in &ring[1..] {
-                    p(&mut d, "l", &[*q]);
+                p(&mut d, "m", &[points[0]]);
+                if ring.curved() {
+                    for i in 0..n {
+                        let j = (i + 1) % n;
+                        let (a, b) = (points[i], points[j]);
+                        let bend = [
+                            [a[0] + handles[i][2], a[1] + handles[i][3]],
+                            [b[0] + handles[j][0], b[1] + handles[j][1]],
+                            b,
+                        ];
+                        p(&mut d, "c", &bend);
+                    }
+                } else {
+                    for q in &points[1..] {
+                        p(&mut d, "l", &[*q]);
+                    }
                 }
                 d.push_str("h\n");
             }
@@ -5034,7 +5048,9 @@ mod tests {
                         [0.0; 4],
                         [0.0; 4],
                     ],
-                    subpaths: vec![vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]],
+                    subpaths: vec![
+                        vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]].into()
+                    ],
                 },
                 Some(BLUE),
             ),

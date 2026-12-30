@@ -7834,7 +7834,7 @@ fn is_a_needle(shape: &VectorShape, t: Transform) -> bool {
     match shape {
         VectorShape::Path {
             points, subpaths, ..
-        } => sharp(points) || subpaths.iter().any(|ring| sharp(ring)),
+        } => sharp(points) || subpaths.iter().any(|ring| sharp(&ring.points)),
         _ => false,
     }
 }
@@ -12348,7 +12348,9 @@ mod tests {
                     closed: true,
                     smooth: false,
                     handles: Vec::new(),
-                    subpaths: vec![vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]]],
+                    subpaths: vec![
+                        vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]].into()
+                    ],
                 },
                 RED,
             ),
@@ -13180,7 +13182,7 @@ mod tests {
             closed: true,
             smooth: false,
             handles: Vec::new(),
-            subpaths: vec![vec![[12.0, 12.0], [28.0, 12.0], [28.0, 28.0], [12.0, 28.0]]],
+            subpaths: vec![vec![[12.0, 12.0], [28.0, 12.0], [28.0, 28.0], [12.0, 28.0]].into()],
         };
         for side in [
             chitrakar_doc::StrokeAlign::Inside,

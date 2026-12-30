@@ -1242,6 +1242,9 @@ type VectorSpec = Extract<NodeKind, { Vector: unknown }>["Vector"];
 /** The words the last copy of layers put on the system clipboard. */
 const COPIED_WORDS = "chitrakar:copied-words";
 const THIS_TAB = Math.random().toString(36).slice(2);
+/** What is said there once that tab has gone, and its copy with it: a paste
+ * in another put down that one's own older copy, and nothing said. */
+const COPY_GONE = "gone";
 /** Whether this tab has copied layers this visit: only then has it a
  * copy that another tab's could have made stale. */
 let copiedHere = false;
@@ -1256,7 +1259,7 @@ let borrowed: string | null = null;
 // said the layers were in another tab, and there was no other.
 window.addEventListener("pagehide", () => {
   try {
-    if (copiedByThisTab(localStorage.getItem(COPIED_KEY))) localStorage.removeItem(COPIED_KEY);
+    if (copiedByThisTab(localStorage.getItem(COPIED_KEY))) localStorage.setItem(COPIED_KEY, COPY_GONE);
   } catch {
     /* storage refused: there is no mark */
   }
@@ -1265,7 +1268,7 @@ window.addEventListener("pageshow", (e) => {
   // Kept whole by the browser and come back to, copy and all.
   if (!e.persisted || !copiedHere) return;
   try {
-    if (localStorage.getItem(COPIED_KEY) === null) localStorage.setItem(COPIED_KEY, `${THIS_TAB}:${copies}`);
+    if (localStorage.getItem(COPIED_KEY) === COPY_GONE) localStorage.setItem(COPIED_KEY, `${THIS_TAB}:${copies}`);
   } catch {
     /* as above */
   }
@@ -4071,6 +4074,23 @@ export function App() {
   /** Waiting for a click to say which pixel of the picture is meant to
    * be grey, for the white balance to be worked out from. */
   const [pickingNeutral, setPickingNeutral] = useState(false);
+  /** Waiting for a press on each red eye. */
+  const [fixingEyes, setFixingEyes] = useState(false);
+  useEffect(() => {
+    if (!fixingEyes) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector(`${WINDOWS}, .tool-flyout`)) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      setFixingEyes(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [fixingEyes]);
+  // (Another tool taken up is the end of it; it is done with Move in hand.)
+  useEffect(() => {
+    if (tool !== "Move") setFixingEyes(false);
+  }, [tool]);
   // Let go of when the White balance it was for is no longer the one
   // picked, or on Escape: left waiting, the next press on the page was
   // swallowed, with nothing on screen to say a pick was still asked for.
@@ -9955,6 +9975,21 @@ export function App() {
       }
       return;
     }
+    // The words of a live copy that are its own are typed into where they
+    // are, as any others: a double-click on them did nothing.
+    if (selectedLayer?.kind === "instance" && multiSel.length === 0) {
+      const [x, y] = docPoint(e);
+      const words = layers.find((l) => {
+        if (l.parent !== selected || l.kind !== "text") return false;
+        const b = session.shown_bounds_of(l.id);
+        return b.length >= 4 && x >= b[0]! && y >= b[1]! && x <= b[0]! + b[2]! && y <= b[1]! + b[3]!;
+      });
+      if (words) {
+        typeIntoText.current = words.id as NodeId;
+        setSelected(words.id as NodeId);
+      }
+      return;
+    }
     // Double-clicking a picked path's outline puts an anchor on it,
     // which is what the gesture means in every vector editor. A block of
     // text has its own meaning for it, and takes precedence.
@@ -10543,7 +10578,7 @@ export function App() {
       touchesRef.current.size === 1 &&
       // And a grey asked for, which a press answers: the first finger of
       // a pinch, or of a two-finger tap, set the white balance.
-      (ACTS_ON_PRESS.includes(tool) || pickingNeutral)
+      (ACTS_ON_PRESS.includes(tool) || pickingNeutral || fixingEyes)
     ) {
       dropHeldPress();
       heldPress.current = { e, timer: window.setTimeout(releaseHeldPress, TOUCH_SETTLE_MS) };
@@ -10554,6 +10589,10 @@ export function App() {
     // and nothing else happens — the tool in hand waits its turn.
     if (pickingNeutral) {
       pickNeutral(x, y);
+      return;
+    }
+    if (fixingEyes) {
+      fixEye(x, y);
       return;
     }
     // The zoom tool looks closer at where it is pressed, and steps back
@@ -13601,6 +13640,19 @@ export function App() {
     return [session.root_id, session.child_count(session.root_id)];
   };
 
+  /** The red eye pressed on, put right over the photograph picked. */
+  const fixEye = (x: number, y: number) => {
+    if (!session) return;
+    try {
+      const id = session.fix_red_eye(...adjustmentPlace(), x, y) as NodeId;
+      setSelected(id);
+      setMultiSel([]);
+      refresh(session);
+    } catch (err) {
+      alert(`Red eye: ${said(err)}`);
+    }
+  };
+
   const putAdjustment = (only: boolean, name: string, kind: NodeKind) => {
     const preset = { name, kind };
     if (!session) return;
@@ -15014,9 +15066,15 @@ export function App() {
       return true;
     }
     const host = hostRef.current;
-    const middle = host
-      ? [(host.clientWidth / 2 - view.x) / view.zoom, (host.clientHeight / 2 - view.y) / view.zoom]
-      : [docSize[0] / 2, docSize[1] / 2];
+    // Into the picked frame's middle, as a picture goes.
+    const picked = pickedFrame();
+    const f = picked !== null ? session.shown_bounds_of(picked) : [];
+    const middle =
+      f.length >= 4
+        ? [f[0]! + f[2]! / 2, f[1]! + f[3]! / 2]
+        : host
+          ? [(host.clientWidth / 2 - view.x) / view.zoom, (host.clientHeight / 2 - view.y) / view.zoom]
+          : [docSize[0] / 2, docSize[1] / 2];
     // A few words stand as a title does; more are set as reading, broken
     // into lines across most of the page.
     const long = letters > 40 || words.includes("\n");
@@ -15057,6 +15115,21 @@ export function App() {
     } catch {
       copiedIn = null;
     }
+    if (copiedIn === COPY_GONE) {
+      // Said once; the next paste is of what this tab has itself.
+      try {
+        localStorage.removeItem(COPIED_KEY);
+        localStorage.removeItem(COPIED_WORDS);
+      } catch {
+        /* storage refused: there was no mark */
+      }
+      alert(
+        session.has_clipboard
+          ? "Paste: the layers copied last were in a tab that has been closed or loaded again, and went with it. Paste again for what was copied here before."
+          : "Paste: there is nothing to paste. Layers copied in a tab go when it is closed or loaded again: copy them again first.",
+      );
+      return;
+    }
     // So they are asked for (`carry.ts`), and pasted once they are here.
     if (copiedIn !== null && !copiedByThisTab(copiedIn) && copiedIn !== borrowed) {
       const from = copiedIn;
@@ -15070,6 +15143,8 @@ export function App() {
           }
           borrowed = from;
           copiedOutOf.current = null;
+          // (And the faces their words are set in, which came with them.)
+          setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
           pasteNow.current();
         })
         .catch((err) => alert(`Paste: ${said(err)}`))
@@ -15130,30 +15205,16 @@ export function App() {
       return;
     }
     if (ids.length === 0) {
-      // Nothing here to paste, and layers were copied last, in a tab gone
-      // since and the copy with it.
-      try {
-        if (localStorage.getItem(COPIED_WORDS) !== null)
-          alert("Paste: there is nothing to paste. Layers copied in a tab go when it is closed or loaded again: copy them again first.");
-      } catch {
-        /* storage refused: nothing is known of any */
-      }
       return;
     }
     // Put down over a frame, into it, as a shape drawn there goes: a piece
     // cut from a picture in a frame and pasted in place covered the page
     // and left the frame's export a hole.
     if (!together) {
-      // Copied on the page and pasted with a frame picked, into its middle.
-      const [only] = ids;
-      const f = wanted !== null && ids.length === 1 ? session.shown_bounds_of(wanted) : [];
-      const b = only !== undefined ? session.shown_bounds_of(only) : [];
-      if (f.length >= 4 && b.length >= 4) {
-        const [cx, cy] = [b[0]! + b[2]! / 2, b[1]! + b[3]! / 2];
-        const inside = cx >= f[0]! && cy >= f[1]! && cx <= f[0]! + f[2]! && cy <= f[1]! + f[3]!;
-        if (!inside) bringTo(session, only!, [f[0]! + f[2]! / 2, f[1]! + f[3]! / 2]);
-      }
-      settleIntoFrames(session, ids);
+      // Copied on the page and pasted with a frame picked, into its middle,
+      // however many there are.
+      if (wanted !== null && !heldByLock(wanted)) intoFrame(session, ids, wanted);
+      else settleIntoFrames(session, ids);
     }
     // The frame moved since, what was in it goes where it was in it: put
     // where it had been on the page, it was cut away by the frame, unseen.
@@ -16473,8 +16534,9 @@ export function App() {
     const norm = pts.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
     // A compound path's other rings are in the same space: they move by
     // the same shift, or every hole slid with the corner being dragged.
+    const shifted = (points: [number, number][]) => points.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
     const subpaths = (path.subpaths ?? []).map((ring) =>
-      ring.map((p) => [p[0] - minX, p[1] - minY] as [number, number]),
+      Array.isArray(ring) ? shifted(ring) : { points: shifted(ring.points), handles: ring.handles },
     );
     const placed = {
       ...t0,
@@ -17615,9 +17677,15 @@ export function App() {
     return [...by.values()].sort((a, b) => b.at.length - a.at.length).slice(0, 12);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, selected, layers, saveTick]);
+  /** The colours as they were when one began to be changed: worked out
+   * afresh at each step, one dragged through another of them on its way was
+   * taken for that one, and the two went on together. */
+  const [inksHeld, setInksHeld] = useState<{ group: NodeId; inks: GroupInk[] } | null>(null);
+  const inksShown = inksHeld && inksHeld.group === selected ? inksHeld.inks : groupInks;
   /** One of a group's colours made another, wherever in it that one is. */
   const recolourGroup = (ink: GroupInk, hex: string) => {
-    if (!session || selectedLocked()) return;
+    if (!session || selected === null || selectedLocked()) return;
+    setInksHeld({ group: selected, inks: inksShown.map((i) => (i === ink ? { ...i, hex } : i)) });
     const next = inkOf(hex);
     const each = new Map<NodeId, NodeKind>();
     for (const { id, part } of ink.at) {
@@ -19548,6 +19616,47 @@ export function App() {
    * of the picked frame, or of what is seen where the page's own middle is
    * out of sight. Of five frames with the last picked, a picture landed in
    * the third, and an SVG at the page's corner. */
+  const framePicked = useRef<() => NodeId | null>(() => null);
+  framePicked.current = () => {
+    const frame = pickedFrame();
+    return frame !== null && !heldByLock(frame) ? frame : null;
+  };
+  /** Layers just put on the page, put in a frame: together, about its middle
+   * where they lie off it, and where they are where they lie on it. */
+  const intoFrame = (s: WasmSession, ids: NodeId[], frame: NodeId) => {
+    const f = s.shown_bounds_of(frame);
+    const boxes = ids.map((id) => s.shown_bounds_of(id)).filter((b) => b.length >= 4);
+    if (f.length >= 4 && boxes.length > 0) {
+      const [x0, y0] = [Math.min(...boxes.map((b) => b[0]!)), Math.min(...boxes.map((b) => b[1]!))];
+      const [x1, y1] = [Math.max(...boxes.map((b) => b[0]! + b[2]!)), Math.max(...boxes.map((b) => b[1]! + b[3]!))];
+      const [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+      const over = cx >= f[0]! && cy >= f[1]! && cx <= f[0]! + f[2]! && cy <= f[1]! + f[3]!;
+      if (!over) {
+        // (By whole pixels, so nothing is drawn between them.)
+        const [dx, dy] = [Math.round(f[0]! + f[2]! / 2 - cx), Math.round(f[1]! + f[3]! / 2 - cy)];
+        const moved = ids
+          .filter((id) => s.shown_bounds_of(id).length >= 4)
+          .map((id) => {
+            const t = toTransform(s.transform_of(id));
+            return { SetTransform: { id, transform: { ...t, e: t.e + dx, f: t.f + dy } } };
+          });
+        if (moved.length > 0) {
+          s.set_masks_stay(false);
+          s.apply(commandJson({ Batch: moved }));
+          s.set_masks_stay(prefs.masksStay);
+          s.merge_last();
+        }
+      }
+    }
+    for (const id of ids) {
+      try {
+        s.reparent(id, frame, s.child_count(frame));
+        s.merge_last();
+      } catch (err) {
+        console.warn("into the frame:", err);
+      }
+    }
+  };
   const landing = useRef<(id: NodeId) => [number, number] | undefined>(() => undefined);
   landing.current = (id) => {
     if (!session) return undefined;
@@ -19572,11 +19681,15 @@ export function App() {
       if (!session) return;
       const to = at ?? landing.current(id as NodeId);
       if (to && session.width === was[0] && session.height === was[1]) bringTo(session, id, to);
+      const frame = at ? null : framePicked.current();
       // Into the frame it was put down over, as a pasted layer goes: a
       // picture pasted from another program, dropped or placed over a
       // frame stayed on the page above it, and the frame's export left
       // it out. (Not one being opened, which has the page to itself.)
-      if (session.width === was[0] && session.height === was[1]) settleIntoFrames(session, [id as NodeId]);
+      if (session.width === was[0] && session.height === was[1]) {
+        if (frame !== null && frame !== id) intoFrame(session, [id as NodeId], frame);
+        else settleIntoFrames(session, [id as NodeId]);
+      }
       // Not picked from under a number half typed: what was typed next
       // was given to the picture, and not to what it was begun for.
       if (!typedIn.current?.isConnected || typedIn.current !== document.activeElement) {
@@ -22147,7 +22260,16 @@ export function App() {
       // person looks. One menu, named after what it holds.
       id: "adjust",
       label: "Adjust",
-      entries: presetRows("Adjustment", "adjust"),
+      entries: [
+        ...presetRows("Adjustment", "adjust"),
+        SEP,
+        // A flash's red eyes, clicked one after another.
+        item("red-eye", "eye", "Fix red eyes…", () => {
+          setTool("Move");
+          setPickingNeutral(false);
+          setFixingEyes(true);
+        }),
+      ],
     },
     {
       id: "filter",
@@ -22542,6 +22664,14 @@ export function App() {
 
   return (
     <div className="editor">
+      {fixingEyes && (
+        <div className="recover importing" role="status" aria-label="Red eye">
+          <span>Click the red of each eye.</span>
+          <button type="button" className="mask-button" onClick={() => setFixingEyes(false)}>
+            Done
+          </button>
+        </div>
+      )}
       {importing && (
         <div className="recover importing" role="status" aria-label="Reading">
           <span>{importing}</span>
@@ -27310,11 +27440,11 @@ export function App() {
                   )}
                 </select>
               </label>
-              {selectedLayer.kind === "group" && groupInks.length > 0 && (
+              {selectedLayer.kind === "group" && inksShown.length > 0 && (
                 <>
                   <h3 className="props-head">Colours in it</h3>
                   <div className="group-inks" role="group" aria-label="Colours in it">
-                    {groupInks.map((ink, i) => (
+                    {inksShown.map((ink, i) => (
                       <input
                         key={i}
                         type="color"
@@ -27322,7 +27452,10 @@ export function App() {
                         title={`${ink.hex}, used ${ink.at.length === 1 ? "once" : `${ink.at.length} times`}: another given here goes everywhere it is`}
                         aria-label={`Colour ${i + 1} of the group`}
                         onChange={(e) => recolourGroup(ink, e.target.value)}
-                        onBlur={endGesture}
+                        onBlur={() => {
+                          endGesture();
+                          setInksHeld(null);
+                        }}
                       />
                     ))}
                   </div>

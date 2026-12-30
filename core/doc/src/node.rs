@@ -709,6 +709,119 @@ impl PaintStroke {
     }
 }
 
+/// One more outline of a path, always closed: its anchors, and a handle
+/// pair for each as `VectorShape::Path::handles` has them, or none where
+/// every side is straight.
+///
+/// Written as a list of anchors where it is straight, which is all it once
+/// was, and as both where it is not.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ring {
+    pub points: Vec<[f32; 2]>,
+    pub handles: Vec<[f32; 4]>,
+}
+
+impl Ring {
+    pub fn new(points: Vec<[f32; 2]>, handles: Vec<[f32; 4]>) -> Ring {
+        Ring { points, handles }
+    }
+
+    /// Whether any of its sides bends.
+    pub fn curved(&self) -> bool {
+        self.handles.len() == self.points.len()
+            && self
+                .handles
+                .iter()
+                .any(|h| h.iter().any(|v| v.abs() > 1e-6))
+    }
+
+    /// With every anchor put through `at`, and its handles, which are
+    /// offsets, through the same less its shift.
+    pub fn mapped(&self, at: impl Fn([f32; 2]) -> [f32; 2]) -> Ring {
+        let zero = at([0.0, 0.0]);
+        let turn = |x: f32, y: f32| {
+            let p = at([x, y]);
+            [p[0] - zero[0], p[1] - zero[1]]
+        };
+        Ring {
+            points: self.points.iter().map(|p| at(*p)).collect(),
+            handles: self
+                .handles
+                .iter()
+                .map(|h| {
+                    let (a, b) = (turn(h[0], h[1]), turn(h[2], h[3]));
+                    [a[0], a[1], b[0], b[1]]
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<Vec<[f32; 2]>> for Ring {
+    fn from(points: Vec<[f32; 2]>) -> Ring {
+        Ring {
+            points,
+            handles: Vec::new(),
+        }
+    }
+}
+
+impl FromIterator<[f32; 2]> for Ring {
+    fn from_iter<I: IntoIterator<Item = [f32; 2]>>(points: I) -> Ring {
+        points.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl Serialize for Ring {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if !self.curved() {
+            return self.points.serialize(to);
+        }
+        let mut both = to.serialize_struct("Ring", 2)?;
+        both.serialize_field("points", &self.points)?;
+        both.serialize_field("handles", &self.handles)?;
+        both.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Ring {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Ring, D::Error> {
+        struct Either;
+        impl<'de> serde::de::Visitor<'de> for Either {
+            type Value = Ring;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an outline's anchors, or its anchors and their handles")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Ring, A::Error> {
+                let mut points = Vec::new();
+                while let Some(p) = seq.next_element()? {
+                    points.push(p);
+                }
+                Ok(Ring::from(points))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Ring, A::Error> {
+                let mut ring = Ring::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "points" => ring.points = map.next_value()?,
+                        "handles" => ring.handles = map.next_value()?,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                // Handles for other anchors than these are none.
+                if ring.handles.len() != ring.points.len() {
+                    ring.handles = Vec::new();
+                }
+                Ok(ring)
+            }
+        }
+        from.deserialize_any(Either)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VectorShape {
     Rect {
@@ -741,9 +854,10 @@ pub enum VectorShape {
         /// even-odd across all of them, so a ring inside another cuts a
         /// hole and a ring beside it is a second island — which is what
         /// makes a compound path, and what a boolean operation produces.
-        /// Straight-sided: only the main ring carries curves. Additive.
+        /// Each with handles of its own where it bends ([`Ring`]); a file
+        /// from before they could has only straight ones. Additive.
         #[serde(default)]
-        subpaths: Vec<Vec<[f32; 2]>>,
+        subpaths: Vec<Ring>,
     },
     /// A regular polygon, or a star: `points` corners (3..=100) round an
     /// ellipse of `rx` by `ry`, in the same box an ellipse of that size

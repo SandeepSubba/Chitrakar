@@ -34,6 +34,9 @@ struct Told {
     layers: Vec<Layer>,
     pictures: Vec<Picture>,
     originals: Vec<String>,
+    /// The faces its words are set in that are not the editor's own.
+    #[serde(default)]
+    faces: Vec<String>,
     region: bool,
 }
 
@@ -55,6 +58,26 @@ fn tell(clip: &ClipNode) -> Layer {
         space: clip.space,
         framed: clip.framed,
     }
+}
+
+/// The faces copied words are set in, but for those every page has.
+fn faces(clip: &Clipboard) -> Vec<(String, &'static [u8])> {
+    fn walk(layer: &ClipNode, names: &mut std::collections::BTreeSet<String>) {
+        if let NodeKind::Text(spec) = &layer.node.kind {
+            names.extend(chitrakar_render::text::faces_used(spec));
+        }
+        for child in &layer.children {
+            walk(child, names);
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for root in &clip.roots {
+        walk(root, &mut names);
+    }
+    chitrakar_render::text::registered()
+        .into_iter()
+        .filter(|(name, _)| names.contains(name) && !name.starts_with("DejaVu"))
+        .collect()
 }
 
 fn hear(layer: Layer) -> ClipNode {
@@ -91,17 +114,19 @@ pub fn told() -> Option<String> {
             layers: clip.roots.iter().map(tell).collect(),
             pictures: read.chain(unread).collect(),
             originals: clip.originals.iter().map(|o| o.0.clone()).collect(),
+            faces: faces(clip).into_iter().map(|f| f.0).collect(),
             region: clip.region,
         })
         .ok()
     })
 }
 
-/// How many parts there are: the pictures, the unread ones, the raw files.
+/// How many parts there are: the pictures, the unread ones, the raw files,
+/// the faces.
 pub fn parts() -> usize {
     CLIPBOARD.with(|c| {
         c.borrow().as_ref().map_or(0, |clip| {
-            clip.resources.len() + clip.unread.len() + clip.originals.len()
+            clip.resources.len() + clip.unread.len() + clip.originals.len() + faces(clip).len()
         })
     })
 }
@@ -119,7 +144,11 @@ pub fn part(mut at: usize) -> Option<Vec<u8>> {
             return Some(u.3.to_vec());
         }
         at -= clip.unread.len();
-        clip.originals.get(at).map(|o| o.1.to_vec())
+        if let Some(o) = clip.originals.get(at) {
+            return Some(o.1.to_vec());
+        }
+        at -= clip.originals.len();
+        faces(clip).get(at).map(|f| f.1.to_vec())
     })
 }
 
@@ -160,7 +189,7 @@ pub fn all_here() -> Result<(), EngineError> {
     let Coming { told, parts } = COMING
         .with(|c| c.borrow_mut().take())
         .ok_or_else(|| wrong("nothing is being pasted"))?;
-    if parts.len() != told.pictures.len() + told.originals.len() {
+    if parts.len() != told.pictures.len() + told.originals.len() + told.faces.len() {
         return Err(wrong("not all of the pictures came"));
     }
     let mut parts = parts.into_iter();
@@ -185,9 +214,20 @@ pub fn all_here() -> Result<(), EngineError> {
     let originals = told
         .originals
         .into_iter()
-        .zip(parts)
+        .zip(parts.by_ref())
         .map(|(name, bytes)| (name, bytes.into()))
         .collect();
+    // One this page has under that name is its own; one it cannot read is
+    // left out, and the words say in the panel what they lack.
+    let here: Vec<String> = chitrakar_render::text::registered()
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
+    for (name, bytes) in told.faces.into_iter().zip(parts) {
+        if !here.contains(&name) {
+            let _ = chitrakar_render::text::register_font(&name, bytes);
+        }
+    }
     CLIPBOARD.with(|c| {
         *c.borrow_mut() = Some(Clipboard {
             roots: told.layers.into_iter().map(hear).collect(),

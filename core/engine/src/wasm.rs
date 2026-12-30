@@ -1584,6 +1584,20 @@ impl WasmSession {
         self.inner.lay_adjustments(told).map_err(to_js)
     }
 
+    /// The red of an eye at a point made its own dark (`Session::fix_red_eye`).
+    pub fn fix_red_eye(
+        &mut self,
+        parent: f64,
+        index: usize,
+        x: f32,
+        y: f32,
+    ) -> Result<f64, JsError> {
+        self.inner
+            .fix_red_eye(NodeId(parent as u64), index, x, y)
+            .map(|id| id.0 as f64)
+            .map_err(to_js)
+    }
+
     /// Another picture put where layer `id`'s is (`Session::replace_picture`).
     pub fn replace_picture(&mut self, id: f64, bytes: &[u8], name: &str) -> Result<(), JsError> {
         self.inner

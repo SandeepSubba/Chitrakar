@@ -4958,7 +4958,7 @@ fn mask_of(rings: &[Vec<[f32; 2]>]) -> chitrakar_doc::Mask {
                 points: main,
                 closed: true,
                 smooth: false,
-                subpaths: rings,
+                subpaths: rings.into_iter().map(Into::into).collect(),
             },
             transform: chitrakar_doc::Transform::default(),
         },
@@ -6873,7 +6873,7 @@ fn soft_mask(
                     points: main[0].clone(),
                     closed: true,
                     smooth: false,
-                    subpaths: main[1..].to_vec(),
+                    subpaths: main[1..].iter().cloned().map(Into::into).collect(),
                 },
             );
             if let NodeKind::Vector { fill, .. } = &mut node.kind {
@@ -7724,6 +7724,20 @@ struct Ring {
 }
 
 impl Ring {
+    /// As one of a path's outlines after its first, which are closed: one
+    /// left open is closed by a straight side.
+    fn another(mut self) -> chitrakar_doc::Ring {
+        if !self.closed {
+            if let Some(h) = self.handles.first_mut() {
+                (h[0], h[1]) = (0.0, 0.0);
+            }
+            if let Some(h) = self.handles.last_mut() {
+                (h[2], h[3]) = (0.0, 0.0);
+            }
+        }
+        chitrakar_doc::Ring::new(self.points, self.handles)
+    }
+
     fn curved(&self) -> bool {
         self.handles
             .iter()
@@ -8288,7 +8302,7 @@ fn band_of(line: &Node) -> Option<Node> {
         points: main,
         closed: true,
         smooth: false,
-        subpaths: rings,
+        subpaths: rings.into_iter().map(Into::into).collect(),
     };
     let mut band = Node::vector(&format!("{} stroke", line.name), outline);
     band.transform = line.transform;
@@ -8522,11 +8536,10 @@ fn shape_of(
     if rings.is_empty() {
         return None;
     }
-    // The main ring keeps its curves; the rest, straight-sided, cut holes
-    // or add islands. The first subpath is taken as the main one, which
-    // is how outlines are usually drawn.
+    // The first outline is the main one, which is how they are usually
+    // drawn; the rest cut holes or add islands, each in its own curves.
     let main = rings.remove(0);
-    let subpaths: Vec<Vec<[f32; 2]>> = rings.iter().map(Ring::flattened).collect();
+    let subpaths = rings.into_iter().map(Ring::another).collect();
     let name = if path.id().is_empty() {
         "Path"
     } else {
@@ -9044,7 +9057,7 @@ mod tests {
         };
         assert_eq!(subpaths.len(), 1);
         assert_eq!(bbox(&shapes[2]), [10.0, 50.0, 40.0, 80.0]);
-        assert_eq!(subpaths[0][0], [20.0, 60.0]);
+        assert_eq!(subpaths[0].points[0], [20.0, 60.0]);
         // The group's opacity rides on its child's colour.
         let NodeKind::Vector { fill, .. } = &shapes[3].kind else {
             panic!()
@@ -10844,7 +10857,7 @@ mod tests {
             } = &n.kind
             {
                 far.1 += 1 + subpaths.len();
-                for p in points.iter().chain(subpaths.iter().flatten()) {
+                for p in points.iter().chain(subpaths.iter().flat_map(|r| &r.points)) {
                     far.0 = far
                         .0
                         .max(n.transform.a * p[0] + n.transform.c * p[1] + n.transform.e);

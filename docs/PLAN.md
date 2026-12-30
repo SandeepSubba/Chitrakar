@@ -862,6 +862,8 @@ without reading anything else.*
      one tab into another, a picture replaced in place, photographs of any kind
      exported many at once with the page's adjustments, a group recoloured, and
      pasting that goes into the frame picked.
+     The hundred-and-seventy-second: a shape of several outlines keeps its curves,
+     red eyes clicked away, and the round before put right.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13791,6 +13793,24 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-second audit (December 2026).** Every outline of a path
+  has handles (`chitrakar_doc::Ring`, written in a file as a list of anchors where it
+  is straight, as it always was): a circle cut from a circle is eight curves and not
+  a hundred and twenty-eight straight steps, an "o" made a shape keeps the font's own
+  curves, and an icon's holes, a traced picture's, a knife's pieces, an offset, a
+  stroke made a shape and what a combine leaves are said in curves
+  (`rings_in_curves`, `fit::along_known`), in the page, a PDF and an SVG and back. The
+  renderer reads them through `flatten_shape`, so nothing past it had to learn.
+  Adjust › Fix red eyes… takes the red out of each eye clicked
+  (`Session::fix_red_eye`: an adjustment masked to the pupil, the glint left).
+  Of the round before: the batch took a colour lookup without its table, an
+  adjustment held to a logo for the photograph's, and a lens correction off centre on
+  a photograph the other way up; text pasted into another tab lost its font; two
+  layers pasted with a frame picked stayed on the page, and so did words; a picture
+  replaced changed the size of its live copies; a group's colour dragged through
+  another of its colours took it along; and after the tab copied from last was
+  closed, an older copy was pasted with nothing said. A JPEG whose file is cut short
+  is said to be. Words of a live copy's own are typed into by a double-click.
   **A hundred-and-seventy-first audit (December 2026).** The round before checked,
   a working designer's week done on the page, and the gaps the last list named.
   *New*: layers copied in one tab paste in another (`app/src/carry.ts`,
@@ -13812,8 +13832,8 @@ without reading anything else.*
   a tool's key. Of the round before: Copy as image with an adjustment, a filter or a
   retouch picked was clear and empty; and Pick a grey on a white balance layer from an
   older document left a cast.
-  Left for the rounds after: a shape of more than one outline loses its curves; the
-  Node tool holds one anchor; Size is not the em; a list is the whole block's; SVG and
+  Left for the rounds after: a shape of more than one outline loses its curves (until
+  the hundred-and-seventy-second); the Node tool holds one anchor; Size is not the em; a list is the whole block's; SVG and
   PDF are of the whole page.
   **A hundred-and-seventieth audit (December 2026).** The two rounds before were
   checked again, and a first week's jobs were done on the page: a flyer, a logo, a
@@ -13844,7 +13864,7 @@ without reading anything else.*
   effects are of a size with the page, text along a path can be centred on it, a
   soft selection grown stays soft, and the font window keeps the keyboard.
   Left, and known: twenty 24-megapixel photographs saved in one document reopen
-  with one not shown (the engine's memory ends at 4 GB); there is no red-eye tool; a
+  with one not shown (the engine's memory ends at 4 GB); there is no red-eye tool (until the hundred-and-seventy-second); a
   variable font has its default weight only; Contract pulls a selection in from the
   page's edge too; a clone from outside a grounded frame is missing in a PSD; a
   clipped adjustment on a faded base differs from Photoshop's; there is no Hard

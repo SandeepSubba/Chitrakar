@@ -32373,6 +32373,99 @@ assert(
   await page.waitForTimeout(200);
 }
 
+// 9gj. The hundred-and-seventy-second audit. A flash's red eye is clicked and
+// goes dark, its glint and the skin round it left.
+{
+  await newDocument(600, 400, "rgb");
+  const face = await page.evaluate(async () => {
+    const c = new OffscreenCanvas(600, 400);
+    const x = c.getContext("2d");
+    const disc = (cx, cy, r, colour) => {
+      x.fillStyle = colour;
+      x.beginPath();
+      x.arc(cx, cy, r, 0, 7);
+      x.fill();
+    };
+    x.fillStyle = "rgb(214,164,140)";
+    x.fillRect(0, 0, 600, 400);
+    for (const cx of [200, 400]) {
+      disc(cx, 180, 26, "rgb(90,110,130)");
+      disc(cx, 180, 13, "rgb(205,40,45)");
+      disc(cx - 5, 175, 3, "rgb(250,248,246)");
+    }
+    return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+  });
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "face.png", mimeType: "image/png", buffer: Buffer.from(face) });
+  await page.waitForTimeout(500);
+  const b = await page.locator("#engine-page").boundingBox();
+  const s = b.width / 600;
+  await menuClick("Adjust", "Fix red eyes…");
+  await page.waitForTimeout(200);
+  assert((await page.locator('[role="status"][aria-label="Red eye"]').count()) === 1, "Fix red eyes asks for each eye");
+  for (const cx of [204, 404]) {
+    await page.mouse.click(b.x + cx * s, b.y + 186 * s);
+    await page.waitForTimeout(350);
+  }
+  const eyes = [await canvasPixel(205, 187), await canvasPixel(405, 187)];
+  assert(
+    eyes.every((p) => p[0] < 70 && Math.abs(p[0] - p[1]) < 4),
+    `both go dark (${eyes.join(" ")})`,
+  );
+  const [glint, skin] = [await canvasPixel(195, 175), await canvasPixel(300, 180)];
+  assert(glint[0] > 230 && skin[0] === 214 && skin[1] === 164, `the glint and the skin are as they were (${glint}; ${skin})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  assert((await page.locator('[role="status"][aria-label="Red eye"]').count()) === 0, "and Escape is the end of it");
+
+  // Two layers copied on the page and pasted with a frame picked go into it,
+  // as they lay to one another; and one colour of a group dragged through
+  // another of its colours goes on by itself.
+  await newDocument(600, 400, "rgb");
+  const at = (x, y) => [b.x + x * s, b.y + y * s];
+  const drag = async (x0, y0, x1, y1) => {
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await pickTool("Frame");
+  await drag(320, 40, 580, 360);
+  for (const [colour, x] of [["#c02020", 40], ["#000000", 100]]) {
+    await setColor("Fill colour", colour);
+    await pickTool("Rect");
+    await drag(x, 60, x + 40, 100);
+    await page.keyboard.press("Escape");
+  }
+  const row = (name) => page.locator(".layer-list .layer-name", { hasText: name });
+  await row("Rect").first().click();
+  await row("Rect").nth(1).click({ modifiers: ["Shift"] });
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+c");
+  await page.waitForTimeout(200);
+  await row("Frame").first().click();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+v");
+  await page.waitForTimeout(500);
+  const pair = [await canvasPixel(415, 200), await canvasPixel(475, 200)];
+  assert(pair[0][0] === 192 && pair[1][0] === 0 && pair[1][3] === 255, `both go into the frame picked, side by side (${pair.join(" ")})`);
+  await page.keyboard.press("Control+g");
+  await page.waitForTimeout(300);
+  const wells = page.locator('[aria-label="Colours in it"] input');
+  const red = await wells.evaluateAll((all) => all.findIndex((i) => i.value === "#c02020"));
+  await wells.nth(red).evaluate((el) => {
+    el.focus();
+    for (const v of ["#601010", "#000000", "#0000a0", "#0000ff"]) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    el.blur();
+  });
+  await page.waitForTimeout(400);
+  const after = [await canvasPixel(415, 200), await canvasPixel(475, 200)];
+  assert(after[0][2] === 255 && after[1][2] === 0, `a colour dragged through another leaves that one be (${after.join(" ")})`);
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

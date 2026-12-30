@@ -627,26 +627,39 @@ pub(crate) fn upright(img: SourceImage, orientation: image::metadata::Orientatio
     }
 }
 
+/// Whether a JPEG's file stops before its picture does, as one half copied
+/// from a card: its end is marked, and what stands for a missing end is
+/// decoded as plain grey. (Looked for in the last half: the small picture a
+/// camera keeps in front has an end of its own, and some write more after.)
+pub fn cut_short(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8, 0xff])
+        && bytes.len() > 1000
+        && !bytes[bytes.len() / 2..]
+            .windows(2)
+            .any(|w| w == [0xff, 0xd9])
+}
+
 /// Whether a layer's name is a picture's file's.
 pub fn is_picture_name(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return name == "Pasted image";
     };
     !stem.is_empty()
-        && matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "jpg"
-                | "jpeg"
-                | "jfif"
-                | "png"
-                | "webp"
-                | "gif"
-                | "bmp"
-                | "tif"
-                | "tiff"
-                | "heic"
-                | "avif"
-        )
+        && (raw::is_raw_name(name)
+            || matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "jfif"
+                    | "png"
+                    | "webp"
+                    | "gif"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "heic"
+                    | "avif"
+            ))
 }
 
 /// Decode a picture whose file name is known. A camera's raw file is told

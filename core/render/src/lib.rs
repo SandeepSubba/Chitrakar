@@ -460,7 +460,7 @@ fn shape_size(shape: &VectorShape) -> (f32, f32) {
             points, subpaths, ..
         } => points
             .iter()
-            .chain(subpaths.iter().flatten())
+            .chain(subpaths.iter().flat_map(|r| &r.points))
             .fold((0.0f32, 0.0f32), |(w, h), p| (w.max(p[0]), h.max(p[1]))),
     }
 }
@@ -479,10 +479,13 @@ pub fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
     match shape {
         VectorShape::Path {
             points, subpaths, ..
-        } => points.iter().chain(subpaths.iter().flatten()).fold(
-            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
-            |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
-        ),
+        } => points
+            .iter()
+            .chain(subpaths.iter().flat_map(|r| &r.points))
+            .fold(
+                (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+                |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
+            ),
         _ => {
             let (w, h) = shape_size(shape);
             (0.0, 0.0, w, h)
@@ -804,7 +807,7 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                     true,
                 ) if !points.is_empty() => {
                     let (mut a, mut b, mut c, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                    for p in points.iter().chain(subpaths.iter().flatten()) {
+                    for p in points.iter().chain(subpaths.iter().flat_map(|r| &r.points)) {
                         let (x, y) = (t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f);
                         (a, b, c, d) = (a.min(x), b.min(y), c.max(x), d.max(y));
                     }
@@ -8914,40 +8917,42 @@ fn flatten_shape_at(shape: &VectorShape, scale: f32) -> std::borrow::Cow<'_, Vec
     };
     let n = points.len();
     let curved = handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
+    let bends = subpaths.iter().any(|r| r.curved());
+    // Each of the other outlines by its own handles.
+    let others = || -> Vec<chitrakar_doc::Ring> {
+        if !bends {
+            return subpaths.clone();
+        }
+        subpaths
+            .iter()
+            .map(|r| {
+                if r.curved() && r.points.len() >= 2 {
+                    flattened(&r.points, &r.handles, true, scale).into()
+                } else {
+                    r.points.clone().into()
+                }
+            })
+            .collect()
+    };
     if curved && n >= 2 {
-        let all = path_steps(points, handles, *closed, true, scale);
-        let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
-        for (i, &steps) in all.iter().enumerate() {
-            let j = (i + 1) % n;
-            let (a, b) = (points[i], points[j]);
-            // Control points are offsets from their anchors: the outgoing
-            // handle of this anchor and the incoming one of the next.
-            let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
-            let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
-            for s in 0..steps {
-                let t = s as f32 / steps as f32;
-                let u = 1.0 - t;
-                let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-                out.push([
-                    w0 * a[0] + w1 * c1[0] + w2 * c2[0] + w3 * b[0],
-                    w0 * a[1] + w1 * c1[1] + w2 * c2[1] + w3 * b[1],
-                ]);
-            }
-        }
-        if !closed {
-            out.push(points[n - 1]);
-        }
         return Cow::Owned(VectorShape::Path {
-            points: out,
+            points: flattened(points, handles, *closed, scale),
             closed: *closed,
             smooth: false,
             handles: Vec::new(),
-            // Subpaths are straight-sided, so they survive flattening
-            // untouched.
-            subpaths: subpaths.clone(),
+            subpaths: others(),
         });
     }
     if !smooth || n < 3 {
+        if bends {
+            return Cow::Owned(VectorShape::Path {
+                points: points.clone(),
+                closed: *closed,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: others(),
+            });
+        }
         return Cow::Borrowed(shape);
     }
     let get = |i: isize| -> [f32; 2] {
@@ -8982,8 +8987,37 @@ fn flatten_shape_at(shape: &VectorShape, scale: f32) -> std::borrow::Cow<'_, Vec
         closed: *closed,
         smooth: false,
         handles: Vec::new(),
-        subpaths: subpaths.clone(),
+        subpaths: others(),
     })
+}
+
+/// An outline drawn by its handles, as the points it is drawn through at
+/// `scale`: each side in as many steps as it takes to look round.
+fn flattened(points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool, scale: f32) -> Vec<[f32; 2]> {
+    let n = points.len();
+    let all = path_steps(points, handles, closed, true, scale);
+    let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
+    for (i, &steps) in all.iter().enumerate() {
+        let j = (i + 1) % n;
+        let (a, b) = (points[i], points[j]);
+        // Control points are offsets from their anchors: the outgoing
+        // handle of this anchor and the incoming one of the next.
+        let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
+        let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
+        for s in 0..steps {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            out.push([
+                w0 * a[0] + w1 * c1[0] + w2 * c2[0] + w3 * b[0],
+                w0 * a[1] + w1 * c1[1] + w2 * c2[1] + w3 * b[1],
+            ]);
+        }
+    }
+    if !closed {
+        out.push(points[n - 1]);
+    }
+    out
 }
 
 /// The same shape drawn `by` smaller on every side, for walking the
@@ -9060,7 +9094,7 @@ pub fn dashed_rings(
             subpaths,
             ..
         } => std::iter::once((points.clone(), *closed))
-            .chain(subpaths.iter().map(|r| (r.clone(), true)))
+            .chain(subpaths.iter().map(|r| (r.points.clone(), true)))
             .collect(),
         // A rect's or an ellipse's band need not straddle its edge, so
         // the dashes walk down the middle of whichever band they are
@@ -9462,7 +9496,7 @@ pub fn shape_rings_at(shape: &VectorShape, scale: f32) -> Vec<Vec<[f32; 2]>> {
                 return Vec::new();
             };
             std::iter::once(points.clone())
-                .chain(subpaths.iter().cloned())
+                .chain(subpaths.iter().map(|r| r.points.clone()))
                 .filter(|r| r.len() >= 3)
                 .collect()
         }
@@ -9526,44 +9560,54 @@ pub fn shape_curves_at(shape: &VectorShape, scale: f32) -> Vec<fit::Known> {
             closed,
             smooth,
             handles,
-            ..
+            subpaths,
         } => {
+            let known = |points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool, curved: bool| {
+                let n = points.len();
+                path_steps(points, handles, closed, curved, scale)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &steps)| {
+                        let j = (i + 1) % n;
+                        let (a, b) = (points[i], points[j]);
+                        let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
+                        let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
+                        fit::Known {
+                            curve: [a, c1, c2, b],
+                            points: (0..=steps)
+                                .map(|s| {
+                                    let t = s as f32 / steps as f32;
+                                    let u = 1.0 - t;
+                                    let w =
+                                        [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                                    [0, 1].map(|k| {
+                                        w[0] * a[k] + w[1] * c1[k] + w[2] * c2[k] + w[3] * b[k]
+                                    })
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             let n = points.len();
             let curved =
                 handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
-            if n < 2 || !(curved || *smooth && n >= 3) {
-                return Vec::new();
-            }
-            let made;
-            let handles = if curved {
-                handles
+            let mut all = if n < 2 {
+                Vec::new()
+            } else if curved {
+                known(points, handles, *closed, true)
+            } else if *smooth && n >= 3 {
+                known(points, &smooth_handles(points, *closed), *closed, false)
             } else {
-                made = smooth_handles(points, *closed);
-                &made
+                Vec::new()
             };
-            path_steps(points, handles, *closed, curved, scale)
+            for ring in subpaths
                 .iter()
-                .enumerate()
-                .map(|(i, &steps)| {
-                    let j = (i + 1) % n;
-                    let (a, b) = (points[i], points[j]);
-                    let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
-                    let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
-                    fit::Known {
-                        curve: [a, c1, c2, b],
-                        points: (0..=steps)
-                            .map(|s| {
-                                let t = s as f32 / steps as f32;
-                                let u = 1.0 - t;
-                                let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-                                [0, 1].map(|k| {
-                                    w[0] * a[k] + w[1] * c1[k] + w[2] * c2[k] + w[3] * b[k]
-                                })
-                            })
-                            .collect(),
-                    }
-                })
-                .collect()
+                .filter(|r| r.curved() && r.points.len() >= 2)
+            {
+                all.extend(known(&ring.points, &ring.handles, true, true));
+            }
+            all
         }
         VectorShape::Polygon { .. } => Vec::new(),
     }
@@ -9646,7 +9690,7 @@ fn shape_covers(shape: &VectorShape, x: f32, y: f32) -> bool {
             points, subpaths, ..
         } => {
             let mut inside = false;
-            for ring in std::iter::once(points).chain(subpaths) {
+            for ring in std::iter::once(points).chain(subpaths.iter().map(|r| &r.points)) {
                 if ring.len() < 3 {
                     continue;
                 }
@@ -10146,7 +10190,34 @@ fn rim_ring_at(shape: &VectorShape, t: f32, scale: f32) -> Option<Vec<[f32; 2]>>
 pub struct OutlinedLetter {
     pub text: String,
     pub fill: chitrakar_color::AuthoredColor,
-    pub rings: Vec<Vec<[f32; 2]>>,
+    pub rings: Vec<chitrakar_doc::Ring>,
+}
+
+/// Outlines worked out in straight steps, said again in the curves they
+/// were cut from (`known`), or, where they lie on none, in curves that stay
+/// within `tolerance` of them; straight where no curve says them in fewer
+/// anchors.
+pub fn rings_in_curves(
+    rings: &[Vec<[f32; 2]>],
+    known: &[fit::Known],
+    tolerance: f32,
+) -> Vec<chitrakar_doc::Ring> {
+    rings
+        .iter()
+        .map(|ring| {
+            if let Some((points, handles)) = fit::along_known(ring, known, tolerance) {
+                return chitrakar_doc::Ring::new(points, handles);
+            }
+            if ring.len() <= 8 {
+                return ring.clone().into();
+            }
+            let (points, handles) = fit::fit_curves(ring, true, tolerance);
+            if points.len() >= 3 && points.len() < ring.len() / 2 {
+                return chitrakar_doc::Ring::new(points, handles);
+            }
+            straightened(ring, tolerance).into()
+        })
+        .collect()
 }
 
 /// A block of text as shapes: each letter's outline as it is drawn —
@@ -10199,8 +10270,41 @@ pub fn text_outlines(
             // the steps, and a glyph's curves span at most an em.
             let steps = ((run.em * pixels / 0.4).sqrt().ceil() as usize).clamp(4, 64);
             let mut rings: Vec<Vec<[f32; 2]>> = Vec::new();
+            // The letter's own curves, which what is left of its outlines
+            // is said in.
+            let mut known: Vec<fit::Known> = Vec::new();
             let mut last: Option<[f32; 2]> = None;
             for c in &curves {
+                let of = match *c {
+                    GlyphCurve::Line(..) => None,
+                    GlyphCurve::Quad(a, q, b) => {
+                        let third = |p: [f32; 2]| {
+                            [
+                                p[0] + (q[0] - p[0]) * 2.0 / 3.0,
+                                p[1] + (q[1] - p[1]) * 2.0 / 3.0,
+                            ]
+                        };
+                        Some([a, third(a), third(b), b])
+                    }
+                    GlyphCurve::Cubic(a, p, q, b) => Some([a, p, q, b]),
+                };
+                if let Some([a, p, q, b]) = of {
+                    known.push(fit::Known {
+                        curve: [a, p, q, b].map(place),
+                        points: (0..=steps)
+                            .map(|s| {
+                                let t = s as f32 / steps as f32;
+                                let u = 1.0 - t;
+                                let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                                place(
+                                    [0, 1].map(|k| {
+                                        w[0] * a[k] + w[1] * p[k] + w[2] * q[k] + w[3] * b[k]
+                                    }),
+                                )
+                            })
+                            .collect(),
+                    });
+                }
                 let (from, to) = match *c {
                     GlyphCurve::Line(a, b) => (a, b),
                     GlyphCurve::Quad(a, _, b) => (a, b),
@@ -10247,6 +10351,9 @@ pub fn text_outlines(
             if rings.is_empty() {
                 continue;
             }
+            if run.thicken > 0.0 {
+                known.clear();
+            }
             let rings = if run.thicken > 0.0 {
                 let d = [run.thicken * cos, run.thicken * sin];
                 let n = ((run.thicken * 8.0 * pixels).ceil() as usize).clamp(1, 256);
@@ -10277,7 +10384,7 @@ pub fn text_outlines(
             letters.push(OutlinedLetter {
                 text: g.text.clone(),
                 fill: run.fill.clone(),
-                rings,
+                rings: rings_in_curves(&rings, &known, 0.1 / pixels),
             });
         }
     }
@@ -11018,7 +11125,7 @@ pub fn stroke_skeleton(shape: &VectorShape, width: f32, widths: &[f32]) -> Vec<S
         closed: *closed,
     }];
     // Extra rings are always closed and never carry varying widths.
-    for ring in subpaths {
+    for ring in subpaths.iter().map(|r| &r.points) {
         if ring.len() >= 2 {
             rings.push(StrokeRing {
                 half: vec![half; ring.len()],
@@ -11092,7 +11199,7 @@ fn miter_tips(
     };
     ring(points, *closed);
     for sub in subpaths {
-        ring(sub, true);
+        ring(&sub.points, true);
     }
     tips
 }
@@ -11210,7 +11317,7 @@ impl FillIndex {
         };
         let rings = || {
             std::iter::once(points)
-                .chain(subpaths)
+                .chain(subpaths.iter().map(|r| &r.points))
                 .filter(|r| r.len() >= 3)
         };
         let sides: usize = rings().map(|r| r.len()).sum();
@@ -12073,7 +12180,7 @@ fn path_plane(shape: &VectorShape, t: Transform, clip: ClipRect) -> Option<Vec<f
         return None;
     };
     let polys: Vec<Vec<(f32, f32)>> = std::iter::once(points.as_slice())
-        .chain(subpaths.iter().map(|r| r.as_slice()))
+        .chain(subpaths.iter().map(|r| r.points.as_slice()))
         .filter(|r| r.len() >= 3)
         .map(|r| r.iter().map(|p| to_device(t, p[0], p[1])).collect())
         .collect();
@@ -12946,7 +13053,7 @@ fn paint_shape(
     ) = (shape, stroke)
     {
         let rings: Vec<&[[f32; 2]]> = std::iter::once(points.as_slice())
-            .chain(subpaths.iter().map(|r| r.as_slice()))
+            .chain(subpaths.iter().map(|r| r.points.as_slice()))
             .collect();
         fill_path_scanlines(dst, doc, &rings, t, inv, paint, mode, bbox, mask);
         return;
@@ -20367,7 +20474,7 @@ mod tests {
                 closed: true,
                 smooth: false,
                 handles: vec![],
-                subpaths: vec![vec![[21.0, 3.0], [23.0, 3.0], [23.0, 103.0], [21.0, 103.0]]],
+                subpaths: vec![vec![[21.0, 3.0], [23.0, 3.0], [23.0, 103.0], [21.0, 103.0]].into()],
             };
             let sum: f32 = path_plane(&wires, t, clip).unwrap().iter().sum();
             // (Even-odd: where they cross is out of both.)
@@ -20416,7 +20523,7 @@ mod tests {
             let subpaths = (0..holes)
                 .map(|_| {
                     let n = 20 + (next() * 20.0) as usize;
-                    ring(&mut next, n, 90.0)
+                    ring(&mut next, n, 90.0).into()
                 })
                 .collect();
             let shape = VectorShape::Path {
@@ -28604,7 +28711,7 @@ mod tests {
             closed: true,
             smooth: false,
             handles: Vec::new(),
-            subpaths: vec![vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]]],
+            subpaths: vec![vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]].into()],
         };
         let grown = offset_outline(&holed, 5.0).unwrap();
         assert!(inside(&grown, 23.0, 30.0) && !inside(&grown, 30.0, 30.0));
@@ -34006,7 +34113,10 @@ mod tests {
             closed: true,
             smooth: false,
             handles: Vec::new(),
-            subpaths: vec![ring(50.0, 50.0, 15.0, 90), ring(120.0, 60.0, 9.0, 40)],
+            subpaths: vec![
+                ring(50.0, 50.0, 15.0, 90).into(),
+                ring(120.0, 60.0, 9.0, 40).into(),
+            ],
         };
         let rows = FillIndex::of(&shape).expect("many sides");
         for i in 0..300 {

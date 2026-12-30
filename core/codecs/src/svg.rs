@@ -1251,7 +1251,27 @@ fn write_node(
                         // which is what fill-rule="evenodd" needs to see to
                         // cut a hole rather than paint over it.
                         for ring in subpaths {
-                            for (i, p) in ring.iter().enumerate() {
+                            if ring.curved() {
+                                let (points, handles) = (&ring.points, &ring.handles);
+                                let _ = write!(d, " M{},{}", points[0][0], points[0][1]);
+                                for i in 0..points.len() {
+                                    let j = (i + 1) % points.len();
+                                    let (a, b) = (points[i], points[j]);
+                                    let _ = write!(
+                                        d,
+                                        " C{},{} {},{} {},{}",
+                                        a[0] + handles[i][2],
+                                        a[1] + handles[i][3],
+                                        b[0] + handles[j][0],
+                                        b[1] + handles[j][1],
+                                        b[0],
+                                        b[1]
+                                    );
+                                }
+                                d.push_str(" Z");
+                                continue;
+                            }
+                            for (i, p) in ring.points.iter().enumerate() {
                                 let _ = write!(
                                     d,
                                     "{}{},{}",
@@ -1294,8 +1314,14 @@ fn write_node(
                                     take(p[0] + h[2], p[1] + h[3]);
                                 }
                             }
-                            for p in subpaths.iter().flatten() {
-                                take(p[0], p[1]);
+                            for ring in subpaths {
+                                for (i, p) in ring.points.iter().enumerate() {
+                                    take(p[0], p[1]);
+                                    if let Some(h) = ring.handles.get(i) {
+                                        take(p[0] + h[0], p[1] + h[1]);
+                                        take(p[0] + h[2], p[1] + h[3]);
+                                    }
+                                }
                             }
                             [b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach]
                         };
@@ -6477,7 +6503,9 @@ mod tests {
                         [0.0; 4],
                         [0.0; 4],
                     ],
-                    subpaths: vec![vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]],
+                    subpaths: vec![
+                        vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]].into()
+                    ],
                 },
                 BLUE,
             ),

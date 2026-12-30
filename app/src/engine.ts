@@ -80,9 +80,13 @@ export type VectorShape =
         handles: [number, number, number, number][];
         /** Extra closed rings, filled even-odd with the main one — what a
          * boolean operation leaves behind when it makes a hole. */
-        subpaths: [number, number][][];
+        subpaths: PathRing[];
       };
     };
+
+/** An outline of a path after its first: its anchors alone where every side
+ * is straight, or with their handles (as `handles` above) where it bends. */
+export type PathRing = [number, number][] | { points: [number, number][]; handles: [number, number, number, number][] };
 
 export type Adjustment =
   | { BrightnessContrast: { brightness: number; contrast: number } }
