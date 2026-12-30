@@ -9,6 +9,7 @@
 //! dirty document region from node bounds — so interactive edits (including
 //! live previews) re-render only the pixels they can affect.
 
+pub mod carry;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
@@ -20423,6 +20424,224 @@ impl Session {
             }
             other => other,
         }
+    }
+
+    /// The adjustments and filters that show on this page, bottom first, as
+    /// text to be laid on other photographs (`lay_adjustments`): each with
+    /// its mask where that is a shape or a gradient. One masked by hand or
+    /// by a picture is of this photograph alone, and is left out, as is
+    /// what is in a frame. Nothing where there are none.
+    pub fn adjustments_told(&self) -> Option<String> {
+        fn gather(
+            s: &Session,
+            at: NodeId,
+            out: &mut Vec<Node>,
+            left: &mut usize,
+        ) -> Result<(), EngineError> {
+            for &id in s.doc.children_of(at)? {
+                let node = s.doc.node(id)?;
+                if !node.visible || node.opacity <= 0.0 {
+                    continue;
+                }
+                match &node.kind {
+                    NodeKind::Adjustment(_) | NodeKind::Filter(_) => {
+                        use chitrakar_doc::MaskKind;
+                        let own = node.mask.as_ref().is_some_and(|m| {
+                            matches!(m.kind, MaskKind::Raster { .. } | MaskKind::Painted { .. })
+                        });
+                        if own {
+                            *left += 1;
+                            continue;
+                        }
+                        let space = chitrakar_render::ancestor_space(&s.doc, id);
+                        let mut node = node.clone();
+                        node.mask = node.mask.map(|m| m.carried_through(space));
+                        node.clipped = false;
+                        node.locked = false;
+                        node.style = None;
+                        node.effects.clear();
+                        out.push(node);
+                    }
+                    NodeKind::Group => gather(s, id, out, left)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        let (mut layers, mut left) = (Vec::new(), 0);
+        gather(self, self.doc.root(), &mut layers, &mut left).ok()?;
+        if layers.is_empty() && left == 0 {
+            return None;
+        }
+        serde_json::to_string(&serde_json::json!({
+            "width": self.doc.meta.width,
+            "height": self.doc.meta.height,
+            "layers": layers,
+            "left_out": left,
+        }))
+        .ok()
+    }
+
+    /// What `adjustments_told` said of another page, laid over everything on
+    /// this one, its masks and lengths taken to this page's size.
+    pub fn lay_adjustments(&mut self, told: &str) -> Result<(), EngineError> {
+        #[derive(serde::Deserialize)]
+        struct Told {
+            width: u32,
+            height: u32,
+            layers: Vec<Node>,
+        }
+        let told: Told =
+            serde_json::from_str(told).map_err(|e| EngineError::BadCommand(e.to_string()))?;
+        let was = (told.width.max(1) as f32, told.height.max(1) as f32);
+        let now = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let stretch = Transform {
+            a: now.0 / was.0,
+            d: now.1 / was.1,
+            ..Default::default()
+        };
+        // A blur has no direction to be stretched in: by the long side.
+        let k = now.0.max(now.1) / was.0.max(was.1);
+        let even = Transform {
+            a: k,
+            d: k,
+            ..Default::default()
+        };
+        let root = self.doc.root();
+        let first = self.doc.children_of(root)?.len();
+        let cmds: Vec<Command> = told
+            .layers
+            .into_iter()
+            .enumerate()
+            .map(|(n, mut node)| {
+                node.mask = node.mask.map(|m| m.carried_through(stretch));
+                if let NodeKind::Filter(f) = &node.kind {
+                    node.kind = NodeKind::Filter(f.carried_on_page(even, was, now, true));
+                }
+                Command::AddNode {
+                    parent: root,
+                    index: first + n,
+                    node: Box::new(node),
+                }
+            })
+            .collect();
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        self.apply_labeled(Command::Batch(cmds), Some("Lay the adjustments".into()))
+    }
+
+    /// Another picture put where layer `id`'s is, the layer staying what it
+    /// was: its place, mask, effects, opacity and blend, and what is
+    /// clipped to it. The new one fills the old one's box — or the shape it
+    /// is cut to — and is centred in it; of another shape than an uncut
+    /// box, it is cut to that box, so what is laid out round it stands.
+    /// One step.
+    pub fn replace_picture(
+        &mut self,
+        id: NodeId,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<(), EngineError> {
+        self.none_locked(&[id], "replaced")?;
+        let node = self.doc.node(id)?.clone();
+        let NodeKind::Raster(was) = &node.kind else {
+            return Err(EngineError::BadCommand(
+                "only a picture can be replaced by another".into(),
+            ));
+        };
+        let img = chitrakar_codecs::decode_named(bytes, name)
+            .map_err(|e| EngineError::BadCommand(e.to_string()))?;
+        let (width, height) = (img.width, img.height);
+        if chitrakar_render::crowded() {
+            let own = img.rgba8.len();
+            let mut pieces = vec![own * 2, own.min(100 << 20)];
+            pieces.extend([64 << 20; 5]);
+            if !self.make_room(&pieces) {
+                return Err(EngineError::BadCommand(format!(
+                    "there is not enough memory left for a picture of {width} × {height} beside what this document holds"
+                )));
+            }
+        }
+        let resource_id = self.doc.add_resource(width, height, img.rgba8);
+        if let Some(capture) = chitrakar_codecs::exif::capture_of(bytes) {
+            self.doc.set_capture(&resource_id, capture);
+        }
+        let whole = [0.0, 0.0, was.width as f32, was.height as f32];
+        // What shows of the old one: all of it, or the shape it is cut to.
+        let cut = node
+            .mask
+            .as_ref()
+            .filter(|m| !m.invert)
+            .and_then(|m| match &m.kind {
+                chitrakar_doc::MaskKind::Vector { shape, transform } => {
+                    let (x0, y0, x1, y1) = chitrakar_render::local_bounds(shape);
+                    let back = chitrakar_render::invert(node.transform)?.compose(*transform);
+                    let chitrakar_render::Bounds::Rect(a, b, c, d) =
+                        chitrakar_render::transformed_local_bounds(back, (x0, y0, x1, y1))
+                    else {
+                        return None;
+                    };
+                    let seen = [a.max(0.0), b.max(0.0), c.min(whole[2]), d.min(whole[3])];
+                    (seen[2] - seen[0] > 0.5 && seen[3] - seen[1] > 0.5).then_some(seen)
+                }
+                _ => None,
+            });
+        let at = cut.unwrap_or(whole);
+        let (bw, bh) = (at[2] - at[0], at[3] - at[1]);
+        let (w, h) = (width as f32, height as f32);
+        let mut cmds = vec![Command::SetKind {
+            id,
+            kind: Box::new(NodeKind::Raster(chitrakar_doc::RasterRef {
+                resource_id,
+                width,
+                height,
+                // Laid into four corners, it is laid into the same ones.
+                corners: was.corners,
+                develop: None,
+            })),
+        }];
+        if was.corners.is_none() {
+            let k = (bw / w).max(bh / h);
+            let place = Transform {
+                a: k,
+                d: k,
+                e: at[0] + (bw - w * k) / 2.0,
+                f: at[1] + (bh - h * k) / 2.0,
+                ..Default::default()
+            };
+            let transform = node.transform.compose(place);
+            if transform != node.transform {
+                cmds.push(Command::SetTransform { id, transform });
+            }
+            let over = (w * k - bw).max(h * k - bh);
+            if node.mask.is_none() && over > (bw.max(bh) * 0.004).max(0.5) {
+                cmds.push(Command::SetMask {
+                    id,
+                    mask: Some(Box::new(chitrakar_doc::Mask {
+                        kind: chitrakar_doc::MaskKind::Vector {
+                            shape: chitrakar_doc::VectorShape::Rect {
+                                width: was.width as f32,
+                                height: was.height as f32,
+                                radius: 0.0,
+                            },
+                            transform: node.transform,
+                        },
+                        invert: false,
+                        feather: 0.0,
+                    })),
+                });
+            }
+        }
+        // Named after its file, it is named after the new one's; named by
+        // hand, it keeps its name.
+        if chitrakar_codecs::is_picture_name(&node.name) && !name.is_empty() {
+            cmds.push(Command::SetName {
+                id,
+                name: name.to_string(),
+            });
+        }
+        self.apply_labeled(Command::Batch(cmds), Some(format!("Replace {}", node.name)))
     }
 
     /// Pixels drawn elsewhere — a PDF's page, drawn by the module the
@@ -56934,6 +57153,123 @@ mod tests {
             plain.render().unwrap().pixels,
             "the carried face is the one drawn"
         );
+    }
+
+    /// A picture replaced keeps its place, its cut and what it is under;
+    /// of another shape, it is cut to where the old one was. One step.
+    #[test]
+    fn a_picture_replaced_fills_the_place_of_the_old_one() {
+        let png = |w: u32, h: u32, c: [u8; 4]| {
+            chitrakar_codecs::encode_png(w, h, &c.repeat((w * h) as usize)).unwrap()
+        };
+        let mut s = Session::new(200, 150, ColorMode::Rgb);
+        add_rect(&mut s, "page", 200.0, 150.0);
+        let id = s
+            .place_image(&png(80, 60, [255, 0, 0, 255]), "one.png")
+            .unwrap();
+        let transform = Transform::translation(40.0, 30.0);
+        s.apply(Command::SetTransform { id, transform }).unwrap();
+        let steps = s.undo.len();
+        s.replace_picture(id, &png(60, 120, [0, 0, 255, 255]), "two.png")
+            .unwrap();
+        assert_eq!(s.undo.len(), steps + 1, "one step");
+        let page = shown_page(&s);
+        let at = |x: usize, y: usize| page[y * 200 + x];
+        for (x, y) in [(41, 31), (119, 31), (41, 89), (119, 89), (80, 60)] {
+            assert_eq!(at(x, y)[..3], [0, 0, 255], "{x},{y} is the new one");
+        }
+        for (x, y) in [(38, 60), (122, 60), (80, 27), (80, 92)] {
+            assert_ne!(at(x, y)[..3], [0, 0, 255], "{x},{y} is past the place");
+        }
+        assert_eq!(s.doc.node(id).unwrap().name, "two.png");
+        // Again, by one of the first's shape: into the same place, by its cut.
+        s.replace_picture(id, &png(160, 120, [0, 255, 0, 255]), "three.png")
+            .unwrap();
+        let page = shown_page(&s);
+        assert_eq!(page[31 * 200 + 41][..3], [0, 255, 0]);
+        assert_eq!(page[89 * 200 + 119][..3], [0, 255, 0]);
+        let t = s.doc.node(id).unwrap().transform;
+        assert!(
+            (t.a - 0.5).abs() < 1e-4 && (t.e - 40.0).abs() < 1e-3,
+            "{t:?}"
+        );
+        s.undo().unwrap();
+        s.undo().unwrap();
+        assert_eq!(shown_page(&s)[60 * 200 + 80][..3], [255, 0, 0]);
+        assert!(s.doc.node(id).unwrap().mask.is_none());
+    }
+
+    /// A page's adjustments laid on another photograph do there what they
+    /// do here, a graduated one over the same share of it.
+    #[test]
+    fn a_pages_adjustments_are_laid_on_another_photograph() {
+        let mut one = Session::new(100, 80, ColorMode::Rgb);
+        add_rect(&mut one, "photo", 100.0, 80.0);
+        let root = one.doc.root();
+        let mut half = Node::adjustment(
+            "dark below",
+            chitrakar_doc::Adjustment::Invert { amount: 1.0 },
+        );
+        half.mask = Some(chitrakar_doc::Mask {
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: chitrakar_doc::VectorShape::Rect {
+                    width: 100.0,
+                    height: 40.0,
+                    radius: 0.0,
+                },
+                transform: Transform::translation(0.0, 40.0),
+            },
+            invert: false,
+            feather: 0.0,
+        });
+        one.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(half),
+        })
+        .unwrap();
+        let told = one.adjustments_told().unwrap();
+        let png =
+            chitrakar_codecs::encode_png(300, 200, &[255, 255, 255, 255].repeat(60_000)).unwrap();
+        let mut two = Session::new(1, 1, ColorMode::Rgb);
+        two.place_image(&png, "next.png").unwrap();
+        two.lay_adjustments(&told).unwrap();
+        let page = shown_page(&two);
+        assert_eq!(page[90 * 300 + 150][..3], [255, 255, 255], "above the half");
+        assert_eq!(page[110 * 300 + 150][..3], [0, 0, 0], "below it");
+        assert!(Session::new(9, 9, ColorMode::Rgb)
+            .adjustments_told()
+            .is_none());
+    }
+
+    /// Layers copied on one page are taken in by another, pictures and all.
+    #[test]
+    fn copied_layers_are_handed_to_another_page() {
+        let png = chitrakar_codecs::encode_png(20, 10, &[9, 200, 40, 255].repeat(200)).unwrap();
+        let mut one = Session::new(100, 80, ColorMode::Rgb);
+        add_rect(&mut one, "under", 50.0, 40.0);
+        let pic = one.place_image(&png, "leaf.png").unwrap();
+        let group = one.group_nodes(&[pic], "leaves").unwrap();
+        one.copy_nodes(&[group]).unwrap();
+        let told = carry::told().unwrap();
+        let parts: Vec<Vec<u8>> = (0..carry::parts())
+            .map(|i| carry::part(i).unwrap())
+            .collect();
+        assert_eq!(parts.len(), 1);
+        CLIPBOARD.with(|c| *c.borrow_mut() = None);
+        let mut two = Session::new(100, 80, ColorMode::Rgb);
+        carry::hear_of(&told).unwrap();
+        assert!(carry::all_here().is_err(), "not until all of it is here");
+        carry::hear_of(&told).unwrap();
+        for p in parts {
+            carry::take_part(p).unwrap();
+        }
+        carry::all_here().unwrap();
+        let ids = two.paste(None).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(two.doc.node(ids[0]).unwrap().name, "leaves");
+        assert_eq!(shown_page(&two)[40 * 100 + 50], [9, 200, 40, 255]);
+        assert!(carry::hear_of("{}").is_err());
     }
 }
 

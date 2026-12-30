@@ -65,6 +65,7 @@ import {
 } from "./commands";
 import { ExportDialog } from "./ExportDialog";
 import { FontDialog } from "./FontDialog";
+import { borrowLayers, lendLayers } from "./carry";
 import { canListFonts, cutsOf, forgetFaces, keepFaces, keptFaces, type LocalFamily } from "./localFonts";
 import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
@@ -76,9 +77,9 @@ import {
   importKind,
   OPEN_ACCEPT,
   PLACE_ACCEPT,
+  PHOTOGRAPHS_ACCEPT,
   PLACE_EXTENSIONS,
   plainLines,
-  RAW_EXTENSIONS,
   said,
   startsAsSvg,
   unread as whyUnread,
@@ -1237,17 +1238,25 @@ async function getDraftParts(names: string[]): Promise<Map<string, Uint8Array>> 
 /** Where the tab that copied layers last says so, and this tab's name
  * for it there. */
 const COPIED_KEY = "chitrakar:copied-in";
+type VectorSpec = Extract<NodeKind, { Vector: unknown }>["Vector"];
 /** The words the last copy of layers put on the system clipboard. */
 const COPIED_WORDS = "chitrakar:copied-words";
 const THIS_TAB = Math.random().toString(36).slice(2);
 /** Whether this tab has copied layers this visit: only then has it a
  * copy that another tab's could have made stale. */
 let copiedHere = false;
+/** How many copies this tab has made, which with its name says which copy
+ * is the newest: `COPIED_KEY` holds both. */
+let copies = 0;
+const copiedByThisTab = (said: string | null) => said !== null && said.startsWith(`${THIS_TAB}:`);
+/** Another tab's copy this tab has fetched, by what `COPIED_KEY` said of
+ * it: pasted again, it is not fetched again. */
+let borrowed: string | null = null;
 // Gone with the page, as the copy is: left behind, a paste after a reload
 // said the layers were in another tab, and there was no other.
 window.addEventListener("pagehide", () => {
   try {
-    if (localStorage.getItem(COPIED_KEY) === THIS_TAB) localStorage.removeItem(COPIED_KEY);
+    if (copiedByThisTab(localStorage.getItem(COPIED_KEY))) localStorage.removeItem(COPIED_KEY);
   } catch {
     /* storage refused: there is no mark */
   }
@@ -1256,7 +1265,7 @@ window.addEventListener("pageshow", (e) => {
   // Kept whole by the browser and come back to, copy and all.
   if (!e.persisted || !copiedHere) return;
   try {
-    if (localStorage.getItem(COPIED_KEY) === null) localStorage.setItem(COPIED_KEY, THIS_TAB);
+    if (localStorage.getItem(COPIED_KEY) === null) localStorage.setItem(COPIED_KEY, `${THIS_TAB}:${copies}`);
   } catch {
     /* as above */
   }
@@ -2421,6 +2430,21 @@ function listForFocus(): HTMLElement | null {
 
 function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   settlesOnLeave.add(e.currentTarget);
+  // Entered, the box is kept for the next number; anything else is for the
+  // editor, as it is once a number is entered anywhere else: a V meant for
+  // Move was typed into X, and Ctrl+G did nothing.
+  const entered = e.currentTarget.dataset.entered !== undefined;
+  delete e.currentTarget.dataset.entered;
+  const chord = (e.ctrlKey || e.metaKey) && !e.altKey && !/^[acvxyz]$/i.test(e.key) && e.key.length === 1;
+  const letter = !e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/i.test(e.key);
+  if (entered && (chord || letter)) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.blur();
+    const { key, code, ctrlKey, metaKey, shiftKey } = e;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true }));
+    return;
+  }
   // Space in a number's field means nothing, and goes on to the editor,
   // where held it is the hand: kept here, a zoom typed into the bar's box
   // and Enter left Space unheard, and the drag after it moved the layer.
@@ -2456,6 +2480,7 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     );
     again?.focus({ preventScroll: true });
     again?.select();
+    if (again && settlesOnLeave.has(again)) again.dataset.entered = "";
   });
 }
 
@@ -2676,7 +2701,18 @@ const nextPaint = () =>
 /** The sliders whose number is a length on the page, which may be typed
  * past the slider's end. */
 const FREE_LENGTHS =
-  /^((Drop shadow|Inner shadow|Outer glow|Inner glow) (x|y|blur)|Outline width|Bevel size|Layer blur amount|Mask feather|Blur sigma|Distance|High pass radius|Stroke width|Path offset|Corner radius)$/;
+  /^(Size|Wrap width|(Drop shadow|Inner shadow|Outer glow|Inner glow) (x|y|blur)|Outline width|Bevel size|Layer blur amount|Mask feather|Blur sigma|Distance|High pass radius|Stroke width|Path offset|Corner radius)$/;
+
+/** The page's resolution, for a length typed in points or millimetres. */
+let typedAt = 72;
+/** A length typed with a unit of its own, in pixels. */
+function withUnit(text: string): number | null {
+  const m = /^\s*(-?[\d.,]+)\s*(px|pt|mm|cm|in|")\s*$/i.exec(text);
+  if (!m) return null;
+  const inInches = { px: 1 / typedAt, pt: 1 / 72, mm: 1 / 25.4, cm: 1 / 2.54, in: 1, '"': 1 }[m[2].toLowerCase()] ?? 0;
+  const px = Number(m[1].replace(",", ".")) * inInches * typedAt;
+  return Number.isFinite(px) ? px : null;
+}
 
 function SliderHead({
   label,
@@ -2722,6 +2758,7 @@ function SliderHead({
     if (!box.current) return;
     box.current = null;
     const slider = sliderOf();
+    const long = FREE_LENGTHS.test(slider?.getAttribute("aria-label") ?? "") ? withUnit(text) : null;
     const said = Number(text.replace(",", ".").replace(/[^-0-9.]/g, ""));
     if (!slider || !/\d/.test(text) || !Number.isFinite(said)) {
       setTyped(null);
@@ -2731,7 +2768,7 @@ function SliderHead({
     // thousand pixels wide was held to forty, and nothing said.
     const far = FREE_LENGTHS.test(slider.getAttribute("aria-label") ?? "") ? 2000 : 0;
     const [least, most] = [Number(slider.min), Number(slider.max)];
-    const to = Math.min(Math.max(most, far), Math.max(least < 0 ? Math.min(least, -far) : least, at ? at(said) : said));
+    const to = Math.min(Math.max(most, far), Math.max(least < 0 ? Math.min(least, -far) : least, long ?? (at ? at(said) : said)));
     if (Math.abs(to - Number(slider.value)) < 1e-9) {
       setTyped(null);
       return;
@@ -2777,7 +2814,7 @@ function SliderHead({
           // The slider is the stop on the way; a digit there begins this.
           tabIndex={-1}
           className="slider-value"
-          title="Click to type a number"
+          title={FREE_LENGTHS.test(label) ? "Click to type a number: 12, or 12pt, 5mm" : "Click to type a number"}
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -4670,6 +4707,9 @@ export function App() {
    * everything, one only on the picked layer, or the picked lookup's own
    * table replaced. */
   const lookupInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  /** The picture a replacement was asked for. */
+  const replacing = useRef<NodeId | null>(null);
   const lookupFor = useRef<"over" | "only" | "replace">("over");
   const screenIccInputRef = useRef<HTMLInputElement>(null);
   const fontInputRef = useRef<HTMLInputElement>(null);
@@ -4681,6 +4721,7 @@ export function App() {
   /** The open document's resolution, and the units the rulers and the
    * geometry fields read in — the latter remembered across visits. */
   const [docDpi, setDocDpi] = useState(72);
+  typedAt = docDpi > 0 ? docDpi : 72;
   /** How you like to work, all of it, in one place — see `prefs.ts`.
    * The names below are bound so the call sites that used to hold their
    * own state read exactly as they did. */
@@ -10010,6 +10051,27 @@ export function App() {
     return inside.length > 0 && inside.every((l) => pictorial(l.id, depth + 1));
   };
 
+  /** Whether all a layer does is change what is under it: an adjustment, a
+   * filter, a clone or a heal, or a group of nothing else. */
+  const worksOnWhatIsUnder = (id: NodeId, depth = 0): boolean => {
+    const k = layerAt(id)?.kind;
+    if (k === "adjustment" || k === "filter" || k === "clone") return true;
+    if (k !== "group" || depth > 64) return false;
+    const inside = layers.filter((l) => l.parent === id);
+    return inside.length > 0 && inside.every((l) => worksOnWhatIsUnder(l.id, depth + 1));
+  };
+
+  /** The frame picked, or the one the picked layer is in, to put things
+   * into; none where it is locked. */
+  const pickedFrame = (): NodeId | null => {
+    let at = layerAt(selected);
+    for (let hops = 0; at && hops < 256; hops++) {
+      if (at.kind === "artboard") return at.locked ? null : (at.id as NodeId);
+      at = layerAt(at.parent as NodeId);
+    }
+    return null;
+  };
+
   /** The layer a paint stroke should land on: the picked one when it is a
    * paint layer, and a fresh one when it is not — so the first stroke of a
    * session makes its own layer and every stroke after it joins that one. */
@@ -12481,6 +12543,15 @@ export function App() {
 
     // Shape tools: commit the dragged bounds as a new object.
     const [x0, y0, w, h] = dragBox(drag);
+    // On whole pixels, by whichever end lies nearer one — the end that
+    // caught a line: place and size rounded apart, a frame begun on half
+    // a pixel at 200% ended one past the guide it was drawn to.
+    const whole = (at: number, len: number): [number, number] => {
+      const n = Math.max(1, Math.round(len));
+      const end = at + len;
+      const far = Math.abs(end - Math.round(end)) < Math.abs(at - Math.round(at)) - 1e-6;
+      return [far ? Math.round(end) - n : Math.round(at), n];
+    };
     // A box needs both its sides; a line only needs its length. A
     // horizontal line's box is a side high, so asking every shape for
     // both sides would throw the line away as it was drawn.
@@ -12515,15 +12586,6 @@ export function App() {
       // and it goes under everything already there so it does not cover
       // loose layers. White ground, which is what a page is.
       bumpCount(frameCount);
-      // On whole pixels, by whichever end lies nearer one — the end that
-      // caught a line: place and size rounded apart, a frame begun on half
-      // a pixel at 200% ended one past the guide it was drawn to.
-      const whole = (at: number, len: number): [number, number] => {
-        const n = Math.max(1, Math.round(len));
-        const end = at + len;
-        const far = Math.abs(end - Math.round(end)) < Math.abs(at - Math.round(at)) - 1e-6;
-        return [far ? Math.round(end) - n : Math.round(at), n];
-      };
       const [left, wide] = whole(x0, w);
       const [top, tall] = whole(y0, h);
       try {
@@ -12550,8 +12612,13 @@ export function App() {
     // coordinates, so it lands under the cursor rather than at the
     // frame's offset. Both corners are carried across, so a frame that
     // has been scaled gets a shape the size it was dragged.
-    const place = placeAt(x0, y0, [drag.startX, drag.startY]);
-    const [lw, lh] = [w, h];
+    // A shape with sides on whole pixels too: a page fitted to the window
+    // lies between them, and every box drawn on it had a grey edge all
+    // round in what was exported. (Not where it is a pixel or two in all.)
+    const sided = drag.tool !== "Line" && Math.min(w, h) >= 1;
+    const [bx, lw] = sided ? whole(x0, w) : [x0, w];
+    const [by, lh] = sided ? whole(y0, h) : [y0, h];
+    const place = placeAt(bx, by, [drag.startX, drag.startY]);
     // A polygon and a star come out as paths rather than as shapes of
     // their own: every anchor is then draggable the moment it is drawn,
     // and every exporter already knows what a path is.
@@ -14920,7 +14987,7 @@ export function App() {
     // is no longer the newest (`pasteClipboard`).
     copiedHere = true;
     try {
-      localStorage.setItem(COPIED_KEY, THIS_TAB);
+      localStorage.setItem(COPIED_KEY, `${THIS_TAB}:${++copies}`);
     } catch {
       /* storage refused: each tab pastes its own copy, as before */
     }
@@ -14965,6 +15032,20 @@ export function App() {
     return true;
   };
 
+  /** The paste as it is now, for one that has waited on another tab. */
+  const pasteNow = useRef<() => void>(() => {});
+  useEffect(() => {
+    return lendLayers(
+      () => liveSession.current,
+      () => {
+        try {
+          return copiedByThisTab(localStorage.getItem(COPIED_KEY));
+        } catch {
+          return false;
+        }
+      },
+    );
+  }, []);
   const pasteClipboard = () => {
     if (!session) return;
     // Copied last in another tab: the layers are that tab's — each page
@@ -14976,12 +15057,26 @@ export function App() {
     } catch {
       copiedIn = null;
     }
-    // A tab that has copied nothing has nothing stale to paste, and
-    // nothing to say: the mark outlives the tab that left it.
-    if (copiedHere && copiedIn !== null && copiedIn !== THIS_TAB) {
-      alert(
-        "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document, open it in this tab and copy them here, then open this one again and paste.",
-      );
+    // So they are asked for (`carry.ts`), and pasted once they are here.
+    if (copiedIn !== null && !copiedByThisTab(copiedIn) && copiedIn !== borrowed) {
+      const from = copiedIn;
+      const slow = window.setTimeout(() => setImporting("Fetching the copied layers…"), 400);
+      borrowLayers(session)
+        .then((came) => {
+          if (liveSession.current !== session) return;
+          if (!came) {
+            alert("Paste: those layers were copied in another tab, which is closed or asleep. Open it, copy them again and paste here.");
+            return;
+          }
+          borrowed = from;
+          copiedOutOf.current = null;
+          pasteNow.current();
+        })
+        .catch((err) => alert(`Paste: ${said(err)}`))
+        .finally(() => {
+          window.clearTimeout(slow);
+          setImporting(null);
+        });
       return;
     }
     let ids: NodeId[];
@@ -14989,9 +15084,15 @@ export function App() {
     // each layer then taken in by itself, an adjustment changed every frame
     // there is, a header as wide as its frame lay on the page over it, and a
     // photograph and its adjustment ended in two frames.
+    // Or into the frame picked since, where it was in its own: a header
+    // copied in one frame and pasted with the next picked went back into
+    // the first, unseen.
     const out = copiedOutOf.current;
-    const home =
+    const own =
       out && out.from === session && layerAt(out.frame)?.kind === "artboard" && !heldByLock(out.frame) ? out : null;
+    const wanted = pickedFrame();
+    const other = own !== null && wanted !== null && wanted !== own.frame && !heldByLock(wanted);
+    const home = own && other ? { ...own, frame: wanted } : own;
     let together = home !== null;
     try {
       // A photograph, or work done over one, goes just above the one
@@ -15008,7 +15109,7 @@ export function App() {
       /** On top of the frame, or for a photograph and what is done over one,
        * just above where it was. */
       const back = (h: NonNullable<typeof home>): [number, number] => {
-        if (!session.clipboard_is_pictorial) return [h.frame, session.child_count(h.frame)];
+        if (other || !session.clipboard_is_pictorial) return [h.frame, session.child_count(h.frame)];
         const kids = layers.filter((l) => l.parent === h.frame).map((l) => l.id as NodeId);
         const below = layerAt(h.under.find((id) => kids.includes(id)) ?? null);
         return [h.frame, below === undefined ? 0 : overClipped(below)];
@@ -15029,20 +15130,31 @@ export function App() {
       return;
     }
     if (ids.length === 0) {
-      // Nothing here to paste, and layers copied in another tab: said,
-      // as it is to a tab whose own copy is older. Without a copy of its
-      // own this tab said nothing at all.
-      if (copiedIn !== null && copiedIn !== THIS_TAB) {
-        alert(
-          "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document, open it in this tab and copy them here, then open this one again and paste.",
-        );
+      // Nothing here to paste, and layers were copied last, in a tab gone
+      // since and the copy with it.
+      try {
+        if (localStorage.getItem(COPIED_WORDS) !== null)
+          alert("Paste: there is nothing to paste. Layers copied in a tab go when it is closed or loaded again: copy them again first.");
+      } catch {
+        /* storage refused: nothing is known of any */
       }
       return;
     }
     // Put down over a frame, into it, as a shape drawn there goes: a piece
     // cut from a picture in a frame and pasted in place covered the page
     // and left the frame's export a hole.
-    if (!together) settleIntoFrames(session, ids);
+    if (!together) {
+      // Copied on the page and pasted with a frame picked, into its middle.
+      const [only] = ids;
+      const f = wanted !== null && ids.length === 1 ? session.shown_bounds_of(wanted) : [];
+      const b = only !== undefined ? session.shown_bounds_of(only) : [];
+      if (f.length >= 4 && b.length >= 4) {
+        const [cx, cy] = [b[0]! + b[2]! / 2, b[1]! + b[3]! / 2];
+        const inside = cx >= f[0]! && cy >= f[1]! && cx <= f[0]! + f[2]! && cy <= f[1]! + f[3]!;
+        if (!inside) bringTo(session, only!, [f[0]! + f[2]! / 2, f[1]! + f[3]! / 2]);
+      }
+      settleIntoFrames(session, ids);
+    }
     // The frame moved since, what was in it goes where it was in it: put
     // where it had been on the page, it was cut away by the frame, unseen.
     if (together && home) {
@@ -15074,6 +15186,8 @@ export function App() {
     setMultiSel(ids.slice(1));
     refresh(session);
   };
+
+  pasteNow.current = pasteClipboard;
 
   /** Paste from a menu row (Edit › Paste, the canvas's menu), as the
    * keystroke pastes: a picture another application put on the system
@@ -17358,8 +17472,8 @@ export function App() {
     const kind = selectedLayer?.kind;
     if (selectionSet.length < 2 || (kind !== "text" && kind !== "vector")) return null;
     if (selectionSet.every((id) => layerAt(id)?.kind === kind))
-      return kind === "text" ? "how the text is set to them all" : "a fill or stroke to those that have one";
-    return kind === "text" ? "how the text is set to the text among them" : "a fill or stroke to the shapes among them that have one";
+      return kind === "text" ? "how the text is set to them all" : "fill and stroke to them all";
+    return kind === "text" ? "how the text is set to the text among them" : "fill and stroke to the shapes among them";
   })();
   /** The palette entry the picked layer's colour stands for, if it stands
    * for one. Shown on the entry itself: a colour reached for by name has
@@ -17415,7 +17529,8 @@ export function App() {
     // another is what "select the same fill" is for. A layer with no
     // fill to take (a picture, an adjustment) is passed over.
     if (!session) return;
-    const ids = [...new Set([...(selected !== null ? [selected] : []), ...multiSel])];
+    // A group's shapes and words, for a group.
+    const ids = [...new Set(leavesOf([...(selected !== null ? [selected] : []), ...multiSel]))];
     const cmds: Command[] = ids.flatMap((id): Command[] => {
       const kind =
         id === selected && selectedKind
@@ -17451,6 +17566,74 @@ export function App() {
     });
     if (cmds.length === 1) run(cmds[0]);
     else if (cmds.length > 1) run({ Batch: cmds });
+  };
+
+  /** Every layer under these, and these where they are not groups. */
+  const leavesOf = (ids: NodeId[]): NodeId[] => {
+    const inside = new Map<NodeId, NodeId[]>();
+    for (const l of layers) {
+      const at = inside.get(l.parent as NodeId);
+      if (at) at.push(l.id as NodeId);
+      else inside.set(l.parent as NodeId, [l.id as NodeId]);
+    }
+    const out: NodeId[] = [];
+    const walk = (id: NodeId, depth: number) => {
+      if (layerAt(id)?.kind !== "group") out.push(id);
+      else if (depth < 256) for (const c of inside.get(id) ?? []) walk(c, depth + 1);
+    };
+    for (const id of ids) walk(id, 0);
+    return out;
+  };
+
+  /** The colours a picked group is drawn in, the most used first, and where
+   * each is: a pasted icon or a word made shapes is a group, and could be
+   * recoloured only a path at a time. */
+  type GroupInk = { hex: string; at: { id: NodeId; part: "fill" | "stroke" | "text" }[] };
+  const groupInks = useMemo((): GroupInk[] => {
+    if (!session || selectedLayer?.kind !== "group") return [];
+    const by = new Map<string, GroupInk>();
+    const add = (c: AuthoredColor, id: NodeId, part: "fill" | "stroke" | "text") => {
+      const hex = colorToHex(c).slice(0, 7).toLowerCase();
+      const ink = by.get(hex) ?? { hex, at: [] };
+      ink.at.push({ id, part });
+      by.set(hex, ink);
+    };
+    for (const id of leavesOf([selectedLayer.id as NodeId]).slice(0, 2000)) {
+      const l = layerAt(id);
+      if (l?.kind !== "vector" && l?.kind !== "text") continue;
+      try {
+        const k = JSON.parse(session.kind_json(id)) as NodeKind;
+        if (typeof k !== "object") continue;
+        if ("Vector" in k) {
+          if (k.Vector.fill && !k.Vector.gradient) add(k.Vector.fill, id, "fill");
+          if (k.Vector.stroke) add(k.Vector.stroke.color, id, "stroke");
+        } else if ("Text" in k) add(k.Text.fill, id, "text");
+      } catch {
+        /* gone since the list was read */
+      }
+    }
+    return [...by.values()].sort((a, b) => b.at.length - a.at.length).slice(0, 12);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, selected, layers, saveTick]);
+  /** One of a group's colours made another, wherever in it that one is. */
+  const recolourGroup = (ink: GroupInk, hex: string) => {
+    if (!session || selectedLocked()) return;
+    const next = inkOf(hex);
+    const each = new Map<NodeId, NodeKind>();
+    for (const { id, part } of ink.at) {
+      const k = each.get(id) ?? (JSON.parse(session.kind_json(id)) as NodeKind);
+      if (typeof k !== "object") continue;
+      if ("Vector" in k) {
+        const v = k.Vector;
+        each.set(id, {
+          Vector:
+            part === "stroke" && v.stroke
+              ? { ...v, stroke: { ...v.stroke, color: withAlphaOf(next, v.stroke.color) } }
+              : { ...v, fill: withAlphaOf(next, v.fill) },
+        });
+      } else if ("Text" in k) each.set(id, { Text: { ...k.Text, fill: withAlphaOf(next, k.Text.fill) } });
+    }
+    preview({ Batch: [...each].map(([id, kind]) => ({ SetKind: { id, kind } })) });
   };
 
   /** Replace the selected layer's effect list. Slider drags preview, so a
@@ -18002,6 +18185,55 @@ export function App() {
     return () => shorter.disconnect();
   }, [hasLayers]);
 
+  /** A block's settings as another picked block takes them: what was changed
+   * from `a` to `b`, a size taking its raised and lowered letters with it. */
+  const textLike = (a: TextSpec, b: TextSpec, theirs: TextSpec, own: ReadonlySet<string>): TextSpec =>
+    changedLike(a, b, a.size !== b.size ? sizeBlock(theirs, b.size) : theirs, own) as TextSpec;
+  /** A shape's paint and line as another picked shape takes them. A fill, a
+   * line or a gradient put on goes on those without one, and taken off
+   * comes off them all, each one's kept for if it is put back. */
+  const paintLike = (id: NodeId, a: VectorSpec, b: VectorSpec, theirs: VectorSpec, own: ReadonlySet<string>): VectorSpec => {
+    const away = putAwayIn(session!);
+    const kept = away.get(id);
+    const painted = (v: VectorSpec) => !!v.fill || !!v.gradient;
+    const kindOf = (g: Gradient | null | undefined) => (g ? Object.keys(g)[0] : null);
+    const skip = new Set(own);
+    if (!a.stroke !== !b.stroke) skip.add("stroke");
+    const next = changedLike(a, b, theirs, skip) as VectorSpec;
+    if (!a.stroke && b.stroke && !theirs.stroke) {
+      const line = kept?.stroke ?? b.stroke;
+      const anchors = "Path" in theirs.shape ? theirs.shape.Path.points.length : 0;
+      next.stroke = (line.widths ?? []).length === anchors ? line : { ...line, widths: [] };
+    } else if (a.stroke && !b.stroke && theirs.stroke) {
+      away.set(id, { ...kept, stroke: theirs.stroke });
+      next.stroke = null;
+    }
+    if (painted(a) && !painted(b)) {
+      if (painted(theirs)) away.set(id, { ...kept, fill: { fill: theirs.fill, gradient: theirs.gradient } });
+      next.fill = null;
+      next.gradient = null;
+    } else if (!painted(a) && painted(b)) {
+      if (!painted(theirs)) {
+        next.fill = (kept?.fill ? kept.fill.fill : b.fill) ?? null;
+        next.gradient = (kept?.fill ? kept.fill.gradient : b.gradient) ?? null;
+      }
+    } else if (kindOf(a.gradient) !== kindOf(b.gradient)) {
+      if (b.gradient && painted(theirs)) {
+        // From its own colour, as the first one's is from its own.
+        const stops = gradientStops(theirs.gradient ?? b.gradient);
+        const from = !theirs.gradient && !a.gradient && theirs.fill ? [{ ...stops[0]!, color: theirs.fill }, ...stops.slice(1)] : stops;
+        const [[kind, body]] = Object.entries(b.gradient) as [string, object][];
+        next.gradient = { [kind!]: { ...body, stops: from } } as unknown as Gradient;
+      } else if (!b.gradient && theirs.gradient) {
+        next.gradient = null;
+        next.fill = theirs.fill ?? gradientStops(theirs.gradient)[0]?.color ?? b.fill;
+      }
+    } else if (a.gradient && b.gradient && kindOf(theirs.gradient) === kindOf(b.gradient)) {
+      next.gradient = changedLike(a.gradient, b.gradient, theirs.gradient) as Gradient;
+    }
+    return next;
+  };
+
   const setKind = (kind: NodeKind, gesture: boolean) => {
     if (!selectedLayer) return;
     let cmd: Command = { SetKind: { id: selectedLayer.id, kind } };
@@ -18102,8 +18334,6 @@ export function App() {
       if (of) {
         const [a, b] = [(was as Record<string, object>)[of]!, (kind as Record<string, object>)[of]!];
         const own = new Set(of === "Text" ? ["text", "runs", "along", "along_offset", "fill"] : ["shape", "fill", "gradient"]);
-        const line = (v: object) => ("stroke" in v ? !!v.stroke : true);
-        if (line(a) !== line(b)) own.add("stroke");
         const corner = (v: object) => {
           const shape = "shape" in v ? (v.shape as VectorShape) : null;
           return shape && typeof shape === "object" && "Rect" in shape ? shape.Rect : null;
@@ -18116,7 +18346,9 @@ export function App() {
             const k = JSON.parse(session.kind_json(id)) as Record<string, object>;
             const theirs = k?.[of];
             if (!theirs) return [];
-            let next = changedLike(a, b, theirs, own) as object;
+            let next = (
+              of === "Text" ? textLike(a as TextSpec, b as TextSpec, theirs as TextSpec, own) : paintLike(id, a as VectorSpec, b as VectorSpec, theirs as VectorSpec, own)
+            ) as object;
             const rect = corner(next);
             if (rounded && rect) next = { ...next, shape: { Rect: { ...rect, radius: rb!.radius } } };
             if (JSON.stringify(next) === JSON.stringify(theirs)) return [];
@@ -18232,7 +18464,9 @@ export function App() {
     }
     if (read.length !== 2) return; // nothing there to balance
     setKind(
-      { Adjustment: { WhiteBalance: { ...adj.WhiteBalance, temperature: read[0], tint: read[1] } } },
+      // (Read for the whole picture, and set so: a layer from before
+      // `whole` was given the numbers and went on working its own way.)
+      { Adjustment: { WhiteBalance: { ...adj.WhiteBalance, temperature: read[0], tint: read[1], whole: true } } },
       false,
     );
   };
@@ -18838,7 +19072,10 @@ export function App() {
     if (!region && !(w > 0 && h > 0)) return;
     // By themselves, as Export writes them, unless it was last told to have
     // what is round them too: a logo copied came with the page behind it.
-    const alone = !region && !prefs.exportAround;
+    // But an adjustment, a filter or a retouch has nothing of its own to
+    // show, and is the layer left picked by the work just done: the page as
+    // it shows there, where the copy came out clear and empty.
+    const alone = !region && !prefs.exportAround && selectionSet.some((id) => !worksOnWhatIsUnder(id));
     try {
       let png: Uint8Array;
       try {
@@ -18853,6 +19090,45 @@ export function App() {
       ]);
     } catch (err) {
       alert(`Copy as image: ${said(err)}`);
+    }
+  };
+
+  /** Another picture in the picked one's place. */
+  const askReplacement = () => {
+    if (!selectedLayer || selectedLayer.kind !== "raster" || lockedAgainst("Replace picture")) return;
+    replacing.current = selectedLayer.id as NodeId;
+    pick(replaceInputRef);
+  };
+  const replacePicture = async (file: File) => {
+    const id = replacing.current;
+    replacing.current = null;
+    if (!session || id === null) return;
+    const name = file.name || "Pasted image";
+    try {
+      const raw = new Uint8Array(await file.arrayBuffer());
+      const kind = importKind(file.name, raw, file.type) ?? "picture";
+      if (kind === "raw") {
+        alert(`Replace picture: ${name} is a camera's raw file. Develop it first (File › Place…), export it as a JPEG, and put that in.`);
+        return;
+      }
+      if (kind !== "picture") {
+        alert(`Replace picture: ${name} is not a photograph or a picture (JPEG, PNG, WebP, TIFF). File › Place… brings it in as a layer.`);
+        return;
+      }
+      if (raw.length > 4e6) {
+        setImporting(`Reading ${name}…`);
+        await nextPaint();
+      }
+      const picture = await enginePicture(raw, file.type);
+      await handsFree(name);
+      // (The document closed, or the layer deleted, while it was read.)
+      if (liveSession.current !== session) return;
+      session.replace_picture(id, picture, name);
+      refresh(session);
+    } catch (err) {
+      alert(`Replace picture: ${said(err)}`);
+    } finally {
+      setImporting(null);
     }
   };
 
@@ -19268,10 +19544,34 @@ export function App() {
     s.apply(commandJson({ SetTransform: { id: id as NodeId, transform } }));
     s.merge_last();
   };
+  /** Where something brought in with no place of its own goes: the middle
+   * of the picked frame, or of what is seen where the page's own middle is
+   * out of sight. Of five frames with the last picked, a picture landed in
+   * the third, and an SVG at the page's corner. */
+  const landing = useRef<(id: NodeId) => [number, number] | undefined>(() => undefined);
+  landing.current = (id) => {
+    if (!session) return undefined;
+    const frame = pickedFrame();
+    if (frame !== null && frame !== id) {
+      const f = session.shown_bounds_of(frame);
+      if (f.length >= 4) return [f[0]! + f[2]! / 2, f[1]! + f[3]! / 2];
+    }
+    const box = session.shown_bounds_of(id);
+    const host = hostRef.current;
+    if (!host || box.length < 4) return undefined;
+    const seen = [-view.x / view.zoom, -view.y / view.zoom, (host.clientWidth - view.x) / view.zoom, (host.clientHeight - view.y) / view.zoom] as const;
+    const inSight = box[0]! < seen[2] && box[1]! < seen[3] && box[0]! + box[2]! > seen[0] && box[1]! + box[3]! > seen[1];
+    if (inSight) return undefined;
+    return [
+      Math.max(0, Math.min(session.width, (seen[0] + seen[2]) / 2)),
+      Math.max(0, Math.min(session.height, (seen[1] + seen[3]) / 2)),
+    ];
+  };
   const placed = useCallback(
     (id: number, was: [number, number], at?: [number, number]) => {
       if (!session) return;
-      if (at && session.width === was[0] && session.height === was[1]) bringTo(session, id, at);
+      const to = at ?? landing.current(id as NodeId);
+      if (to && session.width === was[0] && session.height === was[1]) bringTo(session, id, to);
       // Into the frame it was put down over, as a pasted layer goes: a
       // picture pasted from another program, dropped or placed over a
       // frame stayed on the page above it, and the frame's export left
@@ -21560,9 +21860,10 @@ export function App() {
         // — and still no way to ask for JPEG at 80, or a PNG at half
         // size. That is a dialog's job, and it is one now.
         item("export", "export", "Export…", () => setExportOpen(true), hint("export-window")),
-        // A shoot out in one go: raw files developed with one setting
-        // and written as JPEGs, none of them opened on the page.
-        item("batch-export", "export", "Develop and export raws…", () => pick(batchInputRef)),
+        // A shoot out in one go: raw files developed with one setting,
+        // photographs with this page's adjustments, all written as JPEGs,
+        // none of them opened on the page.
+        item("batch-export", "export", "Export many photographs…", () => pick(batchInputRef)),
         // Kept beside it because it is the one people press without
         // looking: the whole page, as it is, right now.
         // Photoshop's Quick Export as PNG.
@@ -21801,6 +22102,7 @@ export function App() {
           item("trace-picture", "image", "Picture to shapes…", tracePicture),
         ]),
         item("merge-layers", "image", "Merge layers", mergeLayers),
+        ...(selectedLayer?.kind === "raster" ? [item("replace-picture", "image", "Replace picture…", askReplacement)] : []),
         ...(selectedLayer?.developed
           ? [
               SEP,
@@ -22841,24 +23143,24 @@ export function App() {
           ref={batchInputRef}
           type="file"
           multiple
-          accept={RAW_EXTENSIONS.map((e) => `.${e}`).join(",")}
+          accept={PHOTOGRAPHS_ACCEPT}
           onChange={async (e) => {
             const chosen = Array.from(e.target.files ?? []);
             e.target.value = "";
-            const raws = chosen.filter((f) => importKind(f.name) === "raw");
-            // Said: a choice with no raw in it did nothing, and the files
-            // in a mixed one that were not raws went unsaid.
-            const others = chosen.filter((f) => importKind(f.name) !== "raw").map((f) => f.name);
-            if (raws.length === 0) {
+            const photograph = (f: File) => ["raw", "picture"].includes(importKind(f.name, undefined, f.type) ?? "");
+            const taken = chosen.filter(photograph);
+            // Said: a choice with none in it did nothing, and the files
+            // in a mixed one that were not went unsaid.
+            const others = chosen.filter((f) => !photograph(f)).map((f) => f.name);
+            if (taken.length === 0) {
               if (chosen.length > 0)
-                alert(`Develop and export raws: ${others.join(", ")} ${others.length === 1 ? "is not a camera's raw file" : "are not camera raw files"} — this develops raws only.`);
+                alert(`Export many photographs: ${others.join(", ")} ${others.length === 1 ? "is not a photograph" : "are not photographs"}.`);
               return;
             }
-            if (others.length > 0)
-              alert(`Left out, not being camera raw files: ${others.join(", ")}.`);
-            setBatch(raws.map((f) => ({ name: f.name, read: async () => new Uint8Array(await f.arrayBuffer()) })));
+            if (others.length > 0) alert(`Left out, not being photographs: ${others.join(", ")}.`);
+            setBatch(taken.map((f) => ({ name: f.name, read: async () => new Uint8Array(await f.arrayBuffer()) })));
           }}
-          aria-label="Raw files to develop and export"
+          aria-label="Photographs to export"
           hidden
         />
         <input
@@ -22866,6 +23168,18 @@ export function App() {
           type="file"
           accept=".icc,.icm"
           onChange={loadIccProfile}
+          hidden
+        />
+        <input
+          ref={replaceInputRef}
+          type="file"
+          accept=".tif,.tiff,image/*"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void replacePicture(file);
+          }}
+          aria-label="Picture to put in this one's place"
           hidden
         />
         <input
@@ -23280,6 +23594,7 @@ export function App() {
       {batch && (
         <BatchDialog
           files={batch}
+          adjustments={session?.adjustments_told() ?? null}
           presets={prefs.developPresets}
           prefs={prefs}
           setPrefs={setPrefs}
@@ -23331,6 +23646,7 @@ export function App() {
           share={canShareFiles() ? (files) => shareFiles(fileName(), files) : undefined}
           hasRegion={antRings.length > 0}
           pickedIds={() => selectionSet}
+          pickedWorksUnder={() => selectionSet.length > 0 && selectionSet.every((id) => worksOnWhatIsUnder(id))}
           selectionBounds={() => {
             // A region is what leaves when there is one, so the box the
             // engine exports it in is what the window should be sizing
@@ -26883,6 +27199,16 @@ export function App() {
                   )}
                 </>
               )}
+              {selectedLayer.kind === "raster" && (
+                <button
+                  type="button"
+                  className="mask-button replace-picture"
+                  onClick={askReplacement}
+                  title="Put another picture in this one's place: same size, crop, mask and effects"
+                >
+                  Replace picture…
+                </button>
+              )}
               <h3 className="props-head">Appearance</h3>
               <label>
                 <SliderHead
@@ -26984,6 +27310,24 @@ export function App() {
                   )}
                 </select>
               </label>
+              {selectedLayer.kind === "group" && groupInks.length > 0 && (
+                <>
+                  <h3 className="props-head">Colours in it</h3>
+                  <div className="group-inks" role="group" aria-label="Colours in it">
+                    {groupInks.map((ink, i) => (
+                      <input
+                        key={i}
+                        type="color"
+                        value={ink.hex}
+                        title={`${ink.hex}, used ${ink.at.length === 1 ? "once" : `${ink.at.length} times`}: another given here goes everywhere it is`}
+                        aria-label={`Colour ${i + 1} of the group`}
+                        onChange={(e) => recolourGroup(ink, e.target.value)}
+                        onBlur={endGesture}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
               {kindHead(selectedKind) && (
                 <h3 className="props-head">{kindHead(selectedKind)}</h3>
               )}
@@ -27038,6 +27382,7 @@ export function App() {
                   lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
                   onAddFont={askFonts}
                   onFont={(font) => setPrefs({ textFont: font })}
+                  units={units}
                   onAlongAt={(to) => session?.along_start(selectedLayer.id, to)}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
@@ -31611,6 +31956,7 @@ interface KindPropsProps {
   /** Where text along a path starts to stand at its start (0), its middle
    * (0.5) or its end (1). */
   onAlongAt: (to: number) => number | undefined;
+  units: Units;
   /** The letters of a text layer its fonts do not have. */
   lacking?: string;
   onAddFont?: () => void;
@@ -31674,6 +32020,7 @@ function KindProps({
   shapes,
   onAlong,
   onAlongAt,
+  units,
   lacking,
   onAddFont,
   onFont,
@@ -31742,12 +32089,15 @@ function KindProps({
     // other program says it: shown "0.3" and typed as thirty, the picture
     // went white at the far end of the slider.
     whole = step === 0.01 && max >= 0.6 && max <= 2 ? 100 : 1,
+    // Or in a unit of its own, so many to one of the slider's.
+    as?: { unit: string; per: number },
   ) => (
     <label key={label}>
       <SliderHead
         label={label}
-        value={whole === 1 ? value : Math.round(value * whole * (whole === 100 ? 10 : 1)) / (whole === 100 ? 10 : 1)}
-        at={whole === 1 ? undefined : (said) => said / whole}
+        value={as ? value * as.per : whole === 1 ? value : Math.round(value * whole * (whole === 100 ? 10 : 1)) / (whole === 100 ? 10 : 1)}
+        unit={as?.unit}
+        at={as ? (said) => said / as.per : whole === 1 ? undefined : (said) => said / whole}
       />
       <StretchRange
         min={min}
@@ -32622,11 +32972,17 @@ function KindProps({
           // The block's size takes its superscripts and subscripts with
           // it: kept at their old size, a superscript at 96 was a third of
           // the text, and turned off it came back at the old 48.
-          return slider("Size", shown, 8, 1000, 1, (v) =>
+          const sized = slider("Size", shown, 8, 1000, 1, (v) =>
             selection()
               ? styled({ size: v })
               : { Text: sizeBlock(t, v) },
+            undefined,
+            1,
+            // On a page measured in millimetres or inches, in points, as
+            // type for paper is.
+            units === "px" ? undefined : { unit: " pt", per: 72 / typedAt },
           );
+          return sized;
         })()}
         <div className="align-bar" role="group" aria-label="Text alignment">
           {(

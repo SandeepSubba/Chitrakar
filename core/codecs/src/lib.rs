@@ -627,6 +627,28 @@ pub(crate) fn upright(img: SourceImage, orientation: image::metadata::Orientatio
     }
 }
 
+/// Whether a layer's name is a picture's file's.
+pub fn is_picture_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return name == "Pasted image";
+    };
+    !stem.is_empty()
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "jpg"
+                | "jpeg"
+                | "jfif"
+                | "png"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "avif"
+        )
+}
+
 /// Decode a picture whose file name is known. A camera's raw file is told
 /// by its name — many are TIFFs inside, and read as one they give the
 /// small preview at their front — and anything else by its bytes; a TIFF

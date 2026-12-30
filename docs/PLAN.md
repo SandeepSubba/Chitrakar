@@ -858,6 +858,10 @@ without reading anything else.*
      The hundred-and-seventieth, a first week's jobs: a change in the panel
      reaching every layer picked, adjustments with a blend, a PDF of photographs
      a sixth the size, Print, and an outline that fades with its layer.
+     The hundred-and-seventy-first, with a designer's week: layers pasted from
+     one tab into another, a picture replaced in place, photographs of any kind
+     exported many at once with the page's adjustments, a group recoloured, and
+     pasting that goes into the frame picked.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13787,6 +13791,30 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-first audit (December 2026).** The round before checked,
+  a working designer's week done on the page, and the gaps the last list named.
+  *New*: layers copied in one tab paste in another (`app/src/carry.ts`,
+  `core/engine/src/carry.rs`: the tab they were copied in is asked for them when
+  they are pasted, a picture at a time, so a copy costs what it did); Replace
+  picture… puts another where one is, its size, crop, mask and effects kept
+  (`Session::replace_picture`); File › Export many photographs… takes JPEGs and
+  other pictures as well as raws, and lays the page's adjustments on each
+  (`adjustments_told`, `lay_adjustments`; one masked by hand is of its own
+  photograph and is left out, and said); type is sized in points on a page measured
+  in millimetres or inches, and a length can be typed with its unit; fonts added can
+  be taken off (Preferences › General); and a group shows the colours in it, each to
+  be made another everywhere it is (`recolourGroup`), a palette colour going to all
+  of it.
+  *Put right*: with a frame picked, what is pasted or placed goes into it, and else
+  where it can be seen; boxes are drawn on whole pixels, where every edge was grey on
+  a page fitted to the window; a stroke, a fill or a gradient put on or taken off goes
+  to every picked shape (`paintLike`); after Enter in a number box the next letter is
+  a tool's key. Of the round before: Copy as image with an adjustment, a filter or a
+  retouch picked was clear and empty; and Pick a grey on a white balance layer from an
+  older document left a cast.
+  Left for the rounds after: a shape of more than one outline loses its curves; the
+  Node tool holds one anchor; Size is not the em; a list is the whole block's; SVG and
+  PDF are of the whole page.
   **A hundred-and-seventieth audit (December 2026).** The two rounds before were
   checked again, and a first week's jobs were done on the page: a flyer, a logo, a
   poster of eight photographs, a retouch, a file from Photoshop and back.
@@ -13816,10 +13844,8 @@ without reading anything else.*
   effects are of a size with the page, text along a path can be centred on it, a
   soft selection grown stays soft, and the font window keeps the keyboard.
   Left, and known: twenty 24-megapixel photographs saved in one document reopen
-  with one not shown (the engine's memory ends at 4 GB); a photograph cannot be
-  replaced in its frame, JPEGs have no batch, and there is no red-eye tool; a
-  variable font has its default weight only; kept fonts cannot be taken off the
-  list; layers do not paste across tabs; Contract pulls a selection in from the
+  with one not shown (the engine's memory ends at 4 GB); there is no red-eye tool; a
+  variable font has its default weight only; Contract pulls a selection in from the
   page's edge too; a clone from outside a grounded frame is missing in a PSD; a
   clipped adjustment on a faded base differs from Photoshop's; there is no Hard
   mix. And half-clear layers mix in light, paler than Photoshop's and a browser's:

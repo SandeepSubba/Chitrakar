@@ -129,6 +129,23 @@ export async function keptFaces(): Promise<Kept[]> {
   });
 }
 
+/** The names of those kept, without reading the faces themselves. */
+export async function keptNames(): Promise<string[]> {
+  const db = await open();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    const req = db.transaction(STORE).objectStore(STORE).getAllKeys();
+    req.onsuccess = () => {
+      db.close();
+      resolve((req.result as unknown[]).filter((n): n is string => typeof n === "string").sort((a, b) => a.localeCompare(b)));
+    };
+    req.onerror = () => {
+      db.close();
+      resolve([]);
+    };
+  });
+}
+
 /** Keep these for the next visit, making room for them. */
 export async function keepFaces(faces: { name: string; bytes: Uint8Array }[]): Promise<void> {
   const had = await keptFaces();

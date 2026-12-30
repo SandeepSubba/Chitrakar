@@ -5210,6 +5210,17 @@ button.fold:hover {
   align-self: flex-start;
 }
 
+/* The colours a group is drawn in, a well each. */
+.group-inks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.group-inks input {
+  width: 32px;
+  height: 24px;
+}
+
 /* Preferences › Camera raw: the lens profile files, a row each. */
 .lens-files {
   list-style: none;

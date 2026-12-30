@@ -1566,7 +1566,7 @@ assert(px[0] === 255 && px[2] < 60, "fill recolored to red via properties");
 // 8k. Enable a stroke; the border band paints dark.
 await page.check('input[aria-label="Stroke enabled"]');
 await page.waitForTimeout(200);
-px = await canvasPixel(302, 400); // 2px inside the rect's left edge
+px = await canvasPixel(300, 400); // just inside the rect's left edge
 assert(px[3] === 255 && px[0] < 80, `stroke band painted (got ${px})`);
 
 // 8k0. And it can lie on either side of the edge, which is the
@@ -1583,7 +1583,7 @@ assert(px[3] === 255 && px[0] < 80, `stroke band painted (got ${px})`);
     const px = await canvasPixel(x, 400);
     return px[3] > 200 && px[0] < 150;
   };
-  const across = async () => [await band(296), await band(298), await band(302)];
+  const across = async () => [await band(296), await band(297), await band(301)];
   const side = async (which) => {
     if (which) {
       await page.selectOption('select[aria-label="Border side"]', which);
@@ -17681,7 +17681,7 @@ assert(
   // A shoot out in one go: two raw files developed with one setting and
   // written as JPEGs at a long edge, neither opened on the page.
   const layersBefore = (await layerNames()).length;
-  await page.setInputFiles('input[aria-label="Raw files to develop and export"]', [
+  await page.setInputFiles('input[aria-label="Photographs to export"]', [
     { name: "card-1.dng", mimeType: "image/x-adobe-dng", buffer: card },
     { name: "card-2.dng", mimeType: "image/x-adobe-dng", buffer: card },
   ]);
@@ -25483,14 +25483,18 @@ assert(
   assert(early === "", `a paste with nothing copied here says nothing (${early})`);
   c.removeAllListeners("dialog");
   c.on("dialog", (d) => d.accept());
-  // A paste where another tab copied since says so, rather than pasting
-  // this tab's old copy.
+  // A paste where another tab copied since is of that tab's layers, and
+  // not of this tab's old copy.
   await drawRect(c, 100, 100, 160, 160);
   await c.click(".panel ul li .layer-name >> nth=0");
   await c.waitForTimeout(300);
   await c.keyboard.press("Control+c");
   await c.waitForTimeout(300);
   await b.bringToFront();
+  await b.locator(".panel ul li .layer-name >> nth=0").dblclick();
+  await b.keyboard.press("Control+a");
+  await b.keyboard.type("From the other tab");
+  await b.keyboard.press("Enter");
   await b.click(".panel ul li .layer-name >> nth=0");
   await b.waitForTimeout(300);
   await b.keyboard.press("Control+c");
@@ -25505,9 +25509,12 @@ assert(
     d.accept();
   });
   await c.keyboard.press("Control+v");
-  await c.waitForTimeout(400);
-  const after = (await names(c)).length;
-  assert(after === before && /another tab/.test(said), `a stale copy is not pasted (${said}; ${before} → ${after} layers; copied in ${copiedIn})`);
+  await c.waitForTimeout(800);
+  const after = await names(c);
+  assert(
+    said === "" && after.length === before + 1 && after.includes("From the other tab"),
+    `the other tab's layer is pasted (${said}; ${before} → ${after.join()}; copied in ${copiedIn})`,
+  );
   c.removeAllListeners("dialog");
   c.on("dialog", (d) => d.accept());
   // Enter in Find and replace replaces, and presses nothing else.
@@ -29991,7 +29998,7 @@ assert(
   await page.locator(".layer-list li", { hasText: "Text 2" }).locator(".layer-name").click({ modifiers: [MOD] });
   await page.waitForTimeout(200);
   const note = await page.locator(".props-note").first().innerText();
-  assert(/a fill or stroke to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
+  assert(/fill and stroke to the shapes among them/.test(note), `the note says whom a colour reaches (${note})`);
 }
 
 // 9fo. The same audit's files pass. A document that finishes being read in
@@ -32043,7 +32050,7 @@ assert(
   for (const x of [20, 220, 420]) corners.push((await canvasPixel(x + 4, 104))[3]);
   assert(corners.every((a) => a === 0), `a corner radius goes to every picked rectangle (${corners})`);
   const note = (await page.locator(".props-note").first().textContent()) ?? "";
-  assert(/effects go to all 3 picked/.test(note) && /a fill or stroke to those that have one/.test(note), `and the panel says so (${note})`);
+  assert(/effects go to all 3 picked/.test(note) && /fill and stroke to them all/.test(note), `and the panel says so (${note})`);
   await page.selectOption('select[aria-label="Add effect"]', "Outline").catch(() => {});
   await page.waitForTimeout(300);
   if ((await page.locator('input[aria-label="Outline width"]').count()) > 0) {
@@ -32142,6 +32149,228 @@ assert(
   await said.waitFor({ timeout: 10000 });
   const words = (await said.textContent()) ?? "";
   assert(/letters no font here has \(\u8336\)/.test(words), `an SVG's letters no font has are said (${words.slice(0, 200)})`);
+}
+
+// 9gi. The hundred-and-seventy-first audit. A picture is put in another's
+// place, its size and crop kept; type is sized in points on a page measured
+// in millimetres, or typed with a unit; and a font added can be taken off.
+{
+  const png = (r, g, b, w, h) =>
+    page.evaluate(
+      async ([r, g, b, w, h]) => {
+        const c = new OffscreenCanvas(w, h);
+        const x = c.getContext("2d");
+        x.fillStyle = `rgb(${r},${g},${b})`;
+        x.fillRect(0, 0, w, h);
+        return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+      },
+      [r, g, b, w, h],
+    );
+  await newDocument(600, 400, "rgb");
+  await setColor("Fill colour", "#ffffff");
+  await pickTool("Rect");
+  const b = await page.locator("#engine-page").boundingBox();
+  await page.mouse.move(b.x + 1, b.y + 1);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.width - 1, b.y + b.height - 1, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await page.setInputFiles('input[accept^="image/*,"]', {
+    name: "wide.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(await png(220, 30, 30, 200, 100)),
+  });
+  await page.waitForTimeout(500);
+  await page.locator(".layer-list .layer-name", { hasText: "wide.png" }).click();
+  await page.waitForTimeout(300);
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.click("button.replace-picture")]);
+  await chooser.setFiles({ name: "tall.png", mimeType: "image/png", buffer: Buffer.from(await png(20, 160, 60, 100, 300)) });
+  await page.waitForTimeout(500);
+  const names = await page.locator(".layer-list .layer-name").allTextContents();
+  assert(names[0] === "tall.png" && names.length === 2, `another picture takes its place (${names})`);
+  const inside = [await canvasPixel(203, 153), await canvasPixel(396, 246), await canvasPixel(300, 200)];
+  const outside = [await canvasPixel(300, 146), await canvasPixel(300, 254), await canvasPixel(196, 200)];
+  assert(
+    inside.every((p) => p[1] === 160) && outside.every((p) => p[0] === 255),
+    `filling the old one's box and no more (${inside.join(" ")}; ${outside.join(" ")})`,
+  );
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert((await canvasPixel(300, 200))[0] === 220, "and one undo puts the old one back");
+
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("Control+,");
+  await page.waitForTimeout(300);
+  await page.selectOption('[role="dialog"] select[aria-label="Units"]', "mm");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  await pickTool("Text");
+  await page.mouse.click(b.x + 40, b.y + 40);
+  await page.waitForTimeout(200);
+  await page.keyboard.type("Points");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(300);
+  const size = page.locator('label:has(input[aria-label="Size"]) .slider-value').first();
+  assert(/ pt$/.test((await size.textContent()) ?? ""), `type is in points on such a page (${await size.textContent()})`);
+  await size.click();
+  await page.keyboard.type("10mm");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  assert((await size.textContent()) === "28.35 pt", `and a size can be typed in another unit (${await size.textContent()})`);
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press("Control+,");
+  await page.waitForTimeout(300);
+  await page.selectOption('[role="dialog"] select[aria-label="Units"]', "px");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  // Boxes drawn on a page fitted to the window have sharp edges; and a
+  // stroke, a gradient or no fill given to several picked goes to them all.
+  await newDocument(600, 400, "rgb");
+  const c = await page.locator("#engine-page").boundingBox();
+  const drawAt = async (x0, y0, x1, y1) => {
+    await pickTool("Rect");
+    await page.mouse.move(Math.round(c.x + x0) + 0.4, Math.round(c.y + y0) + 0.3);
+    await page.mouse.down();
+    await page.mouse.move(Math.round(c.x + x1) + 0.7, Math.round(c.y + y1) + 0.2, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    await page.keyboard.press("Escape");
+  };
+  await drawAt(31, 43, 137, 151);
+  const box = [];
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(200);
+  for (const f of ["X position", "Y position", "W size", "H size"]) box.push(await page.locator(`input[aria-label="${f}"]`).inputValue());
+  assert(box.every((v) => /^-?\d+$/.test(v)), `a box is drawn on whole pixels (${box})`);
+  await drawAt(201, 43, 307, 151);
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(200);
+  await page.locator('input[aria-label="Stroke enabled"]').check();
+  await page.waitForTimeout(250);
+  const layersOf = () =>
+    page.evaluate(() => [...document.querySelectorAll(".layer-list li[data-id]")].map((l) => l.getAttribute("data-id")));
+  const stroked = [];
+  for (const id of await layersOf()) {
+    await page.locator(`.layer-list li[data-id="${id}"] .layer-name`).click();
+    await page.waitForTimeout(150);
+    stroked.push(await page.locator('input[aria-label="Stroke enabled"]').isChecked());
+  }
+  assert(stroked.length === 2 && stroked.every(Boolean), `a stroke ticked goes on every picked shape (${stroked})`);
+
+  // A group recoloured, by what is in it.
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Control+g");
+  await page.waitForTimeout(300);
+  const inks = page.locator('[aria-label="Colours in it"] input');
+  const wells = await inks.count();
+  await inks.first().evaluate((el) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, "#00aa33");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForTimeout(300);
+  const colours = await inks.evaluateAll((all) => all.map((i) => i.value));
+  assert(wells === 2 && colours.includes("#00aa33"), `a group's colours are there to be changed (${wells}; ${colours})`);
+
+  // A number entered, the next letter is a tool's key.
+  const x = page.locator('input[aria-label="X position"]');
+  await x.fill("50");
+  await x.press("Enter");
+  await page.waitForTimeout(200);
+  await page.keyboard.press("r");
+  await page.waitForTimeout(200);
+  assert(
+    (await x.inputValue()) === "50" && (await page.locator('.tool-group > button[aria-label="Rect"][aria-pressed="true"]').count()) === 1,
+    `after Enter in X, R is the rectangle (${await x.inputValue()})`,
+  );
+  await pickTool("Move");
+
+  // Pasted with another frame picked, into that frame.
+  await newDocument(600, 400, "rgb");
+  const d = await page.locator("#engine-page").boundingBox();
+  const s = d.width / 600;
+  for (const left of [20, 320]) {
+    await pickTool("Frame");
+    await page.mouse.move(d.x + left * s, d.y + 50 * s);
+    await page.mouse.down();
+    await page.mouse.move(d.x + (left + 240) * s, d.y + 350 * s, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  }
+  await setColor("Fill colour", "#c02020");
+  await pickTool("Rect");
+  await page.mouse.move(d.x + 40 * s, d.y + 70 * s);
+  await page.mouse.down();
+  await page.mouse.move(d.x + 100 * s, d.y + 130 * s, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  await page.keyboard.press("Control+c");
+  await page.waitForTimeout(200);
+  await page.locator(".layer-list .layer-name", { hasText: "Frame 2" }).click();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+v");
+  await page.waitForTimeout(500);
+  const there = await canvasPixel(370, 100);
+  assert(there[0] === 192 && there[1] === 32, `a layer copied in one frame goes where it was in the frame picked (${there})`);
+
+  // Many photographs at once, with the page's adjustments laid on each.
+  await newDocument(600, 400, "rgb");
+  await menuClick("Adjust", "Invert");
+  await page.waitForTimeout(300);
+  await page.setInputFiles('input[aria-label="Photographs to export"]', [
+    { name: "a.png", mimeType: "image/png", buffer: Buffer.from(await png(255, 255, 255, 80, 60)) },
+    { name: "b.png", mimeType: "image/png", buffer: Buffer.from(await png(0, 0, 0, 60, 80)) },
+  ]);
+  const batch = page.locator('[role="dialog"][aria-label="Batch export"]');
+  await batch.waitFor();
+  assert(
+    /Export 2 photographs/.test((await batch.textContent()) ?? "") && (await batch.locator('select[aria-label="Develop with"]').count()) === 0,
+    "photographs that are not raw go through the batch as well",
+  );
+  await batch.locator('input[aria-label="Batch long edge"]').fill("");
+  await batch.locator('input[aria-label="With this page\'s adjustments"]').check();
+  const written = [];
+  const onDownload = (d) => written.push(d);
+  page.on("download", onDownload);
+  await batch.locator('button:text-is("Export 2")').click();
+  await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="Batch export"]'), null, { timeout: 30000 });
+  await page.waitForTimeout(500);
+  page.off("download", onDownload);
+  const { readFile } = await import("node:fs/promises");
+  const tones = [];
+  for (const d of written.sort((a, b) => a.suggestedFilename().localeCompare(b.suggestedFilename()))) {
+    const bytes = [...(await readFile(await d.path()))];
+    tones.push(
+      await page.evaluate(async (bytes) => {
+        const bm = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }));
+        const x = new OffscreenCanvas(bm.width, bm.height).getContext("2d");
+        x.drawImage(bm, 0, 0);
+        return [bm.width, bm.height, x.getImageData(bm.width >> 1, bm.height >> 1, 1, 1).data[0]];
+      }, bytes),
+    );
+  }
+  assert(
+    tones.length === 2 && tones[0][2] < 5 && tones[1][2] > 250 && tones[0][0] === 80 && tones[1][1] === 80,
+    `each inverted as the page is, at its own size (${JSON.stringify(tones)})`,
+  );
+
+  await page.locator('input[accept=".ttf,.otf"]').setInputFiles("public/fonts/DejaVuSerif.ttf");
+  await page.waitForTimeout(600);
+  await page.keyboard.press("Control+,");
+  await page.waitForTimeout(400);
+  const kept = page.locator('[aria-label="Fonts added here"] li');
+  const had = await kept.allTextContents();
+  assert(had.some((t) => /Serif/.test(t)), `a font added is listed in Preferences (${had})`);
+  for (let n = await kept.count(); n > 0; n--) await kept.first().locator("button").click();
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+,");
+  await page.waitForTimeout(400);
+  assert((await kept.count()) === 0, "and can be taken off it");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

@@ -170,6 +170,7 @@ export function ExportDialog({
   hasRegion,
   selectionBounds,
   pickedIds,
+  pickedWorksUnder,
   hasIcc,
   keptRegions,
   keptComps,
@@ -191,6 +192,8 @@ export function ExportDialog({
   /** The picked layers, whose photograph's camera an export of what is
    * picked carries (not the bottom photograph on the page). */
   pickedIds: () => number[];
+  /** Whether all that is picked only changes what is under it. */
+  pickedWorksUnder: () => boolean;
   /** Whether a press profile is loaded — the only way a TIFF can go. */
   hasIcc: boolean;
   /** The regions kept by name, in the order the engine holds them: a
@@ -227,7 +230,8 @@ export function ExportDialog({
   /** The layers by themselves, on nothing: with what lay over and under them
    * in the box, a logo went out with a piece of the poster behind it, and of
    * six photographs in a pile each was the top one's picture. */
-  const alone = pickedOnly && !prefs.exportAround;
+  // (Nor what only changes what is under it, which by itself is nothing.)
+  const alone = pickedOnly && !prefs.exportAround && !pickedWorksUnder();
   const canBeClear = format === "png" || format === "webp";
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const halfClear = useMemo(() => JSON.parse(session.half_clear()) as string[], [session]);

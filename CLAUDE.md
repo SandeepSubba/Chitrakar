@@ -354,8 +354,9 @@ browser's decoder (`app/src/picture.ts`); `Set` writes @1x, @2x and
 @3x in one press, and a Long edge in pixels (`prefs.exportLongEdge`)
 sizes a photograph for elsewhere; a JPEG carries the photograph's
 camera data as EXIF (`Resource::capture`, read from a camera's JPEG
-or a raw file, `core/codecs/src/exif.rs`; never GPS); File › Develop and export raws… (`BatchDialog.tsx`) does a
-shoot at a time, each raw on an engine of its own; both lay on a
+or a raw file, `core/codecs/src/exif.rs`; never GPS); File › Export many photographs… (`BatchDialog.tsx`) does a
+shoot at a time, raws and pictures, each on an engine of its own, with the
+page's adjustments where asked (`Session::lay_adjustments`); both lay on a
 watermark when asked (`prefs.exportWatermark`, `WatermarkRow.tsx`,
 `Session::set_output_watermark`, laid on in `render_scaled` and never
 put in the document);

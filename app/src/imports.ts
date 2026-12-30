@@ -36,6 +36,8 @@ const PICTURE_EXTENSIONS = [
 ];
 
 /** Every extension the editor can bring in as layers. */
+/** Photographs, a camera's raw files among them. */
+export const PHOTOGRAPHS_ACCEPT = [...PICTURE_EXTENSIONS, ...RAW_EXTENSIONS].map((e) => `.${e}`).join(",");
 export const PLACE_EXTENSIONS = ["svg", "svgz", "psd", "psb", "pdf", "ai", ...PICTURE_EXTENSIONS, ...RAW_EXTENSIONS];
 
 /** What a browser's file dialog offers for Place. */

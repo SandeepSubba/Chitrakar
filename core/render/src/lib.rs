@@ -475,7 +475,7 @@ pub fn gradient_box(shape: &VectorShape) -> (f32, f32, f32, f32) {
     local_bounds(flatten_shape(shape).as_ref())
 }
 
-fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
+pub fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
     match shape {
         VectorShape::Path {
             points, subpaths, ..

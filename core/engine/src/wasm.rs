@@ -1543,6 +1543,54 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// What is on this page's clipboard, as text for another tab's to take
+    /// (`carry`), and how many parts go with it.
+    pub fn clipboard_told(&self) -> Option<String> {
+        crate::carry::told()
+    }
+
+    pub fn clipboard_parts(&self) -> usize {
+        crate::carry::parts()
+    }
+
+    pub fn clipboard_part(&self, at: usize) -> Option<Vec<u8>> {
+        crate::carry::part(at)
+    }
+
+    /// And the same taken in: what it is, each part, and then all of it.
+    pub fn clipboard_hear(&self, json: &str) -> Result<(), JsError> {
+        crate::carry::hear_of(json).map_err(to_js)
+    }
+
+    pub fn clipboard_take(&self, bytes: Vec<u8>) -> Result<(), JsError> {
+        crate::carry::take_part(bytes).map_err(to_js)
+    }
+
+    pub fn clipboard_all_here(&self) -> Result<(), JsError> {
+        crate::carry::all_here().map_err(to_js)
+    }
+
+    pub fn clipboard_stop(&self) {
+        crate::carry::stop()
+    }
+
+    /// The page's adjustments, to be laid on other photographs
+    /// (`Session::adjustments_told`), and one page's laid on this.
+    pub fn adjustments_told(&self) -> Option<String> {
+        self.inner.adjustments_told()
+    }
+
+    pub fn lay_adjustments(&mut self, told: &str) -> Result<(), JsError> {
+        self.inner.lay_adjustments(told).map_err(to_js)
+    }
+
+    /// Another picture put where layer `id`'s is (`Session::replace_picture`).
+    pub fn replace_picture(&mut self, id: f64, bytes: &[u8], name: &str) -> Result<(), JsError> {
+        self.inner
+            .replace_picture(NodeId(id as u64), bytes, name)
+            .map_err(to_js)
+    }
+
     /// Whether the clipboard holds only photographs and work done over them.
     #[wasm_bindgen(getter)]
     pub fn clipboard_is_pictorial(&self) -> bool {
