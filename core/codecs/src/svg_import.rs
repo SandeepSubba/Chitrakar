@@ -398,6 +398,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    let uncircled;
+    let data = match circles_cut(data)? {
+        Some(q) => {
+            uncircled = q;
+            &uncircled[..]
+        }
+        None => data,
+    };
     let handed;
     let data = match handed_down(data) {
         Some(q) => {
@@ -958,7 +966,11 @@ fn nested_svg_trouble(data: &[u8]) -> Option<String> {
             "it nests its elements more than {MAX_NESTING} deep, more than the editor reads"
         ));
     }
-    past_reason(data)
+    // (Handed to the reader as it is, with nothing cut out of it.)
+    match circles_cut(data) {
+        Ok(None) => past_reason(data),
+        _ => Some("something in it is drawn with itself, round in a circle".into()),
+    }
 }
 
 /// Whether the root element's width or height is a length of the
@@ -2083,20 +2095,25 @@ impl<'a, 'i> Letters<'a, 'i> {
 fn references_in(text: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(at) = text[from..].find("url(#") {
+    while let Some(at) = text[from..].find("url(") {
         let start = from + at;
-        let id = text[start + 5..]
+        from = start + 4;
+        // (In quotes or out of them, and with room round it.)
+        let Some(id) = text[from..]
             .split(')')
             .next()
             .unwrap_or("")
-            .trim_matches(['\'', '"', ' ']);
+            .trim_matches(|c: char| matches!(c, '\'' | '"') || c.is_whitespace())
+            .strip_prefix('#')
+        else {
+            continue;
+        };
         // The property is the name before the nearest colon behind it,
         // within its own declaration.
         let before = &text[..start];
         let decl = before.rsplit([';', '{']).next().unwrap_or("");
         let property = decl.split(':').next().unwrap_or("").trim();
         out.push((property, id));
-        from = start + 5;
     }
     out
 }
@@ -2180,6 +2197,334 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
     }
     out.push_str(&text[kept..]);
     Some(out.into_bytes())
+}
+
+/// One thing leading to another as it is drawn (`circles_cut`).
+#[derive(Clone, Copy, PartialEq)]
+enum Leads<'a> {
+    /// Holds it.
+    Child,
+    /// Names it, in an attribute of this name.
+    Names(&'a str),
+    /// Is painted with it by something round it (`fill`, `stroke`, a marker).
+    Handed(&'a str),
+    /// Is given it by a style sheet.
+    Sheet,
+}
+
+/// The file with whatever is drawn with itself cut loose: a clip path that
+/// names a second that names the first, a pattern filled by what it lies in,
+/// a gradient taking after one that takes after it. The reader looks for the
+/// short circles and follows the long ones round until its stack is out,
+/// which stops the engine for good and the page with it. `Ok(None)` where
+/// there is no circle, and an error where one is made by a style sheet.
+fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Ok(None);
+    };
+    if !text.contains("url(") && !text.contains("href") {
+        return Ok(None);
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(doc) = usvg::roxmltree::Document::parse_with_options(text, options) else {
+        return Ok(None);
+    };
+    const HANDED: [&str; 6] = [
+        "fill",
+        "stroke",
+        "marker",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+    ];
+    // Drawn only where something names it.
+    let kept = |n: &usvg::roxmltree::Node| {
+        matches!(
+            n.tag_name().name(),
+            "clipPath"
+                | "mask"
+                | "pattern"
+                | "marker"
+                | "filter"
+                | "symbol"
+                | "linearGradient"
+                | "radialGradient"
+                | "defs"
+        )
+    };
+    let nodes: Vec<_> = doc.descendants().filter(|n| n.is_element()).collect();
+    let place: std::collections::HashMap<_, usize> =
+        nodes.iter().enumerate().map(|(k, n)| (n.id(), k)).collect();
+    let mut ids: std::collections::HashMap<&str, usize> = Default::default();
+    for (k, n) in nodes.iter().enumerate() {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(k);
+        }
+    }
+    // What each names, as (property, its attribute, the id's element).
+    let said = |n: &usvg::roxmltree::Node<'_, '_>| -> Vec<(String, String, usize)> {
+        let mut out = Vec::new();
+        for a in n.attributes() {
+            if a.name() == "href" {
+                let follows = kept(n)
+                    || matches!(
+                        n.tag_name().name(),
+                        "use" | "feImage" | "tref" | "textPath" | "image"
+                    );
+                let to = a.value().trim().strip_prefix('#');
+                if let Some(&to) = to.filter(|_| follows).and_then(|id| ids.get(id)) {
+                    out.push(("href".into(), "href".into(), to));
+                }
+                continue;
+            }
+            if !a.value().contains("url(") {
+                continue;
+            }
+            let css = without_comments(a.value());
+            for (property, id) in references_in(&css) {
+                if let Some(&to) = ids.get(id) {
+                    let property = if a.name() == "style" {
+                        property
+                    } else {
+                        a.name()
+                    };
+                    out.push((property.to_string(), a.name().to_string(), to));
+                }
+            }
+        }
+        out
+    };
+    let mut leads: Vec<Vec<(usize, Leads)>> = vec![Vec::new(); nodes.len()];
+    // What a sheet gives, to what is in something named and to what holds
+    // such a thing: no circle goes through anything else.
+    let mut given: std::collections::HashMap<usize, Vec<(String, usize)>> = Default::default();
+    let sheets: Vec<String> = nodes
+        .iter()
+        .filter(|n| n.tag_name().name() == "style")
+        .map(|n| without_comments(&n.children().filter_map(|c| c.text()).collect::<String>()))
+        .filter(|sheet| sheet.contains("url("))
+        .collect();
+    if !sheets.is_empty() {
+        let mut near: std::collections::BTreeSet<usize> = Default::default();
+        for n in nodes.iter().filter(|n| kept(n) && !n.has_tag_name("defs")) {
+            near.extend(
+                n.descendants()
+                    .chain(n.ancestors())
+                    .filter_map(|d| place.get(&d.id())),
+            );
+        }
+        // Filed by what a selector's last part names, as `Letters::sheets`
+        // files them and for its reason.
+        let mut filed: std::collections::HashMap<(char, &str), Vec<usize>> = Default::default();
+        for &k in &near {
+            filed.entry((' ', "")).or_default().push(k);
+            filed
+                .entry((' ', nodes[k].tag_name().name()))
+                .or_default()
+                .push(k);
+            for c in nodes[k].attribute("class").unwrap_or("").split_whitespace() {
+                filed.entry(('.', c)).or_default().push(k);
+            }
+            if let Some(id) = nodes[k].attribute("id") {
+                filed.entry(('#', id)).or_default().push(k);
+            }
+        }
+        for rule in sheets.iter().flat_map(|s| s.split('}')) {
+            let mut halves = rule.rsplitn(2, '{');
+            let (Some(declarations), Some(before)) = (halves.next(), halves.next()) else {
+                continue;
+            };
+            let found = references_in(declarations);
+            if found.is_empty() {
+                continue;
+            }
+            for selector in before.rsplit('{').next().unwrap_or("").split(',') {
+                let (name, wanted) = last_part(selector);
+                let by = match wanted.iter().max_by_key(|(kind, _)| *kind == '#') {
+                    Some((kind, word)) => (*kind, word.as_str()),
+                    None if name == "*" => (' ', ""),
+                    None => (' ', name.as_str()),
+                };
+                for &k in filed
+                    .get(&by)
+                    .into_iter()
+                    .flatten()
+                    .filter(|k| may_match(selector, nodes[**k]))
+                {
+                    for (property, id) in &found {
+                        if let Some(&to) = ids.get(id) {
+                            given.entry(k).or_default().push((property.to_string(), to));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // What each is painted with by what is round it, handed down the file.
+    let mut handed: Vec<[Option<usize>; 6]> = vec![[None; 6]; nodes.len()];
+    let names: Vec<Vec<(String, String, usize)>> = nodes.iter().map(&said).collect();
+    for (k, n) in nodes.iter().enumerate() {
+        let up = n.parent().and_then(|p| place.get(&p.id())).copied();
+        let mut mine = up.map_or([None; 6], |u| handed[u]);
+        for (which, property) in HANDED.iter().enumerate() {
+            let here = names[k].iter().find(|(p, _, _)| p == property);
+            let sheet = given
+                .get(&k)
+                .and_then(|g| g.iter().find(|(p, _)| p == property));
+            let own = n.attribute(*property).is_some()
+                || n.attribute("style").is_some_and(|css| {
+                    css.split(';')
+                        .any(|d| d.split(':').next().is_some_and(|p| p.trim() == *property))
+                });
+            if let Some((_, to)) = sheet {
+                mine[which] = Some(*to);
+            } else if let Some((_, _, to)) = here {
+                mine[which] = Some(*to);
+            } else if own {
+                mine[which] = None;
+            } else if let Some(to) = mine[which].filter(|_| is_shape(*n)) {
+                leads[k].push((to, Leads::Handed(property)));
+            }
+        }
+        handed[k] = mine;
+        if let Some(u) = up.filter(|_| !kept(n)) {
+            leads[u].push((k, Leads::Child));
+        }
+    }
+    for (k, n) in nodes.iter().enumerate() {
+        for (_, attribute, to) in &names[k] {
+            let a = n.attributes().find(|a| a.name() == attribute);
+            leads[k].push((*to, Leads::Names(a.map_or("", |a| a.name()))));
+        }
+        for (_, to) in given.get(&k).into_iter().flatten() {
+            leads[k].push((*to, Leads::Sheet));
+        }
+    }
+    // Round from each in turn, by hand: one leading back to something on the
+    // way to it closes a circle, and the last thing named on that way is
+    // what is taken off.
+    let mut cut: Vec<(usize, usize, Leads)> = Vec::new();
+    let mut done = vec![0u8; nodes.len()];
+    for start in 0..nodes.len() {
+        if done[start] != 0 {
+            continue;
+        }
+        let mut way: Vec<(usize, usize)> = vec![(start, 0)];
+        done[start] = 1;
+        while let Some(&(at, next)) = way.last() {
+            let Some(&(to, how)) = leads[at].get(next) else {
+                done[at] = 2;
+                way.pop();
+                continue;
+            };
+            way.last_mut().unwrap().1 += 1;
+            if cut.contains(&(at, to, how)) || done[to] == 2 {
+                continue;
+            }
+            if done[to] == 0 {
+                done[to] = 1;
+                way.push((to, 0));
+                continue;
+            }
+            // (`to` is on the way: from there on is the circle.)
+            let from = way.iter().position(|(n, _)| *n == to).unwrap_or(0);
+            let named = (from..way.len())
+                .rev()
+                .find(|&i| leads[way[i].0][way[i].1 - 1].1 != Leads::Child);
+            let Some(i) = named else { continue };
+            let (whose, taken) = (way[i].0, leads[way[i].0][way[i].1 - 1]);
+            if taken.1 == Leads::Sheet || cut.len() >= 1000 {
+                return Err(
+                    "something in this SVG is drawn with itself, round in a circle, so it cannot be drawn"
+                        .into(),
+                );
+            }
+            cut.push((whose, taken.0, taken.1));
+            // What came after it on the way is gone round again, it may be
+            // by another road.
+            for (n, _) in way.drain(i + 1..) {
+                done[n] = 0;
+            }
+        }
+    }
+    if cut.is_empty() {
+        return Ok(None);
+    }
+    let escaped = |v: &str| {
+        v.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (k, n) in nodes.iter().enumerate() {
+        let mine: Vec<_> = cut.iter().filter(|c| c.0 == k).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        for (_, _, how) in &mine {
+            if let Leads::Handed(property) = how {
+                let start = n.range().start + 1;
+                let end = text[start..]
+                    .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                    .map_or(start, |e| start + e);
+                changes.push((end..end, format!(" {property}=\"none\"")));
+            }
+        }
+        for a in n.attributes() {
+            let gone: Vec<&str> = mine
+                .iter()
+                .filter(|c| c.2 == Leads::Names(a.name()))
+                .filter_map(|c| nodes[c.1].attribute("id"))
+                .collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let without = if a.name() == "href" {
+                String::new()
+            } else {
+                without_named(&without_comments(a.value()), &gone)
+            };
+            changes.push((a.range_value(), escaped(&without)));
+        }
+    }
+    changes.sort_by_key(|(at, _)| at.start);
+    let mut out = String::with_capacity(text.len());
+    let mut upto = 0;
+    for (at, said) in changes {
+        if at.start < upto {
+            continue;
+        }
+        out.push_str(&text[upto..at.start]);
+        out.push_str(&said);
+        upto = at.end;
+    }
+    out.push_str(&text[upto..]);
+    Ok(Some(out.into_bytes()))
+}
+
+/// A value, or a list of declarations, with each `url(#id)` naming one of
+/// `gone` taken out: what is said beside it instead (`url(#p) red`), or
+/// `none`.
+fn without_named(css: &str, gone: &[&str]) -> String {
+    css.split(';')
+        .map(|d| {
+            let (said, value) = match d.split_once(':') {
+                Some((p, v)) if !p.contains('(') => (format!("{p}:"), v),
+                _ => (String::new(), d),
+            };
+            if !references_in(value).iter().any(|(_, id)| gone.contains(id)) {
+                return d.to_string();
+            }
+            let beside = value.rsplit(')').next().unwrap_or("").trim();
+            let instead = if beside.is_empty() { "none" } else { beside };
+            format!("{said}{instead}")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// What a family of faces a file carries has not.
@@ -13834,6 +14179,55 @@ mod tests {
                 let along: Vec<u32> = (38..58).collect();
                 assert_eq!(ink(&placed), along, "{fit}, {moved}");
             }
+        }
+    }
+
+    /// Drawn with itself, by however long a way round, a file opens with the
+    /// circle cut, and does not run the reader's stack out; and one that only
+    /// looks like it is left as it is.
+    #[test]
+    fn a_thing_drawn_with_itself_is_cut_loose() {
+        let page = |body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 200 200">{body}</svg>"##
+            )
+        };
+        let shape = r##"<rect id="r" width="50" height="50"/>"##;
+        let circles = [
+            r##"<clipPath id="a" clip-path="url(#b)"><rect width="9" height="9"/></clipPath><clipPath id="b" clip-path="url(#c)"><rect width="9" height="9"/></clipPath><clipPath id="c" clip-path="url(#a)"><rect width="9" height="9"/></clipPath><rect width="20" height="20" clip-path="url(#a)"/>"##,
+            r##"<g fill="url(#p)"><pattern id="p" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="2" height="2" fill="green"/><rect x="2" width="2" height="2" stroke="blue"/></pattern><rect width="90" height="90"/></g>"##,
+            r##"<linearGradient id="g" xlink:href="#h"/><linearGradient id="h" xlink:href="#g" spreadMethod="reflect"/><linearGradient id="k" xlink:href="#g" x2=".25"><stop offset="0" stop-color="white"/><stop offset="1"/></linearGradient><rect width="90" height="90" fill="url(#k)"/>"##,
+            r##"<mask id="a"><rect width="9" height="9" fill="#fff" mask="url(#b)"/></mask><mask id="b"><g style="opacity:1;mask:url(#a)"><rect width="9" height="9" fill="#fff"/></g></mask><rect width="9" height="9" mask="url(#a)"/>"##,
+            r##"<filter id="f"><feImage xlink:href="#q"/></filter><filter id="e"><feImage xlink:href="#z"/></filter><rect id="q" width="9" height="9" filter="url(#e)"/><rect id="z" width="9" height="9" filter="url(#f)"/>"##,
+            r##"<pattern id="p" width="9" height="9" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#o) red"/></pattern><pattern id="o" width="9" height="9" patternUnits="userSpaceOnUse"><g stroke="url(#p)"><path d="M0 0H9"/></g></pattern><rect width="90" height="90" fill="url(#p)"/>"##,
+            r##"<symbol id="s"><use xlink:href="#t"/></symbol><symbol id="t"><rect width="3" height="3"/><use xlink:href="#s"/></symbol><use xlink:href="#s"/>"##,
+        ];
+        for body in circles {
+            let svg = page(&format!("{body}{shape}"));
+            let cut = circles_cut(svg.as_bytes()).unwrap().expect("a circle");
+            assert!(circles_cut(&cut).unwrap().is_none(), "once is enough");
+            let got = import_svg(svg.as_bytes());
+            assert!(got.is_ok(), "{body}: {:?}", got.err());
+        }
+        let kept = without_named(
+            "fill: url(#a) red; stroke:url(#b); clip-path: url('#c')",
+            &["a", "c"],
+        );
+        assert_eq!(kept, "fill:red; stroke:url(#b); clip-path:none");
+        // Said by a style sheet, it is refused in words.
+        let styled = page(
+            r##"<style>.x, g > .y { fill: url(#p) }</style><pattern id="p" width="9" height="9"><rect class="y" width="4" height="4"/></pattern><rect class="x" width="9" height="9"/>"##,
+        );
+        assert!(import_svg(styled.as_bytes()).is_err_and(|e| e.contains("circle")));
+        for body in [
+            r##"<g fill="url(#p)"><pattern id="p" width="4" height="4"><rect width="2" height="2" fill="green"/></pattern><rect width="90" height="90"/></g>"##,
+            r##"<clipPath id="a" clip-path="url(#b)"><rect width="9" height="9"/></clipPath><clipPath id="b"><rect width="9" height="9"/></clipPath><g clip-path="url(#a)"><g clip-path="url(#b)"><rect width="9" height="9" clip-path="url(#a)"/></g></g>"##,
+            r##"<style>rect{fill:url(#g)}</style><linearGradient id="g"><stop/></linearGradient><mask id="m"><rect width="9" height="9"/></mask><rect width="9" height="9" mask="url(#m)"/>"##,
+        ] {
+            assert!(
+                circles_cut(page(body).as_bytes()).unwrap().is_none(),
+                "{body}"
+            );
         }
     }
 }

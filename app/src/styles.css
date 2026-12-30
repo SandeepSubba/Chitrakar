@@ -988,6 +988,18 @@ body {
   white-space: nowrap;
 }
 
+.tool-options .tool-ratio {
+  width: auto;
+  padding: 0.15rem 0.3rem;
+  font-size: 0.75rem;
+}
+
+.tool-options .fill-swatch {
+  margin-top: 0;
+  width: 2rem;
+  height: 1.35rem;
+}
+
 .tool-option-value {
   min-width: 2.2rem;
   color: var(--text);
@@ -1222,6 +1234,37 @@ body {
 .layer-props .mask-row .mask-button {
   margin: 0;
   white-space: nowrap;
+}
+
+button.slider-value {
+  border: 0;
+  margin: -0.1rem -0.25rem;
+  padding: 0.1rem 0.25rem;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: text;
+}
+
+button.slider-value:hover {
+  background: var(--bg);
+  outline: 1px solid var(--border);
+}
+
+.slider-typed {
+  box-sizing: border-box;
+  width: 4.2rem;
+  margin: -0.15rem -0.25rem;
+  padding: 0.1rem 0.25rem;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .layer-props .slider-head {

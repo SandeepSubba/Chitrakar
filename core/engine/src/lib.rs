@@ -37,6 +37,9 @@ const MIN_EXPORT_SCALE: f32 = 0.001;
 /// developments of a twenty-megapixel photograph to undo through.
 #[cfg(not(test))]
 const HISTORY_PICTURES_MOST: usize = 1 << 30;
+/// The most outline and brushing of masks the history holds onto
+/// (`hold_outlines_within`).
+const HISTORY_OUTLINES_MOST: usize = 256 << 20;
 /// The largest page a page can be in the proportions of something
 /// `width` by `height` that is larger than one: what a picture, or a
 /// Photoshop file, past a page's size opens on, taken down to fill it.
@@ -652,6 +655,42 @@ impl std::error::Error for EngineError {}
 impl From<chitrakar_doc::DocError> for EngineError {
     fn from(e: chitrakar_doc::DocError) -> Self {
         Self::Doc(e)
+    }
+}
+
+/// How many bytes of outline and brushing the masks a command sets hold.
+fn outlines_in(cmd: &Command) -> usize {
+    fn of(mask: &chitrakar_doc::Mask) -> usize {
+        match &mask.kind {
+            chitrakar_doc::MaskKind::Vector {
+                shape:
+                    VectorShape::Path {
+                        points,
+                        handles,
+                        subpaths,
+                        ..
+                    },
+                ..
+            } => {
+                points.len() * 8
+                    + handles.len() * 16
+                    + subpaths.iter().map(|r| 24 + r.len() * 8).sum::<usize>()
+            }
+            chitrakar_doc::MaskKind::Painted { strokes } => strokes
+                .iter()
+                .map(|s| {
+                    128 + s.points.len() * 8 + s.radii.len() * 4 + s.clip.as_deref().map_or(0, of)
+                })
+                .sum(),
+            _ => 0,
+        }
+    }
+    match cmd {
+        Command::Batch(all) => all.iter().map(outlines_in).sum(),
+        Command::SetMask {
+            mask: Some(mask), ..
+        } => of(mask),
+        _ => 0,
     }
 }
 
@@ -2442,6 +2481,37 @@ impl Session {
     /// the page nor any step left names goes with them.
     fn hold_history_in_memory(&mut self) {
         self.hold_history_within(HISTORY_PICTURES_MOST);
+        self.hold_outlines_within(HISTORY_OUTLINES_MOST);
+    }
+
+    /// And the masks the steps hold: one picked out of a large photograph is
+    /// megabytes of outline, each step that moves its layer keeps the one it
+    /// replaced, and an arrow held for a minute stopped the engine. The
+    /// oldest steps go, as for pictures, and never the one just made.
+    fn hold_outlines_within(&mut self, most: usize) {
+        // Asked only where the step just made holds one: every step's
+        // history walked at every edit made a page of layers slower the
+        // longer it was worked on.
+        if self
+            .undo
+            .last()
+            .is_none_or(|e| outlines_in(&e.inverse) == 0)
+        {
+            return;
+        }
+        let mut held: usize = self.undo.iter().map(|e| outlines_in(&e.inverse)).sum();
+        if held <= most {
+            return;
+        }
+        self.cleared_redo = None;
+        let mut gone = 0;
+        while held > most && gone + 1 < self.undo.len() {
+            held -= outlines_in(&self.undo[gone].inverse);
+            gone += 1;
+        }
+        for step in self.undo.drain(..gone) {
+            self.forgotten = step.serial;
+        }
     }
 
     /// Let go of the steps that hold pictures the page no longer shows, for
@@ -3099,6 +3169,7 @@ impl Session {
                     serial,
                 });
                 self.clear_redo_for(serial);
+                self.hold_outlines_within(HISTORY_OUTLINES_MOST);
                 true
             }
             None => false,
@@ -3874,30 +3945,63 @@ impl Session {
             })
         };
         let under: Vec<NodeId> = siblings[..lowest].to_vec();
-        let boxed = |id: &NodeId| chitrakar_render::node_bounds(&self.doc, *id).ok();
-        // (A blend laid over nothing blends with nothing where it is.)
-        let meets = |a: &NodeId| {
-            let over = boxed(a);
-            under
-                .iter()
-                .filter(|u| shown(u) && paints(u))
-                .any(|u| match (over, boxed(u)) {
-                    (Some(Bounds::Rect(a0, b0, a1, b1)), Some(Bounds::Rect(x0, y0, x1, y1))) => {
-                        a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
-                    }
-                    (Some(Bounds::None), _) | (_, Some(Bounds::None)) => false,
-                    _ => true,
-                })
+        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        // Where on the page each is, `None` for one that is nowhere.
+        let boxed = |id: &NodeId| -> Option<[f32; 4]> {
+            let b = match chitrakar_render::node_bounds(&self.doc, *id) {
+                Ok(Bounds::Rect(x0, y0, x1, y1)) => {
+                    [x0.max(0.0), y0.max(0.0), x1.min(pw), y1.min(ph)]
+                }
+                Ok(Bounds::None) => return None,
+                _ => [0.0, 0.0, pw, ph],
+            };
+            (b[0] < b[2] && b[1] < b[3]).then_some(b)
         };
+        let beneath: Vec<[f32; 4]> = under
+            .iter()
+            .filter(|u| shown(u) && paints(u))
+            .filter_map(boxed)
+            .collect();
         let mut works = Vec::new();
+        // What paints for itself among them, from the first up: there an
+        // adjustment has something in there to work on. Only there: past a
+        // title it lay over with the photograph, it worked on that no more
+        // once the two were grouped, and nothing was asked.
+        let mut covered: Vec<[f32; 4]> = Vec::new();
         for id in siblings.iter().filter(|s| ids.contains(s) && shown(s)) {
-            if reads(id) && meets(id) {
+            let Some(over) = boxed(id) else {
+                continue;
+            };
+            // (Clipped to one of them, it reaches no further than that.)
+            let held = self.doc.node(*id).is_ok_and(|n| n.clipped)
+                && siblings
+                    .iter()
+                    .take_while(|s| *s != id)
+                    .filter(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
+                    .last()
+                    .is_some_and(|base| ids.contains(base));
+            // (A blend laid over nothing blends with nothing where it is.)
+            let meets = beneath.iter().any(|u| {
+                let both = [
+                    over[0].max(u[0]),
+                    over[1].max(u[1]),
+                    over[2].min(u[2]),
+                    over[3].min(u[3]),
+                ];
+                both[0] < both[2]
+                    && both[1] < both[3]
+                    && !covered.iter().any(|c| {
+                        c[0] <= both[0] + 0.5
+                            && c[1] <= both[1] + 0.5
+                            && c[2] >= both[2] - 0.5
+                            && c[3] >= both[3] - 0.5
+                    })
+            });
+            if reads(id) && !held && meets {
                 works.push(*id);
             }
-            // From the first that paints for itself up, there is something
-            // in there to work on.
             if paints(id) {
-                break;
+                covered.push(over);
             }
         }
         if works.is_empty() {
@@ -7718,6 +7822,70 @@ impl Session {
     /// How many layers a group or frame holds.
     pub fn child_count(&self, id: NodeId) -> usize {
         self.doc.children_of(id).map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// Move several layers at once into the slot `index` of `parent` — the
+    /// slot as the list stands before any of them leaves it — one over the
+    /// other as they are now, in one step. One inside another of them goes
+    /// with it.
+    pub fn reparent_all(
+        &mut self,
+        ids: &[NodeId],
+        parent: NodeId,
+        index: usize,
+    ) -> Result<(), EngineError> {
+        let moving = self.in_document_order(ids);
+        let there = self.doc.children_of(parent)?;
+        let mut below = there[..index.min(there.len())]
+            .iter()
+            .rev()
+            .find(|s| !moving.contains(s))
+            .copied();
+        let mark = self.undo.len();
+        for id in moving {
+            let step = (|| -> Result<(), EngineError> {
+                let siblings = self.doc.children_of(parent)?.to_vec();
+                let place = |id: NodeId| siblings.iter().position(|s| *s == id);
+                let mut slot = below.and_then(place).map_or(0, |at| at + 1);
+                let was = place(id);
+                if was.is_some_and(|at| at < slot) {
+                    slot -= 1;
+                }
+                if was != Some(slot) {
+                    self.reparent(id, parent, slot)?;
+                }
+                below = Some(id);
+                // Over what came along clipped to it.
+                if was.is_none() {
+                    let now = self.doc.children_of(parent)?;
+                    let at = now.iter().position(|s| *s == id).unwrap_or(slot);
+                    if !self.doc.node(id)?.clipped {
+                        below = now[at..]
+                            .iter()
+                            .enumerate()
+                            .take_while(|(k, s)| {
+                                *k == 0
+                                    || (!siblings.contains(s)
+                                        && self.doc.node(**s).is_ok_and(|n| n.clipped))
+                            })
+                            .last()
+                            .map(|(_, s)| *s);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = step {
+                while self.undo.len() > mark {
+                    self.undo()?;
+                    self.redo.pop();
+                }
+                return Err(e);
+            }
+            while self.undo.len() > mark + 1 {
+                self.merge_last();
+            }
+        }
+        Ok(())
     }
 
     /// Move a layer to a new parent and slot, keeping it exactly where it
@@ -13155,6 +13323,147 @@ impl Session {
         })
     }
 
+    /// What of a layer is inside the region picked out, as a layer of its own
+    /// just over it, as Photoshop's Ctrl+J has it. What was copied last is
+    /// still what Paste puts down.
+    pub fn duplicate_region(&mut self, id: NodeId) -> Result<Vec<NodeId>, EngineError> {
+        let parent = self
+            .doc
+            .parent_of(id)
+            .ok_or_else(|| EngineError::BadCommand("nothing is picked".into()))?;
+        let siblings = self.doc.children_of(parent)?;
+        let at = siblings.iter().position(|s| *s == id).unwrap_or(0) + 1;
+        // (Over what is clipped to it, which goes on being.)
+        let clipped = siblings[at..]
+            .iter()
+            .take_while(|s| self.doc.node(**s).is_ok_and(|n| n.clipped))
+            .count();
+        let kept = CLIPBOARD.with(|c| c.borrow_mut().take());
+        let made = self
+            .copy_region(id)
+            .and_then(|()| self.paste_at(Some(parent), Some(at + clipped)));
+        CLIPBOARD.with(|c| *c.borrow_mut() = kept);
+        made
+    }
+
+    /// How much of a layer its mask shows at a point of the page: all of it,
+    /// 1, where it wears none.
+    pub fn mask_shows_at(&self, id: NodeId, x: f32, y: f32) -> f32 {
+        let Ok(node) = self.doc.node(id) else {
+            return 1.0;
+        };
+        let Some(mask) = &node.mask else {
+            return 1.0;
+        };
+        let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+        if !(x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32) {
+            return 1.0;
+        }
+        let clip = ClipRect {
+            x0: x as u32,
+            y0: y as u32,
+            x1: x as u32 + 1,
+            y1: y as u32 + 1,
+        };
+        let space = chitrakar_render::ancestor_space(&self.doc, id);
+        chitrakar_render::mask_plane_over(&self.doc, mask, space, clip, (w, h))
+            .first()
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    /// Where a heal at a point is best taken from, as far as from there: a
+    /// disc close by whose rim is most like the rim of the spot, and with
+    /// nothing in it that stands out. None where nothing near will do.
+    pub fn heal_from(&self, x: f32, y: f32, r: f32) -> Option<[f32; 2]> {
+        let r = r.max(1.5);
+        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        // The page round it, five radii each way, drawn no larger than it
+        // takes to tell one place from another.
+        const SIDE: f32 = 180.0;
+        let k = (SIDE / (10.0 * r)).min(1.0);
+        let n = (10.0 * r * k).ceil() as u32;
+        let (left, top) = (x - 5.0 * r, y - 5.0 * r);
+        let at = Transform {
+            a: k,
+            d: k,
+            e: -left * k,
+            f: -top * k,
+            ..Transform::default()
+        };
+        let mut seen = Surface::new(n, n);
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: n,
+            y1: n,
+        };
+        let [x0, y0, x1, y1] = self.read_round(clip, at, self.showing);
+        let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+        let read_at = (area > FAR_PIXELS_MOST).then(|| (FAR_PIXELS_MOST / area).sqrt());
+        self.draw_far(&mut seen, clip, at, read_at, self.showing)
+            .ok()?;
+        let shown: Vec<[f32; 4]> = seen
+            .pixels
+            .iter()
+            .map(|p| p.to_srgb8().map(f32::from))
+            .collect();
+        let get = |px: f32, py: f32| -> Option<[f32; 4]> {
+            if !(px >= 0.0 && py >= 0.0 && px < pw && py < ph) {
+                return None;
+            }
+            let (u, v) = (((px - left) * k) as i64, ((py - top) * k) as i64);
+            let n = i64::from(n);
+            (u >= 0 && v >= 0 && u < n && v < n).then(|| shown[(v * n + u) as usize])
+        };
+        let apart = |a: [f32; 4], b: [f32; 4]| (0..4).map(|i| (a[i] - b[i]).abs()).sum::<f32>();
+        let ring = |by: f32, count: usize| {
+            (0..count).map(move |i| {
+                let t = i as f32 / count as f32 * std::f32::consts::TAU;
+                (t.cos() * by, t.sin() * by)
+            })
+        };
+        let mut best: Option<(f32, [f32; 2])> = None;
+        for far in [2.1f32, 2.6, 3.2, 3.8] {
+            for (dx, dy) in ring(far * r, 24) {
+                // Rim against rim, where both are on the page.
+                let (mut differ, mut of) = (0.0f32, 0.0f32);
+                let mut mean = [0.0f32; 4];
+                let mut whole = true;
+                for (ox, oy) in ring(1.12 * r, 24) {
+                    let Some(there) = get(x + dx + ox, y + dy + oy) else {
+                        whole = false;
+                        break;
+                    };
+                    (0..4).for_each(|i| mean[i] += there[i] / 24.0);
+                    if let Some(here) = get(x + ox, y + oy) {
+                        differ += apart(here, there);
+                        of += 1.0;
+                    }
+                }
+                if !whole || of < 8.0 {
+                    continue;
+                }
+                // And what is inside against its own rim: another spot is no
+                // cure for this one.
+                let mut stands = 0.0f32;
+                for (by, count) in [(0.0, 1), (0.4 * r, 8), (0.8 * r, 12)] {
+                    for (ox, oy) in ring(by, count) {
+                        let Some(c) = get(x + dx + ox, y + dy + oy) else {
+                            continue;
+                        };
+                        stands = stands.max(apart(c, mean));
+                    }
+                }
+                let score = differ / of + 0.6 * stands + far;
+                if best.is_none_or(|(b, _)| score < b) {
+                    best = Some((score, [dx, dy]));
+                }
+            }
+        }
+        best.map(|(_, by)| by)
+    }
+
     /// Copy what of a layer is inside the region picked out of the page:
     /// the layer whole, wearing a mask that shows the region and no more
     /// of it than it showed already. Cut, Copy and Edit › Delete took the
@@ -16045,9 +16354,10 @@ impl Session {
             gone.push((*id, home, carry));
             // Its mask to where the comp kept it, which is where going back
             // carries it only while what it was in stands where it did.
-            if let (Some(by), Ok(Some(mask))) =
-                (kept.mask, self.doc.node(*id).map(|n| n.mask.as_ref()))
-            {
+            if let (Some(by), Ok(Some(mask))) = (
+                self.comp_mask(kept),
+                self.doc.node(*id).map(|n| n.mask.as_ref()),
+            ) {
                 cmds.push(Command::SetMask {
                     id: *id,
                     mask: Some(Box::new(mask.carried_between(by, was, now))),
@@ -16133,7 +16443,7 @@ impl Session {
             }
             // Its mask with it, where that has been taken elsewhere since.
             // (Not of one going home, whose mask is put there above.)
-            if let (Some(by), Some(mask), None) = (kept.mask, &node.mask, kept.home) {
+            if let (Some(by), Some(mask), None) = (self.comp_mask(kept), &node.mask, kept.home) {
                 let space = chitrakar_render::ancestor_space(&self.doc, kept.id);
                 cmds.push(Command::SetMask {
                     id: kept.id,
@@ -16156,6 +16466,26 @@ impl Session {
             cmds.extend(self.stand_ins_let_go(&ids));
         }
         cmds
+    }
+
+    /// What carries a layer's mask back to where a comp kept it, where the
+    /// comp says so at all. A mask goes with its layer wherever that is
+    /// moved, so it is what carries the layer back; by the comp's own word,
+    /// which knows only of the spaces it has been taken between, a cut-out
+    /// dragged since was put back with its mask left where it had been
+    /// dragged to, and nothing of it showed.
+    fn comp_mask(&self, kept: &chitrakar_doc::CompLayer) -> Option<Transform> {
+        let by = kept.mask?;
+        let node = self.doc.node(kept.id).ok()?;
+        let fills = matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_));
+        if self.masks_stay || fills {
+            return Some(by);
+        }
+        Some(
+            node.transform
+                .inverted()
+                .map_or(by, |back| kept.transform.compose(back)),
+        )
     }
 
     /// Whether a layer the comp kept clipped has been let go of since, and
@@ -28884,6 +29214,305 @@ mod tests {
             "and nothing was done"
         );
         assert!(session.document().node(c3).unwrap().clipped);
+    }
+
+    /// Ctrl+J with a region picked makes a layer of the region, right over
+    /// the one it came from, in one step, and leaves what was copied
+    /// before to be pasted.
+    #[test]
+    fn a_region_is_made_a_layer_of_its_own() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let other = add_rect(&mut s, "copied before", 10.0, 10.0);
+        let under = add_rect(&mut s, "photo", 200.0, 100.0);
+        let over = add_rect(&mut s, "over", 20.0, 20.0);
+        s.copy_nodes(&[other]).unwrap();
+        s.apply(Command::SetSelection {
+            selection: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 40.0,
+                        height: 30.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(100.0, 50.0),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let made = s.duplicate_region(under).unwrap();
+        assert_eq!(made.len(), 1);
+        let root = s.document().root();
+        let order = s.document().children_of(root).unwrap().to_vec();
+        assert_eq!(order, vec![other, under, made[0], over]);
+        assert_eq!(s.mask_shows_at(made[0], 120.5, 60.5), 1.0);
+        assert_eq!(s.mask_shows_at(made[0], 50.5, 60.5), 0.0);
+        assert_eq!(s.mask_shows_at(under, 50.5, 60.5), 1.0, "it wears none");
+        let pasted = s.paste(None).unwrap();
+        assert!(
+            s.document()
+                .node(pasted[0])
+                .unwrap()
+                .name
+                .starts_with("copied before"),
+            "what was copied before is still what is pasted"
+        );
+        s.undo().unwrap();
+        s.undo().unwrap();
+        assert_eq!(
+            s.document().children_of(root).unwrap().to_vec(),
+            vec![other, under, over],
+            "one step"
+        );
+    }
+
+    /// A comp shown puts a cut-out back with its mask on it, wherever it has
+    /// been dragged since: out of its frame, into one, out of a group.
+    #[test]
+    fn a_comp_brings_a_mask_back_with_its_layer() {
+        let mask = |x: f32, y: f32| {
+            Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 20.0,
+                        height: 10.0,
+                        radius: 0.0,
+                    },
+                    transform: Transform::translation(x, y),
+                },
+                invert: false,
+                feather: 0.0,
+            }))
+        };
+        let on_it = |s: &Session, id: NodeId| {
+            let n = s.document().node(id).unwrap();
+            let chitrakar_doc::MaskKind::Vector { transform, .. } = n.mask.as_ref().unwrap().kind
+            else {
+                panic!("a shape");
+            };
+            let by = n.transform.inverted().unwrap().compose(transform);
+            (
+                (by.e * 100.0).round() / 100.0,
+                (by.f * 100.0).round() / 100.0,
+            )
+        };
+        for way in ["out", "in", "ungrouped"] {
+            let mut s = Session::new(400, 300, ColorMode::Rgb);
+            let root = s.document().root();
+            let photo = add_rect(&mut s, "photo", 100.0, 60.0);
+            s.apply(Command::SetTransform {
+                id: photo,
+                transform: Transform::translation(40.0, 30.0),
+            })
+            .unwrap();
+            s.apply(Command::SetMask {
+                id: photo,
+                mask: mask(50.0, 40.0),
+            })
+            .unwrap();
+            let white: chitrakar_color::AuthoredColor =
+                serde_json::from_str(r#"{"Srgb":{"r":1.0,"g":1.0,"b":1.0,"a":1.0}}"#).unwrap();
+            let home = match way {
+                "ungrouped" => s.group_nodes(&[photo], "g").unwrap(),
+                _ => s
+                    .add_artboard("f", 30.0, 20.0, 200.0, 150.0, Some(white))
+                    .unwrap(),
+            };
+            if way == "out" {
+                s.reparent(photo, home, 0).unwrap();
+            }
+            s.keep_comp("a").unwrap();
+            match way {
+                "out" => s.reparent(photo, root, 1).unwrap(),
+                "in" => s.reparent(photo, home, 0).unwrap(),
+                _ => {
+                    s.ungroup_node(home).unwrap();
+                }
+            }
+            s.apply(Command::SetTransform {
+                id: photo,
+                transform: Transform::translation(150.0, 90.0),
+            })
+            .unwrap();
+            assert_eq!(on_it(&s, photo), (10.0, 10.0), "{way}: dragged");
+            s.apply_comp("a").unwrap();
+            assert_eq!(on_it(&s, photo), (10.0, 10.0), "{way}: shown again");
+        }
+    }
+
+    /// An adjustment grouped with a title is asked about where it works on
+    /// more than the title: on the photograph under both.
+    #[test]
+    fn an_adjustment_reaching_past_what_it_is_grouped_with_is_asked_about() {
+        let light = |s: &mut Session, stops: f32| {
+            let root = s.document().root();
+            let index = s.document().children_of(root).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(Node::adjustment(
+                    "light",
+                    chitrakar_doc::Adjustment::Exposure { stops },
+                )),
+            })
+            .unwrap();
+            s.document().children_of(root).unwrap()[index]
+        };
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let photo = add_rect(&mut s, "photo", 200.0, 100.0);
+        let title = add_rect(&mut s, "title", 50.0, 20.0);
+        let dim = light(&mut s, -1.0);
+        assert_eq!(
+            s.works_on_unpicked(&[title, dim]),
+            (vec![dim], vec![photo]),
+            "it works on the photograph"
+        );
+        assert!(s.works_on_unpicked(&[photo, title, dim]).0.is_empty());
+        // One as large as all that lies under it has it all to itself.
+        let sheet = add_rect(&mut s, "sheet", 200.0, 100.0);
+        let up = light(&mut s, 1.0);
+        assert!(s.works_on_unpicked(&[sheet, up]).0.is_empty());
+        // And clipped to the title, it goes no further than that.
+        s.apply(Command::SetClipped {
+            id: dim,
+            clipped: true,
+        })
+        .unwrap();
+        assert!(s.works_on_unpicked(&[title, dim]).0.is_empty());
+    }
+
+    /// Steps that each keep a large mask are let go of, the oldest first,
+    /// once they hold more than the history may: never the newest.
+    #[test]
+    fn a_history_of_large_masks_is_kept_within_reason() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let id = add_rect(&mut s, "photo", 400.0, 300.0);
+        let ring: Vec<[f32; 2]> = (0..20_000)
+            .map(|i| {
+                let t = i as f32 / 20_000.0 * std::f32::consts::TAU;
+                [200.0 + 90.0 * t.cos(), 150.0 + 90.0 * t.sin()]
+            })
+            .collect();
+        s.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Path {
+                        points: ring,
+                        closed: true,
+                        smooth: false,
+                        handles: Vec::new(),
+                        subpaths: Vec::new(),
+                    },
+                    transform: Transform::default(),
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        for i in 1..=12 {
+            s.preview(Command::SetTransform {
+                id,
+                transform: Transform::translation(i as f32, 0.0),
+            })
+            .unwrap();
+            assert!(s.commit_preview());
+        }
+        let steps = s.undo.len();
+        assert!(steps > 12, "all kept while there is room ({steps})");
+        s.hold_outlines_within(800_000);
+        assert!(s.undo.len() < 7 && s.undo.len() > 3, "{}", s.undo.len());
+        s.hold_outlines_within(1);
+        assert_eq!(s.undo.len(), 1);
+        assert!(s.undo().unwrap());
+        assert_eq!(s.document().node(id).unwrap().transform.e, 11.0);
+    }
+
+    /// Several rows dropped together land together, in the order they were
+    /// in, in one step, and are where they were on the page.
+    #[test]
+    fn several_layers_are_moved_as_one() {
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        let root = s.document().root();
+        let r: Vec<NodeId> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| add_rect(&mut s, n, 20.0, 20.0))
+            .collect();
+        let order = |s: &Session, of: NodeId| s.document().children_of(of).unwrap().to_vec();
+        // a and c, over d: the slot as the list stands with them in it.
+        s.reparent_all(&[r[2], r[0]], root, 4).unwrap();
+        assert_eq!(order(&s, root), vec![r[1], r[3], r[0], r[2], r[4]]);
+        assert!(s.undo().unwrap());
+        assert_eq!(order(&s, root), r, "one step");
+        // Down to the foot of the list, one of them the foot already.
+        s.reparent_all(&[r[0], r[4]], root, 0).unwrap();
+        assert_eq!(order(&s, root), vec![r[0], r[4], r[1], r[2], r[3]]);
+        s.undo().unwrap();
+        // Into a group that sits away from the corner, with one of the
+        // group's own among them.
+        let g = s.group_nodes(&[r[3], r[4]], "g").unwrap();
+        s.apply(Command::SetTransform {
+            id: g,
+            transform: Transform::translation(50.0, 30.0),
+        })
+        .unwrap();
+        let before = format!("{:?}", s.shown_bounds(r[0]).unwrap());
+        s.reparent_all(&[r[0], r[1], r[4]], g, 1).unwrap();
+        assert_eq!(order(&s, g), vec![r[3], r[0], r[1], r[4]]);
+        assert_eq!(
+            format!("{:?}", s.shown_bounds(r[0]).unwrap()),
+            before,
+            "nothing jumped"
+        );
+        s.undo().unwrap();
+        assert_eq!(order(&s, g), vec![r[3], r[4]]);
+        assert_eq!(order(&s, root), vec![r[0], r[1], r[2], g]);
+        // And refused, nothing is left half done.
+        assert!(s.reparent_all(&[r[0], g], g, 0).is_err());
+        assert_eq!(order(&s, root), vec![r[0], r[1], r[2], g]);
+    }
+
+    /// A heal pressed on a spot finds clean skin close by by itself: as
+    /// light as what is round the spot, and not another spot.
+    #[test]
+    fn a_heal_finds_where_to_take_from() {
+        let (w, h) = (300u32, 200u32);
+        let spots = [(150.0f32, 100.0f32), (175.0, 100.0), (150.0, 74.0)];
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                // Light changing from left to right, so that only what is
+                // over or under the spot is as light as it.
+                let v = 60 + (x / 2) as u8;
+                let dark = spots
+                    .iter()
+                    .any(|(a, b)| (x as f32 - a).hypot(y as f32 - b) < 6.0);
+                let c = if dark {
+                    [40, 10, 10, 255]
+                } else {
+                    [v, v, v, 255]
+                };
+                rgba.extend_from_slice(&c);
+            }
+        }
+        let png = chitrakar_codecs::encode_png(w, h, &rgba).unwrap();
+        let mut s = Session::new(w, h, ColorMode::Rgb);
+        s.place_image(&png, "skin").unwrap();
+        let [dx, dy] = s.heal_from(150.0, 100.0, 9.0).unwrap();
+        for (a, b) in spots {
+            assert!(
+                (150.0 + dx - a).hypot(100.0 + dy - b) > 14.0,
+                "taken from clean skin, not from {a},{b}: {dx},{dy}"
+            );
+        }
+        assert!(dx.abs() < 8.0 && dy > 15.0, "as light as here: {dx},{dy}");
+        // By the page's edge it still finds somewhere on the page.
+        let [ex, ey] = s.heal_from(4.0, 4.0, 9.0).unwrap();
+        assert!(4.0 + ex >= 9.0 && 4.0 + ey >= 9.0, "{ex},{ey}");
+        // And a brush as wide as the page has nowhere to take from.
+        assert_eq!(s.heal_from(150.0, 100.0, 140.0), None);
     }
 
     /// A layer is judged by what of it shows, its own mask cutting its

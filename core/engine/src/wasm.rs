@@ -483,6 +483,20 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// Move several layers into one place, in one step (see
+    /// `Session::reparent_all`).
+    pub fn reparent_all(
+        &mut self,
+        ids: Vec<f64>,
+        parent: f64,
+        index: usize,
+    ) -> Result<(), JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner
+            .reparent_all(&ids, NodeId(parent as u64), index)
+            .map_err(to_js)
+    }
+
     /// Put a live copy of a layer beside it (see
     /// `Session::make_instance`). Returns the copy's id.
     pub fn make_instance(&mut self, of: f64) -> Result<f64, JsError> {
@@ -858,6 +872,27 @@ impl WasmSession {
             .iter()
             .map(|i| i.0 as f64)
             .collect()
+    }
+
+    /// `Session::duplicate_region`.
+    pub fn duplicate_region(&mut self, id: f64) -> Result<Vec<f64>, JsError> {
+        self.inner
+            .duplicate_region(NodeId(id as u64))
+            .map(|v| v.into_iter().map(|n| n.0 as f64).collect())
+            .map_err(to_js)
+    }
+
+    /// `Session::mask_shows_at`.
+    pub fn mask_shows_at(&self, id: f64, x: f32, y: f32) -> f32 {
+        self.inner.mask_shows_at(NodeId(id as u64), x, y)
+    }
+
+    /// `Session::heal_from`: across and down, or nothing.
+    pub fn heal_from(&self, x: f32, y: f32, r: f32) -> Vec<f32> {
+        self.inner
+            .heal_from(x, y, r)
+            .map(|v| v.to_vec())
+            .unwrap_or_default()
     }
 
     /// `Session::letters_missing`.

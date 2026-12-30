@@ -844,6 +844,10 @@ without reading anything else.*
      adjustments switched off by Ctrl+G, a frame round artwork exported blank, a
      crop bringing back what was healed), and installers that would not have
      started on an Intel Mac, an older Mac or most Linux systems.
+     The hundred-and-sixty-seventh: what hands used to other editors reach for and
+     did not find (a group taken whole, a run of rows, a typed number, a picture
+     landing where it is dropped), a small SVG drawn with itself that took the
+     page down, and four faults of the round before.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -12304,7 +12308,7 @@ without reading anything else.*
   that cannot act in the state it is in (Inverse with nothing picked
   out, Combine with one shape, Paste style with nothing copied) is
   enabled and does nothing; dragging one of several picked rows in the
-  panel moves only it; the panel's sliders take no typed number; a
+  panel moves only it, and the panel's sliders take no typed number (both until the hundred-and-sixty-seventh); a
   frame turned with the page exports upright; Repeat's step is in the
   group's own units; PSD export cuts layers to the page.
   **A twenty-second audit (November 2026).** Round 21's edges: a PSD
@@ -13756,7 +13760,7 @@ without reading anything else.*
   drawing tools fail without a word; the word "rebeccapurple" written as
   text after "fill:" is read as a colour; a PSD refused for its size
   says "Could not be made" with Export still live; Pinned down shows
-  "Top and bot…"; there are no Ctrl+B, I and U, no text commands on
+  "Top and bot…"; there are no Ctrl+B, I and U (until the hundred-and-sixty-seventh), no text commands on
   the Keys page, and Bold comes before Font in the Tab order; Group and
   Ungroup's tooltips show no chord, and a chord given to Delete shows
   only in the Edit menu; the toolbar's grip is a Tab stop that does
@@ -13772,6 +13776,45 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-sixty-seventh audit (December 2026).** On a computer again.
+  Its pass by habit, for what anyone used to another editor reaches for without
+  thinking: a press on the canvas takes the group a layer is in, whole, a
+  double-click goes into it and Ctrl reaches past it (`pressTakes`; a frame's layers
+  are each their own); Shift on a row takes the run of rows to it (`pickRowsTo`),
+  picked rows are dragged together (`Session::reparent_all`), and a drag down the
+  eyes hides each; Shift holds a drag to one axis (`drag.shifted`); a slider's number
+  is a button to type in, or a digit typed on the slider (`SliderHead`); the Text tool
+  on words types in them, and dragged makes a block that wide; words copied elsewhere
+  are pasted as text, whatever was copied here before (`COPIED_WORDS`); Ctrl+B, I and U
+  while typing; Heal in one press, finding what to take by itself (`heal_from`); Ctrl+J
+  with a region copies the region (`duplicate_region`); the bare page filled is a layer
+  under everything; what the Wand, Crop, Polygon, Fill and Paint are set to is on the
+  strip over the canvas and not below the foot of the rail; a box mask has knobs and a
+  corner radius; a dropped picture lands where it is
+  dropped, in the frame it is dropped on and no larger than that (`bringTo`), and one
+  dragged from another page is fetched where its site allows it; Ctrl+Shift+S saves in
+  a browser too.
+  Its check of round 166: a page with two retouching layers, or one over a locked
+  photograph, could not be cropped whatever was answered (`cutPage` merges them
+  together, or offers to cut the page anyway); a comp shown put a layer back without
+  its mask (`comp_mask`: a mask goes with its layer); each step that moved a layer with
+  a mask picked out of a photograph kept the whole outline, until the engine stopped
+  (`hold_outlines_within`, 256 MB); an adjustment grouped with a title lost the
+  photograph under both, unasked (`works_on_unpicked` asks where it reaches past what
+  it is grouped with), as did a frame's file with an adjustment lying over it; and an
+  undo in the Text box sent the caret to the end.
+  Its pass over some four thousand files of other programs against what those draw: an
+  SVG whose clip paths, patterns, masks or gradients come round to themselves stopped
+  the engine and took the page (`circles_cut`); what a Photoshop file lost is said in a
+  sentence, its text among it, with Photoshop's own picture a press away. And twelve
+  commissions, start to finish: the brush over a piece hidden by a mask of any kind
+  brings it back, where it laid paint on the photograph.
+  The installers are checked to have been made, and only they are kept
+  (`release.yml`).
+  Limits written down: colours are mixed in light and not as shown, so that half-clear
+  black on white is paler than in Photoshop, a browser or our own PDF and SVG; the
+  site of a picture dragged from a page may refuse it; an outline mask past 256 MB of
+  history lets the oldest steps go.
   **A hundred-and-sixty-sixth audit (December 2026).** Critical faults, on a
   computer (phones and tablets are paused). Its pass over every limit written down
   here, for those that an ordinary person meets:
@@ -13812,8 +13855,9 @@ without reading anything else.*
   Limits written down: a group is still a page of its own, not passed through; a
   frame's PDF leaves out what lies over it, and says so; a stroke on a photograph in a
   plain group goes over the group; Bring forward on a clip's base lets its clip go;
-  Shift-drag on a picked layer lets it go; words copied elsewhere since layers were
-  copied here are passed over by Ctrl+V; a clipped adjustment copied alone is pasted
+  Shift-drag on a picked layer lets it go (it holds an axis since the
+  hundred-and-sixty-seventh); words copied elsewhere since layers were copied here are
+  passed over by Ctrl+V (until the same); a clipped adjustment copied alone is pasted
   unclipped; Ctrl+S with a brush stroke held, or a window up, does nothing and does
   not say so; with the browser's storage full there is no crash draft, unsaid; the Mac
   and Windows faults were found by reading, not on such a machine.
@@ -17252,7 +17296,7 @@ without reading anything else.*
   threw away another guide (found again by where it was). Limits: a
   half-pixel offset after a pan; a snap line can outlast Shift or
   Escape; Shift-drag on a picked layer lets it go rather than holding an
-  axis.
+  axis (until the hundred-and-sixty-seventh).
   **An eighty-eighth audit (December 2026).** Its check of round 87:
   the PDF reader's count of forms drawing forms was slipped past seven
   ways — a name spelt `#58`, a comment or a NUL before `Do`, the forms
@@ -19369,7 +19413,7 @@ without reading anything else.*
   Thai does not wrap; underline and strike-through are left off text
   set along a path; turned or skewed text is drawn soft; the font
   picker sets the whole block; Ctrl+B, I and U do nothing in the text
-  box; the Text tool on a block puts a new one over it and has no
+  box (until the hundred-and-sixty-seventh); the Text tool on a block puts a new one over it and has no
   drag-out box; Tab in the text box leaves it; U+2028 and U+2029 are
   not line breaks and a lone CR is a box; a loaded face's bold is not
   paired with it; there is no fallback face for scripts the bundled

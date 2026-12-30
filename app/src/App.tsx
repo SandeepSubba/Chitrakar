@@ -1230,6 +1230,8 @@ async function getDraftParts(names: string[]): Promise<Map<string, Uint8Array>> 
 /** Where the tab that copied layers last says so, and this tab's name
  * for it there. */
 const COPIED_KEY = "chitrakar:copied-in";
+/** The words the last copy of layers put on the system clipboard. */
+const COPIED_WORDS = "chitrakar:copied-words";
 const THIS_TAB = Math.random().toString(36).slice(2);
 /** Whether this tab has copied layers this visit: only then has it a
  * copy that another tab's could have made stale. */
@@ -2664,20 +2666,97 @@ function SliderHead({
   value,
   unit = "",
   mixed = false,
+  at,
 }: {
   label: string;
   value: number;
   unit?: string;
   /** Layers picked together that differ say so, as Blend does. */
   mixed?: boolean;
+  /** Where the slider stands for a value said, where that is not the value
+   * itself: a share for a percentage. */
+  at?: (said: number) => number;
 }) {
   const shown = Math.round(value * 100) / 100;
+  /** The number being typed, while one is. */
+  const [typed, setTyped] = useState<string | null>(null);
+  const head = useRef<HTMLSpanElement>(null);
+  const sliderOf = () => head.current?.closest("label")?.querySelector<HTMLInputElement>('input[type="range"]') ?? null;
+  // A number begun with the slider in hand is typed for it.
+  useEffect(() => {
+    const slider = sliderOf();
+    if (!slider) return;
+    const begin = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || !/^[-0-9.,]$/.test(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setTyped(e.key);
+    };
+    slider.addEventListener("keydown", begin);
+    return () => slider.removeEventListener("keydown", begin);
+  }, []);
+  /** Given to the slider as a hand gives it, so that whatever the slider
+   * does — a preview, a step in the history, every picked layer — is done. */
+  const give = (text: string) => {
+    setTyped(null);
+    const slider = sliderOf();
+    const said = Number(text.replace(",", ".").replace(/[^-0-9.e]/gi, ""));
+    if (!slider || text.trim() === "" || !Number.isFinite(said)) return;
+    const to = Math.min(Number(slider.max), Math.max(Number(slider.min), at ? at(said) : said));
+    if (Math.abs(to - Number(slider.value)) < 1e-9) return;
+    // (To the number typed, and not the nearest of the slider's own steps.)
+    const step = slider.step;
+    slider.step = "any";
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(slider, String(to));
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+    slider.step = step;
+    slider.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "mouse" }));
+  };
   return (
-    <span className="slider-head">
+    <span className="slider-head" ref={head}>
       <span>{label}</span>
-      <span className="slider-value">
-        {mixed ? "Mixed" : `${Object.is(shown, -0) ? 0 : shown}${unit}`}
-      </span>
+      {typed === null ? (
+        <button
+          type="button"
+          // The slider is the stop on the way; a digit there begins this.
+          tabIndex={-1}
+          className="slider-value"
+          title="Click to type a number"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setTyped(mixed ? "" : String(Object.is(shown, -0) ? 0 : shown));
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          {mixed ? "Mixed" : `${Object.is(shown, -0) ? 0 : shown}${unit}`}
+        </button>
+      ) : (
+        <input
+          className="slider-typed"
+          type="text"
+          inputMode="decimal"
+          value={typed}
+          aria-label={`${label}, typed`}
+          autoFocus
+          data-own-undo=""
+          onFocus={(e) => {
+            if (typed.length > 1) e.currentTarget.select();
+          }}
+          onClick={(e) => e.preventDefault()}
+          onChange={(e) => setTyped(e.target.value)}
+          onBlur={(e) => give(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" && e.key !== "Escape") return;
+            e.preventDefault();
+            e.stopPropagation();
+            const slider = sliderOf();
+            if (e.key === "Enter") give(e.currentTarget.value);
+            else setTyped(null);
+            slider?.focus();
+          }}
+        />
+      )}
     </span>
   );
 }
@@ -2796,6 +2875,9 @@ interface ToolDrag {
   /** The drag began by making copies (alt), so its move and the copying
    * are one step in the history. */
   duplicated?: boolean;
+  /** Move tool: pressed with shift, on what, and whether it was picked
+   * already: let go of without a drag, it is taken out. */
+  shifted?: { id: NodeId; out: boolean };
   /** Move tool: pressed on one of several picked, all of which it drags; let
    * go of without a drag, that one alone is picked. */
   among?: boolean;
@@ -4689,6 +4771,8 @@ export function App() {
   const [opacityDraft, setOpacityDraft] = useState<number | null>(null);
   /** Whether a paste event followed the last Ctrl+V; see the keydown. */
   const pasteSeen = useRef(false);
+  /** When the chord last asked for a paste. */
+  const pasteAsked = useRef(-1e9);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   /** The pointer's place on the page, shown in the buttons' row. */
@@ -6531,6 +6615,33 @@ export function App() {
   };
   /** The region as a shape layer of its own, in the fill colour. A lasso
    * is the only way to draw some of these shapes at all. */
+  /** A layer the size of the page, under everything, in a colour: what
+   * filling the bare page makes. */
+  const colourThePage = (ink: AuthoredColor): NodeId | null => {
+    if (!session) return null;
+    const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
+    try {
+      session.apply(
+        JSON.stringify({
+          AddNode: {
+            parent: session.root_id,
+            index: 0,
+            node: nodePayload("Background", {
+              Vector: { shape: { Rect: { width: docSize[0], height: docSize[1], radius: 0 } }, fill: ink, stroke: null, gradient: null },
+            }),
+          },
+        }),
+      );
+    } catch (err) {
+      alert(`Fill: ${said(err)}`);
+      return null;
+    }
+    const added = (JSON.parse(session.layers_json()) as LayerInfo[]).find((l) => !before.has(l.id));
+    if (added) setSelected(added.id as NodeId);
+    setMultiSel([]);
+    refresh(session);
+    return (added?.id as NodeId) ?? null;
+  };
   const fillSelection = () => {
     if (!session) return;
     try {
@@ -6555,6 +6666,40 @@ export function App() {
     if (lost.length === 0) return true;
     session.take_back();
     const named = lost.map((id) => `“${layerAt(id)?.name}”`).join(" and ");
+    // The topmost in each group it is in, with all under it, which takes the
+    // others there in too: merged one by one, the second was gone by its
+    // turn, and no answer cropped the page.
+    const mergeLost = () => {
+      let merged = 0;
+      try {
+        for (const parent of new Set(lost.map((id) => layerAt(id)?.parent))) {
+          // (The list is topmost first.)
+          const beside = layers.filter((l) => l.parent === parent).map((l) => l.id as NodeId);
+          const from = beside.findIndex((id) => lost.includes(id));
+          session.merge_layers(new Float64Array(beside.slice(from).filter((b) => layerAt(b)?.visible)));
+          merged++;
+        }
+      } catch (err) {
+        for (; merged > 0; merged--) session.take_back();
+        throw err;
+      }
+      return merged;
+    };
+    // Where they cannot be merged — over a locked photograph, under a blend —
+    // the page can still be cut, and it is said what that does.
+    try {
+      for (let merged = mergeLost(); merged > 0; merged--) session.take_back();
+    } catch {
+      if (
+        !confirmed(
+          `${named} ${lost.length > 1 ? "were" : "was"} painted with parts of the picture this cuts away, and that retouching will come undone. Cut the page anyway?`,
+          again,
+        )
+      )
+        return false;
+      cut();
+      return true;
+    }
     if (
       !confirmed(
         `${named} ${lost.length > 1 ? "were" : "was"} painted with parts of the picture this cuts away, and that retouching would come undone. Merge ${lost.length > 1 ? "them" : "it"} into the picture first, so that it stays?`,
@@ -6562,21 +6707,9 @@ export function App() {
       )
     )
       return false;
-    let merged = 0;
-    try {
-      for (const id of lost) {
-        const parent = layerAt(id)?.parent;
-        const beside = layers.filter((l) => l.parent === parent).map((l) => l.id as NodeId);
-        // (The list is topmost first: it, and all under it.)
-        session.merge_layers(new Float64Array(beside.slice(beside.indexOf(id)).filter((b) => b === id || layerAt(b)?.visible)));
-        merged++;
-      }
-      cut();
-      return true;
-    } catch (err) {
-      for (; merged > 0; merged--) session.take_back();
-      throw err;
-    }
+    mergeLost();
+    cut();
+    return true;
   };
 
   const cropToSelection = () => {
@@ -6947,7 +7080,7 @@ export function App() {
   /** A text block dropped at a point of the page, picked and open for
    * typing — what the Text tool's press does, and the Layer menu's
    * "Add text" in the middle of the view. */
-  const dropText = (x: number, y: number) => {
+  const dropText = (x: number, y: number, pasted?: { words?: string; size?: number; width: number }) => {
     if (!session) return;
     // A path half drawn goes in before it: put down after, by the change
     // of tool, it was picked in the text's place and no box opened.
@@ -6962,20 +7095,20 @@ export function App() {
         index: place.index,
         node: {
           ...nodePayload(
-          `Text ${shapeCount.current}`,
+          pasted?.words ? graphemes(pasted.words.split("\n")[0].trim()).slice(0, 40).join("") || `Text ${shapeCount.current}` : `Text ${shapeCount.current}`,
           {
             Text: {
-              text: "Text",
+              text: pasted?.words ?? "Text",
               // Big enough to be seen where it is dropped: 48 on a
               // phone's photograph shown at a tenth was four pixels
               // tall, under its own handles. At least 36 on the screen.
-              size: Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01)))),
+              size: pasted?.size ?? Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01)))),
               fill: currentInk(),
               align: "Left",
               line_height: 1,
               letter_spacing: 0,
               paragraph_spacing: 0,
-              width: 0,
+              width: pasted?.width ?? 0,
               font: "",
               italic: false,
               bold: false,
@@ -7005,6 +7138,7 @@ export function App() {
     if (added) {
       setSelected(added.id as NodeId);
       setMultiSel([]);
+      if (pasted?.words) return;
       typeIntoNewText.current = added.id as NodeId;
       justDropped.current = { mark: session.history_mark(), at: performance.now(), pointer: null };
     }
@@ -8130,6 +8264,31 @@ export function App() {
     return found;
   };
 
+  /** What a press on the canvas takes hold of, over the layer `hit`: the
+   * group it is in, whole, as everywhere — a frame's layers are each their
+   * own. Gone into, by a double-click or by a layer in it picked in the
+   * list, a group gives what is in it. A press took the one piece under the
+   * pointer, and a drag of a logo pulled a letter out of it. */
+  const pressTakes = (hit: NodeId, within?: NodeId): NodeId => {
+    const path: NodeId[] = [hit];
+    for (
+      let up = layerAt(hit)?.parent as NodeId | undefined;
+      up !== undefined && up !== session?.root_id && path.length <= layers.length;
+      up = layerAt(up)?.parent as NodeId | undefined
+    )
+      path.push(up);
+    const open = new Set<NodeId>(within === undefined ? [] : [within]);
+    for (const one of within === undefined ? selectionSet : [within])
+      for (
+        let up = layerAt(one)?.parent as NodeId | undefined, hops = 0;
+        up !== undefined && up !== session?.root_id && hops <= layers.length;
+        up = layerAt(up)?.parent as NodeId | undefined, hops++
+      )
+        open.add(up);
+    for (const at of path.reverse()) if (at === hit || (layerAt(at)?.kind === "group" && !open.has(at))) return at;
+    return hit;
+  };
+
   /** Whether `id` travels with `target` — it is the node itself, one of its
    * ancestors, or one of its descendants. Such a layer is no use to snap
    * against, because it moves too. */
@@ -8660,7 +8819,7 @@ export function App() {
       const [x, y] = docPoint({ clientX, clientY });
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       if (hit !== undefined && !selectionSet.includes(hit) && pickedAround(hit) === null) {
-        setSelected(hit);
+        setSelected(pressTakes(hit));
         setMultiSel([]);
       }
       // (Inside the box of what is picked, it is about that still: a ring's
@@ -9559,6 +9718,21 @@ export function App() {
       return;
     }
     if (tool !== "Move" || !session || selected === null) return;
+    // A double-click on a picked group goes into it: what is under the
+    // pointer there is picked, and pressed from then on by itself. Words
+    // are typed into, however deep.
+    if (selectedLayer?.kind === "group" && multiSel.length === 0) {
+      const [x, y] = docPoint(e);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom) as NodeId | undefined;
+      if (hit !== undefined && pickedAround(hit) === selected) {
+        if (layerAt(hit)?.kind === "text") {
+          typeIntoText.current = hit;
+          setSelected(hit);
+        }
+        else setSelected(pressTakes(hit, selected));
+      }
+      return;
+    }
     // Double-clicking a picked path's outline puts an anchor on it,
     // which is what the gesture means in every vector editor. A block of
     // text has its own meaning for it, and takes precedence.
@@ -9595,6 +9769,8 @@ export function App() {
     y0: number;
     add: NodeId[];
     band: [number, number, number, number];
+    /** The Text tool's, for how wide a block of text is to be. */
+    text?: boolean;
   } | null>(null);
   const [marquee, setMarquee] = useState<
     [number, number, number, number] | null
@@ -10194,7 +10370,19 @@ export function App() {
           break;
         }
       }
-      if (id === null || vector === null) return;
+      // On the bare page, the page itself, as a layer under everything.
+      if (hit === undefined && id === null && x >= 0 && y >= 0 && x < docSize[0] && y < docSize[1]) {
+        id = colourThePage(currentInk());
+        const k = id === null ? null : (JSON.parse(session.kind_json(id)) as NodeKind);
+        if (k && typeof k === "object" && "Vector" in k) vector = k.Vector;
+      }
+      if (id === null || vector === null) {
+        if (hit !== undefined)
+          alert(
+            `Gradient: it goes across shapes and the bare page, and ${layerAt(hit)?.name ?? "that layer"} ${heldByLock(hit) ? "is locked" : "is not one"}. To fade a picture, give it a Graduated mask.`,
+          );
+        return;
+      }
       const lb = session.local_bounds_of(id);
       if (lb.length !== 4) return;
       const inv = inverseOf(toTransform(session.transform_of(id)));
@@ -10381,6 +10569,16 @@ export function App() {
         }
       }
       if (antRings.length > 0) fillSelection();
+      // The bare page is coloured, as a layer under everything; and what
+      // takes no colour says so.
+      else if (hit === undefined) {
+        if (x >= 0 && y >= 0 && x < docSize[0] && y < docSize[1]) colourThePage(ink);
+      } else
+        alert(
+          heldByLock(hit)
+            ? `Fill: ${layerAt(hit)?.name ?? "that layer"} is locked.`
+            : `Fill: it colours shapes, text, frames and the bare page, and ${layerAt(hit)?.name ?? "that layer"} is none of them. To colour part of a picture, pick that part out first, or use Paint.`,
+        );
       return;
     }
     // Asked for a line along something level, the next drag draws it.
@@ -10398,8 +10596,16 @@ export function App() {
         setCloneFrom([x, y]);
         return;
       }
-      if (cloneFrom === null) {
-        alert(macWords("Alt-click the place to clone from first."));
+      // A heal finds its own place to take from, close by, unless it has been
+      // given one: a click on the spot is all it asks. A clone is of a place
+      // only the person knows.
+      let from = cloneFrom;
+      if (from === null && healing) {
+        const by = session.heal_from(x, y, paintSize / 2);
+        if (by.length === 2) from = [x + by[0], y + by[1]];
+      }
+      if (from === null) {
+        alert(macWords(healing ? "Nothing close by is like this place: alt-click where to heal it from first." : "Alt-click the place to clone from first."));
         return;
       }
       strokeMade.current = false;
@@ -10416,7 +10622,7 @@ export function App() {
           false,
           false,
         );
-        session.paint_source(cloneFrom[0] - x, cloneFrom[1] - y, healing);
+        session.paint_source(from[0] - x, from[1] - y, healing);
       } catch (err) {
         alert(`Clone: ${said(err)}`);
         return;
@@ -10451,7 +10657,11 @@ export function App() {
         !!picked &&
         picked.kind !== "paint" &&
         !heldByLock(picked.id as NodeId) &&
-        (erasing || picked.painted_mask);
+        // (The brush, only where something is rubbed out to be brushed back:
+        // on what shows already it changed nothing, and no paint came. By
+        // whatever mask it is: over a piece cut away by a region, paint was
+        // laid on the photograph where the piece was to be brought back.)
+        (erasing || (selectedMask !== null && session.mask_shows_at(picked.id, x, y) < 0.98));
       let layer: NodeId | null;
       // The eraser with nothing it can rub at — nothing picked, or a
       // locked layer — does nothing; it used to make an empty paint layer
@@ -10561,6 +10771,25 @@ export function App() {
       return;
     }
     if (tool === "Text") {
+      // On words already there, those are typed in: a new block was put down
+      // on top of them.
+      const under = session.hit_test_near(x, y, 0);
+      if (under !== undefined && !heldByLock(under as NodeId) && layerAt(under as NodeId)?.kind === "text") {
+        setSelected(under as NodeId);
+        setMultiSel([]);
+        setTool("Move");
+        typeIntoText.current = under as NodeId;
+        return;
+      }
+      // A mouse may go on to draw how wide the text is to be, so nothing is
+      // put down till it lets go. (Put down at the press, the box opened under
+      // a mouse still moving, the browser took its words for being dragged,
+      // and the block went: what was typed next picked tools.)
+      if (e.pointerType === "mouse") {
+        marqueeRef.current = { x0: x, y0: y, add: [], band: [x, y, x, y], text: true };
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
       dropText(x, y);
       // The finger that dropped it, for a pinch it goes on into to take
       // the block back (`abandonGesture`).
@@ -10795,7 +11024,8 @@ export function App() {
       // ever reports leaves, so without this a group could be selected in
       // the panel and still not be draggable — you would grab whichever
       // child happened to be under the cursor.
-      let target = pickedAround(hit) ?? hit;
+      // (Ctrl, or Cmd, reaches past the groups to the piece itself.)
+      let target = pickedAround(hit) ?? (e.ctrlKey || e.metaKey ? hit : pressTakes(hit));
       // Shift adds what was clicked to the selection and takes it out
       // again — the same thing shift does to a band dragged over the
       // canvas, and what every editor does with it. It is shift rather
@@ -10803,35 +11033,27 @@ export function App() {
       // snapping, and a modifier cannot mean two things about the same
       // gesture. Nothing is dragged by such a click: it is about what is
       // picked, not about where anything goes.
-      if (e.shiftKey) {
-        (e.target as Element).setPointerCapture(e.pointerId);
-        if (selected === null) {
-          setSelected(target);
-          setMultiSel([]);
-        } else if (!selectionSet.includes(target)) {
-          setMultiSel((prev) => [...prev, target]);
-        } else {
-          // Out again. The primary can go too, and the next one picked
-          // takes its place, so a selection can be whittled down to any
-          // of its members.
-          const rest = selectionSet.filter((id) => id !== target);
-          setSelected(rest.length > 0 ? rest[0] : null);
-          setMultiSel(rest.slice(1));
-        }
-        return;
-      }
+      //
+      // Unless it goes on to be dragged: shift holds a drag to one axis, as
+      // it does everywhere, and what was picked is what goes. So the taking
+      // out waits for the release (`drag.shifted`).
+      const wasIn = selectionSet.includes(target);
+      if (e.shiftKey) drag.shifted = { id: target, out: wasIn };
+      const pickedNow = e.shiftKey && !wasIn ? [...selectionSet, target] : selectionSet;
       // Grabbing any member of a multi-selection drags the whole of it;
       // grabbing anything else starts a fresh single selection.
       // A locked layer among them stays where it is; the target itself is
       // never locked, since the pick fell through anything that was.
-      const inPicked = selectionSet.length > 1 && selectionSet.includes(target);
-      let together = inPicked ? movableSelection : [target];
+      const inPicked = pickedNow.length > 1 && pickedNow.includes(target);
+      let together = inPicked ? boxedOnly(withoutNested(pickedNow).filter((id) => !heldByLock(id))) : [target];
       // Grabbed with an adjustment picked beside it, the shape is dragged
       // alone and the adjustment stays picked with it.
       // Grabbed by another than the first picked, the first is one of the
       // rest now: let go of, it was left behind by a Delete or a second drag.
-      setMultiSel(inPicked ? selectionSet.filter((id) => id !== target) : []);
-      drag.among = inPicked;
+      // (Shift leaves the first picked the first.)
+      const first = e.shiftKey && selected !== null ? selected : target;
+      setMultiSel(inPicked ? pickedNow.filter((id) => id !== first) : []);
+      drag.among = inPicked && !e.shiftKey;
       // Alt drags a copy and leaves the original where it was: the copies
       // are made where they stand, and the drag carries them off. Two
       // commands, folded into one step when the drag ends, so one Undo
@@ -10841,7 +11063,7 @@ export function App() {
         // takes it; only the layers with a box are carried off. Copied
         // from the boxed ones alone, the adjustment was left behind.
         const copyOf = inPicked
-          ? withoutNested(selectionSet).filter((id) => !heldByLock(id))
+          ? withoutNested(pickedNow).filter((id) => !heldByLock(id))
           : together;
         try {
           const copies = Array.from(
@@ -10876,7 +11098,7 @@ export function App() {
         [drag.snapX, drag.snapY] = snapTargets(together);
         drag.spacers = spacerBoxes(together);
       }
-      setSelected(target);
+      setSelected(drag.duplicated ? target : first);
     }
     if (BOX_TOOLS.has(tool) || tool === "Line") {
       // Nothing is moving yet, so every layer is a line to catch on —
@@ -11526,6 +11748,12 @@ export function App() {
       // layers', in document space, before the delta is carried into the
       // layer's own space. Ctrl (or Cmd) drags free of it.
       let [mx, my] = [drag.lastX - drag.startX, drag.lastY - drag.startY];
+      // A press with shift is a click till it has gone somewhere.
+      if (drag.shifted && !drag.moved && Math.hypot(mx, my) * view.zoom < 4) return;
+      // Shift holds it to the way it has gone furthest.
+      const level = e.shiftKey ? (Math.abs(mx) >= Math.abs(my) ? "x" : "y") : null;
+      if (level === "x") my = 0;
+      if (level === "y") mx = 0;
       const snapping =
         drag.b0 && drag.snapX && drag.snapY && !(e.ctrlKey || e.metaKey);
       const next: Guides = { x: [], y: [] };
@@ -11536,6 +11764,8 @@ export function App() {
         const b = drag.b0!;
         const sx = snapAxis(snapLines(b[0] + mx, b[2] + mx), drag.snapX!, tol);
         const sy = snapAxis(snapLines(b[1] + my, b[3] + my), drag.snapY!, tol);
+        if (level === "y") Object.assign(sx, { delta: 0, guide: null });
+        if (level === "x") Object.assign(sy, { delta: 0, guide: null });
         mx += sx.delta;
         my += sy.delta;
         if (sx.guide !== null) next.x.push(sx.guide);
@@ -11547,6 +11777,7 @@ export function App() {
         // shows equal gaps when they are equal there — it just is not
         // moved off the line to make them so.
         for (const axis of ["x", "y"] as const) {
+          if (level !== null && level !== axis) continue;
           const caught = axis === "x" ? sx.guide !== null : sy.guide !== null;
           const box: Box = [b[0] + mx, b[1] + my, b[2] + mx, b[3] + my];
           const even = (drag.spacers ?? [])
@@ -11847,6 +12078,11 @@ export function App() {
       marqueeRef.current = null;
       const rect = band.band;
       setMarquee(null);
+      if (band.text) {
+        if ((rect[2] - rect[0]) * view.zoom >= 12) dropText(rect[0], rect[1], { width: Math.round(rect[2] - rect[0]) });
+        else dropText(band.x0, band.y0);
+        return;
+      }
       // A band with no width or height is a click on empty canvas, which
       // has already cleared the selection.
       if (rect && (rect[2] - rect[0] > 1 || rect[3] - rect[1] > 1)) {
@@ -11944,6 +12180,13 @@ export function App() {
         // original.
         session.cancel_preview();
         dropCopies(drag);
+      } else if (drag.shifted?.out && !drag.moved) {
+        // Out again. The primary can go too, and the next one picked takes
+        // its place, so a selection can be whittled down to any of its
+        // members.
+        const rest = selectionSet.filter((id) => id !== drag.shifted!.id);
+        setSelected(rest.length > 0 ? rest[0] : null);
+        setMultiSel(rest.slice(1));
       } else if (drag.among && !drag.moved) {
         // Pressed and let go of where it was: a click on one of several is
         // of that one. With all of them kept, shift on the next took it out
@@ -13579,9 +13822,10 @@ export function App() {
       }
       // A group cannot go inside itself: over one of its own layers no
       // line is drawn, where one used to promise a drop that did nothing.
+      const carried = rowsCarried(drag.id);
       let up = over === null ? undefined : layerAt(over)?.parent;
       for (let hops = 0; up !== undefined && hops < 256; hops++) {
-        if (up === drag.id) {
+        if (carried.includes(up)) {
           over = null;
           break;
         }
@@ -13643,12 +13887,38 @@ export function App() {
     const next = at >= 0 ? rows[at + 1] : undefined;
     return next !== undefined && layerAt(Number(next.dataset.id))?.parent === id;
   };
+  /** The rows a drag of one carries: every picked one, where it is among
+   * them. Several picked and one of them dragged, it went by itself. */
+  const rowsCarried = (id: NodeId): NodeId[] =>
+    selectionSet.includes(id) && selectionSet.length > 1 ? selectionSet : [id];
   const dropLayer = (
     id: NodeId,
     over: NodeId,
     where: "above" | "below" | "into",
   ) => {
-    if (!session || id === over) return;
+    if (!session) return;
+    const carried = rowsCarried(id);
+    if (carried.length > 1) {
+      const target = layerAt(over);
+      if (!target) return;
+      const inside = where === "into" || (where === "below" && shownOpen(target.id));
+      if (inside && carried.includes(target.id)) return;
+      const into = inside ? target.id : target.parent;
+      const slot = inside
+        ? layers.filter((l) => l.parent === target.id).length
+        : where === "above"
+          ? target.index + 1
+          : target.index;
+      try {
+        session.reparent_all(Float64Array.from(carried), into, slot);
+        unfoldTo(into);
+        refresh(session);
+      } catch (err) {
+        alert(`Move: ${said(err)}`);
+      }
+      return;
+    }
+    if (id === over) return;
     const me = layerAt(id);
     const target = layerAt(over);
     if (!me || !target) return;
@@ -13684,19 +13954,89 @@ export function App() {
       // and the engine undoes that so the layer does not jump when it is
       // dropped into a group or a frame that sits away from the origin.
       session.reparent(id, parent, index);
-      // And where it went is unfolded, as a layer picked inside a folded
-      // group is: dropped into one folded, the picked layer had no row.
-      const opened: number[] = [];
-      for (let up: number | undefined = parent; up !== undefined && up !== session.root_id; ) {
-        opened.push(up);
-        const next: number | undefined = layerAt(up)?.parent;
-        up = next === up ? undefined : next;
-      }
-      setCollapsed((prev) => (prev.some((c) => opened.includes(c)) ? prev.filter((c) => !opened.includes(c)) : prev));
+      unfoldTo(parent);
       refresh(session);
     } catch (err) {
       alert(`Move: ${said(err)}`);
     }
+  };
+  /** Where a row was dropped is unfolded, as a layer picked inside a folded
+   * group is: dropped into one folded, the picked layer had no row. */
+  const unfoldTo = (parent: NodeId) => {
+    const opened: number[] = [];
+    for (let up: number | undefined = parent; up !== undefined && up !== session?.root_id; ) {
+      opened.push(up);
+      const next: number | undefined = layerAt(up)?.parent;
+      up = next === up ? undefined : next;
+    }
+    setCollapsed((prev) => (prev.some((c) => opened.includes(c)) ? prev.filter((c) => !opened.includes(c)) : prev));
+  };
+
+  /** Shift on a row takes every row from the picked one to it, as every
+   * list does: it took the one pressed alone, and ten layers were ten
+   * clicks. Not what is inside a group that is taken itself. */
+  const pickRowsTo = (id: NodeId) => {
+    const at = panelRows.findIndex((r) => r.id === id);
+    const from = panelRows.findIndex((r) => r.id === selected);
+    if (at < 0) return;
+    if (from < 0 || selected === null) {
+      setSelected(id);
+      setMultiSel([]);
+      return;
+    }
+    const run = panelRows.slice(Math.min(at, from), Math.max(at, from) + 1).map((r) => r.id as NodeId);
+    // From a group to a layer of its own, the layers and not the group.
+    const ends = [selected, id];
+    const outer = ends.find((e) => ends.some((o) => isIn(o, e)));
+    const pool = run.filter((one) => one !== outer);
+    const there = new Set(pool);
+    const taken = pool.filter((one) => {
+      for (let up = layerAt(one)?.parent; up !== undefined && up !== session?.root_id; up = layerAt(up)?.parent)
+        if (there.has(up)) return false;
+      return true;
+    });
+    if (!taken.includes(selected)) setSelected(id);
+    const first = taken.includes(selected) ? selected : id;
+    setMultiSel(taken.filter((one) => one !== first));
+  };
+  const isIn = (one: NodeId, group: NodeId): boolean => {
+    for (let up = layerAt(one)?.parent; up !== undefined && up !== session?.root_id; up = layerAt(up)?.parent)
+      if (up === group) return true;
+    return false;
+  };
+
+  /** A press on an eye and a drag down the others: all of them go as the
+   * first went, in one step. They were a press each. */
+  const eyesDone = useRef(0);
+  const onEyeDown = (e: React.PointerEvent, id: NodeId, visible: boolean) => {
+    if (e.button !== 0 || e.altKey || e.pointerType === "touch" || !session) return;
+    const s = session;
+    const by = e.pointerId;
+    const to = !visible;
+    const taken: NodeId[] = [id];
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== by) return;
+      if (ev.buttons === 0) return end();
+      const row = document
+        .elementsFromPoint(ev.clientX, ev.clientY)
+        .find((el) => el.matches("button.visibility"))
+        ?.closest<HTMLElement>("li[data-id]");
+      const over = row ? (Number(row.dataset.id) as NodeId) : null;
+      if (over === null || taken.includes(over)) return;
+      taken.push(over);
+      preview({ Batch: taken.map((one) => ({ SetVisible: { id: one, visible: to } })) });
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      if (taken.length < 2) return;
+      eyesDone.current = Date.now();
+      if (keptPreview(s)) refresh(s);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
   };
 
   /** Typing into a text block on the canvas: which block, and the text as
@@ -13917,18 +14257,43 @@ export function App() {
       fresh: fresh ? session.history_mark() : undefined,
       kept,
     });
-    setTimeout(() => {
+    const take = () => {
       inlineRef.current?.focus();
       if (caret) inlineRef.current?.setSelectionRange(caret[0], caret[1]);
       else inlineRef.current?.select();
+    };
+    // (Not where a press still going on opened it: the rest of the press
+    // gives the focus to the canvas, and left, the box closed at once.)
+    if (fresh && justDropped.current?.pointer === null) takeCaret.current = take;
+    setTimeout(() => {
+      if (document.activeElement !== inlineRef.current) take();
     }, 0);
   };
+  /** The caret into the box as it is drawn, and not a breath later: letters
+   * typed straight after the press are handed over before any timer, and
+   * picked tools. */
+  const takeCaret = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    if (!takeCaret.current || !inlineRef.current) return;
+    takeCaret.current();
+    takeCaret.current = null;
+  });
   const beginInlineRef = useRef(beginInlineText);
   beginInlineRef.current = beginInlineText;
   /** A block just dropped by the Text tool, to open for typing once it
    * is the picked layer (the render after it was added). */
   const typeIntoNewText = useRef<NodeId | null>(null);
+  /** And one that was there, pressed with the Text tool. */
+  const typeIntoText = useRef<NodeId | null>(null);
   useEffect(() => {
+    if (typeIntoText.current === null || selected !== typeIntoText.current) return;
+    typeIntoText.current = null;
+    if (selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) {
+      const end = selectedKind.Text.text.length;
+      beginInlineText(false, [end, end]);
+    }
+  });
+  useLayoutEffect(() => {
     const added = typeIntoNewText.current;
     if (added === null) return;
     // Not for a render from before the press, which can come after it on
@@ -14329,9 +14694,26 @@ export function App() {
     const names = selectionSet.map(
       (id) => layerAt(id)?.name ?? "layer",
     );
-    navigator.clipboard?.writeText(names.join(", ")).catch(() => {
-      /* a browser that will not have it goes on preferring the picture */
-    });
+    const words = names.join(", ");
+    try {
+      localStorage.removeItem(COPIED_WORDS);
+    } catch {
+      /* storage refused */
+    }
+    navigator.clipboard
+      ?.writeText(words)
+      .then(() => {
+        // Told from words copied elsewhere since, by any tab, which are the
+        // newer copy and what a paste is of (`placeWords`).
+        try {
+          localStorage.setItem(COPIED_WORDS, words);
+        } catch {
+          /* storage refused: the layers win */
+        }
+      })
+      .catch(() => {
+        /* a browser that will not have it goes on preferring the picture */
+      });
     // Which tab copied last, for a paste in another to know its own copy
     // is no longer the newest (`pasteClipboard`).
     copiedHere = true;
@@ -14340,6 +14722,44 @@ export function App() {
     } catch {
       /* storage refused: each tab pastes its own copy, as before */
     }
+    return true;
+  };
+
+  /** Words copied in another program, pasted as a block of text in the
+   * middle of the view: whether they were. Not the names a copy of layers
+   * here puts on the clipboard, nor where this editor has copied layers and
+   * could not say so there. */
+  const placeWords = (from: string): boolean => {
+    const words = plainLines(from).replace(/\s+$/, "");
+    if (!session || words.trim() === "") return false;
+    let ours: string | null = null;
+    try {
+      ours = localStorage.getItem(COPIED_WORDS);
+    } catch {
+      ours = null;
+    }
+    if (ours === null ? session.has_clipboard : ours.trim() === words.trim()) return false;
+    const letters = [...words].length;
+    if (letters > 20_000) {
+      alert(`Paste: ${letters.toLocaleString()} letters are more than one block of text holds well. Paste it in parts of up to 20,000.`);
+      return true;
+    }
+    const host = hostRef.current;
+    const middle = host
+      ? [(host.clientWidth / 2 - view.x) / view.zoom, (host.clientHeight / 2 - view.y) / view.zoom]
+      : [docSize[0] / 2, docSize[1] / 2];
+    // A few words stand as a title does; more are set as reading, broken
+    // into lines across most of the page.
+    const long = letters > 40 || words.includes("\n");
+    const size = long
+      ? Math.max(8, Math.round(docSize[0] / 45))
+      : Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01))));
+    const width = long ? Math.round(docSize[0] * 0.7) : 0;
+    dropText(
+      Math.max(0, Math.min(docSize[0] - 1, middle[0] - (long ? width / 2 : (letters * size) / 4))),
+      Math.max(0, Math.min(docSize[1] - 1, middle[1] - (long ? Math.min(docSize[1] / 3, (size * letters) / 90) : size / 2))),
+      { words, size, width },
+    );
     return true;
   };
 
@@ -14481,11 +14901,13 @@ export function App() {
             return;
           }
           if (item.types.includes("text/plain")) {
-            const svg = svgFile(await (await item.getType("text/plain")).text());
+            const words = await (await item.getType("text/plain")).text();
+            const svg = svgFile(words);
             if (svg) {
               placeImageFile(svg);
               return;
             }
+            if (!item.types.some((t) => t.startsWith("image/")) && placeWords(words)) return;
           }
           const kind = item.types.find((t) => t.startsWith("image/"));
           if (kind) {
@@ -14547,6 +14969,17 @@ export function App() {
       // string now, so the two cannot be confused and the order of the
       // rows does not matter.
       const pressedNow = chordFromEvent(e);
+      // Bold, italic and underline while words are being typed, as anywhere
+      // words are: the panel's own buttons, which know what is picked.
+      const styles: Record<string, string> = { "mod+b": "Bold", "mod+i": "Italic", "mod+u": "Underline" };
+      if (e.target instanceof HTMLTextAreaElement && styles[pressedNow] && !chords.byChord[pressedNow] && !chords.menuByChord[pressedNow]) {
+        const button = document.querySelector<HTMLButtonElement>(`.layer-props button[aria-label="${styles[pressedNow]}"]`);
+        if (button) {
+          e.preventDefault();
+          button.click();
+          return;
+        }
+      }
       const fired = chords.byChord[pressedNow];
       // Words picked out of a note or a window are what Copy is for there:
       // the layer's went on the clipboard in their place.
@@ -14607,6 +15040,7 @@ export function App() {
               return;
             }
             pasteSeen.current = false;
+            pasteAsked.current = performance.now();
             window.setTimeout(() => {
               if (!pasteSeen.current) pasteClipboard();
             }, 80);
@@ -14641,7 +15075,10 @@ export function App() {
             openDocument();
             return;
           case "save-as":
+            // In a browser every save is a new file, so this is Save: it did
+            // nothing at all, and work was thought saved that was not.
             if (isTauri()) saveFileAs();
+            else saveFile();
             return;
           case "to-front":
             orderSelected(true);
@@ -16194,17 +16631,26 @@ export function App() {
     box: [number, number, number, number];
     transform: Transform;
     start: [number, number];
+    /** How far the corner itself is from its knob, on the screen: a box's
+     * knobs are set in from its corners (`maskKnobIn`). */
+    inset: [number, number];
   } | null>(null);
 
-  /** The ellipse's box in its own space, and the transform carrying it. */
-  const maskBox = (m: Mask | null): { box: [number, number, number, number]; transform: Transform } | null => {
+  /** The ellipse's or the box's four sides in its own space, and the
+   * transform carrying it. A box had no knobs, and laid over the whole of a
+   * layer it showed nothing had come of it. */
+  const maskBox = (
+    m: Mask | null,
+  ): { box: [number, number, number, number]; transform: Transform; radius: number | null } | null => {
     if (!m || !("Vector" in m.kind)) return null;
     const { shape, transform } = m.kind.Vector;
+    if ("Rect" in shape)
+      return { box: [0, 0, shape.Rect.width, shape.Rect.height], transform, radius: shape.Rect.radius ?? 0 };
     if (!("Ellipse" in shape)) return null;
-    return { box: [0, 0, shape.Ellipse.rx * 2, shape.Ellipse.ry * 2], transform };
+    return { box: [0, 0, shape.Ellipse.rx * 2, shape.Ellipse.ry * 2], transform, radius: null };
   };
 
-  const onMaskHandleDown = (e: React.PointerEvent, corner: Handle | "move") => {
+  const onMaskHandleDown = (e: React.PointerEvent, corner: Handle | "move", inset: [number, number] = [0, 0]) => {
     if (handleRefuses(e, true)) return;
     if (!session || selected === null || !selectedMask || heldByLock(selected)) return;
     const held = maskBox(selectedMask);
@@ -16217,6 +16663,7 @@ export function App() {
       box: held.box,
       transform: held.transform,
       start: layerPoint(e),
+      inset,
     };
     (e.target as Element).setPointerCapture(e.pointerId);
   };
@@ -16237,7 +16684,8 @@ export function App() {
       // The pointer read in the mask's own space, where the box is
       // upright; the corner across from the one held stays put.
       const inv = invertT(t)!;
-      const [px, py] = layerPoint(atKnob(e));
+      const knob = atKnob(e);
+      const [px, py] = layerPoint({ clientX: knob.clientX + drag.inset[0], clientY: knob.clientY + drag.inset[1] });
       const [qx, qy] = [inv.a * px + inv.c * py + inv.e, inv.b * px + inv.d * py + inv.f];
       const west = drag.corner === "nw" || drag.corner === "sw";
       const north = drag.corner === "nw" || drag.corner === "ne";
@@ -16246,6 +16694,8 @@ export function App() {
       [y0, y1] = [Math.min(qy, fy), Math.max(qy, fy)];
       transform = { ...t, e: t.a * x0 + t.c * y0 + t.e, f: t.b * x0 + t.d * y0 + t.f };
     }
+    const [w, h] = [Math.max(MIN_SIZE, x1 - x0), Math.max(MIN_SIZE, y1 - y0)];
+    const radius = maskBox(drag.mask)?.radius ?? null;
     preview({
       SetMask: {
         id: selected,
@@ -16253,12 +16703,10 @@ export function App() {
           ...drag.mask,
           kind: {
             Vector: {
-              shape: {
-                Ellipse: {
-                  rx: Math.max(MIN_SIZE, x1 - x0) / 2,
-                  ry: Math.max(MIN_SIZE, y1 - y0) / 2,
-                },
-              },
+              shape:
+                radius === null
+                  ? { Ellipse: { rx: w / 2, ry: h / 2 } }
+                  : { Rect: { width: w, height: h, radius } },
               transform,
             },
           },
@@ -17018,6 +17466,19 @@ export function App() {
     // with an adjustment Only on it, a frequency-separation pair — which
     // came out twelve pixels off the photograph it was made over.
     const inPlace = ids.every((id) => pictorial(id));
+    // With a region picked out, what of the layer is inside it.
+    if (aboutRegion()) {
+      try {
+        const made = Array.from(session.duplicate_region(selected!)) as NodeId[];
+        for (const copy of made) madeOver(session, copy, selected, selectionSet);
+        setSelected(made[0] ?? null);
+        setMultiSel(made.slice(1));
+        refresh(session);
+      } catch (err) {
+        alert(`Duplicate: ${said(err)}`);
+      }
+      return;
+    }
     try {
       const copies = Array.from(
         session.duplicate_nodes(new Float64Array(ids), !inPlace),
@@ -17924,7 +18385,16 @@ export function App() {
     if (!f || f.length < 4 || layerAt(board.id)?.parent !== session.root_id) return [];
     return layers.filter((l, i) => {
       if (i > at || l.parent !== session.root_id || !l.visible || l.kind === "artboard") return false;
-      if (["adjustment", "filter"].includes(l.kind)) return false;
+      // An adjustment over the page changes the frame under it as much as a
+      // photograph laid there: a contact sheet under a black and white was
+      // written in colour, with nothing asked. (One wearing a mask is where
+      // that shows.)
+      if (["adjustment", "filter"].includes(l.kind)) {
+        const on = session.shown_bounds_of(l.id);
+        return (
+          !on || on.length < 4 || (on[0] < f[0] + f[2] && on[0] + on[2] > f[0] && on[1] < f[1] + f[3] && on[1] + on[3] > f[1])
+        );
+      }
       const b = session.shown_bounds_of(l.id);
       if (!b || b.length < 4) return false;
       const w = Math.min(b[0] + b[2], f[0] + f[2]) - Math.max(b[0], f[0]);
@@ -18434,7 +18904,12 @@ export function App() {
   const [pdfDrawing, setPdfDrawing] = useState<{ name: string; stop: () => void; reading?: boolean } | null>(null);
   /** What a file had that did not come across as itself (a Photoshop
    * file's effects, adjustments, drawn shapes), said once it is in. */
-  const [importNotes, setImportNotes] = useState<{ name: string; notes: string[] } | null>(null);
+  const [importNotes, setImportNotes] = useState<{
+    name: string;
+    notes: string[];
+    /** A Photoshop file's own picture of itself, which came in hidden. */
+    drawn?: NodeId;
+  } | null>(null);
   /** A PDF or Illustrator file waiting to be told which page, and at
    * what resolution, it comes in as. */
   const [pdfAsk, setPdfAsk] = useState<{
@@ -18449,9 +18924,36 @@ export function App() {
 
   /** After it is placed: pick it, and frame the page if the page took
    * the picture's size with it. */
+  /** Where on the page each file was let go of, for one that was dropped. */
+  const droppedAt = useRef(new WeakMap<File, [number, number]>());
+  /** Put what was just placed where it was dropped: its middle there, as
+   * near as keeps it on the page — or on the frame it was dropped over, taken
+   * down to fit one smaller than it is. It was laid in the middle of the page
+   * wherever it was dropped, and eight photographs dropped on a board of
+   * eight frames were one pile. */
+  const bringTo = (s: WasmSession, id: number, [x, y]: [number, number]) => {
+    const b = boxOf(s.bounds_of(id));
+    if (!b) return;
+    const [w, h] = [b[2] - b[0], b[3] - b[1]];
+    const frame = s.frame_under(x, y, Float64Array.of(id));
+    const room = (frame >= 0 && boxOf(s.bounds_of(frame))) || [0, 0, s.width, s.height];
+    const [rw, rh] = [room[2] - room[0], room[3] - room[1]];
+    const k = frame >= 0 && w > 0 && h > 0 ? Math.min(1, rw / w, rh / h) : 1;
+    // One larger than the page is left as it lies across it.
+    const along = (at: number, size: number, from: number, span: number, lies: number) =>
+      size > span + 0.5 ? (k < 1 ? from : lies) : Math.min(from + span - size, Math.max(from, at - size / 2));
+    const nx = along(x, w * k, room[0], rw, b[0]);
+    const ny = along(y, h * k, room[1], rh, b[1]);
+    if (k === 1 && Math.abs(nx - b[0]) < 0.01 && Math.abs(ny - b[1]) < 0.01) return;
+    const t = toTransform(s.transform_of(id));
+    const transform = { a: t.a * k, b: t.b * k, c: t.c * k, d: t.d * k, e: nx + (t.e - b[0]) * k, f: ny + (t.f - b[1]) * k };
+    s.apply(commandJson({ SetTransform: { id: id as NodeId, transform } }));
+    s.merge_last();
+  };
   const placed = useCallback(
-    (id: number, was: [number, number]) => {
+    (id: number, was: [number, number], at?: [number, number]) => {
       if (!session) return;
+      if (at && session.width === was[0] && session.height === was[1]) bringTo(session, id, at);
       // Into the frame it was put down over, as a pasted layer goes: a
       // picture pasted from another program, dropped or placed over a
       // frame stayed on the page above it, and the frame's export left
@@ -18617,7 +19119,7 @@ export function App() {
           if (kind === "svg") id = session.place_svg(raw, file.name || "Pasted drawing");
           else if (kind === "psd") id = session.place_psd(raw, name);
           else id = session.place_image(picture, name);
-          placed(id, was);
+          placed(id, was, droppedAt.current.get(file));
           // Placed on an empty page, the engine opens it (the page takes
           // its size and the step is "Open"): the document is then named
           // after it too, as File › Open names it, rather than saving as
@@ -18668,7 +19170,11 @@ export function App() {
           }
           if (kind === "psd" || kind === "picture" || kind === "svg") {
             const notes = JSON.parse(session.import_notes()) as string[];
-            setImportNotes(notes.length > 0 ? { name, notes } : null);
+            const drawn =
+              kind === "psd"
+                ? (JSON.parse(session.layers_json()) as LayerInfo[]).filter((l) => l.name === "As Photoshop drew it").pop()
+                : undefined;
+            setImportNotes(notes.length > 0 ? { name, notes, drawn: drawn?.id as NodeId | undefined } : null);
           }
         } catch (err) {
           alert(kind === "picture" ? unreadable(name, raw, err, verb) : `Could not ${verb} ${name}: ${said(err)}`);
@@ -19614,7 +20120,42 @@ export function App() {
    * placing them would put them into the session the open just replaced. */
   const onHostDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    takeFiles(Array.from(e.dataTransfer.files));
+    const files = Array.from(e.dataTransfer.files);
+    // (Let go of beside the page, it goes to the middle of it.)
+    const there = session ? docPoint(e) : null;
+    const at = session && there && there[0] >= 0 && there[1] >= 0 && there[0] <= session.width && there[1] <= session.height ? there : null;
+    // Several together are each a step down and along from the last, that
+    // all of them can be seen and taken hold of.
+    const dropped = (all: File[]) => {
+      if (at)
+        all.forEach((f, i) =>
+          droppedAt.current.set(f, [at[0] + (i * 28) / view.zoom, at[1] + (i * 28) / view.zoom]),
+        );
+      void takeFiles(all);
+    };
+    if (files.length > 0) return dropped(files);
+    // A picture dragged from another page comes as its address, or as the
+    // picture's own bytes written out in one: neither was taken, unsaid.
+    const html = e.dataTransfer.getData("text/html");
+    const shown = html ? new DOMParser().parseFromString(html, "text/html").querySelector("img")?.getAttribute("src") : null;
+    const listed = e.dataTransfer.getData("text/uri-list").split(/\r?\n/).find((l) => l && !l.startsWith("#"));
+    const from = shown && /^(https?|data|blob):/i.test(shown) ? shown : listed;
+    if (!from || !/^(https?|data):/i.test(from)) return;
+    void (async () => {
+      try {
+        const got = await fetch(from, { credentials: "omit", referrerPolicy: "no-referrer" });
+        const blob = await got.blob();
+        if (!got.ok || !/^image\//.test(blob.type)) throw new Error("not a picture");
+        const last = /^data:/i.test(from) ? "" : decodeURIComponent(new URL(from).pathname.split("/").pop() ?? "");
+        dropped([new File([blob], last || "Picture", { type: blob.type })]);
+      } catch {
+        alert(
+          shown || /\.(png|jpe?g|gif|webp|svg|avif|bmp)([?#]|$)/i.test(from)
+            ? "The site that picture is on does not hand it to other pages. Copy the picture there and paste it here, or save it and drop the file."
+            : "What was dropped is a link, not a picture.",
+        );
+      }
+    })();
   };
 
   /** Until the windows are closed, for files that wait on them: said in the
@@ -20275,7 +20816,15 @@ export function App() {
         pasteFromMenuRef.current();
         return;
       }
-      if (!image) return;
+      if (!image) {
+        // Words, where they were asked for by the chord: a middle button on
+        // Linux sends what is selected anywhere, as the view is dragged.
+        if (performance.now() - pasteAsked.current < 500 && placeWords(words)) {
+          pasteSeen.current = true;
+          e.preventDefault();
+        }
+        return;
+      }
       pasteSeen.current = true;
       e.preventDefault();
       placeImageFile(image);
@@ -21205,6 +21754,82 @@ export function App() {
     });
   }, [menuShape]);
 
+  /** What some tools are told: how far the wand's colour may stray, and
+   * whether it keeps to the run of pixels clicked or takes the colour wherever
+   * it is; how many sides, or points; what the crop is held to. */
+  const wandToleranceBox = (
+            <NumberField
+              className="tool-number"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(wandTolerance * 100)}
+              title="How far the colour may stray, in percent"
+              aria-label="Wand tolerance"
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
+              onValue={(v) => setWandTolerance(v / 100)}
+            />
+  );
+  const wandReachBox = (
+            <select
+              className="tool-ratio"
+              value={wandTouching ? "touching" : "anywhere"}
+              onChange={(e) => setWandTouching(e.target.value === "touching")}
+              title="Whether to keep to the run of pixels clicked, or take that colour wherever it is on the page"
+              aria-label="Wand reach"
+            >
+              <option value="touching">Touching</option>
+              <option value="anywhere">Anywhere</option>
+            </select>
+  );
+  const sidesBox = (
+            <NumberField
+              className="tool-number"
+              min={3}
+              max={24}
+              integer
+              value={sides}
+              onValue={setSides}
+              title={tool === "Star" ? "Points" : "Sides"}
+              aria-label={tool === "Star" ? "Points" : "Sides"}
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
+            />
+  );
+  const cropRatioBox = (
+            <select
+              className="tool-ratio"
+              value={cropRatio}
+              onChange={(e) => {
+                setCropRatio(e.target.value);
+                // A frame already drawn takes it: the largest of that ratio
+                // inside what is framed, about its middle. Left as it was, it
+                // showed one crop and Crop made another. Inside the frame as
+                // it was drawn, not as the last ratio tried left it: each
+                // tried cut it down further, to a stamp by the end of the list.
+                if (!cropFrame || cropFrame[2] <= 0 || cropFrame[3] <= 0) return;
+                const f = cropRefit.current?.shown === cropFrame ? cropRefit.current.drawn : cropFrame;
+                const ratio = cropRatioOf(e.target.value, docSize);
+                let shown = f;
+                if (ratio) {
+                  const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
+                  shown = [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
+                }
+                cropRefit.current = { drawn: f, shown };
+                setCropFrame(shown);
+              }}
+              title="Hold the crop to a ratio"
+              aria-label="Crop ratio"
+            >
+              {Object.keys(CROP_RATIOS).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+  );
+
   return (
     <div className="editor">
       {importing && (
@@ -21236,9 +21861,22 @@ export function App() {
       )}
       {importNotes && (
         <div className="recover import-notes" role="status" aria-label="Import notes">
+          {/* (A Photoshop file's notes name what is not as it was, and said
+              alone — "the effects on Mark" — said nothing of what had
+              become of it, nor of the right picture lying hidden.) */}
           <span>
-            {importNotes.name}: {importNotes.notes.join("; ")}
+            {importNotes.drawn === undefined
+              ? `${importNotes.name}: ${importNotes.notes.join("; ")}`
+              : `${importNotes.name} is not all here as it was in Photoshop. Left out or changed: ${importNotes.notes.join("; ")}. Photoshop’s own picture of it is in the hidden layer “As Photoshop drew it”.`}
           </span>
+          {importNotes.drawn !== undefined && layerAt(importNotes.drawn)?.visible === false && (
+            <button
+              type="button"
+              onClick={() => run({ SetVisible: { id: importNotes.drawn!, visible: true } })}
+            >
+              Show it
+            </button>
+          )}
           <button type="button" onClick={() => setImportNotes(null)}>
             OK
           </button>
@@ -22774,35 +23412,14 @@ export function App() {
               }}
             />
           )}
-          {/* How far the wand's colour may stray. Only while it is the
-              tool in hand, like the sides box below. */}
-          {tool === "Wand" && (
-            <NumberField
-              className="tool-number"
-              min={0}
-              max={100}
-              step={1}
-              value={Math.round(wandTolerance * 100)}
-              title="How far the colour may stray, in percent"
-              aria-label="Wand tolerance"
-              // A tool's setting, not a step: its own undo takes it back.
-              data-own-undo=""
-              onValue={(v) => setWandTolerance(v / 100)}
-            />
-          )}
-          {/* And whether it is a question about the run of pixels the
-              click landed in or about the colour wherever it is. */}
-          {tool === "Wand" && (
-            <select
-              className="tool-ratio"
-              value={wandTouching ? "touching" : "anywhere"}
-              onChange={(e) => setWandTouching(e.target.value === "touching")}
-              title="Whether to keep to the run of pixels clicked, or take that colour wherever it is on the page"
-              aria-label="Wand reach"
-            >
-              <option value="touching">Touching</option>
-              <option value="anywhere">Anywhere</option>
-            </select>
+          {/* What a tool in hand is told, on a phone: elsewhere it is in the
+              strip over the canvas, named (`tool-options`). Here at the
+              rail's foot it was below the edge of most windows. */}
+          {compact && tool === "Wand" && (
+            <>
+              {wandToleranceBox}
+              {wandReachBox}
+            </>
           )}
           {/* Picking the subject out of a photograph, and how far a
               colour may stray from one the picture's edge shows and
@@ -22861,54 +23478,8 @@ export function App() {
               })}
             </div>
           )}
-          {(tool === "Polygon" || tool === "Star") && (
-            <NumberField
-              className="tool-number"
-              min={3}
-              max={24}
-              integer
-              value={sides}
-              onValue={setSides}
-              title={tool === "Star" ? "Points" : "Sides"}
-              aria-label={tool === "Star" ? "Points" : "Sides"}
-              // A tool's setting, not a step: its own undo takes it back.
-              data-own-undo=""
-            />
-          )}
-          {/* What the crop is held to. Only while the crop tool is in
-              hand, like the number of sides above it. */}
-          {tool === "Crop" && (
-            <select
-              className="tool-ratio"
-              value={cropRatio}
-              onChange={(e) => {
-                setCropRatio(e.target.value);
-                // A frame already drawn takes it: the largest of that ratio
-                // inside what is framed, about its middle. Left as it was, it
-                // showed one crop and Crop made another. Inside the frame as
-                // it was drawn, not as the last ratio tried left it: each
-                // tried cut it down further, to a stamp by the end of the list.
-                if (!cropFrame || cropFrame[2] <= 0 || cropFrame[3] <= 0) return;
-                const f = cropRefit.current?.shown === cropFrame ? cropRefit.current.drawn : cropFrame;
-                const ratio = cropRatioOf(e.target.value, docSize);
-                let shown = f;
-                if (ratio) {
-                  const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
-                  shown = [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
-                }
-                cropRefit.current = { drawn: f, shown };
-                setCropFrame(shown);
-              }}
-              title="Hold the crop to a ratio"
-              aria-label="Crop ratio"
-            >
-              {Object.keys(CROP_RATIOS).map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          )}
+          {compact && (tool === "Polygon" || tool === "Star") && sidesBox}
+          {compact && tool === "Crop" && cropRatioBox}
           {/* A kept frame is taken, or let go, here as well as by Enter
               and Escape — for a hand without a keyboard. (A finger has
               the larger pair beside the frame: these are 19 pixels tall and
@@ -23194,7 +23765,10 @@ export function App() {
               of the canvas. It had been squeezed into the foot of the
               rail as a bare number and an unlabelled slider, two and a
               half rem wide. A press here never reaches the canvas. */}
-          {(painting || cloning || tool === "Brush") && (
+          {(painting ||
+            cloning ||
+            tool === "Brush" ||
+            (!compact && ["Fill", "Wand", "Crop", "Polygon", "Star"].includes(tool))) && (
             <div
               className="tool-options"
               role="toolbar"
@@ -23202,6 +23776,37 @@ export function App() {
               onPointerDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.stopPropagation()}
             >
+              {/* The colour first: it was only at the foot of the rail, below
+                  the edge of a laptop's window, and a brush painted in blue
+                  with nothing in sight to change it. */}
+              {!compact && ["Paint", "Brush", "Fill"].includes(tool) && (
+                <label className="tool-option">
+                  Colour
+                  <input
+                    type="color"
+                    value={fill}
+                    onChange={(e) => {
+                      setFill(e.target.value);
+                      setInkFrom(null);
+                    }}
+                    title="The colour to paint with"
+                    aria-label="Paint colour"
+                    className="fill-swatch"
+                  />
+                </label>
+              )}
+              {!compact && tool === "Wand" && (
+                <>
+                  <label className="tool-option">Tolerance {wandToleranceBox}%</label>
+                  <label className="tool-option">Take {wandReachBox}</label>
+                </>
+              )}
+              {!compact && (tool === "Polygon" || tool === "Star") && (
+                <label className="tool-option">
+                  {tool === "Star" ? "Points" : "Sides"} {sidesBox}
+                </label>
+              )}
+              {!compact && tool === "Crop" && <label className="tool-option">Ratio {cropRatioBox}</label>}
               {(painting || cloning) && (
                 <>
                   <label className="tool-option">
@@ -24603,17 +25208,31 @@ export function App() {
               at(x0, y1),
             ];
             const centre = at((x0 + x1) / 2, (y0 + y1) / 2);
+            // A box's knobs stand in from its corners, and the one that
+            // moves it in from its foot: over a whole picture its corners are
+            // the picture's own, which are for sizing that, and the middle of
+            // a piece cut out of one is where the piece is taken hold of.
+            const box = held.radius !== null;
+            const inward = (pt: [number, number], by: number): [number, number] => {
+              const [dx, dy] = [centre[0] - pt[0], centre[1] - pt[1]];
+              const far = Math.hypot(dx, dy) || 1;
+              const k = Math.min(by, far * 0.6) / far;
+              return [pt[0] + dx * k, pt[1] + dy * k];
+            };
+            const foot = at((x0 + x1) / 2, y1);
             const knob = (
               key: string,
               pt: [number, number],
               corner: Handle | "move",
+              of: [number, number] = pt,
             ) => (
               <div
                 key={key}
                 className={corner === "move" ? "mask-move" : "mask-handle"}
                 data-mask={key}
+                title={corner === "move" ? "Move the mask" : "Size the mask"}
                 style={{ left: pt[0], top: pt[1] }}
-                onPointerDown={(e) => onMaskHandleDown(e, corner)}
+                onPointerDown={(e) => onMaskHandleDown(e, corner, [of[0] - pt[0], of[1] - pt[1]])}
                 onPointerMove={onMaskHandleMove}
                 onPointerUp={onMaskHandleUp}
               />
@@ -24625,18 +25244,34 @@ export function App() {
                       screen whole: worked out from the corners as an
                       upright ellipse, one in a turned group came out a
                       sliver. */}
-                  <ellipse
-                    className="mask-outline"
-                    vectorEffect="non-scaling-stroke"
-                    transform={`matrix(${p.a * view.zoom} ${p.b * view.zoom} ${p.c * view.zoom} ${p.d * view.zoom} ${view.x + p.e * view.zoom} ${view.y + p.f * view.zoom})`}
-                    cx={(x0 + x1) / 2}
-                    cy={(y0 + y1) / 2}
-                    rx={Math.abs(x1 - x0) / 2}
-                    ry={Math.abs(y1 - y0) / 2}
-                  />
+                  {box ? (
+                    <rect
+                      className="mask-outline"
+                      vectorEffect="non-scaling-stroke"
+                      transform={`matrix(${p.a * view.zoom} ${p.b * view.zoom} ${p.c * view.zoom} ${p.d * view.zoom} ${view.x + p.e * view.zoom} ${view.y + p.f * view.zoom})`}
+                      x={x0}
+                      y={y0}
+                      width={x1 - x0}
+                      height={y1 - y0}
+                      rx={held.radius ?? 0}
+                    />
+                  ) : (
+                    <ellipse
+                      className="mask-outline"
+                      vectorEffect="non-scaling-stroke"
+                      transform={`matrix(${p.a * view.zoom} ${p.b * view.zoom} ${p.c * view.zoom} ${p.d * view.zoom} ${view.x + p.e * view.zoom} ${view.y + p.f * view.zoom})`}
+                      cx={(x0 + x1) / 2}
+                      cy={(y0 + y1) / 2}
+                      rx={Math.abs(x1 - x0) / 2}
+                      ry={Math.abs(y1 - y0) / 2}
+                    />
+                  )}
                 </svg>
-                {knob("move", centre, "move")}
-                {HANDLES.map((c, i) => knob(c, quad[HANDLE_CORNER[i]], c))}
+                {box ? knob("move", inward(foot, 18), "move") : knob("move", centre, "move")}
+                {HANDLES.map((c, i) => {
+                  const corner = quad[HANDLE_CORNER[i]];
+                  return knob(c, box ? inward(corner, 18) : corner, c, corner);
+                })}
               </>
             );
           })()}
@@ -25049,7 +25684,7 @@ export function App() {
                   layerDrag?.over === l.id && layerDrag.id !== l.id
                     ? `drop-${layerDrag.where}`
                     : "",
-                  layerDrag?.id === l.id ? "dragging" : "",
+                  layerDrag && (layerDrag.id === l.id || (pickedSet.has(layerDrag.id) && pickedSet.has(l.id))) ? "dragging" : "",
                 ]
                   .filter(Boolean)
                   .join(" ")}
@@ -25076,8 +25711,8 @@ export function App() {
                 ]
                   .filter(Boolean)
                   .join(", ")}
-                // Tab reaches a row; Enter picks it (with Ctrl or Shift,
-                // adds it) and F2 renames it. Not Space nor the arrows: a
+                // Tab reaches a row; Enter picks it (with Ctrl, adds it, and
+                // with Shift, all from the picked one to it) and F2 renames it. Not Space nor the arrows: a
                 // row keeps the caret after a click, and Space held pans
                 // the view and the arrows nudge the picked layer.
                 onKeyDown={(e) => {
@@ -25085,7 +25720,9 @@ export function App() {
                   if (e.key === "Enter") {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                    if (e.shiftKey && !e.ctrlKey && !e.metaKey && !coarse) {
+                      pickRowsTo(l.id);
+                    } else if (e.ctrlKey || e.metaKey || e.shiftKey) {
                       // As a click with them held: the primary let go of,
                       // the next picked takes its place.
                       if (l.id === selected) {
@@ -25148,11 +25785,11 @@ export function App() {
                 }}
                 onClick={(e) => {
                   if (Date.now() - layerDragDone.current < 300) return;
-                  if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                    // Toggle in the multi-selection. Shift does it too,
-                    // since that is what it does on the canvas and a
-                    // modifier should not change its mind between one
-                    // half of the window and the other — the primary
+                  // (The Shift a touch screen holds down adds one at a time still.)
+                  if (e.shiftKey && !e.ctrlKey && !e.metaKey && !coarse) {
+                    pickRowsTo(l.id);
+                  } else if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                    // Toggle in the multi-selection — the primary
                     // too: let go of, the next picked becomes primary.
                     if (l.id === selected) {
                       if (multiSel.length === 0) return;
@@ -25202,8 +25839,14 @@ export function App() {
                 )}
                 <button
                   className={`visibility${solo === l.id ? " active" : ""}`}
+                  onPointerDown={(e) => {
+                    // The eye's own press: it is not a drag of the row.
+                    if (e.pointerType !== "touch") e.stopPropagation();
+                    onEyeDown(e, l.id, l.visible);
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (Date.now() - eyesDone.current < 300) return;
                     // Alt on the eye asks the other question the eye is
                     // about: not "is this one shown" but "what does this
                     // one look like by itself". Alt again puts the page
@@ -25756,6 +26399,7 @@ export function App() {
                   label="Opacity"
                   value={Math.round((opacityDraft ?? selectedLayer.opacity) * 100)}
                   unit="%"
+                  at={(v) => v / 100}
                   mixed={
                     opacityDraft === null &&
                     selectionSet.some((id) => layerAt(id)?.opacity !== selectedLayer.opacity)
@@ -26176,6 +26820,48 @@ export function App() {
                     Mask moves with the layer
                   </label>
                 )}
+              {maskBox(selectedMask)?.radius != null && (
+                <label className="row">
+                  Corners
+                  <StretchRange
+                    min={0}
+                    max={Math.max(1, Math.round(Math.min(...maskBox(selectedMask)!.box.slice(2)) / 2))}
+                    step={1}
+                    value={Math.round(maskBox(selectedMask)!.radius!)}
+                    aria-label="Mask corner radius"
+                    disabled={heldByLock(selectedLayer.id)}
+                    onValue={(v) => {
+                      const held = maskBox(selectedMask);
+                      if (!session || !held) return;
+                      const whole = JSON.parse(session.mask_json(selectedLayer.id)) as Mask;
+                      preview({
+                        SetMask: {
+                          id: selectedLayer.id,
+                          mask: {
+                            ...whole,
+                            kind: {
+                              Vector: {
+                                shape: { Rect: { width: held.box[2], height: held.box[3], radius: v } },
+                                transform: held.transform,
+                              },
+                            },
+                          },
+                        },
+                      });
+                    }}
+                    onPointerUp={() => {
+                      if (session && keptPreview(session)) refresh(session);
+                    }}
+                    onKeyUp={() => {
+                      if (session && keptPreview(session)) refresh(session);
+                    }}
+                    onBlur={() => {
+                      if (session?.previewing() && keptPreview(session)) refresh(session);
+                    }}
+                  />
+                  <span className="num">{Math.round(maskBox(selectedMask)!.radius!)}</span>
+                </label>
+              )}
               {/* How far the mask's edge is softened over. A region
                   picked out of a photograph almost never wants the edge
                   the marquee drew, and a layer masked into another wants
@@ -26403,7 +27089,11 @@ const keyHelp = (
       ["Drag on bare canvas", "A band picks everything it touches"],
       ["Shift-drag a band", "Adds to what is picked"],
       ["Shift-click a layer", "Adds it to the selection, or takes it out"],
+      ["Drag down the eyes", "Hides or shows each layer passed over"],
       ["Ctrl-click a row", "The same, in the layer panel"],
+      ["Shift-click a row", "Every layer from the picked one to it"],
+      ["Double-click a group", "Go into it: the layers in it are picked one by one"],
+      ["Ctrl-click a layer in a group", "Pick that layer rather than the group"],
       ["Double-click text", "Type into it on the canvas"],
       ["Right-click", "What can be done with what is under the pointer"],
       ["Escape", "Let go of the selection"],
@@ -27653,7 +28343,7 @@ function RawDevelopDialog({
             {/* Double-clicked, the light goes back to the camera's own, as
                 every other slider here goes back to where it began. */}
             <label onDoubleClick={asShot} title="Double-click to put it back as shot">
-              <SliderHead label="Temperature" value={white[0]} unit=" K" />
+              <SliderHead label="Temperature" value={white[0]} unit=" K" at={kelvinToSlider} />
               <input
                 type="range"
                 min={0}
@@ -30427,6 +31117,30 @@ function KindProps({
   /** The run of typing under way in the Text box: when its last letter came,
    * and how many have. */
   const typingRun = useRef({ at: 0, letters: 0 });
+  /** The Text box, and the words it last showed: undone or redone, its value
+   * is set from outside and the browser puts the caret at the end, so a slip
+   * put right in the middle of a paragraph was typed after its last word. The
+   * caret goes where the change was. */
+  const textBox = useRef<HTMLTextAreaElement>(null);
+  const textShown = useRef<string | null>(null);
+  const textTyped = useRef(false);
+  useLayoutEffect(() => {
+    const el = textBox.current;
+    const was = textShown.current;
+    const typed = textTyped.current;
+    textShown.current = el ? el.value : null;
+    textTyped.current = false;
+    if (!el || was === null || was === el.value || typed || document.activeElement !== el) return;
+    const now = el.value;
+    const most = Math.min(was.length, now.length);
+    let head = 0;
+    while (head < most && was[head] === now[head]) head++;
+    let tail = 0;
+    while (tail < most - head && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+    const at = now.length - tail;
+    el.setSelectionRange(at, at);
+    textSelections.set(el, [at, at]);
+  });
   const wellInHand = wellFor !== null && wellFor === layer;
   const setWellInHand = (on: boolean) => setWellFor(on ? (layer ?? null) : null);
   if (typeof kind !== "object") return null;
@@ -31245,10 +31959,12 @@ function KindProps({
         <label>
           Text
           <textarea
+            ref={textBox}
             value={t.text}
             rows={2}
             onChange={(e) => {
               const el = e.target;
+              textTyped.current = true;
               // Typing is written down a run at a time — a breath between two,
               // a new line, a word's end once there are a few — each a step
               // to take back. All of it since the box was clicked into was

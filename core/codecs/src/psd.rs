@@ -406,6 +406,8 @@ struct Record {
     held_channels: bool,
     adjustment: bool,
     effects: bool,
+    /// Its words are text, which come in as the pixels they were drawn in.
+    text: bool,
     /// Whether it is a fill, or a shape, which is one cut to a path: its
     /// pixels are what it draws, path and border and all.
     fills: bool,
@@ -1287,6 +1289,12 @@ fn read_layers(
         if rec.effects {
             lost.push(format!("the effects on \"{}\"", rec.name));
         }
+        if rec.text {
+            lost.push(format!(
+                "the text \"{}\", which comes in as a picture of its words",
+                rec.name
+            ));
+        }
         if rec.drawn && px.is_none() && matches!(rec.section, Section::Pixels) {
             lost.push(format!(
                 "the shape \"{}\", which the file keeps as a drawing and not as pixels",
@@ -1623,6 +1631,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
     let mut fill = 1.0f32;
     let mut adjustment = false;
     let mut effects = false;
+    let mut text = false;
     let mut drawn = false;
     let mut fills = false;
     let mut vector = None;
@@ -1677,6 +1686,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
             b"iOpa" => fill = d.u8().unwrap_or(255) as f32 / 255.0,
             b"clbl" => clips_as_group = d.u8().unwrap_or(1) != 0,
             b"lfx2" | b"lrFX" | b"lmfx" | b"lfxs" => effects = true,
+            b"TySh" | b"tySh" => text = true,
             // Which channels it is not drawn into, where there are any.
             b"brst" => held_channels = n > 0,
             b"vmsk" | b"vsms" => {
@@ -1725,6 +1735,7 @@ fn read_record(r: &mut R, big: bool) -> Result<Record, CodecError> {
         held_channels,
         adjustment,
         effects,
+        text,
         drawn,
         fills,
         density,
