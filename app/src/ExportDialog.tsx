@@ -557,6 +557,35 @@ export function ExportDialog({
       return 0;
     }
   }, [session]);
+  /** The sides of the page its artwork comes to and does not go past as far as
+   * the bleed asked for: a photograph the size of the page was printed with a
+   * white rim, and nothing had said so. */
+  const bareSides = useMemo((): string[] => {
+    if (format !== "pdf" || !(prefs.pdfBleed > 0) || area !== "page") return [];
+    try {
+      const shown = (JSON.parse(session.layers_json()) as { id: number; visible: boolean; depth: number; kind: string }[]).filter(
+        (l) => l.visible && l.depth === 0 && l.kind !== "adjustment" && l.kind !== "filter",
+      );
+      const [w, h, past] = [session.width, session.height, (prefs.pdfBleed / 25.4) * (session.dpi || 72) * 0.9];
+      let [left, top, right, foot] = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const l of shown) {
+        const b = session.drawn_bounds_of(l.id);
+        if (b.length !== 4) continue;
+        left = Math.min(left, b[0]!);
+        top = Math.min(top, b[1]!);
+        right = Math.max(right, b[0]! + b[2]!);
+        foot = Math.max(foot, b[1]! + b[3]!);
+      }
+      return [
+        left < 1 && left > -past ? "left" : "",
+        top < 1 && top > -past ? "top" : "",
+        right > w - 1 && right < w + past ? "right" : "",
+        foot > h - 1 && foot < h + past ? "bottom" : "",
+      ].filter(Boolean);
+    } catch {
+      return [];
+    }
+  }, [session, format, area, prefs.pdfBleed]);
   /** What no format will have as it should be: pictures kept unread, and
    * letters no font here has. */
   const lacks = useMemo(
@@ -1291,6 +1320,12 @@ export function ExportDialog({
           </div>
         )}
 
+        {format === "pdf" && prefs.pdfBleed > 0 && bareSides.length > 0 && (
+          <p className="modal-aside" role="status" aria-label="Bleed">
+            What is on the page ends at its {bareSides.length === 4 ? "edges" : `${bareSides.join(" and ")} edge`}, so the bleed past{" "}
+            {bareSides.length === 1 || bareSides.length === 4 ? "it" : "them"} will be white: draw it {prefs.pdfBleed} mm past the page.
+          </p>
+        )}
         </div>
         </div>
 

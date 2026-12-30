@@ -2138,6 +2138,24 @@ body {
   pointer-events: none;
 }
 
+/* The edges of the frames, over the page: a grey that shows on white and on
+   black, thin enough to stay out of the way. */
+.frame-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 1;
+}
+
+.frame-edges polygon {
+  fill: none;
+  stroke: rgb(128 128 128 / 0.55);
+  stroke-width: 1;
+}
+
 .ants {
   position: absolute;
   inset: 0;

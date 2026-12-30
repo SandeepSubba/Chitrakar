@@ -2132,7 +2132,122 @@ struct Shaped {
 /// way a typesetter letter-spaces: between the glyphs, never inside a
 /// ligature's own shape.
 fn shape_line(line: &str, at: usize, spec: &TextSpec, scale: f32) -> (Vec<Shaped>, f32) {
+    if line.contains('\t') {
+        if let Some(stops) = tab_stops(line, at, spec, scale) {
+            return shape_cells(line, at, spec, scale, &stops);
+        }
+    }
     shape_line_in(line, at, spec, scale, None)
+}
+
+/// A line of a block with tabs in it, each stretch between them set where its
+/// column starts (`tab_stops`): a list of prices typed as it is in Word, or
+/// pasted from a table, lines up.
+fn shape_cells(
+    line: &str,
+    at: usize,
+    spec: &TextSpec,
+    scale: f32,
+    stops: &[f32],
+) -> (Vec<Shaped>, f32) {
+    let mut glyphs = Vec::new();
+    let mut width = 0f32;
+    let mut from = 0usize;
+    let cells = line.split('\t').count();
+    for (k, cell) in line.split('\t').enumerate() {
+        let start = stops.get(k).copied().unwrap_or(width).max(width);
+        let (mut set, w) = shape_line_in(cell, at + from, spec, scale, None);
+        for g in &mut set {
+            g.x += start;
+            g.cluster += from;
+        }
+        glyphs.append(&mut set);
+        width = start + w;
+        from += cell.len();
+        if k + 1 < cells {
+            // The tab itself, as wide as it is to the next column.
+            let (mut tab, _) = shape_line_in("\t", at + from, spec, scale, None);
+            let next = stops.get(k + 1).copied().unwrap_or(width).max(width);
+            for g in &mut tab {
+                g.x += width;
+                g.cluster += from;
+                g.advance = next - width;
+            }
+            glyphs.append(&mut tab);
+            from += 1;
+        }
+    }
+    (glyphs, width)
+}
+
+/// Where the columns of a line with tabs in it start: each as far along as the
+/// widest of it needs, in this line and in those over and under it that have
+/// tabs too. None where a tab is a space as it was: in a block set to a
+/// width, whose lines are broken at its spaces, along a path, spread to both
+/// edges, and in a line read right to left.
+fn tab_stops(line: &str, at: usize, spec: &TextSpec, scale: f32) -> Option<std::rc::Rc<Vec<f32>>> {
+    if spec.width > 0.0
+        || spec.along.is_some()
+        || spec.align == chitrakar_doc::TextAlign::Justify
+        || spec.text.get(at..at + line.len()) != Some(line)
+        || (!spec.text.is_ascii() && unicode_bidi::BidiInfo::new(&spec.text, None).has_rtl())
+    {
+        return None;
+    }
+    type Tables = Vec<(usize, usize, std::rc::Rc<Vec<f32>>)>;
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<(String, Tables)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    // All that says how wide a word of it is.
+    let key = format!(
+        "{}|{}|{}|{}{}|{}|{scale}|{:?}",
+        spec.text, spec.font, spec.size, spec.bold, spec.italic, spec.letter_spacing, spec.runs
+    );
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.as_ref().is_none_or(|(k, _)| *k != key) {
+            let gap = spec.size.max(0.1) * scale;
+            let mut tables: Tables = Vec::new();
+            let mut open: Option<(usize, Vec<f32>)> = None;
+            let mut from = 0usize;
+            let mut close = |open: &mut Option<(usize, Vec<f32>)>, end: usize| {
+                if let Some((start, widest)) = open.take() {
+                    let mut stops = vec![0f32];
+                    for w in widest {
+                        stops.push(stops[stops.len() - 1] + w + gap);
+                    }
+                    tables.push((start, end, std::rc::Rc::new(stops)));
+                }
+            };
+            for row in spec.text.split('\n') {
+                if row.contains('\t') {
+                    let (_, widest) = open.get_or_insert_with(|| (from, Vec::new()));
+                    let mut cell_at = from;
+                    let cells: Vec<&str> = row.split('\t').collect();
+                    // (The last of a row holds nothing after it apart.)
+                    for (k, cell) in cells[..cells.len() - 1].iter().enumerate() {
+                        let w = shape_line_in(cell, cell_at, spec, scale, None).1;
+                        match widest.get_mut(k) {
+                            Some(most) => *most = most.max(w),
+                            None => widest.push(w),
+                        }
+                        cell_at += cell.len() + 1;
+                    }
+                } else {
+                    close(&mut open, from);
+                }
+                from += row.len() + 1;
+            }
+            close(&mut open, from);
+            *kept = Some((key, tables));
+        }
+        let (_, tables) = kept.as_ref()?;
+        tables
+            .iter()
+            .find(|(start, end, _)| (*start..*end).contains(&at))
+            .map(|(_, _, stops)| stops.clone())
+    })
 }
 
 /// What a paragraph says about the lines and words in it that the
@@ -4428,6 +4543,15 @@ fn script_turns(spec: &TextSpec, l: &Layout, line_no: usize) -> Vec<(usize, f32)
         .filter(|w| leans(w[0].2) != leans(w[1].2))
         .map(|w| w[1].0)
         .collect();
+    // And where a tab carries it to the next column.
+    if line.contains('\t') && tab_stops(line, l.lines[line_no].1, spec, 1.0).is_some() {
+        at.extend(
+            line.char_indices()
+                .filter(|(_, c)| *c == '\t')
+                .map(|(i, _)| i + 1)
+                .filter(|i| line[*i..].chars().next().is_some_and(|c| c != '\t')),
+        );
+    }
     let runs = script_runs(line);
     let own_rules = |(a, b): &(usize, usize)| {
         line[*a..*b].chars().any(|c| {
@@ -5650,6 +5774,47 @@ mod tests {
                 a: 1.0,
             },
         )
+    }
+
+    /// A list of prices with a tab before each lines up, as wide as its widest
+    /// name; a line with none between two such lists parts them; and a block
+    /// set to a width has its tabs the spaces they were.
+    #[test]
+    fn what_comes_after_a_tab_lines_up() {
+        let text = "Tea\t2.40\nEspresso doppio\t3.10\tnew\nCake\nA\t1\nBcd\t2";
+        let s = spec(text, 30.0);
+        let l = layout(&s, 1.0);
+        let starts = |k: usize, word: &str| {
+            let (line, at) = &l.lines[k];
+            let b = line.find(word).unwrap();
+            let (glyphs, _) = shape_line(line, *at, &s, 1.0);
+            glyphs.iter().find(|g| g.cluster == b).unwrap().x
+        };
+        let (tea, espresso) = (starts(0, "2.40"), starts(1, "3.10"));
+        assert!((tea - espresso).abs() < 1e-3, "{tea} {espresso}");
+        let name = line_width("Espresso doppio", 0, &spec("Espresso doppio", 30.0), 1.0);
+        assert!(
+            (espresso - name - 30.0).abs() < 0.5,
+            "{espresso} past {name}"
+        );
+        let (a, b) = (starts(3, "1"), starts(4, "2"));
+        assert!((a - b).abs() < 1e-3 && a < tea - 50.0, "{a} {b}");
+        // As wide as what is in it, and an exporter told where each starts.
+        assert!(l.widths[1] > espresso + 60.0);
+        let block = super::set(&s);
+        let turn = |k: usize| block.lines[k].turns.iter().map(|t| t.1).collect::<Vec<_>>();
+        assert!(
+            turn(0).iter().any(|x| (x - tea).abs() < 0.5),
+            "{:?}",
+            turn(0)
+        );
+        assert_eq!(block.lines[2].turns.len(), 0);
+        let mut set = s.clone();
+        set.width = 900.0;
+        let l = layout(&set, 1.0);
+        let (glyphs, _) = shape_line(&l.lines[0].0, 0, &set, 1.0);
+        let two = glyphs.iter().find(|g| g.cluster == 4).unwrap().x;
+        assert!(two < tea - 100.0, "{two}");
     }
 
     /// Some paragraphs of a block items of a list and the rest not: a heading

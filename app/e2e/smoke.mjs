@@ -32804,6 +32804,169 @@ assert(
   if ((await page.locator('[role="dialog"]').count()) > 0) await page.keyboard.press("Escape");
 }
 
+// 9gm. The hundred-and-seventy-fifth audit. Prices typed after tabs line up;
+// and a bleed there is nothing to fill is said to be white.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const s = b.width / 600;
+  await pickTool("Text");
+  await page.mouse.click(b.x + 40 * s, b.y + 60 * s);
+  await page.waitForTimeout(250);
+  await page.keyboard.type("Menu");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(250);
+  const words = page.locator('textarea[aria-label="Text content"]');
+  await words.fill("Tea\t2.40\nEspresso doppio\t3.10\nCake\t4.00");
+  await words.evaluate((el) => el.blur());
+  await page.waitForTimeout(400);
+  const height = Number(await page.locator('input[aria-label="H size"]').inputValue());
+  const starts = await page.evaluate(
+    ([x0, y0, k, step]) => {
+      const el = document.getElementById("engine-canvas");
+      const r = el.getBoundingClientRect();
+      const q = el.width / r.width;
+      const d = el.getContext("2d").getImageData(0, 0, el.width, el.height).data;
+      const ink = (x, y) => d[(Math.round((y0 + y * k - r.y) * q) * el.width + Math.round((x0 + x * k - r.x) * q)) * 4 + 3] > 120;
+      // The last word of each line, back from its end to a wide gap.
+      return [0, 1, 2].map((n) => {
+        let [at, clear] = [0, 0];
+        for (let x = 590; x > 40; x--) {
+          let on = false;
+          for (let y = 60 + n * step + 6; y < 60 + n * step + step - 6; y++) on ||= ink(x, y);
+          if (on) [at, clear] = [x, 0];
+          else if (at && ++clear > 14) break;
+        }
+        return at;
+      });
+    },
+    [b.x, b.y, s, height / 3],
+  );
+  assert(starts[0] > 200 && starts.every((x) => Math.abs(x - starts[0]) <= 3), `prices after tabs line up (${starts})`);
+
+  await newDocument(600, 400, "rgb");
+  await pickTool("Rect");
+  await page.mouse.move(b.x, b.y);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.width, b.y + b.height, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForTimeout(600);
+  await page.locator('[role="dialog"] select[aria-label="Area"]').selectOption("page");
+  await page.locator('[role="dialog"] .export-formats button', { hasText: "PDF" }).click();
+  await page.locator('[role="dialog"] input[aria-label="Bleed"]').fill("3");
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(300);
+  const said = (await page.locator('[role="status"][aria-label="Bleed"]').allTextContents()).join();
+  assert(/will be white/.test(said), `a bleed with nothing in it is said (${said})`);
+  await page.locator('[role="dialog"] input[aria-label="Bleed"]').fill("0");
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(200);
+  assert((await page.locator('[role="status"][aria-label="Bleed"]').count()) === 0, "and asked for none, nothing is");
+  await page.locator('[role="dialog"] .export-formats button', { hasText: "PNG" }).click();
+  await page.keyboard.press("Escape");
+
+  // A frame can be seen on a page of its own colour, and in no picture of it.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Frame");
+  await page.mouse.move(b.x + 100 * s, b.y + 80 * s);
+  await page.mouse.down();
+  await page.mouse.move(b.x + 400 * s, b.y + 300 * s, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  const edge = await page.locator(".frame-edges polygon").first().boundingBox();
+  assert(edge && Math.abs(edge.x - b.x - 100 * s) < 4 && Math.abs(edge.width - 300 * s) < 6, `a frame's edge is drawn over the page (${JSON.stringify(edge)})`);
+
+  // Several picked that differ say so, and are made like the first of them
+  // by the number, or the choice, it has already; and a number typed over a
+  // slider's is in the file Ctrl+S writes.
+  await newDocument(600, 400, "rgb");
+  const box = async (x, y) => {
+    await pickTool("Rect");
+    await page.mouse.move(b.x + x * s, b.y + y * s);
+    await page.mouse.down();
+    await page.mouse.move(b.x + (x + 80) * s, b.y + (y + 80) * s, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+  };
+  await box(50, 50);
+  await box(200, 50);
+  const rows = page.locator(".layer-list .layer-name");
+  const width = page.locator('label:has(input[aria-label="Stroke width"]) .slider-value');
+  const typeWidth = async (n, key) => {
+    await width.click();
+    await page.keyboard.press("Control+a");
+    await page.keyboard.type(String(n));
+    await page.keyboard.press(key);
+    await page.waitForTimeout(250);
+  };
+  await rows.nth(1).click();
+  await page.locator('input[aria-label="Stroke enabled"]').check();
+  await typeWidth(3, "Enter");
+  await rows.nth(0).click();
+  await page.locator('input[aria-label="Stroke enabled"]').check();
+  await typeWidth(9, "Enter");
+  await rows.nth(1).click({ modifiers: ["Control"] });
+  await page.waitForTimeout(200);
+  assert((await width.textContent()) === "Mixed", `borders of two widths are Mixed (${await width.textContent()})`);
+  const first = await page.evaluate(() => document.querySelector('input[aria-label="Stroke width"]').value);
+  await typeWidth(first, "Enter");
+  assert((await width.textContent()) === first, `given the first one's, they are the same (${await width.textContent()})`);
+  for (const i of [0, 1]) {
+    await rows.nth(i).click();
+    await page.waitForTimeout(150);
+    assert((await width.textContent()) === first, `and each has it (${await width.textContent()})`);
+  }
+  const [file] = await Promise.all([page.waitForEvent("download"), typeWidth(17, "Control+s")]);
+  const saved = await file.path();
+  assert((await page.title()).indexOf("•") < 0, "saved");
+  await page.setInputFiles('input[accept^=".chitra,"]', { name: "typed.chitra", mimeType: "application/zip", buffer: readFileSync(saved) });
+  await page.waitForTimeout(900);
+  await rows.nth(1).click();
+  await page.waitForTimeout(200);
+  assert((await width.textContent()) === "17", `a number typed and saved is in the file (${await width.textContent()})`);
+
+  // After a number and Enter, Ctrl+C and Ctrl+V are for the layer.
+  const X = page.locator('input[aria-label="X position"]');
+  await X.fill("120");
+  await X.press("Enter");
+  await page.keyboard.down("Control");
+  await page.keyboard.press("c");
+  await page.keyboard.press("v");
+  await page.keyboard.up("Control");
+  await page.waitForTimeout(500);
+  assert((await rows.count()) === 3, `copied and pasted after Enter (${await rows.count()})`);
+
+  // Work on a picture lying over a frame is one layer, however many strokes.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Frame");
+  await page.mouse.move(b.x + 100 * s, b.y + 80 * s);
+  await page.mouse.down();
+  await page.mouse.move(b.x + 400 * s, b.y + 300 * s, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Escape");
+  const flat = await page.evaluate(async () => {
+    const c = new OffscreenCanvas(600, 400);
+    const x = c.getContext("2d");
+    x.fillStyle = "#b4785a";
+    x.fillRect(0, 0, 600, 400);
+    return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+  });
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "over.png", mimeType: "image/png", buffer: Buffer.from(flat) });
+  await page.waitForTimeout(700);
+  const placed = await rows.allTextContents();
+  await pickTool("Paint");
+  for (const x of [150, 250, 350]) {
+    await page.mouse.click(b.x + x * s, b.y + 200 * s);
+    await page.waitForTimeout(350);
+  }
+  assert((await rows.count()) === placed.length + 1, `three strokes on it are one layer (${await rows.allTextContents()})`);
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

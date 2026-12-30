@@ -423,6 +423,9 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
   check(lists(start) === "NBBN", "a word put before an item's first is the item's");
   const joined = typed(some, 3, 4, " ");
   check(lists(joined) === "NBN", `an item joined to what is over it is that (${lists(joined)})`);
+  const before = text.indexOf("milk");
+  const back = typed(typed(some, before, before, "\n"), before, before + 1, "");
+  check(lists(back) === "NBBN", `Enter before an item and taken back is as it was (${lists(back)})`);
   let x = 11;
   const next = (n) => (x = (x * 48271) % 2147483647) % n;
   for (let i = 0; i < 600; i++) {

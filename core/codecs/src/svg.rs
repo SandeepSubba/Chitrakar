@@ -7804,7 +7804,11 @@ mod tests {
             export_svg(&doc).unwrap()
         };
         assert!(out("Room שלום\t50 euro").contains("שלום\u{200E}\t\u{200E}50"));
-        assert!(out("Room\t50 euro").contains("Room\t50"));
+        // (What is after it starts its column, said where; the tab stays, for
+        // whoever copies the words.)
+        let plain = out("Room\t50 euro");
+        assert!(plain.contains("Room\t</tspan>"), "{plain}");
+        assert!(plain.contains(">50 euro<") && !plain.contains('\u{200E}'));
     }
 
     /// A line whose paragraph starts in Hebrew is ordered right to left

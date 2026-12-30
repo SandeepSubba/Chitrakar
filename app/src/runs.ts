@@ -415,6 +415,9 @@ export function listsTyped(t: TextSpec, after: string, runs: StyleRun[], edit?: 
   const lists = paragraphLists(before, t.runs ?? [], block);
   const [first, last] = [count(before.slice(0, from)), count(before.slice(0, to))];
   const begun = Math.max(0, count(after) - (count(before) - (last - first)));
+  // (An empty one joined to the next is the next: Enter before an item's
+  // first word, and Backspace, took its bullet.)
+  if (last > first && begun === 0 && before.split("\n")[first] === "") lists[first] = lists[last] ?? block;
   const now = [...lists.slice(0, first + 1), ...Array<TextList>(begun).fill(lists[first] ?? block), ...lists.slice(last + 1)];
   return withLists(after, runs, now, block);
 }

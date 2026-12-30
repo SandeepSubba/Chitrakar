@@ -2431,7 +2431,8 @@ function settleTyped(): void {
   // A layer's name being typed, taken as leaving its box takes it: Ctrl+S
   // saved the old name while the row showed the new, and the document
   // counted as saved, so the name was lost on closing.
-  else if (typed instanceof HTMLInputElement && typed.classList.contains("rename")) typed.blur();
+  // And a number typed over a slider's, the same.
+  else if (typed instanceof HTMLInputElement && typed.matches(".rename, .slider-typed")) typed.blur();
 }
 
 /** Whether a key pressed in a text box goes on to the editor: a chord
@@ -2458,6 +2459,10 @@ let textChords = new Set<string>();
 // `value`): known by what is typed into it however it gets there — a
 // paste, or a value filled in, is no key, and the bar's Undo settled it.
 if (typeof document !== "undefined") {
+  const pressedAgain = (e: Event) => {
+    if (e.target instanceof HTMLInputElement) delete e.target.dataset.entered;
+  };
+  document.addEventListener("pointerdown", pressedAgain, true);
   document.addEventListener(
     "input",
     (e) => {
@@ -2484,11 +2489,16 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   // Entered, the box is kept for the next number; anything else is for the
   // editor, as it is once a number is entered anywhere else: a V meant for
   // Move was typed into X, and Ctrl+G did nothing.
+  // (A Ctrl or a Shift going down is not the key yet: it is always the
+  // first of the two, and taken for one, Ctrl+C and Ctrl+A were the box's.)
+  // (And pressed in again, the box is what is meant: `pressedAgain`.)
   const entered = e.currentTarget.dataset.entered !== undefined;
-  delete e.currentTarget.dataset.entered;
+  if (!/^(Control|Meta|Shift|Alt|AltGraph)$/.test(e.key)) delete e.currentTarget.dataset.entered;
   // (Copy, cut, paste, all, undo and Delete too: after the number is given,
   // they are meant for the layers. A paste goes on by itself, to the page.)
-  const chord = ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.length === 1) || e.key === "Delete";
+  // (An undo goes on by itself as well, and leaves the caret here: let go of,
+  // the Backspace after it took the layer.)
+  const chord = ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
   if (entered && chord && /^v$/i.test(e.key)) {
     e.currentTarget.blur();
     return;
@@ -2781,6 +2791,7 @@ function SliderHead({
   unit = "",
   mixed = false,
   at,
+  onSame,
 }: {
   label: string;
   value: number;
@@ -2790,6 +2801,9 @@ function SliderHead({
   /** Where the slider stands for a value said, where that is not the value
    * itself: a share for a percentage. */
   at?: (said: number) => number;
+  /** Typed as the first of the picked layers has it already, where they
+   * differ: the others are to have it too. */
+  onSame?: () => void;
 }) {
   const shown = Math.round(value * 100) / 100;
   /** The number being typed, while one is. */
@@ -2832,6 +2846,7 @@ function SliderHead({
     const to = Math.min(Math.max(most, far), Math.max(least < 0 ? Math.min(least, -far) : least, long ?? (at ? at(said) : said)));
     if (Math.abs(to - Number(slider.value)) < 1e-9) {
       setTyped(null);
+      if (mixed) onSame?.();
       return;
     }
     // Drawn before it is let go of: let go of in the one breath, what keeps
@@ -3217,6 +3232,17 @@ function changedLike(was: unknown, now: unknown, theirs: unknown, skip?: Readonl
     }
   }
   return out;
+}
+
+/** Whether two settings read the same: what is not said is as nothing, and a
+ * number worked out is not another for its last places. */
+function muchAlike(a: unknown, b: unknown): boolean {
+  if (typeof a === "number" && typeof b === "number") return Math.abs(a - b) <= 1e-3 * Math.max(1e-2, Math.abs(a), Math.abs(b));
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const [x, y] = [a, b] as Record<string, unknown>[];
+    return [...new Set([...Object.keys(x), ...Object.keys(y)])].every((k) => muchAlike(x[k], y[k]));
+  }
+  return a === b || (!a && !b);
 }
 
 /** What the picker offers beyond the effects themselves: a glow is a
@@ -5489,6 +5515,9 @@ export function App() {
             alert(
               "This document has grown too large for its crash draft to be kept. What is done from here on is only kept when you save it.",
             );
+          } else if (((err as Error | null)?.name === "QuotaExceededError" || /quota|storage is full|disk/i.test(said(err))) && !toldNoRoom.current) {
+            toldNoRoom.current = true;
+            alert("This browser has no room left to keep a crash draft. What is done from here on is only kept when you save it.");
           }
           // Except where every slot holds a draft nobody has answered: the
           // tab's work went without one, unsaid, until the bar was.
@@ -10330,13 +10359,24 @@ export function App() {
       return at?.index ?? -1;
     };
     const hidden = here !== under && picked !== undefined && placeOf(picked.id as NodeId) < placeOf(under as NodeId);
+    // A frame with a photograph lying over it there is not where the work on
+    // that photograph goes: thirty spots healed were thirty layers.
+    const covered =
+      picked !== undefined &&
+      here >= 0 &&
+      frameOf(picked.parent as NodeId | undefined) < 0 &&
+      layers.some((l) => {
+        if (l.depth > 0 || !pictorial(l.id) || placeOf(l.id) <= placeOf(here as NodeId) || placeOf(l.id) >= placeOf(picked.id as NodeId)) return false;
+        const [x, y, w, h] = Array.from(s.bounds_of(l.id) ?? []);
+        return at[0] >= x && at[1] >= y && at[0] <= x + w && at[1] <= y + h;
+      });
     if (
       picked &&
       !hidden &&
       picked.kind === want &&
       !heldByLock(picked.id as NodeId) &&
       still(picked.id) &&
-      frameOf(picked.parent as NodeId | undefined) === here
+      (covered || frameOf(picked.parent as NodeId | undefined) === here)
     )
       return picked.id;
     bumpCount(paintCount);
@@ -15345,9 +15385,12 @@ export function App() {
     const size = long
       ? Math.max(8, Math.round(docSize[0] / 45))
       : Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01))));
-    const width = long ? Math.round(docSize[0] * 0.7) : 0;
+    // (Rows of a table keep their columns, which a width would break up.)
+    const rows = words.split("\n").filter((l) => l.trim() !== "");
+    const table = rows.length > 1 && rows.every((l) => l.includes("\t"));
+    const width = long && !table ? Math.round(docSize[0] * 0.7) : 0;
     dropText(
-      Math.max(0, Math.min(docSize[0] - 1, middle[0] - (long ? width / 2 : (letters * size) / 4))),
+      Math.max(0, Math.min(docSize[0] - 1, middle[0] - (table ? docSize[0] * 0.35 : long ? width / 2 : (letters * size) / 4))),
       Math.max(0, Math.min(docSize[1] - 1, middle[1] - (long ? Math.min(docSize[1] / 3, (size * letters) / 90) : size / 2))),
       { words, size, width },
     );
@@ -17727,6 +17770,34 @@ export function App() {
     return box;
   })();
   /** Maps a point in the selected layer's own space to screen. */
+  /** The corners on the page of every frame that shows. */
+  const frameEdges = ((): { id: number; at: [number, number][] }[] => {
+    if (!session) return [];
+    const hidden = new Set<number>();
+    const out: { id: number; at: [number, number][] }[] = [];
+    for (const l of layers) {
+      if (!l.visible || hidden.has(l.parent as number)) {
+        hidden.add(l.id as number);
+        continue;
+      }
+      if (l.kind !== "artboard" || out.length >= 300) continue;
+      try {
+        const b = session.local_bounds_of(l.id);
+        if (b.length !== 4) continue;
+        const t = composeT(toTransform(session.parent_space_of(l.id)), toTransform(session.transform_of(l.id)));
+        const corners: [number, number][] = [
+          [b[0]!, b[1]!],
+          [b[2]!, b[1]!],
+          [b[2]!, b[3]!],
+          [b[0]!, b[3]!],
+        ];
+        out.push({ id: l.id as number, at: corners.map(([x, y]) => [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]) });
+      } catch {
+        // Gone since the list was read.
+      }
+    }
+    return out;
+  })();
   let selToScreen: ((x: number, y: number) => [number, number]) | null = null;
   /** The selected layer's parent space — the space its own transform, and
    * its mask's, are written against. */
@@ -18699,14 +18770,14 @@ export function App() {
     return next;
   };
 
-  const setKind = (kind: NodeKind, gesture: boolean) => {
-    if (!selectedLayer) return;
-    let cmd: Command = { SetKind: { id: selectedLayer.id, kind } };
+  /** What a picked layer's kind is, as JSON. */
+  const kindOfLayer = (id: NodeId): string => session!.kind_json(id);
+  /** The steps that give every other picked layer what was changed from
+   * `was` to `kind` in the first of them. */
+  const alongWith = (was: NodeKind | null | undefined, kind: NodeKind, others: NodeId[], read: (id: NodeId) => string): Command[] => {
     // A shape's fill or line colour given in the panel with other shapes
     // picked too reaches them all, as Opacity and Blend do and as a
     // palette click does: it changed the first alone.
-    const was = selectedKind;
-    const others = selectionSet.filter((id) => id !== selectedLayer.id);
     if (
       session &&
       others.length > 0 &&
@@ -18731,7 +18802,7 @@ export function App() {
         const more = others.flatMap((id): Command[] => {
           let k: NodeKind;
           try {
-            k = JSON.parse(session.kind_json(id)) as NodeKind;
+            k = JSON.parse(read(id)) as NodeKind;
           } catch {
             return [];
           }
@@ -18761,7 +18832,7 @@ export function App() {
             ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]
             : [];
         });
-        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+        if (more.length > 0) return more;
       }
     }
     // And a block of text's colour, every block of text's.
@@ -18780,21 +18851,21 @@ export function App() {
         const more = others.flatMap((id): Command[] => {
           if (layerAt(id)?.kind !== "text") return [];
           try {
-            const k = JSON.parse(session.kind_json(id)) as NodeKind;
+            const k = JSON.parse(read(id)) as NodeKind;
             if (!k || typeof k !== "object" || !("Text" in k)) return [];
             return [{ SetKind: { id, kind: { Text: { ...k.Text, fill: withAlphaOf(b.fill, k.Text.fill) } } } }];
           } catch {
             return [];
           }
         });
-        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+        if (more.length > 0) return more;
       }
     }
     // And everything else set in the panel, given to the others of its kind:
     // the font of three captions, the width of four lines. Only what was
     // changed, each keeping the rest of its own; and nothing put on or taken
     // off, nor what is a layer's own — its words, its shape.
-    if (session && others.length > 0 && was && typeof was === "object" && typeof kind === "object" && !("Batch" in cmd)) {
+    if (session && others.length > 0 && was && typeof was === "object" && typeof kind === "object") {
       const of = "Vector" in was && "Vector" in kind ? "Vector" : "Text" in was && "Text" in kind ? "Text" : null;
       if (of) {
         const [a, b] = [(was as Record<string, object>)[of]!, (kind as Record<string, object>)[of]!];
@@ -18808,7 +18879,7 @@ export function App() {
         const more = others.flatMap((id): Command[] => {
           if (layerAt(id)?.kind !== (of === "Text" ? "text" : "vector")) return [];
           try {
-            const k = JSON.parse(session.kind_json(id)) as Record<string, object>;
+            const k = JSON.parse(read(id)) as Record<string, object>;
             const theirs = k?.[of];
             if (!theirs) return [];
             let next = (
@@ -18822,11 +18893,38 @@ export function App() {
             return [];
           }
         });
-        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+        if (more.length > 0) return more;
       }
     }
+    return [];
+  };
+
+  const setKind = (kind: NodeKind, gesture: boolean, from?: NodeKind) => {
+    if (!selectedLayer) return;
+    const others = selectionSet.filter((id) => id !== selectedLayer.id);
+    const more = alongWith(from ?? selectedKind, kind, others, kindOfLayer);
+    // (Given what the first has already, as if it had been `from`: the rest
+    // are made like it, and it is no step of its own.)
+    if (from && more.length === 0) return;
+    const cmd: Command = more.length > 0 ? { Batch: from ? more : [{ SetKind: { id: selectedLayer.id, kind } }, ...more] } : { SetKind: { id: selectedLayer.id, kind } };
     if (gesture) preview(cmd);
     else run(cmd);
+  };
+  /** Whether the picked layers differ in what `from` and `kind` do: said as
+   * Mixed, and given to them all even where it is what the first has. (The
+   * first hundred are asked: it is asked for each slider at every drawing.) */
+  const kindsRead = new Map<NodeId, string>();
+  const kindsVary = (from: NodeKind, kind: NodeKind): boolean => {
+    if (!session || !selectedLayer || selectionSet.length < 2) return false;
+    const read = (id: NodeId) => {
+      let k = kindsRead.get(id);
+      if (k === undefined) kindsRead.set(id, (k = kindOfLayer(id)));
+      return k;
+    };
+    const others = selectionSet.filter((id) => id !== selectedLayer.id).slice(0, 100);
+    return others.some((id) =>
+      alongWith(from, kind, [id], read).some((c) => typeof c === "object" && "SetKind" in c && !muchAlike(c.SetKind.kind, JSON.parse(read(id)))),
+    );
   };
 
   /** Set the picked levels layer's input points to where the picture it
@@ -24150,6 +24248,12 @@ export function App() {
       {repeatFor && (
         <RepeatDialog
           count={repeatFor.length}
+          units={units}
+          dpi={docDpi}
+          across={(() => {
+            const b = unionBounds(repeatFor);
+            return b ? b[2] - b[0] : 0;
+          })()}
           onCancel={() => setRepeatFor(null)}
           onRepeat={repeatAs}
         />
@@ -25380,6 +25484,16 @@ export function App() {
                 })()}
             </svg>
           )}
+          {/* Where each frame ends, over the page and never in a picture of
+              it: a frame put on a white page, white itself or with no ground
+              at all, could not be seen. */}
+          {frameEdges.length > 0 && (
+            <svg className="frame-edges" aria-hidden="true">
+              {frameEdges.map(({ id, at }) => (
+                <polygon key={id} points={at.map(([x, y]) => `${view.x + x * view.zoom},${view.y + y * view.zoom}`).join(" ")} />
+              ))}
+            </svg>
+          )}
           {showGuides && (
             <svg className={tool === "Move" ? "guide-overlay grabbable" : "guide-overlay"} aria-hidden="true">
               {docGuides.map((g, i) => {
@@ -25905,12 +26019,15 @@ export function App() {
               const past = spec.width > 0 ? extra - trail : 0;
               const before =
                 padBefore - roomLeft + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
+              const columns = spec.width === 0 && spec.text.includes("\t");
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
                 !(spec.runs ?? []).some((r) => r.list != null && r.list !== "None") &&
+                // (Nor in columns, which a box of words has none of.)
+                !columns &&
                 !(spec.runs ?? []).some(
                   (r) =>
                     r.size != null ||
@@ -25920,7 +26037,7 @@ export function App() {
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
-              const lift = mirrored ? (step - spec.size) / 2 : 0;
+              const lift = mirrored || columns ? (step - spec.size) / 2 : 0;
               const handed = isPagesOwn(face)
                 ? []
                 : [face, own]
@@ -27893,6 +28010,7 @@ export function App() {
                     resizeFrame(selected, w, h, dx, dy, false);
                   }}
                   onEdit={setKind}
+                  varies={kindsVary}
                   onGestureEnd={endGesture}
                   onAutoLevels={autoLevels}
                   onPickNeutral={() => setPickingNeutral((on) => !on)}
@@ -30364,16 +30482,27 @@ function StrokeDialog({
 
 function RepeatDialog({
   count,
+  units,
+  dpi,
+  across,
   onCancel,
-  onRepeat,
+  onRepeat: onRepeatIn,
 }: {
   count: number;
+  /** What a length is asked in: on a page measured in millimetres, forty
+   * pixels were not a length anybody had. */
+  units: Units;
+  dpi: number;
+  /** How wide what is repeated is: on such a page, the first move offered. */
+  across: number;
   onCancel: () => void;
   onRepeat: (step: RepeatStep) => void;
 }) {
+  const per = perPixel(units, dpi);
+  const onRepeat = (s: RepeatStep) => onRepeatIn({ ...s, dx: s.dx / per, dy: s.dy / per, px: s.px / per, py: s.py / per });
   const [step, setStep] = useState<RepeatStep>({
     copies: 3,
-    dx: 40,
+    dx: units === "px" ? 40 : inUnits(across, units, dpi),
     dy: 0,
     degrees: 0,
     scale: 100,
@@ -30425,12 +30554,12 @@ function RepeatDialog({
       >
         <h2>Repeat {count === 1 ? "the layer" : `${count} layers`}</h2>
         {field("copies", "Copies", "", 1, 500)}
-        {field("dx", "Move across", "px")}
-        {field("dy", "Move down", "px")}
+        {field("dx", "Move across", units)}
+        {field("dy", "Move down", units)}
         {field("degrees", "Turn", "°")}
         {field("scale", "Scale", "%", 1, 10000)}
-        {field("px", "Turn about across", "px")}
-        {field("py", "Turn about down", "px")}
+        {field("px", "Turn about across", units)}
+        {field("py", "Turn about down", units)}
         <p className="modal-aside">
           Each copy is one step on from the one before: moved, turned about
           the point that far from the middle of what is picked, and scaled
@@ -32469,6 +32598,9 @@ interface KindPropsProps {
   /** Give a frame a size, which is not a plain kind edit: what is inside
    * it moves by how each layer is pinned. */
   onFrameSize: (width: number, height: number) => void;
+  /** Whether the layers picked with it differ in what changes between two
+   * kinds of it (`kindsVary`). */
+  varies: (from: NodeKind, kind: NodeKind) => boolean;
   /** How much a frame is grown on the page along its two sides
    * (`frameSides`): its Size row says, and its presets give, the size on
    * the page, as W and H do. */
@@ -32477,7 +32609,9 @@ interface KindPropsProps {
    * one. Null until the document has settled long enough to count them. */
   bins: Uint32Array | null;
   /** gesture=true routes through preview (live, uncommitted). */
-  onEdit: (kind: NodeKind, gesture: boolean) => void;
+  /** (Given what it has already, `from` is what it is to be taken to have
+   * had: the other picked layers are made like it.) */
+  onEdit: (kind: NodeKind, gesture: boolean, from?: NodeKind) => void;
   onGestureEnd: () => void;
   /** Document colour mode, so new colours are authored as ink in a CMYK
    * document exactly like the shape tools do. */
@@ -32571,6 +32705,7 @@ function KindProps({
   onAutoLevels,
   onPickNeutral,
   pickingNeutral,
+  varies,
   onAutoColour,
   onLoadLookup,
   onRoundCorners,
@@ -32635,13 +32770,20 @@ function KindProps({
     whole = step === 0.01 && max >= 0.6 && max <= 2 ? 100 : 1,
     // Or in a unit of its own, so many to one of the slider's.
     as?: { unit: string; per: number },
-  ) => (
+    // The same as `set`, asked only to know what it would make.
+    like = set,
+  ) => {
+    const from = like(value === min ? max : min);
+    const mixed = varies(from, kind);
+    return (
     <label key={label}>
       <SliderHead
         label={label}
         value={as ? value * as.per : whole === 1 ? value : Math.round(value * whole * (whole === 100 ? 10 : 1)) / (whole === 100 ? 10 : 1)}
         unit={as?.unit}
         at={as ? (said) => said / as.per : whole === 1 ? undefined : (said) => said / whole}
+        mixed={mixed}
+        onSame={() => onEdit(set(value), false, from)}
       />
       <StretchRange
         min={min}
@@ -32656,6 +32798,20 @@ function KindProps({
         aria-label={label}
       />
     </label>
+    );
+  };
+  /** A list's value and what choosing from it does, for layers that may
+   * differ in it: nothing chosen then, so that any of them can be. */
+  const even = <T extends string | number>(value: T, all: readonly T[], make: (v: T) => NodeKind) => {
+    const other = all.find((v) => v !== value);
+    const from = other === undefined ? undefined : make(other);
+    const mixed = from !== undefined && varies(from, kind);
+    return { mixed, value: mixed ? "" : value, choose: (v: T) => onEdit(make(v), false, mixed && v === value ? from : undefined) };
+  };
+  const mixedOption = (
+    <option value="" disabled>
+      Mixed
+    </option>
   );
 
   if ("Adjustment" in kind) {
@@ -33450,6 +33606,10 @@ function KindProps({
       if (!range) return block;
       return !!rangeSays(t.text, t.runs ?? [], range[0], range[1], key, block);
     };
+    /** Whether the first block is and another picked with it is not: the
+     * press makes them all so, before it can take it off them. */
+    const someNot = (key: "bold" | "italic" | "underline" | "strike"): boolean =>
+      !!t[key] && !selection() && varies({ Text: { ...t, [key]: false } }, kind);
     return (
       <>
         <label>
@@ -33523,15 +33683,17 @@ function KindProps({
           // the text, and turned off it came back at the old 48.
           // Said and typed as the em, whatever face it is in (`emShare`).
           const share = emShare(range ? pickedFont() : t.font, isOn("bold"), isOn("italic"));
+          const ofSize = (v: number): NodeKind => (selection() ? styled({ size: v / share }) : { Text: sizeBlock(t, v / share) });
           const sized = slider("Size", shown * share, 8, 1000, 1, (v) => {
             onTypeSize?.(v);
-            return selection() ? styled({ size: v / share }) : { Text: sizeBlock(t, v / share) };
+            return ofSize(v);
           },
             undefined,
             1,
             // On a page measured in millimetres or inches, in points, as
             // type for paper is.
             units === "px" ? undefined : { unit: " pt", per: 72 / typedAt },
+            ofSize,
           );
           return sized;
         })()}
@@ -33543,26 +33705,33 @@ function KindProps({
               ["Right", "alignRight", "Align text right"],
               ["Justify", "textJustify", "Justify text"],
             ] as const
-          ).map(([mode, icon, title]) => (
+          ).map(([mode, icon, title]) => {
+            const set = (t.align ?? "Left") === mode;
+            // (Not so of all that are picked: pressed, it is made so.)
+            const from: NodeKind = { Text: { ...t, align: mode === "Left" ? "Right" : "Left" } };
+            const mixed = set && varies(from, kind);
+            return (
             <button
               key={mode}
-              className={(t.align ?? "Left") === mode ? "active" : undefined}
+              className={set && !mixed ? "active" : undefined}
               title={title}
               aria-label={title}
-              aria-pressed={(t.align ?? "Left") === mode}
+              aria-pressed={mixed ? "mixed" : set}
               // Already so, it is no step.
               onClick={() => {
                 // Along a path there is no box to be set in the middle of:
                 // it is started where that puts it on the path.
-                const from =
+                const along =
                   t.along && mode !== "Justify" ? onAlongAt(mode === "Center" ? 0.5 : mode === "Right" ? 1 : 0) : undefined;
-                if ((t.align ?? "Left") !== mode || (from !== undefined && Math.abs(from - t.along_offset) > 0.01))
-                  onEdit({ Text: { ...t, align: mode, ...(from !== undefined ? { along_offset: from } : {}) } }, false);
+                if (!set || (along !== undefined && Math.abs(along - t.along_offset) > 0.01))
+                  onEdit({ Text: { ...t, align: mode, ...(along !== undefined ? { along_offset: along } : {}) } }, false);
+                else if (mixed) onEdit(kind, false, from);
               }}
             >
               <Icon name={icon} />
             </button>
-          ))}
+            );
+          })}
         </div>
         {slider("Line height", t.line_height ?? 1, 0.5, 3, 0.05, (v) => ({
           Text: { ...t, line_height: v },
@@ -33647,13 +33816,17 @@ function KindProps({
             const bolded = () => isOn("bold") || named();
             return (
               <button
-                className={bolded() ? "active" : undefined}
+                className={bolded() && !someNot("bold") ? "active" : undefined}
                 title={alone() ? "Bold — this face is bold itself, and its regular one is not here" : "Bold"}
                 aria-label="Bold"
-                aria-pressed={bolded()}
+                aria-pressed={someNot("bold") ? "mixed" : bolded()}
                 onClick={() => {
                   if (alone()) {
                     if (isOn("bold")) onEdit(styled({ bold: false }), false);
+                    return;
+                  }
+                  if (someNot("bold")) {
+                    onEdit(kind, false, styled({ bold: false }));
                     return;
                   }
                   onEdit(
@@ -33679,29 +33852,29 @@ function KindProps({
           {/* Italic always works: the face's oblique twin when there is
               one, a lean the rasterizer synthesizes when there is not. */}
           <button
-            className={isOn("italic") ? "active" : undefined}
+            className={isOn("italic") && !someNot("italic") ? "active" : undefined}
             title="Italic"
             aria-label="Italic"
-            aria-pressed={isOn("italic")}
-            onClick={() => onEdit(styled({ italic: !isOn("italic") }), false)}
+            aria-pressed={someNot("italic") ? "mixed" : isOn("italic")}
+            onClick={() => (someNot("italic") ? onEdit(kind, false, styled({ italic: false })) : onEdit(styled({ italic: !isOn("italic") }), false))}
           >
             <em>I</em>
           </button>
           <button
-            className={isOn("underline") ? "active" : undefined}
+            className={isOn("underline") && !someNot("underline") ? "active" : undefined}
             title="Underline"
             aria-label="Underline"
-            aria-pressed={isOn("underline")}
-            onClick={() => onEdit(styled({ underline: !isOn("underline") }), false)}
+            aria-pressed={someNot("underline") ? "mixed" : isOn("underline")}
+            onClick={() => (someNot("underline") ? onEdit(kind, false, styled({ underline: false })) : onEdit(styled({ underline: !isOn("underline") }), false))}
           >
             <u>U</u>
           </button>
           <button
-            className={isOn("strike") ? "active" : undefined}
+            className={isOn("strike") && !someNot("strike") ? "active" : undefined}
             title="Strike-through"
             aria-label="Strike-through"
-            aria-pressed={isOn("strike")}
-            onClick={() => onEdit(styled({ strike: !isOn("strike") }), false)}
+            aria-pressed={someNot("strike") ? "mixed" : isOn("strike")}
+            onClick={() => (someNot("strike") ? onEdit(kind, false, styled({ strike: false })) : onEdit(styled({ strike: !isOn("strike") }), false))}
           >
             <s>S</s>
           </button>
@@ -33770,11 +33943,15 @@ function KindProps({
               </button>
             );
           })}
+          {(() => {
+            const otherFont: NodeKind = { Text: inFont(t, null, fonts.find((f) => f !== (t.font || fonts[0])) ?? "", emShare) };
+            const mixed = !selection() && varies(otherFont, kind);
+            return (
           <select
             id="text-font"
             // The picked words' where some are, as Size and Bold have it:
             // it was the one of them that took the whole block.
-            value={pickedFont()}
+            value={mixed ? "" : pickedFont()}
             onChange={(e) => {
               // The face it is shown in already (an unnamed block is in
               // the first): naming it changes nothing to see.
@@ -33782,13 +33959,16 @@ function KindProps({
                 onAddFont?.();
                 return;
               }
-              if (pickedFont() === e.target.value) return;
+              if (pickedFont() === e.target.value) {
+                if (mixed) onEdit(kind, false, otherFont);
+                return;
+              }
               onFont?.(e.target.value);
               onEdit({ Text: inFont(t, selection(), e.target.value, emShare) }, false);
             }}
             aria-label="Font"
           >
-            {pickedFont() === "" && (
+            {(mixed || pickedFont() === "") && (
               <option value="" disabled>
                 Several fonts
               </option>
@@ -33812,6 +33992,8 @@ function KindProps({
                 there could be others. */}
             {onAddFont && <option value={ADD_FONT}>{canListFonts() ? "More, on this computer…" : "Add a font…"}</option>}
           </select>
+            );
+          })()}
         </div>
         {lacking && (
           <p className="modal-aside font-lacks" role="status">
@@ -34309,24 +34491,21 @@ function KindProps({
           slider("Stroke width", v.stroke.width, 1, 50, 1, (w) =>
             patch({ stroke: { ...v.stroke!, width: w } }),
           )}
-        {v.stroke && (
+        {v.stroke && (() => {
+          const line = even(
+            DASHES.findIndex(([, pattern]) => pattern.join() === (v.stroke!.dash ?? []).join()),
+            DASHES.map((_, i) => i),
+            (at) => patch({ stroke: { ...v.stroke!, dash: DASHES[at]?.[1] ?? v.stroke!.dash } }),
+          );
+          return (
           <label className="row">
             Line
             <select
-              value={DASHES.findIndex(
-                ([, pattern]) => pattern.join() === (v.stroke!.dash ?? []).join(),
-              )}
-              onChange={(e) => {
-                const at = Number(e.target.value);
-                if (DASHES[at]) {
-                  onEdit(
-                    patch({ stroke: { ...v.stroke!, dash: DASHES[at][1] } }),
-                    false,
-                  );
-                }
-              }}
+              value={line.value}
+              onChange={(e) => line.choose(Number(e.target.value))}
               aria-label="Line pattern"
             >
+              {line.mixed && mixedOption}
               {DASHES.map(([name], i) => (
                 <option key={name} value={i}>
                   {name}
@@ -34339,7 +34518,8 @@ function KindProps({
               </option>
             </select>
           </label>
-        )}
+          );
+        })()}
         {/* Where along its pattern a dashed line starts — what a file
             calls `stroke-dashoffset`, and what lines dashes up with a
             corner. One period round is where it began, so that is as
@@ -34360,27 +34540,25 @@ function KindProps({
             rect's and an ellipse's border lies inside unless told; a
             path's, which was a line before there was a choice, across. */}
         {v.stroke &&
-          ("Rect" in v.shape || "Ellipse" in v.shape || "Polygon" in v.shape || ("Path" in v.shape && v.shape.Path.closed)) && (
+          ("Rect" in v.shape || "Ellipse" in v.shape || "Polygon" in v.shape || ("Path" in v.shape && v.shape.Path.closed)) &&
+          (() => {
+            const side = even<string>(
+              v.stroke.align ?? ("Rect" in v.shape || "Ellipse" in v.shape ? "Inside" : "Centre"),
+              ["Inside", "Centre", "Outside"],
+              (align) => patch({ stroke: { ...v.stroke!, align: align as never } }),
+            );
+            return (
           <label className="row">
             Border
-            <select
-              value={v.stroke.align ?? ("Rect" in v.shape || "Ellipse" in v.shape ? "Inside" : "Centre")}
-              onChange={(e) =>
-                onEdit(
-                  patch({
-                    stroke: { ...v.stroke!, align: e.target.value as never },
-                  }),
-                  false,
-                )
-              }
-              aria-label="Border side"
-            >
+            <select value={side.value} onChange={(e) => side.choose(e.target.value)} aria-label="Border side">
+              {side.mixed && mixedOption}
               <option value="Inside">Inside the edge</option>
               <option value="Centre">Across the edge</option>
               <option value="Outside">Outside the edge</option>
             </select>
           </label>
-        )}
+            );
+          })()}
         {/* What the line carries at its ends. An open path only: a ring,
             a rect and an ellipse have no ends to put anything on. */}
         {v.stroke &&
@@ -34391,27 +34569,23 @@ function KindProps({
               ["Start", "start_marker"],
               ["End", "end_marker"],
             ] as const
-          ).map(([label, key]) => (
+          ).map(([label, key]) => {
+            const ends = ["None", "Arrow", "Bar", "Dot"];
+            const end = even<string>(v.stroke![key] ?? "None", ends, (m) => patch({ stroke: { ...v.stroke!, [key]: m } }));
+            return (
             <label className="row" key={key}>
               {label}
-              <select
-                value={v.stroke![key] ?? "None"}
-                onChange={(e) =>
-                  onEdit(
-                    patch({ stroke: { ...v.stroke!, [key]: e.target.value } }),
-                    false,
-                  )
-                }
-                aria-label={`Line ${label.toLowerCase()}`}
-              >
-                {["None", "Arrow", "Bar", "Dot"].map((m) => (
+              <select value={end.value} onChange={(e) => end.choose(e.target.value)} aria-label={`Line ${label.toLowerCase()}`}>
+                {end.mixed && mixedOption}
+                {ends.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
                 ))}
               </select>
             </label>
-          ))}
+            );
+          })}
         {/* Where a line stops and how it turns a corner: for a path, for
             any dashed border (each dash has two ends), and for the corners
             of a rect, a polygon or a star. Asked of paths alone, every
@@ -34437,19 +34611,13 @@ function KindProps({
                     (v.stroke!.dash ?? []).length > 0 &&
                     v.stroke!.align !== "Outside")),
             )
-            .map(([label, key, choices]) => (
+            .map(([label, key, choices]) => {
+            const turn = even<string>(v.stroke![key] ?? choices[1], choices, (c) => patch({ stroke: { ...v.stroke!, [key]: c } }));
+            return (
             <label className="row" key={key}>
               {label}
-              <select
-                value={v.stroke![key] ?? choices[1]}
-                onChange={(e) =>
-                  onEdit(
-                    patch({ stroke: { ...v.stroke!, [key]: e.target.value } }),
-                    false,
-                  )
-                }
-                aria-label={`Line ${label.toLowerCase()}`}
-              >
+              <select value={turn.value} onChange={(e) => turn.choose(e.target.value)} aria-label={`Line ${label.toLowerCase()}`}>
+                {turn.mixed && mixedOption}
                 {choices.map((c) => (
                   <option key={c} value={c}>
                     {c}
@@ -34457,7 +34625,8 @@ function KindProps({
                 ))}
               </select>
             </label>
-          ))}
+            );
+          })}
         {"Rect" in v.shape &&
           (() => {
             const rect = v.shape.Rect;

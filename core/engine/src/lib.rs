@@ -3122,6 +3122,28 @@ impl Session {
                     id,
                     transform: node.transform.compose(Transform::translation(dx, 0.0)),
                 });
+                // And every live copy of it, held where it stands: a heading
+                // kept as a copy on another card went off centre there.
+                for (copy, n) in self.doc.nodes() {
+                    let mut of = &n.kind;
+                    let mut root = None;
+                    for _ in 0..chitrakar_doc::MAX_DEPTH {
+                        let NodeKind::Instance { of: next, .. } = of else {
+                            break;
+                        };
+                        root = Some(*next);
+                        let Ok(next) = self.doc.node(*next) else {
+                            break;
+                        };
+                        of = &next.kind;
+                    }
+                    if root == Some(id) && !moved.contains(copy) {
+                        along.push(Command::SetTransform {
+                            id: *copy,
+                            transform: n.transform.compose(Transform::translation(dx, 0.0)),
+                        });
+                    }
+                }
             }
         }
         if along.is_empty() {
@@ -19878,9 +19900,21 @@ impl Session {
         // what one piece of memory can grow to, the engine stopped. A picture
         // whose PNG is not kept is taken to be half as large as its pixels.
         let written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        // (Of those it writes: what is out of sight is not in the file.)
+        let seen = |id: NodeId| {
+            let mut at = Some(id);
+            while let Some(i) = at {
+                if !self.doc.node(i).is_ok_and(|n| n.visible) {
+                    return false;
+                }
+                at = self.doc.parent_of(i);
+            }
+            true
+        };
         let letters: usize = self
             .doc
             .nodes()
+            .filter(|(id, n)| matches!(n.kind, NodeKind::Raster(_)) && seen(**id))
             .filter_map(|(_, n)| match &n.kind {
                 NodeKind::Raster(r) => {
                     let pixels = self.doc.resource(&r.resource_id)?.rgba8.len();
@@ -20513,11 +20547,28 @@ impl Session {
                 // numbers blurred out of a screenshot could be read again in
                 // the picture copied of it.
                 let mine = siblings.iter().position(|s| *s == at).unwrap_or(0);
-                for over in &siblings[mine + 1..] {
-                    if chitrakar_render::confines_nothing(&self.doc, *over)
-                        && self.doc.node(*over)?.visible
-                        && !self.doc.node(*over)?.clipped
-                    {
+                // (A clone layer too: a spot healed or a face covered was
+                // back in the copy. And one held to it, or to what it is held
+                // to: the way one photograph of several is corrected.)
+                let mut held_to = None;
+                for (i, over) in siblings.iter().enumerate() {
+                    let node = self.doc.node(*over)?;
+                    if !node.clipped {
+                        held_to = Some((i, *over));
+                    }
+                    if i <= mine || !node.visible {
+                        continue;
+                    }
+                    let works = chitrakar_render::confines_nothing(&self.doc, *over)
+                        || matches!(node.kind, NodeKind::Clone { .. })
+                        || chitrakar_render::copies_a_clone(&self.doc, *over);
+                    let on_it = !node.clipped
+                        || held_to.is_none_or(|(b, base)| {
+                            b <= mine
+                                || (chitrakar_render::confines_nothing(&self.doc, base)
+                                    && self.doc.node(base).is_ok_and(|n| n.visible))
+                        });
+                    if works && on_it {
                         kept.insert(*over);
                     }
                 }
@@ -58207,6 +58258,98 @@ mod tests {
         s.only_these(&[id]).unwrap();
         assert_eq!(shown_page(&s), page);
         s.all_again();
+        // Held to it, too, and to nothing else.
+        let on = s.document().children_of(root).unwrap()[over];
+        s.apply(Command::SetClipped {
+            id: on,
+            clipped: true,
+        })
+        .unwrap();
+        s.only_these(&[id]).unwrap();
+        assert_eq!(shown_page(&s), page);
+        s.all_again();
+        let other = add_rect(&mut s, "other", 20.0, 20.0);
+        let mine = |s: &Session, id| {
+            let kids = s.document().children_of(root).unwrap();
+            kids.iter().position(|k| *k == id).unwrap()
+        };
+        let at = mine(&s, on);
+        s.reparent(other, root, at).unwrap();
+        assert_eq!(mine(&s, other) + 1, mine(&s, on));
+        s.apply(Command::SetVisible {
+            id: on,
+            visible: false,
+        })
+        .unwrap();
+        let bare = shown_page(&s);
+        s.apply(Command::SetVisible {
+            id: on,
+            visible: true,
+        })
+        .unwrap();
+        s.only_these(&[id]).unwrap();
+        assert_eq!(shown_page(&s)[59], bare[59]);
+        assert!(!s.document().node(on).unwrap().visible);
+        s.all_again();
+        // What is healed or cloned over it is over the copy.
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node {
+                kind: NodeKind::Clone {
+                    strokes: Vec::new(),
+                },
+                ..Node::group("cover")
+            }),
+        })
+        .unwrap();
+        let cover = s.document().children_of(root).unwrap()[1];
+        s.only_these(&[id]).unwrap();
+        assert!(s.document().node(cover).unwrap().visible);
+        s.all_again();
+    }
+
+    /// A live copy of a block set to the right keeps its right edge as the
+    /// block's words change.
+    #[test]
+    fn a_copy_of_centred_text_stays_where_it_is_held() {
+        let mut s = Session::new(900, 300, ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new("Price", 40.0, srgb(0.0, 0.0, 0.0));
+        spec.align = chitrakar_doc::TextAlign::Right;
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(Node {
+                kind: NodeKind::Text(spec.clone()),
+                ..Node::group("t")
+            }),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        let copy = s.make_instance(id).unwrap();
+        let again = s.make_instance(copy).unwrap();
+        for (i, x) in [(id, 300.0), (copy, 500.0), (again, 700.0)] {
+            s.apply(Command::SetTransform {
+                id: i,
+                transform: Transform::translation(x, 50.0),
+            })
+            .unwrap();
+        }
+        let right = |s: &Session, i| {
+            let [x, _, w, _] = s.drawn_bounds_of(i).unwrap();
+            x + w
+        };
+        let was = [id, copy, again].map(|i| right(&s, i));
+        spec.text = "Another price".into();
+        s.apply(Command::SetKind {
+            id,
+            kind: Box::new(NodeKind::Text(spec)),
+        })
+        .unwrap();
+        for (i, was) in [id, copy, again].into_iter().zip(was) {
+            assert!((right(&s, i) - was).abs() < 1.5, "{was} {}", right(&s, i));
+        }
     }
 
     /// A box of the page written as an SVG or a PDF is a page of that size, and

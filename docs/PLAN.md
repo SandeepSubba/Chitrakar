@@ -872,6 +872,8 @@ without reading anything else.*
      text that keeps its middle, sizes that are the em, lists of some of a
      block's paragraphs, numbers for several layers, red eyes in brown faces,
      and an SVG or a PDF of what is picked.
+     The hundred-and-seventy-fifth: prices after tabs in columns, several layers
+     made like the first of them, and a copied picture with all that covers it.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13801,6 +13803,30 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-fifth audit (December 2026).** Tabs, the round before
+  checked, and a pass for anything that can lose work.
+  *Text*: what comes after a tab lines up in columns, each as wide as its widest
+  (`tab_stops`: in a block of no width, set to the left, the middle or the right),
+  on the page, in an SVG and in a PDF.
+  *Several picked*: a size, a spacing, a border, a face or an alignment they differ
+  in says Mixed (`kindsVary`), and the one the first has, typed or chosen, is given
+  to the rest (`setKind`'s `from`), where it did nothing.
+  *What is seen is what is copied*: an adjustment or a blur held to a picture, and
+  what was healed or cloned over it, go out with it (`only_these`): a face covered
+  with Clone was bare in the picture copied.
+  *Nothing lost*: a number typed over a slider's and Ctrl+S straight after was in
+  neither the file nor the question asked on leaving (`settleTyped`); a browser with
+  no room for the crash draft says so once. About 4,750 documents of earlier rounds
+  open and save without a change.
+  *The rest*: after a number and Enter, Ctrl+C, X, V and A are the layers' in truth
+  (the Ctrl going down was taken for the key); a live copy of centred text stays where
+  it is held; Enter before a list item and Backspace leaves it one; strokes on a
+  photograph lying over a frame are one layer, where each was its own; a frame's edge
+  is drawn over the page; Repeat is asked in the page's units; and a bleed with
+  nothing in it is said to be white.
+  Left: a colour well shows the first one's colour where they differ; a frame drawn
+  over a photograph goes under it; a bold line in a face with no bold file comes back
+  from an SVG plain.
   **A hundred-and-seventy-fourth audit (December 2026).** The two rounds before
   checked, a week of a small business's jobs done on the page, and three gaps.
   *Text*: a block set to the middle or the right grows from there, typed or set
@@ -13824,7 +13850,7 @@ without reading anything else.*
   shape was still hundreds of straight steps; the Export window refused a size that
   there was room for; a name in Latin-1 was spoilt; and a live copy of a blended
   layer changed how the layer's own run was drawn.
-  Left: a tab is a space wide, so prices typed after tabs do not line up; an edit
+  Left: an edit
   copied with Ctrl+C is its layers' names to another program (Copy as image is its
   picture); a red-eye fix stays where it was when its photograph is moved.
   **A hundred-and-seventy-third audit (December 2026).** A photographer's season
