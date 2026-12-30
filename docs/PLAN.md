@@ -13823,7 +13823,8 @@ without reading anything else.*
   page's edge too; a clone from outside a grounded frame is missing in a PSD; a
   clipped adjustment on a faded base differs from Photoshop's; there is no Hard
   mix. And half-clear layers mix in light, paler than Photoshop's and a browser's:
-  the owner's to decide, since every document with one would look different.
+  kept so by the owner's decision (December 2026), since every document with one
+  would look different; the Export window says which layers come out darker.
   **A hundred-and-sixty-ninth audit (December 2026).** The limits the last one wrote
   down. A Photoshop file's adjustment layers come in as the editor's own
   (`psd_looks.rs`): Levels, Invert, Posterize, Exposure, a gradient map and a mixer
