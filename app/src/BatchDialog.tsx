@@ -98,6 +98,7 @@ export async function developToJpeg(
         : null;
     return { name: `${base}${edge}.jpg`, type: "image/jpeg", make: () => bytes, smaller };
   } finally {
+    temp.let_copies_go();
     temp.free();
   }
 }
@@ -362,7 +363,7 @@ export function BatchDialog({
             onChange={(e) => setPrefs({ exportCameraData: e.target.checked })}
             aria-label="Batch camera data"
           />
-          Camera data (never where it was taken)
+          Camera data, your name and copyright (never where it was taken)
         </label>
         {running && (
           <p className="modal-aside" role="status" aria-label="Batch progress">

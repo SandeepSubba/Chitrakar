@@ -275,6 +275,8 @@ pub fn export_pdf_document(doc: &Document) -> Result<Vec<u8>, PdfError> {
 /// edge, the trim and the bleed said in the page's boxes, and crop marks
 /// at its corners when asked for.
 pub fn export_pdf_document_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     let icc = doc.cmyk_profile_bytes();
     let mut page = Page {
         doc: bled_frames(doc, marks.bleed())?,
@@ -439,6 +441,8 @@ pub fn export_pdf_frames(doc: &Document) -> Result<Vec<u8>, PdfError> {
 /// The frames as pages for the press, each carried past its edge and
 /// marked as `export_pdf_document_marked` marks the document.
 pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     let root = doc.root();
     // Every frame that shows, wherever it is: in a group, or inside
     // another frame, as Each frame as a picture finds them. Only those at
@@ -2740,7 +2744,10 @@ impl Page {
                 }
             }
             NodeKind::Raster(raster) => {
-                if let Some(res) = self.doc.resource(&raster.resource_id).cloned() {
+                if let (Some(own), Some(res)) = (
+                    self.doc.resource(&raster.resource_id).cloned(),
+                    self.doc.drawn(&raster.resource_id).cloned(),
+                ) {
                     if !res.rgba8.is_empty() {
                         if let Some(gs) = self.gstate(opacity, opacity, blend) {
                             let _ = writeln!(self.content, "/{gs} gs");
@@ -2751,9 +2758,9 @@ impl Page {
                         let _ = writeln!(
                             self.content,
                             "{} 0 0 {} 0 {} cm\n/{name} Do",
-                            res.width,
-                            -(res.height as i64),
-                            res.height
+                            own.width,
+                            -(own.height as i64),
+                            own.height
                         );
                     }
                 }

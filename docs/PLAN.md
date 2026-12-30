@@ -864,6 +864,10 @@ without reading anything else.*
      pasting that goes into the frame picked.
      The hundred-and-seventy-second: a shape of several outlines keeps its curves,
      red eyes clicked away, and the round before put right.
+     The hundred-and-seventy-third, with a photographer's season: twenty-four
+     large photographs on a page without the engine stopping, those there is no
+     room for shown at half size instead of not at all, a batch of any length,
+     adjustments held to a blended layer, and several anchors at once.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13793,6 +13797,31 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-third audit (December 2026).** A photographer's season
+  on 24-megapixel files, and the Node tool.
+  *Memory*: a picture's PNG is written a piece at a time into memory that is asked
+  for (`encode_png`): placing twenty-four photographs stopped the engine five times
+  in nine. A picture there is no room to open whole is drawn from half its size
+  (`Document::drawn`, `keep_small`) and kept whole in the file; twenty-four saved and
+  opened again had seven of them missing, thirty had fifteen. Exporting many
+  photographs lets go of what each was drawn from (`let_copies_go`): fifty took all
+  four gigabytes, and the page could not be exported after; thirty now take 220 MB.
+  *Layers held to another*: a run held to a layer with a blend or a fade of its own
+  is drawn as a group with them (`Document::runs_as_groups`, read by every renderer
+  and exporter): an adjustment held to a picture on Screen changed the photograph
+  under both. A page saved with such a run looks different for it.
+  *The rest*: the brush on an adjustment or a filter with no mask brings it in where
+  it goes (`hide_for_brush`), where it laid paint on the photograph; a blur has no
+  pale rim where the page ends between two pixels; someone cut out of a photograph is
+  lined up, and exported, by what is seen of them; the photographer's name and
+  copyright stay in a JPEG.
+  *Anchors*: the Node tool holds several (shift, or a band round them), on every
+  outline a shape has; they move, nudge, go Smooth or Corner and are taken off
+  together; and the Pen on an end of the picked open path carries it on
+  (`Session::set_path`).
+  Left: a page past about seventeen 24-megapixel photographs shows the rest at half
+  size; Surface blur makes a full-size export six times as
+  long; several pictures placed at once lie on one another.
   **A hundred-and-seventy-second audit (December 2026).** Every outline of a path
   has handles (`chitrakar_doc::Ring`, written in a file as a list of anchors where it
   is straight, as it always was): a circle cut from a circle is eight curves and not

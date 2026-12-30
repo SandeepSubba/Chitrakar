@@ -342,8 +342,10 @@ fn picture_png(
         }
     }
     let png = std::sync::Arc::new(
-        crate::encode_png(res.width, res.height, &res.rgba8)
-            .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?,
+        crate::encode_png(res.width, res.height, &res.rgba8).map_err(|e| match e.to_string() {
+            e if e.contains(crate::NO_ROOM_FOR_PNG) => no_room(),
+            e => ContainerError::Io(std::io::Error::other(e)),
+        })?,
     );
     // (Made again another time where there is little left beside it.)
     if room_for(doc, kept, 0, ROOM_TO_WORK) {
@@ -475,6 +477,7 @@ pub fn restore_part_within(
         )
     {
         doc.keep_unread(id, bytes);
+        keep_small(doc, kept, id, coming);
         return true;
     }
     let Ok(img) = crate::decode(&bytes) else {
@@ -496,6 +499,38 @@ pub fn restore_part_within(
         );
     }
     true
+}
+
+/// A picture just kept unread (`Document::keep_unread`) at half its size
+/// too, to be drawn from, where there is room for that: read whole for a
+/// moment, and a quarter of it kept.
+fn keep_small(doc: &mut Document, kept: &WrittenPictures, id: &str, coming: usize) {
+    let Some(png) = doc.unread(id).cloned() else {
+        return;
+    };
+    let Some(pixels) = doc
+        .resource(id)
+        .map(|r| r.width as usize * r.height as usize * 4)
+    else {
+        return;
+    };
+    let roomy = || {
+        room_for(
+            doc,
+            kept,
+            pixels,
+            (pixels / 2 + (64 << 20)).saturating_add(coming),
+        )
+    };
+    if !roomy() {
+        chitrakar_render::pyramid::let_go();
+        if !roomy() {
+            return;
+        }
+    }
+    if let Some(small) = crate::small_of(&png) {
+        doc.keep_small(id, small);
+    }
 }
 
 fn write_chitra(
@@ -974,6 +1009,7 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
             if unread_so_far + png.len() as u64 <= UNREAD_MOST {
                 unread_so_far += png.len() as u64;
                 doc.keep_unread(&id, png);
+                keep_small(&mut doc, &WrittenPictures::default(), &id, 0);
             }
             continue;
         }
@@ -992,6 +1028,7 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
                 if unread_so_far + png.len() as u64 <= UNREAD_MOST {
                     unread_so_far += png.len() as u64;
                     doc.keep_unread(&id, png);
+                    keep_small(&mut doc, &WrittenPictures::default(), &id, 0);
                 }
                 continue;
             }

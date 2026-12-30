@@ -70,6 +70,7 @@ impl Shot {
             focal: tenths(self.focal),
             iso: self.iso,
             bias: (self.bias[1] != 0).then_some(self.bias),
+            ..Default::default()
         }
     }
 }

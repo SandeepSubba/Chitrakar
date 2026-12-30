@@ -1963,6 +1963,13 @@ body {
   z-index: 2;
 }
 
+/* Held with the Node tool, to be moved, bent or taken off together. */
+.anchor.held {
+  background: var(--accent);
+  border-color: #fff;
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
 /* The rotation knob sits above the selection, clear of the corner handles
    so the two gestures never compete for the same pixels. */
 .rot-handle {

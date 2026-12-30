@@ -2627,6 +2627,8 @@ pub fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32
 
 /// Render a document to a new full-size surface.
 pub fn render(doc: &Document) -> Result<Surface, DocError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     let mut surface = Surface::new(doc.meta.width, doc.meta.height);
     let clip = surface.full_clip();
     // The rows the drawing will reach, taken in order before it starts.
@@ -2777,6 +2779,12 @@ fn region_at(
     if clip.is_empty() {
         return Ok(());
     }
+    // (One layer shown by itself is shown as it is.)
+    let grouped = match showing {
+        Showing::Alone(_) => None,
+        _ => doc.runs_as_groups(),
+    };
+    let doc = grouped.as_ref().unwrap_or(doc);
     for y in clip.y0..clip.y1 {
         let row = (y * surface.width) as usize;
         surface.pixels[row + clip.x0 as usize..row + clip.x1 as usize]
@@ -2806,8 +2814,36 @@ fn region_at(
         return Ok(());
     }
     surface.page = Some(page);
+    // Where the page's far edges are part way across a pixel, as they are at
+    // nearly every zoom, that pixel is part page and part nothing, and is not
+    // what a filter carries on past the edge: a blurred photograph wore a pale
+    // rim down its right and along its foot.
+    let (right, foot) = (ends_between(x1), ends_between(y1));
+    if (right || foot)
+        && view.b.abs() <= 1e-6
+        && view.c.abs() <= 1e-6
+        && view.a > 0.0
+        && view.d > 0.0
+    {
+        // (Of the page's four edges only those: the others are further out.)
+        const OUT: f32 = 4.0;
+        surface.slant = Some((
+            (
+                (x1 - x0 + if right { OUT } else { 2.0 * OUT }) / view.a,
+                (y1 - y0 + if foot { OUT } else { 2.0 * OUT }) / view.d,
+            ),
+            Transform {
+                a: view.a,
+                d: view.d,
+                e: x0 - OUT,
+                f: y0 - OUT,
+                ..Transform::default()
+            },
+        ));
+    }
     let done = drawn(doc, surface, inside, view, showing);
     surface.page = None;
+    surface.slant = None;
     done?;
     // Turned, the page is not the box it was rounded out to above, and the
     // corners of that box are off the page: its edge is cut per pixel, as
@@ -2829,6 +2865,13 @@ fn region_at(
         }
     }
     Ok(())
+}
+
+/// Whether an edge of the page falls part way across a pixel: what a filter
+/// reads past it is then the last whole pixel's, not its own.
+pub fn ends_between(edge: f32) -> bool {
+    let hair = 1e-3 + edge.abs() * 2e-7;
+    (edge - (edge - hair).ceil()).abs() > 2.0 * hair
 }
 
 /// The drawing `region_at` asks for, inside the page's box.
@@ -3439,21 +3482,26 @@ fn carry_past_edges(
                 continue;
             }
             let (px, py) = nearest(x as f32 + 0.5, y as f32 + 0.5);
+            // (A hair short of a pixel's middle is its middle, and that alone
+            // is read: on the row at the clip's own edge there is no other.)
+            const HAIR: f32 = 1e-3;
             let (px, py) = (px - 0.5, py - 0.5);
-            let (fx, fy) = (px.floor(), py.floor());
+            let (fx, fy) = ((px + HAIR).floor(), (py + HAIR).floor());
+            let (kx, ky) = ((px - fx).max(0.0), (py - fy).max(0.0));
+            let (one_x, one_y) = (kx <= HAIR, ky <= HAIR);
             // Only from what is drawn: past the clip nothing that is wanted
             // reads this pixel either.
             if fx < clip.x0 as f32
                 || fy < clip.y0 as f32
-                || fx + 1.0 >= x1 as f32
-                || fy + 1.0 >= y1 as f32
+                || fx + if one_x { 0.0 } else { 1.0 } >= x1 as f32
+                || fy + if one_y { 0.0 } else { 1.0 } >= y1 as f32
             {
                 continue;
             }
             let at = fy as usize * dw + fx as usize;
-            let (kx, ky) = (px - fx, py - fy);
-            let top = lerp(dst.pixels[at], dst.pixels[at + 1], kx);
-            let low = lerp(dst.pixels[at + dw], dst.pixels[at + dw + 1], kx);
+            let (right, below) = (usize::from(!one_x), if one_y { 0 } else { dw });
+            let top = lerp(dst.pixels[at], dst.pixels[at + right], kx);
+            let low = lerp(dst.pixels[at + below], dst.pixels[at + below + right], kx);
             let here = &mut dst.pixels[y as usize * dw + x as usize];
             let given = lerp(top, low, ky);
             had.push((x, y, *here, given));
@@ -6310,7 +6358,7 @@ fn render_child(
                 }
             }
             NodeKind::Raster(raster) => {
-                if let Some(res) = doc.resource(&raster.resource_id) {
+                if let Some(res) = doc.drawn(&raster.resource_id) {
                     if !res.rgba8.is_empty() {
                         match raster.projective_of(res.width, res.height) {
                             Some(warp) => draw_raster_warped(
@@ -6328,7 +6376,8 @@ fn render_child(
                                 dst,
                                 doc,
                                 (&raster.resource_id, res),
-                                t,
+                                // (A smaller copy of it, carried to its own size.)
+                                own_size(doc, &raster.resource_id, res, t),
                                 node.opacity,
                                 blend,
                                 clip,
@@ -7117,7 +7166,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
             None
         }
         NodeKind::Raster(r)
-            if doc.resource(&r.resource_id).is_some_and(|pic| {
+            if doc.drawn(&r.resource_id).is_some_and(|pic| {
                 // As thin as a line is there, in the picture's own pixels.
                 let thin = (0.7 * THICK / least).ceil();
                 thickness(at, pic.width as f32, pic.height as f32) >= THICK
@@ -7507,7 +7556,7 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
             }
             NodeKind::Adjustment(_) | NodeKind::Filter(_) => 0.0,
             NodeKind::Raster(r) => doc
-                .resource(&r.resource_id)
+                .drawn(&r.resource_id)
                 .map_or(1.0, |pic| fullest_pixel(&r.resource_id, pic)),
             // (What an eraser takes off covers nothing.)
             NodeKind::Paint { strokes } => strokes
@@ -7596,7 +7645,7 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
                     .fold((own, own), |(l, m), a| (l.min(a), m.max(a)))
             }
             NodeKind::Raster(r) => {
-                let pic = doc.resource(&r.resource_id);
+                let pic = doc.drawn(&r.resource_id);
                 let most = pic.map_or(1.0, |p| fullest_pixel(&r.resource_id, p));
                 let soft = pic.is_some_and(|p| picture_fades(&r.resource_id, p));
                 (if soft { 0.0 } else { most }, most)
@@ -13584,6 +13633,21 @@ fn by_rows() -> bool {
     BY_ROWS.with(|b| b.get())
 }
 
+/// Where a picture's pixels lie under `t`, which is of the picture at its own
+/// size: the same, but for a smaller copy drawn in its place
+/// (`Document::drawn`), carried up to it. (One with its corners moved is
+/// carried by its corners, from whatever size it is.)
+fn own_size(doc: &Document, id: &str, drawn: &chitrakar_doc::Resource, t: Transform) -> Transform {
+    let Some(own) = doc.resource(id).filter(|_| doc.drawn_small(id)) else {
+        return t;
+    };
+    t.compose(Transform {
+        a: own.width as f32 / drawn.width.max(1) as f32,
+        d: own.height as f32 / drawn.height.max(1) as f32,
+        ..Default::default()
+    })
+}
+
 /// How a shrunk picture is drawn from its pyramid under `t`: the level,
 /// how many of the picture's texels a side one of that level's is, the
 /// footprint and taps in that level's texels — see [`draw_raster`]. The
@@ -18575,7 +18639,7 @@ pub fn warped_pixels(doc: &Document, id: NodeId) -> Result<Option<PaintedPixels>
     let NodeKind::Raster(raster) = &node.kind else {
         return Ok(None);
     };
-    let Some(res) = doc.resource(&raster.resource_id) else {
+    let Some(res) = doc.drawn(&raster.resource_id) else {
         return Ok(None);
     };
     if res.rgba8.is_empty() {
@@ -38374,8 +38438,8 @@ mod tests {
         }
         assert!(outside > 1000);
         // Held to one half shown, it is as faded by that as it was before it
-        // was blurred, and no more; and one filling what holds it fills it
-        // to its edge.
+        // was blurred, and no more: the two are half shown together. And one
+        // filling what holds it fills it to its edge.
         for soft in [false, true] {
             let mut doc = Document::new(80, 60, ColorMode::Rgb);
             let root = doc.root();
@@ -38399,8 +38463,8 @@ mod tests {
             for (x, y) in [(40, 30), (15, 30), (64, 10)] {
                 let p = shown.get(x, y);
                 assert!(
-                    (p.a - 0.75).abs() < 2e-3,
-                    "{x},{y} blurred {soft}: {p:?} is not a half over a half"
+                    (p.a - 0.5).abs() < 2e-3,
+                    "{x},{y} blurred {soft}: {p:?} is not a half"
                 );
             }
         }
@@ -46263,6 +46327,191 @@ mod tests {
         assert!(x0 > 10.5 && y0 > 10.5, "{x0} {y0}");
     }
 
+    /// What is held to a blended or a faded layer works on that layer, and
+    /// the two meet the page as one, as in Photoshop: a Black & white held to
+    /// a picture on Screen made the photograph under both of them grey, and
+    /// one held to a picture half shown the page through it.
+    #[test]
+    fn an_adjustment_held_to_a_blended_layer_leaves_the_page_alone() {
+        let srgb = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let page = |blend: BlendMode, opacity: f32, grouped: bool| {
+            let mut doc = Document::new(40, 40, ColorMode::Rgb);
+            let mut red = filled_rect("red", 40.0, 40.0, srgb(0.8, 0.1, 0.1));
+            red.transform = Transform::default();
+            let mut over = filled_rect("over", 20.0, 40.0, srgb(0.1, 0.5, 0.2));
+            let mut grey = Node::adjustment(
+                "grey",
+                Adjustment::HueSaturation {
+                    hue_degrees: 0.0,
+                    saturation: -1.0,
+                    lightness: 0.0,
+                    colorize: false,
+                },
+            );
+            grey.clipped = true;
+            let mut parent = doc.root();
+            let mut index = 1;
+            doc.apply(Command::AddNode {
+                parent,
+                index: 0,
+                node: red,
+            })
+            .unwrap();
+            if grouped {
+                let mut group = Node::group("both");
+                (group.blend, group.opacity) = (blend, opacity);
+                doc.apply(Command::AddNode {
+                    parent,
+                    index: 1,
+                    node: Box::new(group),
+                })
+                .unwrap();
+                parent = doc.children_of(doc.root()).unwrap()[1];
+                index = 0;
+            } else {
+                (over.blend, over.opacity) = (blend, opacity);
+            }
+            for (k, node) in [over, Box::new(grey)].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent,
+                    index: index + k,
+                    node,
+                })
+                .unwrap();
+            }
+            render(&doc).unwrap()
+        };
+        for (blend, opacity) in [
+            (BlendMode::Screen, 1.0),
+            (BlendMode::Normal, 0.5),
+            (BlendMode::Overlay, 0.6),
+        ] {
+            let (held, grouped) = (page(blend, opacity, false), page(blend, opacity, true));
+            assert_eq!(held.pixels, grouped.pixels, "{blend:?} at {opacity}");
+            let p = held.get(10, 20);
+            assert!(p.r > p.g + 0.05, "the red under it is red still: {p:?}");
+        }
+        // Held to a plain one it is as it was.
+        let doc = Document::new(4, 4, ColorMode::Rgb);
+        assert!(doc.runs_as_groups().is_none());
+    }
+
+    /// A picture there was no room to open whole is drawn from half its size,
+    /// where it lies and as large as it is.
+    #[test]
+    fn a_picture_kept_small_is_drawn_at_its_own_size() {
+        let (w, h) = (64u32, 48u32);
+        let px: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x * 4) as u8, (y * 5) as u8, 90, 255]
+            })
+            .collect();
+        let mut doc = Document::new(200, 150, ColorMode::Rgb);
+        let id = doc.add_resource(w, h, px.clone());
+        for corners in [
+            None,
+            Some([[0.0, 0.0], [70.0, 4.0], [60.0, 50.0], [3.0, 44.0]]),
+        ] {
+            let mut node = Node::raster(
+                "p",
+                chitrakar_doc::RasterRef {
+                    resource_id: id.clone(),
+                    width: w,
+                    height: h,
+                    corners,
+                    develop: None,
+                },
+            );
+            node.transform = Transform {
+                a: 2.0,
+                d: 2.0,
+                e: 20.0,
+                f: 10.0,
+                ..Transform::default()
+            };
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let whole = render(&doc).unwrap();
+            // As it is opened from a file, with no pixels but its PNG's.
+            let mut file = Document::new(200, 150, ColorMode::Rgb);
+            file.add_unread(&id, w, h, std::sync::Arc::new(vec![1]));
+            file.apply(Command::AddNode {
+                parent: file.root(),
+                index: 0,
+                node: Box::new(doc.node(doc.children_of(root).unwrap()[0]).unwrap().clone()),
+            })
+            .unwrap();
+            assert_eq!(render(&file).unwrap().get(80, 60).a, 0.0, "not shown");
+            file.keep_small(&id, pyramid::half(doc.resource(&id).unwrap()));
+            assert!(file.drawn_small(&id) && file.unread(&id).is_some());
+            let small = render(&file).unwrap();
+            for (i, (p, q)) in whole.pixels.iter().zip(&small.pixels).enumerate() {
+                assert!(
+                    (p.a - q.a).abs() < 1e-3 && (p.r - q.r).abs() < 0.03,
+                    "{corners:?} at {}, {}: {p:?} against {q:?}",
+                    i % 200,
+                    i / 200
+                );
+            }
+            let top = doc.children_of(root).unwrap()[0];
+            doc.apply(Command::RemoveNode { id: top }).unwrap();
+        }
+    }
+
+    /// A page ending part way across a pixel, as one drawn to fit the window
+    /// does, has no pale rim under a blur: the pixel half off it was carried
+    /// on past its edge as if it were the picture.
+    #[test]
+    fn a_blurred_page_has_no_rim_where_it_ends_between_pixels() {
+        let mut doc = Document::new(100, 80, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: filled_rect(
+                "card",
+                100.0,
+                80.0,
+                AuthoredColor::Srgb {
+                    r: 0.4,
+                    g: 0.3,
+                    b: 0.2,
+                    a: 1.0,
+                },
+            ),
+        })
+        .unwrap();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::filter("b", Filter::GaussianBlur { sigma: 6.0 })),
+        })
+        .unwrap();
+        for k in [0.503, 0.5, 0.517, 1.0] {
+            let (w, h) = ((100.0f32 * k).ceil() as u32, (80.0f32 * k).ceil() as u32);
+            let mut shown = Surface::new(w, h);
+            let whole = shown.full_clip();
+            let fit = Transform {
+                a: k,
+                d: k,
+                ..Transform::default()
+            };
+            render_region_at(&doc, &mut shown, whole, fit).unwrap();
+            for y in 0..h - 1 {
+                for x in 0..w - 1 {
+                    let p = shown.get(x, y);
+                    assert!((p.a - 1.0).abs() < 2e-3, "at {k}, {x},{y}: {p:?}");
+                }
+            }
+        }
+    }
+
     /// A blend never changes what a page covers.
     ///
     /// Compositing alpha is `as + ab(1 - as)` whatever the blend function
@@ -46319,6 +46568,12 @@ mod tests {
                 .collect();
             for id in ground {
                 let _ = doc.apply(Command::SetVisible { id, visible: false });
+            }
+            // (A run held to a blended layer is drawn as a group, and so it
+            // is with the blend taken off it here: what a blur held to it
+            // blurs is then the same.)
+            if let Some(grouped) = doc.runs_as_groups() {
+                doc = grouped;
             }
             let ids: Vec<NodeId> = doc.nodes().map(|(i, _)| *i).collect();
             let mut plain = doc.clone();

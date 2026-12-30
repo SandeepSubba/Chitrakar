@@ -386,6 +386,38 @@ function withHandles(path: Extract<VectorShape, { Path: unknown }>["Path"]) {
   return path.points.map((_, i) => path.handles[i] ?? zero());
 }
 
+type PathShape = Extract<VectorShape, { Path: unknown }>["Path"];
+type Bend = [number, number, number, number];
+/** Every anchor a path has, through all its outlines — the first's, then the
+ * others' — with their handles, and where each outline begins and ends. */
+function pathNodes(path: PathShape): { points: [number, number][]; handles: Bend[]; rings: { from: number; to: number; closed: boolean }[] } {
+  const points = [...path.points];
+  const handles = withHandles(path);
+  const rings = [{ from: 0, to: points.length, closed: path.closed }];
+  for (const ring of path.subpaths ?? []) {
+    const own = Array.isArray(ring) ? ring : ring.points;
+    const bends = Array.isArray(ring) ? [] : ring.handles;
+    rings.push({ from: points.length, to: points.length + own.length, closed: true });
+    own.forEach((p, i) => {
+      points.push(p);
+      handles.push(bends[i] ?? [0, 0, 0, 0]);
+    });
+  }
+  return { points, handles, rings };
+}
+/** The path with those anchors and handles in place of its own. */
+function withNodes(path: PathShape, points: [number, number][], handles: Bend[]): PathShape {
+  const bent = (hs: Bend[]) => hs.some((h) => h.some((v) => v !== 0));
+  const { rings } = pathNodes(path);
+  const [main, ...others] = rings.map(({ from, to }) => ({ points: points.slice(from, to), handles: handles.slice(from, to) }));
+  return {
+    ...path,
+    points: main!.points,
+    handles: bent(main!.handles) || path.handles.length > 0 ? main!.handles : [],
+    subpaths: others.map((r) => (bent(r.handles) ? r : r.points)),
+  };
+}
+
 /** Explicit handles that reproduce exactly what the path already draws, so
  * converting hands you controls without changing the shape under you.
  *
@@ -5063,6 +5095,8 @@ export function App() {
     x: number;
     y: number;
     pulled?: boolean;
+    /** It is the end of a path taken up: only the handle out is pulled. */
+    onto?: boolean;
     /** What undo had taken back when it was put down, which comes back to be
      * redone where the press was a pinch's or a palm's. */
     taken?: typeof penTaken.current;
@@ -7587,6 +7621,43 @@ export function App() {
       {
         if (drawn.length < (closed ? 3 : 2)) return;
         if (!given) putDown.current = penPoints;
+        // Carried on, it is the path it was, in its own space and look.
+        const carries = given ? null : penCarries.current;
+        if (carries !== null && layerAt(carries)) {
+          const back = invertT(composeT(toTransform(session.parent_space_of(carries)), toTransform(session.transform_of(carries))));
+          if (back) {
+            const put = (p: [number, number]): [number, number] => [
+              back.a * p[0] + back.c * p[1] + back.e,
+              back.b * p[0] + back.d * p[1] + back.f,
+            ];
+            const turn = (u: number, v: number): [number, number] => [back.a * u + back.c * v, back.b * u + back.d * v];
+            const bends = hs.some((h) => h.some((v) => v !== 0));
+            try {
+              session.set_path(
+                carries,
+                JSON.stringify({
+                  Path: {
+                    points: drawn.map(put),
+                    closed,
+                    smooth: false,
+                    handles: bends ? hs.map((h) => [...turn(h[0], h[1]), ...turn(h[2], h[3])]) : [],
+                    subpaths: [],
+                  },
+                }),
+                "Carry the path on",
+              );
+              setSelected(carries);
+              setMultiSel([]);
+              refresh(session);
+            } catch (err) {
+              alert(`Could not carry the path on: ${said(err)}`);
+            }
+            setPenPoints([]);
+            setPenHandles([]);
+            penDragRef.current = null;
+            return;
+          }
+        }
         // Written on the page as drawn, handles and all, then carried
         // into the frame it was drawn in by the frame's whole space.
         const minX = Math.min(...drawn.map((p) => p[0]));
@@ -7669,6 +7740,37 @@ export function App() {
     },
     [session, layers, fill, cmyk, run, penPoints, penHandles],
   );
+  /** The path the Pen is carrying on, from one of its ends: what is drawn
+   * goes on it, and not on a layer of its own. */
+  const penCarries = useRef<NodeId | null>(null);
+  useEffect(() => {
+    if (penPoints.length === 0) penCarries.current = null;
+  }, [penPoints]);
+  /** The picked open path taken up at the end a press is on. */
+  const takeUpPath = (x: number, y: number): { index: number; x: number; y: number } | null => {
+    if (!session || selected === null || multiSel.length > 0 || heldByLock(selected)) return null;
+    const kind = selectedKind;
+    if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return null;
+    const path = kind.Vector.shape.Path;
+    if (path.closed || path.points.length < 2 || (path.subpaths ?? []).length > 0) return null;
+    const t = composeT(toTransform(session.parent_space_of(selected)), toTransform(session.transform_of(selected)));
+    const put = (p: [number, number]): [number, number] => [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f];
+    const turn = (u: number, v: number): [number, number] => [t.a * u + t.c * v, t.b * u + t.d * v];
+    let pts = path.points.map(put);
+    let hs = (path.smooth ? seedHandles(path) : withHandles(path)).map((h): Bend => [...turn(h[0], h[1]), ...turn(h[2], h[3])]);
+    const near = (p: [number, number]) => Math.hypot(p[0] - x, p[1] - y) < 8 / view.zoom;
+    const last = near(pts[pts.length - 1]!);
+    if (!last && !near(pts[0]!)) return null;
+    if (!last) {
+      pts = [...pts].reverse();
+      hs = [...hs].reverse().map(([a, b, c, d]): Bend => [c, d, a, b]);
+    }
+    penCarries.current = selected;
+    setPenPoints(pts);
+    setPenHandles(hs);
+    const [ex, ey] = pts[pts.length - 1]!;
+    return { index: pts.length - 1, x: ex, y: ey };
+  };
   /** A path half drawn with the Pen, or words being typed on the canvas,
    * are put down before a row or a command that writes the file acts:
    * Save and Export left the path out while its anchors stayed up. */
@@ -8786,8 +8888,19 @@ export function App() {
     if (!session) return null;
     let acc: [number, number, number, number] | null = null;
     for (const id of boxedOnly(ids)) {
-      const b = drawn ? session.drawn_bounds_of(id) : session.bounds_of(id);
+      const b = session.bounds_of(id);
       if (b.length !== 4) continue;
+      if (drawn) {
+        // Held to where its mask lets it be seen, and as far round that as
+        // its effects go round it: someone cut out of a photograph was
+        // written the size of the photograph, the rest of it empty.
+        const [d, s] = [session.drawn_bounds_of(id), session.shown_bounds_of(id)];
+        if (d.length === 4 && s.length === 4) {
+          const [left, top] = [b[0]! - d[0]!, b[1]! - d[1]!];
+          const [right, foot] = [d[0]! + d[2]! - b[0]! - b[2]!, d[1]! + d[3]! - b[1]! - b[3]!];
+          [b[0], b[1], b[2], b[3]] = [s[0]! - left, s[1]! - top, s[2]! + left + right, s[3]! + top + foot];
+        }
+      }
       const box: [number, number, number, number] = [
         b[0],
         b[1],
@@ -9301,6 +9414,12 @@ export function App() {
     const pen = penDragRef.current;
     if (!pen) return;
     penDragRef.current = null;
+    // (A path taken up by its end is let go of whole, as it was.)
+    if (pen.onto) {
+      setPenPoints([]);
+      setPenHandles([]);
+      return;
+    }
     setPenPoints((ps) => ps.slice(0, pen.index));
     setPenHandles((hs) => hs.slice(0, pen.index));
     if (pen.taken) penTaken.current = pen.taken;
@@ -10028,6 +10147,9 @@ export function App() {
     band: [number, number, number, number];
     /** The Text tool's, for how wide a block of text is to be. */
     text?: boolean;
+    /** The Node tool's, round the picked path's anchors: those held before
+     * it, where it adds to them. */
+    anchors?: number[];
   } | null>(null);
   const [marquee, setMarquee] = useState<
     [number, number, number, number] | null
@@ -10737,6 +10859,29 @@ export function App() {
         }
       }
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
+      // A band round the picked path's anchors, from bare page or from
+      // inside the path itself. (Let go of with nothing dragged, off the
+      // path, it lets the path go, as a press there does.)
+      if (
+        selected !== null &&
+        (hit === undefined || hit === selected) &&
+        selectedKind &&
+        typeof selectedKind === "object" &&
+        "Vector" in selectedKind &&
+        "Path" in selectedKind.Vector.shape &&
+        !e.altKey
+      ) {
+        marqueeRef.current = {
+          x0: x,
+          y0: y,
+          add: hit === undefined ? [] : [hit],
+          band: [x, y, x, y],
+          anchors: e.shiftKey ? heldAnchors() : [],
+        };
+        setMarquee([x, y, x, y]);
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
       if (hit === undefined) {
         setSelected(null);
         setMultiSel([]);
@@ -10936,7 +11081,18 @@ export function App() {
       // piece back. Once a layer has such a mask the brush keeps working
       // on it, which is how what was rubbed out is painted back in.
       const picked = layerAt(selected);
+      // An adjustment or a filter with no mask is brushed in: it shows where
+      // the brush has been and nowhere else, as Dodge and Burn begin. Its
+      // layer has nothing else to paint, and the paint's own colour was laid
+      // over the photograph.
+      const brushIn =
+        !!picked &&
+        !erasing &&
+        selectedMask === null &&
+        (picked.kind === "adjustment" || picked.kind === "filter") &&
+        !heldByLock(picked.id as NodeId);
       const onMask =
+        brushIn ||
         !!picked &&
         picked.kind !== "paint" &&
         !heldByLock(picked.id as NodeId) &&
@@ -11004,7 +11160,8 @@ export function App() {
       if (onMask) {
         const hadMask = picked.painted_mask;
         try {
-          if (!session.ensure_painted_mask(picked.id)) {
+          if (brushIn) session.hide_for_brush(picked.id);
+          else if (!session.ensure_painted_mask(picked.id)) {
             alert(`${picked.name} already carries a mask of another kind.`);
             return;
           }
@@ -11218,6 +11375,16 @@ export function App() {
       return;
     }
     if (tool === "Pen") {
+      // On an end of the picked open path, it is that path that goes on, as
+      // in every drawing program: a second one was begun on top of it.
+      // (Dragged, it bends off from there, and what is drawn stays.)
+      const end = penPoints.length === 0 && !e.altKey ? takeUpPath(x, y) : null;
+      if (end) {
+        penPressAt.current = e.timeStamp;
+        penDragRef.current = { ...end, onto: true };
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
       // Clicking the first anchor again closes the path.
       const closeRadius = 8 / view.zoom;
       const first = penPoints[0];
@@ -11716,7 +11883,7 @@ export function App() {
         if (pull.pulled || Math.hypot(ox, oy) * view.zoom > wobble) {
           pull.pulled = true;
           setPenHandles((hs) =>
-            hs.map((h, i) => (i === pull.index ? [-ox, -oy, ox, oy] : h)),
+            hs.map((h, i) => (i === pull.index ? (pull.onto ? [h[0], h[1], ox, oy] : [-ox, -oy, ox, oy]) : h)),
           );
         }
         return;
@@ -12383,6 +12550,29 @@ export function App() {
       if (band.text) {
         if ((rect[2] - rect[0]) * view.zoom >= 12) dropText(rect[0], rect[1], { width: Math.round(rect[2] - rect[0]) });
         else dropText(band.x0, band.y0);
+        return;
+      }
+      if (band.anchors) {
+        if (!session || selected === null) return;
+        const drawn = (rect[2] - rect[0]) * view.zoom > 3 || (rect[3] - rect[1]) * view.zoom > 3;
+        if (!drawn) {
+          // A press: on the path's own inside it lets the anchors go, and
+          // off it the path.
+          if (band.add.length > 0) holdAnchors(selected, []);
+          else {
+            setSelected(null);
+            setMultiSel([]);
+          }
+          return;
+        }
+        const kind = selectedKind;
+        if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return;
+        const t = composeT(toTransform(session.parent_space_of(selected)), toTransform(session.transform_of(selected)));
+        const caught = pathNodes(kind.Vector.shape.Path).points.flatMap((p, i) => {
+          const [px, py] = [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f];
+          return px >= rect[0] && px <= rect[2] && py >= rect[1] && py <= rect[3] ? [i] : [];
+        });
+        holdAnchors(selected, [...new Set([...band.anchors, ...caught])]);
         return;
       }
       // A band with no width or height is a click on empty canvas, which
@@ -14885,13 +15075,20 @@ export function App() {
       anchor.id === selected &&
       selectionSet.length < 2
     ) {
+      const held = heldAnchors();
       pickedAnchorRef.current = null;
+      let taken = 0;
       try {
-        session.remove_anchor(anchor.id, anchor.idx);
-        refresh(session);
+        // From the last back, so those still to go keep their numbers.
+        for (const idx of [...held].sort((a, b) => b - a)) {
+          session.remove_anchor(anchor.id, idx);
+          if (++taken > 1) session.merge_last();
+        }
+        if (taken > 1) session.name_last(`Remove ${taken} anchors`);
       } catch (err) {
         alert(`Remove anchor: ${said(err)}`);
       }
+      refresh(session);
       return;
     }
     const ids = only !== undefined ? [only] : withoutNested(selectionSet);
@@ -15762,6 +15959,8 @@ export function App() {
       }
       e.preventDefault();
       const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
+      // The anchors held, with the Node tool: they moved the whole shape.
+      if (tool === "Node" && selectionSet.length === 1 && nudgeAnchors(step[0] * k, step[1] * k)) return;
       // Not an adjustment or a filter: it covers the page wherever it
       // is said to be, and its mask is laid in its parent's space, so a
       // nudge moved nothing — each press a step that did nothing.
@@ -16441,7 +16640,102 @@ export function App() {
     if (pickedAnchorRef.current && pickedAnchorRef.current.id !== selected) pickedAnchorRef.current = null;
   }, [selected]);
 
+  /** The anchors held together, of the picked path: pressed with shift, or
+   * caught in a band. */
+  const [anchorsHeld, setAnchorsHeld] = useState<{ id: number; at: number[] } | null>(null);
+  /** Those held now: the ones held together while the one last pressed is
+   * among them, else that one by itself. */
+  const heldAnchors = (): number[] => {
+    const last = pickedAnchorRef.current;
+    if (!last || last.id !== selected) return [];
+    return anchorsHeld && anchorsHeld.id === last.id && anchorsHeld.at.includes(last.idx) ? anchorsHeld.at : [last.idx];
+  };
+  const holdAnchors = (id: number, at: number[]) => {
+    pickedAnchorRef.current = at.length > 0 ? { id, idx: at[at.length - 1]! } : null;
+    setAnchorsHeld(at.length > 0 ? { id, at } : null);
+  };
+  /** The picked path with its anchors moved, `by` in the path's own space. */
+  const anchorsMoved = (path: PathShape, held: ReadonlySet<number>, by: [number, number], t0: Transform) => {
+    const nodes = pathNodes(path);
+    const pts = nodes.points.map((p, i) => (held.has(i) ? ([p[0] + by[0], p[1] + by[1]] as [number, number]) : p));
+    // Kept at a (0,0) origin over all its outlines; the shift goes into the
+    // layer's place, so bounds and handles stay right.
+    const [minX, minY] = [Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1]))];
+    const norm = pts.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
+    const placed = { ...t0, e: t0.e + minX * t0.a + minY * t0.c, f: t0.f + minX * t0.b + minY * t0.d };
+    return { path: withNodes(path, norm, nodes.handles), placed };
+  };
+  /** What says so, with the copies and comps that follow the path. */
+  const anchorCommand = (id: NodeId, vector: VectorSpec, path: PathShape, placed: Transform): Command => {
+    const following = session?.following_path(id, JSON.stringify(placed));
+    return {
+      Batch: [
+        { SetKind: { id, kind: { Vector: { ...vector, shape: { Path: path } } } } },
+        { SetTransform: { id, transform: placed } },
+        ...(following ? [JSON.parse(following) as Command] : []),
+      ],
+    };
+  };
+  /** The anchors held moved by so much on the page. */
+  const nudgeAnchors = (dx: number, dy: number): boolean => {
+    const held = heldAnchors();
+    if (!session || selected === null || held.length === 0 || selectedLocked()) return false;
+    const kind = selectedKind;
+    if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return false;
+    const t0 = toTransform(session.transform_of(selected));
+    const W = composeT(toTransform(session.parent_space_of(selected)), t0);
+    const back = invertT(W);
+    if (!back) return false;
+    const by: [number, number] = [back.a * dx + back.c * dy, back.b * dx + back.d * dy];
+    const { path, placed } = anchorsMoved(kind.Vector.shape.Path, new Set(held), by, t0);
+    run(anchorCommand(selected, kind.Vector, path, placed));
+    return true;
+  };
+  /** The anchors held made smooth, their handles along the line between the
+   * anchors either side, or corners, with none. */
+  const shapeAnchors = (smooth: boolean) => {
+    const held = heldAnchors();
+    if (!session || selected === null || held.length === 0 || lockedAgainst(smooth ? "Smooth" : "Corner")) return;
+    const kind = selectedKind;
+    if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return;
+    const was = kind.Vector.shape.Path;
+    // One smoothed as a whole is said in handles first: it is drawn the same.
+    const path: PathShape = was.smooth ? { ...was, smooth: false, handles: seedHandles(was) } : was;
+    const { points, handles, rings } = pathNodes(path);
+    for (const i of held) {
+      const ring = rings.find((r) => i >= r.from && i < r.to);
+      if (!ring) continue;
+      if (!smooth) {
+        handles[i] = [0, 0, 0, 0];
+        continue;
+      }
+      const n = ring.to - ring.from;
+      const beside = (step: number) => {
+        const k = i - ring.from + step;
+        return ring.closed ? points[ring.from + ((k + n) % n)]! : k >= 0 && k < n ? points[ring.from + k]! : null;
+      };
+      const [p, at, q] = [beside(-1), points[i]!, beside(1)];
+      const [from, to] = [p ?? at, q ?? at];
+      const long = Math.hypot(to[0] - from[0], to[1] - from[1]);
+      if (long < 1e-6) continue;
+      const [ux, uy] = [(to[0] - from[0]) / long, (to[1] - from[1]) / long];
+      const reach = (o: [number, number] | null) => (o ? Math.hypot(o[0] - at[0], o[1] - at[1]) / 3 : 0);
+      const [a, b] = [reach(p), reach(q)];
+      handles[i] = [-ux * a, -uy * a, ux * b, uy * b];
+    }
+    try {
+      session.set_path(selected, JSON.stringify({ Path: withNodes(path, points, handles) }), smooth ? "Smooth anchors" : "Corner anchors");
+      refresh(session);
+    } catch (err) {
+      alert(`${smooth ? "Smooth" : "Corner"}: ${said(err)}`);
+    }
+  };
+
   const anchorDragRef = useRef<{
+    /** Those that go with it, itself among them. */
+    held: number[];
+    /** Pressed while held with others, and not dragged, it is held alone. */
+    alone: boolean;
     idx: number;
     vector: Extract<NodeKind, { Vector: unknown }>["Vector"];
     t0: Transform;
@@ -16476,7 +16770,18 @@ export function App() {
     // A locked path's anchors are as held as the rest of it.
     if (selectedLocked()) return;
     // The anchor last taken hold of is the one a cut is made at.
-    pickedAnchorRef.current = { id: selected, idx };
+    let held = heldAnchors();
+    const among = held.includes(idx);
+    if (e.shiftKey && !e.altKey) {
+      held = among ? held.filter((i) => i !== idx) : [...held, idx];
+      holdAnchors(selected, held);
+      if (among) return;
+    } else if (among) {
+      pickedAnchorRef.current = { id: selected, idx };
+    } else {
+      held = [idx];
+      holdAnchors(selected, held);
+    }
     // Alt takes the anchor off rather than moving it — the gesture that
     // pairs with double-clicking the outline to put one on.
     if (e.altKey) {
@@ -16498,12 +16803,14 @@ export function App() {
     // anything was dragged.
     const t0 = toTransform(session.transform_of(selected));
     const shape = selectedKind.Vector.shape;
-    const at = "Path" in shape ? shape.Path.points[idx] : undefined;
+    const at = "Path" in shape ? pathNodes(shape.Path).points[idx] : undefined;
     const [lx, ly] = layerPoint(e);
     const grab: [number, number] = at
       ? [t0.a * at[0] + t0.c * at[1] + t0.e - lx, t0.b * at[0] + t0.d * at[1] + t0.f - ly]
       : [0, 0];
     anchorDragRef.current = {
+      held,
+      alone: among && !e.shiftKey && held.length > 1,
       idx,
       vector: JSON.parse(JSON.stringify(selectedKind.Vector)),
       t0,
@@ -16521,54 +16828,20 @@ export function App() {
     const [dx, dy] = [px + drag.grab[0], py + drag.grab[1]];
     const { t0 } = drag;
     const path = drag.vector.shape.Path;
-    const pts = path.points.map((p) => [...p] as [number, number]);
     // Into the path's own space through the whole of its transform, a
     // turn and a skew as well as a scale.
     const own = inverseOf(t0);
-    if (!own) return;
-    pts[drag.idx] = own(dx, dy);
-    // Keep anchors normalized to a (0,0) origin; the shift moves into the
-    // node transform so bounds and handles stay correct.
-    const minX = Math.min(...pts.map((p) => p[0]));
-    const minY = Math.min(...pts.map((p) => p[1]));
-    const norm = pts.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
-    // A compound path's other rings are in the same space: they move by
-    // the same shift, or every hole slid with the corner being dragged.
-    const shifted = (points: [number, number][]) => points.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
-    const subpaths = (path.subpaths ?? []).map((ring) =>
-      Array.isArray(ring) ? shifted(ring) : { points: shifted(ring.points), handles: ring.handles },
-    );
-    const placed = {
-      ...t0,
-      e: t0.e + minX * t0.a + minY * t0.c,
-      f: t0.f + minX * t0.b + minY * t0.d,
-    };
-    // Its live copies, and the comps that keep it, follow its new origin:
-    // left as they were, the drag slid the rest of each copy the other way,
-    // and showing a comp after it put the path back by its move.
-    const following = session.following_path(selected, JSON.stringify(placed));
-    preview({
-      Batch: [
-        {
-          SetKind: {
-            id: selected,
-            kind: {
-              Vector: {
-                ...drag.vector,
-                shape: {
-                  Path: { ...path, points: norm, subpaths },
-                },
-              },
-            },
-          },
-        },
-        { SetTransform: { id: selected, transform: placed } },
-        ...(following ? [JSON.parse(following) as Command] : []),
-      ],
-    });
+    const from = pathNodes(path).points[drag.idx];
+    if (!own || !from) return;
+    drag.alone = false;
+    const to = own(dx, dy);
+    const moved = anchorsMoved(path, new Set(drag.held), [to[0] - from[0], to[1] - from[1]], t0);
+    preview(anchorCommand(selected, drag.vector, moved.path, moved.placed));
   };
 
   const onAnchorPointerUp = () => {
+    const drag = anchorDragRef.current;
+    if (drag?.alone && selected !== null) holdAnchors(selected, [drag.idx]);
     anchorDragRef.current = null;
     if (session && keptPreview(session)) refresh(session);
   };
@@ -16604,9 +16877,9 @@ export function App() {
     let grab: [number, number] | undefined;
     const own = inverseOf(t0);
     if (own && "Path" in vector.shape) {
-      const path = vector.shape.Path;
-      const anchor = path.points[idx];
-      const h = withHandles(path)[idx];
+      const nodes = pathNodes(vector.shape.Path);
+      const anchor = nodes.points[idx];
+      const h = nodes.handles[idx];
       if (anchor && h) {
         const [px, py] = own(...layerPoint(e));
         grab = [anchor[0] + h[side] - px, anchor[1] + h[side + 1] - py];
@@ -16628,7 +16901,8 @@ export function App() {
     const [dx, dy] = layerPoint(e);
     const { t0, idx, side } = drag;
     const path = drag.vector.shape.Path;
-    const anchor = path.points[idx];
+    const nodes = pathNodes(path);
+    const anchor = nodes.points[idx]!;
     // Offsets are in the path's own space, like the anchors themselves.
     const own = inverseOf(t0);
     if (!own) return;
@@ -16636,9 +16910,7 @@ export function App() {
     const [lx, ly] = drag.grab ? [px + drag.grab[0], py + drag.grab[1]] : [px, py];
     const ox = lx - anchor[0];
     const oy = ly - anchor[1];
-    const handles = withHandles(path).map(
-      (h, i) => (i === idx ? [...h] : h) as [number, number, number, number],
-    );
+    const handles = nodes.handles.map((h, i) => (i === idx ? [...h] : h) as Bend);
     handles[idx][side] = ox;
     handles[idx][side + 1] = oy;
     // The pair points opposite ways so the curve stays smooth through its
@@ -16655,7 +16927,7 @@ export function App() {
         kind: {
           Vector: {
             ...drag.vector,
-            shape: { Path: { ...path, handles } },
+            shape: { Path: withNodes(path, nodes.points, handles) },
           },
         },
       },
@@ -25366,7 +25638,8 @@ export function App() {
                 toTransform(session.transform_of(selected)),
               );
               const path = selectedKind.Vector.shape.Path;
-              const handles = withHandles(path);
+              const { points: anchors, handles } = pathNodes(path);
+              const held = tool === "Node" ? new Set(heldAnchors()) : null;
               // The dots are the Move and Node tools' to drag. With any
               // other tool in hand a press on them is that tool's: the
               // Pen's click there was swallowed (three clicks made two
@@ -25378,12 +25651,12 @@ export function App() {
                 top: view.y + (t.b * x + t.d * y + t.f) * view.zoom,
               });
               const reach = drawing ? ("none" as const) : undefined;
-              return path.points.flatMap((p, i) => {
+              return anchors.flatMap((p, i) => {
                 const at = screen(p[0], p[1]);
                 const dots = [
                   <div
                     key={`a${i}`}
-                    className="anchor"
+                    className={held?.has(i) ? "anchor held" : "anchor"}
                     data-anchor={i}
                     style={{ left: at.left, top: at.top, pointerEvents: reach }}
                     onPointerDown={(e) => onAnchorPointerDown(e, nearestAnchor(e, i))}
@@ -27516,6 +27789,8 @@ export function App() {
                   onAddFont={askFonts}
                   onFont={(font) => setPrefs({ textFont: font })}
                   units={units}
+                  anchorsNow={heldAnchors().length}
+                  onShapeAnchors={tool === "Node" && heldAnchors().length > 0 ? shapeAnchors : undefined}
                   onAlongAt={(to) => session?.along_start(selectedLayer.id, to)}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
@@ -32089,6 +32364,10 @@ interface KindPropsProps {
   /** Where text along a path starts to stand at its start (0), its middle
    * (0.5) or its end (1). */
   onAlongAt: (to: number) => number | undefined;
+  /** The Node tool's anchors held, and what makes them smooth or corners;
+   * none where none are held. */
+  anchorsNow: number;
+  onShapeAnchors?: (smooth: boolean) => void;
   units: Units;
   /** The letters of a text layer its fonts do not have. */
   lacking?: string;
@@ -32153,6 +32432,8 @@ function KindProps({
   shapes,
   onAlong,
   onAlongAt,
+  anchorsNow,
+  onShapeAnchors,
   units,
   lacking,
   onAddFont,
@@ -34089,6 +34370,17 @@ function KindProps({
                 {/* A path keeps no radius of its own: its sharp corners
                     are rewritten as arcs — the anchor last pressed with
                     the anchor tool, or all of them. */}
+                {onShapeAnchors && (
+                  <div className="row" role="group" aria-label="Anchors held">
+                    <button className="mask-button" onClick={() => onShapeAnchors(true)} title="Bend the outline smoothly through the anchors held">
+                      Smooth
+                    </button>
+                    <button className="mask-button" onClick={() => onShapeAnchors(false)} title="Make the anchors held sharp corners">
+                      Corner
+                    </button>
+                    <span className="hint">{anchorsNow === 1 ? "the anchor held" : `the ${anchorsNow} anchors held`}</span>
+                  </div>
+                )}
                 {!path.smooth && (path.subpaths ?? []).length === 0 && (
                   <div className="row">
                     <NumberField

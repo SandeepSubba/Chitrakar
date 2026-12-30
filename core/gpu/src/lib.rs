@@ -1527,6 +1527,8 @@ impl GpuRenderer {
         view: Transform,
         size: (u32, u32),
     ) -> Option<Surface> {
+        let grouped = doc.runs_as_groups();
+        let doc = grouped.as_ref().unwrap_or(doc);
         let mut scene = Scene {
             max_texture: self.max_texture,
             max_buffer: self.max_buffer,
@@ -1566,6 +1568,8 @@ impl GpuRenderer {
     /// with the textures every adapter guarantees. A renderer in hand
     /// may draw more ([`draws_view`](Self::draws_view)).
     pub fn can_render_view(doc: &Document, view: Transform, size: (u32, u32)) -> bool {
+        let grouped = doc.runs_as_groups();
+        let doc = grouped.as_ref().unwrap_or(doc);
         let Some((view, size)) = with_room(doc, view, size) else {
             return false;
         };
@@ -1580,6 +1584,8 @@ impl GpuRenderer {
             max_buffer: self.max_buffer,
             ..Scene::default()
         };
+        let grouped = doc.runs_as_groups();
+        let doc = grouped.as_ref().unwrap_or(doc);
         let Some((view, size)) = with_room(doc, view, size) else {
             return false;
         };
@@ -3227,6 +3233,15 @@ fn gather(doc: &Document, view: Transform, size: (u32, u32), out: &mut Scene) ->
         x1: (x1.ceil().max(0.0) as u32).min(size.0),
         y1: (y1.ceil().max(0.0) as u32).min(size.1),
     };
+    // A filter reads the page's far edges carried on from the last pixel
+    // wholly on it (`region_at`), where they fall between two: not here, so
+    // such a page is the processor's.
+    if chitrakar_render::filter_reach(doc) > 0
+        && ((x1 < size.0 as f32 && chitrakar_render::ends_between(x1))
+            || (y1 < size.1 as f32 && chitrakar_render::ends_between(y1)))
+    {
+        return none!();
+    }
     // Turned, the page is not the box it was rounded out to above: the
     // CPU renderer draws into that box and then cuts the page's own edge
     // per pixel (`region_at`), and nothing here cuts it — so anything
@@ -4492,6 +4507,10 @@ fn gathered(
                 // nobody; the CPU skips it too.
                 return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
             };
+            // One drawn from a smaller copy of itself is the processor's.
+            if doc.drawn_small(&raster.resource_id) {
+                return none!();
+            }
             if res.rgba8.is_empty() {
                 return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
             }
@@ -18515,10 +18534,10 @@ mod tests {
         assert!(GpuRenderer::can_render_view(
             &doc,
             Transform {
-                a: 0.8,
+                a: 0.75,
                 b: 0.0,
                 c: 0.0,
-                d: 0.8,
+                d: 0.75,
                 e: 10.0,
                 f: 5.0
             },
@@ -19482,7 +19501,8 @@ mod tests {
                     a: 1.3,
                     b: 0.0,
                     c: 0.0,
-                    d: 0.9,
+                    // (To a whole pixel at its foot.)
+                    d: 0.875,
                     e: 9.0,
                     f: -4.0,
                 },

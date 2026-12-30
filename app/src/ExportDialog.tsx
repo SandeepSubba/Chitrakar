@@ -1209,7 +1209,7 @@ export function ExportDialog({
         {format === "jpeg" && cameraSummary && (
           <label
             className="row check"
-            title="The camera, lens, exposure and date the photograph was taken with, as its EXIF — never where it was taken"
+            title="The camera, lens, exposure and date the photograph was taken with, and the name and copyright the file carries, as its EXIF — never where it was taken"
           >
             <input
               type="checkbox"

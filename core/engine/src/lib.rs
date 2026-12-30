@@ -4222,7 +4222,9 @@ impl Session {
                 continue;
             };
             let mut kept = false;
-            node.each_resource(&mut |rid| kept |= self.doc.unread(rid).is_some());
+            node.each_resource(&mut |rid| {
+                kept |= self.doc.unread(rid).is_some() && !self.doc.drawn_small(rid)
+            });
             if kept {
                 unread.push(node.name.clone());
             }
@@ -9574,30 +9576,28 @@ impl Session {
         }
     }
 
-    /// Dodge or burn, as a photographer does it without touching the
-    /// photograph: an exposure layer half a stop up (`lighten`) or down,
-    /// wearing a painted mask that starts showing none of it — one
-    /// eraser stroke over the whole page — so the brush paints the light
-    /// in (or the shade) exactly where it goes, the eraser takes it back,
-    /// and the stops and the layer's opacity say how much. One step of
-    /// history; its id.
-    pub fn add_dodge_burn(
-        &mut self,
-        parent: NodeId,
-        index: usize,
-        lighten: bool,
-    ) -> Result<NodeId, EngineError> {
-        // Not into a locked group: the brush it is for would be refused
-        // there, and the strokes went elsewhere.
-        self.unlocked(parent)?;
-        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
-        let mut node = Node::adjustment(
-            if lighten { "Dodge" } else { "Burn" },
-            chitrakar_doc::Adjustment::Exposure {
-                stops: if lighten { 0.5 } else { -0.5 },
+    /// A mask for the brush that shows none of the layer yet, on one that has
+    /// none, as `add_dodge_burn` starts its own: what is brushed on it is where
+    /// it shows.
+    pub fn hide_for_brush(&mut self, id: NodeId) -> Result<(), EngineError> {
+        self.unlocked(id)?;
+        if self.doc.node(id)?.mask.is_some() {
+            return Err(EngineError::BadCommand("it has a mask already".into()));
+        }
+        let mask = self.nothing_brushed();
+        self.apply_labeled(
+            Command::SetMask {
+                id,
+                mask: Some(Box::new(mask)),
             },
-        );
-        node.mask = Some(chitrakar_doc::Mask {
+            Some("Hide until brushed in".into()),
+        )
+    }
+
+    /// A brushed mask that shows nothing yet.
+    fn nothing_brushed(&self) -> chitrakar_doc::Mask {
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        chitrakar_doc::Mask {
             kind: chitrakar_doc::MaskKind::Painted {
                 strokes: vec![chitrakar_doc::PaintStroke {
                     points: vec![[w * 0.5, h * 0.5]],
@@ -9624,7 +9624,32 @@ impl Session {
             },
             invert: false,
             feather: 0.0,
-        });
+        }
+    }
+
+    /// Dodge or burn, as a photographer does it without touching the
+    /// photograph: an exposure layer half a stop up (`lighten`) or down,
+    /// wearing a painted mask that starts showing none of it — one
+    /// eraser stroke over the whole page — so the brush paints the light
+    /// in (or the shade) exactly where it goes, the eraser takes it back,
+    /// and the stops and the layer's opacity say how much. One step of
+    /// history; its id.
+    pub fn add_dodge_burn(
+        &mut self,
+        parent: NodeId,
+        index: usize,
+        lighten: bool,
+    ) -> Result<NodeId, EngineError> {
+        // Not into a locked group: the brush it is for would be refused
+        // there, and the strokes went elsewhere.
+        self.unlocked(parent)?;
+        let mut node = Node::adjustment(
+            if lighten { "Dodge" } else { "Burn" },
+            chitrakar_doc::Adjustment::Exposure {
+                stops: if lighten { 0.5 } else { -0.5 },
+            },
+        );
+        node.mask = Some(self.nothing_brushed());
         let id = self.doc.peek_next_id();
         self.apply_labeled(
             Command::AddNode {
@@ -9818,8 +9843,96 @@ impl Session {
                 }
             }
         }
+        // Or on one of the others, where that is nearer.
+        let mut nearest: Option<(usize, usize, f32)> = None;
+        for (r, ring) in subpaths.iter().enumerate() {
+            let n = ring.points.len();
+            let hs = padded_handles(&ring.handles, n);
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let dist =
+                    |t: f32| off_press(cubic_at(ring.points[i], hs[i], ring.points[j], hs[j], t));
+                let (mut near, mut t0) = (f32::MAX, 0.0f32);
+                for k in 0..=STEPS {
+                    let t = k as f32 / STEPS as f32;
+                    let d = dist(t);
+                    if d < near {
+                        (near, t0) = (d, t);
+                    }
+                }
+                let mut step = 1.0 / STEPS as f32;
+                for _ in 0..24 {
+                    step *= 0.5;
+                    for t in [t0 - step, t0 + step] {
+                        let t = t.clamp(0.0, 1.0);
+                        let d = dist(t);
+                        if d < near {
+                            (near, t0) = (d, t);
+                        }
+                    }
+                }
+                if near < best {
+                    best = near;
+                    nearest = Some((r, i, t0));
+                }
+            }
+        }
         if best.sqrt() > within.max(0.0) {
             return Err(EngineError::BadCommand("no outline near that point".into()));
+        }
+        if let Some((r, i, t)) = nearest {
+            let before = points.len() + subpaths[..r].iter().map(|r| r.points.len()).sum::<usize>();
+            let mut subpaths = subpaths.clone();
+            let ring = &mut subpaths[r];
+            let n = ring.points.len();
+            let j = (i + 1) % n;
+            let mut hs = padded_handles(&ring.handles, n);
+            let (a, b) = (ring.points[i], ring.points[j]);
+            let mix =
+                |p: [f32; 2], q: [f32; 2]| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+            let (c1, c2) = (
+                [a[0] + hs[i][2], a[1] + hs[i][3]],
+                [b[0] + hs[j][0], b[1] + hs[j][1]],
+            );
+            let (p01, p12, p23) = (mix(a, c1), mix(c1, c2), mix(c2, b));
+            let (p012, p123) = (mix(p01, p12), mix(p12, p23));
+            let m = mix(p012, p123);
+            let near = |p: [f32; 2]| (m[0] - p[0]).hypot(m[1] - p[1]) < 1e-3;
+            if near(a) || near(b) {
+                return Ok(Some(Anchored {
+                    shape: shape.clone(),
+                    widths: None,
+                    at: before + if near(a) { i } else { j },
+                    existing: true,
+                }));
+            }
+            let fresh = if ring.curved() {
+                (hs[i][2], hs[i][3]) = (p01[0] - a[0], p01[1] - a[1]);
+                (hs[j][0], hs[j][1]) = (p23[0] - b[0], p23[1] - b[1]);
+                [
+                    p012[0] - m[0],
+                    p012[1] - m[1],
+                    p123[0] - m[0],
+                    p123[1] - m[1],
+                ]
+            } else {
+                [0.0; 4]
+            };
+            ring.points.insert(i + 1, m);
+            hs.insert(i + 1, fresh);
+            ring.handles = hs;
+            return Ok(Some(Anchored {
+                shape: chitrakar_doc::VectorShape::Path {
+                    points: points.clone(),
+                    closed: *closed,
+                    smooth: *smooth,
+                    handles: handles.clone(),
+                    subpaths,
+                },
+                widths: None,
+                at: before + i + 1,
+                existing: false,
+            }));
         }
         let j = (at + 1) % points.len();
         let (a, b) = (points[at], points[j]);
@@ -10010,8 +10123,47 @@ impl Session {
         Ok(true)
     }
 
+    /// A path's outline given anew, its anchors in the layer's own space:
+    /// what the app has done to it by hand — several anchors made smooth, a
+    /// line carried on by the pen. Its look and its place stay. A line that
+    /// swells along its anchors goes on at the width it ended with.
+    pub fn set_path(
+        &mut self,
+        id: NodeId,
+        shape: chitrakar_doc::VectorShape,
+        label: &str,
+    ) -> Result<(), EngineError> {
+        self.unlocked(id)?;
+        let chitrakar_doc::VectorShape::Path { points, closed, .. } = &shape else {
+            return Err(EngineError::BadCommand("not a path".into()));
+        };
+        if points.len() < if *closed { 3 } else { 2 } {
+            return Err(EngineError::BadCommand(
+                "a path needs the anchors it has left".into(),
+            ));
+        }
+        let widths = match &self.doc.node(id)?.kind {
+            NodeKind::Vector {
+                shape: chitrakar_doc::VectorShape::Path { .. },
+                stroke,
+                ..
+            } => stroke
+                .as_ref()
+                .filter(|s| !s.widths.is_empty() && s.widths.len() != points.len())
+                .map(|s| {
+                    let mut w = s.widths.clone();
+                    let last = w.last().copied().unwrap_or(1.0);
+                    w.resize(points.len(), last);
+                    w
+                }),
+            _ => return Err(EngineError::BadCommand("not a path".into())),
+        };
+        self.replace_path(id, shape, widths, label)
+    }
+
     /// Take an anchor off a path. Refuses to leave one that has nothing
-    /// left to be a path with.
+    /// left to be a path with. Counted through every outline it has, the
+    /// first's and then the others'.
     pub fn remove_anchor(&mut self, id: NodeId, index: usize) -> Result<(), EngineError> {
         self.unlocked(id)?;
         let node = self.doc.node(id)?;
@@ -10028,6 +10180,36 @@ impl Session {
         else {
             return Err(EngineError::BadCommand("not a path".into()));
         };
+        // Of the other outlines after the first, counted on from it. One
+        // that would be left with no inside goes with its last anchors.
+        let mut past = index;
+        if index >= points.len() {
+            past -= points.len();
+            let mut subpaths = subpaths.clone();
+            for r in 0..subpaths.len() {
+                let n = subpaths[r].points.len();
+                if past >= n {
+                    past -= n;
+                    continue;
+                }
+                if n <= 3 {
+                    subpaths.remove(r);
+                } else {
+                    let mut hs = padded_handles(&subpaths[r].handles, n);
+                    hs.remove(past);
+                    subpaths[r].handles = hs;
+                    subpaths[r].points.remove(past);
+                }
+                let shape = chitrakar_doc::VectorShape::Path {
+                    points: points.clone(),
+                    closed: *closed,
+                    smooth: *smooth,
+                    handles: handles.clone(),
+                    subpaths,
+                };
+                return self.replace_path(id, shape, None, "Remove anchor");
+            }
+        }
         let least = if *closed { 3 } else { 2 };
         if index >= points.len() || points.len() <= least {
             return Err(EngineError::BadCommand(
@@ -11469,6 +11651,16 @@ impl Session {
         // PNG the next save writes.
         for (id, width, height, png) in &clip.unread {
             self.doc.add_unread(id, *width, *height, png.clone());
+            // And drawn from a smaller copy, where there is room to make it.
+            let pixels = *width as usize * *height as usize * 4;
+            if self.doc.unread(id).is_some()
+                && !self.doc.drawn_small(id)
+                && chitrakar_render::can_have_each(&[pixels, pixels / 2, 64 << 20])
+            {
+                if let Some(small) = chitrakar_codecs::small_of(png) {
+                    self.doc.keep_small(id, small);
+                }
+            }
         }
         let parent = parent.unwrap_or_else(|| self.doc.root());
         let top = self.doc.children_of(parent)?.len();
@@ -11928,7 +12120,10 @@ impl Session {
         // [x0, y0, x1, y1] per node, in document space.
         let mut boxes: Vec<(NodeId, [f32; 4])> = Vec::new();
         for id in ids {
-            if let Some(b) = self.bounds_of(*id) {
+            // By what of it its mask shows: someone cut out of a photograph
+            // was as wide as the photograph, and centred on the page they
+            // did not move.
+            if let Some(b) = self.shown_bounds_of(*id) {
                 boxes.push((*id, [b[0], b[1], b[0] + b[2], b[1] + b[3]]));
             }
         }
@@ -11978,7 +12173,7 @@ impl Session {
                     .box_in_frame(k, placed)
                     .ok_or_else(|| EngineError::BadCommand("the key layer has no box".into()))?,
                 None => self
-                    .bounds_of(k)
+                    .shown_bounds_of(k)
                     .map(|b| [b[0], b[1], b[0] + b[2], b[1] + b[3]])
                     .ok_or_else(|| EngineError::BadCommand("the key layer has no box".into()))?,
             }),
@@ -18536,6 +18731,25 @@ impl Session {
     /// its group with it applied ("applied"); a group wearing a mask or
     /// effects, a frame or a live copy comes as one picture of itself.
     pub fn export_psd(&self) -> Result<(Vec<u8>, Vec<String>), EngineError> {
+        // An adjustment held to a blended or a faded layer goes in as a
+        // picture of what it makes of that layer, held to it: those of a run
+        // are written as the group the page draws them as, the layer whole
+        // inside it, so that picture is of the layer and not of the page.
+        if let Some(doc) = self.doc.runs_as_groups() {
+            let made = |id: &NodeId| self.doc.node(*id).is_err();
+            let works = doc.nodes().any(|(id, _)| {
+                made(id)
+                    && doc.children_of(*id).is_ok_and(|kids| {
+                        kids.iter()
+                            .any(|k| chitrakar_render::confines_nothing(&doc, *k))
+                    })
+            });
+            if works {
+                let mut as_drawn = Session::from_document(doc);
+                as_drawn.showing = self.showing;
+                return as_drawn.export_psd();
+            }
+        }
         let (w, h) = (self.doc.meta.width, self.doc.meta.height);
         if w > chitrakar_codecs::psd_export::PSD_SIDE_MOST
             || h > chitrakar_codecs::psd_export::PSD_SIDE_MOST
@@ -19875,7 +20089,12 @@ impl Session {
         // the room is the allocator's to hand straight back.
         let sharpen = self.output_sharpen > 0.0;
         let deep = self.surfaces_deep() + self.part_of_page(pw, ph, scale);
-        let had = Self::room_past(pw, ph, past, sharpen, deep);
+        let mut had = Self::room_past(pw, ph, past, sharpen, deep);
+        if had.is_none_or(|had| had < past) {
+            // The smaller copies pictures are drawn from are made again.
+            chitrakar_render::pyramid::let_go();
+            had = Self::room_past(pw, ph, past, sharpen, deep);
+        }
         // Without room for all of it at once, a band at a time.
         if had.is_none_or(|had| had < past) {
             if let Some(bands) = self.bands_for([x, y, w, h], (pw, ph), scale, sharpen) {
@@ -22989,12 +23208,25 @@ impl Session {
     /// again as a draft's pictures come back.
     fn say_unread(&mut self) {
         const SAID: &str = "too large to open beside the others";
-        self.import_notes.retain(|n| !n.contains(SAID));
-        let unread = self
-            .doc
-            .resources()
-            .filter(|(id, _)| self.doc.unread(id).is_some())
-            .count();
+        const SMALL: &str = "no room to open";
+        self.import_notes
+            .retain(|n| !n.contains(SAID) && !n.contains(SMALL));
+        let kept = |small: bool| {
+            self.doc
+                .resources()
+                .filter(|(id, _)| {
+                    self.doc.unread(id).is_some() && self.doc.drawn_small(id) == small
+                })
+                .count()
+        };
+        let (small, unread) = (kept(true), kept(false));
+        if small > 0 {
+            self.import_notes.push(format!(
+                "there was {SMALL} {small} of its pictures at full size beside the others: {} shown, and exported, at half {} size, and kept whole in the file when it is saved",
+                if small == 1 { "it is" } else { "they are" },
+                if small == 1 { "its" } else { "their" },
+            ));
+        }
         if unread > 0 {
             self.import_notes.push(format!(
                 "{unread} picture{} {SAID} {} not shown, and kept as {} in the file when it is saved",
@@ -47275,13 +47507,24 @@ mod tests {
                 chitrakar_codecs::restore_part_within(doc, written, &name, bytes, 0, 64 + 8)
             }));
         }
+        // Shown at half its size, and said to be; and the file saved after
+        // holds it whole.
         let said: Vec<&String> = back
             .import_notes
             .iter()
-            .filter(|n| n.contains("too large"))
+            .filter(|n| n.contains("no room to open 1 of"))
             .collect();
         assert_eq!(said.len(), 1, "{:?}", back.import_notes);
-        assert!(said[0].starts_with("1 picture "), "{said:?}");
+        assert_eq!(
+            back.render().unwrap().to_srgb8(),
+            s.render().unwrap().to_srgb8()
+        );
+        let again = Session::load(&back.save().unwrap()).unwrap();
+        assert!(again.import_notes.is_empty(), "{:?}", again.import_notes);
+        assert!(again
+            .document()
+            .resources()
+            .all(|(_, r)| r.rgba8.len() == 64));
     }
 
     #[test]
@@ -57544,6 +57787,100 @@ mod tests {
     /// A circle cut from a circle is two outlines of four curves each, not
     /// a hundred and twenty-eight straight steps, in the page and in an SVG
     /// of it, saved and opened again; and the letters with holes the same.
+    #[test]
+    fn every_outline_takes_anchors_and_a_path_can_be_given_anew() {
+        let mut s = Session::new(400, 400, ColorMode::Rgb);
+        let root = s.document().root();
+        for (index, r) in [(0, 150.0f32), (1, 80.0)] {
+            let mut n = Node::vector("c", VectorShape::Ellipse { rx: r, ry: r });
+            if let NodeKind::Vector { fill, .. } = &mut n.kind {
+                *fill = Some(srgb(0.0, 0.0, 0.0));
+            }
+            n.transform = Transform::translation(200.0 - r, 200.0 - r);
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(n),
+            })
+            .unwrap();
+        }
+        let ids = s.document().children_of(root).unwrap().to_vec();
+        let ring = s.boolean_nodes(&ids, "subtract").unwrap();
+        let shape = |s: &Session| {
+            let NodeKind::Vector { shape, .. } = &s.document().node(ring).unwrap().kind else {
+                panic!("a path");
+            };
+            shape.clone()
+        };
+        let counts = |s: &Session| {
+            let VectorShape::Path {
+                points, subpaths, ..
+            } = shape(s)
+            else {
+                panic!("a path");
+            };
+            (
+                points.len(),
+                subpaths.iter().map(|r| r.points.len()).collect::<Vec<_>>(),
+            )
+        };
+        let (main, others) = counts(&s);
+        let page = shown_page(&s);
+        // On the hole's edge, between its own anchors: the drawing stays.
+        let (sin, cos) = 0.5f32.sin_cos();
+        let at = s
+            .insert_anchor(ring, 200.0 + 80.0 * cos, 200.0 + 80.0 * sin, 3.0)
+            .unwrap();
+        assert!(at >= main, "counted on from the first outline's: {at}");
+        assert_eq!(counts(&s), (main, vec![others[0] + 1]));
+        let after = shown_page(&s);
+        let off = page
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| a[3].abs_diff(b[3]))
+            .max();
+        // (A quarter of a pixel at an edge, as much as anywhere: a curve in
+        // two pieces is cut finer to be drawn.)
+        assert!(off <= Some(64), "the drawing stays: {off:?}");
+        // And off again, down to the last of it, which takes the hole.
+        s.remove_anchor(ring, at).unwrap();
+        assert_eq!(counts(&s), (main, others.clone()));
+        for _ in 0..others[0] - 2 {
+            s.remove_anchor(ring, main).unwrap();
+        }
+        assert_eq!(counts(&s), (main, vec![]));
+        assert_eq!(shown_page(&s)[200 * 400 + 200][3], 255, "the hole is gone");
+        // Given anew in its own space, it stays where that puts it.
+        let square = VectorShape::Path {
+            points: vec![[50.0, 50.0], [250.0, 50.0], [250.0, 250.0], [50.0, 250.0]],
+            closed: true,
+            smooth: false,
+            handles: vec![],
+            subpaths: vec![],
+        };
+        s.set_path(ring, square.clone(), "Square").unwrap();
+        let shown = shown_page(&s);
+        assert_eq!(shown[90 * 400 + 200][3], 0);
+        assert_eq!(shown[110 * 400 + 200][3], 255);
+        assert_eq!(shown[290 * 400 + 290][3], 255);
+        s.undo().unwrap();
+        assert_eq!(counts(&s).0, main, "one step back");
+        // Not fewer anchors than a path is made of.
+        assert!(s
+            .set_path(
+                ring,
+                VectorShape::Path {
+                    points: vec![[0.0, 0.0]],
+                    closed: false,
+                    smooth: false,
+                    handles: vec![],
+                    subpaths: vec![],
+                },
+                "None",
+            )
+            .is_err());
+    }
+
     #[test]
     fn a_shape_of_two_outlines_keeps_its_curves() {
         let circle = |r: f32| {

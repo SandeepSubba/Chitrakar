@@ -645,6 +645,12 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// A mask that shows none of a layer until it is brushed in
+    /// (`Session::hide_for_brush`).
+    pub fn hide_for_brush(&mut self, id: f64) -> Result<(), JsError> {
+        self.inner.hide_for_brush(NodeId(id as u64)).map_err(to_js)
+    }
+
     /// Put a new anchor on a path at the point nearest a document point,
     /// splitting the segment it lands on. Returns its index.
     pub fn insert_anchor(
@@ -1395,6 +1401,14 @@ impl WasmSession {
         chitrakar_render::pyramid::let_go();
     }
 
+    /// About to be let go of, a photograph exported among many: the smaller
+    /// copies its pictures were drawn from go with it. Kept as another
+    /// document's would be, fifty photographs of a shoot filled the memory and
+    /// the page the window was opened over could not be exported.
+    pub fn let_copies_go(&mut self) {
+        chitrakar_render::pyramid::forget(self.inner.document().resources().map(|(id, _)| id));
+    }
+
     /// The page is one the person chose in the New window: the first
     /// picture placed on it is placed, not opened in its place.
     pub fn keep_page(&mut self) {
@@ -1582,6 +1596,15 @@ impl WasmSession {
 
     pub fn lay_adjustments(&mut self, told: &str) -> Result<(), JsError> {
         self.inner.lay_adjustments(told).map_err(to_js)
+    }
+
+    /// A path's outline given anew (`Session::set_path`), as JSON.
+    pub fn set_path(&mut self, id: f64, shape_json: &str, label: &str) -> Result<(), JsError> {
+        let shape = serde_json::from_str(shape_json)
+            .map_err(|e| JsError::new(&format!("bad shape: {e}")))?;
+        self.inner
+            .set_path(NodeId(id as u64), shape, label)
+            .map_err(to_js)
     }
 
     /// The red of an eye at a point made its own dark (`Session::fix_red_eye`).

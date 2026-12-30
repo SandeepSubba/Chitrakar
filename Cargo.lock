@@ -262,6 +262,7 @@ dependencies = [
  "image-webp",
  "jpeg-decoder",
  "kurbo",
+ "png",
  "rayon",
  "resvg",
  "roxmltree",

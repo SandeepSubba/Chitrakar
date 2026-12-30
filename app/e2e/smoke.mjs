@@ -24913,7 +24913,9 @@ assert(
   }
   await p.keyboard.press("Enter");
   await p.waitForTimeout(300);
-  // Pressed and dragged from that path's last anchor, as a curve begins.
+  // Pressed and dragged from that path's last anchor, it goes on from there
+  // in a curve, and what was drawn of it stays (the hundred-and-seventy-third
+  // audit: it was a second path, begun on top of the first).
   await p.mouse.move(r.x + 220, r.y + 210);
   await p.mouse.down();
   await p.mouse.move(r.x + 250, r.y + 180, { steps: 4 });
@@ -24925,8 +24927,16 @@ assert(
   }
   await p.keyboard.press("Enter");
   await p.waitForTimeout(300);
-  assert((await rows()) === 2, `a second path begun on the first's anchor (${await rows()} rows)`);
-  assert(!(await labels()).some((l) => /Multiple edits|anchor/i.test(l)), `and the first path's anchor stayed put (${await labels()})`);
+  assert((await rows()) === 1, `the path goes on from its end (${await rows()} rows)`);
+  assert(/Carry the path on/.test(String(await labels())), `in a step of its own (${await labels()})`);
+  const bend = await p.evaluate(([x0, y0]) => {
+    const el = document.getElementById("engine-canvas");
+    const box = el.getBoundingClientRect();
+    const k = el.width / box.width;
+    const ink = (x, y) => el.getContext("2d").getImageData(Math.round((x0 + x - box.x) * k) - 2, Math.round((y0 + y - box.y) * k) - 2, 5, 5).data.some((v, i) => i % 4 === 3 && v > 100);
+    return [ink(170, 225), ink(260, 165)];
+  }, [r.x, r.y]);
+  assert(bend[0], `and what was drawn of it is as it was (${bend})`);
   // A wide bar, its ramp dragged at 45°: a line square to the drag is one colour.
   await p.keyboard.press("Control+a");
   await p.keyboard.press("Delete");
@@ -32464,6 +32474,158 @@ assert(
   await page.waitForTimeout(400);
   const after = [await canvasPixel(415, 200), await canvasPixel(475, 200)];
   assert(after[0][2] === 255 && after[1][2] === 0, `a colour dragged through another leaves that one be (${after.join(" ")})`);
+}
+
+// 9gk. The hundred-and-seventy-third audit. The Node tool holds several
+// anchors at once, on every outline a path has; the ones held are moved, bent
+// and taken off together; and the Pen carries an open path on from its end.
+{
+  await newDocument(600, 400, "rgb");
+  const b = await page.locator("#engine-page").boundingBox();
+  const s = b.width / 600;
+  const at = (x, y) => [b.x + x * s, b.y + y * s];
+  const anchors = () =>
+    page.locator(".anchor[data-anchor]").evaluateAll((all) =>
+      all.map((el) => {
+        const r = el.getBoundingClientRect();
+        return [r.x + r.width / 2, r.y + r.height / 2];
+      }),
+    );
+  /** Where they are on the page. */
+  const spots = async () => (await anchors()).map(([x, y]) => [Math.round((x - b.x) / s), Math.round((y - b.y) / s)]);
+  const press = async (x, y, how = {}) => {
+    if (how.shift) await page.keyboard.down("Shift");
+    await page.mouse.click(...at(x, y));
+    if (how.shift) await page.keyboard.up("Shift");
+    await page.waitForTimeout(500);
+  };
+  await pickTool("Pen");
+  for (const [x, y] of [[100, 200], [200, 100], [300, 200], [400, 100]]) await press(x, y);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  await pickTool("Node");
+  if ((await anchors()).length === 0) await press(150, 150);
+  assert((await anchors()).length === 4, `the line has its four anchors (${await spots()})`);
+  await press(200, 100);
+  await press(400, 100, { shift: true });
+  assert((await page.locator(".anchor.held").count()) === 2, "shift holds a second anchor with the first");
+  await page.mouse.move(...at(200, 100));
+  await page.mouse.down();
+  await page.mouse.move(...at(200, 60), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  assert(String(await spots()) === "100,200,200,60,300,200,400,60", `both move together (${await spots()})`);
+  await page.keyboard.press("Shift+ArrowDown");
+  await page.waitForTimeout(300);
+  assert(String(await spots()) === "100,200,200,70,300,200,400,70", `and the arrows nudge them, not the line (${await spots()})`);
+  // A band round the two below holds those instead, and Smooth bends the
+  // line through them.
+  await page.mouse.move(...at(60, 170));
+  await page.mouse.down();
+  await page.mouse.move(...at(340, 240), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  assert((await page.locator(".anchor.held").count()) === 2, "a band holds the anchors inside it");
+  const straight = (await canvasPixel(300, 206))[3];
+  await page.locator('[aria-label="Anchors held"] button', { hasText: "Smooth" }).click();
+  await page.waitForTimeout(300);
+  // (A bend through the lowest point is flat there, where a corner is not.)
+  const beside = [(await canvasPixel(300, 200))[3], (await canvasPixel(306, 199))[3], (await canvasPixel(306, 192))[3]];
+  assert(beside[0] > 100 && beside[1] > 60 && beside[2] < 60, `the corner is a bend (${beside}; ${straight})`);
+  await page.locator('[aria-label="Anchors held"] button', { hasText: "Corner" }).click();
+  await page.waitForTimeout(300);
+  assert((await canvasPixel(306, 199))[3] < 60, "and Corner makes it one again");
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(300);
+  assert(String(await spots()) === "200,70,400,70", `Delete takes off the two held (${await spots()})`);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert((await anchors()).length === 4, "in one step");
+
+  // The Pen on its last anchor carries it on.
+  await pickTool("Pen");
+  await press(400, 70);
+  await press(500, 200);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(400);
+  const layers = await page.locator(".layer-list .layer-name").count();
+  assert(layers === 1, `the line goes on as the one layer it is (${layers})`);
+  assert(String(await spots()) === "100,200,200,70,300,200,400,70,500,200", `with the new anchor at its end (${await spots()})`);
+
+  // A shape with a hole shows the hole's anchors, and one of them drags.
+  await newDocument(600, 400, "rgb");
+  await pickTool("Rect");
+  await setColor("Fill colour", "#c02020");
+  for (const [x0, y0, x1, y1] of [[100, 50, 400, 350], [200, 150, 300, 250]]) {
+    await pickTool("Rect");
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    await page.keyboard.press("Escape");
+  }
+  await page.keyboard.press("Control+a");
+  await page.waitForTimeout(200);
+  await page.click('button[aria-label="Subtract the shapes above"]');
+  await page.waitForTimeout(400);
+  await pickTool("Node");
+  if ((await anchors()).length === 0) await press(120, 100);
+  assert((await anchors()).length === 8, `the frame's own four and its hole's (${await spots()})`);
+  await page.mouse.move(...at(300, 250));
+  await page.mouse.down();
+  await page.mouse.move(...at(340, 290), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const gone = [await canvasPixel(310, 260), await canvasPixel(380, 330)];
+  assert(gone[0][3] === 0 && gone[1][3] === 255, `the hole's corner goes where it is dragged (${gone.join(" ")})`);
+
+  // The brush on a new adjustment brings it in where it goes, and lays no
+  // paint; and someone cut out of a photograph is lined up, and written, by
+  // what is seen of them.
+  await newDocument(600, 400, "rgb");
+  const grey = await page.evaluate(async () => {
+    const c = new OffscreenCanvas(600, 400);
+    const x = c.getContext("2d");
+    x.fillStyle = "rgb(120,120,120)";
+    x.fillRect(0, 0, 600, 400);
+    return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+  });
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "wall.png", mimeType: "image/png", buffer: Buffer.from(grey) });
+  await page.waitForTimeout(500);
+  await menuClick("Adjust", "Invert");
+  await page.waitForTimeout(300);
+  await pickTool("Paint");
+  await page.mouse.move(...at(200, 200));
+  await page.mouse.down();
+  await page.mouse.move(...at(300, 200), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const brushed = [await canvasPixel(250, 200), await canvasPixel(500, 60)];
+  assert(
+    brushed[0][0] === 135 && brushed[0][2] === 135 && brushed[1][0] === 120,
+    `the brush brings an adjustment in where it goes, and lays no paint (${brushed.join(" ")})`,
+  );
+  assert((await page.locator(".layer-list .layer-name").count()) === 2, "with no layer of paint made");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert((await canvasPixel(500, 60))[0] === 135, "and one step back it is over the whole page again");
+  await page.locator(".layer-list .layer-name", { hasText: "wall" }).first().click();
+  await pickTool("Select");
+  await page.mouse.move(...at(20, 20));
+  await page.mouse.down();
+  await page.mouse.move(...at(120, 220), { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Control+j");
+  await page.waitForTimeout(400);
+  await page.keyboard.press("Control+d");
+  await pickTool("Move");
+  await page.click('button[aria-label="Align right edges"]');
+  await page.waitForTimeout(400);
+  const x = Number(await page.locator('input[aria-label="X position"]').inputValue());
+  // (A feather left on by the Select tool is seen a little further out.)
+  assert(x > 400 && x <= 481, `a cut-out is lined up by what is seen of it (${x})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

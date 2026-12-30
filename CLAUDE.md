@@ -48,6 +48,10 @@ ICC profile (`core/codecs`).
   on the middle grey a screen shows (128, what Overlay leaves alone),
   and find edges reads the channels as shown (`seen`). The same holds for
   filters in `fs_blur_down` and the filter arm of the shader.
+- A run of layers clipped to one with a blend or a fade is drawn as a group:
+  every renderer and exporter starts from `Document::runs_as_groups`. A
+  picture's pixels are read through `Document::drawn`, which may answer with
+  a copy at half its size where there was no room to open it whole.
 - Old `.chitra` files must keep loading: new node kinds/fields are additive
   with `#[serde(default)]`.
 

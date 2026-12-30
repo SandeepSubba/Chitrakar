@@ -15,6 +15,8 @@ use std::fmt::Write;
 
 /// Serialize the document's renderable tree as an SVG string.
 pub fn export_svg(doc: &Document) -> Result<String, DocError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     LAYER_IDS.with(|ids| ids.borrow_mut().clear());
     DEF_IDS.with(|ids| ids.borrow_mut().clear());
     WITHIN.with(|w| w.borrow_mut().clear());
@@ -1459,14 +1461,17 @@ fn write_node(
                 }
             }
             NodeKind::Raster(raster) => {
-                if let Some(res) = doc.resource(&raster.resource_id) {
+                if let (Some(own), Some(res)) = (
+                    doc.resource(&raster.resource_id),
+                    doc.drawn(&raster.resource_id),
+                ) {
                     if !res.rgba8.is_empty() {
                         if let Ok(png) = crate::encode_png(res.width, res.height, &res.rgba8) {
                             let _ = writeln!(
                                 out,
                                 r#"{pad}<image width="{}" height="{}"{common} href="data:image/png;base64,{}"/>"#,
-                                res.width,
-                                res.height,
+                                own.width,
+                                own.height,
                                 base64(&png)
                             );
                         }
@@ -7692,8 +7697,9 @@ mod tests {
                 );
             }
             if matches!(effect, chitrakar_doc::Effect::Outline { .. }) {
+                // (With its base, as faded as that and no more.)
                 let a = read[(50 * 140 + 37) * 4 + 3] as f32 / 255.0;
-                assert!(a > 0.55, "outlined over its base: {a}");
+                assert!((a - 0.4).abs() < 0.02, "outlined over its base: {a}");
             }
         }
     }

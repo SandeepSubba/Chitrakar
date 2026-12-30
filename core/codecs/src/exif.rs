@@ -182,6 +182,8 @@ pub fn read_tiff(t: &[u8]) -> Option<Capture> {
         match tag {
             0x010F => c.make = text(kind, count, at).unwrap_or_default(),
             0x0110 => c.model = text(kind, count, at).unwrap_or_default(),
+            0x013B => c.artist = text(kind, count, at).unwrap_or_default(),
+            0x8298 => c.copyright = text(kind, count, at).unwrap_or_default(),
             // LONG, or IFD (13), which TIFF/EP and some cameras write
             // for the same offset: read only as LONG, a camera's exposure,
             // aperture, ISO and lens were all dropped.
@@ -229,6 +231,23 @@ fn ascii(tag: u16, s: &str) -> Option<Field> {
             .filter(|b| (0x20..0x7F).contains(b))
             .take(127)
             .collect();
+        v.push(0);
+        Field(tag, 2, v.len() as u32, v)
+    })
+}
+
+/// A person's own words, as they wrote them: a name with an accent in it, a
+/// © — which every reader takes as UTF-8 — and no longer than a notice is.
+fn words(tag: u16, s: &str) -> Option<Field> {
+    let mut v = String::new();
+    for c in s.trim().chars().filter(|c| !c.is_control()) {
+        if v.len() + c.len_utf8() > 1000 {
+            break;
+        }
+        v.push(c);
+    }
+    (!v.is_empty()).then(|| {
+        let mut v = v.into_bytes();
         v.push(0);
         Field(tag, 2, v.len() as u32, v)
     })
@@ -306,6 +325,8 @@ pub fn write_tiff(c: &Capture) -> Vec<u8> {
         ascii(0x0110, &c.model),
         Some(Field(0x0112, 3, 1, 1u16.to_le_bytes().to_vec())),
         ascii(0x0131, "Chitrakar"),
+        words(0x013B, &c.artist),
+        words(0x8298, &c.copyright),
     ]
     .into_iter()
     .flatten()
@@ -390,6 +411,8 @@ mod tests {
             focal: Some([230, 10]),
             iso: 400,
             bias: Some([-2, 3]),
+            artist: "Zoë Nguyễn".into(),
+            copyright: "© 2026 Zoë Nguyễn, all rights reserved".into(),
         }
     }
 
