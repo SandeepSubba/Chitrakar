@@ -13,6 +13,10 @@ use chitrakar_doc::{Node, NodeKind, StyleRun, TextAlign, TextSpec, Transform};
 use chitrakar_render::text;
 use usvg::TextSpan;
 
+/// The mark put after each letter of words that are set apart, for the
+/// reader not to join them (`letters_apart`).
+pub(crate) const MARK: char = '\u{180b}';
+
 /// How one stretch of a text is set, as a text layer says it.
 #[derive(Clone, PartialEq)]
 struct Look {
@@ -24,11 +28,11 @@ struct Look {
 }
 
 /// One chunk of a text: words set from a point.
-struct Chunk<'a> {
+struct Chunk {
     x: f32,
     y: f32,
     anchor: usvg::TextAnchor,
-    words: &'a str,
+    words: String,
     /// The looks, each to the byte it goes on to.
     looks: Vec<(usize, Look)>,
     /// Tracking, in ems.
@@ -134,7 +138,29 @@ fn look_of(span: &TextSpan, opacity: f32) -> Option<Look> {
     })
 }
 
-fn chunks_of(t: &usvg::Text, opacity: f32) -> Option<Vec<Chunk<'_>>> {
+/// The words without the marks that keep their letters from joining
+/// (`letters_apart`, which puts one after a letter): and how many bytes of
+/// them are before a byte of what was read.
+fn unmarked(read: &str) -> (String, impl Fn(usize) -> usize + '_) {
+    let mark = |at: usize| {
+        read[at..].starts_with(MARK) && read[..at].ends_with(|c: char| c.is_ascii_alphabetic())
+    };
+    let words = read
+        .char_indices()
+        .filter(|(at, _)| !mark(*at))
+        .map(|(_, c)| c)
+        .collect();
+    let to = move |end: usize| {
+        let gone = read
+            .match_indices(MARK)
+            .filter(|(at, _)| *at < end && mark(*at))
+            .count();
+        end - gone * MARK.len_utf8()
+    };
+    (words, to)
+}
+
+fn chunks_of(t: &usvg::Text, opacity: f32) -> Option<Vec<Chunk>> {
     let still = |v: &[f32]| v.iter().all(|v| *v == 0.0);
     if t.writing_mode() != usvg::WritingMode::LeftToRight
         || !still(t.dx())
@@ -148,7 +174,7 @@ fn chunks_of(t: &usvg::Text, opacity: f32) -> Option<Vec<Chunk<'_>>> {
         if !matches!(c.text_flow(), usvg::TextFlow::Linear) {
             return None;
         }
-        let words = c.text().trim_end();
+        let (words, to) = unmarked(c.text().trim_end());
         let first = out.is_empty();
         // Where one gives only its line, it goes on from where the last
         // ended, which is not a place ours can say.
@@ -168,7 +194,7 @@ fn chunks_of(t: &usvg::Text, opacity: f32) -> Option<Vec<Chunk<'_>>> {
                 return None;
             }
             spacing = Some(apart);
-            looks.push((s.end().min(words.len()), look));
+            looks.push((to(s.end().min(c.text().trim_end().len())), look));
         }
         let em = c.spans().first()?.font_size().get();
         if words.is_empty() {
@@ -220,7 +246,8 @@ fn layer_of(chunks: &[Chunk], block: &[usize]) -> Option<Node> {
     let mut spec = TextSpec::new("", base.size, base.fill.clone());
     spec.font = base.font.clone();
     (spec.bold, spec.italic) = (base.bold, base.italic);
-    spec.letter_spacing = first.spacing;
+    // (Ours is a share of the size, which is not the em.)
+    spec.letter_spacing = first.spacing * first.em / base.size.max(1e-3);
     spec.align = match first.anchor {
         usvg::TextAnchor::Start => TextAlign::Left,
         usvg::TextAnchor::Middle => TextAlign::Center,
@@ -232,7 +259,7 @@ fn layer_of(chunks: &[Chunk], block: &[usize]) -> Option<Node> {
             spec.text.push('\n');
         }
         let at = spec.text.len();
-        spec.text.push_str(c.words);
+        spec.text.push_str(&c.words);
         let mut from = 0;
         for (to, look) in &c.looks {
             let differs = |a: bool, b: bool| (a != b).then_some(a);
@@ -493,6 +520,27 @@ mod tests {
         assert!((got[3].transform.b + 1.0).abs() < 1e-3);
     }
 
+    /// Words set apart, by themselves or by a rule of the sheet, are the words
+    /// and nothing between their letters.
+    #[test]
+    fn words_set_apart_are_words() {
+        let got = |svg: String| {
+            let (got, notes) = words(&svg);
+            assert_eq!(notes, Vec::<String>::new());
+            text(&got[0]).clone()
+        };
+        for apart in ["0.1em", "2px", "-0.02em", "-0.5px"] {
+            let t = got(format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="60"><text x="9" y="40" font-size="20" letter-spacing="{apart}">Office <tspan fill="red">hours</tspan> &amp; more</text></svg>"#
+            ));
+            assert_eq!(t.text, "Office hours & more", "{apart}");
+            assert_eq!((t.runs[0].start, t.runs[0].end), (7, 12));
+            assert!(t.letter_spacing != 0.0);
+        }
+        let t = got(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="60"><style>.a{letter-spacing:3px}</style><text x="9" y="40" font-size="20">Open Saturday</text></svg>"#.into());
+        assert_eq!((t.text.as_str(), t.letter_spacing), ("Open Saturday", 0.0));
+    }
+
     /// What a text layer cannot say stays the shapes it was, and is said.
     #[test]
     fn words_a_text_layer_cannot_hold_stay_shapes() {
@@ -531,5 +579,27 @@ mod tests {
                 .any(|n| n.contains("Acme Grotesk") && !n.contains("“DejaVu")),
             "{notes:?}"
         );
+    }
+
+    /// A drawing's own layers and groups come in as groups, by the names a
+    /// person gave them; one that is all there is, or holds one thing, is no
+    /// group more.
+    #[test]
+    fn a_drawings_layers_keep_their_names() {
+        let got = crate::import_svg_with_words(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="100" height="100">
+            <g id="all"><g id="layer1" inkscape:label="Sky and sea">
+              <rect width="100" height="60" fill="#8cf"/><g id="Sun_x0020_rays"><rect y="60" width="100" height="40" fill="#048"/><rect id="r" data-name="A buoy" x="9" y="70" width="4" height="4"/></g></g>
+            <g id="one"><rect x="40" y="40" width="9" height="9" fill="#fff"/></g></g></svg>"##,
+        )
+        .unwrap();
+        let names: Vec<_> = got
+            .groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.within))
+            .collect();
+        assert_eq!(names, [("Sky and sea", None), ("Sun rays", Some(0))]);
+        assert_eq!(got.shape_groups, [Some(0), Some(1), Some(1), None]);
+        assert_eq!(got.shapes[2].name, "A buoy");
     }
 }

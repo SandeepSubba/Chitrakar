@@ -925,10 +925,29 @@ impl WasmSession {
         self.inner.mask_shows_at(NodeId(id as u64), x, y)
     }
 
+    /// One more page beside the last; its frame.
+    pub fn add_page(&mut self) -> Result<f64, JsError> {
+        self.inner.add_page().map(|id| id.0 as f64).map_err(to_js)
+    }
+
     /// `Session::mask_near`: 1 where it hides, and 2 more where it shows.
     pub fn mask_near(&self, id: f64, x: f32, y: f32, r: f32) -> u8 {
         let (hides, shows) = self.inner.mask_near(NodeId(id as u64), x, y, r);
         u8::from(hides) + 2 * u8::from(shows)
+    }
+
+    /// The heal being drawn, taken from one place for all of its stroke.
+    pub fn heal_settled(&mut self) -> Result<bool, JsError> {
+        self.inner.heal_settled().map_err(to_js)
+    }
+
+    /// What gives texts drawn larger or smaller whole the size they are
+    /// drawn at, as JSON, or nothing.
+    pub fn text_sized(&self, ids: Vec<f64>) -> Option<String> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner
+            .text_sized(&ids)
+            .and_then(|cmd| serde_json::to_string(&cmd).ok())
     }
 
     /// `Session::heal_from`: across and down, or nothing.

@@ -3587,6 +3587,9 @@ interface HandleDrag {
    * way a frame behaves everywhere. Its ground travels here so the size
    * can be rewritten without reading the kind on every move. */
   frame?: { background: AuthoredColor | null };
+  /** Words set in lines: a side pulled gives them that much room, and they
+   * wrap again, rather than being squashed into it. */
+  text?: TextSpec;
   /** Lines the dragged corner can catch on, as for a move. */
   snapX?: number[];
   snapY?: number[];
@@ -10409,6 +10412,9 @@ export function App() {
    * stroke is kept the two are folded into one (one Undo takes the stroke
    * and its layer away together, not the stroke and then an empty layer
    * left behind), and when it is let go of, so is what it made. */
+  /** Whether the stroke being painted is a heal that finds its own place to
+   * take from: found again for the whole of it as it ends. */
+  const healed = useRef(false);
   const strokeMade = useRef(false);
 
   /** Whether a layer is a photograph or work done over one, or a group of
@@ -10958,6 +10964,20 @@ export function App() {
     // The zoom tool looks closer at where it is pressed, and steps back
     // from there with alt held — the convention every editor shares.
     if (tool === "Crop") cropHeld.current = { frame: cropNow.current };
+    // With no frame drawn, the page's own corners and sides are there to be
+    // pulled in, as in every other editor: a drag from one drew a small frame
+    // in that corner, of what was to be cut away.
+    if (tool === "Crop" && !cropNow.current && e.pointerType !== "touch") {
+      const [hx, hy] = canvasPoint(e);
+      const [W, H] = docSize;
+      const near = pageCropHandles().find(([px, py]) => Math.hypot(view.x + px * view.zoom - hx, view.y + py * view.zoom - hy) <= 10);
+      if (near) {
+        const edges = { l: near[0] === 0, r: near[0] === W, t: near[1] === 0, b: near[1] === H };
+        cropEditRef.current = { edges, from: [x, y], frame0: [0, 0, W, H] };
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
+    }
     if (tool === "Crop" && cropNow.current) {
       const [hx, hy] = canvasPoint(e);
       // Within a fingertip's reach for a finger, as an anchor is: within
@@ -11288,6 +11308,7 @@ export function App() {
           false,
         );
         session.paint_source(from[0] - x, from[1] - y, healing);
+        healed.current = healing && cloneFrom === null;
         if (paintOpacity < 1) session.paint_opacity(paintOpacity);
       } catch (err) {
         alert(`Clone: ${said(err)}`);
@@ -11955,6 +11976,12 @@ export function App() {
       return { l: true, r: true, t: true, b: true };
     }
     return null;
+  };
+
+  /** The page's corners and the middles of its sides. */
+  const pageCropHandles = (): [number, number][] => {
+    const [W, H] = docSize;
+    return [[0, 0], [W / 2, 0], [W, 0], [0, H / 2], [W, H / 2], [0, H], [W / 2, H], [W, H]];
   };
 
   /** The frame as a press on it has dragged it: moved whole, or its
@@ -12693,6 +12720,9 @@ export function App() {
     }
     if (cropEditRef.current) {
       cropEditRef.current = null;
+      // The whole page is no crop.
+      const now = cropNow.current;
+      if (now && now[2] >= docSize[0] - 0.01 && now[3] >= docSize[1] - 0.01) setCropFrame(null);
       return;
     }
     const zb = zoomBoxRef.current;
@@ -12796,6 +12826,14 @@ export function App() {
     if (paintingRef.current && session) {
       paintingRef.current = null;
       strokeEnd.current = lastPaint.current;
+      if (healed.current) {
+        healed.current = false;
+        try {
+          session.heal_settled();
+        } catch {
+          // As it was painted, then.
+        }
+      }
       session.commit_preview();
       if (strokeMade.current) session.merge_last();
       strokeMade.current = false;
@@ -13349,7 +13387,7 @@ export function App() {
     }
     const [snapX, snapY] = snapTargets([selected]);
     const kind: NodeKind | null =
-      selectedLayer?.kind === "artboard"
+      selectedLayer?.kind === "artboard" || selectedLayer?.kind === "text"
         ? (JSON.parse(session.kind_json(selected)) as NodeKind)
         : null;
     handleDragRef.current = {
@@ -13363,6 +13401,7 @@ export function App() {
         kind && typeof kind === "object" && "Artboard" in kind
           ? { background: kind.Artboard.background }
           : undefined,
+      text: kind && typeof kind === "object" && "Text" in kind && !kind.Text.along ? kind.Text : undefined,
     };
     grabHandle(handleDragRef.current, e);
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -13635,6 +13674,11 @@ export function App() {
       return;
     }
     if (drag.frame) return;
+    if (drag.text && across && !skew) {
+      const wide = ((sideOnLine ?? spanX(lx) / w0) * w0 * (e.altKey ? 2 : 1));
+      preview(wrappedTo(drag.id, drag.text, t, x1 - x0, wide, e.altKey ? 0.5 : west ? 1 : 0));
+      return;
+    }
 
     /** The change, written in the space the box is in. */
     let M: Transform;
@@ -13727,11 +13771,33 @@ export function App() {
     }
   };
 
+  /** A block of words `is` wide given `wide` to wrap in, in its own pixels,
+   * its left edge (`held` 0), its middle or its right staying where it is. */
+  const wrappedTo = (id: NodeId, text: TextSpec, t: Transform, is: number, wide: number, held: number): Command => {
+    const width = Math.max(1, Math.round(((text.width > 0 ? text.width : is) + wide - is) * 10) / 10);
+    const grown = width - (text.width > 0 ? text.width : is);
+    return {
+      Batch: [
+        { SetKind: { id, kind: { Text: { ...text, width } } } },
+        { SetTransform: { id, transform: composeT(t, { a: 1, b: 0, c: 0, d: 1, e: -grown * held, f: 0 }) } },
+      ],
+    };
+  };
+  /** Words scaled whole are type of that size: said by the panel, and what
+   * the next text is matched by. In the same step as the scaling. */
+  const textSized = (ids: NodeId[]) => {
+    if (!session?.previewing()) return;
+    const sized = session.text_sized(new Float64Array(ids));
+    if (sized) session.preview(sized);
+  };
+
   const onHandlePointerUp = () => {
     if (warpDragRef.current) {
       onWarpUp();
       return;
     }
+    const sized = handleDragRef.current;
+    if (sized) textSized(sized.many ? sized.many.map((m) => m.id) : [sized.id]);
     handleDragRef.current = null;
     setGuides({ x: [], y: [] });
     setSpacing([]);
@@ -18565,8 +18631,25 @@ export function App() {
     // stretched about the outline's corner, X and Y moved by the stroke's
     // share of the stretch.
     if (back) {
+      // Words are given the width to wrap in, and scaled only with both
+      // sides tied.
+      if (selectedLayer?.kind === "text" && field === "w" && !keepRatio && Math.abs(placed.b) < 1e-6 && Math.abs(placed.c) < 1e-6 && placed.a > 0) {
+        const spec = JSON.parse(session.kind_json(selected)) as { Text: TextSpec };
+        if (!spec.Text.along) {
+          run(wrappedTo(selected, spec.Text, t0, from / placed.a, value / placed.a, 0));
+          return;
+        }
+      }
       const stretch: Transform = { a: sx, b: 0, c: 0, d: sy, e: (1 - sx) * x, f: (1 - sy) * y };
-      run({ SetTransform: { id: selected, transform: composeT(back, composeT(stretch, placed)) } });
+      const scaled: Command = { SetTransform: { id: selected, transform: composeT(back, composeT(stretch, placed)) } };
+      if (selectedLayer?.kind !== "text" || sx !== sy) {
+        run(scaled);
+        return;
+      }
+      preview(scaled);
+      textSized([selected]);
+      keptPreview(session);
+      refresh(session);
       return;
     }
     const [fx, fy] = [selLocal[0], selLocal[1]];
@@ -19625,6 +19708,24 @@ export function App() {
         session.set_output_on_white(false);
       }
     });
+  };
+
+  /** One more page, beside the last. */
+  const addPage = () => {
+    if (!session) return;
+    letHeldGo();
+    try {
+      const id = session.add_page() as NodeId;
+      // What the Export window then offers first is the pages, a file or a
+      // sheet each: the whole canvas had them side by side on one.
+      if (prefs.exportArea === "page") setPrefs({ exportArea: "frames" });
+      setSelected(id);
+      setMultiSel([]);
+      refresh(session);
+      fitView();
+    } catch (err) {
+      alert(`Add a page: ${said(err)}`);
+    }
   };
 
   /** The page on paper: its picture, handed to the browser's own print
@@ -23121,6 +23222,10 @@ export function App() {
       id: "page",
       label: "Page",
       entries: [
+        // The other side of a card, the next page of a leaflet: asked for
+        // here, where there was nothing, and nobody knew a frame was one.
+        item("add-page", "frame", "Add a page", addPage),
+        SEP,
         item("canvas-size", "crop", "Canvas size…", () => setCanvasSizeOpen(true)),
         // Canvas size is the same artwork on a page of another size;
         // this is the same design at another size — Photoshop's Image
@@ -25977,6 +26082,13 @@ export function App() {
             onPointerMove={onCanvasPointerMove}
             onPointerUp={onCanvasPointerUp}
           />
+          {tool === "Crop" && !cropFrame && !coarse && (
+            <svg className="crop-overlay crop-rest" aria-hidden="true">
+              {pageCropHandles().map(([px, py], i) => (
+                <rect key={i} className="crop-handle" x={view.x + px * view.zoom - 4} y={view.y + py * view.zoom - 4} width={8} height={8} />
+              ))}
+            </svg>
+          )}
           {cropFrame && (() => {
             // The frame on the screen, from where it is on the page, so it
             // stays on the picture as the view is zoomed and moved.
@@ -26981,12 +27093,17 @@ export function App() {
                 SIDES.map((side, i) => {
                   const [p, q] = SIDE_CORNERS[i].map((k) => selQuad![k]);
                   if (Math.hypot(q[0] - p[0], q[1] - p[1]) < 36) return null;
+                  // Words in a box of their own have as many lines as they
+                  // take: its foot has nothing to pull but the letters.
+                  const words =
+                    selectedKind && typeof selectedKind === "object" && "Text" in selectedKind && !selectedKind.Text.along ? selectedKind.Text : null;
+                  if (words && words.width > 0 && (side === "n" || side === "s")) return null;
                   return (
                     <div
                       key={side}
                       className={`handle side ${side}`}
                       data-handle={side}
-                      title={macWords("Stretch (hold Ctrl to skew)")}
+                      title={macWords(words && (side === "e" || side === "w") ? "How wide the text is (hold Ctrl to skew)" : "Stretch (hold Ctrl to skew)")}
                       style={{ left: (p[0] + q[0]) / 2, top: (p[1] + q[1]) / 2 }}
                       onPointerDown={(e) => onHandlePointerDown(e, side)}
                       onPointerMove={onHandlePointerMove}

@@ -22668,7 +22668,7 @@ assert(
   assert((await page.locator(".crop-frame").count()) === 0, "a tool taken mid-drag lets the crop frame go");
   await pickTool("Crop");
   await dragDoc(100, 100, 400, 300);
-  assert((await page.locator(".crop-handle").count()) === 8, "a kept frame has eight handles");
+  assert((await page.locator(".crop-overlay:not(.crop-rest) .crop-handle").count()) === 8, "a kept frame has eight handles");
   assert(await page.locator('button.tool-commit[title^="Crop to the frame"]').isVisible(), "and the bar offers to take it");
   // Moved by its inside.
   const f0 = await frameBox();
@@ -28557,7 +28557,7 @@ assert(
   await p.mouse.move(b.x + b.width * 0.7, b.y + b.height * 0.7, { steps: 4 });
   await p.mouse.up();
   await p.waitForTimeout(150);
-  const handles = () => p.locator(".crop-handle").count();
+  const handles = () => p.locator(".crop-overlay:not(.crop-rest) .crop-handle").count();
   assert((await handles()) > 0, "a crop frame is drawn");
   await p.keyboard.press("Control+z");
   await p.waitForTimeout(150);
@@ -30477,7 +30477,7 @@ assert(
   const frame = () =>
     p.evaluate(() => {
       const g = document.querySelector("#engine-page").getBoundingClientRect();
-      const hs = [...document.querySelectorAll(".crop-handle")].map((h) => h.getBoundingClientRect());
+      const hs = [...document.querySelectorAll(".crop-overlay:not(.crop-rest) .crop-handle")].map((h) => h.getBoundingClientRect());
       return [hs[0], hs[hs.length - 1]]
         .map((r) => (r ? `${((r.x + r.width / 2 - g.x) / g.width).toFixed(2)},${((r.y + r.height / 2 - g.y) / g.height).toFixed(2)}` : "none"))
         .join(" to ");
@@ -33441,6 +33441,142 @@ assert(
     return [...list.querySelectorAll("li[data-id]")].filter((l) => l.getBoundingClientRect().top < v.bottom && l.getBoundingClientRect().bottom > v.top).length;
   });
   assert(there > 5, `the list is there again after a search (${there})`);
+}
+
+// 9gq. The hundred-and-seventy-ninth audit, of a newcomer's first hour. A
+// text's side handle gives it another width to wrap in and its corner another
+// size, as the panel then says; one drag of Heal along a thing takes it away;
+// a page is added beside the page, and both go out; and an SVG's layers and
+// spaced words are what they were.
+{
+  await newDocument(900, 600, "rgb");
+  const r = await page.locator("#engine-page").boundingBox();
+  const s = r.width / 900;
+  const drag = async (x0, y0, x1, y1, steps = 8) => {
+    await page.mouse.move(r.x + x0 * s, r.y + y0 * s);
+    await page.mouse.down();
+    await page.mouse.move(r.x + x1 * s, r.y + y1 * s, { steps });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+  };
+  await pickTool("Text");
+  await drag(100, 100, 600, 300);
+  await page.keyboard.type("Bring a friend and a cake to the party on Saturday at the village hall");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+  const box = async () => page.locator(".geometry input").evaluateAll((all) => all.slice(0, 4).map((i) => Number(i.value)));
+  const Size = page.locator('.panel input[aria-label="Size"]');
+  const handle = async (name) => {
+    const h = await page.locator(`.handle[data-handle="${name}"]`).boundingBox();
+    return [(h.x + h.width / 2 - r.x) / s, (h.y + h.height / 2 - r.y) / s];
+  };
+  const [x, y, w, h] = await box();
+  const size = Number(await Size.inputValue());
+  let [hx, hy] = await handle("e");
+  await drag(hx, hy, hx - 230, hy);
+  const narrow = await box();
+  assert(Math.abs(narrow[2] - (w - 230)) < 4 && narrow[3] > h * 1.4, `the words wrap in the width they are given (${[w, h]} then ${narrow})`);
+  assert(Number(await Size.inputValue()) === size, "at the size they were");
+  [hx, hy] = await handle("w");
+  await drag(hx, hy, hx - 60, hy);
+  const west = await box();
+  assert(Math.abs(west[0] - (x - 60)) < 4 && Math.abs(west[0] + west[2] - narrow[0] - narrow[2]) < 1.5, `by the other side, their right edge stays (${narrow} then ${west})`);
+  await page.keyboard.press("Control+z");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert(JSON.stringify(await box()) === JSON.stringify([x, y, w, h]), "each is one step back");
+  [hx, hy] = await handle("se");
+  await drag(hx, hy, x + w * 1.5, y + h * 1.5);
+  assert(Math.abs(Number(await Size.inputValue()) - size * 1.5) < size * 0.04, `made half as large again by its corner, that is its size (${size} then ${await Size.inputValue()})`);
+
+  // Heal along a thing.
+  await newDocument(900, 600, "rgb");
+  await pickTool("Rect");
+  await drag(5, 5, 20, 20);
+  const png = await page.evaluate(() => {
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [800, 500];
+    const g = c.getContext("2d");
+    const sky = g.createLinearGradient(0, 0, 0, 500);
+    sky.addColorStop(0, "#7fa8d8");
+    sky.addColorStop(1, "#d8e6f4");
+    g.fillStyle = sky;
+    g.fillRect(0, 0, 800, 500);
+    g.fillStyle = "#101010";
+    g.fillRect(300, 200, 200, 40);
+    return c.toDataURL().split(",")[1];
+  });
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "sky.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+  await page.waitForTimeout(700);
+  const dark = () =>
+    page.evaluate(() => {
+      const el = document.getElementById("engine-canvas");
+      const d = el.getContext("2d").getImageData(0, 0, el.width, el.height).data;
+      const at = el.getBoundingClientRect();
+      const p = document.getElementById("engine-page").getBoundingClientRect();
+      const q = el.width / at.width;
+      let n = 0;
+      for (let y = Math.round((p.y - at.y + p.height * 0.1) * q); y < (p.y - at.y + p.height * 0.95) * q; y++)
+        for (let x = Math.round((p.x - at.x + p.width * 0.1) * q); x < (p.x - at.x + p.width * 0.95) * q; x++) {
+          const i = (y * el.width + x) * 4;
+          if (d[i + 3] > 200 && d[i] < 60 && d[i + 2] < 60) n++;
+        }
+      return n;
+    });
+  await pickTool("Heal");
+  const width = page.locator('label:has-text("Width") input').first();
+  await width.fill("70");
+  await width.press("Enter");
+  assert((await dark()) > 1000, "a dark bar in the sky");
+  await drag(345, 270, 555, 270, 14);
+  await page.waitForTimeout(400);
+  await page.mouse.move(r.x + 5, r.y + 595 * s);
+  assert((await dark()) === 0, `one drag along it takes it away (${await dark()})`);
+
+  // The other side of a card.
+  await newDocument(500, 300, "rgb");
+  const c = await page.locator("#engine-page").boundingBox();
+  await pickTool("Rect");
+  await page.mouse.move(c.x + 30, c.y + 30);
+  await page.mouse.down();
+  await page.mouse.move(c.x + 120, c.y + 90, { steps: 4 });
+  await page.mouse.up();
+  await menuClick("Page", "Add a page");
+  await page.waitForTimeout(500);
+  const rows = page.locator(".layer-list .layer-name");
+  const list = await rows.allTextContents();
+  assert(list[0] === "Page 2" && list[1] === "Page 1" && list.length === 3, `the page and another beside it (${list})`);
+  await menuClick("File", "Export…");
+  await page.waitForTimeout(500);
+  const area = await page.evaluate(() => [...document.querySelectorAll(".modal select, .modal [aria-pressed=true], .modal [aria-checked=true], .modal .active")].map((e) => (e.tagName === "SELECT" ? e.selectedOptions[0]?.textContent : e.textContent)).join("|"));
+  assert(/frame|page/i.test(area), `every page is what goes out first (${area})`);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert((await rows.count()) === 1, "one Undo has the page as it was");
+
+  // Cropped by the page's own corner.
+  await pickTool("Crop");
+  await page.waitForTimeout(150);
+  assert((await page.locator(".crop-rest .crop-handle").count()) === 8, "with Crop picked the page has handles");
+  const [right, foot] = [c.x + c.width, c.y + c.height];
+  await page.mouse.move(right, foot);
+  await page.mouse.down();
+  await page.mouse.move(right - c.width * 0.4, foot - c.height * 0.5, { steps: 6 });
+  await page.mouse.up();
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(500);
+  const left = await page.locator("body").innerText();
+  assert(/30\d×15\d|30\d × 15\d|29\d×1[45]\d/.test(left), `pulled in, what is left is kept (${left.match(/\d+\s?×\s?\d+/)?.[0]})`);
+
+  // A drawing with layers, and words set apart.
+  await newDocument(400, 300, "rgb");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="400" height="300"><style>.t{letter-spacing:2px}</style><g id="layer1" inkscape:label="Ground"><rect width="400" height="200" fill="#8cf"/><rect y="200" width="400" height="100" fill="#264"/></g><g id="layer2" inkscape:label="Words"><text class="t" x="20" y="100" font-size="20" font-family="sans-serif">Open Saturday</text><text x="20" y="140" font-size="20" font-family="sans-serif">from nine</text></g></svg>`;
+  await page.setInputFiles('input[accept^=".chitra,"]', { name: "shop.svg", mimeType: "image/svg+xml", buffer: Buffer.from(svg) });
+  await page.waitForTimeout(900);
+  const kept = await rows.allTextContents();
+  assert(kept.join() === "shop.svg,Words,from nine,Open Saturday,Ground,Path,Path", `its layers by their names, and its words (${kept})`);
+  assert(kept.every((n) => !n.includes("\u180b")), "with nothing between their letters");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

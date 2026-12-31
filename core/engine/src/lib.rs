@@ -7794,6 +7794,132 @@ impl Session {
         Ok(self.doc.children_of(parent)?[index])
     }
 
+    /// One more page, beside the last and of its size: the other side of a
+    /// card, the next of a leaflet. Pages are frames here, so a document with
+    /// none has what is on it put into the first. One step; the answer is the
+    /// new page.
+    pub fn add_page(&mut self) -> Result<NodeId, EngineError> {
+        let root = self.doc.root();
+        let kids = self.doc.children_of(root)?.to_vec();
+        let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
+        // Each page there is: where it is, and its size and ground.
+        type Page = (Transform, f32, f32, Option<chitrakar_color::AuthoredColor>);
+        let mut pages: Vec<Page> = Vec::new();
+        for id in &kids {
+            let node = self.doc.node(*id)?;
+            if let NodeKind::Artboard {
+                width,
+                height,
+                background,
+                ..
+            } = &node.kind
+            {
+                pages.push((node.transform, *width, *height, background.clone()));
+            }
+        }
+        let first = self.doc.peek_next_id();
+        let mut cmds = Vec::new();
+        let mut added = first;
+        if pages.is_empty() {
+            let white = chitrakar_color::AuthoredColor::Srgb {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            };
+            cmds.push(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(chitrakar_doc::Node::artboard(
+                    "Page 1",
+                    pw as f32,
+                    ph as f32,
+                    Some(white.clone()),
+                )),
+            });
+            for (index, id) in kids.iter().enumerate() {
+                cmds.push(Command::MoveNode {
+                    id: *id,
+                    parent: first,
+                    index,
+                });
+            }
+            pages.push((Transform::default(), pw as f32, ph as f32, Some(white)));
+            added = NodeId(first.0 + 1);
+        }
+        // The last as they are read: the lowest, and of those the rightmost.
+        let last = pages
+            .iter()
+            .max_by(|a, b| {
+                let row = 0.5 * a.2.min(b.2);
+                if (a.0.f - b.0.f).abs() > row {
+                    a.0.f.total_cmp(&b.0.f)
+                } else {
+                    a.0.e.total_cmp(&b.0.e)
+                }
+            })
+            .cloned()
+            .ok_or_else(|| EngineError::BadCommand("there is no page".into()))?;
+        let (t, w, h, ground) = last;
+        let gap = (w * 0.05).round().max(20.0);
+        let (sx, sy) = (t.a.hypot(t.b).max(1e-6), t.c.hypot(t.d).max(1e-6));
+        let left = pages.iter().map(|p| p.0.e).fold(f32::INFINITY, f32::min);
+        let (w, h) = (w * sx, h * sy);
+        let places = [
+            [(t.e + w + gap).round(), t.f],
+            [left, (t.f + h + gap).round()],
+        ];
+        let size = |[x, y]: [f32; 2]| {
+            (
+                ((x + w).ceil() as u32).max(pw),
+                ((y + h).ceil() as u32).max(ph),
+            )
+        };
+        let Some(at) = places.into_iter().find(|p| {
+            let (w, h) = size(*p);
+            p[0] >= 0.0 && p[1] >= 0.0 && chitrakar_doc::canvas_fits(w, h)
+        }) else {
+            return Err(EngineError::BadCommand(
+                "one page more would be past what a document can hold; the next is better a document of its own".into(),
+            ));
+        };
+        let mut page = chitrakar_doc::Node::artboard(
+            &format!("Page {}", pages.len() + 1),
+            w.round(),
+            h.round(),
+            ground,
+        );
+        page.transform = Transform::translation(at[0], at[1]);
+        // Over the pages there are, under what lies on them.
+        let index = if added == first {
+            kids.iter()
+                .rposition(|c| {
+                    self.doc
+                        .node(*c)
+                        .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }))
+                })
+                .map_or(0, |at| at + 1)
+        } else {
+            1
+        };
+        cmds.push(Command::AddNode {
+            parent: root,
+            index,
+            node: Box::new(page),
+        });
+        let (width, height) = size(at);
+        if (width, height) != (pw, ph) {
+            cmds.push(Command::ResizeCanvas {
+                width,
+                height,
+                dx: 0.0,
+                dy: 0.0,
+            });
+        }
+        self.apply_labeled(Command::Batch(cmds), Some("Add a page".into()))?;
+        Ok(added)
+    }
+
     /// The document as a layer sees it: everything from that layer
     /// upward hidden, so what is left is what it is given rather than
     /// what it makes. `None` asks for the finished page.
@@ -14599,6 +14725,294 @@ impl Session {
         best.map(|(_, by)| by)
     }
 
+    /// The heal being drawn, taken from one place for the whole of its
+    /// stroke, now that it is known what it covers. What it took from was
+    /// found for where it was begun: dragged along a sign, it laid the sign's
+    /// own far end over its near one. Left as it is where nothing near will
+    /// do. Whether it was changed.
+    pub fn heal_settled(&mut self) -> Result<bool, EngineError> {
+        let Some(painting) = self.painting.as_ref() else {
+            return Ok(false);
+        };
+        let (layer, index, on_mask) = (painting.layer, painting.index, painting.on_mask);
+        let whole = painting.stroke.clone();
+        if !whole.heal || on_mask {
+            return Ok(false);
+        }
+        let space = chitrakar_render::brush_space(&self.doc, layer, on_mask)?;
+        let on_page = |p: &[f32; 2]| {
+            [
+                space.a * p[0] + space.c * p[1] + space.e,
+                space.b * p[0] + space.d * p[1] + space.f,
+            ]
+        };
+        let r = whole.radii.iter().copied().fold(0.0, f32::max) * space.max_scale();
+        let points: Vec<[f32; 2]> = whole.points.iter().map(on_page).collect();
+        // The page as it is without it.
+        self.preview(Command::SetStroke {
+            id: layer,
+            index,
+            stroke: Box::new(chitrakar_doc::PaintStroke {
+                opacity: 0.0,
+                ..whole
+            }),
+            on_mask,
+        })?;
+        // (From the photograph it is held to, and not from beside it.)
+        let on = self.photograph_under(layer).and_then(|p| self.bounds_of(p));
+        let by = self.heal_all_from(&points, r, on);
+        let changed = by.is_some();
+        match by {
+            Some([dx, dy]) => self.paint_source(dx, dy, true)?,
+            None => {
+                let stroke = Box::new(match &self.painting {
+                    Some(p) => p.stroke.clone(),
+                    None => return Ok(false),
+                });
+                self.preview(Command::SetStroke {
+                    id: layer,
+                    index,
+                    stroke,
+                    on_mask,
+                })?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Where a heal along `points` of the page, `r` to each side, is best
+    /// taken from, as [`Session::heal_from`] is for one press: the nearest
+    /// such patch clear of the stroke itself, with a rim like its own and
+    /// nothing in it that stands out. None for a stroke no longer than a
+    /// press is, and where there is no such place.
+    fn heal_all_from(&self, points: &[[f32; 2]], r: f32, on: Option<[f32; 4]>) -> Option<[f32; 2]> {
+        let r = r.max(1.5);
+        let apart2 = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        // Along it every half a radius, and no more than tells its shape.
+        let mut along: Vec<[f32; 2]> = Vec::new();
+        for pair in points.windows(2) {
+            let n = (apart2(pair[0], pair[1]) / (0.5 * r))
+                .ceil()
+                .clamp(1.0, 4096.0);
+            for i in 0..n as u32 {
+                let t = i as f32 / n;
+                let p = [0, 1].map(|k| pair[0][k] + (pair[1][k] - pair[0][k]) * t);
+                if along.last().is_none_or(|l| apart2(*l, p) >= 0.45 * r) {
+                    along.push(p);
+                }
+            }
+        }
+        along.extend(points.last());
+        // Gone over again, a place is one place.
+        let mut marks: Vec<[f32; 2]> = Vec::new();
+        let mut least = 0.45 * r;
+        loop {
+            marks.clear();
+            for p in &along {
+                if marks.iter().all(|m| apart2(*m, *p) >= least) {
+                    marks.push(*p);
+                }
+            }
+            if marks.len() <= 64 {
+                break;
+            }
+            least *= 1.3;
+        }
+        let first = *marks.first()?;
+        if marks.iter().all(|m| apart2(*m, first) < 0.75 * r) {
+            return None;
+        }
+        let far = |k: usize| {
+            let of = || marks.iter().map(move |m| m[k]);
+            (
+                of().fold(f32::INFINITY, f32::min) - 1.3 * r,
+                of().fold(f32::NEG_INFINITY, f32::max) + 1.3 * r,
+            )
+        };
+        let ((x0, x1), (y0, y1)) = (far(0), far(1));
+        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        // Out to as far as it is long itself, each way.
+        let reach = (x1 - x0).max(y1 - y0) + 2.0 * r;
+        let [a0, b0, a1, b1] = match on {
+            Some([x, y, w, h]) => [x.max(0.0), y.max(0.0), (x + w).min(pw), (y + h).min(ph)],
+            None => [0.0, 0.0, pw, ph],
+        };
+        let (left, top) = ((x0 - reach).max(a0), (y0 - reach).max(b0));
+        let (right, foot) = ((x1 + reach).min(a1), (y1 + reach).min(b1));
+        if right - left < 2.0 || foot - top < 2.0 {
+            return None;
+        }
+        const SIDE: f32 = 420.0;
+        let k = (SIDE / (right - left).max(foot - top))
+            .max(2.0 / r)
+            .min(1.0);
+        let (w, h) = (
+            ((right - left) * k).ceil() as u32,
+            ((foot - top) * k).ceil() as u32,
+        );
+        if w > 2048 || h > 2048 {
+            return None;
+        }
+        let at = Transform {
+            a: k,
+            d: k,
+            e: -left * k,
+            f: -top * k,
+            ..Transform::default()
+        };
+        let mut seen = Surface::new(w, h);
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        let [a0, b0, a1, b1] = self.read_round(clip, at, self.showing);
+        let area = (a1 - a0).max(0.0) * (b1 - b0).max(0.0);
+        let read_at = (area > FAR_PIXELS_MOST).then(|| (FAR_PIXELS_MOST / area).sqrt());
+        self.draw_far(&mut seen, clip, at, read_at, self.showing)
+            .ok()?;
+        let shown: Vec<[f32; 4]> = seen
+            .pixels
+            .iter()
+            .map(|p| p.to_srgb8().map(f32::from))
+            .collect();
+        let get = |x: f32, y: f32| -> Option<[f32; 4]> {
+            let (u, v) = (((x - left) * k).floor(), ((y - top) * k).floor());
+            (u >= 0.0 && v >= 0.0 && u < w as f32 && v < h as f32)
+                .then(|| shown[v as usize * w as usize + u as usize])
+        };
+        let apart = |a: [f32; 4], b: [f32; 4]| (0..4).map(|i| (a[i] - b[i]).abs()).sum::<f32>();
+        // Its rim: round each mark, but not where another covers it; and with
+        // each mark, which of the rim is by it.
+        let mut rim: Vec<[f32; 2]> = Vec::new();
+        for m in &marks {
+            for i in 0..12 {
+                let t = i as f32 / 12.0 * std::f32::consts::TAU;
+                let p = [m[0] + t.cos() * 1.15 * r, m[1] + t.sin() * 1.15 * r];
+                if marks.iter().all(|o| apart2(*o, p) >= 1.1 * r) {
+                    rim.push(p);
+                }
+            }
+        }
+        let by: Vec<Vec<usize>> = marks
+            .iter()
+            .map(|m| {
+                let near = |most: f32| -> Vec<usize> {
+                    (0..rim.len())
+                        .filter(|i| apart2(rim[*i], *m) <= most * r)
+                        .collect()
+                };
+                let close = near(1.6);
+                if close.len() >= 4 {
+                    close
+                } else {
+                    near(3.0)
+                }
+            })
+            .collect();
+        let here: Vec<Option<[f32; 4]>> = rim.iter().map(|p| get(p[0], p[1])).collect();
+        let mut best: Option<(f32, [f32; 2])> = None;
+        let mut far = 2.1 * r;
+        while far <= reach {
+            for i in 0..32 {
+                let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                let (dx, dy) = (t.cos() * far, t.sin() * far);
+                // Clear of the stroke itself.
+                let clear = marks.iter().all(|m| {
+                    let p = [m[0] + dx, m[1] + dy];
+                    marks.iter().all(|o| apart2(*o, p) >= 2.0 * r)
+                });
+                if !clear {
+                    continue;
+                }
+                let there: Option<Vec<[f32; 4]>> =
+                    rim.iter().map(|p| get(p[0] + dx, p[1] + dy)).collect();
+                let Some(there) = there else { continue };
+                let (mut differ, mut of) = (0.0f32, 0.0f32);
+                for (a, b) in here.iter().zip(&there) {
+                    if let Some(a) = a {
+                        differ += apart(*a, *b);
+                        of += 1.0;
+                    }
+                }
+                if of < 6.0 {
+                    continue;
+                }
+                let (mut stands, mut n) = (0.0f32, 0.0f32);
+                for (m, near) in marks.iter().zip(&by) {
+                    if near.is_empty() {
+                        continue;
+                    }
+                    let mut mean = [0.0f32; 4];
+                    for i in near {
+                        (0..4).for_each(|c| mean[c] += there[*i][c] / near.len() as f32);
+                    }
+                    let mut most = 0.0f32;
+                    for (ox, oy) in [(0.0, 0.0), (0.6, 0.0), (-0.6, 0.0), (0.0, 0.6), (0.0, -0.6)] {
+                        if let Some(c) = get(m[0] + dx + ox * r, m[1] + dy + oy * r) {
+                            most = most.max(apart(c, mean));
+                        }
+                    }
+                    stands = stands.max(most);
+                    n += most;
+                }
+                let stands = 0.5 * stands + 0.5 * n / marks.len() as f32;
+                let score = differ / of + 0.6 * stands + 2.0 * far / r.max(reach / 8.0);
+                if best.is_none_or(|(b, _)| score < b) {
+                    best = Some((score, [dx, dy]));
+                }
+            }
+            far *= 1.18;
+        }
+        best.map(|(_, by)| by)
+    }
+
+    /// What gives each of these texts that is drawn larger or smaller whole
+    /// the size it is drawn at, as a command: a heading dragged to twice its
+    /// size said the size it had been, and set to that of the one beside it
+    /// was twice as tall. Nothing where there is none such; one stretched one
+    /// way, or on a path, stays as it is.
+    pub fn text_sized(&self, ids: &[NodeId]) -> Option<Command> {
+        let mut cmds = Vec::new();
+        for id in ids {
+            let Ok(node) = self.doc.node(*id) else {
+                continue;
+            };
+            let NodeKind::Text(spec) = &node.kind else {
+                continue;
+            };
+            let mut t = node.transform;
+            let (across, down) = (t.a.hypot(t.b), t.c.hypot(t.d));
+            let square = (t.a * t.c + t.b * t.d).abs() <= 1e-3 * across * down;
+            let even = square && (across - down).abs() <= 1e-3 * across.max(down);
+            if spec.along.is_some()
+                || node.locked
+                || !even
+                || !(1e-3..=1e4).contains(&across)
+                || (across - 1.0).abs() < 1e-4
+            {
+                continue;
+            }
+            let mut spec = spec.clone();
+            spec.size *= across;
+            spec.width *= across;
+            for size in spec.runs.iter_mut().filter_map(|r| r.size.as_mut()) {
+                *size *= across;
+            }
+            (t.a, t.b, t.c, t.d) = (t.a / across, t.b / across, t.c / across, t.d / across);
+            cmds.push(Command::SetKind {
+                id: *id,
+                kind: Box::new(NodeKind::Text(spec)),
+            });
+            cmds.push(Command::SetTransform {
+                id: *id,
+                transform: t,
+            });
+        }
+        (!cmds.is_empty()).then_some(Command::Batch(cmds))
+    }
+
     /// Copy what of a layer is inside the region picked out of the page:
     /// the layer whole, wearing a mask that shows the region and no more
     /// of it than it showed already. Cut, Copy and Edit › Delete took the
@@ -19290,8 +19704,14 @@ impl Session {
             let works = doc.nodes().any(|(id, _)| {
                 made(id)
                     && doc.children_of(*id).is_ok_and(|kids| {
-                        kids.iter()
-                            .any(|k| chitrakar_render::confines_nothing(&doc, *k))
+                        // (And what is healed on one: laid over it blended,
+                        // the spot met the page's blend twice.)
+                        kids.iter().any(|k| {
+                            chitrakar_render::confines_nothing(&doc, *k)
+                                || doc
+                                    .node(*k)
+                                    .is_ok_and(|n| matches!(n.kind, NodeKind::Clone { .. }))
+                        })
                     })
             });
             if works {
@@ -21678,6 +22098,12 @@ impl Session {
             // (After the rest is noted, which it clears.)
             if chitrakar_codecs::cut_short(bytes) {
                 self.import_notes.push(CUT_SHORT.into());
+            }
+            let pages = chitrakar_codecs::tiff_import::tiff_pages(bytes);
+            if pages > 1 {
+                self.import_notes.push(format!(
+                    "it has {pages} pages, and this is the first: save the others as files of their own to have them"
+                ));
             }
             Ok(id)
         };
@@ -59040,6 +59466,184 @@ mod tests {
         .unwrap();
         let masked = shown_page(&s);
         near(at(&masked, 140, 70), at(&masked, 170, 70));
+    }
+
+    /// A heal dragged over a thing is taken from beside it, and not from the
+    /// far end of the thing itself.
+    #[test]
+    fn a_heal_along_a_thing_takes_it_away() {
+        let mut s = Session::new(600, 400, ColorMode::Rgb);
+        let mut px = Vec::new();
+        for y in 0..400i32 {
+            for x in 0..600i32 {
+                let sign = (200..310).contains(&x) && (150..180).contains(&y);
+                let grain = ((x * 7 + y * 13) % 5) as u8;
+                px.extend(if sign {
+                    [20, 20, 20, 255]
+                } else {
+                    [150 + (y / 8) as u8 + grain, 170, 200, 255]
+                });
+            }
+        }
+        let photo = s.place_rendered(600, 400, px, "street").unwrap();
+        let dark = |s: &Session| shown_page(s).iter().filter(|p| p[0] < 90).count();
+        assert_eq!(dark(&s), 3300);
+        let ink = srgb(0.0, 0.0, 0.0);
+        let on = s
+            .add_clone_layer_above("Heal", 198.0, 165.0, Some(photo), None)
+            .unwrap();
+        s.paint_begin(on, 198.0, 165.0, 24.0, ink.clone(), 0.0, false, false)
+            .unwrap();
+        s.paint_source(55.0, 0.0, true).unwrap();
+        s.paint_extend(255.0, 165.0, 24.0).unwrap();
+        s.paint_extend(312.0, 165.0, 24.0).unwrap();
+        assert!(dark(&s) > 1000, "from its own far end");
+        assert!(s.heal_settled().unwrap());
+        assert!(s.commit_preview());
+        assert_eq!(dark(&s), 0);
+        s.undo().unwrap();
+        assert_eq!(dark(&s), 3300);
+        // One press is as it was.
+        s.paint_begin(on, 100.0, 100.0, 24.0, ink, 0.0, false, false)
+            .unwrap();
+        s.paint_source(55.0, 0.0, true).unwrap();
+        assert!(!s.heal_settled().unwrap());
+        s.commit_preview();
+        match &s.document().node(on).unwrap().kind {
+            NodeKind::Clone { strokes } => {
+                assert_eq!((strokes.len(), strokes[0].opacity), (1, 1.0));
+                assert_eq!(strokes[0].source, [55.0, 0.0]);
+            }
+            k => panic!("{k:?}"),
+        }
+    }
+
+    /// Words scaled whole are type of that size, and the page is the same;
+    /// stretched one way, they stay stretched.
+    #[test]
+    fn words_scaled_whole_say_their_size() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let mut spec = chitrakar_doc::TextSpec::new("Two sizes", 20.0, srgb(0.0, 0.0, 0.0));
+        spec.width = 90.0;
+        let mut run = chitrakar_doc::StyleRun::over(0, 3);
+        run.size = Some(30.0);
+        spec.runs.push(run);
+        let mut node = Node::text("t", spec);
+        node.transform = Transform::translation(20.0, 30.0);
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: Box::new(node),
+        })
+        .unwrap();
+        let id = s.document().children_of(root).unwrap()[0];
+        assert!(s.text_sized(&[id]).is_none());
+        s.preview(Command::SetTransform {
+            id,
+            transform: Transform {
+                a: 2.0,
+                d: 2.0,
+                e: 20.0,
+                f: 30.0,
+                ..Transform::default()
+            },
+        })
+        .unwrap();
+        let was = shown_page(&s);
+        let sized = s.text_sized(&[id]).unwrap();
+        s.preview(sized).unwrap();
+        s.commit_preview();
+        assert_eq!(s.undo.len(), 2);
+        let now = shown_page(&s);
+        let off = was
+            .iter()
+            .zip(&now)
+            .filter(|(a, b)| (0..4).any(|k| a[k].abs_diff(b[k]) > 8))
+            .count();
+        assert_eq!(off, 0);
+        match &s.document().node(id).unwrap().kind {
+            NodeKind::Text(t) => {
+                assert_eq!((t.size, t.width, t.runs[0].size), (40.0, 180.0, Some(60.0)))
+            }
+            k => panic!("{k:?}"),
+        }
+        s.undo().unwrap();
+        s.apply(Command::SetTransform {
+            id,
+            transform: Transform {
+                a: 2.0,
+                ..Transform::default()
+            },
+        })
+        .unwrap();
+        assert!(s.text_sized(&[id]).is_none());
+    }
+
+    /// A page added stands beside the first, which is a frame of what was on
+    /// the page; and one undo takes it all back.
+    #[test]
+    fn a_page_added_stands_beside_the_first() {
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        add_rect(&mut s, "a", 50.0, 50.0);
+        add_rect(&mut s, "b", 20.0, 20.0);
+        let root = s.document().root();
+        let kids = |s: &Session, of| s.document().children_of(of).unwrap().to_vec();
+        let had = kids(&s, root);
+        let second = s.add_page().unwrap();
+        let pages = kids(&s, root);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(kids(&s, pages[0]), had);
+        assert_eq!(pages[1], second);
+        assert_eq!(s.document().node(second).unwrap().name, "Page 2");
+        assert_eq!(s.bounds_of(second), Some([320.0, 0.0, 300.0, 200.0]));
+        assert_eq!(s.document().meta.width, 620);
+        let third = s.add_page().unwrap();
+        assert_eq!(s.bounds_of(third), Some([640.0, 0.0, 300.0, 200.0]));
+        s.undo().unwrap();
+        s.undo().unwrap();
+        assert_eq!((kids(&s, root), s.document().meta.width), (had, 300));
+    }
+
+    /// A photograph healed and set to Multiply is the page's in a Photoshop
+    /// file, its healed spot too.
+    #[test]
+    fn a_healed_blended_photograph_is_the_pages_in_a_psd() {
+        let mut s = Session::new(120, 90, ColorMode::Rgb);
+        add_rect(&mut s, "ground", 120.0, 90.0);
+        let px: Vec<u8> = (0..120 * 90)
+            .flat_map(|i| {
+                let (x, y) = (i % 120, i / 120);
+                if (50..64).contains(&x) && (40..54).contains(&y) {
+                    [10, 10, 10, 255]
+                } else {
+                    [180, 150, 190, 255]
+                }
+            })
+            .collect();
+        let photo = s.place_rendered(120, 90, px, "photo").unwrap();
+        let on = s
+            .add_clone_layer_above("Heal", 57.0, 47.0, Some(photo), Some((57.0, 17.0)))
+            .unwrap();
+        s.paint_begin(on, 57.0, 47.0, 12.0, srgb(0.0, 0.0, 0.0), 0.0, false, false)
+            .unwrap();
+        s.paint_source(0.0, -30.0, true).unwrap();
+        s.commit_preview();
+        s.apply(Command::SetBlendMode {
+            id: photo,
+            blend: chitrakar_doc::BlendMode::Multiply,
+        })
+        .unwrap();
+        let (psd, _) = s.export_psd().unwrap();
+        let mut back = Session::new(120, 90, ColorMode::Rgb);
+        back.place_psd(&psd, "p").unwrap();
+        let (a, b) = (shown_page(&s), shown_page(&back));
+        let most = a
+            .iter()
+            .zip(&b)
+            .map(|(a, b)| (0..3).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0))
+            .max();
+        assert!(most < Some(8), "{most:?}");
     }
 
     /// A photograph moved or made smaller takes its red-eye fixes and its

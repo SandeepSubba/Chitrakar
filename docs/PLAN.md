@@ -877,6 +877,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-seventy-ninth, a newcomer's first hour: a text's side handle wraps
+     it and its corner sets its size, one drag of Heal along a thing takes it away, Page ›
+     Add a page is the other side of a card, the page's corners crop it, and an SVG's
+     layers keep their names.
      The hundred-and-seventy-eighth, of other programs' files in and out again and of
      healing: a heal or a clone is held to the photograph it is on, an SVG's words come
      in as words, a PDF with a password asks for it, and Photoshop's Hard mix, Darker and
@@ -13813,6 +13817,24 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-ninth audit (December 2026).** Somebody's first hour with the
+  editor, and the round before checked.
+  *Text*: a side handle gives a block another width to wrap in (`wrappedTo`), where it
+  squashed the letters; made larger or smaller whole, by a corner or by numbers, it is type
+  of that size (`Session::text_sized`), where the panel went on saying the old one.
+  *Heal*: what one is taken from is found again for the whole of its stroke as it ends
+  (`heal_settled`, `heal_all_from`): found at the press alone, a drag along a sign laid the
+  sign's far end over its near one.
+  *Pages*: Page › Add a page (`Session::add_page`) puts what is on the page into a first
+  frame and stands another beside it, and the Export window then begins with the pages.
+  *Crop*: with no frame drawn the page's corners and sides have handles to pull in.
+  *SVG*: a drawing's own layers and groups come in as groups by the names a person gave them
+  (`names_given`: Inkscape's labels, Illustrator's, Affinity's, titles); words set apart come
+  in as words, where a mark was left between their letters, and at their tracking.
+  *Others*: a photograph healed and blended is the page's in a Photoshop file; a TIFF of
+  several pages says that the first of them came in.
+  Left: a text stretched one way stays stretched; a heal as large as what is round it, with
+  nothing like it near, takes the best there is.
   **A hundred-and-seventy-eighth audit (December 2026).** Other programs' files in and
   out again, and the round before checked.
   *Healing*: a heal or a clone begun on a photograph is clipped to it
@@ -13833,8 +13855,7 @@ without reading anything else.*
   nowhere. *Photoshop*: Hard mix, Darker colour and Lighter colour, in and out.
   *Of the round before*: the long layers list was blank once a search in it was let go of;
   Print left the frames' sheets for one page where a layer lay on a frame.
-  Left: a TIFF of many pages opens at the first, unsaid; Photoshop's artboards come in as
-  groups; an SVG's groups and layers keep no names of their own.
+  Left: Photoshop's artboards come in as groups.
   **A hundred-and-seventy-seventh audit (December 2026).** Large documents timed — a
   24-megapixel photograph with eight adjustments, a poster, a design of 1,559 layers,
   a map of 5,000 paths — and the round before checked.
@@ -18469,7 +18490,7 @@ without reading anything else.*
   later run's look; typed at the end of a bold word, outside it, as
   before; a double-click opens a block with all of it picked; a block
   emptied stays as an empty layer; a wrapped block's side handle scales
-  its letters; white text typed into a box over the light panel cannot
+  its letters (until the hundred-and-seventy-ninth); white text typed into a box over the light panel cannot
   be seen; the box draws a made-up bold; its wrap is given a few pixels
   more than the page's, so a word right at the width can fall otherwise.
   Its files pass, the clipboard and drops: a folder dropped, alone or
@@ -20194,7 +20215,7 @@ without reading anything else.*
   under a pixel spreads about one; Chromium rounds the SVG outline's
   radii; adjustment layers take no blend mode; a strong cast is past
   what the tint reaches; a text block's side handle stretches its
-  letters rather than its wrap; the canvas's handles do not grow with
+  letters rather than its wrap (until the hundred-and-seventy-ninth); the canvas's handles do not grow with
   the interface size; Ctrl+Z in the text being typed takes a letter, in
   the panel's field the whole edit; the Export window's PDF is the page
   only; sizes in the frame presets and the stroke and wrap are pixels
