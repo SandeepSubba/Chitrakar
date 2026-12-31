@@ -34957,6 +34957,159 @@ assert(
   await ctx.close();
 }
 
+// 9ha. The hundred-and-eighty-ninth audit's. An ink taken off a layer is that
+// ink in what is drawn next; a preset's resolution stands whatever unit it is
+// looked at in; Photoshop's chords for Levels and the rest; a digit for the
+// opacity, Enter into a block's words, the tools and the panel put away, and
+// each step said.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 1000 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const row = async (name, what) => {
+    await p.click(`.menu-label:text-is("${name}")`);
+    await p.locator(`.menu-item:has-text("${what}")`).first().click();
+    await p.waitForTimeout(250);
+  };
+  const unit = '[aria-label="New document"] [aria-label="Units"]';
+  await row("File", "New document");
+  await p.click('[aria-label="New document"] .preset:has-text("A4")');
+  await p.selectOption(unit, "mm");
+  await p.selectOption(unit, "px");
+  const dpi = await p.locator('input[aria-label="Resolution"]').inputValue();
+  // Nor a size typed as it is on paper.
+  await p.keyboard.press("Escape");
+  await row("File", "New document");
+  await p.selectOption(unit, "mm");
+  await p.locator('input[aria-label="Width"]').fill("148");
+  await p.selectOption(unit, "px");
+  const typed = await p.locator('input[aria-label="Resolution"]').inputValue();
+  assert(typed === "300", `nor does that of a page typed in millimetres (${typed})`);
+  await p.click('[aria-label="New document"] .preset >> nth=0');
+  await p.selectOption('[aria-label="Colour mode"]', "cmyk");
+  await p.click("text=Create");
+  await p.waitForTimeout(600);
+  assert(dpi === "300", `a preset's resolution stands through the units (${dpi})`);
+
+  const at = async (x, y) => {
+    const r = await p.locator("#engine-page").boundingBox();
+    return [r.x + r.width * x, r.y + r.height * y];
+  };
+  const rect = async (x0, y0, x1, y1) => {
+    await p.keyboard.press("r");
+    await p.mouse.move(...(await at(x0, y0)));
+    await p.mouse.down();
+    await p.mouse.move(...(await at(x1, y1)), { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const ink = (c) => p.locator(`input[type="range"][aria-label="${c} ink"]`);
+  const inks = async () => (await Promise.all(["C", "M", "Y", "K"].map((c) => ink(c).inputValue()))).join();
+  await rect(0.1, 0.1, 0.3, 0.3);
+  for (const [c, v] of [["C", "0.2"], ["M", "0"], ["Y", "0"], ["K", "0.9"]]) {
+    await ink(c).fill(v);
+    await ink(c).blur();
+  }
+  await p.waitForTimeout(200);
+  const own = await inks();
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("i");
+  await p.mouse.click(...(await at(0.2, 0.2)));
+  await p.waitForTimeout(200);
+  await rect(0.5, 0.5, 0.7, 0.7);
+  assert(own === "0.2,0,0,0.9" && (await inks()) === own, `an ink taken off a shape is that ink in the next (${own}; ${await inks()})`);
+
+  // Said, taken back, and the opacity by its digits.
+  const said = () => p.locator('[aria-label="Last step"]').innerText();
+  const steps = [await said()];
+  await p.keyboard.press("v");
+  await p.keyboard.press("4");
+  await p.keyboard.press("5");
+  await p.waitForTimeout(200);
+  const shows = await p.locator('input[aria-label="Layer opacity"]').inputValue();
+  steps.push(await said());
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  steps.push(await said());
+  await p.keyboard.press("Control+Shift+z");
+  await p.waitForTimeout(150);
+  steps.push(await said());
+  assert(shows === "0.45" && steps[0] !== "" && steps[1] !== steps[0] && steps[2].startsWith("Undone: ") && steps[3].startsWith("Redone: "), `4 and 5 are 45, and each step is said (${shows}; ${steps})`);
+
+  // Several picked, one by one, all take it; and what is new after an undo is
+  // not said to be redone.
+  await p.keyboard.press("Escape");
+  await p.mouse.click(...(await at(0.2, 0.2)));
+  await p.keyboard.down("Shift");
+  await p.mouse.click(...(await at(0.6, 0.6)));
+  await p.keyboard.up("Shift");
+  await p.waitForTimeout(150);
+  await p.keyboard.press("3");
+  await p.waitForTimeout(700);
+  const each = [];
+  for (const [x, y] of [[0.2, 0.2], [0.6, 0.6]]) {
+    await p.keyboard.press("Escape");
+    await p.mouse.click(...(await at(x, y)));
+    await p.waitForTimeout(150);
+    each.push(await p.locator('input[aria-label="Layer opacity"]').inputValue());
+  }
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  await rect(0.75, 0.1, 0.9, 0.2);
+  assert(each.join() === "0.3,0.3" && /^Add /.test(await said()), `a digit is for all that are picked, and a new step after an undo is new (${each}; ${await said()})`);
+  await p.keyboard.press("v");
+
+  // Ctrl+L adds Levels; the tools and the panel go and come back.
+  const layers = () => p.locator(".layer-list li").count();
+  const had = await layers();
+  await p.keyboard.press("Control+l");
+  await p.waitForTimeout(300);
+  const levels = [await layers(), await p.locator('.layer-list li:has-text("Levels")').count()];
+  await p.keyboard.press("Control+\\");
+  await p.waitForTimeout(250);
+  const wide = (await p.locator("#engine-canvas").boundingBox()).width;
+  const away = [await p.locator("nav.toolbar").isVisible(), await p.locator("aside.panel").isVisible()];
+  await p.keyboard.press("Control+\\");
+  await p.waitForTimeout(250);
+  const back = [await p.locator("nav.toolbar").isVisible(), await p.locator("aside.panel").isVisible()];
+  const narrow = (await p.locator("#engine-canvas").boundingBox()).width;
+  assert(levels[0] === had + 1 && levels[1] === 1 && away.join() === "false,false" && back.join() === "true,true" && wide > narrow + 200, `Ctrl+L is Levels, and Ctrl+\\ puts the tools and the panel away (${levels}; ${away}; ${back}; ${narrow} -> ${wide})`);
+
+  // Enter into the words, all of them picked; Ctrl+B picked is bold.
+  await p.keyboard.press("t");
+  await p.mouse.click(...(await at(0.1, 0.8)));
+  await p.keyboard.type("Hello");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  const count = await layers();
+  await p.keyboard.press("Control+b");
+  await p.waitForTimeout(150);
+  const bold = await p.locator('button[aria-label="Bold"]').getAttribute("aria-pressed");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(250);
+  await p.keyboard.type("Bye");
+  await p.waitForTimeout(150);
+  const T = p.locator('textarea[aria-label="Text on canvas"]');
+  assert(bold === "true" && (await layers()) === count && (await T.count()) === 1 && (await T.inputValue()) === "Bye", `Ctrl+B on a picked block is bold, and Enter goes into its words (${bold}; ${await layers()} of ${count}; ${await T.count()})`);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+
+  // A print's size for the page, in millimetres, and at another resolution.
+  await row("Page", "Resize page");
+  await p.selectOption('select[aria-label="Page units"]', "mm");
+  await p.locator('input[aria-label="Scale to width"]').fill("180");
+  await p.locator('input[aria-label="Page resolution"]').fill("300");
+  await p.waitForTimeout(150);
+  const print = await p.locator('[aria-label="Resize page"] .print-size').innerText();
+  assert(/^2,12\d /.test(print) && / 180(\.\d+)? × /.test(print), `a page is resized to millimetres, and stays that at another resolution (${print})`);
+  await p.keyboard.press("Escape");
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

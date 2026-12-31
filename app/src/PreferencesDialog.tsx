@@ -50,6 +50,7 @@ import {
   claimable,
   giveChord,
   restoreChord,
+  restoreRow,
   type CommandId,
 } from "./commands";
 import { forgetFaces, keptNames } from "./localFonts";
@@ -305,10 +306,10 @@ export function PreferencesDialog({
       let next;
       if (e.key === "Backspace") {
         // Back to what it shipped with — a command's chord, taken back
-        // from whoever holds it now; a menu row ships with none.
+        // from whoever holds it now; a menu row to its own, or to none.
         next = command
           ? restoreChord(command, prefs.commandKeys, prefs.menuKeys)
-          : giveChord(target, "", prefs.commandKeys, prefs.menuKeys);
+          : restoreRow((target as { row: string }).row, prefs.commandKeys, prefs.menuKeys);
       } else if (e.key === "Delete") {
         // No chord at all.
         next = giveChord(target, "", prefs.commandKeys, prefs.menuKeys);

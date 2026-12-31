@@ -626,7 +626,7 @@ export function ExportDialog({
   /** What no format will have as it should be: pictures kept unread, and
    * letters no font here has. */
   const lacks = useMemo(
-    () => JSON.parse(session.export_lacks()) as { unread: string[]; boxes: string[] },
+    () => JSON.parse(session.export_lacks()) as { unread: string[]; boxes: string[]; coarse: [string, number][] },
     [session],
   );
   const covered = [...new Set(frames.flatMap((f) => f.over))];
@@ -1125,6 +1125,13 @@ export function ExportDialog({
             ? " This CMYK document has no press profile, so its PDF is in screen colour (RGB): load the printer's profile (Page › Load press profile…) to write inks."
             : ""}
         </p>
+        {lacks.coarse.length > 0 && !pickedOnly && (
+          <p className="modal-aside export-notes" role="status" aria-label="Pictures small for print">
+            {`Soft on paper: ${listed(lacks.coarse.map(([name]) => name))}, ${
+              lacks.coarse.length > 1 ? `as few as ${Math.min(...lacks.coarse.map(([, dpi]) => dpi))}` : lacks.coarse[0][1]
+            } pixels to the inch as placed. 300 is sharp in the hand, 150 enough for a poster.`}
+          </p>
+        )}
         {(lacks.unread.length > 0 || lacks.boxes.length > 0) && (
           <p className="modal-aside export-notes" role="alert" aria-label="What is missing">
             {lacks.unread.length > 0 &&
@@ -1133,12 +1140,12 @@ export function ExportDialog({
               `${listed(lacks.boxes)} ${lacks.boxes.length > 1 ? "have" : "has"} letters the font does not, written as empty boxes: File › Add font… adds one that has them.`}
           </p>
         )}
-        {!spec.scales && format !== "tiff" && halfClear.length > 0 && (
+        {!spec.scales && format !== "tiff" && format !== "pdf" && halfClear.length > 0 && (
           <p className="modal-aside export-notes" role="status" aria-label="What is darker">
             {listed(halfClear)} {halfClear.length > 1 ? "are" : "is"} partly see-through. The page mixes such layers with what
             is under them as light does; {format === "psd" ? "Photoshop" : `${/^[AEIOS]/.test(spec.label) ? "an" : "a"} ${spec.label}`}{" "}
-            mixes them as the colours are shown, so they come out darker there than here. A PNG or a TIFF has them as they
-            look.
+            mixes them as the colours are shown, so they come out darker there than here. A PNG, a TIFF or a PDF has them as
+            they look.
           </p>
         )}
         {format === "svg" && beyondSvg.length > 0 && (

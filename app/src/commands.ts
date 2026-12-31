@@ -80,6 +80,20 @@ export type CommandKeys = Partial<Record<CommandId, string>>;
  * system menu answers with, so it outlives the render that wrote it. */
 export type MenuKeys = Record<string, string>;
 
+/** The chords menu rows ship with: the ones a hand from Photoshop presses
+ * on its first day. Under everything a person has given anything else, and
+ * a row's own is taken off it by giving it none (""). In a box of words the
+ * letters are the words' own (bold, italic, underline). */
+export const ROW_CHORDS: Readonly<MenuKeys> = {
+  "Adjustment-levels": "mod+l",
+  "Adjustment-curves": "mod+m",
+  "Adjustment-hue-saturation": "mod+u",
+  "Adjustment-colour-balance": "mod+b",
+  "Adjustment-invert": "mod+i",
+  guides: "mod+;",
+  "hide-panels": "mod+\\",
+};
+
 /** Whether a chord may be given to a command or a menu row. A letter
  * or a digit pressed alone is a tool's — the Tools page hands those
  * out — and with only shift it walks a tool's family; a bracket alone
@@ -272,6 +286,8 @@ export function boundChords(
   menuByChord: Record<string, string>;
   /** And the chord of each menu row that has one. */
   menuOf: Record<string, string>;
+  /** The chords among those that no person gave (`ROW_CHORDS`). */
+  shipped: Set<string>;
 } {
   const held = new Map<CommandId, string>();
   for (const c of COMMANDS) held.set(c.id, c.chord);
@@ -309,7 +325,14 @@ export function boundChords(
     menuByChord[chord] = row;
     menuOf[row] = chord;
   }
-  return { byChord, of: of as Record<CommandId, string>, menuByChord, menuOf };
+  const shipped = new Set<string>();
+  for (const [row, chord] of Object.entries(ROW_CHORDS)) {
+    if (row in menuKeys || byChord[chord] || menuByChord[chord]) continue;
+    menuByChord[chord] = row;
+    menuOf[row] = chord;
+    shipped.add(chord);
+  }
+  return { byChord, of: of as Record<CommandId, string>, menuByChord, menuOf, shipped };
 }
 
 /** Give `chord` to a command or a menu row, as the Keys page does. A
@@ -344,7 +367,7 @@ export function giveChord(
     }
   }
   if ("command" in target) commandKeys[target.command] = chord;
-  else if (chord) rows[target.row] = chord;
+  else if (chord || target.row in ROW_CHORDS) rows[target.row] = chord;
   else delete rows[target.row];
   for (const id of Object.keys(commandKeys) as CommandId[]) {
     const shipped = COMMANDS.find((c) => c.id === id)?.chord;
@@ -379,6 +402,18 @@ export function restoreChord(
   const commandKeys = { ...given.commandKeys };
   delete commandKeys[holder];
   return { commandKeys, menuKeys: given.menuKeys };
+}
+
+/** Put a menu row back to the chord it shipped with, taking that back from
+ * whoever holds it now, or to none. */
+export function restoreRow(row: string, rebound: CommandKeys, menuKeys: MenuKeys): { commandKeys: CommandKeys; menuKeys: MenuKeys } {
+  const { [row]: _, ...rest } = menuKeys;
+  const shipped = ROW_CHORDS[row];
+  if (!shipped || boundChords(rebound, rest).menuOf[row] === shipped) return { commandKeys: rebound, menuKeys: rest };
+  const given = giveChord({ row }, shipped, rebound, menuKeys);
+  // (Its own again where nobody else holds it, not one a person gave.)
+  const { [row]: __, ...others } = given.menuKeys;
+  return boundChords(given.commandKeys, others).menuOf[row] === shipped ? { ...given, menuKeys: others } : given;
 }
 
 /** Whether a command fires while the caret is in a field. */

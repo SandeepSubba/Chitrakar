@@ -877,6 +877,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-ninetieth, the last recheck of ten: four real jobs through, saved, closed
+     and killed halfway; Resize page in millimetres; a PDF no longer said to come out darker.
+     The hundred-and-eighty-ninth, keys and windows: Photoshop's chords for the adjustments,
+     digits for the opacity, Enter into a block's words, the panels put away, steps said aloud.
      The hundred-and-eighty-eighth, print and press: shadows and fades in a PDF as dark as on
      the page, bare page, group and ink alike; black type one ink; a page in mm made at 300 dpi.
      The hundred-and-eighty-seventh, speed: pictures of an opened file are drawn and written
@@ -13845,6 +13849,34 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-ninetieth audit (December 2026).** The last recheck of rounds 181 to 189: a
+  photograph for a print, a logo, a booklet of eight for the press and a cut-out with glass
+  before it, each done through the page, saved, opened again, exported and killed halfway.
+  Nothing was lost, and the files read by other programs matched.
+  A digit went to the first only of layers picked one by one (`pickedNow`: what a handler
+  made before asks at the press). The Export window went on saying a PDF's half-clear layers
+  come out darker, which rounds 182 and 188 had put right; it says so of an SVG and a PSD.
+  A size typed in millimetres keeps its 300 dpi looked at in pixels. Resize page has units of
+  its own, and a side given on paper stays that at another resolution. A new step after an
+  undo is not said to be redone. Backspace on the Keys page gives a menu row its shipped chord
+  back from whoever took it (`restoreRow`). Tests: smoke 9ha, the chords.
+  **A hundred-and-eighty-ninth audit (December 2026).** Everyday jobs without a mouse and by
+  the accessibility tree, eleven windows, the first presses of a hand from Photoshop, Affinity
+  or Figma; and the round before checked against ghostscript, poppler and MuPDF.
+  *Keys*: Ctrl+L, M, U, B and I are Levels, Curves, Hue and saturation, Colour balance and
+  Invert, Ctrl+; the guides (`ROW_CHORDS`: chords menu rows ship with, under any a person has
+  given; Delete on the Keys page takes one off). On words, picked or being typed, B, I and U
+  are still their bold, italic and underline. A digit with Move in hand is the picked layers'
+  opacity, two together the number; Enter goes into a picked block's words; View › Hide
+  tools and panel (Ctrl+\) gives the page the room. *Said aloud*: each step, one undone or redone,
+  and a save, in one polite line. *Export* says a picture with fewer than 150 of its pixels to
+  the inch on a page made for paper (`coarse_pictures`).
+  *Left by the round before*: an ink taken off a layer was that ink on what was picked and four
+  others in what was drawn next (`inksTaken`); a preset's 300 dpi fell to 72 as its size was
+  looked at in pixels. Words copied out of a bold red heading are that in other programs too.
+  Tests: a picture's pixels to the inch, the shipped chords; smoke 9ha. Left: Move inside a
+  marquee carries the whole layer (Ctrl+J, or cut and paste, takes the part); taking a press
+  profile out is no step of the history, as loading one is not.
   **A hundred-and-eighty-eighth audit (December 2026).** A card with its bleed, a flyer, an A2
   poster, a booklet of eight, a postcard in inks and a photograph on an office printer, read
   back with ghostscript and poppler. Sizes, boxes, marks, fonts and pages were right.
@@ -13861,7 +13893,7 @@ without reading anything else.*
   Tests: seventy-two mixes in groups against the page, the ink's share against the profile;
   smoke 9gz. Left: a CMYK TIFF separates every colour afresh, which its window says, and so is
   a CMYK picture placed; one share serves red, green and blue, so half a red over blue is
-  still some 39 off; a picture too small for print is not said.
+  still some 39 off.
   **A hundred-and-eighty-seventh audit (December 2026).** Every everyday job timed as a
   person meets it, from the press to the picture, on photographs of 12, 24 and 45 megapixels,
   long texts, a hundred and a thousand layers.

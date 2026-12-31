@@ -2407,6 +2407,12 @@ body {
   position: relative;
 }
 
+/* The tools and the panel put away (View › Tools and panel away). */
+.workspace.bare > .toolbar,
+.workspace.bare > .panel {
+  display: none;
+}
+
 .toolbar {
   display: flex;
   flex-direction: column;

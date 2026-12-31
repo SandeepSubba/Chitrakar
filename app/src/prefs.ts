@@ -19,7 +19,7 @@
  * document and goes through a `Command`.
  */
 
-import { COMMANDS, asPressed, claimable, isChord, type CommandKeys, type MenuKeys } from "./commands";
+import { COMMANDS, ROW_CHORDS, asPressed, claimable, isChord, type CommandKeys, type MenuKeys } from "./commands";
 import { useCallback, useEffect, useState } from "react";
 import { cleanPresets, KEPT_MOST, NAME_MOST, type DevelopPreset } from "./develop";
 import { ALWAYS_SHOWN, KEYED_TOOLS, TOOL_KEYS, type Tool, type ToolKeys, isTool } from "./tools";
@@ -514,8 +514,10 @@ export function clamp(p: Prefs): Prefs {
       if (!raw || typeof raw !== "object") return out;
       const seen = new Set<string>();
       for (const [row, chord] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof chord !== "string" || !claimable(chord) || seen.has(chord)) continue;
-        if (!row || row.length > 80) continue;
+        if (typeof chord !== "string" || !row || row.length > 80) continue;
+        // (None, for a row that ships with one.)
+        if (chord === "" && row in ROW_CHORDS) out[row] = "";
+        if (!claimable(chord) || seen.has(chord)) continue;
         seen.add(chord);
         out[row] = chord;
       }

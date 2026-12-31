@@ -4654,20 +4654,8 @@ impl Session {
     /// whose pictures are kept unread, too large to open beside the rest, and
     /// text with letters its faces lack.
     pub fn export_lacks(&self) -> (Vec<String>, Vec<String>) {
-        let mut order = Vec::new();
-        Self::painter_order(&self.doc, self.doc.root(), &mut order);
-        let shown = |id: NodeId| {
-            let mut at = Some(id);
-            while let Some(i) = at.filter(|i| *i != self.doc.root()) {
-                if !self.doc.node(i).is_ok_and(|n| n.visible) {
-                    return false;
-                }
-                at = self.doc.parent_of(i);
-            }
-            true
-        };
         let (mut unread, mut boxes) = (Vec::new(), Vec::new());
-        for id in order.into_iter().filter(|id| shown(*id)) {
+        for id in self.shown_layers() {
             let Ok(node) = self.doc.node(id) else {
                 continue;
             };
@@ -4683,6 +4671,61 @@ impl Session {
             }
         }
         (unread, boxes)
+    }
+
+    /// The pictures on a page made for paper that come out soft on it, by
+    /// name, with how many of their pixels there are to the inch where they
+    /// stand: fewer than 150. None on a page for a screen.
+    pub fn coarse_pictures(&self) -> Vec<(String, f32)> {
+        const PAPER: f32 = 150.0;
+        const COARSE: f32 = 150.0;
+        let dpi = self.doc.meta.dpi;
+        if dpi < PAPER {
+            return Vec::new();
+        }
+        let shown = self.shown_layers().into_iter();
+        shown
+            .filter_map(|id| {
+                let node = self.doc.node(id).ok()?;
+                let NodeKind::Raster(r) = &node.kind else {
+                    return None;
+                };
+                let held = self.doc.resource(&r.resource_id)?;
+                // (Standing on the page: one kept beside it prints nothing.)
+                let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+                if let Ok(Bounds::Rect(x0, y0, x1, y1)) =
+                    chitrakar_render::node_visual_bounds(&self.doc, id)
+                {
+                    if x1 <= 0.0 || y1 <= 0.0 || x0 >= w || y0 >= h {
+                        return None;
+                    }
+                }
+                let t = chitrakar_render::world_transform(&self.doc, id).ok()?;
+                // Across and down, the more stretched of the two.
+                let across = t.a.hypot(t.b) * r.width as f32 / held.width.max(1) as f32;
+                let down = t.c.hypot(t.d) * r.height as f32 / held.height.max(1) as f32;
+                let to_the_inch = dpi / across.max(down).max(1e-6);
+                (to_the_inch < COARSE - 0.5).then(|| (node.name.clone(), to_the_inch.round()))
+            })
+            .collect()
+    }
+
+    /// Every layer that shows, in the order they are painted.
+    fn shown_layers(&self) -> Vec<NodeId> {
+        let mut order = Vec::new();
+        Self::painter_order(&self.doc, self.doc.root(), &mut order);
+        let shown = |id: NodeId| {
+            let mut at = Some(id);
+            while let Some(i) = at.filter(|i| *i != self.doc.root()) {
+                if !self.doc.node(i).is_ok_and(|n| n.visible) {
+                    return false;
+                }
+                at = self.doc.parent_of(i);
+            }
+            true
+        };
+        order.retain(|id| shown(*id));
+        order
     }
 
     /// Whether merging, combining or joining `ids` is refused, or does
@@ -50494,6 +50537,30 @@ mod tests {
             plain.pick_subject(only, 0.5, 0.0, "replace").is_err(),
             "a photograph of a blank wall was said to have a subject in it"
         );
+    }
+
+    /// A picture too small for the paper it is on is said, by how it stands
+    /// there; hidden, or on a page for a screen, it is not.
+    #[test]
+    fn a_picture_too_small_for_print_is_said() {
+        let mut s = Session::new(1000, 1000, ColorMode::Rgb);
+        s.set_dpi(300.0).unwrap();
+        let png = chitrakar_codecs::encode_png(100, 50, &[90; 100 * 50 * 4]).unwrap();
+        let id = s.place_image(&png, "Sunset").unwrap();
+        let sized = |s: &mut Session, k: f32| {
+            let mut transform = s.document().node(id).unwrap().transform;
+            (transform.a, transform.d) = (k, k);
+            s.apply(Command::SetTransform { id, transform }).unwrap();
+        };
+        sized(&mut s, 1.0);
+        assert!(s.coarse_pictures().is_empty());
+        sized(&mut s, 4.0);
+        assert_eq!(s.coarse_pictures(), [("Sunset".to_string(), 75.0)]);
+        s.apply(Command::SetVisible { id, visible: false }).unwrap();
+        assert!(s.coarse_pictures().is_empty(), "hidden");
+        s.apply(Command::SetVisible { id, visible: true }).unwrap();
+        s.set_dpi(72.0).unwrap();
+        assert!(s.coarse_pictures().is_empty(), "for a screen");
     }
 
     /// The wand judges by where a likeness ends in light, and picks what

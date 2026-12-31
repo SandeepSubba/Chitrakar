@@ -3921,6 +3921,8 @@ const PRESET_FAMILIES: Record<"Adjustment" | "Filter", string[][]> = {
   ],
 };
 
+/** The panel's button each of these presses, for words. */
+const WORD_STYLES: Record<string, string> = { "mod+b": "Bold", "mod+i": "Italic", "mod+u": "Underline" };
 /** A line across a menu. */
 const SEP: MenuEntry = { kind: "sep" };
 /** A row in a menu. The id is what the native bar sends back when the
@@ -4561,6 +4563,9 @@ export function App() {
    * it beside the canvas; where there is not, it comes over the canvas
    * and starts out of the way, since the canvas is what the room is for. */
   const [panelOpen, setPanelOpen] = useState(false);
+  /** The rail and the panel put away for the page to have the room: for the
+   * visit, and brought back from the View menu or by its key. */
+  const [panelsAway, setPanelsAway] = useState(false);
 
   const [panelWidth, setPanelWidth] = useState(() => {
     // Read as every other kept setting is, or the page never started
@@ -4699,6 +4704,10 @@ export function App() {
    * a mode that is a tool does not also want a switch. The engine is
    * told the same thing it always was. */
   const erasing = tool === "Eraser";
+  /** The layers picked, as they are at a press. */
+  const pickedNow = useRef<NodeId[]>([]);
+  /** The digit pressed last with Move in hand, for two to be one number. */
+  const digitPressed = useRef<{ digit: string; at: number } | null>(null);
   const painting = tool === "Paint" || tool === "Eraser";
   const cloning = tool === "Clone" || tool === "Heal";
   // A tool picked on the rail leaves the rail where it was: picking Crop
@@ -5321,7 +5330,7 @@ export function App() {
   const settledAgain = useCallback(() => setSettled((n) => n + 1), []);
   // A crop's own two buttons are placed by where the Layers sheet stands
   // (`inSight`), which is known once it is laid out: placed again then.
-  useLayoutEffect(() => setSettled((n) => n + 1), [panelOpen, sheetTall]);
+  useLayoutEffect(() => setSettled((n) => n + 1), [panelOpen, sheetTall, panelsAway]);
   /** Keep what is being previewed, and say whether it changed anything.
    * Where it did not — a letter typed and taken back, a colour moved and
    * put back — there is no step and nothing to draw again but what was
@@ -8289,6 +8298,22 @@ export function App() {
           e.preventDefault();
           setPaintOpacity(pressed === "0" ? 1 : Number(pressed) / 10);
         }
+        // And with Move in hand, how much of the picked layers shows: 4 is 40,
+        // 4 and 5 pressed together 45, and 0 all of them.
+        if (!shortcut && !e.shiftKey && /^[0-9]$/.test(pressed) && tool === "Move" && !e.repeat && session) {
+          // (All that are picked now: one more picked with shift does not
+          // make this handler again, and only the first was given it.)
+          const ids = pickedNow.current;
+          if (ids.length > 0) {
+            e.preventDefault();
+            const last = digitPressed.current;
+            const two = last && e.timeStamp - last.at < 600;
+            const opacity = two ? Number(last.digit + pressed) / 100 : pressed === "0" ? 1 : Number(pressed) / 10;
+            digitPressed.current = two ? null : { digit: pressed, at: e.timeStamp };
+            const cmds: Command[] = ids.map((id) => ({ SetOpacity: { id, opacity } }));
+            run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
+          }
+        }
         // Brackets resize the brush, as they do everywhere else. By a
         // ratio rather than a step, so the small sizes stay adjustable
         // and the large ones do not take forever.
@@ -8471,6 +8496,12 @@ export function App() {
       ) {
         e.preventDefault();
         setShowKeys((open) => !open);
+      }
+      // Enter goes into the words of the block picked, all of them picked.
+      if (e.key === "Enter" && tool === "Move" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && pickedNow.current.length === 1 && textPicked.current && !pressesItself(e.target)) {
+        e.preventDefault();
+        enterText.current = pickedNow.current[0];
+        settledAgain();
       }
       // The pen's path put down, open and stroked: by an Enter that is the
       // page's, and that only — with a button clicked before it, the one
@@ -15478,6 +15509,8 @@ export function App() {
   const typeIntoNewText = useRef<NodeId | null>(null);
   /** And one that was there, pressed with the Text tool. */
   const typeIntoText = useRef<NodeId | null>(null);
+  /** And one picked, with Enter. */
+  const enterText = useRef<NodeId | null>(null);
   /** Where on the page it was pressed, for the caret to stand there. */
   const typePress = useRef<{ x: number; y: number; word?: boolean } | null>(null);
   /** The place in a text layer's words nearest to a point of the page; null
@@ -15491,6 +15524,12 @@ export function App() {
     const [dx, dy] = [x - to.e, y - to.f];
     return indexAt(lines, (dx * to.d - dy * to.c) / det, (dy * to.a - dx * to.b) / det);
   };
+  useEffect(() => {
+    const entered = enterText.current;
+    enterText.current = null;
+    if (entered !== null && selected === entered && selectedKind && typeof selectedKind === "object" && "Text" in selectedKind)
+      beginInlineText(false, [0, selectedKind.Text.text.length]);
+  });
   useEffect(() => {
     if (typeIntoText.current === null || selected !== typeIntoText.current) return;
     typeIntoText.current = null;
@@ -16404,6 +16443,19 @@ export function App() {
   pasteFromMenuRef.current = pasteFromMenu;
 
 
+  /** Whether a press is a style for words: those being typed, or the picked
+   * block's. A chord the person gave a row is the row's all the same. */
+  const stylesWords = (e: KeyboardEvent, chord: string): boolean => {
+    const bound = chordsRef.current;
+    return (
+      chord in WORD_STYLES &&
+      (!bound.menuByChord[chord] || bound.shipped.has(chord)) &&
+      (e.target instanceof HTMLTextAreaElement || (!isTextEntry(e.target) && textPicked.current))
+    );
+  };
+  /** Whether the picked layer is a block of text, for handlers made before. */
+  const textPicked = useRef(false);
+
   // Layer shortcuts get their own listener, declared after the actions it
   // calls: a closure over a `const` declared further down still throws
   // when it runs, and TypeScript does not flag that inside a callback.
@@ -16452,8 +16504,9 @@ export function App() {
       const pressedNow = chordFromEvent(e);
       // Bold, italic and underline while words are being typed, as anywhere
       // words are: the panel's own buttons, which know what is picked.
-      const styles: Record<string, string> = { "mod+b": "Bold", "mod+i": "Italic", "mod+u": "Underline" };
-      if (e.target instanceof HTMLTextAreaElement && styles[pressedNow] && !chords.byChord[pressedNow] && !chords.menuByChord[pressedNow]) {
+      const styles = WORD_STYLES;
+      // (And for a block of text that is picked, as a design program has it.)
+      if (stylesWords(e, pressedNow) && !chords.byChord[pressedNow]) {
         const button = document.querySelector<HTMLButtonElement>(`.layer-props button[aria-label="${styles[pressedNow]}"]`);
         if (button) {
           e.preventDefault();
@@ -18531,6 +18584,8 @@ export function App() {
   }
 
   const selectedLayer = layerAt(selected) ?? null;
+  pickedNow.current = [...new Set<NodeId>([...(selected !== null ? [selected] : []), ...multiSel])];
+  textPicked.current = selectedLayer?.kind === "text" && !selectedLayer.locked;
   /** For a picked copy: the original's layers, and whether this copy
    * already has one of its own in place of each. */
   const overridable: { name: string; own: boolean }[] =
@@ -18809,9 +18864,22 @@ export function App() {
   // Every chip, well and tip shows an ink as this document draws it.
   showInksWith(session);
 
+  /** The inks taken as they are, by what each looks like (`inkOf`): of this
+   * document through this profile, and let go of with either. */
+  const inksTaken = useRef(new Map<string, AuthoredColor>());
+  const inksOf = useRef<unknown>(null);
+  if (inksOf.current !== session) {
+    inksOf.current = session;
+    inksTaken.current.clear();
+  }
   const inkOf = (hex: string): AuthoredColor => {
     if (!cmyk) return hexColor(hex);
     const n = parseInt(hex.slice(1, 7), 16);
+    // An ink taken as it is off a layer or the palette is that ink still, in
+    // what is drawn next too: the well holds what it looks like, and out of
+    // that K 100 was four inks again.
+    const known = inksTaken.current.get(hex.slice(0, 7).toLowerCase());
+    if (known) return known;
     // Black is the black ink alone, as every program for print has it:
     // separated, small type was four inks one over another, and showed a
     // fringe of whichever plate was a hair off.
@@ -18885,6 +18953,7 @@ export function App() {
     setFill(hex);
     setInkFrom(named ?? null);
     const flat = ink ?? inkOf(hex);
+    if (ink && "Cmyk" in ink) inksTaken.current.set(hex.slice(0, 7).toLowerCase(), { Cmyk: { ...ink.Cmyk, a: 1 } });
     const colour: AuthoredColor = named
       ? { Named: { name: named, means: flat } }
       : flat;
@@ -19504,6 +19573,26 @@ export function App() {
    * a row React never redraws kept it — four thousand steps held
    * millions of copies of their labels (memory grew as the square). */
   const shownSteps = historyWindow(history.past.length, history.future.length);
+  /** What was just done, for who listens to the screen: a step, one taken
+   * back or put back. Nothing on the page says any of it but the picture. */
+  const [stepSaid, setStepSaid] = useState("");
+  const stepsWere = useRef({ session, past: history.past.length, future: history.future.length, last: history.past.at(-1), next: history.future[0] });
+  useEffect(() => {
+    const was = stepsWere.current;
+    const now = { session, past: history.past.length, future: history.future.length, last: history.past.at(-1), next: history.future[0] };
+    stepsWere.current = now;
+    if (was.session !== session || !session) return;
+    if (now.past === was.past && now.future === was.future && now.last === was.last) return;
+    if (now.future > was.future && now.past < was.past) setStepSaid(`Undone: ${history.future[0] ?? was.last ?? "a step"}`);
+    else if (now.future < was.future && now.past > was.past && now.future + now.past === was.future + was.past && now.last === was.next) setStepSaid(`Redone: ${now.last ?? "a step"}`);
+    else if (now.last) setStepSaid(now.last);
+  });
+  const savesHeard = useRef({ session, savedAt });
+  useEffect(() => {
+    const was = savesHeard.current;
+    savesHeard.current = { session, savedAt };
+    if (was.session === session && was.savedAt !== savedAt && savedAt >= 0) setStepSaid("Saved");
+  }, [session, savedAt]);
   const historyNow = useRef(history);
   historyNow.current = history;
   /** The history row a press began on, for the click that ends it. */
@@ -23551,6 +23640,7 @@ export function App() {
     file.arrayBuffer().then((buf) => {
       try {
         session.set_cmyk_profile(new Uint8Array(buf));
+        inksTaken.current.clear();
         setHasIcc(true);
         // Not a step in the history, but the file it is saved to changes
         // with it — its TIFF and PDF come out in other inks — so it is
@@ -24141,6 +24231,7 @@ export function App() {
                 () => {
                   if (!session) return;
                   session.clear_cmyk_profile();
+                  inksTaken.current.clear();
                   setHasIcc(false);
                   setProofing(false);
                   setGamutWarn(false);
@@ -24205,6 +24296,13 @@ export function App() {
           "Guides",
           () => setShowGuides((v) => !v),
           showGuides ? "✓" : undefined,
+        ),
+        item(
+          "hide-panels",
+          panelsAway ? "check" : "eye",
+          "Hide tools and panel",
+          () => setPanelsAway((v) => !v),
+          panelsAway ? "✓" : undefined,
         ),
         // Nothing to clear is nothing done: it was a step in the history
         // every time it was pressed on a page with no guides.
@@ -24358,7 +24456,7 @@ export function App() {
       if (isTextEntry(e.target) || aWindowIsUp()) return;
       const pressed = chordFromEvent(e);
       const row = chords.menuByChord[pressed];
-      if (!row) return;
+      if (!row || stylesWords(e, pressed)) return;
       // A drop-down has the keys that type, which walk its options, and no
       // more: Ctrl with a letter, pressed with a blend mode just chosen,
       // did nothing here and went to the browser.
@@ -25177,10 +25275,14 @@ export function App() {
         {narrow && (
           <button
             className={panelOpen ? "panel-toggle on" : "panel-toggle"}
-            onClick={() => setPanelOpen((open) => !open)}
+            onClick={() => {
+              // Put away with the tools, it is brought back by what shows it.
+              setPanelOpen((open) => panelsAway || !open);
+              setPanelsAway(false);
+            }}
             title="Show or hide the layers"
             aria-label="Layers panel"
-            aria-expanded={panelOpen}
+            aria-expanded={panelOpen && !panelsAway}
           >
             <Icon name="layers" size={16} />
           </button>
@@ -25201,7 +25303,11 @@ export function App() {
         <KeysDialog
           hint={TOOL_HINT}
           chordOf={chords.of}
+          shipped={keyableRows(menus)
+            .filter((r) => chords.shipped.has(chords.menuOf[r.id]))
+            .map((r) => [chordLabel(chords.menuOf[r.id]), r.label.replace(/…$/, "")])}
           own={keyableRows(menus)
+            .filter((r) => !chords.shipped.has(chords.menuOf[r.id]))
             // Not one the browser keeps for itself: listed, it promised a
             // key that opened a tab instead.
             .filter((r) => chords.menuOf[r.id] && (isTauri() || !browserKeeps(chords.menuOf[r.id])))
@@ -25734,7 +25840,10 @@ export function App() {
           }}
         />
       )}
-      <div className="workspace">
+      <div className="said-only" role="status" aria-label="Last step" aria-live="polite">
+        {stepSaid}
+      </div>
+      <div className={panelsAway ? "workspace bare" : "workspace"}>
         <nav
           ref={railRef}
           className={floating ? "toolbar floating" : "toolbar"}
@@ -30182,6 +30291,8 @@ const keyHelp = (
   chordOf: Record<CommandId, string>,
   /** The menu rows a person gave chords of their own: label and chord. */
   own: [string, string][] = [],
+  /** And those that ship with one, as they stand. */
+  shipped: [string, string][] = [],
   /** How far the arrow keys nudge, and with shift (Preferences). */
   nudge: [number, number] = [1, 10],
 ): [string, [string, string][]][] => {
@@ -30354,6 +30465,7 @@ const keyHelp = (
       ["Hold a layer's row", "Lift it, then carry it up or down the list"],
     ],
   ],
+  ...(shipped.length > 0 ? ([["Menus", shipped]] as [string, [string, string][]][]) : []),
   ...(own.length > 0 ? ([["Your keys", own]] as [string, [string, string][]][]) : []),
   ];
 };
@@ -30428,18 +30540,20 @@ function KeysDialog({
   hint,
   chordOf,
   own,
+  shipped,
   nudge,
   onClose,
 }: {
   hint: Record<Tool, string>;
   chordOf: Record<CommandId, string>;
   own: [string, string][];
+  shipped: [string, string][];
   nudge: [number, number];
   onClose: () => void;
 }) {
   // On a Mac, the sheet's words for the keys are the Mac's own: "Ctrl-click"
   // said literally there is a right-click.
-  const KEY_HELP = keyHelp(hint, chordOf, own, nudge).map(
+  const KEY_HELP = keyHelp(hint, chordOf, own, shipped, nudge).map(
     ([group, rows]) => [group, rows.map(([what, how]) => [macWords(what), macWords(how)])] as [string, [string, string][]],
   );
   // The key that opened the sheet puts it away again. The editor's own
@@ -30524,8 +30638,10 @@ function NewDocDialog({
   const [h, setH] = useState(startH);
   // A page measured for paper is made for a printer, until told otherwise: at a
   // screen's 72, an A5 flyer was 420 pixels across, and printed as one.
-  const forPaper = (u: Units, dpi: number) => (u !== "px" && dpi === 72 ? 300 : dpi);
-  const [dpi, setDpi] = useState(forPaper(startUnits, startDpi));
+  // (Told by a preset, or by the resolution typed.)
+  const forPaper = (u: Units) => (u !== "px" && startDpi === 72 ? 300 : startDpi);
+  const dpiTold = useRef(false);
+  const [dpi, setDpi] = useState(forPaper(startUnits));
   const [mode, setMode] = useState("rgb");
   // What the size is typed in: the units things are measured in, or others
   // for this page. Pixels alone, "148 mm" was a hundred and forty-eight of
@@ -30574,6 +30690,8 @@ function NewDocDialog({
         integer={units === "px"}
         value={typed ? typed[which] : shownIn(value)}
         onValue={(v) => {
+          // (A size on paper is asked for a printer: its resolution stands.)
+          if (units !== "px") dpiTold.current = true;
           setTyped(units === "px" ? null : which === 0 ? [v, typed ? typed[1] : shownIn(h)] : [typed ? typed[0] : shownIn(w), v]);
           set(Math.max(1, Math.round(v * per)));
         }}
@@ -30607,6 +30725,7 @@ function NewDocDialog({
                 setW(pw);
                 setH(ph);
                 setDpi(pdpi);
+                dpiTold.current = true;
               }}
             >
               {name}
@@ -30623,7 +30742,7 @@ function NewDocDialog({
               setTyped(null);
               const to = e.target.value as Units;
               setUnits(to);
-              setDpi(forPaper(to, to === "px" && units !== "px" && dpi === 300 ? startDpi : dpi));
+              if (!dpiTold.current) setDpi(forPaper(to));
             }}
             aria-label="Units"
           >
@@ -30650,6 +30769,7 @@ function NewDocDialog({
             value={dpi}
             onValue={(d) => {
               setDpi(d);
+              dpiTold.current = true;
               if (units === "px") return;
               // The size on paper is what was asked for, and is kept.
               const [aw, ah] = typed ?? [shownIn(w), shownIn(h)];
@@ -32690,7 +32810,7 @@ function StraightenDialog({
 function ScalePageDialog({
   width,
   height,
-  units,
+  units: startUnits,
   dpi: dpiNow,
   onScale,
   onCancel,
@@ -32706,10 +32826,20 @@ function ScalePageDialog({
   /** How many pixels an inch of paper has: its size there, and nothing of
    * the pixels. It could be said only as a page was made. */
   const [dpi, setDpi] = useState(dpiNow);
+  /** What the sides are read and typed in, here: in pixels alone, "180 mm"
+   * for a print was a hundred and eighty of them. */
+  const [units, setUnits] = useState<Units>(startUnits);
+  /** Whether a side was typed as it is on paper, which then stays what it is
+   * as the resolution changes. */
+  const onPaper = useRef(false);
   const per = perPixel(units, dpi);
   const shown = (px: number) => inUnits(px, units, dpi);
-  const fromWidth = (w: number) => setFactor(w / per / width);
-  const fromHeight = (h: number) => setFactor(h / per / height);
+  const fromSide = (v: number, side: number) => {
+    onPaper.current = units !== "px";
+    setFactor(v / per / side);
+  };
+  const fromWidth = (w: number) => fromSide(w, width);
+  const fromHeight = (h: number) => fromSide(h, height);
   // In the engine's own precision, which rounds half a pixel its own way:
   // the window said 640 and made 641.
   const f = Math.fround;
@@ -32782,11 +32912,25 @@ function ScalePageDialog({
         {field(
           "Scale by",
           Math.round(factor * 100000) / 1000,
-          (pct) => setFactor(pct / 100),
+          (pct) => {
+            onPaper.current = false;
+            setFactor(pct / 100);
+          },
           "%",
           1,
           0.001,
         )}
+        <label className="row">
+          Units
+          <select value={units} onChange={(e) => setUnits(e.target.value as Units)} aria-label="Page units">
+            {(Object.keys(UNIT_LABELS) as Units[]).map((u) => (
+              <option key={u} value={u}>
+                {UNIT_LABELS[u]}
+              </option>
+            ))}
+          </select>
+          <span className="unit" />
+        </label>
         <label className="row">
           Resolution
           <NumberField
@@ -32794,7 +32938,10 @@ function ScalePageDialog({
             max={9600}
             integer
             value={dpi}
-            onValue={setDpi}
+            onValue={(d) => {
+              if (onPaper.current) setFactor((f) => (f * d) / dpi);
+              setDpi(d);
+            }}
             onKeyDown={(e) => {
               if (e.key !== "Enter") return;
               e.preventDefault();

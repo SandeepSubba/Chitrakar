@@ -17,7 +17,7 @@ await build({
   outfile: tmp,
   logLevel: "silent",
 });
-const { COMMANDS, boundChords, chordFromEvent, claimable, giveChord, repeatsWhileHeld, restoreChord, typesAlone } = await import("file://" + tmp);
+const { COMMANDS, boundChords, chordFromEvent, claimable, giveChord, repeatsWhileHeld, restoreChord, restoreRow, typesAlone } = await import("file://" + tmp);
 unlinkSync(tmp);
 
 let ran = 0;
@@ -231,6 +231,28 @@ check(!claimable("shift+mod+k"), "modifiers out of order are not a chord");
   check(pressed("я", "KeyZ") === "mod+z", "a Cyrillic letter is the key it stands on");
   check(pressed("?", "Digit7", { shiftKey: true }) === "mod+shift+7", "a Russian Shift+7 is the digit, whatever it prints");
   check(!repeatsWhileHeld("group") && !repeatsWhileHeld("keys-sheet") && repeatsWhileHeld("undo"), "only undo and its like go on held");
+}
+
+// Rows that ship with a chord give way to any a person gave anything, and are
+// taken off theirs by being given none.
+{
+  const plain = boundChords({}, {});
+  check(plain.menuByChord["mod+l"] === "Adjustment-levels" && plain.shipped.has("mod+l"), "Levels ships with Ctrl+L");
+  const taken = boundChords({ duplicate: "mod+l" }, {});
+  check(taken.byChord["mod+l"] === "duplicate" && !taken.menuOf["Adjustment-levels"], "a command given it has it");
+  const row = giveChord({ row: "x" }, "mod+l", {}, {});
+  check(boundChords(row.commandKeys, row.menuKeys).menuByChord["mod+l"] === "x", "and a row given it");
+  const none = giveChord({ row: "Adjustment-levels" }, "", {}, {});
+  check(none.menuKeys["Adjustment-levels"] === "" && !boundChords({}, none.menuKeys).menuByChord["mod+l"], "and given none, it has none");
+  const back = restoreRow("Adjustment-levels", none.commandKeys, none.menuKeys);
+  check(boundChords(back.commandKeys, back.menuKeys).shipped.has("mod+l"), "put back, it ships with it again");
+  const from = giveChord({ command: "duplicate" }, "mod+l", {}, {});
+  const won = restoreRow("Adjustment-levels", from.commandKeys, from.menuKeys);
+  const after = boundChords(won.commandKeys, won.menuKeys);
+  check(after.menuOf["Adjustment-levels"] === "mod+l" && after.byChord["mod+l"] !== "duplicate", "taken back from a command that had it");
+  const other = giveChord({ row: "Adjustment-levels" }, "mod+alt+l", {}, {});
+  const b = boundChords(other.commandKeys, other.menuKeys);
+  check(b.menuOf["Adjustment-levels"] === "mod+alt+l" && !b.menuByChord["mod+l"] && !b.shipped.has("mod+alt+l"), "or another");
 }
 
 if (fails.length) {

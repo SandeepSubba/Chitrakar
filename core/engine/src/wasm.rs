@@ -1050,7 +1050,8 @@ impl WasmSession {
     /// `Session::export_lacks`, as JSON: `{unread, boxes}`.
     pub fn export_lacks(&self) -> String {
         let (unread, boxes) = self.inner.export_lacks();
-        serde_json::json!({ "unread": unread, "boxes": boxes }).to_string()
+        serde_json::json!({ "unread": unread, "boxes": boxes, "coarse": self.inner.coarse_pictures() })
+            .to_string()
     }
 
     /// `Session::works_on_unpicked`, as JSON: `{works, under}`.

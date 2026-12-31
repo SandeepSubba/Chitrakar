@@ -2,7 +2,7 @@
  * beside their letters: bold, italics, lines under and through, and which
  * paragraphs are a list's. Read from the HTML that comes with them, and
  * trusted only where its letters are the plain text's own. */
-import type { TextList } from "./engine";
+import { colorToHex, type AuthoredColor, type TextList } from "./engine";
 import type { StyledWords, Styling } from "./runs";
 
 /** The editor's own words written out for the clipboard: as a page says
@@ -24,7 +24,21 @@ export function wordsAsHtml(said: StyledWords): string {
     html += tags.reverse().map((t) => `</${t}>`).join("");
   }
   plain(said.text.length);
-  return `<span data-chitrakar-text="${safe(JSON.stringify(said))}" style="white-space:pre-wrap">${html}</span>`;
+  // What the block says of them all, as a style another program reads: a red
+  // heading went out plain, though each bold word in it was said.
+  const { fill, bold, italic, underline, strike, font } = said.block ?? {};
+  const lines = [underline && "underline", strike && "line-through"].filter(Boolean).join(" ");
+  const style = [
+    "white-space:pre-wrap",
+    fill && `color:${colorToHex(fill as AuthoredColor).slice(0, 7)}`,
+    bold && "font-weight:bold",
+    italic && "font-style:italic",
+    lines && `text-decoration:${lines}`,
+    font && `font-family:'${String(font).replace(/['\\;]/g, "")}'`,
+  ]
+    .filter(Boolean)
+    .join(";");
+  return `<span data-chitrakar-text="${safe(JSON.stringify(said))}" style="${safe(style)}">${html}</span>`;
 }
 
 /** The editor's own words read back out of it; null for anybody else's. */
