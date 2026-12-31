@@ -13336,6 +13336,13 @@ export function App() {
     if (handleRefuses(e)) return;
     if (!session || selected === null || !selLocal) return;
     e.stopPropagation();
+    // The words being typed are set down first: the pull picked words in
+    // the box over it, and the next key wrote over them.
+    if (inlineText) {
+      const empty = inlineText.value.trim() === "";
+      closeInlineText(true);
+      if (empty) return;
+    }
     // A picture's corner held with Ctrl moves on its own: the picture is
     // distorted, or put into perspective, rather than scaled. The corner
     // that moves is the picture's own nearest this one of the box.
@@ -13774,8 +13781,10 @@ export function App() {
   /** A block of words `is` wide given `wide` to wrap in, in its own pixels,
    * its left edge (`held` 0), its middle or its right staying where it is. */
   const wrappedTo = (id: NodeId, text: TextSpec, t: Transform, is: number, wide: number, held: number): Command => {
-    const width = Math.max(1, Math.round(((text.width > 0 ? text.width : is) + wide - is) * 10) / 10);
-    const grown = width - (text.width > 0 ? text.width : is);
+    // (From as wide as it shows: pulled in past its longest word, it was
+    // wider than its wrap, and pulled out again nothing moved till then.)
+    const width = Math.max(1, Math.round(wide * 10) / 10);
+    const grown = width - is;
     return {
       Batch: [
         { SetKind: { id, kind: { Text: { ...text, width } } } },
@@ -18695,6 +18704,22 @@ export function App() {
         alert(`Duplicate: ${said(err)}`);
       }
       return;
+    }
+    // A page stands beside the last, as one added does.
+    if (ids.length === 1 && layerAt(ids[0])?.kind === "artboard") {
+      try {
+        const copy = session.copy_page(ids[0]) as NodeId | undefined;
+        if (copy !== undefined) {
+          madeOver(session, copy, selected, selectionSet);
+          setSelected(copy);
+          setMultiSel([]);
+          refresh(session);
+          fitView();
+          return;
+        }
+      } catch {
+        // No room for one more: copied as any layer is.
+      }
     }
     try {
       const copies = Array.from(
@@ -27046,7 +27071,7 @@ export function App() {
                       "Path" in selectedKind.Vector.shape
                         ? " over-anchors"
                         : ""
-                    }`}
+                    }${inlineText ? " over-typing" : ""}`}
                     data-handle={c}
                     style={{
                       left: selQuad![HANDLE_CORNER[i]][0],
@@ -27092,19 +27117,32 @@ export function App() {
               {grabbable &&
                 SIDES.map((side, i) => {
                   const [p, q] = SIDE_CORNERS[i].map((k) => selQuad![k]);
-                  if (Math.hypot(q[0] - p[0], q[1] - p[1]) < 36) return null;
                   // Words in a box of their own have as many lines as they
                   // take: its foot has nothing to pull but the letters.
                   const words =
                     selectedKind && typeof selectedKind === "object" && "Text" in selectedKind && !selectedKind.Text.along ? selectedKind.Text : null;
                   if (words && words.width > 0 && (side === "n" || side === "s")) return null;
+                  // A line of words is lower than that at any ordinary size,
+                  // and its sides are what it is wrapped by: they stand out
+                  // from it, clear of its corners. As they do from the box it
+                  // is typed in.
+                  const low = Math.hypot(q[0] - p[0], q[1] - p[1]) < 36;
+                  const wraps = words !== null && (side === "e" || side === "w");
+                  if (low && !wraps) return null;
+                  const mid = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+                  if (wraps && (low || inlineText)) {
+                    const [cx, cy] = [0, 1].map((k) => selQuad!.reduce((s, at) => s + at[k] / 4, 0));
+                    const far = Math.hypot(mid[0] - cx, mid[1] - cy) || 1;
+                    mid[0] += ((mid[0] - cx) / far) * 11;
+                    mid[1] += ((mid[1] - cy) / far) * 11;
+                  }
                   return (
                     <div
                       key={side}
-                      className={`handle side ${side}`}
+                      className={`handle side ${side}${inlineText ? " over-typing" : ""}`}
                       data-handle={side}
                       title={macWords(words && (side === "e" || side === "w") ? "How wide the text is (hold Ctrl to skew)" : "Stretch (hold Ctrl to skew)")}
-                      style={{ left: (p[0] + q[0]) / 2, top: (p[1] + q[1]) / 2 }}
+                      style={{ left: mid[0], top: mid[1] }}
                       onPointerDown={(e) => onHandlePointerDown(e, side)}
                       onPointerMove={onHandlePointerMove}
                       onPointerUp={onHandlePointerUp}

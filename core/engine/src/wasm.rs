@@ -930,6 +930,14 @@ impl WasmSession {
         self.inner.add_page().map(|id| id.0 as f64).map_err(to_js)
     }
 
+    /// A page made again beside the last; nothing where it is no page.
+    pub fn copy_page(&mut self, id: f64) -> Result<Option<f64>, JsError> {
+        self.inner
+            .copy_page(NodeId(id as u64))
+            .map(|id| id.map(|id| id.0 as f64))
+            .map_err(to_js)
+    }
+
     /// `Session::mask_near`: 1 where it hides, and 2 more where it shows.
     pub fn mask_near(&self, id: f64, x: f32, y: f32, r: f32) -> u8 {
         let (hides, shows) = self.inner.mask_near(NodeId(id as u64), x, y, r);

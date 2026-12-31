@@ -33551,9 +33551,15 @@ assert(
   const area = await page.evaluate(() => [...document.querySelectorAll(".modal select, .modal [aria-pressed=true], .modal [aria-checked=true], .modal .active")].map((e) => (e.tagName === "SELECT" ? e.selectedOptions[0]?.textContent : e.textContent)).join("|"));
   assert(/frame|page/i.test(area), `every page is what goes out first (${area})`);
   await page.keyboard.press("Escape");
+  await rows.filter({ hasText: /^Page 1$/ }).click();
+  await page.keyboard.press("Control+j");
+  await page.waitForTimeout(500);
+  const copied = await page.locator(".geometry input").evaluateAll((all) => all.slice(0, 4).map((i) => Number(i.value)));
+  assert(copied[0] > 1000 && copied[2] === 500, `a page made again stands beside the last (${copied})`);
+  await page.keyboard.press("Control+z");
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
-  assert((await rows.count()) === 1, "one Undo has the page as it was");
+  assert((await rows.count()) === 1, "an Undo each has the page as it was");
 
   // Cropped by the page's own corner.
   await pickTool("Crop");
@@ -33577,6 +33583,93 @@ assert(
   const kept = await rows.allTextContents();
   assert(kept.join() === "shop.svg,Words,from nine,Open Saturday,Ground,Path,Path", `its layers by their names, and its words (${kept})`);
   assert(kept.every((n) => !n.includes("\u180b")), "with nothing between their letters");
+}
+
+// 9gr. The hundred-and-eightieth audit. A text's sides can be pulled while it
+// is still being typed, and where it is a single line; one pulled in past its
+// longest word comes out again at once; and a page added leaves a PDF's words
+// words, under an adjustment as before.
+{
+  await newDocument(900, 600, "rgb");
+  const r = await page.locator("#engine-page").boundingBox();
+  const s = r.width / 900;
+  const pull = async (name, dx) => {
+    const h = await page.locator(`.handle[data-handle="${name}"]`).boundingBox();
+    const [hx, hy] = [h.x + h.width / 2, h.y + h.height / 2];
+    await page.mouse.move(hx, hy);
+    await page.mouse.down();
+    await page.mouse.move(hx + dx * s, hy, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+  };
+  const box = async () => page.locator(".geometry input").evaluateAll((all) => all.slice(0, 4).map((i) => Number(i.value)));
+  const said = async () => page.locator('textarea[aria-label="Text content"]').inputValue();
+  await pickTool("Text");
+  await page.mouse.move(r.x + 100 * s, r.y + 100 * s);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 600 * s, r.y + 300 * s, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const words = "Bring a friend to the party on Saturday at the village hall";
+  await page.keyboard.type(words);
+  await page.waitForTimeout(200);
+  await page.keyboard.press("v");
+  await page.keyboard.press("Backspace");
+  assert((await page.locator("textarea.inline-text").count()) === 1, "it is being typed");
+  const typing = await page.locator('.handle[data-handle="e"]').count();
+  if (typing > 0) {
+    await pull("e", -200);
+    assert((await said()) === words, `pulled as it is typed, the words are all there (${await said()})`);
+    assert(Math.abs((await box())[2] - 300) < 6, `and it is narrower (${await box()})`);
+  } else {
+    await page.keyboard.press("Escape");
+    await pickTool("Move");
+    await pull("e", -200);
+    assert(Math.abs((await box())[2] - 300) < 6, `narrower (${await box()})`);
+  }
+  // Past its longest word, and out again.
+  await pull("e", -280);
+  const least = await box();
+  await pull("e", 60);
+  const out = await box();
+  assert(out[2] > least[2] + 40, `pulled out again it is wider at once (${least} then ${out})`);
+
+  // One line.
+  await newDocument(900, 600, "rgb");
+  await pickTool("Text");
+  await page.mouse.click(r.x + 200 * s, r.y + 200 * s);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("Open every day from nine");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  await pickTool("Move");
+  const Size = page.locator('.panel input[aria-label="Size"]');
+  await Size.fill("18");
+  await Size.press("Enter");
+  await page.waitForTimeout(300);
+  const line = await box();
+  assert(line[3] * s < 30, `a line lower than a handle's room (${line})`);
+  assert((await page.locator('.handle[data-handle="e"]').count()) === 1 && (await page.locator('.handle[data-handle="w"]').count()) === 1, "has its two sides to pull");
+  await pull("e", -line[2] / 2);
+  const wrapped = await box();
+  assert(wrapped[3] > line[3] * 1.8, `and wraps (${wrapped})`);
+
+  // A page added, and a PDF of both.
+  await menuClick("Adjust", "Exposure");
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Control+[");
+  await page.waitForTimeout(300);
+  assert((await page.locator(".layer-list .layer-name").allTextContents()).join() === "Text 1,Exposure", "words over an adjustment");
+  await menuClick("Page", "Add a page");
+  await page.waitForTimeout(400);
+  await menuClick("File", "Export…");
+  await page.waitForTimeout(400);
+  await page.locator('.modal button:has-text("PDF"), .modal label:has-text("PDF")').first().click();
+  await page.waitForTimeout(600);
+  const [file] = await Promise.all([page.waitForEvent("download"), page.locator('.modal button.primary').last().click()]);
+  const pdf = await readFile(await file.path());
+  assert(pdf.includes("/FontFile"), "the first page's words are words");
+  assert((pdf.toString("latin1").match(/\/Type \/Page\b/g) ?? []).length === 2, "and there are two pages");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

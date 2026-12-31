@@ -877,6 +877,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eightieth, the four before it checked: a text's sides pulled while it
+     is typed and where it is one line, a leaflet's words still words in its PDF, frames as
+     groups in a Photoshop file, a page made again beside the last, and heals that keep a
+     horizon.
      The hundred-and-seventy-ninth, a newcomer's first hour: a text's side handle wraps
      it and its corner sets its size, one drag of Heal along a thing takes it away, Page ›
      Add a page is the other side of a card, the page's corners crop it, and an SVG's
@@ -13817,6 +13821,21 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eightieth audit (December 2026).** The four rounds before it checked,
+  and an hour's mixed work; nothing lost, stuck or slower.
+  *Text*: its handles lie over the box it is typed in, whose words are set down as one is
+  pulled, where the pull picked words and the next key wrote over them; a single line has
+  its two sides, standing out from it; pulled in past its longest word it comes out again
+  at once.
+  *Pages*: a frame that is a page of a PDF is taken off what is in it (`lay_bare`), so an
+  adjustment in it takes only what is under it into a picture; a Photoshop file has a frame
+  as a group over its ground, cut to its box by a mask; a flyer's photographs cropped by
+  frames are no pages (`frames_are_pages`), and the page added is the flyer's size; a page
+  duplicated stands beside the last (`copy_page`).
+  *Heal*: its rim is read closer, its worst part counts, and the place found is moved to
+  where its lines meet: of 75 things on a horizon, 3 leave a step in it where 25 did.
+  Left: a document holds some ten A4 pages at 300 dpi, which is said; a soft shadow at a
+  frame's white ground is a little lighter than on the bare page.
   **A hundred-and-seventy-ninth audit (December 2026).** Somebody's first hour with the
   editor, and the round before checked.
   *Text*: a side handle gives a block another width to wrap in (`wrappedTo`), where it

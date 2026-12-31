@@ -7794,6 +7794,72 @@ impl Session {
         Ok(self.doc.children_of(parent)?[index])
     }
 
+    /// Whether the frames at the top are the document's pages. On a page with
+    /// other things, covering little of it, they are photographs cropped by
+    /// them: a flyer's second side came out the size of its picture.
+    fn frames_are_pages(&self) -> bool {
+        let kids = self.doc.children_of(self.doc.root()).unwrap_or(&[]);
+        let shown = || kids.iter().filter_map(|id| self.doc.node(*id).ok());
+        let covered: f32 = shown()
+            .map(|n| match &n.kind {
+                NodeKind::Artboard { width, height, .. } => width * height,
+                _ => 0.0,
+            })
+            .sum();
+        let page = self.doc.meta.width as f32 * self.doc.meta.height as f32;
+        covered >= 0.5 * page
+            || !shown().any(|n| {
+                n.visible
+                    && !matches!(
+                        n.kind,
+                        NodeKind::Artboard { .. } | NodeKind::Adjustment(_) | NodeKind::Filter(_)
+                    )
+            })
+    }
+
+    /// A page made again beside the last, where it is one of the document's
+    /// pages and of their size; `None` where it is not, and is copied as any
+    /// layer is. Laid over the first by a nudge, its copy hid it.
+    pub fn copy_page(&mut self, id: NodeId) -> Result<Option<NodeId>, EngineError> {
+        let size = |s: &Self, id: NodeId| s.bounds_of(id).map(|[_, _, w, h]| (w, h));
+        let own = self.doc.parent_of(id) == Some(self.doc.root())
+            && self
+                .doc
+                .node(id)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }));
+        if !own || !self.frames_are_pages() {
+            return Ok(None);
+        }
+        let steps = self.undo.len();
+        let new = self.add_page()?;
+        let place = self.doc.node(new)?.transform;
+        if size(self, new) != size(self, id) {
+            self.take_back()?;
+            return Ok(None);
+        }
+        let copied = self
+            .apply(Command::RemoveNode { id: new })
+            .and_then(|_| self.duplicate_nodes(&[id], false));
+        let copy = match copied {
+            Ok(copies) => copies[0],
+            Err(e) => {
+                while self.undo.len() > steps && self.take_back()? {}
+                return Err(e);
+            }
+        };
+        self.apply(Command::SetTransform {
+            id: copy,
+            transform: place,
+        })?;
+        for _ in 0..3 {
+            self.merge_last();
+        }
+        if let Some(step) = self.undo.last_mut() {
+            step.label = "Duplicate page".into();
+        }
+        Ok(Some(copy))
+    }
+
     /// One more page, beside the last and of its size: the other side of a
     /// card, the next of a leaflet. Pages are frames here, so a document with
     /// none has what is on it put into the first. One step; the answer is the
@@ -7816,6 +7882,9 @@ impl Session {
             {
                 pages.push((node.transform, *width, *height, background.clone()));
             }
+        }
+        if !self.frames_are_pages() {
+            pages.clear();
         }
         let first = self.doc.peek_next_id();
         let mut cmds = Vec::new();
@@ -14887,8 +14956,8 @@ impl Session {
         // each mark, which of the rim is by it.
         let mut rim: Vec<[f32; 2]> = Vec::new();
         for m in &marks {
-            for i in 0..12 {
-                let t = i as f32 / 12.0 * std::f32::consts::TAU;
+            for i in 0..24 {
+                let t = i as f32 / 24.0 * std::f32::consts::TAU;
                 let p = [m[0] + t.cos() * 1.15 * r, m[1] + t.sin() * 1.15 * r];
                 if marks.iter().all(|o| apart2(*o, p) >= 1.1 * r) {
                     rim.push(p);
@@ -14904,7 +14973,7 @@ impl Session {
                         .collect()
                 };
                 let close = near(1.6);
-                if close.len() >= 4 {
+                if close.len() >= 8 {
                     close
                 } else {
                     near(3.0)
@@ -14912,33 +14981,33 @@ impl Session {
             })
             .collect();
         let here: Vec<Option<[f32; 4]>> = rim.iter().map(|p| get(p[0], p[1])).collect();
-        let mut best: Option<(f32, [f32; 2])> = None;
-        let mut far = 2.1 * r;
-        while far <= reach {
-            for i in 0..32 {
-                let t = i as f32 / 32.0 * std::f32::consts::TAU;
-                let (dx, dy) = (t.cos() * far, t.sin() * far);
-                // Clear of the stroke itself.
-                let clear = marks.iter().all(|m| {
-                    let p = [m[0] + dx, m[1] + dy];
-                    marks.iter().all(|o| apart2(*o, p) >= 2.0 * r)
-                });
-                if !clear {
-                    continue;
-                }
-                let there: Option<Vec<[f32; 4]>> =
-                    rim.iter().map(|p| get(p[0] + dx, p[1] + dy)).collect();
-                let Some(there) = there else { continue };
-                let (mut differ, mut of) = (0.0f32, 0.0f32);
-                for (a, b) in here.iter().zip(&there) {
-                    if let Some(a) = a {
-                        differ += apart(*a, *b);
-                        of += 1.0;
-                    }
-                }
-                if of < 6.0 {
-                    continue;
-                }
+        let score = |[dx, dy]: [f32; 2]| -> Option<f32> {
+            // Clear of the stroke itself.
+            let clear = marks.iter().all(|m| {
+                let p = [m[0] + dx, m[1] + dy];
+                marks.iter().all(|o| apart2(*o, p) >= 2.0 * r)
+            });
+            if !clear {
+                return None;
+            }
+            let there: Vec<[f32; 4]> = rim
+                .iter()
+                .map(|p| get(p[0] + dx, p[1] + dy))
+                .collect::<Option<_>>()?;
+            let mut off: Vec<f32> = here
+                .iter()
+                .zip(&there)
+                .filter_map(|(a, b)| a.map(|a| apart(a, *b)))
+                .collect();
+            if off.len() < 6 {
+                return None;
+            }
+            // As a whole, and where it is worst: a horizon that is not where it
+            // was is few points of a rim, and all there is to see.
+            off.sort_by(f32::total_cmp);
+            let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+            let differ = mean(&off) + 0.5 * mean(&off[off.len() - (off.len() / 10).max(2)..]);
+            {
                 let (mut stands, mut n) = (0.0f32, 0.0f32);
                 for (m, near) in marks.iter().zip(&by) {
                     if near.is_empty() {
@@ -14958,12 +15027,35 @@ impl Session {
                     n += most;
                 }
                 let stands = 0.5 * stands + 0.5 * n / marks.len() as f32;
-                let score = differ / of + 0.6 * stands + 2.0 * far / r.max(reach / 8.0);
-                if best.is_none_or(|(b, _)| score < b) {
-                    best = Some((score, [dx, dy]));
+                Some(differ + 0.6 * stands + 2.0 * dx.hypot(dy) / r.max(reach / 8.0))
+            }
+        };
+        let mut best: Option<(f32, [f32; 2])> = None;
+        let try_one = |by: [f32; 2], best: &mut Option<(f32, [f32; 2])>| {
+            if let Some(s) = score(by) {
+                if best.is_none_or(|(b, _)| s < b) {
+                    *best = Some((s, by));
                 }
             }
+        };
+        let mut far = 2.1 * r;
+        while far <= reach {
+            for i in 0..32 {
+                let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                try_one([t.cos() * far, t.sin() * far], &mut best);
+            }
             far *= 1.18;
+        }
+        // And from there, step by smaller step, to where its lines meet.
+        let mut step = 0.5 * r;
+        while step * k >= 0.7 {
+            let Some((_, [dx, dy])) = best else { break };
+            for [x, y] in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]] {
+                try_one([dx + x * step, dy + y * step], &mut best);
+            }
+            if best.is_some_and(|(_, by)| by == [dx, dy]) {
+                step *= 0.5;
+            }
         }
         best.map(|(_, by)| by)
     }
@@ -19746,8 +19838,8 @@ impl Session {
             .unwrap_or_default();
         while let Some(id) = walk.pop() {
             match self.doc.node(id).map(|n| &n.kind) {
-                Ok(NodeKind::Group) => {
-                    records += 2;
+                Ok(NodeKind::Group | NodeKind::Artboard { .. }) => {
+                    records += 3;
                     if let Ok(kids) = self.doc.children_of(id) {
                         walk.extend_from_slice(kids);
                     }
@@ -19934,6 +20026,70 @@ impl Session {
                     base = Some((self.psd_alone(id, true)?, node.opacity, node.visible));
                 }
                 continue;
+            }
+            // A frame is a group of what is in it over its ground, cut to its
+            // box: as one picture, a page added to a document had both pages
+            // go flat.
+            if let NodeKind::Artboard { background, .. } = &node.kind {
+                if node.effects.is_empty()
+                    && node.mask.is_none()
+                    && !clipped
+                    && depth < chitrakar_doc::MAX_DEPTH
+                    && !self.frame_reads_under(id)
+                {
+                    note("frames come as groups, cut to their box by a mask", notes);
+                    let kids = self.doc.children_of(id)?.to_vec();
+                    let mut bare = self.doc.clone();
+                    let hide = kids.iter().map(|kid| Command::SetVisible {
+                        id: *kid,
+                        visible: false,
+                    });
+                    bare.apply(Command::Batch(hide.collect()))?;
+                    let ground = |doc: chitrakar_doc::Document| self.psd_drawn(doc, id, true);
+                    let mut children = Vec::new();
+                    if background.is_some() {
+                        let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+                        let px = ground(bare.clone())?;
+                        children.push(PsdOutItem::Layer(PsdOutLayer::trimmed("Ground", w, h, &px)));
+                    }
+                    // Its box, as a ground of nothing but cover would fill it.
+                    let mut kind = node.kind.clone();
+                    if let NodeKind::Artboard { background, .. } = &mut kind {
+                        *background = Some(chitrakar_color::AuthoredColor::Srgb {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        });
+                    }
+                    bare.apply(Command::SetKind {
+                        id,
+                        kind: Box::new(kind),
+                    })?;
+                    let box_: Vec<f32> = ground(bare)?
+                        .chunks_exact(4)
+                        .map(|p| f32::from(p[3]) / 255.0)
+                        .collect();
+                    children.extend(self.psd_items(id, notes, depth + 1, scratch)?);
+                    out.push(PsdOutItem::Group {
+                        name: node.name.clone(),
+                        opacity: node.opacity,
+                        blend: node.blend,
+                        visible: node.visible,
+                        mask: box_.iter().any(|v| *v < 1.0).then(|| {
+                            chitrakar_codecs::psd_export::PsdOutMask::from_coverage(
+                                self.doc.meta.width,
+                                self.doc.meta.height,
+                                &box_,
+                            )
+                        }),
+                        children,
+                    });
+                    if clipped_to {
+                        base = Some((self.psd_alone(id, true)?, node.opacity, node.visible));
+                    }
+                    continue;
+                }
             }
             // A plain layer by itself is drawn over no more than it covers:
             // over the whole page, a map of five thousand paths held the
@@ -59601,8 +59757,92 @@ mod tests {
         let third = s.add_page().unwrap();
         assert_eq!(s.bounds_of(third), Some([640.0, 0.0, 300.0, 200.0]));
         s.undo().unwrap();
+        // Made again, a page stands there too, with what is on it: one step.
+        let copy = s.copy_page(pages[0]).unwrap().unwrap();
+        assert_eq!(s.bounds_of(copy), Some([640.0, 0.0, 300.0, 200.0]));
+        assert_eq!(kids(&s, copy).len(), 2);
+        assert_eq!(kids(&s, root).len(), 3);
+        assert_eq!(s.undo.last().unwrap().label, "Duplicate page");
+        s.undo().unwrap();
+        assert_eq!(kids(&s, root), pages);
+        assert_eq!(s.copy_page(had[0]).unwrap(), None);
         s.undo().unwrap();
         assert_eq!((kids(&s, root), s.document().meta.width), (had, 300));
+    }
+
+    /// A leaflet of two pages is as much its layers as it was with one: its
+    /// words over an adjustment are words in a PDF, and a Photoshop file has
+    /// its layers; both the page's own picture.
+    #[test]
+    fn a_page_added_leaves_the_exports_their_layers() {
+        let mut s = Session::new(200, 120, ColorMode::Rgb);
+        add_rect(&mut s, "card", 160.0, 90.0);
+        let root = s.document().root();
+        let add = |s: &mut Session, node: Node| {
+            let index = s.document().children_of(root).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+        };
+        add(
+            &mut s,
+            Node::adjustment(
+                "Exposure",
+                chitrakar_doc::Adjustment::Exposure { stops: -1.0 },
+            ),
+        );
+        let spec = chitrakar_doc::TextSpec::new("Words", 30.0, srgb(1.0, 0.2, 0.1));
+        let mut words = Node::text("Words", spec);
+        words.transform = Transform::translation(20.0, 20.0);
+        add(&mut s, words);
+        let fonts = |pdf: &[u8]| pdf.windows(9).filter(|w| w == b"/FontFile").count();
+        assert!(fonts(&s.export_pdf().unwrap()) > 0);
+        s.add_page().unwrap();
+        let shown = shown_page(&s);
+        assert!(fonts(&s.export_pdf_frames().unwrap()) > 0);
+        let (psd, notes) = s.export_psd().unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("groups, cut to their box")),
+            "{notes:?}"
+        );
+        let mut back = Session::new(1, 1, ColorMode::Rgb);
+        back.place_psd(&psd, "p").unwrap();
+        let names: Vec<_> = back
+            .document()
+            .nodes()
+            .map(|(_, n)| n.name.clone())
+            .collect();
+        for name in ["Page 1", "Page 2", "card", "Words"] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
+        let now = shown_page(&back);
+        assert_eq!(now.len(), shown.len());
+        let most = shown
+            .iter()
+            .zip(&now)
+            .map(|(a, b)| (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0))
+            .max();
+        assert!(most < Some(6), "{most:?}");
+    }
+
+    /// A photograph cropped by a frame on a flyer is not a page: the page added
+    /// is of the flyer's size, and beside it.
+    #[test]
+    fn a_page_added_to_a_flyer_is_the_flyers_size() {
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        let frame = s
+            .add_artboard("photo", 20.0, 20.0, 80.0, 60.0, None)
+            .unwrap();
+        add_rect(&mut s, "words", 100.0, 20.0);
+        let second = s.add_page().unwrap();
+        assert_eq!(s.bounds_of(second), Some([320.0, 0.0, 300.0, 200.0]));
+        assert_eq!(s.document().meta.width, 620);
+        let root = s.document().root();
+        let first = s.document().children_of(root).unwrap()[0];
+        assert_eq!(s.document().parent_of(frame), Some(first));
     }
 
     /// A photograph healed and set to Multiply is the page's in a Photoshop

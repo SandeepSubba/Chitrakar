@@ -267,6 +267,11 @@ fix (`place_on_photograph`, `clone_layer_for`), so it goes where the
 photograph goes; older files' loose ones are still taken along by
 `goes_along` where they lie within it.
 
+A document's pages are frames: Page › Add a page (`Session::add_page`)
+puts what is on the bare page into a first one, and `frames_are_pages`
+tells them from frames that crop a photograph on a flyer. A PDF of them
+unwraps each (`lay_bare` in `pdf.rs`), so it is drawn as a bare page is.
+
 A mask can also be a gradient (`MaskKind::Gradient`: all at `from`,
 none at `to`, linear or radial), which is what Lightroom's graduated
 and radial filters are when an adjustment layer wears one. It is a
