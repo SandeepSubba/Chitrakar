@@ -23149,7 +23149,7 @@ assert(
     gridBox && gridBox.width > hostBox.width * 0.9 && gridBox.height > hostBox.height * 0.9,
     `the grid is laid over the whole canvas (${gridBox?.width}×${gridBox?.height} of ${hostBox.width}×${hostBox.height})`,
   );
-  await menuClick("View", "Grid of 32 px");
+  await menuClick("View", "No grid");
   await page.waitForTimeout(150);
 
   // The Node tool's dots on a turned path are on its corners.
