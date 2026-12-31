@@ -3717,7 +3717,11 @@ fn softening_within(doc: &Document, id: NodeId, space: Transform, depth: usize) 
         .max(stroke_clip_reach(node, space));
     let inner = space.compose(node.transform);
     for child in doc.children_of(id).unwrap_or_default() {
-        most = most.max(softening_within(doc, *child, inner, depth + 1));
+        // (One out of sight softens nothing: hidden, a soft-edged mask went on
+        // widening every repaint of the page.)
+        if doc.node(*child).is_ok_and(|n| n.visible) {
+            most = most.max(softening_within(doc, *child, inner, depth + 1));
+        }
     }
     // A copy of a copy: what the inner one draws lands on this surface
     // too, in the space its own placement is undone into.
@@ -14074,6 +14078,77 @@ impl<'a> MaskRef<'a> {
         clip: ClipRect,
         surface: (u32, u32),
     ) -> Option<MaskPlane> {
+        // A soft edge is by far the most of what a masked photograph costs,
+        // and with a slider moved it is the same one every frame: the last few
+        // are kept, told by all that they are made from.
+        let kept_for = |m: &Mask| {
+            let read = match &m.kind {
+                MaskKind::Raster { resource_id, .. } => {
+                    doc.is_some_and(|d| d.resource(resource_id).is_some())
+                }
+                _ => true,
+            };
+            read && clip.area() >= 1 << 16 && feather_of(m, parent).is_some()
+        };
+        let Some(m) = mask.filter(|m| kept_for(m)) else {
+            return Self::plane_worked_out(doc, mask, parent, clip, surface);
+        };
+        thread_local! {
+            static KEPT: std::cell::RefCell<Vec<KeptPlane>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let hit = KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let at = kept.iter().position(|k| {
+                k.parent == parent
+                    && k.asked == clip
+                    && k.surface == surface
+                    && k.with_doc == doc.is_some()
+                    && k.mask == *m
+            })?;
+            let one = kept.remove(at);
+            let plane = one.plane.clone();
+            kept.push(one);
+            Some(plane)
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        let plane = Self::plane_worked_out(doc, mask, parent, clip, surface)?;
+        // (No more than a dozen megapixels of them, the last ones used.)
+        let mut held = plane.cover.len();
+        if held <= 6 << 20 {
+            KEPT.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                let from = kept
+                    .iter()
+                    .rposition(|k| {
+                        held += k.plane.cover.len();
+                        held > 12 << 20
+                    })
+                    .map_or(0, |i| i + 1);
+                kept.drain(..from);
+                kept.push(KeptPlane {
+                    mask: m.clone(),
+                    parent,
+                    asked: clip,
+                    surface,
+                    with_doc: doc.is_some(),
+                    plane: plane.clone(),
+                });
+            });
+        }
+        Some(plane)
+    }
+
+    /// [`MaskRef::plane_over`], worked out.
+    fn plane_worked_out(
+        doc: Option<&Document>,
+        mask: Option<&Mask>,
+        parent: Transform,
+        clip: ClipRect,
+        surface: (u32, u32),
+    ) -> Option<MaskPlane> {
         let m = mask?;
         let Some(sigma) = feather_of(m, parent) else {
             // Softened by less than shows, it is hard here, and read off a
@@ -14084,7 +14159,7 @@ impl<'a> MaskRef<'a> {
                     feather: 0.0,
                     ..m.clone()
                 };
-                let plane = Self::plane_over(doc, Some(&hard), parent, clip, surface);
+                let plane = Self::plane_worked_out(doc, Some(&hard), parent, clip, surface);
                 let read = MaskRef {
                     plane: plane.as_ref(),
                     ..MaskRef::new(Some(&hard), parent)
@@ -14687,12 +14762,73 @@ fn smeared(
     if w <= 0 || h <= 0 {
         return part(original);
     }
+    let Some(taps) = motion_taps(distance, degrees, view) else {
+        return part(original);
+    };
+    let n = taps.len();
+    // Every pixel of a row reads one sample the same whole pixels off, but
+    // where the offset falls so near a half that a sum may round either way:
+    // a sample at a time over the row, which is many pixels at once, in the
+    // order each pixel's own were always added.
+    let odd = |t: f32| (t - t.floor() - 0.5).abs() < 0.01;
+    let (from, across) = ((write.x0 - clip.x0) as i64, (write.x1 - write.x0) as usize);
+    let mut out = vec![LinearRgba::TRANSPARENT; write.area() as usize];
+    for (row, y) in out
+        .chunks_exact_mut(across)
+        .zip((write.y0 - clip.y0) as i64..)
+    {
+        for &(tx, ty) in &taps {
+            let py = ((y as f32 + ty).rounded() as i64).clamp(0, h - 1);
+            let read = &original[(py * w) as usize..((py + 1) * w) as usize];
+            let add = |acc: &mut LinearRgba, s: &LinearRgba| {
+                acc.r += s.r;
+                acc.g += s.g;
+                acc.b += s.b;
+                acc.a += s.a;
+            };
+            if odd(tx) || w > 1 << 16 {
+                for (acc, x) in row.iter_mut().zip(from..) {
+                    let px = ((x as f32 + tx).rounded() as i64).clamp(0, w - 1);
+                    add(acc, &read[px as usize]);
+                }
+                continue;
+            }
+            let dx = tx.rounded() as i64;
+            // Before the picture's edge, on it, and past it.
+            let before = (-(from + dx)).clamp(0, across as i64) as usize;
+            let within = (w - (from + dx)).clamp(before as i64, across as i64) as usize;
+            row[..before].iter_mut().for_each(|acc| add(acc, &read[0]));
+            if within > before {
+                let first = (from + dx + before as i64) as usize;
+                for (acc, s) in row[before..within]
+                    .iter_mut()
+                    .zip(&read[first..first + within - before])
+                {
+                    add(acc, s);
+                }
+            }
+            let last = &read[w as usize - 1];
+            row[within..].iter_mut().for_each(|acc| add(acc, last));
+        }
+        let k = 1.0 / n as f32;
+        for acc in row {
+            acc.r *= k;
+            acc.g *= k;
+            acc.b *= k;
+            acc.a *= k;
+        }
+    }
+    out
+}
+
+/// Where a motion blur reads round each pixel, or `None` where it is no blur.
+fn motion_taps(distance: f32, degrees: f32, view: Transform) -> Option<Vec<(f32, f32)>> {
     let t = degrees.to_radians();
     let (dx, dy) = (t.cos() * distance, t.sin() * distance);
     let (ox, oy) = (view.a * dx + view.c * dy, view.b * dx + view.d * dy);
     let far = (ox * ox + oy * oy).sqrt();
     if far < 0.5 {
-        return part(original);
+        return None;
     }
     // Odd, so that the pixel itself is one of the samples and a smear of
     // one pixel is the pixel.
@@ -14702,17 +14838,32 @@ fn smeared(
     let (sx, sy) = (ox / (n as f32 - 1.0), oy / (n as f32 - 1.0));
     // Each sample's offset, the same products as worked out at every
     // pixel, worked out once.
-    let taps: Vec<(f32, f32)> = (0..n)
-        .map(|k| {
-            let step = k as f32 - half;
-            (sx * step, sy * step)
-        })
-        .collect();
+    Some(
+        (0..n)
+            .map(|k| {
+                let step = k as f32 - half;
+                (sx * step, sy * step)
+            })
+            .collect(),
+    )
+}
+
+/// The motion blur a pixel at a time, as it was first written: what the rows
+/// are held to.
+#[cfg(test)]
+fn smeared_by_pixel(
+    original: &[LinearRgba],
+    clip: ClipRect,
+    write: ClipRect,
+    taps: &[(f32, f32)],
+) -> Vec<LinearRgba> {
+    let (w, h) = ((clip.x1 - clip.x0) as i64, (clip.y1 - clip.y0) as i64);
+    let n = taps.len();
     let mut out = Vec::with_capacity(write.area() as usize);
     for y in (write.y0 - clip.y0) as i64..(write.y1 - clip.y0) as i64 {
         for x in (write.x0 - clip.x0) as i64..(write.x1 - clip.x0) as i64 {
             let mut acc = LinearRgba::TRANSPARENT;
-            for &(tx, ty) in &taps {
+            for &(tx, ty) in taps {
                 let px = (x as f32 + tx).rounded() as i64;
                 let py = (y as f32 + ty).rounded() as i64;
                 let (px, py) = (px.clamp(0, w - 1), py.clamp(0, h - 1));
@@ -16490,9 +16641,20 @@ fn brush_edge(r: f32, d: f32, softness: f32, band: f32) -> f32 {
 /// cannot be answered a pixel at a time: a painted one is a stack of
 /// strokes, and asking every stroke about every pixel would cost the
 /// strokes' length all over again at each of them.
+#[derive(Clone)]
 struct MaskPlane {
     clip: ClipRect,
     cover: Vec<f32>,
+}
+
+/// A soft mask's plane, and all it was made from.
+struct KeptPlane {
+    mask: Mask,
+    parent: Transform,
+    asked: ClipRect,
+    surface: (u32, u32),
+    with_doc: bool,
+    plane: MaskPlane,
 }
 
 impl MaskPlane {
@@ -30364,6 +30526,61 @@ mod tests {
             }
         }
         assert!(drawn > 500, "and text was drawn ({drawn})");
+    }
+
+    /// A motion blur worked out a row at a time is the one worked out a pixel
+    /// at a time, bit for bit, whole and in part.
+    #[test]
+    fn a_motion_blur_by_rows_is_the_one_by_pixels() {
+        let clip = ClipRect {
+            x0: 5,
+            y0: 3,
+            x1: 66,
+            y1: 50,
+        };
+        let mut seed = 9u32;
+        let original: Vec<LinearRgba> = (0..61 * 47)
+            .map(|_| {
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed >> 8) as f32 / (1 << 24) as f32
+                };
+                LinearRgba {
+                    r: next(),
+                    g: next(),
+                    b: next(),
+                    a: next(),
+                }
+            })
+            .collect();
+        let part = ClipRect {
+            x0: 14,
+            y0: 7,
+            x1: 40,
+            y1: 44,
+        };
+        for write in [clip, part] {
+            for distance in [1.0, 6.0, 33.0, 400.0] {
+                for degrees in [0.0, 20.0, 45.0, 90.0, 137.0, -63.0] {
+                    let view = Transform::default();
+                    let Some(taps) = motion_taps(distance, degrees, view) else {
+                        continue;
+                    };
+                    let bits = |v: Vec<LinearRgba>| -> Vec<[u32; 4]> {
+                        v.iter()
+                            .map(|p| [p.r, p.g, p.b, p.a].map(f32::to_bits))
+                            .collect()
+                    };
+                    assert!(
+                        bits(smeared(&original, clip, write, distance, degrees, view))
+                            == bits(smeared_by_pixel(&original, clip, write, &taps)),
+                        "{distance} at {degrees}"
+                    );
+                }
+            }
+        }
     }
 
     /// The radial blur worked a run of pixels at a time is the radial blur

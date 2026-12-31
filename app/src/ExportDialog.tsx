@@ -746,6 +746,8 @@ export function ExportDialog({
   /** What a Photoshop file carries across differently, once made. */
   const [psdNotes, setPsdNotes] = useState<string[]>([]);
   const [failed, setFailed] = useState<string | null>(null);
+  /** The files are being made, which holds the window. */
+  const [busy, setBusy] = useState(false);
   /** The files a share made are ready and wait for a second press. */
   const [ready, setReady] = useState(false);
   /** The picture beside the settings: a URL the browser can show, and
@@ -866,6 +868,16 @@ export function ExportDialog({
         make: () => encodeAt(set ? s : scaleFor(at), at),
       })),
     );
+    // Said first, and drawn, before what holds the window: a large photograph
+    // took ten seconds with nothing to show that it had been asked for.
+    if (allPixels > AUTO_LIMIT) {
+      setBusy(true);
+      await new Promise((done) => {
+        requestAnimationFrame(() => setTimeout(done, 0));
+        // (In a tab behind another nothing is drawn.)
+        setTimeout(done, 300);
+      });
+    }
     try {
       // A panel put away leaves the window up, with what was in it:
       // nobody who cancels a save panel meant to start again.
@@ -878,6 +890,8 @@ export function ExportDialog({
       // Made, but too late for the press that asked: kept for the next.
       if (err instanceof ShareAgain) setReady(true);
       else setFailed(said(err));
+    } finally {
+      setBusy(false);
     }
     // `scales` and `nameAt` are made afresh each render from what the
     // dependencies below say.
@@ -1382,7 +1396,9 @@ export function ExportDialog({
         </div>
 
         <p className="export-size" role="status">
-          {refusal ? (
+          {busy ? (
+            <span>Writing {name}: this takes some seconds…</span>
+          ) : refusal ? (
             <span className="export-refusal">{refusal}</span>
           ) : failed ? (
             <span className="export-refusal">Could not be made: {failed}</span>

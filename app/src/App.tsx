@@ -2967,6 +2967,9 @@ const MAX_ZOOM = 8;
  * moves (the view effect). Most pages are a few milliseconds and never
  * do; a phone drawing a heavy one is several times this. */
 const DRAFT_MS = 70;
+/** And one of an edit, which is redrawn whole or in part: only what is
+ * plainly slow. */
+const EDIT_DRAFT_MS = 180;
 /** How long the view keeps still before the draft is drawn sharp. */
 const SETTLE_MS = 160;
 
@@ -3255,6 +3258,10 @@ const EFFECT_PRESETS: Record<string, string> = {
   OuterGlow: "Outer glow",
   InnerGlow: "Inner glow",
 };
+
+/** How many rows the layers list draws all of, and how many past that. */
+const ROWS_ALL = 300;
+const ROWS_DRAWN = 90;
 
 /** What the effect's row is headed: a shadow cast nowhere is a glow. */
 function effectTitle(effect: Effect): string {
@@ -4672,7 +4679,15 @@ export function App() {
     session: unknown;
     drawn: boolean;
     byKey: Map<string, { px: Uint8Array; url: string }>;
-  }>({ session: null, drawn: false, byKey: new Map() });
+    /** The page they were made of, and which have been made of it. */
+    mark: string;
+    fresh: Set<number>;
+    /** The last document's are on the rows still. */
+    first: boolean;
+  }>({ session: null, drawn: false, byKey: new Map(), mark: "", fresh: new Set(), first: true });
+  /** Counted up as the list is scrolled, for the pictures of what comes into
+   * sight. */
+  const [thumbsFor, setThumbsFor] = useState(0);
   /** And a picture of each layer's mask, fitted the same way, so the row
    * shows what is being let through as well as what is under it. */
   const [maskThumbs, setMaskThumbs] = useState<Record<number, string>>({});
@@ -5846,6 +5861,7 @@ export function App() {
       canvas.dataset.draft = "1";
       return;
     }
+    editMsRef.current = performance.now() - started;
     // Only a whole frame says what a view change costs: an edit repaints
     // the little it touched.
     if (dirty.length === 4 && dirty[2] === canvas.width && dirty[3] === canvas.height) {
@@ -6178,9 +6194,43 @@ export function App() {
     [session, refresh],
   );
 
+  /** The view as the engine is given it at full size, while no draft of it
+   * is up; what the last frame drawn at full size took; and when the last
+   * preview was. */
+  const fullViewRef = useRef<[number, number, number, number, number] | null>(null);
+  const editMsRef = useRef(0);
+  const lastPreviewAt = useRef(0);
+  const editDraft = useRef(false);
+  /** A slider or a drag over a heavy page goes on at half the resolution once
+   * a frame of it is slow, as a zoom does, and is drawn sharp once it is
+   * still: a tone slider over eight adjustments of a 24-megapixel photograph
+   * gave two pictures a second. */
+  const draftAnEdit = (s: WasmSession) => {
+    const now = performance.now();
+    const running = now - lastPreviewAt.current < 600;
+    lastPreviewAt.current = now;
+    const view = fullViewRef.current;
+    if (gpuOnRef.current || !view || !(editDraft.current || (running && editMsRef.current > EDIT_DRAFT_MS))) return;
+    const [k, x, y, w, h] = view;
+    if (!editDraft.current) {
+      editDraft.current = true;
+      s.set_viewport(k / 2, x / 2, y / 2, Math.ceil(w / 2), Math.ceil(h / 2));
+      s.invalidate();
+    }
+    if (settleRef.current !== null) window.clearTimeout(settleRef.current);
+    settleRef.current = window.setTimeout(() => {
+      settleRef.current = null;
+      editDraft.current = false;
+      if (liveSession.current !== s || !fullViewRef.current) return;
+      s.set_viewport(...fullViewRef.current);
+      s.invalidate();
+      present(s);
+    }, 2 * SETTLE_MS);
+  };
   const preview = useCallback(
     (cmd: Command) => {
       if (!session) return;
+      draftAnEdit(session);
       sendPreview(session, cmd);
       refresh(session);
     },
@@ -8474,6 +8524,8 @@ export function App() {
     const drafting = !gpuOnRef.current && frameMsRef.current > threshold && !panned;
     if (settleRef.current !== null) window.clearTimeout(settleRef.current);
     settleRef.current = null;
+    editDraft.current = false;
+    fullViewRef.current = full();
     if (drafting) {
       const [k, x, y, w, h] = full();
       session.set_viewport(k / 2, x / 2, y / 2, Math.ceil(w / 2), Math.ceil(h / 2));
@@ -9932,7 +9984,9 @@ export function App() {
 
   useEffect(() => {
     if (!session) return;
-    const id = setTimeout(() => {
+    let stopped = false;
+    const mark = `${saveTick}|${session.history_mark()}`;
+    const id = setTimeout(async () => {
       const canvas = document.createElement("canvas");
       canvas.width = THUMB;
       canvas.height = THUMB;
@@ -9956,6 +10010,8 @@ export function App() {
       if (kept.session !== session) {
         kept.session = session;
         kept.byKey.clear();
+        kept.fresh.clear();
+        kept.first = true;
         // Nothing of the last document's stays on a row of the same id: a
         // new page's first adjustment wore the old page's picture.
         kept.drawn = false;
@@ -9966,9 +10022,7 @@ export function App() {
         return true;
       };
       let changed = false;
-      const seen = new Set<string>();
       const made = (key: string, px: Uint8Array): string => {
-        seen.add(key);
         const was = kept.byKey.get(key);
         if (was && same(was.px, px)) return was.url;
         changed = true;
@@ -9978,7 +10032,44 @@ export function App() {
       };
       const next: Record<number, string> = {};
       const masks: Record<number, string> = {};
-      for (const l of layers) {
+      // Those of the rows in sight, a few at a time so that nothing waits for
+      // them; the rest as they are scrolled to. Every layer's was drawn after
+      // every edit in one go: two and a half seconds on a map of five thousand
+      // paths, one on a poster of six photographs.
+      const list = layerListRef.current;
+      const box = list?.getBoundingClientRect();
+      const inSight = new Set<number>();
+      for (const li of list?.querySelectorAll<HTMLElement>("li[data-id]") ?? []) {
+        const r = li.getBoundingClientRect();
+        if (!box || (r.bottom > box.top - 150 && r.top < box.bottom + 150)) inSight.add(Number(li.dataset.id));
+      }
+      if (kept.mark !== mark) {
+        kept.mark = mark;
+        kept.fresh.clear();
+      }
+      const todo = layers.filter((l) => inSight.has(l.id) && !kept.fresh.has(l.id));
+      const lay = () => {
+        if (!changed && kept.drawn) return;
+        changed = false;
+        kept.drawn = true;
+        const [some, someMasks] = [{ ...next }, { ...masks }];
+        const here = new Set(layers.map((l) => l.id as number));
+        const over = (was: Record<number, string>, now: Record<number, string>) =>
+          Object.fromEntries(Object.entries({ ...was, ...now }).filter(([k]) => here.has(Number(k))));
+        const first = kept.first;
+        kept.first = false;
+        setThumbs((was) => over(first ? {} : was, some));
+        setMaskThumbs((was) => over(first ? {} : was, someMasks));
+      };
+      for (let i = 0, from = performance.now(); i < todo.length; i++) {
+        if (performance.now() - from > 24) {
+          lay();
+          await new Promise((done) => setTimeout(done, 0));
+          if (stopped) return;
+          from = performance.now();
+        }
+        const l = todo[i];
+        kept.fresh.add(l.id);
         try {
           const px = session.thumbnail(l.id, THUMB);
           if (px.length === THUMB * THUMB * 4) next[l.id] = made(`l${l.id}`, px);
@@ -9990,19 +10081,24 @@ export function App() {
           continue;
         }
       }
-      for (const key of [...kept.byKey.keys()]) {
-        if (!seen.has(key)) {
-          kept.byKey.delete(key);
-          changed = true;
-        }
-      }
-      if (!changed && kept.drawn) return;
-      kept.drawn = true;
-      setThumbs(next);
-      setMaskThumbs(masks);
-    }, 350);
-    return () => clearTimeout(id);
-  }, [session, layers, saveTick]);
+      const alive = new Set(layers.map((l) => `${l.id}`));
+      for (const key of [...kept.byKey.keys()]) if (!alive.has(key.slice(1))) kept.byKey.delete(key);
+      lay();
+    }, thumbsKept.current.session === session && thumbsKept.current.mark === mark ? 0 : 350);
+    const list = layerListRef.current;
+    let later = 0;
+    const scrolled = () => {
+      window.clearTimeout(later);
+      later = window.setTimeout(() => setThumbsFor((n) => n + 1), 60);
+    };
+    list?.addEventListener("scroll", scrolled, { passive: true });
+    return () => {
+      stopped = true;
+      clearTimeout(id);
+      window.clearTimeout(later);
+      list?.removeEventListener("scroll", scrolled);
+    };
+  }, [session, layers, saveTick, thumbsFor, collapsed, layerQuery, layerKind]);
 
   /** The ring follows the brush; nothing else needs it, and a stale ring
    * left behind by a tool change or a pointer leaving the canvas would
@@ -14327,6 +14423,9 @@ export function App() {
     timer?: number;
   } | null>(null);
   const layerListRef = useRef<HTMLUListElement>(null);
+  /** Where a windowed list starts, in rows, and how tall a row is. */
+  const [listAt, setListAt] = useState(0);
+  const rowTall = useRef(34);
   /** The history list, kept scrolled to the step the document is at:
    * past a dozen steps the newest had gone under the list's foot, out
    * of sight as it was taken. */
@@ -17719,6 +17818,22 @@ export function App() {
     }
     return out;
   })();
+  /** A list of very many layers has rows only for what is in sight of it and
+   * a little past: five thousand rows were drawn again at every key typed. */
+  const windowed = panelRows.length > ROWS_ALL;
+  const rowsFrom = windowed ? Math.max(0, Math.min(listAt, panelRows.length - ROWS_DRAWN)) : 0;
+  const rowsShown = windowed ? panelRows.slice(rowsFrom, rowsFrom + ROWS_DRAWN) : panelRows;
+  const measureRows = () => {
+    const rows = layerListRef.current?.querySelectorAll<HTMLElement>("li[data-id]");
+    if (rows && rows.length > 1) rowTall.current = (rows[rows.length - 1].offsetTop - rows[0].offsetTop) / (rows.length - 1) || rowTall.current;
+  };
+  const showRowAt = (at: number) => {
+    const list = layerListRef.current;
+    if (!windowed || !list) return;
+    measureRows();
+    list.scrollTop = Math.max(0, at * rowTall.current - list.clientHeight / 2);
+    setListAt(Math.max(0, Math.floor((at - ROWS_DRAWN / 2) / 10) * 10));
+  };
   /** The group each row sits in, for what a screen reader says of it:
    * the nesting was only an indent, and every row was heard at the top. */
   const rowParentName = new Map<number, string>();
@@ -18733,6 +18848,10 @@ export function App() {
     if (selected === null || !list) return;
     const row = list.querySelector<HTMLElement>(`li[data-id="${selected}"]`);
     rowOwed.current = row ? null : selected;
+    if (!row) {
+      const at = panelRows.findIndex((l) => l.id === selected);
+      if (at >= 0) showRowAt(at);
+    }
     let box: HTMLElement | null = list;
     while (box && !(box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY))) {
       box = box.parentElement;
@@ -18742,7 +18861,8 @@ export function App() {
     const bottom = top + row.offsetHeight;
     if (top < box.scrollTop) box.scrollTop = top;
     else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
-  }, [selected, collapsed, pickedAt]);
+    // (And again once the rows round where it is have been drawn.)
+  }, [selected, collapsed, pickedAt, listAt, rowsFrom]);
   // Or where the buttons for several layers come in over the list and
   // leave it shorter: the row the keys are on, in sight till then, went
   // below its foot. (One scrolled out of sight by hand stays out.)
@@ -19479,13 +19599,21 @@ export function App() {
       const [l, b] = [layerAt(id as NodeId), session.bounds_of(id)];
       return l && l.depth === 0 && b.length === 4 && b[2] > 0 && b[3] > 0 ? [{ l, b: Array.from(b) }] : [];
     });
+    // Only where there is nothing on the page but they: photographs cropped by
+    // frames on a flyer were printed a sheet each, and its words not at all.
+    const frames = new Set(boards.map(({ l }) => l.id));
+    const beside = layers.some((l) => {
+      if (l.depth > 0 || !l.visible || frames.has(l.id) || l.kind === "adjustment" || l.kind === "filter") return false;
+      const b = session.shown_bounds_of(l.id);
+      return b.length === 4 && b[0] < session.width && b[1] < session.height && b[0] + b[2] > 0 && b[1] + b[3] > 0;
+    });
     const sheets: { url: string; w: string; h: string }[] = [];
     const sheet = (png: Uint8Array, w: number, h: number) => {
       const mm = (v: number) => `${((v / dpi) * 25.4).toFixed(2)}mm`;
       sheets.push({ url: URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" })), w: mm(w), h: mm(h) });
     };
     try {
-      if (boards.length > 1) {
+      if (boards.length > 1 && !beside) {
         for (const { l, b } of boards) {
           const alone = lyingOver(l).length === 0;
           try {
@@ -27275,8 +27403,18 @@ export function App() {
               </button>
             </p>
           )}
-          <ul ref={layerListRef} className="layer-list">
-            {panelRows.map((l) => (
+          <ul
+            ref={layerListRef}
+            className="layer-list"
+            onScroll={(e) => {
+              if (!windowed) return;
+              measureRows();
+              const at = Math.max(0, Math.floor((e.currentTarget.scrollTop / rowTall.current - 20) / 10) * 10);
+              if (at !== listAt) setListAt(at);
+            }}
+          >
+            {rowsFrom > 0 && <li className="layer-gap" aria-hidden="true" style={{ height: rowsFrom * rowTall.current }} />}
+            {rowsShown.map((l) => (
               <li
                 key={l.id}
                 data-id={l.id}
@@ -27583,6 +27721,9 @@ export function App() {
                 )}
               </li>
             ))}
+            {windowed && rowsFrom + ROWS_DRAWN < panelRows.length && (
+              <li className="layer-gap" aria-hidden="true" style={{ height: (panelRows.length - rowsFrom - ROWS_DRAWN) * rowTall.current }} />
+            )}
             {layers.length === 0 && (
               <li className="muted empty">
                 {/* The ways in, for a first look at an empty page: it
@@ -31436,7 +31577,7 @@ function MenuButton({
           const lost = document.activeElement === null || document.activeElement === document.body;
           if (!lost) return;
           const picked = document.querySelector<HTMLElement>("aside.panel .layer-list li.selected");
-          const first = document.querySelector<HTMLElement>("aside.panel .layer-list li");
+          const first = document.querySelector<HTMLElement>("aside.panel .layer-list li[data-id]");
           (picked ?? (back.isConnected ? back : first))?.focus({ preventScroll: true });
         });
         return;

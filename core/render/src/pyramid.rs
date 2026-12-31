@@ -99,7 +99,8 @@ pub fn level_for(foot: f32) -> u32 {
 /// The whole lot kept may not pass this, but for what the frame being
 /// drawn uses (`next_frame`). A phone's tab is the reason it is a bound
 /// at all — memory a page has taken is never given back. It holds three
-/// 12-megapixel photographs' levels.
+/// 12-megapixel photographs' levels, or eight where the engine is far from
+/// what a page may take: six on a poster were made again at every edit.
 ///
 /// What the frame draws is kept whatever it comes to: levels let go in
 /// the middle of a frame were made again for every tile of it and every
@@ -108,6 +109,7 @@ pub fn level_for(foot: f32) -> u32 {
 /// pictures the page already holds. Levels nothing has drawn since go
 /// first, oldest first, until the rest are within the bound again.
 const KEPT_MOST: usize = 96 << 20;
+const KEPT_WITH_ROOM: usize = 256 << 20;
 
 #[derive(Default)]
 struct Kept {
@@ -208,7 +210,12 @@ pub fn of(id: &str, res: &Resource) -> Option<Arc<Pyramid>> {
     let p = Arc::new(build(res));
     let mut guard = kept();
     let kept = guard.get_or_insert_with(Kept::default);
-    Some(keep(kept, id, p, KEPT_MOST, frame()))
+    let most = if crate::crowded() {
+        KEPT_MOST
+    } else {
+        KEPT_WITH_ROOM
+    };
+    Some(keep(kept, id, p, most, frame()))
 }
 
 /// Keep `p` as the levels of `id`, used in frame `now`: the least

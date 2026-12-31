@@ -824,6 +824,9 @@ fn slots_of(cmd: &Command) -> Option<Vec<Slot>> {
     }
 }
 
+/// What a Photoshop file says of its blended layers.
+const PSD_BLENDS: &str = "Photoshop blends in its own colour space, so a blended layer can look a little different there";
+
 /// What goes along with a layer that is moved, as it was before the move.
 #[derive(Clone)]
 struct Along {
@@ -3299,6 +3302,31 @@ impl Session {
                 })
             })
             .collect()
+    }
+
+    /// The layers over `id` that go where it goes.
+    fn retouching_of(&self, id: NodeId) -> Vec<NodeId> {
+        let mut over = self.work_on(id);
+        over.retain(|over| self.goes_along(id, *over).is_some());
+        over
+    }
+
+    /// `ids`, and after them what goes along with each and is not among them:
+    /// for a copy of a photograph to be the photograph as it is seen, and none
+    /// of its healing to stay behind where it is deleted.
+    fn with_retouching(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        let mut out = ids.to_vec();
+        if self.masks_stay {
+            return out;
+        }
+        for id in ids {
+            for over in self.retouching_of(*id) {
+                if !out.contains(&over) {
+                    out.push(over);
+                }
+            }
+        }
+        out
     }
 
     /// What of `over`, a layer over `base` (`work_on`), goes where `base` is
@@ -7465,6 +7493,15 @@ impl Session {
                 .is_ok_and(|t| t.b.abs() < 1e-6 && t.c.abs() < 1e-6)
         });
         let node = chitrakar_doc::Node::clone_layer(name);
+        // With nothing picked, over the photograph the stroke is on: on top of
+        // the page, it stayed behind when the photograph under others was moved.
+        let above = above.or_else(|| {
+            self.hit_test(x, y).filter(|id| {
+                self.doc
+                    .node(*id)
+                    .is_ok_and(|n| matches!(n.kind, NodeKind::Raster(_)))
+            })
+        });
         // Over a turned frame it goes on the page, and over the frame: just
         // above a photograph the frame stands on, it was under it.
         let frame = self.frame_at(x, y).filter(|_| !upright);
@@ -7503,7 +7540,13 @@ impl Session {
         let mut index = children.len();
         if let Some(at) = held.and_then(|id| children.iter().position(|c| *c == id)) {
             index = at + 1;
-            while index < children.len() && self.doc.node(children[index]).is_ok_and(|n| n.clipped)
+            // (And past what is healed there already.)
+            while index < children.len()
+                && self.doc.node(children[index]).is_ok_and(|n| {
+                    n.clipped
+                        || matches!(node.kind, NodeKind::Clone { .. })
+                            && matches!(n.kind, NodeKind::Clone { .. })
+                })
             {
                 index += 1;
             }
@@ -8900,7 +8943,7 @@ impl Session {
     /// one deleted alone left the copy's next layer standing in for the
     /// wrong one, and a slot showing nothing.
     pub fn delete_layers(&mut self, ids: &[NodeId]) -> Result<(), EngineError> {
-        let ids = self.in_document_order(ids);
+        let ids = self.in_document_order(&self.with_retouching(ids));
         if ids.is_empty() {
             return Ok(());
         }
@@ -11394,6 +11437,26 @@ impl Session {
         } else {
             CopyStyle::InPlace
         };
+        // A photograph's retouching is copied with it, and the copy goes over
+        // both: put in between, it took the healed spots with it when it was
+        // moved, and the blemishes were back on the photograph.
+        let asked = ids.len();
+        let ids = &self.with_retouching(ids)[..];
+        let mut past: std::collections::HashMap<NodeId, usize> = Default::default();
+        for &id in ids {
+            let over = self.retouching_of(id);
+            let Some(parent) = self.doc.parent_of(id).filter(|_| !over.is_empty()) else {
+                continue;
+            };
+            let siblings = self.doc.children_of(parent)?;
+            let end = over
+                .iter()
+                .filter_map(|o| siblings.iter().position(|s| s == o))
+                .map(|at| self.past_clip_run(parent, at))
+                .max()
+                .unwrap_or(0);
+            past.extend(std::iter::once(id).chain(over).map(|one| (one, end)));
+        }
         // Where each copy goes, read from the document as it stands.
         let mut slots = Vec::with_capacity(ids.len());
         for (at, &id) in ids.iter().enumerate() {
@@ -11421,6 +11484,8 @@ impl Session {
                 Some(b) if ids.contains(&siblings[b]) => self.past_clip_run(parent, b),
                 _ => self.past_clip_run(parent, pos),
             };
+            // (Over the last of the retouching of the photograph it is of.)
+            let index = index.max(past.get(&id).copied().unwrap_or(0));
             slots.push((at, id, parent, index, pos));
         }
         // Topmost first: an insertion shifts everything above it, so the
@@ -11447,12 +11512,13 @@ impl Session {
             copies[at] =
                 self.emit_copy(id, parent, index, style, &mut next, &becomes, &mut cmds)?;
         }
-        let label = if ids.len() == 1 {
+        let label = if asked == 1 {
             format!("Duplicate {}", self.doc.node(ids[0])?.name)
         } else {
-            format!("Duplicate {} layers", ids.len())
+            format!("Duplicate {asked} layers")
         };
         self.apply_labeled(Command::Batch(cmds), Some(label))?;
+        copies.truncate(asked);
         Ok(copies)
     }
 
@@ -11713,7 +11779,7 @@ impl Session {
     /// The same for several at once: what is picked is what is copied,
     /// and a paste puts the lot back in the order they were in.
     pub fn copy_nodes(&self, ids: &[NodeId]) -> Result<(), EngineError> {
-        let picked = self.in_document_order(ids);
+        let picked = self.in_document_order(&self.with_retouching(ids));
         if picked.is_empty() {
             return Err(EngineError::BadCommand("nothing to copy".into()));
         }
@@ -19175,7 +19241,9 @@ impl Session {
             )));
         }
         let mut notes = Vec::new();
-        let items = self.psd_items(self.doc.root(), &mut notes, 0)?;
+        let mut scratch = self.doc.clone();
+        let items = self.psd_items(self.doc.root(), &mut notes, 0, &mut scratch)?;
+        drop(scratch);
         let composite = self.drawn_with_room(1.0, None)?.to_srgb8();
         let bytes =
             chitrakar_codecs::psd_export::write_psd(w, h, self.doc.meta.dpi, items, &composite)
@@ -19189,6 +19257,7 @@ impl Session {
         parent: NodeId,
         notes: &mut Vec<String>,
         depth: usize,
+        scratch: &mut chitrakar_doc::Document,
     ) -> Result<Vec<chitrakar_codecs::psd_export::PsdOutItem>, EngineError> {
         use chitrakar_codecs::psd_export::{PsdOutItem, PsdOutLayer};
         let note = |n: &str, notes: &mut Vec<String>| {
@@ -19246,7 +19315,7 @@ impl Session {
                     blend: node.blend,
                     visible: node.visible,
                     mask: self.psd_mask(id),
-                    children: self.psd_items(id, notes, depth + 1)?,
+                    children: self.psd_items(id, notes, depth + 1, scratch)?,
                 });
                 // A group is a base like any layer: left none, a picture
                 // over it stood unclipped and what was clipped above it
@@ -19254,6 +19323,35 @@ impl Session {
                 if clipped_to {
                     base = Some((self.psd_alone(id, true)?, node.opacity, node.visible));
                 }
+                continue;
+            }
+            // A plain layer by itself is drawn over no more than it covers:
+            // over the whole page, a map of five thousand paths held the
+            // window for minutes.
+            if !clipped
+                && !clipped_to
+                && node.effects.is_empty()
+                && matches!(
+                    node.kind,
+                    NodeKind::Vector { .. } | NodeKind::Text(_) | NodeKind::Raster(_)
+                )
+            {
+                if !matches!(node.kind, NodeKind::Raster(_)) {
+                    note("text and shapes come as pixels", notes);
+                }
+                if node.blend != chitrakar_doc::BlendMode::Normal {
+                    note(PSD_BLENDS, notes);
+                }
+                let mut layer = self.psd_plain(id, scratch)?;
+                layer.opacity = if Self::fades_each_paint(node) {
+                    1.0
+                } else {
+                    node.opacity
+                };
+                layer.blend = Self::drawn_blend(&self.doc, id)?;
+                layer.mask = self.psd_mask(id);
+                layer.visible = node.visible;
+                out.push(PsdOutItem::Layer(layer));
                 continue;
             }
             // A mask Photoshop can keep as a mask, when nothing the layer
@@ -19357,10 +19455,7 @@ impl Session {
             // than on the page. Such a layer comes faded in its pixels.
             let faded_in = !applies && Self::fades_each_paint(node);
             if node.blend != chitrakar_doc::BlendMode::Normal {
-                note(
-                    "Photoshop blends in its own colour space, so a blended layer can look a little different there",
-                    notes,
-                );
+                note(PSD_BLENDS, notes);
             }
             // A picture of everything under it with it applied stands
             // over the layers it was made from, which are still there;
@@ -19554,6 +19649,62 @@ impl Session {
                 page.saturating_mul(16)
                     .saturating_mul(5 + self.surfaces_deep()),
             )
+    }
+
+    /// A layer with nothing of others in it, at its full strength and without
+    /// its mask, drawn over the box it covers and cut to the page. In
+    /// `scratch`, a copy of the document made once and left as it was: a copy
+    /// for each of thousands of layers took as long as drawing them.
+    fn psd_plain(
+        &self,
+        id: NodeId,
+        scratch: &mut chitrakar_doc::Document,
+    ) -> Result<chitrakar_codecs::psd_export::PsdOutLayer, EngineError> {
+        use chitrakar_codecs::psd_export::PsdOutLayer;
+        let node = self.doc.node(id)?;
+        let (pw, ph) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let Bounds::Rect(x0, y0, x1, y1) = chitrakar_render::node_bounds(&self.doc, id)? else {
+            return Ok(PsdOutLayer::trimmed(&node.name, 0, 0, &[]));
+        };
+        let (x0, y0) = ((x0 - 2.0).max(0.0).floor(), (y0 - 2.0).max(0.0).floor());
+        let (x1, y1) = ((x1 + 2.0).min(pw).ceil(), (y1 + 2.0).min(ph).ceil());
+        if !(x1 > x0 && y1 > y0) {
+            return Ok(PsdOutLayer::trimmed(&node.name, 0, 0, &[]));
+        }
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        if !chitrakar_render::can_have(w as usize * h as usize * 20) {
+            return Err(EngineError::BadCommand(
+                "there is not enough memory left to draw its layers one by one".into(),
+            ));
+        }
+        let opacity = if Self::fades_each_paint(node) {
+            node.opacity
+        } else {
+            1.0
+        };
+        let back = scratch.apply(Command::Batch(vec![
+            Command::SetMask { id, mask: None },
+            Command::SetVisible { id, visible: true },
+            Command::SetOpacity { id, opacity },
+            Command::SetBlendMode {
+                id,
+                blend: chitrakar_doc::BlendMode::Normal,
+            },
+        ]))?;
+        let mut surface = Surface::new(w, h);
+        let drawn = chitrakar_render::draw_alone(
+            scratch,
+            id,
+            &mut surface,
+            Transform::translation(-x0, -y0)
+                .compose(chitrakar_render::ancestor_space(&self.doc, id)),
+        );
+        scratch.apply(back)?;
+        drawn?;
+        let mut layer = PsdOutLayer::trimmed(&node.name, w, h, &surface.to_srgb8());
+        layer.left += x0 as i32;
+        layer.top += y0 as i32;
+        Ok(layer)
     }
 
     /// One of a layer's effects, drawn over no more than the layer and it
@@ -58676,6 +58827,43 @@ mod tests {
         })
         .unwrap();
         assert_eq!(shown_page(&s), now);
+        // Copied, it is the photograph as it is seen, over the first and its
+        // retouching; and deleted, none of it is left.
+        s.undo().unwrap();
+        let kids = |s: &Session| s.document().children_of(root).unwrap().to_vec();
+        let before = kids(&s);
+        let copy = s.duplicate_nodes(&[photo], false).unwrap();
+        assert_eq!(copy.len(), 1);
+        let after = kids(&s);
+        assert_eq!(after.len(), before.len() + 3, "with its eye and its spot");
+        let spot = |id| after.iter().position(|k| *k == id).unwrap();
+        assert!(spot(photo) < spot(eye) && spot(eye) < spot(on) && spot(on) < spot(copy[0]));
+        assert_eq!(shown_page(&s), was);
+        s.apply(Command::SetTransform {
+            id: copy[0],
+            transform: to,
+        })
+        .unwrap();
+        let both = shown_page(&s);
+        for (x, y) in [(80, 70), (150, 120)] {
+            assert_eq!(both[y * 400 + x], was[y * 400 + x], "still healed");
+            assert_eq!(
+                both[(y + 100) * 400 + x + 150],
+                was[y * 400 + x],
+                "the copy"
+            );
+        }
+        s.delete_layers(&copy).unwrap();
+        assert_eq!(kids(&s), before);
+        s.undo().unwrap();
+        s.undo().unwrap();
+        s.undo().unwrap();
+        assert_eq!(kids(&s), before);
+        s.apply(Command::SetTransform {
+            id: photo,
+            transform: to,
+        })
+        .unwrap();
         // Moved together, each goes once.
         s.undo().unwrap();
         s.apply(Command::Batch(vec![

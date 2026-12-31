@@ -877,6 +877,9 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-seventy-seventh, of large documents: motion and surface blur
+     several times as fast, a Photoshop file of thousands of layers in seconds,
+     drafts while a slider is dragged, and a layers list that draws what is seen.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13806,6 +13809,29 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-seventh audit (December 2026).** Large documents timed — a
+  24-megapixel photograph with eight adjustments, a poster, a design of 1,559 layers,
+  a map of 5,000 paths — and the round before checked.
+  *Made quicker, the picture the same bit for bit*: Surface blur (a row of one distance
+  at a time, `bilateral::pass`) takes a fifth of what it took of an export, Motion blur
+  (`smeared`) a ninth.
+  *Waits*: a Photoshop file draws each plain layer over the box it covers
+  (`psd_plain`), where every one was a page: five hundred went from 13.6 s to 0.9, and
+  5,000 paths from no end to 22 s. A slider or a drag over a slow page goes on at half
+  the resolution (`draftAnEdit`), sharp once still. A soft mask is kept while nothing
+  about it changes (`MaskRef::plane_over`), and one out of sight widens no repaint. The
+  layers' pictures are made for the rows in sight, a few at a time; a list of over
+  three hundred layers has rows only for those in sight (`rowsShown`). Typing in the
+  design went from 176 ms a key to 43. An export of a large page says it is being
+  written.
+  *Of the round before*: Print left out what was beside two frames on a page (now a
+  sheet each only where there is nothing else); a photograph duplicated, copied or
+  deleted takes its retouching with it (`with_retouching`), where the copy came in
+  between and took it from the first; healed with nothing picked, the layer goes over
+  the photograph healed and not on top of the page.
+  Left: radial blur of a large photograph (some 11 s at 6 megapixels); a map of 5,000
+  stroked paths takes two seconds a full frame; exports hold the window while they are
+  written; panning along a shadowed photograph draws its shadow again.
   **A hundred-and-seventy-sixth audit (December 2026).** The round before checked,
   and a twelve-page product catalogue made as a designer makes one.
   *Pages*: a band begun on a frame's bare ground picks what is in it (`layersInBand`),

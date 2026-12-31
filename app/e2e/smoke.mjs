@@ -32937,7 +32937,7 @@ assert(
   await page.keyboard.press("c");
   await page.keyboard.press("v");
   await page.keyboard.up("Control");
-  await page.waitForTimeout(500);
+  for (let i = 0; i < 20 && (await rows.count()) < 3; i++) await page.waitForTimeout(200);
   assert((await rows.count()) === 3, `copied and pasted after Enter (${await rows.count()})`);
 
   // Work on a picture lying over a frame is one layer, however many strokes.
@@ -33154,6 +33154,80 @@ assert(
   await win.locator('select[aria-label="Area"]').selectOption("page");
   await win.locator(".export-formats button", { hasText: "PNG" }).click();
   await page.keyboard.press("Escape");
+}
+
+// 9go. The hundred-and-seventy-seventh audit, of large documents. A list of
+// very many layers has rows for those in sight, wherever it is scrolled or
+// whatever is picked; a photograph is copied with its retouching; and a page
+// with more on it than its frames is printed as a page.
+{
+  const many = Array.from({ length: 420 }, (_, i) => `<rect id="r${i}" x="${(i % 21) * 40}" y="${Math.floor(i / 21) * 28}" width="30" height="20" fill="hsl(${i} 60% 50%)"/>`).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="560">${many}</svg>`;
+  await newDocument(840, 560, "rgb");
+  await page.setInputFiles('input[accept^=".chitra,"]', { name: "many.svg", mimeType: "image/svg+xml", buffer: Buffer.from(svg) });
+  await page.waitForTimeout(1500);
+  const rows = page.locator(".layer-list li[data-id]");
+  const count = await rows.count();
+  assert(count > 30 && count < 200, `of four hundred layers, the rows in sight are drawn (${count})`);
+  const b = await page.locator("#engine-page").boundingBox();
+  await pickTool("Move");
+  await page.mouse.click(b.x + (b.width * 15) / 840, b.y + (b.height * 10) / 560);
+  await page.waitForTimeout(700);
+  const seenRow = async () =>
+    page.evaluate(() => {
+      const row = document.querySelector(".layer-list li.selected");
+      const list = document.querySelector(".layer-list").getBoundingClientRect();
+      const r = row?.getBoundingClientRect();
+      return r ? [row.querySelector(".layer-name").textContent, r.top >= list.top - 2 && r.bottom <= list.bottom + 2, !!row.querySelector("img.layer-thumb")] : null;
+    });
+  // (The SVG comes in as a group; gone into, its rows are its shapes.)
+  await page.mouse.dblclick(b.x + (b.width * 15) / 840, b.y + (b.height * 10) / 560);
+  await page.waitForTimeout(1200);
+  const first = await seenRow();
+  assert(first && first[1], `the row of what is picked on the page is brought into sight (${first})`);
+  assert(first[2], "and has its picture");
+  await page.evaluate(() => (document.querySelector(".layer-list").scrollTop = 1e6));
+  await page.waitForTimeout(700);
+  const last = await page.evaluate(() => {
+    const list = document.querySelector(".layer-list");
+    const r = list.getBoundingClientRect();
+    return [...list.querySelectorAll("li[data-id]")].filter((l) => l.getBoundingClientRect().top < r.bottom && l.getBoundingClientRect().bottom > r.top).length;
+  });
+  assert(last > 5, `scrolled to its foot, there are rows there (${last})`);
+
+  // Printed: two frames and a line of words on one page are that page.
+  await newDocument(600, 400, "rgb");
+  const p = await page.locator("#engine-page").boundingBox();
+  const s = p.width / 600;
+  const drag = async (tool, x0, y0, x1, y1) => {
+    await pickTool(tool);
+    await page.mouse.move(p.x + x0 * s, p.y + y0 * s);
+    await page.mouse.down();
+    await page.mouse.move(p.x + x1 * s, p.y + y1 * s, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+  };
+  await drag("Frame", 50, 50, 250, 200);
+  await drag("Frame", 300, 50, 500, 200);
+  const sheets = async () => {
+    await page.evaluate(() => {
+      window.__printed = null;
+      const seen = new MutationObserver((all) => {
+        for (const m of all) for (const n of m.addedNodes) if (n.title === "Print") window.__printed = (n.srcdoc.match(/<img /g) ?? []).length;
+      });
+      seen.observe(document.body, { childList: true });
+    });
+    await menuClick("File", "Print");
+    await page.waitForTimeout(500);
+    return page.evaluate(() => {
+      document.querySelectorAll("iframe[title=Print]").forEach((f) => f.remove());
+      return window.__printed;
+    });
+  };
+  assert((await sheets()) === 2, "a page of nothing but frames is a sheet for each");
+  await page.keyboard.press("Escape");
+  await drag("Rect", 100, 300, 400, 350);
+  assert((await sheets()) === 1, "with more on it than they, it is the page");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
