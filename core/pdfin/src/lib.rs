@@ -55,7 +55,7 @@ fn bad(what: impl std::fmt::Display) -> PdfError {
     PdfError(format!("PDF: {what}"))
 }
 
-fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
+fn open(bytes: &[u8], password: &str) -> Result<Pdf, PdfError> {
     if !is_pdf(bytes) {
         // An Illustrator file from before Illustrator 9 is PostScript.
         return Err(if bytes.starts_with(b"%!PS") {
@@ -64,8 +64,15 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
             bad("not a PDF")
         });
     }
-    Pdf::new(bytes.to_vec()).map_err(|e| match e {
-        hayro::hayro_syntax::LoadPdfError::Decryption(_) => bad("protected by a password"),
+    use hayro::hayro_syntax::DecryptionError;
+    Pdf::new_with_password(bytes.to_vec(), password).map_err(|e| match e {
+        // (These words are what the page asks for the password on.)
+        hayro::hayro_syntax::LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
+            bad("protected by a password")
+        }
+        hayro::hayro_syntax::LoadPdfError::Decryption(_) => {
+            bad("locked in a way the editor cannot open")
+        }
         hayro::hayro_syntax::LoadPdfError::Invalid => bad("could not be read"),
     })
 }
@@ -631,7 +638,12 @@ fn forms_drawn_to(
 
 /// Each page's size, in points (72 to the inch), as it would be shown.
 pub fn pdf_page_sizes(bytes: &[u8]) -> Result<Vec<(f32, f32)>, PdfError> {
-    let pdf = open(bytes)?;
+    pdf_page_sizes_with(bytes, "")
+}
+
+/// [`pdf_page_sizes`], of a file its password opens.
+pub fn pdf_page_sizes_with(bytes: &[u8], password: &str) -> Result<Vec<(f32, f32)>, PdfError> {
+    let pdf = open(bytes, password)?;
     let sizes: Vec<(f32, f32)> = pdf.pages().iter().map(|p| p.render_dimensions()).collect();
     if sizes.is_empty() {
         return Err(bad("has no pages"));
@@ -642,7 +654,17 @@ pub fn pdf_page_sizes(bytes: &[u8]) -> Result<Vec<(f32, f32)>, PdfError> {
 /// Draw one page (counted from 0) at `dpi`, as 8-bit sRGB with straight
 /// alpha — clear wherever the page draws nothing.
 pub fn render_pdf_page(bytes: &[u8], page: usize, dpi: f32) -> Result<Page, PdfError> {
-    let pdf = open(bytes)?;
+    render_pdf_page_with(bytes, page, dpi, "")
+}
+
+/// [`render_pdf_page`], of a file its password opens.
+pub fn render_pdf_page_with(
+    bytes: &[u8],
+    page: usize,
+    dpi: f32,
+    password: &str,
+) -> Result<Page, PdfError> {
+    let pdf = open(bytes, password)?;
     let pages = pdf.pages();
     let p = pages
         .get(page)
@@ -900,17 +922,22 @@ mod wasm {
 
     /// Each page's size in points, JSON `[[width, height], …]`.
     #[wasm_bindgen]
-    pub fn page_sizes(bytes: &[u8]) -> Result<String, JsError> {
-        let sizes = super::pdf_page_sizes(bytes).map_err(|e| JsError::new(&e.0))?;
+    pub fn page_sizes(bytes: &[u8], password: &str) -> Result<String, JsError> {
+        let sizes = super::pdf_page_sizes_with(bytes, password).map_err(|e| JsError::new(&e.0))?;
         Ok(serde_json::to_string(&sizes).unwrap_or_else(|_| "[]".into()))
     }
 
     /// One page (counted from 0) drawn at `dpi`: width and height as two
     /// little-endian u32s, then RGBA with straight alpha.
     #[wasm_bindgen]
-    pub fn render_page(bytes: &[u8], page: u32, dpi: f32) -> Result<Vec<u8>, JsError> {
-        let p =
-            super::render_pdf_page(bytes, page as usize, dpi).map_err(|e| JsError::new(&e.0))?;
+    pub fn render_page(
+        bytes: &[u8],
+        page: u32,
+        dpi: f32,
+        password: &str,
+    ) -> Result<Vec<u8>, JsError> {
+        let p = super::render_pdf_page_with(bytes, page as usize, dpi, password)
+            .map_err(|e| JsError::new(&e.0))?;
         let mut out = Vec::with_capacity(8 + p.rgba8.len());
         out.extend_from_slice(&p.width.to_le_bytes());
         out.extend_from_slice(&p.height.to_le_bytes());

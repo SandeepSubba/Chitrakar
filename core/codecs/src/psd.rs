@@ -2027,6 +2027,9 @@ pub(crate) fn blend_of(key: &[u8; 4]) -> Option<BlendMode> {
         b"pLit" => BlendMode::PinLight,
         b"fsub" => BlendMode::Subtract,
         b"fdiv" => BlendMode::Divide,
+        b"hMix" => BlendMode::HardMix,
+        b"dkCl" => BlendMode::DarkerColor,
+        b"lgCl" => BlendMode::LighterColor,
         _ => return None,
     })
 }

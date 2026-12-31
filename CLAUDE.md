@@ -182,6 +182,9 @@ shows them, and one used is registered with the engine
 IndexedDB for the next visit. An SVG's text is set in whatever is
 registered, and `core/codecs/src/svg_labels.rs` turns a diagram's
 `<foreignObject>` labels into text before it is read.
+A placed SVG's words come in as text layers where ours come out with the
+same box and ink as the reader's outlines (`svg_words.rs`,
+`import_svg_with_words`), and as those outlines where they do not.
 
 The keyboard has three shared pieces in `app/src`: `windowFocus.ts`
 watches the page for windows (a dialog's scrim, the phone's drawer, the
@@ -258,6 +261,11 @@ same way, and both paths read the clip.
 A mask is written in its layer's *parent's* space, so a move of the layer
 has to bring it along: `Session::with_masks` adds that to any step that only
 moves layers, and `prefs.masksStay` leaves it out.
+
+A heal or a clone begun on a photograph is clipped to it, like a red-eye
+fix (`place_on_photograph`, `clone_layer_for`), so it goes where the
+photograph goes; older files' loose ones are still taken along by
+`goes_along` where they lie within it.
 
 A mask can also be a gradient (`MaskKind::Gradient`: all at `from`,
 none at `to`, linear or radial), which is what Lightroom's graduated

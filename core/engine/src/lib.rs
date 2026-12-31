@@ -3274,11 +3274,15 @@ impl Session {
     /// The layers right over a picture that work on what is under them, or are
     /// held to it: its corrections and its retouching, as far up as they go on.
     fn work_on(&self, id: NodeId) -> Vec<NodeId> {
-        let base = match self.doc.node(id) {
-            Ok(n) if !n.clipped => n,
-            _ => return Vec::new(),
+        let Ok(base) = self.doc.node(id) else {
+            return Vec::new();
         };
         let retouched = matches!(base.kind, NodeKind::Raster(_));
+        // A photograph held to a shape has only what is done to it.
+        let held = base.clipped;
+        if held && !retouched {
+            return Vec::new();
+        }
         let siblings = self
             .doc
             .parent_of(id)
@@ -3291,17 +3295,187 @@ impl Session {
             .copied()
             .take_while(|s| {
                 self.doc.node(*s).is_ok_and(|n| {
-                    n.clipped
-                        || retouched
-                            && matches!(
-                                n.kind,
-                                NodeKind::Adjustment(_)
-                                    | NodeKind::Filter(_)
-                                    | NodeKind::Clone { .. }
-                            )
+                    let works = matches!(
+                        n.kind,
+                        NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+                    );
+                    if held {
+                        n.clipped && works
+                    } else {
+                        n.clipped || retouched && works
+                    }
                 })
             })
             .collect()
+    }
+
+    /// The photograph a heal or a clone held to what is under it is on: the
+    /// first layer down that is not itself such work.
+    fn photograph_under(&self, clone: NodeId) -> Option<NodeId> {
+        let siblings = self.doc.children_of(self.doc.parent_of(clone)?).ok()?;
+        let at = siblings.iter().position(|s| *s == clone)?;
+        if !self.doc.node(clone).ok()?.clipped {
+            return None;
+        }
+        let under = siblings[..at].iter().rev().find(|s| {
+            self.doc.node(**s).is_ok_and(|n| {
+                !matches!(
+                    n.kind,
+                    NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+                )
+            })
+        })?;
+        self.doc
+            .node(*under)
+            .is_ok_and(|n| matches!(n.kind, NodeKind::Raster(_)))
+            .then_some(*under)
+    }
+
+    /// The photograph a stroke at a point of the page is on: the topmost
+    /// thing there, or where something lies over it, the one picked (or that
+    /// what is picked works on).
+    fn photograph_at(&self, x: f32, y: f32, picked: Option<NodeId>) -> Option<NodeId> {
+        let is_one = |id: &NodeId| {
+            self.doc
+                .node(*id)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Raster(_)))
+        };
+        // (A locked one is there to be healed as much as to be seen.)
+        let top = if self.doc.nodes().any(|(_, n)| n.locked) {
+            let mut open = self.doc.clone();
+            let locked: Vec<NodeId> = open
+                .nodes()
+                .filter(|(_, n)| n.locked)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in locked {
+                open.apply(Command::SetLocked { id, locked: false }).ok()?;
+            }
+            chitrakar_render::hit_test(&open, x, y).ok().flatten()
+        } else {
+            self.hit_test(x, y)
+        };
+        if let Some(top) = top.filter(is_one) {
+            return Some(top);
+        }
+        let picked = picked?;
+        let one = if is_one(&picked) {
+            picked
+        } else {
+            let siblings = self.doc.children_of(self.doc.parent_of(picked)?).ok()?;
+            let at = siblings.iter().position(|s| *s == picked)?;
+            *siblings[..at]
+                .iter()
+                .rev()
+                .find(|s| is_one(s) && self.work_on(**s).contains(&picked))?
+        };
+        self.on_picture(one, x, y).then_some(one)
+    }
+
+    /// Whether a point of the page is on a picture.
+    fn on_picture(&self, id: NodeId, x: f32, y: f32) -> bool {
+        self.bounds_of(id)
+            .is_some_and(|[l, t, w, h]| x >= l && y >= t && x < l + w && y < t + h)
+    }
+
+    /// Where a heal or a clone begun at (x, y) and taking from `from` goes to
+    /// be held to the photograph it is on, as its corrections are: with it
+    /// wherever it is moved, copied, or put in the order. `None` where it
+    /// lies loose instead: on no photograph; in a turned frame, where a clone
+    /// lifts nothing; and where what it takes from is not what the photograph
+    /// is drawn on.
+    fn place_on_photograph(
+        &self,
+        x: f32,
+        y: f32,
+        picked: Option<NodeId>,
+        from: Option<(f32, f32)>,
+    ) -> Option<(NodeId, usize)> {
+        let photo = self.photograph_at(x, y, picked)?;
+        let node = self.doc.node(photo).ok()?;
+        let parent = self.doc.parent_of(photo)?;
+        let mut apart = node.mask.is_some()
+            || node.opacity < 1.0
+            || node.blend != chitrakar_doc::BlendMode::Normal;
+        let mut up = parent;
+        while up != self.doc.root() {
+            let n = self.doc.node(up).ok()?;
+            if n.locked {
+                return None;
+            }
+            match n.kind {
+                NodeKind::Artboard { .. } => {
+                    let t = chitrakar_render::own_space(&self.doc, up).ok()?;
+                    if t.b.abs() >= 1e-6 || t.c.abs() >= 1e-6 {
+                        return None;
+                    }
+                }
+                // A group is drawn by itself once it holds a clone, and a
+                // blend in it would go on to only what is in it.
+                NodeKind::Group => {
+                    if self.doc.children_of(up).ok()?.iter().any(|c| {
+                        self.doc
+                            .node(*c)
+                            .is_ok_and(|n| n.blend != chitrakar_doc::BlendMode::Normal)
+                    }) {
+                        return None;
+                    }
+                    apart = true;
+                }
+                _ => return None,
+            }
+            up = self.doc.parent_of(up)?;
+        }
+        if apart && from.is_some_and(|(x, y)| !self.on_picture(photo, x, y)) {
+            return None;
+        }
+        let siblings = self.doc.children_of(parent).ok()?;
+        let mut at = siblings.iter().position(|s| *s == photo)? + 1;
+        while siblings.get(at).is_some_and(|s| {
+            self.doc.node(*s).is_ok_and(|n| {
+                n.clipped
+                    && matches!(
+                        n.kind,
+                        NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. }
+                    )
+            })
+        }) {
+            at += 1;
+        }
+        Some((parent, at))
+    }
+
+    /// The heal or clone layer there is already for a stroke begun at a
+    /// point, with one picked: that one, where it is on the photograph
+    /// there, or the last on that photograph. Spots on the photograph lying
+    /// over the one healed first went under it, where nobody saw them.
+    pub fn clone_layer_for(&self, x: f32, y: f32, picked: NodeId) -> Option<NodeId> {
+        let node = self.doc.node(picked).ok()?;
+        if !matches!(node.kind, NodeKind::Clone { .. }) {
+            return None;
+        }
+        let photo = self.photograph_at(x, y, self.photograph_under(picked).or(Some(picked)));
+        let Some(photo) = photo else {
+            return (!node.clipped).then_some(picked);
+        };
+        if self.photograph_under(picked) == Some(photo) {
+            return Some(picked);
+        }
+        if !node.clipped {
+            let mut order = Vec::new();
+            Self::painter_order(&self.doc, self.doc.root(), &mut order);
+            let at = |id| order.iter().position(|o| *o == id);
+            if at(picked) > at(photo) {
+                return Some(picked);
+            }
+        }
+        let last = *self.work_on(photo).iter().rfind(|w| {
+            self.photograph_under(**w) == Some(photo) && self.doc.node(**w).is_ok_and(|n| n.clipped)
+        })?;
+        self.doc
+            .node(last)
+            .is_ok_and(|n| matches!(n.kind, NodeKind::Clone { .. }) && !n.locked && n.visible)
+            .then_some(last)
     }
 
     /// The layers over `id` that go where it goes.
@@ -3346,6 +3520,10 @@ impl Session {
         match node.kind {
             NodeKind::Adjustment(_) | NodeKind::Filter(_) => {
                 (node.clipped && node.mask.is_some()).then(|| along(None))
+            }
+            // One held to it, wherever its spots are.
+            NodeKind::Clone { .. } if node.clipped => {
+                (self.photograph_under(over) == Some(base)).then(|| along(Some(node.transform)))
             }
             NodeKind::Clone { .. } if matches!(under.kind, NodeKind::Raster(_)) => {
                 let [x, y, w, h] = self.bounds_of(base)?;
@@ -7477,17 +7655,29 @@ impl Session {
         x: f32,
         y: f32,
     ) -> Result<NodeId, EngineError> {
-        self.add_clone_layer_above(name, x, y, None)
+        self.add_clone_layer_above(name, x, y, None, None)
     }
 
-    /// [`Session::add_paint_layer_above`], for a clone or a heal.
+    /// [`Session::add_paint_layer_above`], for a clone or a heal taking from
+    /// `from`: held to the photograph it is on, where it is on one.
     pub fn add_clone_layer_above(
         &mut self,
         name: &str,
         x: f32,
         y: f32,
         above: Option<NodeId>,
+        from: Option<(f32, f32)>,
     ) -> Result<NodeId, EngineError> {
+        if let Some((parent, index)) = self.place_on_photograph(x, y, above, from) {
+            let mut node = chitrakar_doc::Node::clone_layer(name);
+            node.clipped = true;
+            self.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })?;
+            return Ok(self.doc.children_of(parent)?[index]);
+        }
         let upright = self.frame_at(x, y).is_none_or(|frame| {
             chitrakar_render::own_space(&self.doc, frame)
                 .is_ok_and(|t| t.b.abs() < 1e-6 && t.c.abs() < 1e-6)
@@ -22437,7 +22627,8 @@ impl Session {
     /// them goes into the same batch as the shapes so the whole import
     /// is still one undo step.
     pub fn place_svg(&mut self, bytes: &[u8], name: &str) -> Result<NodeId, EngineError> {
-        let imported = chitrakar_codecs::import_svg(bytes).map_err(EngineError::BadCommand)?;
+        let imported =
+            chitrakar_codecs::import_svg_with_words(bytes).map_err(EngineError::BadCommand)?;
         if imported.shapes.is_empty() && imported.images.is_empty() {
             // What it held that could not be read is why, when it is.
             return Err(EngineError::BadCommand({
@@ -58743,6 +58934,114 @@ mod tests {
         }
     }
 
+    /// A heal begun on a photograph is held to it: with it wherever it is
+    /// moved, put in the order, copied or pasted, its spots across the edge
+    /// among them; on the one lying over it, that one's own; and half clear
+    /// or through a soft mask, the picture healed and then let through.
+    #[test]
+    fn a_heal_is_held_to_the_photograph_it_is_on() {
+        let plain = |r: u8| -> Vec<u8> {
+            (0..100 * 100)
+                .flat_map(|i| {
+                    let (x, y) = (i % 100, i / 100);
+                    if (40..60).contains(&x) && (40..60).contains(&y) || y > 90 && x < 20 {
+                        [10, 10, 10, 255]
+                    } else {
+                        [r, 160, 140, 255]
+                    }
+                })
+                .collect()
+        };
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        add_rect(&mut s, "ground", 400.0, 300.0);
+        let root = s.document().root();
+        s.place_rendered(100, 100, plain(200), "a").unwrap();
+        s.place_rendered(100, 100, plain(90), "b").unwrap();
+        let kids = |s: &Session| s.document().children_of(root).unwrap().to_vec();
+        let (a, b) = (kids(&s)[1], kids(&s)[2]);
+        for (id, x) in [(a, 20.0), (b, 90.0)] {
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 20.0),
+            })
+            .unwrap();
+        }
+        // As the tool goes about it.
+        let heal = |s: &mut Session, picked: NodeId, x: f32, y: f32, dx: f32, dy: f32| {
+            let on = s.clone_layer_for(x, y, picked).unwrap_or_else(|| {
+                s.add_clone_layer_above("Heal", x, y, Some(picked), Some((x + dx, y + dy)))
+                    .unwrap()
+            });
+            let ink = srgb(0.0, 0.0, 0.0);
+            s.paint_begin(on, x, y, 16.0, ink, 0.0, false, false)
+                .unwrap();
+            s.paint_source(dx, dy, true).unwrap();
+            s.commit_preview();
+            on
+        };
+        // (Its own spot, and one across its edge; then the one lying over it,
+        // with the first one's heal picked.)
+        let on_a = heal(&mut s, a, 70.0, 70.0, 0.0, -34.0);
+        assert_eq!(heal(&mut s, on_a, 30.0, 115.0, 40.0, -8.0), on_a);
+        let on_b = heal(&mut s, on_a, 140.0, 70.0, 0.0, -34.0);
+        assert_ne!(on_a, on_b);
+        assert_eq!(kids(&s)[1..], [a, on_a, b, on_b]);
+        assert_eq!(s.clone_layer_for(30.0, 60.0, on_b), Some(on_a));
+        assert_eq!(s.clone_layer_for(300.0, 250.0, on_b), None);
+        let shown = shown_page(&s);
+        let at = |p: &[[u8; 4]], x: usize, y: usize| p[y * 400 + x];
+        // (A heal takes the light of what is round it.)
+        let near = |a: [u8; 4], b: [u8; 4]| {
+            assert!((0..4).all(|k| a[k].abs_diff(b[k]) < 30), "{a:?} {b:?}");
+        };
+        near(at(&shown, 70, 70), [200, 160, 140, 255]);
+        near(at(&shown, 30, 115), [200, 160, 140, 255]);
+        near(at(&shown, 140, 70), [90, 160, 140, 255]);
+        // Nothing of it past the edge.
+        assert_eq!(at(&shown, 30, 122), at(&shown, 300, 200));
+        // Moved.
+        s.apply(Command::SetTransform {
+            id: a,
+            transform: Transform::translation(20.0, 170.0),
+        })
+        .unwrap();
+        let moved = shown_page(&s);
+        near(at(&moved, 70, 220), [200, 160, 140, 255]);
+        near(at(&moved, 30, 265), [200, 160, 140, 255]);
+        s.undo().unwrap();
+        // Copied.
+        s.copy_nodes(&[a]).unwrap();
+        s.paste_at(Some(root), Some(3)).unwrap();
+        let now = kids(&s);
+        assert_eq!(now.len(), 7);
+        assert!(s.document().node(now[4]).unwrap().clipped);
+        s.undo().unwrap();
+        // Half clear, the healed picture half clear; and so through a mask.
+        s.apply(Command::SetOpacity {
+            id: b,
+            opacity: 0.5,
+        })
+        .unwrap();
+        let half = shown_page(&s);
+        near(at(&half, 140, 70), at(&half, 170, 50));
+        s.undo().unwrap();
+        s.apply(Command::SetMask {
+            id: b,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Gradient {
+                    from: [0.0, 20.0],
+                    to: [0.0, 120.0],
+                    radial: false,
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let masked = shown_page(&s);
+        near(at(&masked, 140, 70), at(&masked, 170, 70));
+    }
+
     /// A photograph moved or made smaller takes its red-eye fixes and its
     /// healed spots with it, by a drag and by a step; a spot healed across its
     /// edge, and a correction of the whole page, stay.
@@ -60293,7 +60592,7 @@ mod save_probe {
         .unwrap();
         assert!(s.set_solo(Some(photo)));
         let heal = s
-            .add_clone_layer_above("heal", 5.0, 5.0, Some(photo))
+            .add_clone_layer_above("heal", 5.0, 5.0, Some(photo), None)
             .unwrap();
         let root = s.document().root();
         assert_eq!(

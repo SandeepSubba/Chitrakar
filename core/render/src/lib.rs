@@ -8205,8 +8205,34 @@ fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba 
             (d.min(1.0) - s).max(0.0) + (1.0 - s) * (d - 1.0).max(0.0)
         }),
         BlendMode::Divide => separable(src, dst, |s, d| past_white(s, d, |s, d| dodge(1.0 - s, d))),
+        // (Half a step of eight bits short of white is white: a middle grey
+        // and its opposite come to it exactly, and fell either way.)
+        BlendMode::HardMix => separable(src, dst, |s, d| {
+            past_white(s, d, |s, d| if s + d >= HARD_MIX { 1.0 } else { 0.0 })
+        }),
+        // Whole colours, by how light each is; the page's where they are as
+        // light as each other.
+        BlendMode::DarkerColor => non_separable(src, dst, |s, d| {
+            let light = |c: [f32; 3]| lum(c.map(|v| v.min(1.0)));
+            if light(s) < light(d) {
+                s
+            } else {
+                d
+            }
+        }),
+        BlendMode::LighterColor => non_separable(src, dst, |s, d| {
+            let light = |c: [f32; 3]| lum(c.map(|v| v.min(1.0)));
+            if light(s) > light(d) {
+                s
+            } else {
+                d
+            }
+        }),
     }
 }
+
+/// What Hard mix takes the two together to be white from.
+const HARD_MIX: f32 = 254.5 / 255.0;
 
 /// [`past_white`] for a blend that darkens by a layer under its middle:
 /// what the page has past white goes as the layer does there.
@@ -43747,6 +43773,21 @@ mod tests {
                         (b / s).min(1.0)
                     }
                 }),
+                B::HardMix => sep(&|b: f32, s: f32| if b + s >= 0.998 { 1.0 } else { 0.0 }),
+                B::DarkerColor => {
+                    if lum_(s) < lum_(b) {
+                        s
+                    } else {
+                        b
+                    }
+                }
+                B::LighterColor => {
+                    if lum_(s) > lum_(b) {
+                        s
+                    } else {
+                        b
+                    }
+                }
             }
         };
 
@@ -43785,6 +43826,9 @@ mod tests {
             B::PinLight,
             B::Subtract,
             B::Divide,
+            B::HardMix,
+            B::DarkerColor,
+            B::LighterColor,
         ] {
             for (bs, ss) in pairs {
                 // Opaque either side, so the composite is the blend.

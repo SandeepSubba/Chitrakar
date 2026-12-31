@@ -71,7 +71,7 @@ import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
 import { enginePicture } from "./picture";
-import { drawPdfPage, missingFontNotes, PDF_STOPPED, readPdfPageSizes } from "./pdf";
+import { drawPdfPage, missingFontNotes, PDF_STOPPED, readPdfPageSizes, wantsPassword } from "./pdf";
 import { readRaw } from "./raw";
 import {
   importKind,
@@ -540,9 +540,9 @@ const KIND_ICONS: Record<string, IconName> = {
  * colour and leave the rest. */
 const BLEND_GROUPS: [string, BlendMode[]][] = [
   ["", ["Normal"]],
-  ["Darken", ["Darken", "Multiply", "ColorBurn", "LinearBurn"]],
-  ["Lighten", ["Lighten", "Screen", "ColorDodge", "LinearDodge"]],
-  ["Contrast", ["Overlay", "SoftLight", "HardLight", "VividLight", "LinearLight", "PinLight"]],
+  ["Darken", ["Darken", "Multiply", "ColorBurn", "LinearBurn", "DarkerColor"]],
+  ["Lighten", ["Lighten", "Screen", "ColorDodge", "LinearDodge", "LighterColor"]],
+  ["Contrast", ["Overlay", "SoftLight", "HardLight", "VividLight", "LinearLight", "PinLight", "HardMix"]],
   ["Compare", ["Difference", "Exclusion", "Subtract", "Divide"]],
   ["Colour", ["Hue", "Saturation", "Color", "Luminosity"]],
 ];
@@ -559,6 +559,9 @@ const BLEND_NAMES: Partial<Record<BlendMode, string>> = {
   VividLight: "Vivid light",
   LinearLight: "Linear light",
   PinLight: "Pin light",
+  HardMix: "Hard mix",
+  DarkerColor: "Darker colour",
+  LighterColor: "Lighter colour",
 };
 /** Minimum travel between recorded brush samples, and how far a simplified
  * stroke may stray from the one that was drawn — both in document units. */
@@ -10442,7 +10445,12 @@ export function App() {
   /** The layer a paint stroke should land on: the picked one when it is a
    * paint layer, and a fresh one when it is not — so the first stroke of a
    * session makes its own layer and every stroke after it joins that one. */
-  const paintTarget = (s: WasmSession, clone: boolean, at: [number, number]): NodeId | null => {
+  const paintTarget = (
+    s: WasmSession,
+    clone: boolean,
+    at: [number, number],
+    from: [number, number] = at,
+  ): NodeId | null => {
     const want = clone ? "clone" : "paint";
     const picked = layerAt(selected);
     // Asked of the engine as well as the list: a palm's stroke let go of
@@ -10489,6 +10497,14 @@ export function App() {
       return at?.index ?? -1;
     };
     const hidden = here !== under && picked !== undefined && placeOf(picked.id as NodeId) < placeOf(under as NodeId);
+    // (And on the photograph it is on: spots on the one lying over the one
+    // healed first went under it, where nobody saw them.)
+    const there = clone && picked?.kind === "clone" ? s.clone_layer_for(at[0], at[1], picked.id) : undefined;
+    if (there !== undefined && there !== picked?.id && !heldByLock(there as NodeId)) {
+      setSelected(there as NodeId);
+      setMultiSel([]);
+      return there as NodeId;
+    }
     // A frame with a photograph lying over it there is not where the work on
     // that photograph goes: thirty spots healed were thirty layers.
     const covered =
@@ -10504,6 +10520,7 @@ export function App() {
       picked &&
       !hidden &&
       picked.kind === want &&
+      (!clone || there === picked.id) &&
       !heldByLock(picked.id as NodeId) &&
       still(picked.id) &&
       (covered || frameOf(picked.parent as NodeId | undefined) === here)
@@ -10518,7 +10535,7 @@ export function App() {
       const id = (
         clone
           ? // A heal is named for what it does: it made "Clone 1".
-            s.add_clone_layer_at(`${tool === "Heal" ? "Heal" : "Clone"} ${paintCount.current}`, at[0], at[1], above)
+            s.add_clone_layer_at(`${tool === "Heal" ? "Heal" : "Clone"} ${paintCount.current}`, at[0], at[1], above, from[0], from[1])
           : s.add_paint_layer_at(`Paint ${paintCount.current}`, at[0], at[1], above)
       ) as NodeId;
       strokeMade.current = true;
@@ -11257,7 +11274,7 @@ export function App() {
         return;
       }
       strokeMade.current = false;
-      const layer = paintTarget(session, true, [x, y]);
+      const layer = paintTarget(session, true, [x, y], from);
       if (layer === null) return;
       try {
         session.paint_begin(
@@ -17827,6 +17844,15 @@ export function App() {
     const rows = layerListRef.current?.querySelectorAll<HTMLElement>("li[data-id]");
     if (rows && rows.length > 1) rowTall.current = (rows[rows.length - 1].offsetTop - rows[0].offsetTop) / (rows.length - 1) || rowTall.current;
   };
+  // The list grown long again (a search let go of) begins where it is
+  // scrolled to: left where it had been, it showed nothing but its gap.
+  useLayoutEffect(() => {
+    const list = layerListRef.current;
+    if (!windowed || !list) return;
+    const at = Math.max(0, Math.floor((list.scrollTop / rowTall.current - 20) / 10) * 10);
+    if (at !== listAt) setListAt(at);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [windowed, panelRows.length, session]);
   const showRowAt = (at: number) => {
     const list = layerListRef.current;
     if (!windowed || !list) return;
@@ -19230,6 +19256,19 @@ export function App() {
    * the other by where they had stood, scrambled two such runs. A clipped
    * layer picked without its base steps on its own. Worked out on the
    * parent's order as a whole, then said as moves. */
+  /** What is clipped to one base, a photograph with what is healed on it as
+   * one piece: raised by itself over the title held to the same shape, it
+   * left its healing under it. */
+  const piecesOf = (run: number[], picked: Set<number>): number[][] => {
+    const pieces: number[][] = [];
+    for (const id of run) {
+      const last = pieces[pieces.length - 1];
+      if (last && layerAt(id as NodeId)?.kind === "clone" && !picked.has(id) && layerAt(last[0] as NodeId)?.kind === "raster")
+        last.push(id);
+      else pieces.push([id]);
+    }
+    return pieces;
+  };
   const reorderCommands = (direction: 1 | -1): Command[] => {
     const ids = selectionSet;
     if (ids.length === 0) return [];
@@ -19268,13 +19307,14 @@ export function App() {
       // steps past the next clipped one, and no further.
       for (const unit of units) {
         if (unit.picked) continue;
-        const run = unit.ids;
-        const idx = run.map((_, i) => i).slice(1);
+        const run = piecesOf(unit.ids.slice(1), picked);
+        const idx = run.map((_, i) => i);
         for (const i of direction > 0 ? idx.reverse() : idx) {
           const j = i + direction;
-          if (!picked.has(run[i]) || j < 1 || j >= run.length || picked.has(run[j])) continue;
+          if (!picked.has(run[i][0]) || j < 0 || j >= run.length || picked.has(run[j][0])) continue;
           [run[i], run[j]] = [run[j], run[i]];
         }
+        unit.ids = [unit.ids[0], ...run.flat()];
       }
       const want = order.flatMap((u) => units[u].ids);
       const now = siblings.map((l) => l.id as number);
@@ -19366,8 +19406,9 @@ export function App() {
       for (const unit of units) {
         if (unit.picked) continue;
         const [base, ...run] = unit.ids;
-        const going = run.filter((id) => picked.has(id));
-        const staying = run.filter((id) => !picked.has(id));
+        const pieces = piecesOf(run, picked);
+        const going = pieces.filter((p) => picked.has(p[0])).flat();
+        const staying = pieces.filter((p) => !picked.has(p[0])).flat();
         unit.ids = [base, ...(toFront ? [...staying, ...going] : [...going, ...staying])];
       }
       const moved = units.filter((u) => u.picked);
@@ -19605,6 +19646,9 @@ export function App() {
     const beside = layers.some((l) => {
       if (l.depth > 0 || !l.visible || frames.has(l.id) || l.kind === "adjustment" || l.kind === "filter") return false;
       const b = session.shown_bounds_of(l.id);
+      // (One lying on a frame and nowhere else is on that frame's sheet.)
+      if (b.length === 4 && boards.some(({ b: f }) => b[0] >= f[0] - 0.5 && b[1] >= f[1] - 0.5 && b[0] + b[2] <= f[0] + f[2] + 0.5 && b[1] + b[3] <= f[1] + f[3] + 0.5))
+        return false;
       return b.length === 4 && b[0] < session.width && b[1] < session.height && b[0] + b[2] > 0 && b[1] + b[3] > 0;
     });
     const sheets: { url: string; w: string; h: string }[] = [];
@@ -20295,9 +20339,17 @@ export function App() {
   } | null>(null);
   /** A PDF or Illustrator file waiting to be told which page, and at
    * what resolution, it comes in as. */
+  const [pdfLocked, setPdfLocked] = useState<{
+    name: string;
+    /** One typed already was not it. */
+    wrong: boolean;
+    /** With what was typed, or nothing where it is put away. */
+    answer: (said: string | null) => void;
+  } | null>(null);
   const [pdfAsk, setPdfAsk] = useState<{
     name: string;
     bytes: Uint8Array;
+    password: string;
     sizes: [number, number][];
     /** Opened as a document rather than placed into one: said so. */
     opening?: boolean;
@@ -20473,7 +20525,8 @@ export function App() {
             // Read in the reader's worker, which can be stopped.
             // Shown only once it takes a moment: a small file's flashed up
             // and away on every open.
-            const reading = readPdfPageSizes(raw);
+            let password = "";
+            let reading = readPdfPageSizes(raw);
             // And not under a hand, whose stroke or words it took away, nor
             // under a raw's window, let go of by the same hand.
             let readIt = false;
@@ -20490,7 +20543,26 @@ export function App() {
             );
             let sizes: [number, number][];
             try {
-              sizes = await reading.done;
+              for (let again = false; ; again = true) {
+                try {
+                  sizes = await reading.done;
+                  break;
+                } catch (err) {
+                  if (!wantsPassword(err)) throw err;
+                }
+                // Asked for, as often as it takes: refused, a statement or
+                // a proof sent locked could not be opened at all.
+                window.clearTimeout(shown);
+                setPdfDrawing(null);
+                setImporting(null);
+                await roomForWindow(name, () => !!document.querySelector(".modal-scrim:not(:has(.pdf-drawing)), .sheet-scrim"));
+                if (gone()) return;
+                const typed = await new Promise<string | null>((answer) => setPdfLocked({ name, wrong: again, answer }));
+                setPdfLocked(null);
+                if (typed === null) throw new Error(PDF_STOPPED);
+                password = typed;
+                reading = readPdfPageSizes(raw, password);
+              }
             } finally {
               readIt = true;
               window.clearTimeout(shown);
@@ -20524,7 +20596,7 @@ export function App() {
                 pristine = false;
               }
               windowComing.current = Date.now();
-              setPdfAsk({ name, bytes: raw, sizes, opening: !!undoOpen, fills: pristine });
+              setPdfAsk({ name, bytes: raw, password, sizes, opening: !!undoOpen, fills: pristine });
             });
           } catch (err) {
             // Stopped by the person: said nothing, as a stopped drawing.
@@ -21328,7 +21400,7 @@ export function App() {
     const gone = () => liveSession.current !== session;
     try {
       const was: [number, number] = [session.width, session.height];
-      const drawing = drawPdfPage(ask.bytes, page, dpi);
+      const drawing = drawPdfPage(ask.bytes, page, dpi, ask.password);
       setPdfDrawing({ name: ask.name, stop: drawing.stop });
       let drawn: Awaited<typeof drawing.done>;
       try {
@@ -24501,6 +24573,7 @@ export function App() {
           onClose={() => setBatch(null)}
         />
       )}
+      {pdfLocked && <PdfPassword name={pdfLocked.name} wrong={pdfLocked.wrong} onAnswer={pdfLocked.answer} />}
       {pdfAsk && (
         <PdfDialog
           name={pdfAsk.name}
@@ -30574,6 +30647,63 @@ function RawDevelopDialog({
           )}
           <button className="mask-button primary" onClick={() => onDone(s)}>
             {action}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The password a PDF is locked with, asked for. It opens the file and is
+ * kept nowhere. */
+function PdfPassword({
+  name,
+  wrong,
+  onAnswer,
+}: {
+  name: string;
+  wrong: boolean;
+  onAnswer: (said: string | null) => void;
+}) {
+  const [typed, setTyped] = useState("");
+  const cancel = () => onAnswer(null);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onAnswer(null);
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [onAnswer]);
+  return (
+    <div className="modal-scrim" onPointerDown={cancel}>
+      <div className="modal" role="dialog" aria-label="Password" onPointerDown={(e) => e.stopPropagation()}>
+        <h2>{name} is locked with a password</h2>
+        <label className="row">
+          Password
+          <input
+            type="password"
+            autoFocus
+            autoComplete="off"
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => {
+              if (!e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation();
+              if (e.key === "Escape") cancel();
+              if (e.key === "Enter" && typed) {
+                e.preventDefault();
+                onAnswer(typed);
+              }
+            }}
+            aria-label="Password"
+          />
+        </label>
+        <p className="modal-aside" role="status">
+          {wrong ? "That is not its password." : "It is used to open the file, and not kept."}
+        </p>
+        <div className="modal-actions">
+          <button className="mask-button" onClick={cancel}>Cancel</button>
+          <button className="mask-button primary" disabled={!typed} onClick={() => onAnswer(typed)}>
+            Open
           </button>
         </div>
       </div>

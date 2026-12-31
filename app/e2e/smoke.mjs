@@ -9,6 +9,7 @@
 //   press-profile and soft-proofing steps are skipped without it.
 import { chromium } from "playwright";
 import { createServer } from "http";
+import { createHash } from "crypto";
 import { readFile, mkdir } from "fs/promises";
 import { readFileSync, readdirSync, statSync } from "fs";
 import { inflateRawSync, inflateSync } from "zlib";
@@ -1198,8 +1199,8 @@ assert(
 // editor groups them. Difference of a colour with what it sits on is the
 // one with an answer that can be checked without knowing either.
 assert(
-  (await page.locator('select[aria-label="Blend mode"] option:not([value=""])').count()) === 23,
-  "every blend mode the spec names is offered, and seven of Photoshop's",
+  (await page.locator('select[aria-label="Blend mode"] option:not([value=""])').count()) === 26,
+  "every blend mode the spec names is offered, and ten of Photoshop's",
 );
 await page.selectOption('select[aria-label="Blend mode"]', "Screen");
 await page.waitForTimeout(150);
@@ -33228,6 +33229,218 @@ assert(
   await page.keyboard.press("Escape");
   await drag("Rect", 100, 300, 400, 350);
   assert((await sheets()) === 1, "with more on it than they, it is the page");
+}
+
+// 9gp. The hundred-and-seventy-eighth audit, of other programs' files and of
+// healing. A heal is held to the photograph it is on: two healed in one go
+// each have their own, and it is with it moved, raised and pasted. An SVG's
+// words come in as words; a PDF with a password asks for it; and a long list
+// of layers is there again once a search in it is let go of.
+{
+  await newDocument(900, 600, "rgb");
+  await pickTool("Rect");
+  const r = await page.locator("#engine-page").boundingBox();
+  const s = r.width / 900;
+  await page.mouse.move(r.x + 5, r.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 30, r.y + 30, { steps: 3 });
+  await page.mouse.up();
+  const files = await page.evaluate(async () => {
+    const out = [];
+    for (const tone of [150, 210]) {
+      const c = document.createElement("canvas");
+      [c.width, c.height] = [300, 200];
+      const g = c.getContext("2d");
+      g.fillStyle = `rgb(${tone} 160 140)`;
+      g.fillRect(0, 0, 300, 200);
+      g.fillStyle = "#101010";
+      g.fillRect(142, 92, 16, 16);
+      const blob = await new Promise((done) => c.toBlob(done, "image/png"));
+      out.push([...new Uint8Array(await blob.arrayBuffer())]);
+    }
+    return out;
+  });
+  const X = page.locator('input[aria-label="X position"]');
+  const Y = page.locator('input[aria-label="Y position"]');
+  const rows = page.locator(".layer-list .layer-name");
+  for (const [i, x] of [
+    [0, 100],
+    [1, 320],
+  ]) {
+    await page.setInputFiles('input[accept^="image/*,"]', { name: `ph${i}.png`, mimeType: "image/png", buffer: Buffer.from(files[i]) });
+    await page.locator(".layer-list .layer-name", { hasText: `ph${i}.png` }).waitFor();
+    await page.waitForTimeout(300);
+    for (const [box, v] of [
+      [X, x],
+      [Y, 100],
+    ]) {
+      await box.fill(String(v));
+      await box.press("Enter");
+    }
+    await page.waitForTimeout(200);
+  }
+  const seen = (x, y) =>
+    page.evaluate(
+      ([px, py]) => {
+        const el = document.getElementById("engine-canvas");
+        const b = el.getBoundingClientRect();
+        const q = el.width / b.width;
+        return [...el.getContext("2d").getImageData(Math.round((px - b.x) * q), Math.round((py - b.y) * q), 1, 1).data].slice(0, 3);
+      },
+      [r.x + x * s, r.y + y * s],
+    );
+  assert((await seen(250, 200))[0] < 40 && (await seen(470, 200))[0] < 40, "a spot on each");
+  await pickTool("Heal");
+  for (const x of [250, 470]) {
+    await page.mouse.click(r.x + x * s, r.y + 200 * s);
+    await page.waitForTimeout(400);
+  }
+  assert((await seen(250, 200))[0] > 100, `the first is healed (${await seen(250, 200)})`);
+  assert((await seen(470, 200))[0] > 100, `and the second, lying over it, as well (${await seen(470, 200)})`);
+  const order = async () => (await rows.allTextContents()).map((n) => n.replace(/ \d+$/, ""));
+  assert((await order()).slice(0, 4).join() === "Heal,ph1.png,Heal,ph0.png", `each over its own (${await order()})`);
+  await pickTool("Move");
+  await page.locator(".layer-list .layer-name", { hasText: "ph0.png" }).click();
+  await page.keyboard.press("Control+]");
+  await page.waitForTimeout(300);
+  assert((await order()).slice(0, 4).join() === "Heal,ph0.png,Heal,ph1.png", `raised, a photograph takes its healing (${await order()})`);
+  await Y.fill("300");
+  await Y.press("Enter");
+  await page.waitForTimeout(300);
+  assert((await seen(250, 400))[0] > 100, `and moved (${await seen(250, 400)})`);
+  await page.keyboard.press("Escape");
+  await page.locator(".layer-list .layer-name", { hasText: "ph0.png" }).click();
+  await page.keyboard.press("Control+c");
+  await page.keyboard.press("Control+v");
+  await page.waitForTimeout(500);
+  const pasted = await order();
+  assert(pasted.length === 7 && pasted.slice(0, 4).join() === "Heal,ph0.png,Heal,ph0.png", `pasted, each has its own (${pasted})`);
+
+  // An SVG's words.
+  await newDocument(400, 300, "rgb");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="#fff"/><text x="200" y="100" text-anchor="middle" font-family="sans-serif" font-size="30">Price list</text><text x="10 40 70" y="200" font-size="20">abc</text></svg>`;
+  await page.setInputFiles('input[accept^=".chitra,"]', { name: "words.svg", mimeType: "image/svg+xml", buffer: Buffer.from(svg) });
+  await page.waitForTimeout(900);
+  const b = await page.locator("#engine-page").boundingBox();
+  const mid = [b.x + b.width / 2, b.y + (b.height * 92) / 300];
+  const notes = await page.locator("body").innerText();
+  assert(/one of its texts is set in a way a text layer cannot be/.test(notes), "what stays shapes is said");
+  await pickTool("Text");
+  await page.mouse.click(...mid);
+  await page.waitForTimeout(400);
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("Prices");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(400);
+  await rows.first().waitFor();
+  const box = await page.evaluate(() => {
+    const el = document.getElementById("engine-canvas");
+    const pageBox = document.getElementById("engine-page").getBoundingClientRect();
+    const at = el.getBoundingClientRect();
+    const q = el.width / at.width;
+    const [x, y, w, h] = [(pageBox.x - at.x) * q, (pageBox.y - at.y) * q, pageBox.width * q, (pageBox.height * q) / 2];
+    const d = el.getContext("2d").getImageData(x, y, w, h);
+    let [l, rgt] = [d.width, 0];
+    for (let i = 0; i < d.data.length; i += 4)
+      if (d.data[i] < 100) {
+        const px = (i / 4) % d.width;
+        l = Math.min(l, px);
+        rgt = Math.max(rgt, px);
+      }
+    return [(l / d.width) * 400, (rgt / d.width) * 400];
+  });
+  assert(Math.abs((box[0] + box[1]) / 2 - 200) < 4 && box[1] - box[0] > 70 && box[1] - box[0] < 130, `an SVG's words are typed over, and stay about their middle (${box})`);
+
+  // A PDF locked with a password (RC4, 40 bits: the oldest there is).
+  const md5 = (...parts) => createHash("md5").update(Buffer.concat(parts)).digest();
+  const rc4 = (key, data) => {
+    const k = [...Array(256).keys()];
+    for (let i = 0, j = 0; i < 256; i++) {
+      j = (j + k[i] + key[i % key.length]) & 255;
+      [k[i], k[j]] = [k[j], k[i]];
+    }
+    let [i, j] = [0, 0];
+    return Buffer.from(
+      [...data].map((v) => {
+        i = (i + 1) & 255;
+        j = (j + k[i]) & 255;
+        [k[i], k[j]] = [k[j], k[i]];
+        return v ^ k[(k[i] + k[j]) & 255];
+      }),
+    );
+  };
+  const PAD = Buffer.from("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A", "hex");
+  const padded = Buffer.concat([Buffer.from("open sesame"), PAD]).subarray(0, 32);
+  const O = rc4(md5(padded).subarray(0, 5), padded);
+  const id = Buffer.from("0123456789abcdef");
+  const P = Buffer.alloc(4);
+  P.writeInt32LE(-4);
+  const key = md5(padded, O, P, id).subarray(0, 5);
+  const U = rc4(key, PAD);
+  const content = rc4(md5(key, Buffer.from([4, 0, 0, 0, 0])).subarray(0, 10), Buffer.from("1 0 0 rg 0 0 200 100 re f"));
+  const objects = [
+    Buffer.from("<</Type/Catalog/Pages 2 0 R>>"),
+    Buffer.from("<</Type/Pages/Kids[3 0 R]/Count 1>>"),
+    Buffer.from("<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R/Resources<<>>>>"),
+    Buffer.concat([Buffer.from(`<</Length ${content.length}>>\nstream\n`), content, Buffer.from("\nendstream")]),
+    Buffer.from(`<</Filter/Standard/V 1/R 2/O<${O.toString("hex")}>/U<${U.toString("hex")}>/P -4>>`),
+  ];
+  let pdf = Buffer.from("%PDF-1.4\n");
+  const starts = objects.map((o, i) => {
+    const at = pdf.length;
+    pdf = Buffer.concat([pdf, Buffer.from(`${i + 1} 0 obj\n`), o, Buffer.from("\nendobj\n")]);
+    return at;
+  });
+  const xref = pdf.length;
+  pdf = Buffer.concat([
+    pdf,
+    Buffer.from(
+      `xref\n0 6\n0000000000 65535 f \n${starts.map((a) => `${String(a).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<</Size 6/Root 1 0 R/Encrypt 5 0 R/ID[<${id.toString("hex")}><${id.toString("hex")}>]>>\nstartxref\n${xref}\n%%EOF`,
+    ),
+  ]);
+  await newDocument(300, 200, "rgb");
+  await page.setInputFiles('input[accept^=".chitra,"]', { name: "locked.pdf", mimeType: "application/pdf", buffer: pdf });
+  const asks = page.locator('[role="dialog"][aria-label="Password"]');
+  await asks.waitFor({ timeout: 10000 });
+  await page.keyboard.type("wrong");
+  await page.keyboard.press("Enter");
+  await asks.locator("text=That is not its password").waitFor({ timeout: 10000 });
+  assert((await asks.locator("input").inputValue()) === "", "a wrong password is said, and asked for again");
+  await page.keyboard.type("open sesame");
+  await page.keyboard.press("Enter");
+  await page.locator('[role="dialog"][aria-label="Place PDF"] button.primary').click();
+  await rows.first().waitFor({ timeout: 10000 });
+  await page.waitForTimeout(800);
+  const pb = await page.locator("#engine-page").boundingBox();
+  const red = await page.evaluate(
+    ([px, py]) => {
+      const el = document.getElementById("engine-canvas");
+      const at = el.getBoundingClientRect();
+      const q = el.width / at.width;
+      return [...el.getContext("2d").getImageData((px - at.x) * q, (py - at.y) * q, 1, 1).data];
+    },
+    [pb.x + pb.width / 2, pb.y + pb.height / 2],
+  );
+  assert(red[0] > 200 && red[1] < 60, `with the right one its page is drawn (${red})`);
+
+  // A long list searched and let go of.
+  const many = Array.from({ length: 420 }, (_, i) => `<rect id="r${i}" x="${(i % 21) * 40}" y="${Math.floor(i / 21) * 28}" width="30" height="20" fill="hsl(${i} 60% 50%)"/>`).join("");
+  await newDocument(840, 560, "rgb");
+  await page.setInputFiles('input[accept^=".chitra,"]', { name: "many.svg", mimeType: "image/svg+xml", buffer: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="840" height="560">${many}</svg>`) });
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => (document.querySelector(".layer-list").scrollTop = 1e6));
+  await page.waitForTimeout(500);
+  const find = page.locator('input[aria-label="Find layers"]');
+  await find.fill("r41");
+  await page.waitForTimeout(400);
+  await find.fill("");
+  await page.waitForTimeout(500);
+  const there = await page.evaluate(() => {
+    const list = document.querySelector(".layer-list");
+    const v = list.getBoundingClientRect();
+    return [...list.querySelectorAll("li[data-id]")].filter((l) => l.getBoundingClientRect().top < v.bottom && l.getBoundingClientRect().bottom > v.top).length;
+  });
+  assert(there > 5, `the list is there again after a search (${there})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

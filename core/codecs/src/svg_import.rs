@@ -316,7 +316,20 @@ fn nested_deeper_than(data: &[u8], most: usize) -> bool {
     false
 }
 
+/// [`import_svg`], with its words as text layers wherever a text layer comes
+/// out as the reader drew them.
+pub fn import_svg_with_words(data: &[u8]) -> Result<ImportedSvg, String> {
+    WORDS.with(|w| w.set(true));
+    WORDS_LEFT.with(|n| n.set(0));
+    let got = import_svg(data);
+    WORDS.with(|w| w.set(false));
+    got
+}
+
 /// Bring an SVG in as shape layers.
+///
+/// Every text as the outlines it is set in; [`import_svg_with_words`] is
+/// what a drawing is placed by.
 pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // A compressed file is opened here rather than by the reader, so that
     // what it says is asked about like any other file's, and so that a
@@ -707,47 +720,6 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // named (Arial, "sans-serif") fell back to the generic serif,
         // which named a face nobody had, and the text was dropped (a file
         // of nothing but text was refused as holding nothing to draw).
-        // Which is said, where none of the names it asks for is here: words
-        // came in plain and wider than they were, with nothing to say why.
-        const ANY: [&str; 14] = [
-            "serif",
-            "sans-serif",
-            "monospace",
-            "cursive",
-            "fantasy",
-            "system-ui",
-            "ui-serif",
-            "ui-sans-serif",
-            "ui-monospace",
-            "ui-rounded",
-            "-apple-system",
-            "inherit",
-            "initial",
-            "unset",
-        ];
-        let here = |n: &str| {
-            fonts
-                .faces()
-                .any(|f| f.families.iter().any(|(o, _)| o.eq_ignore_ascii_case(n)))
-        };
-        let mut lacking: Vec<&String> = written
-            .iter()
-            .filter(|n| {
-                !ANY.contains(&n.to_ascii_lowercase().as_str()) && !n.contains(['"', '\\', '&'])
-            })
-            .collect();
-        lacking.sort();
-        if !lacking.is_empty()
-            && !lacking.iter().any(|n| here(n))
-            && data.windows(5).any(|w| w == b"<text" || w == b":text")
-        {
-            let named: Vec<String> = lacking.iter().take(3).map(|n| format!("“{n}”")).collect();
-            notes.push(format!(
-                "its words ask for {}, which {} not among the fonts here, and are set in DejaVu Sans: add the font first and place the file again to have them as they were",
-                named.join(" or "),
-                if lacking.len() == 1 { "is" } else { "are" },
-            ));
-        }
         fonts.set_serif_family("DejaVu Sans");
         fonts.set_sans_serif_family("DejaVu Sans");
         fonts.set_cursive_family("DejaVu Sans");
@@ -1008,6 +980,29 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     MASK_REGIONS.with(|r| r.borrow_mut().clear());
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
     MASK_REGIONS.with(|r| r.borrow_mut().clear());
+    // Said, where none of the names a text asks for is here: words came in
+    // plain and wider than they were, with nothing to say why.
+    let mut lacking = Vec::new();
+    families_lacked(tree.root(), &tree, &mut lacking);
+    if !lacking.is_empty() {
+        lacking.sort();
+        let named: Vec<String> = lacking.iter().take(3).map(|n| format!("“{n}”")).collect();
+        notes.push(format!(
+            "its words ask for {}, which {} not among the fonts here, and are set in DejaVu Sans: add the font first and place the file again to have them as they were",
+            named.join(" and "),
+            if lacking.len() == 1 { "is" } else { "are" },
+        ));
+    }
+    match WORDS_LEFT.with(|n| n.replace(0)) {
+        0 => {}
+        1 => notes.push(
+            "one of its texts is set in a way a text layer cannot be (each letter placed, on a path, outlined, or in a face only the file has), and comes in as shapes"
+                .into(),
+        ),
+        n => notes.push(format!(
+            "{n} of its texts are set in ways a text layer cannot be (each letter placed, on a path, outlined, or in a face only the file has), and come in as shapes"
+        )),
+    }
     let boxes = letters_as_boxes(tree.root());
     if !boxes.is_empty() {
         notes.push(format!(
@@ -1829,6 +1824,38 @@ fn written_letters(data: &[u8]) -> Vec<char> {
             set.into_iter().filter(|c| !c.is_control()).collect()
         })
         .unwrap_or_default()
+}
+
+/// The families asked for by a drawing's words that are set in the bundled
+/// face for want of any of them, by the first name each list gives. Judged
+/// of each list by itself: a drawing in two faces, one of them here, said
+/// nothing of the other.
+fn families_lacked(group: &usvg::Group, tree: &usvg::Tree, out: &mut Vec<String>) {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => families_lacked(g, tree, out),
+            usvg::Node::Text(t) => {
+                for span in t.chunks().iter().flat_map(|c| c.spans()) {
+                    let mut named = span.font().families().iter().filter_map(|f| match f {
+                        usvg::FontFamily::Named(n) => Some(n),
+                        _ => None,
+                    });
+                    let here = |n: &String| {
+                        tree.fontdb()
+                            .faces()
+                            .any(|f| f.families.iter().any(|(o, _)| o.eq_ignore_ascii_case(n)))
+                    };
+                    let first = named.clone().next();
+                    if let Some(first) = first.filter(|_| !named.any(here)) {
+                        if !out.contains(first) {
+                            out.push(first.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The letters of a drawing's words that no face at hand has, each once: the
@@ -6630,8 +6657,43 @@ fn walk(
                     ..place.clone()
                 };
                 let was = TEXT_BOX.with(|b| b.replace(t.bounding_box().to_non_zero_rect()));
+                let made = (got.groups.len(), got.pics.len());
+                let plain = place.fade.is_none();
                 walk(t.flattened(), opacity, clip, inside, None, got);
                 TEXT_BOX.with(|b| b.set(was));
+                // As words that can be edited, where they come out the same.
+                if WORDS.with(|w| w.get()) && got.shapes.len() > before {
+                    let words = (plain && made == (got.groups.len(), got.pics.len()))
+                        .then(|| crate::svg_words::live(t, opacity))
+                        .flatten()
+                        // (Several would each cast the shadow, or blend.)
+                        .filter(|nodes| {
+                            nodes.len() == 1
+                                || got.shapes[before].effects.is_empty()
+                                    && got.shapes[before].blend == chitrakar_doc::BlendMode::Normal
+                        });
+                    match words {
+                        Some(nodes) => {
+                            let gone = got.shapes.split_off(before);
+                            let stood = got.within[before];
+                            got.within.truncate(before);
+                            let cut = gone.iter().find_map(|n| n.mask.clone());
+                            for mut node in nodes {
+                                node.mask = cut.clone();
+                                node.blend = gone[0].blend;
+                                node.effects = gone[0].effects.clone();
+                                if !t.id().is_empty() {
+                                    node.name = t.id().to_string();
+                                }
+                                crate::svg_words::stand(&mut node, as_doc(stands));
+                                got.shapes.push(node);
+                                got.within.push(stood);
+                            }
+                            continue;
+                        }
+                        None => WORDS_LEFT.with(|n| n.set(n.get() + 1)),
+                    }
+                }
                 // Its outlines are named after it, where it has a name:
                 // they came in as so many layers called "Path".
                 if !t.id().is_empty() {
@@ -7636,6 +7698,10 @@ thread_local! {
     static CARRIED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Pictures the file carries that could not be read, this import.
     static REFUSED_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether texts come in as text layers where they can (`svg_words`),
+    /// and how many could not, this import.
+    static WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WORDS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Pictures of a kind the engine does not read (WebP, GIF), this import.
     static OTHER_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What reading filters had to leave out, this import.
@@ -7892,7 +7958,7 @@ fn rings_in(path: &usvg::Path, t: usvg::Transform) -> Vec<Ring> {
     rings
 }
 
-fn color_of(c: usvg::Color, alpha: f32) -> AuthoredColor {
+pub(crate) fn color_of(c: usvg::Color, alpha: f32) -> AuthoredColor {
     AuthoredColor::Srgb {
         r: c.red as f32 / 255.0,
         g: c.green as f32 / 255.0,

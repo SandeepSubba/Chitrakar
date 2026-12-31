@@ -251,7 +251,7 @@ export function ExportDialog({
   const beyondSvg = useMemo(
     () =>
       (JSON.parse(session.layers_json()) as { name: string; blend: string; visible: boolean }[])
-        .filter((l) => l.visible && ["LinearBurn", "LinearDodge", "VividLight", "LinearLight", "PinLight", "Subtract", "Divide"].includes(l.blend))
+        .filter((l) => l.visible && ["LinearBurn", "LinearDodge", "VividLight", "LinearLight", "PinLight", "Subtract", "Divide", "HardMix", "DarkerColor", "LighterColor"].includes(l.blend))
         .map((l) => l.name),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [session],

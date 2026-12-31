@@ -194,6 +194,38 @@ pub const OPEN_DRAWN_DEPTH: usize = 320;
 /// Whether a brush stroke's points and widths are numbers a page can
 /// carry: a mask stroke three billion wide was taken, and undoing a resize
 /// of the page after it stopped the engine.
+/// Whether what a clone layer held to a photograph lays down is lifted off
+/// that photograph and nothing round it, so that the two drawn by themselves
+/// are what they are on the page.
+fn takes_from_it_alone(photo: &Node, clone: &Node, strokes: &[PaintStroke]) -> bool {
+    let NodeKind::Raster(r) = &photo.kind else {
+        return false;
+    };
+    let Some(back) = photo.transform.inverted() else {
+        return false;
+    };
+    let t = back.compose(clone.transform);
+    let corners = r.corners.unwrap_or([
+        [0.0, 0.0],
+        [r.width as f32, 0.0],
+        [r.width as f32, r.height as f32],
+        [0.0, r.height as f32],
+    ]);
+    let far = |k: usize| {
+        let of = corners.map(|c| c[k]);
+        let least = of.iter().copied().fold(f32::INFINITY, f32::min);
+        (least, of.iter().copied().fold(f32::NEG_INFINITY, f32::max))
+    };
+    let ((x0, x1), (y0, y1)) = (far(0), far(1));
+    strokes.iter().filter(|s| !s.erase).all(|s| {
+        s.points.iter().all(|[x, y]| {
+            let (x, y) = (x + s.source[0], y + s.source[1]);
+            let (x, y) = (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f);
+            x >= x0 && x <= x1 && y >= y0 && y <= y1
+        })
+    })
+}
+
 fn stroke_within_reason(stroke: &PaintStroke) -> bool {
     let fine = |v: f32| v.is_finite() && v.abs() <= 1e9;
     stroke.points.iter().flatten().all(|&v| fine(v))
@@ -1180,8 +1212,11 @@ impl Document {
     /// none, which is nearly always.
     ///
     /// Not where the page itself is what a layer of the run works on or
-    /// reads (one held to an adjustment, a clone layer), nor where a live
-    /// copy draws one of them by itself.
+    /// reads (one held to an adjustment, a clone layer taking from outside
+    /// the photograph it is held to), nor where a live copy draws one of them
+    /// by itself. A photograph with a mask is drawn so as well where it has
+    /// been healed: laid through the mask over what was under it already, a
+    /// spot was half there in the half-clear part.
     pub fn runs_as_groups(&self) -> Option<Document> {
         let plain = |n: &Node| {
             matches!(
@@ -1207,11 +1242,19 @@ impl Document {
                     end += 1;
                 }
                 let base = self.nodes.get(&kids[i]);
+                let healed = || {
+                    kids[i + 1..end]
+                        .iter()
+                        .filter_map(|c| self.nodes.get(c))
+                        .any(|n| n.visible && matches!(n.kind, NodeKind::Clone { .. }))
+                };
                 if end > i + 1
                     && base.is_some_and(|b| {
                         b.visible
                             && b.opacity > 0.0
-                            && (b.blend != BlendMode::Normal || b.opacity < 1.0)
+                            && (b.blend != BlendMode::Normal
+                                || b.opacity < 1.0
+                                || b.mask.is_some() && healed())
                             && plain(b)
                     })
                     && kids[i + 1..end]
@@ -1221,8 +1264,12 @@ impl Document {
                     && !kids[i + 1..end]
                         .iter()
                         .filter_map(|c| self.nodes.get(c))
-                        .any(|n| {
-                            matches!(n.kind, NodeKind::Clone { .. } | NodeKind::Instance { .. })
+                        .any(|n| match &n.kind {
+                            NodeKind::Clone { strokes } => {
+                                !base.is_some_and(|b| takes_from_it_alone(b, n, strokes))
+                            }
+                            NodeKind::Instance { .. } => true,
+                            _ => false,
                         })
                 {
                     runs.push((*parent, i, end));
@@ -1261,12 +1308,20 @@ impl Document {
                 continue;
             }
             kids.splice(i..end, [id]);
+            let healed = run
+                .iter()
+                .filter_map(|c| doc.nodes.get(c))
+                .any(|n| n.visible && matches!(n.kind, NodeKind::Clone { .. }));
             let Some(base) = doc.nodes.get_mut(&run[0]) else {
                 continue;
             };
             let mut group = Node::group(&base.name);
             group.blend = std::mem::replace(&mut base.blend, BlendMode::Normal);
             group.opacity = std::mem::replace(&mut base.opacity, 1.0);
+            // (A copy of it alone keeps the mask it is drawn through.)
+            if healed && !copies.iter().any(|(_, of)| *of == run[0]) {
+                group.mask = base.mask.take();
+            }
             base.clipped = false;
             // A copy of it alone is drawn as it was, with them its own.
             for (copy, _) in copies.iter().filter(|(_, of)| *of == run[0]) {

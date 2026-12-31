@@ -877,6 +877,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-seventy-eighth, of other programs' files in and out again and of
+     healing: a heal or a clone is held to the photograph it is on, an SVG's words come
+     in as words, a PDF with a password asks for it, and Photoshop's Hard mix, Darker and
+     Lighter colour are here.
      The hundred-and-seventy-seventh, of large documents: motion and surface blur
      several times as fast, a Photoshop file of thousands of layers in seconds,
      drafts while a slider is dragged, and a layers list that draws what is seen.
@@ -13809,6 +13813,28 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-eighth audit (December 2026).** Other programs' files in and
+  out again, and the round before checked.
+  *Healing*: a heal or a clone begun on a photograph is clipped to it
+  (`place_on_photograph`), as red-eye fixes are, where it lay loose above: so it goes
+  with it moved, raised, copied and pasted, spots across the edge among them, and the
+  copy has its own. Spots on the photograph lying over the one healed first go to that
+  one's own layer (`clone_layer_for`), where they went under it. A photograph faded,
+  blended or masked and healed is drawn as one picture and then let through
+  (`Document::runs_as_groups`, where the spots take from that photograph alone:
+  `takes_from_it_alone`). It lies loose as before on no photograph, in a turned frame,
+  and where what it takes from is outside what the photograph is drawn on.
+  *SVG*: words come in as text layers (`core/codecs/src/svg_words.rs`), lines of one
+  block as one, wherever ours comes out with the box and the ink of the reader's; letters
+  placed one by one, on a path, outlined, stretched or in a face only the file carries stay
+  shapes, and it is said. A face that is not here is said for each list of names
+  (`families_lacked`), where one here kept the others quiet.
+  *PDF*: one locked with a password asks for it, as often as it takes, and keeps it
+  nowhere. *Photoshop*: Hard mix, Darker colour and Lighter colour, in and out.
+  *Of the round before*: the long layers list was blank once a search in it was let go of;
+  Print left the frames' sheets for one page where a layer lay on a frame.
+  Left: a TIFF of many pages opens at the first, unsaid; Photoshop's artboards come in as
+  groups; an SVG's groups and layers keep no names of their own.
   **A hundred-and-seventy-seventh audit (December 2026).** Large documents timed — a
   24-megapixel photograph with eight adjustments, a poster, a design of 1,559 layers,
   a map of 5,000 paths — and the round before checked.
@@ -14031,7 +14057,8 @@ without reading anything else.*
   Linear and Pin light, Subtract and Divide, on both renderers, in and out of a
   Photoshop file; a PDF is given a picture of the page to there, and an SVG the nearest
   it has, which the Export window says (`BlendMode::in_the_spec`).
-  Limits written down: Hard mix, Darker and Lighter colour are not here; Selective colour, a colour lookup's table, a stroke inside or
+  Limits written down: Hard mix, Darker and Lighter colour are not here (until the
+  hundred-and-seventy-eighth); Selective colour, a colour lookup's table, a stroke inside or
   astride its edge, a gradient's or a pattern's stroke or overlay, and satin are only
   said; a shadow in a colour is laid and not multiplied; a layer's Fill fades its
   effects with it (until the hundred-and-seventieth); there is no brush flow.
@@ -15261,7 +15288,7 @@ without reading anything else.*
   box. Limits: Sketch's shadows are left out and said; `marker-mid` stands
   between the pieces of an arc; geometry, dashes and transforms set by a style
   sheet's rules are not read; a skewed PDF pattern's pitch is a little out; a
-  PDF with a password cannot be opened.
+  PDF with a password cannot be opened (until the hundred-and-seventy-eighth).
   Its interface pass, phone and tablet: a press after typing lands though the
   keyboard was still composing the word and its box had scrolled away
   (`keepPressWhileComposing`); the colours used lately are as large as the

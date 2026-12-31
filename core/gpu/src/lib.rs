@@ -8270,6 +8270,9 @@ fn blend_index(mode: BlendMode) -> u32 {
         BlendMode::PinLight => 20,
         BlendMode::Subtract => 21,
         BlendMode::Divide => 22,
+        BlendMode::HardMix => 23,
+        BlendMode::DarkerColor => 24,
+        BlendMode::LighterColor => 25,
     }
 }
 
@@ -14543,6 +14546,9 @@ mod tests {
             BlendMode::PinLight,
             BlendMode::Subtract,
             BlendMode::Divide,
+            BlendMode::HardMix,
+            BlendMode::DarkerColor,
+            BlendMode::LighterColor,
         ];
         for mode in modes {
             let mut doc = Document::new(60, 40, ColorMode::Rgb);

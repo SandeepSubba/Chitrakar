@@ -367,16 +367,33 @@ impl WasmSession {
             .map_err(to_js)
     }
 
-    /// A clone layer into the frame the stroke begins in at (x, y), if any.
+    /// The heal or clone layer there is already for a stroke at a point,
+    /// with the clone layer `picked` picked.
+    pub fn clone_layer_for(&self, x: f32, y: f32, picked: f64) -> Option<f64> {
+        self.inner
+            .clone_layer_for(x, y, NodeId(picked as u64))
+            .map(|id| id.0 as f64)
+    }
+
+    /// A clone layer for a stroke begun at (x, y) and taking from
+    /// (`from_x`, `from_y`): held to the photograph there, or in the frame.
     pub fn add_clone_layer_at(
         &mut self,
         name: &str,
         x: f32,
         y: f32,
         above: Option<f64>,
+        from_x: f32,
+        from_y: f32,
     ) -> Result<f64, JsError> {
         self.inner
-            .add_clone_layer_above(name, x, y, above.map(|id| NodeId(id as u64)))
+            .add_clone_layer_above(
+                name,
+                x,
+                y,
+                above.map(|id| NodeId(id as u64)),
+                Some((from_x, from_y)),
+            )
             .map(|id| id.0 as f64)
             .map_err(to_js)
     }
