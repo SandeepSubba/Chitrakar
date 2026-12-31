@@ -877,6 +877,9 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-third, cutting out: a heal takes its tone from beside each part of
+     it, the mask in hand for the brush, a cut-out's own box, smooth edges from paths and
+     words, arrows that carry the selection, one page of several cropped, pages numbered.
      The hundred-and-eighty-second, a photographer's day: noise reduction that takes a
      high ISO's noise, a crop laid by its ratio, a camera's Adobe RGB, a shoot named and
      numbered, frames on a page left alone; and what is see-through as dark in a PDF as on
@@ -13829,6 +13832,30 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-third audit (December 2026).** A day of composites: people and
+  products cut out, skies put behind trees, masks painted and carried; and the round before
+  checked.
+  *Heal* (`HealTones` in core/render, `fs_heal_cells` on): the shift of tone is worked out by
+  cells of eight pixels and eased between, each leaning on what is round it where it has
+  little of the stroke's rim; and twice, the second time without what stands well off the
+  first. It was one shift for the whole stroke, and a hair healed along a cheek left a band.
+  *Masks*: one made of a selection is in hand (`maskHeld`): the brush brings back and the
+  eraser hides wherever they begin, where a stroke begun on the picture laid blue paint on it;
+  the button In the mask beside the brush, Edit under Mask, and a press on the mask's picture
+  in the list take it up, the layer's name puts it down. The selection goes as the mask is
+  made. A cut-out's box, size and middle are those of what shows (`held_bounds_of`), its
+  mask's own handles there while it is in hand.
+  *Selections*: feathering one softens that one, where it was kept for every one after;
+  Preferences alone says what a new one starts at. The arrows carry what is picked out while
+  a tool that picks out is in hand. A layer's shape, a path's or a word's, is traced through
+  the pixels (`trace_coverage`) and not round them in steps.
+  *Pages*: Page › Number the pages puts a number at each foot, which stays right as they are
+  moved; the crop of several pages is of the one in hand (`crop_page`).
+  *PDF*: a see-through colour over its opposite keeps its hue; past as many layers as are
+  looked under, the rest are taken to be on paper.
+  Left: no refining of hair, nor taking the old background's colour out of an edge; the
+  Wand's edge is of whole pixels; no lasso of straight lines (the Pen's path made a selection
+  does it); a fade inside a masked group is as dark in a PDF as it was.
   **A hundred-and-eighty-second audit (December 2026).** A photographer's day: raws of
   several speeds, camera JPEGs of every kind, retouching, a crop for a print, twenty files
   out; and the round before checked.
@@ -13852,8 +13879,6 @@ without reading anything else.*
   colours are shown, so black at half was 127 for the page's 188 and every shadow was as
   much too dark. Exact over white and greys, near over colours, where no one share is right
   for red, green and blue.
-  Left: a wire healed a piece at a time across a sky can leave its band two or three levels
-  darker; page numbers are typed by hand.
   **A hundred-and-eighty-first audit (December 2026).** Whole jobs of several pages (a
   card, a booklet of eight, six pictures alike), and the round before checked.
   *Pages* (`core/engine/src/pages.rs`): where frames stand says their order, so pages that

@@ -6,7 +6,7 @@
 //! person has scattered over the page stay where they were put.
 
 use super::{EngineError, Session};
-use chitrakar_doc::{Command, Node, NodeId, NodeKind, Transform};
+use chitrakar_doc::{Command, Node, NodeId, NodeKind, TextSpec, Transform};
 
 /// One page: which, and its box on the canvas.
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +64,105 @@ fn numbered(name: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// What a page's number is called among its layers, by which it is known.
+const NUMBER: &str = "Page number";
+
 impl Session {
+    /// A page's number, where [`Session::number_pages`] has given it one: the
+    /// layer, and how it is set.
+    fn number_on(&self, page: NodeId) -> Option<(NodeId, TextSpec)> {
+        self.doc.children_of(page).ok()?.iter().find_map(|id| {
+            let node = self.doc.node(*id).ok()?;
+            match &node.kind {
+                NodeKind::Text(spec) if node.name == NUMBER => Some((*id, spec.clone())),
+                _ => None,
+            }
+        })
+    }
+
+    /// Every page numbered at its foot, in the order they stand, as part of one
+    /// step. Set as the first that has a number is: moved or styled there, all
+    /// of them are when it is asked for again. A number goes on being its
+    /// page's as pages are added, moved and taken out (`settled`). Whether
+    /// anything was changed.
+    pub fn number_pages(&mut self) -> Result<bool, EngineError> {
+        let pages = self.pages();
+        let model = pages.iter().find_map(|p| {
+            let (id, spec) = self.number_on(p.id)?;
+            Some((p.size, spec, self.doc.node(id).ok()?.transform))
+        });
+        let mut cmds = Vec::new();
+        for (n, page) in pages.iter().enumerate() {
+            let [w, h] = page.size;
+            let (mut spec, at) = match &model {
+                // From the foot as that one is, and across the page if it is.
+                Some((of, spec, at)) => {
+                    let mut spec = spec.clone();
+                    if (spec.width - of[0]).abs() < 0.5 {
+                        spec.width = w;
+                    }
+                    let mut at = *at;
+                    at.f += h - of[1];
+                    (spec, at)
+                }
+                None => {
+                    let size = (h * 0.018).round().max(8.0);
+                    let dark = match &self.doc.node(page.id)?.kind {
+                        NodeKind::Artboard {
+                            background: Some(c),
+                            ..
+                        } => {
+                            let c = chitrakar_color::to_working(c);
+                            c.a > 0.5 && c.g < 0.2
+                        }
+                        _ => false,
+                    };
+                    let v = if dark { 1.0 } else { 0.0 };
+                    let fill = chitrakar_color::AuthoredColor::Srgb {
+                        r: v,
+                        g: v,
+                        b: v,
+                        a: 1.0,
+                    };
+                    let mut spec = TextSpec::new("1", size, fill);
+                    spec.align = chitrakar_doc::TextAlign::Center;
+                    spec.width = w;
+                    let foot = (h - h * 0.04 - size * 1.2).round();
+                    (spec, Transform::translation(0.0, foot))
+                }
+            };
+            spec.text = (n + 1).to_string();
+            spec.runs.clear();
+            match self.number_on(page.id) {
+                Some((id, was)) => {
+                    if was != spec {
+                        cmds.push(Command::SetKind {
+                            id,
+                            kind: Box::new(NodeKind::Text(spec)),
+                        });
+                    }
+                    if self.doc.node(id)?.transform != at {
+                        cmds.push(Command::SetTransform { id, transform: at });
+                    }
+                }
+                None => {
+                    let mut node = Node::text(NUMBER, spec);
+                    node.transform = at;
+                    cmds.push(Command::AddNode {
+                        parent: page.id,
+                        index: self.doc.children_of(page.id)?.len(),
+                        node: Box::new(node),
+                    });
+                }
+            }
+        }
+        if cmds.is_empty() {
+            return Ok(false);
+        }
+        self.apply_labeled(Command::Batch(cmds), Some("Number the pages".into()))?;
+        Ok(true)
+    }
+
     /// Whether the frames at the top are the document's pages. On a page with
     /// other things, covering little of it, they are photographs cropped by
     /// them: a flyer's second side came out the size of its picture.
@@ -259,6 +357,19 @@ impl Session {
             if numbered(&node.name) && node.name != name {
                 cmds.push(Command::SetName { id: page.id, name });
             }
+            // And its number at the foot, unless something else has been
+            // written there.
+            if let Some((id, mut spec)) = self.number_on(page.id) {
+                let number = (n + 1).to_string();
+                if spec.text != number && spec.text.parse::<u32>().is_ok() {
+                    spec.text = number;
+                    spec.runs.clear();
+                    cmds.push(Command::SetKind {
+                        id,
+                        kind: Box::new(NodeKind::Text(spec)),
+                    });
+                }
+            }
         }
         // And one over another in the layers as they come, so that a page's
         // row carried past another's says the same as this.
@@ -411,6 +522,16 @@ impl Session {
             node: Box::new(node),
         })?;
         let new = self.doc.children_of(root)?[index];
+        // Numbered as the page it is like is.
+        if let Some((id, _)) = self.number_on(like.id) {
+            let node = Box::new(self.doc.node(id)?.clone());
+            self.apply(Command::AddNode {
+                parent: new,
+                index: 0,
+                node,
+            })?;
+            self.merge_last();
+        }
         let more = self.stand_after(&pages, rows, even, at, &[new])?;
         Ok((new, 1 + more))
     }
@@ -554,6 +675,57 @@ impl Session {
             self.merge_last();
         }
         Ok(true)
+    }
+
+    /// One page of several cut down to a part of it, given from its corner:
+    /// what is on it stays where it is on it, and the pages after it close up.
+    pub fn crop_page(
+        &mut self,
+        id: NodeId,
+        [dx, dy]: [f32; 2],
+        size: [f32; 2],
+    ) -> Result<(), EngineError> {
+        let laid = self.pages_laid();
+        let node = self.doc.node(id)?;
+        let NodeKind::Artboard {
+            background,
+            export_scale,
+            ..
+        } = node.kind.clone()
+        else {
+            return Err(EngineError::BadCommand("that is no page".into()));
+        };
+        let [width, height] = size.map(|v| v.max(1.0));
+        let kind = Box::new(NodeKind::Artboard {
+            width,
+            height,
+            background,
+            export_scale,
+        });
+        let transform = node.transform.compose(Transform::translation(dx, dy));
+        let mut cmds = vec![
+            Command::SetKind { id, kind },
+            Command::SetTransform { id, transform },
+        ];
+        for on in self.doc.children_of(id)? {
+            let node = self.doc.node(*on)?;
+            let transform = Transform::translation(-dx, -dy).compose(node.transform);
+            cmds.push(Command::SetTransform { id: *on, transform });
+            // (A mask is written in the page's space, as a layer's place is.)
+            if let Some(mask) = &node.mask {
+                let mask = Self::carried_into(mask, Transform::translation(dx, dy));
+                cmds.push(Command::SetMask {
+                    id: *on,
+                    mask: mask.map(Box::new),
+                });
+            }
+        }
+        let label = format!("Crop to {width} \u{d7} {height}");
+        self.apply_labeled(Command::Batch(cmds), Some(label))?;
+        if laid.contains(&id) {
+            self.settle_pages(&laid)?;
+        }
+        Ok(())
     }
 
     /// The page a layer is or is on, one place earlier or later among them.

@@ -3705,6 +3705,11 @@ function fittedIn(host: HTMLElement, w: number, h: number): { zoom: number; cx: 
   return beside.zoom > above.zoom ? beside : above;
 }
 
+/** The kinds of layer a box round what their mask shows is as good as their
+ * own for: it is scaled, and never sized in numbers of its own as a frame, a
+ * shape or a block of words is. */
+const CUT_OUT = new Set(["raster", "group", "instance", "paint", "clone"]);
+
 /** The same region, carried `dx, dy` across the page — or null for one
  * this cannot move.
  *
@@ -4847,6 +4852,14 @@ export function App() {
   };
   const layerAt = (id: number | null | undefined) => (id == null ? undefined : layerOf.get(id));
   const [selected, setSelected] = useState<NodeId | null>(null);
+  /** The layer whose mask is in hand rather than its picture: the brush and
+   * the eraser work in it wherever they begin, and its box has the handles.
+   * As it is made of a selection, by a press on its picture in the list, or
+   * by the button beside the brush or under Mask. */
+  const [maskHeld, setMaskHeld] = useState<NodeId | null>(null);
+  useEffect(() => {
+    if (maskHeld !== null && maskHeld !== selected) setMaskHeld(null);
+  }, [selected, maskHeld]);
   const [cmyk, setCmyk] = useState(false);
   /** Which top-level menu is open, if any. */
   const [openMenu, setOpenMenu] = useState<MenuId | null>(
@@ -5854,11 +5867,12 @@ export function App() {
    * is one colour in a hundred pieces, and spreading never gets from
    * one piece to the next. */
   const [wandTouching, setWandTouching] = useState(true);
-  /** How far the edge of the next region picked is softened over. Kept
-   * here rather than read off the document so it carries from one
-   * region to the next, the way a brush size does. */
-  const selectionFeather = prefs.feather;
-  const setSelectionFeather = (v: number) => setPrefs({ feather: v });
+  /** How far the edge of what is picked out is softened over, as it is or
+   * as it is being typed. The region's own, and no other's: feathering one
+   * softened every one picked after it, in every document from then on, and
+   * a marquee's straight edge deleted as a blur with nothing to say why.
+   * What a new one starts at is asked for in Preferences (`prefs.feather`). */
+  const [selectionFeather, setSelectionFeather] = useState(0);
   /** The outline of what is picked out, in page coordinates, as the
    * engine flattens it — asked for rather than worked out again here,
    * since a rounded box, an ellipse and a freehand path each flatten
@@ -5996,9 +6010,10 @@ export function App() {
       if (s.take_dropped_preview()) {
         setStraightenOpen(false);
         setLevelling(false);
-        if (featherOpenRef.current) setSelectionFeather(featherWas.current);
+        featherOpenRef.current = false;
         setFeatherOpen(false);
       }
+      if (!featherTyped.current && !featherOpenRef.current) setSelectionFeather(s.selection_feather());
       // What is picked out, as the engine flattens it. Read on every
       // refresh because a page that turns carries the region round with
       // it: the ants have to follow.
@@ -6734,7 +6749,7 @@ export function App() {
           session.pick_matte_png(
             new Uint8Array(matte),
             id,
-            selectionFeather,
+            prefs.feather,
             "replace",
           );
           refresh(session);
@@ -6767,7 +6782,7 @@ export function App() {
     try {
       // The softness rides along in the pick rather than following it,
       // so one press of the button is one thing to undo.
-      session.pick_subject(id, subjectTolerance, selectionFeather, "replace");
+      session.pick_subject(id, subjectTolerance, prefs.feather, "replace");
       refresh(session);
     } catch (err) {
       alert(`Select subject: ${said(err)}`);
@@ -6791,7 +6806,7 @@ export function App() {
         alert("The subject was not picked: the document changed while it was looked for. Ask again.");
         return true;
       }
-      session.pick_matte_grey(matte, side, side, id, selectionFeather, "replace");
+      session.pick_matte_grey(matte, side, side, id, prefs.feather, "replace");
       refresh(session);
       return true;
     } catch (err) {
@@ -6839,21 +6854,12 @@ export function App() {
       alert(`Stroke: ${said(err)}`);
     }
   };
-  /** The softness regions were being given when the Feather window
-   * opened, which Cancel puts back. */
-  const featherWas = useRef(0);
-  /** The softness a region picked now is given: while Feather stands
-   * open, what it will put back as it is let go (a region drawn beside
-   * it lets it go), not the number typed into it — a finger's marquee
-   * beside the window took the cancelled 12. */
-  const newFeather = () => (featherOpenRef.current ? featherWas.current : selectionFeather);
   const openFeather = () => {
     if (!session) return;
     if (!session.selection_json() || session.selection_json() === "null") {
       alert("Pick something out first: there is no edge to soften yet.");
       return;
     }
-    featherWas.current = selectionFeather;
     // It opens on the region's own softness: on the last number typed
     // into it, a feather undone reopened saying 30, and pressing Feather
     // there did nothing.
@@ -6865,12 +6871,10 @@ export function App() {
     }
     setFeatherOpen(true);
   };
-  /** Feather let go of: its preview taken back, and the softness the
-   * next region is given put back too — set as the window was typed in,
-   * a cancelled window left it for the next marquee. */
+  /** Feather let go of: its preview taken back. */
   const cancelFeather = () => {
+    featherOpenRef.current = false;
     setFeatherOpen(false);
-    setSelectionFeather(featherWas.current);
     session?.cancel_preview();
     if (session) refresh(session);
   };
@@ -7035,6 +7039,15 @@ export function App() {
     try {
       if (hide && deleting) session.delete_in_region(selected);
       else session.mask_from_selection(selected, hide);
+      // (Not the hole Delete makes: what is painted next is paint.)
+      // The selection has done what it was for and goes, as elsewhere, in
+      // the same step: still there, it held the brush to itself, and nothing
+      // painted past its edge brought anything back.
+      if (!deleting) {
+        setMaskHeld(selected);
+        session.apply(JSON.stringify({ SetSelection: { selection: null } }));
+        session.merge_last();
+      }
       refresh(session);
     } catch (err) {
       alert(`Mask: ${said(err)}`);
@@ -11400,6 +11413,7 @@ export function App() {
         !heldByLock(picked.id as NodeId);
       const onMask =
         brushIn ||
+        (!!picked && maskInHand && !heldByLock(picked.id as NodeId)) ||
         !!picked &&
         picked.kind !== "paint" &&
         !heldByLock(picked.id as NodeId) &&
@@ -11590,7 +11604,7 @@ export function App() {
           !was ||
           was === "null" ||
           !((JSON.parse(was) as { feather?: number } | null)?.feather ?? 0);
-        if (fresh && newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
+        if (fresh && prefs.feather > 0 && session.feather_selection(prefs.feather) && picked) session.merge_last();
         // Picked sharp and softened again to just what it was: no step.
         if (session.history_mark() !== before && session.selection_json() === was) session.take_back();
         refresh(session);
@@ -11976,6 +11990,25 @@ export function App() {
     }
     setCropFrame(null);
     if (cw < 1 || ch < 1) return;
+    // Of a document of several pages, the page it is on.
+    const laid = pageIds.length > 1 ? (Array.from(session.pages_laid()) as NodeId[]) : [];
+    const on = laid
+      .map((id) => ({ id, b: session.bounds_of(id) }))
+      .find(({ b }) => b.length === 4 && cx + cw / 2 >= b[0] && cy + ch / 2 >= b[1] && cx + cw / 2 < b[0] + b[2] && cy + ch / 2 < b[1] + b[3]);
+    if (on) {
+      const [px, py, pw, ph] = on.b;
+      const [x0, y0] = [Math.max(px, cx), Math.max(py, cy)];
+      const [x1, y1] = [Math.min(px + pw, cx + cw), Math.min(py + ph, cy + ch)];
+      try {
+        session.crop_page(on.id, x0 - px, y0 - py, x1 - x0, y1 - y0);
+        refresh(session);
+        fitPage(on.id);
+      } catch (err) {
+        alert(`Crop: ${said(err)}`);
+      }
+      setTool("Move");
+      return;
+    }
     try {
       // Said in the history as what it was: a crop, where it read
       // "Resize canvas to 1382x983".
@@ -12026,7 +12059,13 @@ export function App() {
     return null;
   };
 
-  const wholePage = (): [number, number, number, number] => [0, 0, docSize[0], docSize[1]];
+  /** What a crop is of: the page, or of a document of several the one in
+   * hand. (It was laid over the middle of them all, and took the first away.) */
+  const wholePage = (): [number, number, number, number] => {
+    const at = pageIds.length > 1 ? pageHere() : null;
+    const b = at === null ? [] : session!.bounds_of(at);
+    return b.length === 4 ? [b[0], b[1], b[2], b[3]] : [0, 0, docSize[0], docSize[1]];
+  };
   /** The largest box of a ratio inside another, about its middle. */
   const heldTo = (f: [number, number, number, number], ratio: number | null): [number, number, number, number] => {
     if (!ratio) return f;
@@ -13002,7 +13041,7 @@ export function App() {
           !was ||
           was === "null" ||
           !((JSON.parse(was) as { feather?: number } | null)?.feather ?? 0);
-        if (fresh && newFeather() > 0 && session.feather_selection(newFeather()) && picked) session.merge_last();
+        if (fresh && prefs.feather > 0 && session.feather_selection(prefs.feather) && picked) session.merge_last();
         // Picked sharp and softened again to just what it was: no step.
         if (session.history_mark() !== before && session.selection_json() === was) session.take_back();
         refresh(session);
@@ -16481,6 +16520,19 @@ export function App() {
         }
         return;
       }
+      // With a tool that picks out in hand they move what is picked out, as
+      // they do elsewhere: the photograph went instead, a pixel a press, and
+      // a bare strip opened at the page's edge.
+      if (SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && !e.ctrlKey && !e.metaKey) {
+        const was = JSON.parse(session.selection_json()) as Mask | null;
+        const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
+        const moved = was && regionMoved(was, step[0] * k, step[1] * k);
+        if (moved) {
+          e.preventDefault();
+          run({ SetSelection: { selection: moved } });
+          return;
+        }
+      }
       // With nothing picked they move the view: zoomed in, nothing on the
       // keyboard did.
       if (selectionSet.length === 0) {
@@ -18163,7 +18215,7 @@ export function App() {
    * crop, and a handle sitting over the corner where a rect was about to
    * start would resize what is picked instead of drawing anything. */
   const grabbable = movable && tool === "Move";
-  const selBounds =
+  let selBounds: ArrayLike<number> | null =
     session && selected !== null && resizable
       ? session.bounds_of(selected)
       : null;
@@ -18173,6 +18225,10 @@ export function App() {
    * handles sit on the corners they actually move. */
   let selQuad: [number, number][] | null = null;
   let selLocal: [number, number, number, number] | null = null;
+  /** Whether that box is of what the layer's mask lets show, and not of all
+   * of it: a figure cut out of a photograph had the handles, the size and the
+   * middle of the whole photograph, most of it hidden and some off the page. */
+  let selHeld = false;
   /** One layer's own box as four screen-space corners, or null where it
    * has no box to draw. */
   const quadOf = (id: NodeId): [number, number][] | null => {
@@ -18253,6 +18309,13 @@ export function App() {
     const lb = session.local_bounds_of(selected);
     if (lb.length === 4) {
       selLocal = [lb[0], lb[1], lb[2], lb[3]];
+      if (selectedLayer!.has_mask && maskHeld !== selected && CUT_OUT.has(selectedLayer!.kind)) {
+        const held = session.held_bounds_of(selected);
+        if (held.length === 4) {
+          selLocal = [held[0], held[1], held[2], held[3]];
+          selHeld = true;
+        }
+      }
       // Draw against the document, so a layer inside a moved group is
       // outlined where it actually is.
       selParent = toTransform(session.parent_space_of(selected));
@@ -18265,12 +18328,19 @@ export function App() {
         view.y + (t.b * x + t.d * y + t.f) * view.zoom,
       ];
       selToScreen = toScreen;
+      const [x0, y0, x1, y1] = selLocal;
       selQuad = [
-        toScreen(lb[0], lb[1]),
-        toScreen(lb[2], lb[1]),
-        toScreen(lb[2], lb[3]),
-        toScreen(lb[0], lb[3]),
+        toScreen(x0, y0),
+        toScreen(x1, y0),
+        toScreen(x1, y1),
+        toScreen(x0, y1),
       ];
+      if (selHeld) {
+        const xs = [x0, x1].flatMap((x) => [y0, y1].map((y) => t.a * x + t.c * y + t.e));
+        const ys = [x0, x1].flatMap((x) => [y0, y1].map((y) => t.b * x + t.d * y + t.f));
+        const [left, top] = [Math.min(...xs), Math.min(...ys)];
+        selBounds = [left, top, Math.max(...xs) - left, Math.max(...ys) - top];
+      }
     }
   }
   /** The picked picture's four corners in its own space — top left round
@@ -18331,6 +18401,8 @@ export function App() {
       selectedKind = null;
     }
   }
+  /** Whether the picked layer's mask is what is in hand (`maskHeld`). */
+  const maskInHand = maskHeld !== null && maskHeld === selected && selectedMask !== null;
   /** The space the picked layer's mask is written in, for drawing it:
    * wanted whether or not the layer has a box of its own, since an
    * adjustment has none and a mask on one is a local adjustment. */
@@ -18640,7 +18712,7 @@ export function App() {
     selectedLayer?.kind === "adjustment" || selectedLayer?.kind === "filter";
   const selBox = ((): [number, number, number, number] | null => {
     if (!session || selected === null) return null;
-    const b = session.bounds_of(selected);
+    const b = selHeld && selBounds ? selBounds : session.bounds_of(selected);
     return b.length === 4 ? [b[0], b[1], b[2], b[3]] : null;
   })();
 
@@ -18932,6 +19004,7 @@ export function App() {
     // The page carried into the space the mask is written in: laid there
     // as it stands, an adjustment in a group moved or a page resized got
     // its mask over the group's own corner, a quarter of the picture.
+    setMaskHeld(selectedLayer.id as NodeId);
     const own = session.local_bounds_of(selectedLayer.id);
     const lb = own.length === 4 ? own : [0, 0, docSize[0], docSize[1]];
     const t =
@@ -19974,6 +20047,19 @@ export function App() {
       fitPage(page);
     } catch (err) {
       alert(`Move page: ${said(err)}`);
+    }
+  };
+
+  /** A number at the foot of every page, which goes on being right as they are
+   * moved: styled or moved on one, asked for again it is so on them all. */
+  const numberPages = () => {
+    if (!session) return;
+    letHeldGo();
+    try {
+      if (session.number_pages()) refresh(session);
+      else alert("Number the pages: they are numbered already. To set them all another way, change the number on the first page and choose this again.");
+    } catch (err) {
+      alert(`Number the pages: ${said(err)}`);
     }
   };
 
@@ -23480,6 +23566,7 @@ export function App() {
               item("duplicate-page", "duplicate", "Duplicate page", duplicatePage),
               item("page-earlier", "lower", "Move page earlier", () => movePage(false)),
               item("page-later", "raise", "Move page later", () => movePage(true)),
+              item("number-pages", "text", "Number the pages", numberPages),
             ]
           : []),
         SEP,
@@ -24765,6 +24852,7 @@ export function App() {
           }}
           onCancel={cancelFeather}
           onApply={() => {
+            featherOpenRef.current = false;
             setFeatherOpen(false);
             session?.commit_preview();
             refresh(session!);
@@ -25954,6 +26042,16 @@ export function App() {
                 </label>
               )}
               {!compact && tool === "Crop" && <label className="tool-option">Ratio {cropRatioBox}</label>}
+              {painting && selectedMask !== null && !heldByLock(selected) && (
+                <button
+                  className={maskInHand ? "mask-button active" : "mask-button"}
+                  aria-pressed={maskInHand}
+                  title="Work in the layer's mask: the brush brings back what it hides, the eraser hides more, and nothing is painted over"
+                  onClick={() => setMaskHeld(maskInHand ? null : selected)}
+                >
+                  In the mask
+                </button>
+              )}
               {(painting || cloning) && (
                 <>
                   <label className="tool-option">
@@ -27411,6 +27509,8 @@ export function App() {
           {(() => {
             const held = maskBox(selectedMask);
             if (!held || !maskParent || heldByLock(selected)) return null;
+            // (With the box round the cut-out, its handles are the cut-out's.)
+            if (selHeld) return null;
             // The mask's own space all the way to the page.
             const p = composeT(maskParent, held.transform);
             const at = (x: number, y: number): [number, number] => [
@@ -28032,6 +28132,7 @@ export function App() {
                   } else {
                     setSelected(l.id);
                     setMultiSel([]);
+                    if (!(e.target as Element).closest(".mask-pick")) setMaskHeld(null);
                   }
                 }}
               >
@@ -28181,8 +28282,13 @@ export function App() {
                 )}
                 {l.has_mask && (
                   <span
-                    className="kind"
-                    title="What this layer's mask lets through"
+                    className={maskInHand && l.id === selected ? "kind mask-pick held" : "kind mask-pick"}
+                    title={
+                      maskInHand && l.id === selected
+                        ? "This layer's mask, in hand: the brush brings back what it hides, the eraser hides more. Click the layer's name to have the layer again."
+                        : "What this layer's mask lets through: click to work on it with the brush, the eraser and its handles"
+                    }
+                    onClick={() => setMaskHeld(l.id as NodeId)}
                   >
                     {maskThumbs[l.id] ? (
                       <img
@@ -29063,6 +29169,14 @@ export function App() {
                     aria-label="Invert mask"
                   />
                   Invert mask
+                  <button
+                    className={maskInHand ? "mask-button active" : "mask-button"}
+                    aria-pressed={maskInHand}
+                    title="Work on the mask itself: its handles on the page, and the brush and the eraser in it"
+                    onClick={() => setMaskHeld(maskInHand ? null : selected)}
+                  >
+                    Edit
+                  </button>
                   <button
                     className="mask-button"
                     onClick={() => {

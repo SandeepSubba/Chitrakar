@@ -2078,5 +2078,22 @@ mod tests {
             }
         }
         assert!(worst.is_empty(), "{}", worst.join("\n"));
+        // And so is the last of very many, past as far as each is looked under.
+        let mut doc = Document::new(400, 100, ColorMode::Rgb);
+        for i in 0..400 {
+            let at = [(i % 40) as f32 * 10.0, (i / 40) as f32 * 10.0];
+            add(&mut doc, rect(8.0, 8.0, c(0.0, 0.0, 0.0, 0.5)), at);
+        }
+        let page = render_pdf_page(
+            &chitrakar_codecs::export_pdf_document(&doc).unwrap(),
+            0,
+            72.0,
+        )
+        .unwrap();
+        for (x, y) in [(4, 4), (394, 94)] {
+            let i = (y * page.width as usize + x) * 4;
+            let shown = 255 - i32::from(page.rgba8[i + 3]);
+            assert!((shown - 188).abs() < 4, "{shown} at {x}, {y}");
+        }
     }
 }

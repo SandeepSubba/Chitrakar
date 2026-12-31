@@ -15528,8 +15528,8 @@ impl Session {
     /// everything under it, together.
     pub fn pick_from_layer(&mut self, id: NodeId, how: &str) -> Result<(), EngineError> {
         let (w, h) = (self.doc.meta.width, self.doc.meta.height);
-        let inside = self.layer_inside(id)?;
-        let rings = chitrakar_render::trace_pixels(&inside, w, h);
+        let (cover, line) = self.layer_cover(id)?;
+        let rings = chitrakar_render::trace_coverage(&cover, line, w, h);
         let Some(region) = Self::region_of(rings, 0.0) else {
             return Err(EngineError::BadCommand(
                 "that layer covers nothing on the page".into(),
@@ -15550,6 +15550,12 @@ impl Session {
     /// judgement it makes is confined to the picture rather than let
     /// loose over the page around it.
     fn layer_inside(&self, id: NodeId) -> Result<Vec<bool>, EngineError> {
+        let (cover, line) = self.layer_cover(id)?;
+        Ok(cover.iter().map(|c| *c >= line && *c > 0.0).collect())
+    }
+
+    /// How much of each page pixel a layer covers, and how much is inside.
+    fn layer_cover(&self, id: NodeId) -> Result<(Vec<f32>, f32), EngineError> {
         let node = self.doc.node(id)?;
         let (opacity, visible, blend, effects) =
             (node.opacity, node.visible, node.blend, node.effects.clone());
@@ -15640,8 +15646,7 @@ impl Session {
         // said to cover nothing at all. At full strength — which is
         // most layers — the two are the same line.
         let peak = cover.iter().copied().fold(0.0f32, f32::max);
-        let line = peak * 0.5;
-        Ok(cover.iter().map(|c| *c >= line && *c > 0.0).collect())
+        Ok((cover, peak * 0.5))
     }
 
     /// Pick the subject out of a photograph: what stands in front of its
@@ -59654,6 +59659,51 @@ mod tests {
         s.undo().unwrap();
         s.undo().unwrap();
         assert_eq!((kids(&s, root), s.document().meta.width), (had, 300));
+        // Numbered, each goes on being its page's; and set another way on the
+        // first, all of them are when it is asked for again.
+        let mut s = Session::new(300, 200, ColorMode::Rgb);
+        let second = s.add_page(None).unwrap();
+        assert!(s.number_pages().unwrap());
+        assert!(!s.number_pages().unwrap());
+        let third = s.add_page(None).unwrap();
+        let numbers = |s: &Session| -> Vec<String> {
+            let on = |id| {
+                let kids = s.document().children_of(id).unwrap();
+                match &s.document().node(kids[0]).unwrap().kind {
+                    NodeKind::Text(t) => format!("{} {}", t.text, t.size),
+                    _ => "none".into(),
+                }
+            };
+            s.pages_in_order().into_iter().map(on).collect()
+        };
+        assert_eq!(numbers(&s), ["1 8", "2 8", "3 8"]);
+        assert!(s.move_page(third, false).unwrap());
+        s.delete_layers(&[second]).unwrap();
+        assert_eq!(numbers(&s), ["1 8", "2 8"]);
+        let first = s.pages_in_order()[0];
+        let number = s.document().children_of(first).unwrap()[0];
+        let NodeKind::Text(mut spec) = s.document().node(number).unwrap().kind.clone() else {
+            unreachable!()
+        };
+        spec.size = 12.0;
+        s.apply(Command::SetKind {
+            id: number,
+            kind: Box::new(NodeKind::Text(spec)),
+        })
+        .unwrap();
+        assert!(s.number_pages().unwrap());
+        assert_eq!(numbers(&s), ["1 12", "2 12"]);
+        // One page cropped is cut to that part of it, what is on it staying
+        // where it is on it, and the next closes up.
+        let was = s.pages_in_order();
+        let [x0, y0, ..] = at(&s, number);
+        s.crop_page(was[0], [20.0, 10.0], [150.0, 190.0]).unwrap();
+        assert_eq!(at(&s, was[0]), [0.0, 0.0, 150.0, 190.0]);
+        assert_eq!(at(&s, was[1])[0], 170.0);
+        let [x1, y1, ..] = at(&s, number);
+        assert!((x0 - x1 - 20.0).abs() < 0.01 && (y0 - y1 - 10.0).abs() < 0.01);
+        s.undo().unwrap();
+        assert_eq!(at(&s, was[1])[0], 320.0);
         // Frames drawn on a page are no pages of it: one made wider, or one of
         // two taken out, leaves the canvas and the other where they are.
         let mut s = Session::new(1200, 800, ColorMode::Rgb);

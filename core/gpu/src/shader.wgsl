@@ -2328,20 +2328,22 @@ fn fs_heal_terms_aside(in: ImageOut) -> Sums {
     return out;
 }
 
-// Sixteen by sixteen texels of the pair before into one of the pair
-// after. Past the edge of what is being added up is nothing, rather than
-// whatever a load out of bounds would return.
+// `params.x` by as many texels of the pair before into one of the pair after,
+// `params.yz` being how far the first of them is past the first cell's corner.
+// Past the edge of what is being added up is nothing, rather than whatever a
+// load out of bounds would return.
 @fragment
 fn fs_heal_sum(in: ImageOut) -> Sums {
     let size = vec2i(textureDimensions(image));
-    let base = vec2i(floor(in.pos.xy)) * 16;
+    let by = i32(in.params.x);
+    let base = vec2i(floor(in.pos.xy)) * by - vec2i(in.params.yz);
     var out: Sums;
     out.lifted = vec4f(0.0);
     out.under = vec4f(0.0);
-    for (var j = 0; j < 16; j++) {
-        for (var i = 0; i < 16; i++) {
+    for (var j = 0; j < by; j++) {
+        for (var i = 0; i < by; i++) {
             let at = base + vec2i(i, j);
-            if at.x < size.x && at.y < size.y {
+            if all(at >= vec2i(0)) && all(at < size) {
                 out.lifted += textureLoad(image, at, 0);
                 out.under += textureLoad(mask_tex, at, 0);
             }
@@ -2350,18 +2352,81 @@ fn fs_heal_sum(in: ImageOut) -> Sums {
     return out;
 }
 
-// The shift the sums say, written beside the stroke's coverage: the
-// average of what is under it less the average of what it lifts, which
-// is nothing where either average has nothing in it.
+// Between the middles of the four cells round a point (`eased` in
+// core/render), `p` counted from the first cell's middle.
+fn heal_eased(cells: texture_2d<f32>, p: vec2f) -> vec3f {
+    let last = vec2i(textureDimensions(cells)) - vec2i(1);
+    let low = floor(p);
+    let f = p - low;
+    let i = vec2i(low);
+    let a = textureLoad(cells, clamp(i, vec2i(0), last), 0).rgb;
+    let b = textureLoad(cells, clamp(i + vec2i(1, 0), vec2i(0), last), 0).rgb;
+    let c = textureLoad(cells, clamp(i + vec2i(0, 1), vec2i(0), last), 0).rgb;
+    let d = textureLoad(cells, clamp(i + vec2i(1, 1), vec2i(0), last), 0).rgb;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// How far a tone is believed beside another: half, as far off as `by`.
+fn heal_believed(own: vec3f, near: vec3f, by: f32) -> f32 {
+    let off = abs(own - near);
+    let far = max(off.r, max(off.g, off.b)) / by;
+    return 1.0 / (1.0 + far * far);
+}
+
+// Each pixel's share again, now that a tone has been found: what stands well
+// off it counts for little. `params.x` is how wide the cells are, `params.yz`
+// where the pixels' first is, counted from the first cell's corner, and
+// `params.w` how far off is half believed.
+@fragment
+fn fs_heal_weigh(in: ImageOut) -> Sums {
+    let at = vec2i(floor(in.pos.xy));
+    var out: Sums;
+    out.lifted = textureLoad(image, at, 0);
+    out.under = textureLoad(mask_tex, at, 0);
+    if out.lifted.a <= 0.0 || out.under.a <= 0.0 {
+        return out;
+    }
+    let own = out.under.rgb / out.under.a - out.lifted.rgb / out.lifted.a;
+    let tone = heal_eased(backdrop, (in.pos.xy + in.params.yz) / in.params.x - 0.5);
+    let k = heal_believed(own, tone, in.params.w);
+    out.lifted *= k;
+    out.under *= k;
+    return out;
+}
+
+// Each cell's shift: the average of what is under it less the average of what
+// it lifts, as far as it has any of the rim, and the rest what the size after
+// it says there (`HealTones` in core/render). `params.x` is how much of the
+// rim it takes to be told by its own as much as by that, none for the whole of
+// the stroke; `params.y` how far from it its own is half believed;
+// `params.zw` where its first cell is among those of the size after.
+@fragment
+fn fs_heal_settle(in: ImageOut) -> @location(0) vec4f {
+    let at = vec2i(floor(in.pos.xy));
+    let lifted = textureLoad(image, at, 0);
+    let under = textureLoad(mask_tex, at, 0);
+    let top = in.params.x <= 0.0;
+    var near = vec3f(0.0);
+    if !top {
+        near = heal_eased(backdrop, (vec2f(at) + in.params.zw + 0.5) / 2.0 - 0.5);
+    }
+    if lifted.a <= 0.0 || under.a <= 0.0 {
+        return vec4f(near, 0.0);
+    }
+    let own = under.rgb / under.a - lifted.rgb / lifted.a;
+    if top {
+        return vec4f(own, 0.0);
+    }
+    let weight = min(lifted.a, under.a) * heal_believed(own, near, in.params.y);
+    return vec4f(near + (own - near) * (weight / (weight + in.params.x)), 0.0);
+}
+
+// The shift the cells say, written beside the stroke's coverage: `params.x`
+// is how wide they are, `params.yz` the first of them.
 @fragment
 fn fs_heal_spread(in: ImageOut) -> @location(0) vec4f {
     let cover = textureSampleLevel(image, image_sampler, in.uv, 0.0).a;
-    let lifted = textureLoad(mask_tex, vec2i(0), 0);
-    let under = textureLoad(backdrop, vec2i(0), 0);
-    var shift = vec3f(0.0);
-    if lifted.a > 0.0 && under.a > 0.0 {
-        shift = under.rgb / under.a - lifted.rgb / lifted.a;
-    }
+    let shift = heal_eased(mask_tex, in.pos.xy / in.params.x - 0.5 - in.params.yz);
     return vec4f(shift, cover);
 }
 

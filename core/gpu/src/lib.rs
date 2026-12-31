@@ -412,6 +412,8 @@ pub struct GpuRenderer {
     /// sums say, written beside the stroke's coverage.
     heal_terms: wgpu::RenderPipeline,
     heal_sum: wgpu::RenderPipeline,
+    heal_settle: wgpu::RenderPipeline,
+    heal_weigh: wgpu::RenderPipeline,
     heal_spread: wgpu::RenderPipeline,
     /// A clone layer's strokes onto a surface of its own, for a clone
     /// layer wearing an effect; and a heal's terms read the same way.
@@ -1312,20 +1314,43 @@ impl GpuRenderer {
         // texture the brush pass left it on, the region it carries, and
         // what is under it and under its source, off the copy.
         let heal_terms = summing("heal terms", "fs_heal_terms", &pipeline_layout);
-        // Sixteen by sixteen of those into one, again and again.
-        let sums_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sums"),
-            bind_group_layouts: &[&layout, &sums_layout, &sums_layout],
+        // Those into cells, and the cells two by two, again and again.
+        // Down again, each cell's shift out of its own and the size after's.
+        let settle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("heal settle"),
+            bind_group_layouts: &[&layout, &sums_layout, &sums_layout, &sums_layout],
             push_constant_ranges: &[],
         });
-        let heal_sum = summing("heal sum", "fs_heal_sum", &sums_pipeline);
+        let heal_sum = summing("heal sum", "fs_heal_sum", &settle_layout);
+        let heal_weigh = summing("heal weigh", "fs_heal_weigh", &settle_layout);
+        let heal_settle = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("heal settle"),
+            layout: Some(&settle_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_image"),
+                compilation_options: Default::default(),
+                buffers: std::slice::from_ref(&vertex_layout),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_heal_settle"),
+                compilation_options: Default::default(),
+                targets: std::slice::from_ref(&sums_target),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         // And the shift the last of them says, beside the coverage.
         let heal_spread = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("heal spread"),
             layout: Some(
                 &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("heal spread"),
-                    bind_group_layouts: &[&layout, &texture_layout, &sums_layout, &sums_layout],
+                    bind_group_layouts: &[&layout, &texture_layout, &sums_layout],
                     push_constant_ranges: &[],
                 }),
             ),
@@ -1477,6 +1502,8 @@ impl GpuRenderer {
             clone,
             heal_terms,
             heal_sum,
+            heal_settle,
+            heal_weigh,
             heal_spread,
             clone_aside,
             twice,
@@ -1608,53 +1635,39 @@ impl GpuRenderer {
         textures: &[wgpu::BindGroup],
         quads: &wgpu::Buffer,
     ) {
-        // A pair of textures a level, the first the rectangle's size and
-        // each after it a sixteenth of the one before along each side,
-        // down to a single texel.
-        let mut size = (h.rect.x1 - h.rect.x0, h.rect.y1 - h.rect.y0);
-        let mut levels = Vec::new();
-        loop {
-            let pair: Vec<_> = (0..2)
-                .map(|_| {
-                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("heal sums"),
-                        size: wgpu::Extent3d {
-                            width: size.0,
-                            height: size.1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: SUMS_FORMAT,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    });
-                    let view = texture.create_view(&Default::default());
-                    let read = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("heal sums"),
-                        layout: &self.sums_layout,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        }],
-                    });
-                    (view, read)
-                })
-                .collect();
-            levels.push(pair);
-            if size == (1, 1) {
-                break;
-            }
-            size = (size.0.div_ceil(16), size.1.div_ceil(16));
-        }
+        let sums = |size: [u32; 2]| {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("heal sums"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SUMS_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let read = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("heal sums"),
+                layout: &self.sums_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            (view, read)
+        };
         fn onto(
             pair: &[(wgpu::TextureView, wgpu::BindGroup)],
         ) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 2] {
             [0, 1].map(|k| {
                 Some(wgpu::RenderPassColorAttachment {
-                    view: &pair[k].0,
+                    view: &pair.get(k)?.0,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1663,33 +1676,72 @@ impl GpuRenderer {
                 })
             })
         }
-        for (n, pair) in levels.iter().enumerate() {
+        let pass_onto = |encoder: &mut wgpu::CommandEncoder,
+                         pair: &[(wgpu::TextureView, wgpu::BindGroup)],
+                         pipeline: &wgpu::RenderPipeline,
+                         reads: [&wgpu::BindGroup; 3],
+                         quad: &std::ops::Range<u32>| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("heal sums"),
-                color_attachments: &onto(pair),
+                color_attachments: &onto(pair)[..pair.len()],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, whole, &[]);
-            if n == 0 {
-                pass.set_pipeline(if aside {
-                    &self.heal_terms_aside
-                } else {
-                    &self.heal_terms
-                });
-                pass.set_bind_group(1, &scratch[0].1, &[]);
-                pass.set_bind_group(2, h.region.map_or(&self.open, |at| &textures[at]), &[]);
-                pass.set_bind_group(3, backdrop, &[]);
-            } else {
-                pass.set_pipeline(&self.heal_sum);
-                pass.set_bind_group(1, &levels[n - 1][0].1, &[]);
-                pass.set_bind_group(2, &levels[n - 1][1].1, &[]);
+            for (i, group) in (1..).zip(reads) {
+                pass.set_bind_group(i, group, &[]);
             }
             pass.set_vertex_buffer(0, quads.slice(..));
-            pass.draw(h.quad.clone(), 0..1);
+            pass.draw(quad.clone(), 0..1);
+        };
+        // A pair of textures the rectangle's size: each pixel's share.
+        let pair = |size: [u32; 2]| [sums(size), sums(size)];
+        let size = [h.rect.x1 - h.rect.x0, h.rect.y1 - h.rect.y0];
+        let mut terms = pair(size);
+        pass_onto(
+            encoder,
+            &terms,
+            if aside {
+                &self.heal_terms_aside
+            } else {
+                &self.heal_terms
+            },
+            [
+                &scratch[0].1,
+                h.region.map_or(&self.open, |at| &textures[at]),
+                backdrop,
+            ],
+            &h.quad,
+        );
+        // Twice, the second time by what the first says of each pixel.
+        let mut round = sums([1, 1]);
+        for again in [false, true] {
+            if again {
+                let weighed = pair(size);
+                let reads = [&terms[0].1, &terms[1].1, &round.1];
+                pass_onto(encoder, &weighed, &self.heal_weigh, reads, &h.weigh);
+                terms = weighed;
+            }
+            // Added up into cells, and those two by two down to a single one.
+            let mut levels = Vec::new();
+            for size in &h.sizes {
+                let next = pair(size.of);
+                let from = levels.last().unwrap_or(&terms);
+                let reads = [&from[0].1, &from[1].1, &from[1].1];
+                pass_onto(encoder, &next, &self.heal_sum, reads, &size.sum);
+                levels.push(next);
+            }
+            // And down again, the whole's first.
+            round = sums([1, 1]);
+            for (size, pair) in h.sizes.iter().zip(&levels).rev() {
+                let next = [sums(size.of)];
+                let reads = [&pair[0].1, &pair[1].1, &round.1];
+                pass_onto(encoder, &next, &self.heal_settle, reads, &size.settle);
+                [round] = next;
+            }
         }
-        let last = levels.last().expect("at least the first level");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("heal spread"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1707,10 +1759,9 @@ impl GpuRenderer {
         pass.set_pipeline(&self.heal_spread);
         pass.set_bind_group(0, whole, &[]);
         pass.set_bind_group(1, &scratch[0].1, &[]);
-        pass.set_bind_group(2, &last[0].1, &[]);
-        pass.set_bind_group(3, &last[1].1, &[]);
+        pass.set_bind_group(2, &round.1, &[]);
         pass.set_vertex_buffer(0, quads.slice(..));
-        pass.draw(h.quad.clone(), 0..1);
+        pass.draw(h.spread.clone(), 0..1);
     }
 
     fn draw(&self, width: u32, height: u32, scene: &Scene) -> Surface {
@@ -5960,15 +6011,16 @@ fn stroke_segments(
 
 /// The passes a healing stroke needs before it can go down.
 ///
-/// The colour a heal takes is the difference between two averages over
-/// the whole stroke — of what is under it and of what it lifts — and
-/// every pixel of it waits on both. So: one pass writes each pixel's
+/// The colour a heal takes is the difference between two averages of the
+/// stroke's rim by there — of what is under it and of what it lifts —
+/// and every pixel of it waits on both. So: one pass writes each pixel's
 /// share of the two sums (weighed by the stroke's coverage and by the
 /// pixel's own alpha, so a pixel that is barely there is barely any of
 /// the average) into a pair of full-precision textures the size of
-/// `rect`, a few more add them up sixteen by sixteen until one texel is
-/// left, and a last one writes the shift that texel says beside the
-/// stroke's coverage, which is what the stroke is laid from.
+/// `rect`, a few more add them up into cells and those two by two until
+/// one is left, as many again work out each cell's shift from the whole
+/// down (`HealTones` in core/render), and a last one writes it beside
+/// the stroke's coverage, which is what the stroke is laid from.
 #[derive(Clone)]
 struct Healing {
     /// A quad over the whole surface, drawn by every one of those
@@ -5980,6 +6032,20 @@ struct Healing {
     region: Option<usize>,
     /// The part of the surface the sums are taken over.
     rect: chitrakar_render::ClipRect,
+    /// The cells' sizes, the finest first.
+    sizes: Vec<HealCells>,
+    /// The quads of the pass that weighs the shares again, and the last.
+    weigh: std::ops::Range<u32>,
+    spread: std::ops::Range<u32>,
+}
+
+/// One size of cell: how many there are, and the quads that add them up
+/// and that settle their shifts.
+#[derive(Clone)]
+struct HealCells {
+    of: [u32; 2],
+    sum: std::ops::Range<u32>,
+    settle: std::ops::Range<u32>,
 }
 
 /// What a healing stroke averages over, and the quad its passes draw:
@@ -6064,7 +6130,56 @@ fn healing(
         grad,
         [steps[0] as f32, steps[1] as f32, 0.0],
     ));
-    Some(Healing { quad, region, rect })
+    let mut flat = |params: [f32; 4]| {
+        out.push(page_quad(
+            (whole, out.surface),
+            1.0,
+            params,
+            NO_MASK,
+            [0.0; 3],
+        ))
+    };
+    let cell = chitrakar_render::HEAL_CELL;
+    let lend = chitrakar_render::heal_lend(t);
+    let mut first = [rect.x0 / cell, rect.y0 / cell];
+    let mut last = [(rect.x1 - 1) / cell, (rect.y1 - 1) / cell];
+    let spread = flat([cell as f32, first[0] as f32, first[1] as f32, 0.0]);
+    // How far the first of what is added up is past the first cell's corner.
+    let mut past = [rect.x0 % cell, rect.y0 % cell];
+    let weigh = flat([
+        cell as f32,
+        past[0] as f32,
+        past[1] as f32,
+        chitrakar_render::HEAL_STRAY,
+    ]);
+    let mut by = cell;
+    let mut sizes = Vec::new();
+    loop {
+        let of = [last[0] - first[0] + 1, last[1] - first[1] + 1];
+        let sum = flat([by as f32, past[0] as f32, past[1] as f32, 0.0]);
+        let top = of == [1, 1];
+        past = first.map(|v| v % 2);
+        let settle = flat([
+            if top { 0.0 } else { lend },
+            chitrakar_render::HEAL_APART,
+            past[0] as f32,
+            past[1] as f32,
+        ]);
+        sizes.push(HealCells { of, sum, settle });
+        if top {
+            break;
+        }
+        by = 2;
+        (first, last) = (first.map(|v| v / 2), last.map(|v| v / 2));
+    }
+    Some(Healing {
+        quad,
+        region,
+        rect,
+        sizes,
+        weigh,
+        spread,
+    })
 }
 
 /// The region a brush stroke was laid inside, rasterized over the box

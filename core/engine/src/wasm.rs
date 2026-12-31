@@ -959,6 +959,16 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    pub fn crop_page(&mut self, id: f64, dx: f32, dy: f32, w: f32, h: f32) -> Result<(), JsError> {
+        self.inner
+            .crop_page(NodeId(id as u64), [dx, dy], [w, h])
+            .map_err(to_js)
+    }
+
+    pub fn number_pages(&mut self) -> Result<bool, JsError> {
+        self.inner.number_pages().map_err(to_js)
+    }
+
     pub fn pages_in_order(&self) -> Vec<f64> {
         self.inner
             .pages_in_order()
@@ -1238,6 +1248,11 @@ impl WasmSession {
     /// when it has changed. A grainy region's is megabytes of numbers,
     /// and written, read and laid out again after every dab of a brush
     /// it was most of what the dab cost.
+    pub fn selection_feather(&self) -> f32 {
+        let region = self.inner.document().selection();
+        region.map_or(0.0, |m| m.feather)
+    }
+
     pub fn selection_outline_mark(&self) -> String {
         use std::hash::{Hash, Hasher};
         let mut mark = std::collections::hash_map::DefaultHasher::new();
@@ -2095,6 +2110,14 @@ impl WasmSession {
     }
 
     /// Local-space bounds of a node as `[x0, y0, x1, y1]`; empty if none.
+    /// The part of [`Self::local_bounds_of`] a layer's mask lets show; empty
+    /// where that is all of it, or no box.
+    pub fn held_bounds_of(&self, id: f64) -> Vec<f32> {
+        chitrakar_render::held_bounds_of(self.inner.document(), NodeId(id as u64))
+            .map(|b| b.to_vec())
+            .unwrap_or_default()
+    }
+
     pub fn local_bounds_of(&self, id: f64) -> Vec<f32> {
         self.inner
             .local_bounds_of(NodeId(id as u64))

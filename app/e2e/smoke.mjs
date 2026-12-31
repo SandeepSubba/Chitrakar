@@ -3506,7 +3506,7 @@ assert(
   assert((await canvasPixel(400, 200))[3] === 0, "and what it did not is hidden");
   assert(
     (await page
-      .locator('.panel ul li [title="What this layer\'s mask lets through"]')
+      .locator('.panel ul li .mask-pick')
       .count()) === 1,
     "the row marks the mask it now carries",
   );
@@ -12980,6 +12980,12 @@ assert(
   await page.waitForTimeout(300);
   await page.mouse.click(...at(200, 150));
   await page.waitForTimeout(200);
+  // Inside out it is still a region: the ants run round the page as
+  // well as round the hole, and it can still be added to.
+  assert(
+    (await page.locator(".ants polygon:not(.under)").count()) === 2,
+    "the ants run round both the page and the hole in it",
+  );
   await menuClick("Layer", "Reveal selection");
   await page.waitForTimeout(450);
   assert(
@@ -12987,12 +12993,7 @@ assert(
     "inverted, the region it was is now the part held back",
   );
   assert(await isRed(300, 250), "and the rest of the page shows");
-  // Inside out it is still a region: the ants run round the page as
-  // well as round the hole, and it can still be added to.
-  assert(
-    (await page.locator(".ants polygon:not(.under)").count()) === 2,
-    "the ants run round both the page and the hole in it",
-  );
+  assert((await page.locator(".ants").count()) === 0, "the selection has gone into the mask");
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
 
@@ -14401,7 +14402,7 @@ assert(
     (await page
       .locator(".panel ul li", { hasText: "Exposure" })
       .first()
-      .locator('[title="What this layer\'s mask lets through"]')
+      .locator('.mask-pick')
       .count()) === 1,
     "and the row says it is holding a mask",
   );
@@ -17937,7 +17938,7 @@ assert(
   await page.locator(".panel ul li").nth(1).click();
   await page.click("text=Rect mask");
   await page.waitForTimeout(250);
-  const masked = () => page.locator(".panel ul li").nth(1).locator('[title="What this layer\'s mask lets through"]').count();
+  const masked = () => page.locator(".panel ul li").nth(1).locator('.mask-pick').count();
   assert((await masked()) === 1, "the bottom layer wears a mask");
   // The top one multiplied.
   await page.locator(".panel ul li").first().click();
@@ -23156,7 +23157,7 @@ assert(
     gridBox && gridBox.width > hostBox.width * 0.9 && gridBox.height > hostBox.height * 0.9,
     `the grid is laid over the whole canvas (${gridBox?.width}×${gridBox?.height} of ${hostBox.width}×${hostBox.height})`,
   );
-  await menuClick("View", "Grid of 32 px");
+  await menuClick("View", "No grid");
   await page.waitForTimeout(150);
 
   // The Node tool's dots on a turned path are on its corners.
@@ -33921,6 +33922,141 @@ assert(
   for (let i = 0; i < 40 && got.length < 2; i++) await page.waitForTimeout(100);
   page.off("download", onDownload);
   assert(got.join() === "Smith wedding-001.jpg,Smith wedding-002.jpg", `a shoot under one name (${got})`);
+}
+
+// 9gu. The hundred-and-eighty-third audit. Pages are numbered at the foot, and
+// the numbers go on being right as pages are made again and moved; a ratio
+// picked for the crop is of the page in hand and cuts that one. A selection
+// feathered is the only one that is; the arrows carry what is picked out, and
+// not the photograph under it. A cut-out has a box round what shows; its mask
+// in hand is what the brush paints in wherever it begins, and not blue over the
+// picture. A path made a selection is as smooth as the path.
+{
+  await newDocument(400, 300, "rgb");
+  await menuClick("Page", "Add a page");
+  await menuClick("Page", "Number the pages");
+  await page.waitForTimeout(200);
+  await menuClick("Page", "Duplicate page");
+  await page.waitForTimeout(300);
+  await menuClick("Page", "Move page earlier");
+  await page.waitForTimeout(300);
+  const rows = page.locator(".layer-list li[data-id]");
+  const said = [];
+  for (const name of ["Page 1", "Page 2", "Page 3"]) {
+    const row = page.locator(".layer-list li[data-id]", { has: page.locator(".layer-name", { hasText: new RegExp(`^${name}$`) }) });
+    await row.locator(".layer-name").click();
+    await page.waitForTimeout(100);
+    if (!(await page.locator(".layer-list li.selected + li .layer-name", { hasText: "Page number" }).count())) await row.locator("button").first().click();
+    const under = page.locator(".layer-list li.selected + li .layer-name");
+    await under.click();
+    await page.waitForTimeout(150);
+    said.push(await page.locator(".panel textarea").first().inputValue());
+  }
+  assert(said.join() === "1,2,3", `each page has its own number (${said}; ${await rows.count()})`);
+  // A page cropped, and no other.
+  await page.locator(".layer-list .layer-name", { hasText: /^Page 3$/ }).click();
+  await pickTool("Crop");
+  await page.locator('select[aria-label="Crop ratio"]').selectOption("1:1");
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(400);
+  await page.locator(".layer-list .layer-name", { hasText: /^Page 3$/ }).click();
+  await page.waitForTimeout(150);
+  const g = page.locator(".geometry input");
+  const box = () => g.evaluateAll((all) => all.slice(0, 4).map((el) => Math.round(Number(el.value))));
+  assert(JSON.stringify(await box()) === "[840,0,300,300]", `the page in hand is cropped (${await box()})`);
+  await page.locator(".layer-list .layer-name", { hasText: /^Page 1$/ }).click();
+  await page.waitForTimeout(150);
+  assert(JSON.stringify(await box()) === "[0,0,400,300]", `and the others are not (${await box()})`);
+  await pickTool("Crop");
+  await page.locator('select[aria-label="Crop ratio"]').selectOption("Free");
+  await page.keyboard.press("Escape");
+  await pickTool("Move");
+
+  // Selections.
+  await newDocument(600, 400, "rgb");
+  await page.waitForTimeout(300);
+  let r = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + (x * r.width) / 600, r.y + (y * r.width) / 600];
+  const pull = async (x0, y0, x1, y1) => {
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await setColor("Fill colour", "#c08040");
+  await pickTool("Rect");
+  await pull(0, 0, 600, 400);
+  await page.keyboard.press("m");
+  await pull(100, 100, 300, 300);
+  await menuClick("Select", "Feather…");
+  await page.waitForTimeout(250);
+  await page.locator('input[aria-label="Feather radius"]').fill("40");
+  await page.click('button[aria-label="Soften the edge"]');
+  await page.waitForTimeout(250);
+  const soft = page.locator('input[aria-label="Selection feather"]');
+  assert((await soft.inputValue()) === "40", `the region is softened, and says so (${await soft.inputValue()})`);
+  await page.keyboard.press("Control+d");
+  await pull(200, 100, 400, 300);
+  assert((await soft.inputValue()) === "0", `and the next one is not (${await soft.inputValue()})`);
+  // The arrows.
+  const ants = async () => {
+    const pts = (await page.$$eval(".ants polygon:not(.under)", (all) => all.map((el) => el.getAttribute("points")))).join(" ").trim().split(/\s+/).map((q) => Number(q.split(",")[0]));
+    return Math.min(...pts);
+  };
+  const was = await ants();
+  await page.evaluate(() => document.activeElement?.blur());
+  for (let n = 0; n < 3; n++) await page.keyboard.press("Shift+ArrowRight");
+  await page.waitForTimeout(250);
+  const by = ((await ants()) - was) / (r.width / 600);
+  assert(Math.abs(by - 30) < 1.5, `three coarse arrows carry what is picked out thirty pixels (${by})`);
+  assert(JSON.stringify(await box()) === "[0,0,600,400]", `and not the layer (${await box()})`);
+  await page.keyboard.press("Control+d");
+
+  // A cut-out: an ellipse of a picture.
+  const picture = Buffer.from(
+    await page.evaluate(() => {
+      const c = document.createElement("canvas");
+      [c.width, c.height] = [600, 400];
+      const x = c.getContext("2d");
+      x.fillStyle = "#3a9a4a";
+      x.fillRect(0, 0, 600, 400);
+      return c.toDataURL("image/png").split(",")[1];
+    }),
+    "base64",
+  );
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "field.png", mimeType: "image/png", buffer: picture });
+  await page.waitForTimeout(600);
+  await pickTool("Select ellipse");
+  await pull(200, 100, 400, 300);
+  await menuClick("Layer", "Reveal selection");
+  await page.waitForTimeout(300);
+  const names = async () => (await page.locator(".layer-list .layer-name").allTextContents()).join();
+  const had = await names();
+  await setColor("Fill colour", "#2020ff");
+  await pickTool("Paint");
+  assert((await page.locator('.tool-options button:has-text("In the mask")').getAttribute("aria-pressed")) === "true", "the mask just made is in hand");
+  await pull(300, 200, 440, 200);
+  const px = async (x, y) =>
+    page.evaluate(
+      ([X, Y]) => {
+        const el = document.getElementById("engine-canvas");
+        const b = el.getBoundingClientRect();
+        const q = el.width / b.width;
+        return [...el.getContext("2d").getImageData(Math.round((X - b.x) * q), Math.round((Y - b.y) * q), 1, 1).data].slice(0, 3);
+      },
+      at(x, y),
+    );
+  const back = await px(432, 200);
+  assert((await names()) === had && back[1] > 140 && back[0] < 80, `painted from the middle out, the picture comes back and no paint is laid (${await names()}; ${back})`);
+  // Its box, the layer picked by its name and not its mask.
+  await page.locator(".layer-list .layer-name", { hasText: "field.png" }).click();
+  await pickTool("Move");
+  await page.waitForTimeout(250);
+  const cut = await box();
+  assert(Math.abs(cut[0] - 200) < 3 && cut[2] > 230 && cut[2] < 300 && Math.abs(cut[3] - 200) < 3, `a cut-out's place and size are those of what shows (${cut})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

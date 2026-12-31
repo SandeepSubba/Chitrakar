@@ -267,6 +267,13 @@ fix (`place_on_photograph`, `clone_layer_for`), so it goes where the
 photograph goes; older files' loose ones are still taken along by
 `goes_along` where they lie within it.
 
+A mask made of a selection, or taken up by its picture in the layers list,
+is "in hand" (`maskHeld` in App.tsx): the brush and the eraser work in it
+and its box has its handles. Otherwise a cut-out's box is that of what its
+mask shows (`held_bounds_of`). A heal's shift of tone is worked out by cells
+along the stroke (`HealTones` in core/render, and the `fs_heal_*` passes of
+the shader, which change together).
+
 A document's pages are frames: Page › Add a page (`Session::add_page`)
 puts what is on the bare page into a first one, and `frames_are_pages`
 tells them from frames that crop a photograph on a flyer. Their order is

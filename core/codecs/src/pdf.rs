@@ -1164,22 +1164,52 @@ impl Meets {
         if !(a > 0.0 && a < 1.0) {
             return a;
         }
-        let (mut on, mut of) = (0.0f32, 0.0f32);
-        for (own, under) in &self.pairs {
-            for k in 0..3 {
-                let light = |v: f32| chitrakar_color::srgb_to_linear(v);
-                let shown = chitrakar_color::linear_to_srgb(
-                    light(own[k]) * a + light(under[k]) * (1.0 - a),
-                );
-                let apart = own[k] - under[k];
-                on += (shown - under[k]) * apart;
-                of += apart * apart;
-            }
-        }
-        if of < 1e-4 {
+        // For each point and each of its channels, how far a share of one takes
+        // it, and how far the page's goes.
+        let light = |v: f32| chitrakar_color::srgb_to_linear(v);
+        let ways: Vec<[[f32; 2]; 3]> = self
+            .pairs
+            .iter()
+            .map(|(own, under)| {
+                [0, 1, 2].map(|k| {
+                    let lit = light(own[k]) * a + light(under[k]) * (1.0 - a);
+                    let shown = chitrakar_color::linear_to_srgb(lit);
+                    [own[k] - under[k], shown - under[k]]
+                })
+            })
+            .collect();
+        if ways.iter().flatten().all(|[far, _]| far.abs() < 0.01) {
             return a;
         }
-        (on / of).clamp(0.0, 1.0)
+        // The one that leaves the least the furthest off: where a colour lies
+        // over its opposite, red wants one share and blue another, and the
+        // least on the whole leaned to one of them and changed the hue.
+        let off = |s: f32| -> f32 {
+            let worst = |way: &[[f32; 2]; 3]| {
+                let off = |[far, to]: [f32; 2]| (far * s - to).abs();
+                off(way[0]).max(off(way[1])).max(off(way[2]))
+            };
+            ways.iter().map(worst).map(|v| v * v).sum()
+        };
+        let (mut low, mut high) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            let (p, q) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+            if off(p) < off(q) {
+                high = q;
+            } else {
+                low = p;
+            }
+        }
+        0.5 * (low + high)
+    }
+
+    /// What is taken where a layer has not been looked under: that it is dark,
+    /// on paper. Left as it was, the last of four hundred alike came out
+    /// darker than the first.
+    fn on_paper() -> Self {
+        Self {
+            pairs: vec![([0.0; 3], [1.0; 3])],
+        }
     }
 }
 
@@ -1265,14 +1295,15 @@ impl Page {
         )
     }
 
-    /// Whether a layer laid down now meets the page, and there are looks left
-    /// to see what of it.
-    fn looks(&mut self, blend: BlendMode) -> bool {
-        if self.apart > 0 || self.looks_left == 0 || blend != BlendMode::Normal {
-            return false;
+    /// Whether a layer laid down now meets the page, and if so whether there
+    /// are looks left to see what of it.
+    fn looks(&mut self, blend: BlendMode) -> Option<bool> {
+        if self.apart > 0 || blend != BlendMode::Normal {
+            return None;
         }
-        self.looks_left -= 1;
-        true
+        let left = self.looks_left > 0;
+        self.looks_left -= usize::from(left);
+        Some(left)
     }
 
     /// What a layer meets, where it lets something through.
@@ -1324,8 +1355,10 @@ impl Page {
         let Some(at) = self.seen_box(id).filter(|_| seen_through) else {
             return Ok(None);
         };
-        if !self.looks(blend) {
-            return Ok(None);
+        match self.looks(blend) {
+            None => return Ok(None),
+            Some(false) => return Ok(Some(std::rc::Rc::new(Meets::on_paper()))),
+            Some(true) => {}
         }
         const GRID: [u32; 2] = [20, 20];
         let mut bare = self.doc.clone();
@@ -2132,7 +2165,7 @@ impl Page {
                 && self.view.b == 0.0
                 && self.view.c == 0.0
         }) {
-            if self.looks(blend) {
+            if let Some(look) = self.looks(blend) {
                 // Each part of it over that part of what is under it.
                 const CELLS: usize = 32;
                 let back = chitrakar_render::invert(self.view).unwrap_or_default();
@@ -2141,7 +2174,10 @@ impl Page {
                     [back.a * x + back.e, back.d * y + back.f]
                 };
                 let ([l, t], [r, b]) = (on(x0, y0), on(x1, y1));
-                let under = self.under(*first, [l, t, r, b], [CELLS as u32; 2])?;
+                let under = match look {
+                    true => self.under(*first, [l, t, r, b], [CELLS as u32; 2])?,
+                    false => vec![[1.0; 3]; CELLS * CELLS],
+                };
                 Self::pixels_met(&mut rgba, cw, |x, y| {
                     under[(y * CELLS / ch).min(CELLS - 1) * CELLS + (x * CELLS / cw).min(CELLS - 1)]
                 });
@@ -3776,8 +3812,10 @@ impl Page {
         // A shadow meets what is under the layer; what is laid over it, the
         // layer.
         if let Some(at) = self.seen_box(id) {
-            if self.looks(blend) {
-                let met: Vec<[f32; 3]> = if over {
+            if let Some(look) = self.looks(blend) {
+                let met: Vec<[f32; 3]> = if !look {
+                    vec![[1.0; 3]]
+                } else if over {
                     Self::glance(
                         &self.doc,
                         at,

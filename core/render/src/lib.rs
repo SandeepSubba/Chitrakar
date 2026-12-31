@@ -2113,6 +2113,62 @@ pub fn mask_shows_in(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
     mask_box_to(mask, ancestor_space(doc, id), 2.0, 0.0)
 }
 
+/// The box of what a brushed mask lets show, where it began by hiding: all of
+/// it, or all but a region (as a mask made of a selection is made brushable),
+/// and what has been brushed back since.
+fn brushed_box(strokes: &[chitrakar_doc::PaintStroke], space: Transform) -> Option<[f32; 4]> {
+    let (first, rest) = strokes.split_first()?;
+    let whole = first.erase && first.radii.iter().any(|r| *r >= 1e6);
+    if !whole {
+        return None;
+    }
+    let mut on = match first.clip.as_deref() {
+        Some(hidden) => {
+            let shown = Mask {
+                invert: !hidden.invert,
+                ..hidden.clone()
+            };
+            Some(mask_box_to(&shown, space, 1.0, 0.0)?)
+        }
+        None => None,
+    };
+    for stroke in rest.iter().filter(|s| !s.erase) {
+        let b = box_carried(space, &stroke.bounds()?);
+        on = Some(match on {
+            Some(a) => [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ],
+            None => b,
+        });
+    }
+    on
+}
+
+/// The box a layer's mask lets show of it, in the layer's own space, so that
+/// it turns with the layer; `None` where the mask holds it to no box, or to
+/// one that is all of it.
+pub fn held_bounds_of(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
+    let node = doc.node(id).ok()?;
+    let own = local_bounds_of(doc, id).ok()??;
+    let space = invert(node.transform)?;
+    let mask = node.mask.as_ref()?;
+    let held = match &mask.kind {
+        MaskKind::Painted { strokes } if !mask.invert => brushed_box(strokes, space)?,
+        _ => mask_box_to(mask, space, 1.0, 0.0)?,
+    };
+    let on = [
+        own[0].max(held[0]),
+        own[1].max(held[1]),
+        own[2].min(held[2]),
+        own[3].min(held[3]),
+    ];
+    let some = on[2] - on[0] > 1e-3 && on[3] - on[1] > 1e-3;
+    (some && on != own).then_some(on)
+}
+
 fn mask_box_to(mask: &Mask, space: Transform, spreads: f32, room: f32) -> Option<[f32; 4]> {
     if mask.invert {
         return None;
@@ -9347,6 +9403,129 @@ pub fn dashed_rings(
 
 /// The outline of a set of pixels, as rings in page coordinates.
 ///
+/// The outline of what a drawing covers by `line` or more, `cover` being how
+/// much of each pixel it does: through the pixels, where the edge crosses from
+/// one's middle to the next's, and not round them. A path picked out was a
+/// staircase of whole pixels, and a cut-out by it plainly jagged.
+pub fn trace_coverage(cover: &[f32], line: f32, width: u32, height: u32) -> Vec<Vec<[f32; 2]>> {
+    let inside: Vec<bool> = cover.iter().map(|c| *c >= line && *c > 0.0).collect();
+    let at = |x: i64, y: i64| match x >= 0 && y >= 0 && x < width as i64 && y < height as i64 {
+        true => Some(cover[(y * width as i64 + x) as usize]),
+        false => None,
+    };
+    // One pixel in and one out, across a step of the staircase.
+    let crossing = |x: i64, y: i64, dx: i64, dy: i64| -> [f32; 2] {
+        let own = at(x, y).unwrap_or(1.0);
+        // (Where the page ends the drawing is taken to go on: the edge is the
+        // page's.)
+        let far = match at(x + dx, y + dy) {
+            Some(out) => ((own - line) / (own - out).max(1e-6)).clamp(0.0, 1.0),
+            None => 0.5,
+        };
+        [
+            x as f32 + 0.5 + far * dx as f32,
+            y as f32 + 0.5 + far * dy as f32,
+        ]
+    };
+    trace_pixels(&inside, width, height)
+        .iter()
+        .map(|ring| {
+            let mut out = Vec::new();
+            for (i, a) in ring.iter().enumerate() {
+                let b = ring[(i + 1) % ring.len()];
+                let (ax, ay) = (a[0] as i64, a[1] as i64);
+                let (gx, gy) = (b[0] as i64 - ax, b[1] as i64 - ay);
+                for k in 0..gx.abs().max(gy.abs()) {
+                    // (The inside is on the right of the way it runs.)
+                    out.push(match (gx.signum(), gy.signum()) {
+                        (1, _) => crossing(ax + k, ay, 0, -1),
+                        (-1, _) => crossing(ax - k - 1, ay - 1, 0, 1),
+                        (_, 1) => crossing(ax - 1, ay + k, 1, 0),
+                        _ => crossing(ax, ay - k - 1, -1, 0),
+                    });
+                }
+            }
+            thinned(&cornered(&out), 0.06)
+        })
+        .collect()
+}
+
+/// A ring traced a pixel at a time, its square corners given back: traced
+/// through the pixels, each was cut across. Where a straight run of four meets
+/// another, the point where they would is put in place of what is between.
+fn cornered(ring: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let n = ring.len();
+    if n < 16 {
+        return ring.to_vec();
+    }
+    let p = |i: usize| ring[i % n];
+    let way = |a: [f32; 2], b: [f32; 2]| {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l = d[0].hypot(d[1]).max(1e-6);
+        [d[0] / l, d[1] / l]
+    };
+    let turned = |a: [f32; 2], b: [f32; 2]| (a[0] * b[1] - a[1] * b[0]).abs();
+    let mut out = Vec::with_capacity(n);
+    let mut skip = 0usize;
+    for i in 0..n {
+        // Runs to and from the two points that lie either side of the turn.
+        let (before, after) = (way(p(i + n - 4), p(i + n - 1)), way(p(i + 2), p(i + 5)));
+        let straight = turned(before, way(p(i + n - 3), p(i + n - 2))) < 0.02
+            && turned(after, way(p(i + 3), p(i + 4))) < 0.02;
+        let turn = before[0] * after[1] - before[1] * after[0];
+        if straight && turn.abs() > 0.7 && skip == 0 {
+            // From one run's end, along it to the other run's line.
+            let (a, b) = (p(i + n - 1), p(i + 2));
+            let gap = [b[0] - a[0], b[1] - a[1]];
+            let along = (gap[0] * after[1] - gap[1] * after[0]) / turn;
+            if (0.0..=2.5).contains(&along) {
+                out.push([a[0] + before[0] * along, a[1] + before[1] * along]);
+                skip = 2;
+            }
+        }
+        if skip > 0 {
+            skip -= 1;
+        } else {
+            out.push(p(i));
+        }
+    }
+    out
+}
+
+/// A closed ring without the points it is as good as straight at, to within
+/// `off` of where it ran.
+fn thinned(ring: &[[f32; 2]], off: f32) -> Vec<[f32; 2]> {
+    let n = ring.len();
+    if n < 4 {
+        return ring.to_vec();
+    }
+    // From one point to the one furthest from it, and back.
+    let far = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let across = (0..n)
+        .max_by(|i, j| far(ring[0], ring[*i]).total_cmp(&far(ring[0], ring[*j])))
+        .unwrap_or(n / 2);
+    let mut keep = vec![false; n + 1];
+    (keep[0], keep[across]) = (true, true);
+    let mut spans = vec![(0, across), (across, n)];
+    while let Some((from, to)) = spans.pop() {
+        let (a, b) = (ring[from % n], ring[to % n]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let long = dx.hypot(dy).max(1e-6);
+        let mut most = (off, None);
+        for (i, p) in ring.iter().enumerate().take(to).skip(from + 1) {
+            let d = ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs() / long;
+            if d > most.0 {
+                most = (d, Some(i));
+            }
+        }
+        if let Some(i) = most.1 {
+            keep[i] = true;
+            spans.extend([(from, i), (i, to)]);
+        }
+    }
+    (0..n).filter(|i| keep[*i]).map(|i| ring[i]).collect()
+}
+
 /// A region picked out by colour is a set of pixels, and everything
 /// downstream here wants an outline: the booleans that add to and take
 /// from a selection, the fill that turns one into a shape, the ants that
@@ -9354,6 +9533,8 @@ pub fn dashed_rings(
 /// and traced exactly, along the pixel boundaries themselves, because a
 /// staircase *is* the edge a set of pixels has and smoothing it would be
 /// inventing an edge nobody picked.
+///
+/// (A drawing's own edge is another matter: `trace_coverage`.)
 ///
 /// Every selected pixel offers the four edges its unselected neighbours
 /// leave exposed, wound so that each ring closes; the runs that carry
@@ -17086,7 +17267,8 @@ fn draw_clone(
         };
         // Healing takes the texture from the source and the colour from
         // where it lands: the shift between what the two average round
-        // the stroke's rim (`heal_share`), added to every pixel it lifts.
+        // the stroke's rim (`heal_share`) by there (`HealTones`), added to
+        // every pixel it lifts.
         // That is what lets a patch taken from somewhere lighter sit into
         // its surroundings rather than showing as a disc.
         //
@@ -17139,45 +17321,53 @@ fn draw_clone(
                     *s = (*s + HEAL_EDGE * out / 8.0) * at(x, y);
                 }
             }
-            let (mut lifted, mut under) = ([0.0f32; 4], [0.0f32; 4]);
-            for py in bbox.y0..bbox.y1 {
-                for px in bbox.x0..bbox.x1 {
-                    let c = share[((py - bbox.y0) * w + (px - bbox.x0)) as usize];
-                    if c <= 0.0 {
-                        continue;
-                    }
-                    let from = at_source(px, py);
-                    let to = dst.pixels[(py * dst.width + px) as usize];
-                    // A pixel counts in both averages by how much there is
-                    // of it on *both* sides: each side weighed by the
-                    // other's alpha. It counted whole in both, or not at
-                    // all, by whether either side had any alpha — so the
-                    // last tail of a shadow, there in one composition and
-                    // spent in another, took a solid pixel of what lay
-                    // under the stroke into its average or left it out,
-                    // and a heal moved by a hundredth over a difference
-                    // of nothing. Weighed, a side with next to no alpha is
-                    // next to no part of either average.
-                    for (sum, p, k) in [(&mut lifted, from, to.a), (&mut under, to, from.a)] {
-                        let k = c * k * p.a;
-                        if k <= 0.0 {
+            let tones_of = |before: Option<&HealTones>| {
+                let mut tones = HealTones::over(bbox, heal_lend(t));
+                for py in bbox.y0..bbox.y1 {
+                    for px in bbox.x0..bbox.x1 {
+                        let c = share[((py - bbox.y0) * w + (px - bbox.x0)) as usize];
+                        if c <= 0.0 {
                             continue;
                         }
-                        sum[0] += straight(shown, p.r, recip(p.a)) * k;
-                        sum[1] += straight(shown, p.g, recip(p.a)) * k;
-                        sum[2] += straight(shown, p.b, recip(p.a)) * k;
-                        sum[3] += k;
+                        let from = at_source(px, py);
+                        let to = dst.pixels[(py * dst.width + px) as usize];
+                        // A pixel counts in both averages by how much there is
+                        // of it on *both* sides: each side weighed by the
+                        // other's alpha. It counted whole in both, or not at
+                        // all, by whether either side had any alpha — so the
+                        // last tail of a shadow, there in one composition and
+                        // spent in another, took a solid pixel of what lay
+                        // under the stroke into its average or left it out,
+                        // and a heal moved by a hundredth over a difference
+                        // of nothing. Weighed, a side with next to no alpha is
+                        // next to no part of either average.
+                        let mut c = c * from.a * to.a;
+                        if c <= 0.0 {
+                            continue;
+                        }
+                        let [from, to] = [from, to]
+                            .map(|p| [p.r, p.g, p.b].map(|v| straight(shown, v, recip(p.a))));
+                        if let Some(before) = before {
+                            let tone = before.shift(px, py);
+                            let own = [0, 1, 2].map(|k| to[k] - from[k]);
+                            c *= believed(own, tone, HEAL_STRAY);
+                        }
+                        let [lifted, under] = tones.at(px, py);
+                        for (sum, p) in [(lifted, from), (under, to)] {
+                            sum[0] += p[0] * c;
+                            sum[1] += p[1] * c;
+                            sum[2] += p[2] * c;
+                            sum[3] += c;
+                        }
                     }
                 }
-            }
-            if lifted[3] <= 0.0 || under[3] <= 0.0 {
-                return [0.0f32; 3];
-            }
-            [
-                under[0] / under[3] - lifted[0] / lifted[3],
-                under[1] / under[3] - lifted[1] / lifted[3],
-                under[2] / under[3] - lifted[2] / lifted[3],
-            ]
+                tones.settle();
+                tones
+            };
+            // Twice: what stands well off the tone found first is something on
+            // the skin and not the skin, the hair being healed as often as
+            // not where the stroke does not keep to it, and counts for little.
+            tones_of(Some(&tones_of(None)))
         });
         for py in bbox.y0..bbox.y1 {
             for px in bbox.x0..bbox.x1 {
@@ -17193,7 +17383,8 @@ fn draw_clone(
                 if lifted.a <= 0.0 {
                     continue;
                 }
-                if let Some(shift) = shift {
+                if let Some(tones) = &shift {
+                    let shift = tones.shift(px, py);
                     let a = lifted.a;
                     let moved = |v: f32, d: f32| {
                         light_of(shown, (straight(shown, v, recip(a)) + d).max(0.0)) * a
@@ -17238,6 +17429,165 @@ pub fn heal_edge_steps(t: Transform) -> [i64; 2] {
         d as i64,
         (d * std::f32::consts::FRAC_1_SQRT_2).round().max(1.0) as i64,
     ]
+}
+
+/// How wide the cells are, in the surface's pixels, a healing stroke's tone is
+/// worked out in.
+pub const HEAL_CELL: u32 = 8;
+
+/// How much of the rim, at the document's own size, a cell needs of its own
+/// to be told by it as much as by what is round it (`heal_share`'s sums: some
+/// seventy pixels of a rim, over which grain is no more than a level).
+const HEAL_LEND: f32 = 10.0;
+
+/// [`HEAL_LEND`] in the surface's own pixels.
+pub fn heal_lend(t: Transform) -> f32 {
+    HEAL_LEND * max_scale(t) * max_scale(t)
+}
+
+/// How far from what is round it, as shown, a cell's own tone may be and be
+/// half believed: a stray hair healed along its length still crosses the
+/// stroke's rim at both ends, and those are no tone of the skin's.
+pub const HEAL_APART: f32 = 0.1;
+
+/// And how far off a pixel's.
+pub const HEAL_STRAY: f32 = 0.06;
+
+type HealSize = ([u32; 2], [u32; 2], Vec<[[f32; 4]; 2]>);
+
+/// The shift of tone a healing stroke is laid with, from place to place.
+///
+/// It was one for the whole of a stroke: along a cheek that darkens towards
+/// the nose, all of it took the tone between, and showed as a band where it
+/// was light and another where it was dark. So the two sums are kept by cells,
+/// and those by twos and twos again up to the whole; and coming down again each
+/// takes its own as far as it has any, and the rest of what it stands in. The
+/// middle of a wide stroke, far from its rim, is eased between its sides. (The
+/// shader has the same, `fs_heal_cells` to `fs_heal_spread`.)
+struct HealTones {
+    /// Of each size, the finest first: its first cell counted from the
+    /// surface's corner, how many there are, and what each has of what is
+    /// lifted and of what is under it.
+    sizes: Vec<HealSize>,
+    lend: f32,
+    shifts: Vec<[f32; 3]>,
+}
+
+impl HealTones {
+    fn over(bbox: ClipRect, lend: f32) -> Self {
+        let (mut first, mut last) = (
+            [bbox.x0 / HEAL_CELL, bbox.y0 / HEAL_CELL],
+            [(bbox.x1 - 1) / HEAL_CELL, (bbox.y1 - 1) / HEAL_CELL],
+        );
+        let mut sizes = Vec::new();
+        loop {
+            let of = [last[0] - first[0] + 1, last[1] - first[1] + 1];
+            let cells = vec![[[0.0; 4]; 2]; (of[0] * of[1]) as usize];
+            sizes.push((first, of, cells));
+            if of == [1, 1] {
+                break;
+            }
+            (first, last) = (first.map(|v| v / 2), last.map(|v| v / 2));
+        }
+        Self {
+            sizes,
+            lend,
+            shifts: Vec::new(),
+        }
+    }
+
+    /// The two sums of the cell a pixel is in.
+    fn at(&mut self, px: u32, py: u32) -> [&mut [f32; 4]; 2] {
+        let (first, of, cells) = &mut self.sizes[0];
+        let (x, y) = (px / HEAL_CELL - first[0], py / HEAL_CELL - first[1]);
+        let [a, b] = &mut cells[(y * of[0] + x) as usize];
+        [a, b]
+    }
+
+    fn settle(&mut self) {
+        for n in 1..self.sizes.len() {
+            let (fine, coarse) = self.sizes.split_at_mut(n);
+            let (first, of, cells) = &fine[n - 1];
+            let (whole_first, whole_of, wholes) = &mut coarse[0];
+            for (i, cell) in cells.iter().enumerate() {
+                let (x, y) = (i as u32 % of[0] + first[0], i as u32 / of[0] + first[1]);
+                let at = (y / 2 - whole_first[1]) * whole_of[0] + x / 2 - whole_first[0];
+                for (whole, part) in wholes[at as usize].iter_mut().zip(cell) {
+                    for k in 0..4 {
+                        whole[k] += part[k];
+                    }
+                }
+            }
+        }
+        // (The whole's, where neither has anything: no shift.)
+        let mut round = vec![[0.0f32; 3]];
+        let mut round_is = ([0u32; 2], [1u32; 2]);
+        for (n, (first, of, cells)) in self.sizes.iter().enumerate().rev() {
+            let top = n + 1 == self.sizes.len();
+            round = cells
+                .iter()
+                .enumerate()
+                .map(|(i, [lifted, under])| {
+                    let at = [i as u32 % of[0] + first[0], i as u32 / of[0] + first[1]];
+                    let near = match top {
+                        true => [0.0; 3],
+                        false => eased(&round, round_is, at.map(|v| (v as f32 + 0.5) / 2.0)),
+                    };
+                    if lifted[3] <= 0.0 || under[3] <= 0.0 {
+                        return near;
+                    }
+                    let own = [0, 1, 2].map(|k| under[k] / under[3] - lifted[k] / lifted[3]);
+                    if top {
+                        return own;
+                    }
+                    let weight = lifted[3].min(under[3]) * believed(own, near, HEAL_APART);
+                    let share = weight / (weight + self.lend);
+                    [0, 1, 2].map(|k| near[k] + (own[k] - near[k]) * share)
+                })
+                .collect();
+            round_is = (*first, *of);
+        }
+        self.shifts = round;
+    }
+
+    fn shift(&self, px: u32, py: u32) -> [f32; 3] {
+        let (first, of, _) = &self.sizes[0];
+        let at = [px, py].map(|v| (v as f32 + 0.5) / HEAL_CELL as f32);
+        eased(&self.shifts, (*first, *of), at)
+    }
+}
+
+/// How far a tone is believed beside another: half, as far off as `by`.
+fn believed(own: [f32; 3], near: [f32; 3], by: f32) -> f32 {
+    let far = [0, 1, 2]
+        .map(|k| (own[k] - near[k]).abs())
+        .into_iter()
+        .fold(0.0f32, f32::max)
+        / by;
+    1.0 / (1.0 + far * far)
+}
+
+/// Between the middles of the four cells round a point, given in cells from the
+/// surface's corner.
+fn eased(cells: &[[f32; 3]], (first, of): ([u32; 2], [u32; 2]), at: [f32; 2]) -> [f32; 3] {
+    let from = [0, 1].map(|k| at[k] - 0.5 - first[k] as f32);
+    let low = from.map(f32::floor);
+    let [fx, fy] = [from[0] - low[0], from[1] - low[1]];
+    let read = |dx: f32, dy: f32| {
+        let x = (low[0] + dx).clamp(0.0, (of[0] - 1) as f32) as u32;
+        let y = (low[1] + dy).clamp(0.0, (of[1] - 1) as f32) as u32;
+        cells[(y * of[0] + x) as usize]
+    };
+    let (a, b, c, d) = (
+        read(0.0, 0.0),
+        read(1.0, 0.0),
+        read(0.0, 1.0),
+        read(1.0, 1.0),
+    );
+    [0, 1, 2].map(|k| {
+        let (top, foot) = (a[k] + (b[k] - a[k]) * fx, c[k] + (d[k] - c[k]) * fx);
+        top + (foot - top) * fy
+    })
 }
 
 /// How much a pixel counts for in the colour a heal takes, where the stroke
@@ -25323,6 +25673,110 @@ mod tests {
                 healed[0].abs_diff(sky[0]) <= 8,
                 "softness {softness}: {healed:?} in a sky of {sky:?}"
             );
+        }
+    }
+
+    /// A disc is traced round and not in steps, and a box keeps its corners
+    /// and its place between pixels.
+    #[test]
+    fn a_drawings_edge_is_traced_through_the_pixels() {
+        let (w, h) = (80u32, 60u32);
+        let cover = |of: &dyn Fn(f32, f32) -> bool| -> Vec<f32> {
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f32, (i / w) as f32);
+                    let some = (0..256).filter(|k| {
+                        let (dx, dy) = ((k % 16) as f32, (k / 16) as f32);
+                        of(x + (dx + 0.5) / 16.0, y + (dy + 0.5) / 16.0)
+                    });
+                    some.count() as f32 / 256.0
+                })
+                .collect()
+        };
+        let disc = cover(&|x, y| (x - 40.0).hypot(y - 30.0) <= 20.3);
+        let rings = trace_coverage(&disc, 0.5, w, h);
+        assert_eq!(rings.len(), 1);
+        assert!(rings[0].len() < 90, "{} points", rings[0].len());
+        for [x, y] in &rings[0] {
+            let r = (x - 40.0).hypot(y - 30.0);
+            assert!((r - 20.3).abs() < 0.15, "{r} from the middle");
+        }
+        let over = |a: f32, lo: f32, hi: f32| a >= lo && a <= hi;
+        let boxed = cover(&|x, y| over(x, 10.0, 60.25) && over(y, 8.0, 40.0));
+        let rings = trace_coverage(&boxed, 0.5, w, h);
+        assert_eq!(rings[0].len(), 4, "{rings:?}");
+        for corner in [[10.0, 8.0], [60.25, 8.0], [60.25, 40.0], [10.0, 40.0]] {
+            let near = |p: &[f32; 2]| (p[0] - corner[0]).hypot(p[1] - corner[1]) < 0.1;
+            assert!(rings[0].iter().any(near), "{corner:?} in {rings:?}");
+        }
+        // All of the page is all of it.
+        let all = trace_coverage(&vec![1.0; (w * h) as usize], 0.5, w, h);
+        assert_eq!(all[0].len(), 4, "{all:?}");
+    }
+
+    /// A hair healed along a cheek that darkens: each part of it takes the
+    /// tone of the skin beside it, where all of it took one and showed as a
+    /// band; and none of it the hair's, which lies in the stroke's rim where
+    /// the hand did not keep to it.
+    #[test]
+    fn a_heal_along_a_tone_that_changes_leaves_no_band() {
+        let grey = |v: f32| AuthoredColor::Srgb {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.0,
+        };
+        let page = |hair: bool| {
+            let mut doc = Document::new(400, 160, ColorMode::Rgb);
+            let root = doc.root();
+            let mut skin = filled_rect("skin", 400.0, 160.0, grey(0.5));
+            if let NodeKind::Vector { gradient, .. } = &mut skin.kind {
+                *gradient = Some(chitrakar_doc::Gradient::Linear {
+                    from: [0.0, 0.0],
+                    to: [1.0, 0.0],
+                    stops: [(0.0, 0.85), (1.0, 0.45)]
+                        .map(|(offset, v)| chitrakar_doc::GradientStop {
+                            offset,
+                            color: grey(v),
+                        })
+                        .to_vec(),
+                    spread: Default::default(),
+                });
+            }
+            let mut dark = filled_rect("hair", 400.0, 4.0, grey(0.1));
+            dark.transform = Transform::translation(0.0, 45.0);
+            dark.visible = hair;
+            for (index, node) in [skin, dark, Box::new(Node::clone_layer("heal"))]
+                .into_iter()
+                .enumerate()
+            {
+                doc.apply(Command::AddNode {
+                    parent: root,
+                    index,
+                    node,
+                })
+                .unwrap();
+            }
+            let heal = doc.children_of(root).unwrap()[2];
+            // (The hair is at the stroke's edge, not down its middle.)
+            let mut s = stroke(&[[60.0, 40.0], [340.0, 40.0]], 14.0, RED);
+            s.source = [20.0, 70.0];
+            s.heal = true;
+            s.softness = 0.5;
+            s.opacity = if hair { 1.0 } else { 0.0 };
+            doc.apply(Command::AddStroke {
+                id: heal,
+                index: 0,
+                stroke: Box::new(s),
+                on_mask: false,
+            })
+            .unwrap();
+            render(&doc).unwrap()
+        };
+        let (healed, skin) = (page(true), page(false));
+        for x in [70, 120, 200, 280, 330] {
+            let (a, b) = (healed.get(x, 40).to_srgb8(), skin.get(x, 40).to_srgb8());
+            assert!(a[0].abs_diff(b[0]) <= 5, "at {x}: {a:?} where {b:?} is");
         }
     }
 
