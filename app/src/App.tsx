@@ -2550,7 +2550,12 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     );
     again?.focus({ preventScroll: true });
     again?.select();
-    if (again && settlesOnLeave.has(again)) again.dataset.entered = "";
+    // (Drawn anew meanwhile it is another element and the same box: not
+    // known for one, Ctrl+C and Ctrl+V after a number were the box's.)
+    if (again) {
+      settlesOnLeave.add(again);
+      again.dataset.entered = "";
+    }
   });
 }
 
