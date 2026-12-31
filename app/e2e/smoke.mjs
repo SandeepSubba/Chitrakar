@@ -33061,7 +33061,10 @@ assert(
   // A page's own things: a band begun on its bare ground picks them, a click on
   // one of them does with the page picked, and the page is dragged once picked.
   await newDocument(900, 600, "rgb");
-  const at = (x, y) => [r.x + x * s, r.y + y * s];
+  // (Measured again: the bars above it are not always as tall as they were.)
+  await page.waitForTimeout(300);
+  const here = await page.locator("#engine-page").boundingBox();
+  const at = (x, y) => [here.x + (x * here.width) / 900, here.y + (y * here.width) / 900];
   const draw = async (tool, x0, y0, x1, y1) => {
     await pickTool(tool);
     await page.mouse.move(...at(x0, y0));
@@ -33095,7 +33098,7 @@ assert(
   await page.mouse.click(...at(400, 350));
   await page.waitForTimeout(200);
   await drag(400, 350, 500, 350);
-  assert(Math.abs(Number(await X.inputValue()) - 200) < 3, `the page picked is dragged by its ground (${await X.inputValue()})`);
+  assert(Math.abs(Number(await X.inputValue()) - 200) < 3, `the page picked is dragged by its ground (${await X.inputValue()}; ${JSON.stringify([here, await page.locator("#engine-page").boundingBox()])})`);
   await drag(20, 20, 260, 260);
   assert((await picked()).every((n) => /^Rect/.test(n)) && (await picked()).length >= 1, `and a band over some of it picks what is there, not the page (${await picked()})`);
 
@@ -33450,8 +33453,14 @@ assert(
 // spaced words are what they were.
 {
   await newDocument(900, 600, "rgb");
-  const r = await page.locator("#engine-page").boundingBox();
-  const s = r.width / 900;
+  await page.waitForTimeout(300);
+  let r = await page.locator("#engine-page").boundingBox();
+  let s = r.width / 900;
+  const measure = async () => {
+    await page.waitForTimeout(300);
+    r = await page.locator("#engine-page").boundingBox();
+    s = r.width / 900;
+  };
   const drag = async (x0, y0, x1, y1, steps = 8) => {
     await page.mouse.move(r.x + x0 * s, r.y + y0 * s);
     await page.mouse.down();
@@ -33491,6 +33500,7 @@ assert(
 
   // Heal along a thing.
   await newDocument(900, 600, "rgb");
+  await measure();
   await pickTool("Rect");
   await drag(5, 5, 20, 20);
   const png = await page.evaluate(() => {
@@ -33591,8 +33601,9 @@ assert(
 // words, under an adjustment as before.
 {
   await newDocument(900, 600, "rgb");
-  const r = await page.locator("#engine-page").boundingBox();
-  const s = r.width / 900;
+  await page.waitForTimeout(300);
+  let r = await page.locator("#engine-page").boundingBox();
+  let s = r.width / 900;
   const pull = async (name, dx) => {
     const h = await page.locator(`.handle[data-handle="${name}"]`).boundingBox();
     const [hx, hy] = [h.x + h.width / 2, h.y + h.height / 2];
@@ -33636,6 +33647,9 @@ assert(
 
   // One line.
   await newDocument(900, 600, "rgb");
+  await page.waitForTimeout(300);
+  r = await page.locator("#engine-page").boundingBox();
+  s = r.width / 900;
   await pickTool("Text");
   await page.mouse.click(r.x + 200 * s, r.y + 200 * s);
   await page.waitForTimeout(300);
