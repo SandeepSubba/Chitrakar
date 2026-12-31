@@ -125,7 +125,7 @@ const FORMATS: Record<
     scales: false,
     area: false,
     shows: false,
-    note: "RGB with transparency; CMYK, separated through the press profile, when one is loaded.",
+    note: "RGB with transparency; CMYK when a press profile is loaded, every colour separated through it afresh: black type is four inks there. A PDF keeps the inks as they were given.",
   },
   psd: {
     label: "PSD",

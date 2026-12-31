@@ -269,6 +269,11 @@ holds for a mask brushed by hand as much as for a layer: a mask is
 brushed with the same tool and the same strokes, so it is confined the
 same way, and both paths read the clip.
 
+A fade is mixed in light on the page and as the colours are shown in a PDF, so
+`Meets` in `pdf.rs` writes the share that comes to the page's colour over what
+is under each layer (`Below`: paper shows through as it is shown, a group's own
+content or the page through the group; in ink by the press's mixing).
+
 A mask is written in its layer's *parent's* space, so a move of the layer
 has to bring it along: `Session::with_masks` adds that to any step that only
 moves layers, and `prefs.masksStay` leaves it out.

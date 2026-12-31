@@ -34840,6 +34840,123 @@ assert(
   await ctx.close();
 }
 
+// 9gz. The hundred-and-eighty-eighth audit's. A page asked for in millimetres
+// is made for paper; type has its four inks, and black is one of them; half
+// a black on a page with nothing behind it is half in the PDF and the PNG;
+// and words copied out of a heading are the heading's.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 1000 }, acceptDownloads: true });
+  await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://localhost:8123" }).catch(() => {});
+  const p = await ctx.newPage();
+  await p.addInitScript(() => ["showSaveFilePicker", "showOpenFilePicker"].forEach((k) => delete window[k]));
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const menu = async (name, row) => {
+    await p.click(`.menu-label:text-is("${name}")`);
+    await p.locator(`.menu-item:has-text("${row}")`).first().click();
+    await p.waitForTimeout(250);
+  };
+  const well = async (hex, where = ".fill-swatch") => {
+    await p.locator(where).evaluate((el, v) => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(el, v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }, hex);
+    await p.waitForTimeout(150);
+  };
+  await menu("File", "New document");
+  await p.selectOption('[aria-label="New document"] [aria-label="Units"]', "mm");
+  await p.locator('input[aria-label="Width"]').fill("148");
+  await p.locator('input[aria-label="Height"]').fill("210");
+  await p.selectOption('[aria-label="Colour mode"]', "cmyk");
+  const dpi = await p.locator('input[aria-label="Resolution"]').inputValue();
+  await p.click("text=Create");
+  await p.waitForTimeout(600);
+  const chip = await p.locator(".doc-chip").innerText();
+  await menu("File", "New document");
+  const next = await p.locator('[aria-label="New document"] [aria-label="Units"]').inputValue();
+  await p.keyboard.press("Escape");
+  assert(dpi === "300" && chip.includes("1748\u00d72480") && next === "mm", `a page in millimetres is made for paper (${dpi}; ${chip}; ${next})`);
+
+  // Type in that document of inks.
+  await p.keyboard.press("t");
+  const on = await p.locator("#engine-page").boundingBox();
+  await p.mouse.click(on.x + on.width * 0.2, on.y + on.height * 0.2);
+  await p.keyboard.type("Small print");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  await well("#000000", 'input[aria-label="Text color"]');
+  const inks = () => Promise.all(["C", "M", "Y", "K"].map((c) => p.locator(`input[type="range"][aria-label="${c} ink"]`).inputValue()));
+  const black = await inks();
+  await p.locator('input[type="range"][aria-label="C ink"]').fill("0.6");
+  await p.waitForTimeout(150);
+  assert(black.join() === "0,0,0,1" && (await inks()).join() === "0.6,0,0,1", `black type is the black ink, and has its sliders (${black}; ${await inks()})`);
+
+  // Half a black on a bare page, out as it is seen.
+  await menu("File", "New document");
+  await p.selectOption('[aria-label="New document"] [aria-label="Units"]', "px");
+  await p.locator('input[aria-label="Width"]').fill("400");
+  await p.locator('input[aria-label="Height"]').fill("300");
+  await p.selectOption('[aria-label="Colour mode"]', "rgb");
+  await p.click("text=Create");
+  await p.waitForTimeout(600);
+  await well("#000000");
+  await p.keyboard.press("r");
+  const r = await p.locator("#engine-page").boundingBox();
+  await p.mouse.move(r.x + r.width * 0.2, r.y + r.height * 0.2);
+  await p.mouse.down();
+  await p.mouse.move(r.x + r.width * 0.8, r.y + r.height * 0.8, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(200);
+  await p.keyboard.press("v");
+  await p.locator('input[aria-label="Layer opacity"]').fill("0.5");
+  await p.locator('input[aria-label="Layer opacity"]').blur();
+  await p.waitForTimeout(200);
+  const out = async (format, white) => {
+    await p.keyboard.press("Control+Shift+E");
+    await p.waitForSelector('[role=dialog][aria-label="Export"]');
+    await p.click(`.export-formats .preset:text-is("${format}")`);
+    const box = p.locator('input[aria-label="White behind it"]');
+    if (white && (await box.count())) await box.setChecked(true);
+    await p.waitForTimeout(150);
+    const [dl] = await Promise.all([p.waitForEvent("download"), p.click(".modal-actions .primary")]);
+    await p.waitForTimeout(200);
+    return readFile(await dl.path());
+  };
+  const png = await out("PNG", true);
+  const mid = await p.evaluate(async (b64) => {
+    const im = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+    const g = new OffscreenCanvas(im.width, im.height).getContext("2d");
+    g.drawImage(im, 0, 0);
+    return g.getImageData(im.width / 2, im.height / 2, 1, 1).data[0];
+  }, png.toString("base64"));
+  const pdf = (await out("PDF")).toString("latin1");
+  assert(Math.abs(mid - 128) < 3 && /\/ca 0\.5[ \n]/.test(pdf), `half a black on a bare page is half in a PNG on white and a PDF (${mid}; ${pdf.match(/\/ca [\d.]+/g)})`);
+
+  // A heading's words, pasted on the page.
+  await well("#c02020");
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + r.width * 0.05, r.y + r.height * 0.05);
+  await p.keyboard.type("Autumn sale");
+  await p.keyboard.press("Control+a");
+  await p.locator('button[aria-label="Bold"]').click();
+  await p.waitForTimeout(150);
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Control+c");
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await well("#2040c0");
+  await p.locator("#engine-canvas").hover({ position: { x: 5, y: 5 } }).catch(() => {});
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(700);
+  const rows = await p.locator('.layer-list li:has-text("Autumn")').count();
+  const kept = [rows, await p.locator('button[aria-label="Bold"]').getAttribute("aria-pressed"), await p.locator('input[aria-label="Text color"]').inputValue()];
+  assert(kept[0] === 1 && kept[1] === "true" && kept[2] === "#c02020", `words copied out of a heading are pasted as the heading's (${kept})`);
+  await ctx.close();
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

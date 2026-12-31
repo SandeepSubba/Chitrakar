@@ -477,7 +477,13 @@ function saidTyped<K extends keyof OfParagraph>(
 }
 
 /** Words with the looks their stretches have (UTF-16 places in them). */
-export type StyledWords = { text: string; spans: { from: number; to: number; styling: Styling }[] };
+export type StyledWords = {
+  text: string;
+  spans: { from: number; to: number; styling: Styling }[];
+  /** What the block they are out of says of them all: a red heading's words
+   * came out of it plain. */
+  block?: Styling;
+};
 
 /** The words between two places of a block, with what its runs say of them. */
 export function wordsOf(t: TextSpec, from: number, to: number): StyledWords {
@@ -493,7 +499,7 @@ export function wordsOf(t: TextSpec, from: number, to: number): StyledWords {
     for (const k of KEYS) if (run && run[k] !== undefined && run[k] !== null) (styling as Record<string, unknown>)[k] = run[k];
     return says(styling) ? [{ from: place(start - a), to: place(end - a), styling }] : [];
   });
-  return { text, spans };
+  return { text, spans, block: blockLook(t) };
 }
 
 /** A block with the words between two places replaced by others in their own
@@ -513,7 +519,7 @@ export function putWords(t: TextSpec, from: number, to: number, said: StyledWord
   };
   if (whole && said.text) {
     const bare: Styling = {};
-    for (const k of KEYS) if (k !== "list" && k !== "align") (bare as Record<string, unknown>)[k] = null;
+    for (const k of KEYS) if (k !== "list" && k !== "align") (bare as Record<string, unknown>)[k] = said.block?.[k] ?? null;
     over(0, said.text.length, bare);
   }
   for (const { from: a, to: b, styling } of said.spans) {

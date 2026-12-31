@@ -7647,8 +7647,20 @@ export function App() {
     const place = placeAt(x, y);
     const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
     // Words pasted with their looks keep them, as in a block being typed.
-    const looked = (spec: TextSpec): TextSpec =>
-      pasted?.looks ? putWords({ ...spec, text: "" }, 0, 0, pasted.looks.said, pasted.looks.own) : spec;
+    // (Out of a block of this editor's, in all that block says too.)
+    const looked = (spec: TextSpec): TextSpec => {
+      if (!pasted?.looks) return spec;
+      const { said, own } = pasted.looks;
+      const { fill, bold, italic, underline, strike, font, size, letter_spacing } = said.block ?? {};
+      const block: Partial<TextSpec> = {
+        ...(fill ? { fill } : {}),
+        ...(typeof size === "number" && size > 0 ? { size } : {}),
+        ...(typeof font === "string" && (font === "" || fontNames.includes(font)) ? { font } : {}),
+        ...(typeof letter_spacing === "number" ? { letter_spacing } : {}),
+        ...(said.block ? { bold: !!bold, italic: !!italic, underline: !!underline, strike: !!strike } : {}),
+      };
+      return putWords({ ...spec, ...block, text: "" }, 0, 0, said, own);
+    };
     try {
     run({
       AddNode: {
@@ -11913,6 +11925,16 @@ export function App() {
       // text picked, it becomes that layer's fill as well.
       const hex = colorUnder(session, x, y);
       if (hex) {
+        // Of a shape or type in an ink of its own, that ink: separated again,
+        // black type picked off a page was four.
+        const own = ((): AuthoredColor | undefined => {
+          const hit = cmyk ? session.hit_test_near(x, y, 0) : undefined;
+          const kind = hit === undefined || hit === null ? null : (JSON.parse(session.kind_json(hit)) as NodeKind);
+          if (!kind || typeof kind !== "object") return undefined;
+          const fill = "Vector" in kind ? (kind.Vector.gradient ? null : kind.Vector.fill) : "Text" in kind ? kind.Text.fill : null;
+          const flat = fill && flatColor(fill);
+          return flat && "Cmyk" in flat && colorToHex(flat).slice(0, 7) === hex.slice(0, 7) ? { Cmyk: { ...flat.Cmyk, a: 1 } } : undefined;
+        })();
         // In a CMYK document with a press profile, the inks that print
         // what the page shows there, separated by the profile: the plain
         // formula is not the profile's way back, and a colour picked,
@@ -11920,7 +11942,7 @@ export function App() {
         const n = parseInt(hex.slice(1), 16);
         const sep = cmyk ? session.separate(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255) : [];
         const ink: AuthoredColor | undefined =
-          sep.length === 4 ? { Cmyk: { c: sep[0], m: sep[1], y: sep[2], k: sep[3], a: 1 } } : undefined;
+          own ?? (sep.length === 4 ? { Cmyk: { c: sep[0], m: sep[1], y: sep[2], k: sep[3], a: 1 } } : undefined);
         applyColour(hex, undefined, ink);
       }
       setTool("Move");
@@ -16076,7 +16098,7 @@ export function App() {
     const said = own ?? styledFromHtml(html, from);
     if (!said || !said.text.startsWith(words)) return undefined;
     const spans = said.spans.filter((s) => s.from < words.length).map((s) => ({ ...s, to: Math.min(s.to, words.length) }));
-    return spans.length > 0 ? { said: { text: words, spans }, own: own !== null } : undefined;
+    return spans.length > 0 || said.block ? { said: { ...said, text: words, spans }, own: own !== null } : undefined;
   };
   /** Words copied in another program, pasted as a block of text in the
    * middle of the view: whether they were. Not the names a copy of layers
@@ -18790,6 +18812,10 @@ export function App() {
   const inkOf = (hex: string): AuthoredColor => {
     if (!cmyk) return hexColor(hex);
     const n = parseInt(hex.slice(1, 7), 16);
+    // Black is the black ink alone, as every program for print has it:
+    // separated, small type was four inks one over another, and showed a
+    // fringe of whichever plate was a hair off.
+    if (n === 0) return { Cmyk: { c: 0, m: 0, y: 0, k: 1, a: 1 } };
     const sep = session ? session.separate(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255) : [];
     return sep.length === 4 ? { Cmyk: { c: sep[0], m: sep[1], y: sep[2], k: sep[3], a: 1 } } : hexToCmykColor(hex);
   };
@@ -24106,6 +24132,24 @@ export function App() {
           hasIcc ? "Replace press profile…" : "Load press profile…",
           () => pick(iccInputRef),
         ),
+        ...(hasIcc
+          ? [
+              item(
+                "press-profile-out",
+                "profile",
+                "Take the press profile out",
+                () => {
+                  if (!session) return;
+                  session.clear_cmyk_profile();
+                  setHasIcc(false);
+                  setProofing(false);
+                  setGamutWarn(false);
+                  setSavedAt(-1);
+                  refresh(session);
+                },
+              ),
+            ]
+          : []),
       ],
     },
     {
@@ -25672,8 +25716,10 @@ export function App() {
           startDpi={prefs.newDpi}
           startUnits={units}
           onCancel={() => setNewDocOpen(false)}
-          onCreate={(w, h, useCmyk, dpi) => {
+          onCreate={(w, h, useCmyk, dpi, inUnits) => {
             setNewDocOpen(false);
+            // And measured in from here on, as the page was.
+            setUnits(inUnits);
             const waits = liveSession.current === null;
             void whenStarted("The new document").then(
               // Asked again where it had to wait: a draft restored, or a
@@ -27581,7 +27627,7 @@ export function App() {
                   onCopy={(e) => {
                     const { selectionStart: from, selectionEnd: to } = e.currentTarget;
                     const said = wordsOf(spec, from, to);
-                    if (!said.text.includes("\t") && said.spans.length === 0) return;
+                    if (said.text === "") return;
                     e.preventDefault();
                     e.clipboardData.setData("text/plain", said.text);
                     e.clipboardData.setData("text/html", wordsAsHtml(said));
@@ -27589,7 +27635,7 @@ export function App() {
                   onCut={(e) => {
                     const { selectionStart: from, selectionEnd: to } = e.currentTarget;
                     const said = wordsOf(spec, from, to);
-                    if (!said.text.includes("\t") && said.spans.length === 0) return;
+                    if (said.text === "") return;
                     e.preventDefault();
                     e.clipboardData.setData("text/plain", said.text);
                     e.clipboardData.setData("text/html", wordsAsHtml(said));
@@ -30471,12 +30517,15 @@ function NewDocDialog({
   startH: number;
   startDpi: number;
   startUnits: Units;
-  onCreate: (w: number, h: number, cmyk: boolean, dpi: number) => void;
+  onCreate: (w: number, h: number, cmyk: boolean, dpi: number, units: Units) => void;
   onCancel: () => void;
 }) {
   const [w, setW] = useState(startW);
   const [h, setH] = useState(startH);
-  const [dpi, setDpi] = useState(startDpi);
+  // A page measured for paper is made for a printer, until told otherwise: at a
+  // screen's 72, an A5 flyer was 420 pixels across, and printed as one.
+  const forPaper = (u: Units, dpi: number) => (u !== "px" && dpi === 72 ? 300 : dpi);
+  const [dpi, setDpi] = useState(forPaper(startUnits, startDpi));
   const [mode, setMode] = useState("rgb");
   // What the size is typed in: the units things are measured in, or others
   // for this page. Pixels alone, "148 mm" was a hundred and forty-eight of
@@ -30501,8 +30550,8 @@ function NewDocDialog({
   const madeH = Math.max(1, Math.floor(sideH * down));
   const clamped = madeW !== w || madeH !== h;
   const create = useCallback(
-    () => onCreate(madeW, madeH, mode === "cmyk", dpi),
-    [madeW, madeH, mode, dpi, onCreate],
+    () => onCreate(madeW, madeH, mode === "cmyk", dpi, units),
+    [madeW, madeH, mode, dpi, units, onCreate],
   );
 
   useEffect(() => {
@@ -30572,7 +30621,9 @@ function NewDocDialog({
             value={units}
             onChange={(e) => {
               setTyped(null);
-              setUnits(e.target.value as Units);
+              const to = e.target.value as Units;
+              setUnits(to);
+              setDpi(forPaper(to, to === "px" && units !== "px" && dpi === 300 ? startDpi : dpi));
             }}
             aria-label="Units"
           >
@@ -35513,6 +35564,17 @@ function KindProps({
           0.01,
           (v) => (selection() ? styled({ letter_spacing: v }) : { Text: { ...t, letter_spacing: v } }),
         )}
+        {/* Its inks, in a document of them: a shape had these and type only
+            the colour well, which says nothing of what it prints in. */}
+        {cmyk &&
+          (() => {
+            const now = flatColor(pickedFill());
+            const inked = "Cmyk" in now ? now : alphaKept(inkOf(colorToHex(now).slice(0, 7)), now);
+            const ink = (flatColor(inked) as { Cmyk: Record<string, number> }).Cmyk;
+            return (["c", "m", "y", "k"] as const).map((ch) =>
+              slider(`${ch.toUpperCase()} ink`, ink[ch], 0, 1, 0.01, (v) => styled({ fill: { Cmyk: { ...ink, [ch]: v } } as AuthoredColor })),
+            );
+          })()}
         {slider(
           "Paragraph spacing",
           t.paragraph_spacing ?? 0,

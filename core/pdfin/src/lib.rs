@@ -2009,6 +2009,15 @@ mod tests {
         }
     }
 
+    /// A pixel of the page as the screen shows it on white paper.
+    fn on_paper(p: chitrakar_color::LinearRgba) -> [i32; 3] {
+        let a = p.a.clamp(0.0, 1.0);
+        [p.r, p.g, p.b].map(|v| {
+            let own = chitrakar_color::linear_to_srgb((v / a.max(1e-6)).clamp(0.0, 1.0));
+            ((own * a + 1.0 - a) * 255.0).round() as i32
+        })
+    }
+
     /// What is see-through is as dark in the file as on the page, which
     /// mixes in light where a reader mixes the colours as they are shown:
     /// a black shadow at 60 per cent was 151 for the page's 208.
@@ -2141,9 +2150,7 @@ mod tests {
                 (i32::from(page.rgba8[i + k]) * a + 255 * (255 - a)) / 255
             });
             let p = surface.pixels[y * 300 + x];
-            let paper = 1.0 - p.a;
-            let shown = [p.r, p.g, p.b]
-                .map(|v| i32::from(chitrakar_color::linear_to_srgb8((v + paper).min(1.0))));
+            let shown = on_paper(p);
             let off = (0..3).map(|k| (file[k] - shown[k]).abs()).max().unwrap();
             // (Over a colour no one share is right for red, green and blue.)
             if off > if what.ends_with("blue") { 12 } else { 8 } {
@@ -2166,7 +2173,187 @@ mod tests {
         for (x, y) in [(4, 4), (394, 94)] {
             let i = (y * page.width as usize + x) * 4;
             let shown = 255 - i32::from(page.rgba8[i + 3]);
-            assert!((shown - 188).abs() < 4, "{shown} at {x}, {y}");
+            assert!((shown - 128).abs() < 4, "{shown} at {x}, {y}");
         }
+    }
+
+    /// Nor any darker inside a group with a mask, a fade or both of its own,
+    /// on what the group holds or through it on the page.
+    #[test]
+    fn what_is_see_through_in_a_group_is_as_dark_as_on_the_page() {
+        use chitrakar_color::{AuthoredColor, ColorMode};
+        use chitrakar_doc::{
+            BlendMode, Command, Document, Effect, Mask, MaskKind, Node, NodeId, NodeKind,
+            VectorShape,
+        };
+        let c = |r: f32, g: f32, b: f32, a: f32| AuthoredColor::Srgb { r, g, b, a };
+        let black = c(0.0, 0.0, 0.0, 1.0);
+        let rect = |[x, y, width, height]: [f32; 4], fill: AuthoredColor| {
+            let shape = VectorShape::Rect {
+                width,
+                height,
+                radius: 0.0,
+            };
+            let mut node = Node::vector("r", shape);
+            (node.transform.e, node.transform.f) = (x, y);
+            if let NodeKind::Vector { fill: f, .. } = &mut node.kind {
+                *f = Some(fill);
+            }
+            node
+        };
+        let soft = |x: f32, y: f32| {
+            Some(Box::new(Mask {
+                kind: MaskKind::Gradient {
+                    radial: false,
+                    from: [x + 20.0, y],
+                    to: [x + 60.0, y],
+                },
+                invert: false,
+                feather: 0.0,
+            }))
+        };
+        let mut doc = Document::new(480, 360, ColorMode::Rgb);
+        let add = |doc: &mut Document, parent: NodeId, node: Node| -> NodeId {
+            let id = doc.peek_next_id();
+            let index = doc.children_of(parent).unwrap().len();
+            doc.apply(Command::AddNode {
+                parent,
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            id
+        };
+        let root = doc.root();
+        add(
+            &mut doc,
+            root,
+            rect([0.0, 180.0, 480.0, 180.0], c(0.9, 0.7, 0.4, 1.0)),
+        );
+        let wraps = [
+            "plain",
+            "masked",
+            "faded",
+            "masked and faded",
+            "blended in",
+            "nested",
+        ];
+        let kinds = [
+            "see-through",
+            "faded",
+            "on white",
+            "masked",
+            "a shadow",
+            "a fade",
+        ];
+        for ground in 0..2 {
+            for (j, wrap) in wraps.iter().enumerate() {
+                for (i, kind) in kinds.iter().enumerate() {
+                    let (x, y) = (i as f32 * 80.0, j as f32 * 30.0 + ground as f32 * 180.0);
+                    let mut parent = add(&mut doc, root, Node::group(wrap));
+                    let mut cmds = Vec::new();
+                    if wrap.starts_with("masked") || *wrap == "nested" {
+                        cmds.push(Command::SetMask {
+                            id: parent,
+                            mask: soft(x, y),
+                        });
+                    }
+                    if wrap.contains("faded") || *wrap == "nested" {
+                        cmds.push(Command::SetOpacity {
+                            id: parent,
+                            opacity: 0.6,
+                        });
+                    }
+                    if *wrap == "blended in" {
+                        let on = rect([x + 70.0, y, 5.0, 5.0], c(0.5, 0.5, 0.5, 1.0));
+                        let id = add(&mut doc, parent, on);
+                        cmds.push(Command::SetBlendMode {
+                            id,
+                            blend: BlendMode::Multiply,
+                        });
+                    }
+                    if *wrap == "nested" {
+                        parent = add(&mut doc, parent, Node::group("in"));
+                        cmds.push(Command::SetOpacity {
+                            id: parent,
+                            opacity: 0.8,
+                        });
+                    }
+                    let at = [x + 2.0, y + 2.0, 60.0, 20.0];
+                    if matches!(*kind, "on white" | "a shadow") {
+                        add(&mut doc, parent, rect(at, c(1.0, 1.0, 1.0, 1.0)));
+                    }
+                    let half = c(0.0, 0.0, 0.0, 0.5);
+                    let see_through = matches!(*kind, "see-through" | "on white" | "masked");
+                    let mut node = rect(at, if see_through { half } else { black.clone() });
+                    if *kind == "a shadow" {
+                        node = rect([x + 2.0, y + 2.0, 60.0, 5.0], black.clone());
+                    }
+                    let id = add(&mut doc, parent, node);
+                    match *kind {
+                        "faded" | "a fade" => cmds.push(Command::SetOpacity {
+                            id,
+                            opacity: if *kind == "faded" { 0.5 } else { 0.15 },
+                        }),
+                        "masked" => cmds.push(Command::SetMask {
+                            id,
+                            mask: soft(x, y),
+                        }),
+                        "a shadow" => cmds.push(Command::SetEffects {
+                            id,
+                            effects: vec![Effect::DropShadow {
+                                dx: 0.0,
+                                dy: 8.0,
+                                blur: 0.0,
+                                color: black.clone(),
+                                opacity: 0.6,
+                                spread: 0.0,
+                            }],
+                        }),
+                        _ => {}
+                    }
+                    for cmd in cmds {
+                        doc.apply(cmd).unwrap();
+                    }
+                }
+            }
+        }
+        let page = render_pdf_page(
+            &chitrakar_codecs::export_pdf_document(&doc).unwrap(),
+            0,
+            72.0,
+        )
+        .unwrap();
+        let surface = chitrakar_render::render(&doc).unwrap();
+        let mut worst = Vec::new();
+        for ground in 0..2 {
+            for (j, wrap) in wraps.iter().enumerate() {
+                for (i, kind) in kinds.iter().enumerate() {
+                    let mut most = (0, 0, [0; 3], [0; 3]);
+                    for dx in [8, 25, 35, 45, 55] {
+                        let (x, y) = (i * 80 + dx, j * 30 + ground * 180 + 12);
+                        let i = (y * page.width as usize + x) * 4;
+                        let file = [0, 1, 2].map(|k| {
+                            let a = i32::from(page.rgba8[i + 3]);
+                            (i32::from(page.rgba8[i + k]) * a + 255 * (255 - a)) / 255
+                        });
+                        let p = surface.pixels[y * 480 + x];
+                        let shown = on_paper(p);
+                        let off = (0..3).map(|k| (file[k] - shown[k]).abs()).max().unwrap();
+                        if off > most.0 {
+                            most = (off, dx, file, shown);
+                        }
+                    }
+                    let (off, dx, file, shown) = most;
+                    // (Over a colour no one share is right for all three.)
+                    if off > [6, 12][ground] {
+                        worst.push(format!(
+                            "{off}: {kind}, {wrap}, ground {ground}, at {dx}: {file:?} for {shown:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(worst.is_empty(), "{}", worst.join("\n"));
     }
 }

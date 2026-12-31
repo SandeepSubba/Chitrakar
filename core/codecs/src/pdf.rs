@@ -293,6 +293,9 @@ pub fn export_pdf_document_marked(doc: &Document, marks: PrintMarks) -> Result<V
         lighting: None,
         meets: None,
         apart: 0,
+        within: Vec::new(),
+        press: Press::of(icc)?,
+        ground: None,
         looks_left: looks_for(doc),
         shadings: Vec::new(),
         gstates: Vec::new(),
@@ -617,6 +620,9 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         lighting: None,
         meets: None,
         apart: 0,
+        within: Vec::new(),
+        press: Press::of(icc)?,
+        ground: None,
         looks_left: looks_for(doc),
         shadings: Vec::new(),
         gstates: Vec::new(),
@@ -958,6 +964,13 @@ struct Page {
     /// How many groups of their own what is drawn is inside, where what is
     /// under it is not the page.
     apart: usize,
+    /// The groups of their own it is inside that come down on the page as
+    /// they are, outermost first, and how much of each shows (`Below`).
+    within: Vec<(NodeId, f32)>,
+    /// The press's profile, for what a see-through ink comes to in it.
+    press: Option<std::rc::Rc<Press>>,
+    /// What is under a layer not looked under, once it is asked (`unseen`).
+    ground: Option<Below>,
     /// How many more layers are looked at for it.
     looks_left: usize,
     /// Gradients, as shadings the content paints with `sh`.
@@ -1155,41 +1168,203 @@ fn stream_object(dict_head: &str, data: &[u8]) -> Vec<u8> {
 /// one that comes to the page's colour over what is really there.
 #[derive(Default)]
 struct Meets {
-    pairs: Vec<([f32; 3], [f32; 3])>,
+    pairs: Vec<Pair>,
+    /// How solid the layer is of itself, on the whole: what its mask lets
+    /// through of a half-clear layer is a share of that half.
+    solid: f32,
+    /// Where the file is in ink, which a reader mixes as ink.
+    press: Option<std::rc::Rc<Press>>,
+    /// The layer's own ink, where it is of one and that is said.
+    ink: Option<[f32; 4]>,
+}
+
+/// A colour of a layer's, what is under it there, and over how many of the
+/// points looked at.
+struct Pair {
+    own: [f32; 3],
+    below: Below,
+    points: f32,
+    /// What the file shows there, from none of the layer to all of it.
+    file: Vec<[f32; 3]>,
+}
+
+/// The press's profile both ways.
+struct Press {
+    to: chitrakar_color::cms::RgbToCmyk,
+    from: chitrakar_color::cms::CmykCms,
+}
+
+impl Press {
+    fn of(icc: Option<&[u8]>) -> Result<Option<std::rc::Rc<Self>>, PdfError> {
+        let Some(icc) = icc else { return Ok(None) };
+        Ok(Some(std::rc::Rc::new(Self {
+            to: chitrakar_color::cms::RgbToCmyk::new(icc).map_err(PdfError::Color)?,
+            from: chitrakar_color::cms::CmykCms::new(icc).map_err(PdfError::Color)?,
+        })))
+    }
+
+    fn ink(&self, shown: [f32; 3]) -> [f32; 4] {
+        let ink = self.to.separate(&shown).unwrap_or_default();
+        std::array::from_fn(|k| ink.get(k).map_or(0.0, |v| f32::from(*v) / 255.0))
+    }
+
+    fn printed(&self, [c, m, y, k]: [f32; 4]) -> [f32; 3] {
+        let p = self.from.to_working(c, m, y, k, 1.0);
+        [p.r, p.g, p.b].map(chitrakar_color::linear_to_srgb)
+    }
+}
+
+/// What is under a point of a layer.
+#[derive(Clone, Copy)]
+struct Below {
+    /// Its own colour, and how much of it there is: the rest is paper, which
+    /// shows through as the screen shows it, mixed as the colours are.
+    colour: [f32; 3],
+    solid: f32,
+    /// How much of what is laid there reaches it: less than all of it where
+    /// a layer in a faded group lies on nothing of the group's, and so on
+    /// the page through the group's own fade, which is written once.
+    through: f32,
+}
+
+impl Below {
+    const PAPER: Self = Self {
+        colour: [1.0; 3],
+        solid: 0.0,
+        through: 1.0,
+    };
+
+    /// A colour with nothing of the paper through it.
+    fn solid(colour: [f32; 3]) -> Self {
+        Self {
+            colour,
+            solid: 1.0,
+            through: 1.0,
+        }
+    }
+
+    /// What the page shows with `a` of `own` laid there.
+    fn with(&self, own: [f32; 3], a: f32) -> [f32; 3] {
+        let light = chitrakar_color::srgb_to_linear;
+        let rest = self.solid * (1.0 - a);
+        let all = a + rest;
+        if all <= 1e-6 {
+            return [1.0; 3];
+        }
+        [0, 1, 2].map(|k| {
+            let lit = (light(own[k]) * a + light(self.colour[k]) * rest) / all;
+            chitrakar_color::linear_to_srgb(lit) * all + (1.0 - all)
+        })
+    }
 }
 
 impl Meets {
+    fn of(
+        points: impl IntoIterator<Item = ([f32; 3], Below)>,
+        solid: f32,
+        press: Option<std::rc::Rc<Press>>,
+        ink: Option<[f32; 4]>,
+    ) -> Self {
+        // (The same colour over the same is looked at once: most layers are
+        // of a few.)
+        let mut met: Vec<([u8; 8], Pair)> = Vec::new();
+        for (own, below) in points {
+            let [a, b, c] = own;
+            let [d, e, f] = below.colour;
+            let key = [a, b, c, d, e, f, below.solid, below.through].map(|v| (v * 63.0) as u8);
+            match met.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, pair)) => pair.points += 1.0,
+                None => met.push((
+                    key,
+                    Pair {
+                        own,
+                        below,
+                        points: 1.0,
+                        file: Vec::new(),
+                    },
+                )),
+            }
+        }
+        for (_, pair) in &mut met {
+            let (own, below) = (pair.own, pair.below);
+            pair.file = match &press {
+                None if below.through < 1.0 => {
+                    vec![below.with(own, 0.0), below.with(own, below.through)]
+                }
+                None => vec![below.with(own, 0.0), own],
+                Some(press) => {
+                    let most = match below.through {
+                        t if t < 1.0 => {
+                            let whole = Below {
+                                through: 1.0,
+                                ..below
+                            };
+                            Self::of([(own, whole)], 1.0, Some(press.clone()), ink).share(t)
+                        }
+                        _ => 1.0,
+                    };
+                    let from = press.ink(below.with(own, 0.0));
+                    let to = ink.unwrap_or_else(|| press.ink(own));
+                    (0..=12)
+                        .map(|i| {
+                            let s = i as f32 / 12.0 * most;
+                            press.printed([0, 1, 2, 3].map(|k| from[k] + (to[k] - from[k]) * s))
+                        })
+                        .collect()
+                }
+            };
+        }
+        Self {
+            pairs: met.into_iter().map(|(_, pair)| pair).collect(),
+            solid,
+            press,
+            ink,
+        }
+    }
+
     /// The share of a layer to write where the page lets `a` of it through.
     fn share(&self, a: f32) -> f32 {
         if !(a > 0.0 && a < 1.0) {
             return a;
         }
-        // For each point and each of its channels, how far a share of one takes
-        // it, and how far the page's goes.
-        let light = |v: f32| chitrakar_color::srgb_to_linear(v);
-        let ways: Vec<[[f32; 2]; 3]> = self
+        // (On paper alone, a share is what the page's is.)
+        if self.press.is_none() && self.pairs.iter().all(|p| p.below.solid <= 0.0) {
+            return a;
+        }
+        // What each point is to come to: as the press would print it, where
+        // it is for one.
+        let to: Vec<[f32; 3]> = self
             .pairs
             .iter()
-            .map(|(own, under)| {
-                [0, 1, 2].map(|k| {
-                    let lit = light(own[k]) * a + light(under[k]) * (1.0 - a);
-                    let shown = chitrakar_color::linear_to_srgb(lit);
-                    [own[k] - under[k], shown - under[k]]
-                })
+            .map(|p| {
+                let shown = p.below.with(p.own, a * p.below.through);
+                match &self.press {
+                    Some(press) => press.printed(press.ink(shown)),
+                    None => shown,
+                }
             })
             .collect();
-        if ways.iter().flatten().all(|[far, _]| far.abs() < 0.01) {
+        let alike = |p: &Pair| {
+            let (from, whole) = (p.file[0], p.file[p.file.len() - 1]);
+            (0..3).all(|k| (whole[k] - from[k]).abs() < 0.01)
+        };
+        if self.pairs.iter().all(alike) {
             return a;
         }
         // The one that leaves the least the furthest off: where a colour lies
         // over its opposite, red wants one share and blue another, and the
         // least on the whole leaned to one of them and changed the hue.
         let off = |s: f32| -> f32 {
-            let worst = |way: &[[f32; 2]; 3]| {
-                let off = |[far, to]: [f32; 2]| (far * s - to).abs();
-                off(way[0]).max(off(way[1])).max(off(way[2]))
+            let worst = |(p, to): (&Pair, &[f32; 3])| {
+                let at = s * (p.file.len() - 1) as f32;
+                let i = (at as usize).min(p.file.len() - 2);
+                let (from, next, part) = (p.file[i], p.file[i + 1], at - i as f32);
+                let most = (0..3)
+                    .map(|k| (from[k] + (next[k] - from[k]) * part - to[k]).abs())
+                    .fold(0.0, f32::max);
+                most * most * p.points
             };
-            ways.iter().map(worst).map(|v| v * v).sum()
+            self.pairs.iter().zip(&to).map(worst).sum()
         };
         let (mut low, mut high) = (0.0f32, 1.0f32);
         for _ in 0..24 {
@@ -1203,13 +1378,14 @@ impl Meets {
         0.5 * (low + high)
     }
 
-    /// What is taken where a layer has not been looked under: that it is dark,
-    /// on paper. Left as it was, the last of four hundred alike came out
-    /// darker than the first.
-    fn on_paper() -> Self {
-        Self {
-            pairs: vec![([0.0; 3], [1.0; 3])],
-        }
+    /// The same for what is drawn into a group that lands with `fade`.
+    fn faded(&self, fade: f32) -> Self {
+        let points = self.pairs.iter().flat_map(|p| {
+            let through = p.below.through * fade;
+            let point = (p.own, Below { through, ..p.below });
+            std::iter::repeat_n(point, p.points as usize)
+        });
+        Self::of(points, self.solid, self.press.clone(), self.ink)
     }
 }
 
@@ -1281,18 +1457,82 @@ impl Page {
         (b[2] - b[0] > 0.01 && b[3] - b[1] > 0.01).then_some(b)
     }
 
-    /// What is under a layer over a box of the page, as it shows on paper.
-    fn under(&self, id: NodeId, at: [f32; 4], grid: [u32; 2]) -> Result<Vec<[f32; 3]>, PdfError> {
+    /// What is under a layer over a box of the page.
+    fn under(&self, id: NodeId, at: [f32; 4], grid: [u32; 2]) -> Result<Vec<Below>, PdfError> {
         let doc = self.beneath(id)?;
+        let seen = Self::glance(&doc, at, grid, chitrakar_render::Showing::Everything)?;
+        Ok(seen
+            .into_iter()
+            .map(|(c, solid)| match solid > 0.004 {
+                true => Below {
+                    colour: Self::whole(c, solid),
+                    solid,
+                    through: 1.0,
+                },
+                false => Below::PAPER,
+            })
+            .collect())
+    }
+
+    /// What is taken to be under a layer where no looks are left: paper, or
+    /// white where the most of the page is covered.
+    fn unseen(&mut self) -> Result<Below, PdfError> {
+        if let Some(below) = self.ground {
+            return Ok(below);
+        }
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let everything = chitrakar_render::Showing::Everything;
+        let seen = Self::glance(&self.doc, [0.0, 0.0, w, h], [16, 16], everything)?;
+        let solid = seen.iter().map(|(_, a)| a).sum::<f32>() / seen.len() as f32;
+        let below = match solid > 0.5 {
+            true => Below::solid([1.0; 3]),
+            false => Below::PAPER,
+        };
+        self.ground = Some(below);
+        Ok(below)
+    }
+
+    /// [`Self::under`], for a layer that may be in a group of its own: over
+    /// what the group holds under it, that alone, since the group is made
+    /// apart and laid down whole; over nothing of it, the page through it.
+    fn below(&self, id: NodeId, at: [f32; 4], grid: [u32; 2]) -> Result<Vec<Below>, PdfError> {
+        let page = self.under(id, at, grid)?.into_iter();
+        let Some((group, _)) = self.within.last().copied() else {
+            return Ok(page.collect());
+        };
+        let mut bare = self.beneath(id)?;
+        Self::strip(&mut bare, group)?;
+        let held = Self::glance(&bare, at, grid, chitrakar_render::Showing::Alone(group))?;
+        let through = self.within.iter().map(|(_, fade)| fade).product();
+        Ok(page
+            .zip(held)
+            .map(|(page, (c, a))| match a > 0.5 {
+                true => Below::solid(Self::whole(c, a)),
+                false => Below { through, ..page },
+            })
+            .collect())
+    }
+
+    /// A glance's colour where it lets some through, as it is of itself.
+    fn whole(c: [f32; 3], a: f32) -> [f32; 3] {
         let light = chitrakar_color::srgb_to_linear;
-        Ok(
-            Self::glance(&doc, at, grid, chitrakar_render::Showing::Everything)?
-                .into_iter()
-                .map(|(c, a)| {
-                    c.map(|v| chitrakar_color::linear_to_srgb((light(v) + 1.0 - a).min(1.0)))
-                })
-                .collect(),
-        )
+        c.map(|v| chitrakar_color::linear_to_srgb((light(v) / a).min(1.0)))
+    }
+
+    /// A layer with nothing of what is done to it as it lands.
+    fn strip(doc: &mut Document, id: NodeId) -> Result<(), PdfError> {
+        for cmd in [
+            Command::SetOpacity { id, opacity: 1.0 },
+            Command::SetMask { id, mask: None },
+            Command::SetEffects {
+                id,
+                effects: Vec::new(),
+            },
+            Command::SetClipped { id, clipped: false },
+        ] {
+            doc.apply(cmd)?;
+        }
+        Ok(())
     }
 
     /// Whether a layer laid down now meets the page, and if so whether there
@@ -1351,62 +1591,90 @@ impl Page {
             }
             _ => None,
         };
+        let ink = |c: &AuthoredColor| match c.flat() {
+            AuthoredColor::Cmyk { c, m, y, k, .. } => Some([*c, *m, *y, *k]),
+            _ => None,
+        };
+        let ink = match &node.kind {
+            NodeKind::Vector {
+                fill: Some(c),
+                stroke: None,
+                gradient: None,
+                ..
+            } => ink(c),
+            NodeKind::Text(t) if t.runs.is_empty() => ink(&t.fill),
+            _ => None,
+        };
         let blend = landing_blend(&self.doc, id, node);
         let Some(at) = self.seen_box(id).filter(|_| seen_through) else {
             return Ok(None);
         };
         match self.looks(blend) {
             None => return Ok(None),
-            Some(false) => return Ok(Some(std::rc::Rc::new(Meets::on_paper()))),
+            Some(false) => {
+                let dark = [([0.0; 3], self.unseen()?)];
+                let meets = Meets::of(dark, 1.0, self.press.clone(), None);
+                return Ok(Some(std::rc::Rc::new(meets)));
+            }
             Some(true) => {}
         }
         const GRID: [u32; 2] = [20, 20];
         let mut bare = self.doc.clone();
-        for cmd in [
-            Command::SetOpacity { id, opacity: 1.0 },
-            Command::SetMask { id, mask: None },
-            Command::SetEffects {
-                id,
-                effects: Vec::new(),
-            },
-            Command::SetClipped { id, clipped: false },
-        ] {
-            bare.apply(cmd)?;
-        }
+        Self::strip(&mut bare, id)?;
         let own = Self::glance(&bare, at, GRID, chitrakar_render::Showing::Alone(id))?;
-        let under = self.under(id, at, GRID)?;
-        let light = chitrakar_color::srgb_to_linear;
+        let under = self.below(id, at, GRID)?;
         let pairs = own
             .iter()
             .zip(under)
             .filter(|((_, a), _)| *a > 0.02)
-            .map(|((c, a), under)| {
-                let whole = c.map(|v| chitrakar_color::linear_to_srgb((light(v) / a).min(1.0)));
-                (ground.unwrap_or(whole), under)
-            })
+            .map(|((c, a), under)| (ground.unwrap_or(Self::whole(*c, *a)), under))
             .collect::<Vec<_>>();
-        Ok((!pairs.is_empty()).then(|| std::rc::Rc::new(Meets { pairs })))
+        let seen = own.iter().filter(|(_, a)| *a > 0.02).map(|(_, a)| a);
+        let solid = seen.sum::<f32>() / pairs.len().max(1) as f32;
+        Ok((!pairs.is_empty())
+            .then(|| std::rc::Rc::new(Meets::of(pairs, solid, self.press.clone(), ink))))
     }
 
     /// See-through pixels as they are to be written, over what `under` says is
     /// beneath each.
-    fn pixels_met(rgba8: &mut [u8], w: usize, under: impl Fn(usize, usize) -> [f32; 3]) {
-        // (The same few colours over the same few others, over and over.)
-        let mut told: std::collections::HashMap<([u8; 4], [u8; 3]), u8> = Default::default();
+    fn pixels_met(&self, rgba8: &mut [u8], w: usize, under: impl Fn(usize, usize) -> Below) {
+        // (The same few colours over the same few others, over and over; in
+        // ink more alike are taken for the same, each being a trip through
+        // the profile and back.)
+        let (keep, half) = match self.press {
+            Some(_) => (0xf0, 8),
+            None => (0xf8, 4),
+        };
+        type Told = (Meets, [Option<u8>; 256]);
+        let mut told: std::collections::HashMap<([u8; 3], [u8; 5]), Told> = Default::default();
         for (i, p) in rgba8.chunks_exact_mut(4).enumerate() {
             if p[3] == 0 || p[3] == 255 {
                 continue;
             }
             let below = under(i % w, i / w);
-            let coarse = [p[0] & 0xf8, p[1] & 0xf8, p[2] & 0xf8, p[3]];
-            let key = (coarse, below.map(|v| (v * 31.0).round() as u8));
-            p[3] = *told.entry(key).or_insert_with(|| {
-                let own = [coarse[0], coarse[1], coarse[2]].map(|v| f32::from(v) / 255.0);
-                let one = Meets {
-                    pairs: vec![(own, below)],
-                };
-                (one.share(f32::from(p[3]) / 255.0) * 255.0).round() as u8
+            let coarse = [p[0] & keep, p[1] & keep, p[2] & keep];
+            let [r, g, b] = below.colour;
+            let steps = f32::from(256 / (u16::from(!keep) + 1) - 1);
+            let key = (
+                coarse,
+                [r, g, b, below.solid, below.through].map(|v| (v * steps).round() as u8),
+            );
+            let (meets, shares) = told.entry(key).or_insert_with(|| {
+                // (Black and white as they are, and the rest in the middle of
+                // what is taken for them.)
+                let own = coarse.map(|v| match v {
+                    0 => 0.0,
+                    v if v == keep => 1.0,
+                    v => f32::from(v + half) / 255.0,
+                });
+                (
+                    Meets::of([(own, below)], 1.0, self.press.clone(), None),
+                    [None; 256],
+                )
             });
+            let a = p[3];
+            p[3] = *shares[a as usize]
+                .get_or_insert_with(|| (meets.share(f32::from(a) / 255.0) * 255.0).round() as u8);
         }
     }
 
@@ -2167,7 +2435,7 @@ impl Page {
         }) {
             if let Some(look) = self.looks(blend) {
                 // Each part of it over that part of what is under it.
-                const CELLS: usize = 32;
+                const CELLS: usize = 96;
                 let back = chitrakar_render::invert(self.view).unwrap_or_default();
                 let on = |x: usize, y: usize| {
                     let (x, y) = (x as f32 / over - bleed, y as f32 / over - bleed);
@@ -2175,10 +2443,10 @@ impl Page {
                 };
                 let ([l, t], [r, b]) = (on(x0, y0), on(x1, y1));
                 let under = match look {
-                    true => self.under(*first, [l, t, r, b], [CELLS as u32; 2])?,
-                    false => vec![[1.0; 3]; CELLS * CELLS],
+                    true => self.below(*first, [l, t, r, b], [CELLS as u32; 2])?,
+                    false => vec![self.unseen()?; CELLS * CELLS],
                 };
-                Self::pixels_met(&mut rgba, cw, |x, y| {
+                self.pixels_met(&mut rgba, cw, |x, y| {
                     under[(y * CELLS / ch).min(CELLS - 1) * CELLS + (x * CELLS / cw).min(CELLS - 1)]
                 });
             }
@@ -2520,13 +2788,30 @@ impl Page {
             }
         }
         if !path.is_empty() {
-            let _ = write!(
-                self.content,
-                "{}\n{path}f\n",
-                self.color_op(&run.fill, false)?
-            );
+            let _ = write!(self.content, "{}\n{path}f\n", self.type_op(&run.fill)?);
         }
         Ok(())
+    }
+
+    /// The operator for type: black is the black ink alone, whichever way it
+    /// was said, since four inks one over another show a fringe of whichever
+    /// plate is a hair off.
+    fn type_op(&self, color: &AuthoredColor) -> Result<String, PdfError> {
+        match color.flat() {
+            AuthoredColor::Srgb { r, g, b, a }
+                if self.separate.is_some() && [*r, *g, *b].iter().all(|v| *v <= 0.0) =>
+            {
+                let k = AuthoredColor::Cmyk {
+                    c: 0.0,
+                    m: 0.0,
+                    y: 0.0,
+                    k: 1.0,
+                    a: *a,
+                };
+                self.color_op(&k, false)
+            }
+            color => self.color_op(color, false),
+        }
     }
 
     /// The operator setting a colour, for filling (`stroke` false) or
@@ -2759,10 +3044,27 @@ impl Page {
             || (paints_twice && node.blend != BlendMode::Normal)
             || (many && (node.opacity < 1.0 || node.blend != BlendMode::Normal));
         let outer = isolate.then(|| std::mem::take(&mut self.content));
-        // (Inside a group of its own it meets nothing; the group does.)
+        // Inside a group of its own it goes down on what the group holds, and
+        // where that is nothing on what the group comes down on: left as it
+        // was there, a half-clear shape in a masked group was fifty levels
+        // too dark. (A copy's own are drawn where the copied one is, which is
+        // not where they come down.)
         let meets = self.meets_of(id)?;
-        self.meets = if isolate { None } else { meets.clone() };
-        self.apart += usize::from(isolate);
+        let whole = composite && isolate;
+        let lands = landing_blend(&self.doc, id, &node) == BlendMode::Normal
+            && !matches!(node.kind, NodeKind::Instance { .. });
+        self.meets = match &meets {
+            Some(m) if whole && lands => Some(std::rc::Rc::new(m.faded(node.opacity * text_fade))),
+            m if !isolate || lands => m.clone(),
+            _ => None,
+        };
+        match isolate {
+            true if lands => self
+                .within
+                .push((id, if whole { node.opacity } else { 1.0 })),
+            true => self.apart += 1,
+            false => {}
+        }
         // Inside the group, what it draws goes down plainly and the blend
         // is the group's, taken as it lands. So is the fade of a layer the
         // engine fades once, over the whole of it; a shape, a picture or
@@ -3254,7 +3556,7 @@ impl Page {
                         self.content,
                         "BT\n/{font} {} Tf\n{}\n0 Tr",
                         num(run.em),
-                        self.color_op(&run.fill, false)?
+                        self.type_op(&run.fill)?
                     );
                     // Each glyph on its own matrix: the shaper's position,
                     // turned the way its baseline runs, y turned back up for
@@ -3275,7 +3577,7 @@ impl Page {
                     let _ = writeln!(
                         self.content,
                         "{}\n{} {} {} {} re f",
-                        self.color_op(fill, false)?,
+                        self.type_op(fill)?,
                         num(*x0),
                         num(*y0),
                         num(x1 - x0),
@@ -3287,7 +3589,13 @@ impl Page {
                 unreachable!("not live: see is_live")
             }
         }
-        self.apart -= usize::from(isolate);
+        match isolate {
+            true if lands => {
+                self.within.pop();
+            }
+            true => self.apart -= 1,
+            false => {}
+        }
         self.meets = meets;
         if let Some(outer) = outer {
             let inner = std::mem::replace(&mut self.content, outer);
@@ -3316,7 +3624,11 @@ impl Page {
                 let _ = writeln!(self.content, "{}W* n\n{}", path_ops(shape), cm(*back));
             }
             let mask = match node.mask {
-                Some(_) if cut.is_none() => Some(self.soft_mask(id, node.transform, alpha)?),
+                Some(_) if cut.is_none() => {
+                    // (Its fade, where that is written inside.)
+                    let fade = if composite { alpha } else { node.opacity };
+                    Some(self.soft_mask(id, node.transform, fade)?)
+                }
                 _ => None,
             };
             let mask = mask.map(|g| (g, "Luminosity"));
@@ -3827,27 +4139,42 @@ impl Page {
         // layer.
         if let Some(at) = self.seen_box(id) {
             if let Some(look) = self.looks(blend) {
-                let met: Vec<[f32; 3]> = if !look {
-                    vec![[1.0; 3]]
+                const CELLS: usize = 96;
+                let grid = [CELLS as u32; 2];
+                let met: Vec<Below> = if !look {
+                    vec![self.unseen()?; CELLS * CELLS]
                 } else if over {
-                    Self::glance(
-                        &self.doc,
-                        at,
-                        [12, 12],
-                        chitrakar_render::Showing::Alone(id),
-                    )?
-                    .into_iter()
-                    .filter(|(_, a)| *a > 0.9)
-                    .map(|(c, _)| c)
-                    .collect()
+                    let alone = chitrakar_render::Showing::Alone(id);
+                    Self::glance(&self.doc, at, grid, alone)?
+                        .into_iter()
+                        .map(|(c, a)| match a > 0.1 {
+                            true => Below::solid(Self::whole(c, a)),
+                            false => Below::solid(c),
+                        })
+                        .collect()
                 } else {
-                    self.under(id, at, [12, 12])?
+                    self.below(id, at, grid)?
                 };
-                if !met.is_empty() {
-                    let mean =
-                        [0, 1, 2].map(|k| met.iter().map(|c| c[k]).sum::<f32>() / met.len() as f32);
-                    Self::pixels_met(&mut px.rgba8, px.width as usize, |_, _| mean);
-                }
+                // Each part of it over that part of what is under it: a shadow
+                // half on a card and half off it wants a share for each.
+                let space = chitrakar_render::ancestor_space(&self.doc, id);
+                let [x0, y0, x1, y1] = at;
+                let cell = |v: f32, from: f32, to: f32| {
+                    ((v - from) / (to - from) * CELLS as f32).clamp(0.0, CELLS as f32 - 1.0)
+                        as usize
+                };
+                let origin = px.origin;
+                self.pixels_met(&mut px.rgba8, px.width as usize, |x, y| {
+                    let (x, y) = (
+                        origin[0] + (x as f32 + 0.5) / scale,
+                        origin[1] + (y as f32 + 0.5) / scale,
+                    );
+                    let (x, y) = (
+                        space.a * x + space.c * y + space.e,
+                        space.b * x + space.d * y + space.f,
+                    );
+                    met[cell(y, y0, y1) * CELLS + cell(x, x0, x1)]
+                });
             }
         }
         let name = self.image(px.width, px.height, &px.rgba8)?;
@@ -3967,6 +4294,7 @@ impl Page {
             // What it lets through as it comes to what is under it, the
             // layer's own fade being written beside it.
             if let Some(meets) = &self.meets {
+                let fade = fade * meets.solid;
                 let whole = meets.share(fade).max(1e-3);
                 let as_met: Vec<u8> = (0..=255u8)
                     .map(|v| {
@@ -4776,6 +5104,37 @@ mod tests {
     use super::*;
     use flate2::read::ZlibDecoder;
     use std::io::Read;
+
+    /// A half-clear black in a file in ink prints as dark as the page's: a
+    /// reader mixes the inks, and by the share for a screen's colours a
+    /// shadow was thirty levels too dark.
+    #[test]
+    fn a_share_of_ink_prints_as_dark_as_the_page() {
+        let Some(icc) = std::env::var_os("CHITRAKAR_TEST_CMYK_ICC") else {
+            return;
+        };
+        let press = Press::of(Some(&std::fs::read(icc).unwrap()))
+            .unwrap()
+            .unwrap();
+        for ink in [None, Some([0.0, 0.0, 0.0, 1.0])] {
+            for below in [Below::PAPER, Below::solid([1.0; 3])] {
+                let own = [0.0; 3];
+                let meets = Meets::of([(own, below)], 1.0, Some(press.clone()), ink);
+                let whole = ink.unwrap_or_else(|| press.ink(own));
+                let paper = press.ink([1.0; 3]);
+                for a in [0.15, 0.3, 0.5, 0.6, 0.8] {
+                    let s = meets.share(a);
+                    let mixed = [0, 1, 2, 3].map(|k| paper[k] + (whole[k] - paper[k]) * s);
+                    let (file, page) = (press.printed(mixed), below.with(own, a));
+                    let page = press.printed(press.ink(page));
+                    for k in 0..3 {
+                        let off = (file[k] - page[k]).abs() * 255.0;
+                        assert!(off < 8.0, "{file:?} for {page:?} at {a}, {ink:?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// A blend in an upright frame reaches the page, however the frame is
     /// faded or masked, and one in a turned frame does not — in every
@@ -6010,8 +6369,8 @@ mod tests {
             "text in a see-through colour goes into a group of its own"
         );
         assert!(
-            see_through.contains("/ca 0.26"),
-            "faded by the group at the colour's alpha, as black at half shows"
+            see_through.contains("/ca 0.5 "),
+            "faded by the group at the colour's alpha"
         );
         // And so does a frame's ground, which went out solid; what stands
         // on it stays as it is.
@@ -6070,12 +6429,12 @@ mod tests {
             String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string()
         };
         assert!(
-            with_run(1.0, 0.4).contains("/ca 0.20"),
+            with_run(1.0, 0.4).contains("/ca 0.4 "),
             "a faded run in solid text"
         );
         let solid_run = with_run(0.3, 1.0);
         assert!(
-            solid_run.contains("/ca 1 /CA 1") && solid_run.contains("/ca 0.14"),
+            solid_run.contains("/ca 1 /CA 1") && solid_run.contains("/ca 0.3 "),
             "a solid run in faded text is solid"
         );
     }
@@ -6096,7 +6455,7 @@ mod tests {
             content.contains("/GS1 gs\n1 0 0 rg\n0 0 40 30 re"),
             "{content}"
         );
-        assert!(String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).contains("/CA 0.26"));
+        assert!(String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).contains("/CA 0.5 "));
         // A soft brush stroke: pixels.
         add(&mut doc, shaded("shaded"), [100.0, 0.0]);
         let content = content_of(&export_pdf_document(&doc).unwrap());

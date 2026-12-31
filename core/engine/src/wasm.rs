@@ -2529,6 +2529,11 @@ impl WasmSession {
         self.inner.set_proofing(proof, gamut_warn).map_err(to_js)
     }
 
+    /// Take the press profile out again.
+    pub fn clear_cmyk_profile(&mut self) {
+        self.inner.clear_cmyk_profile();
+    }
+
     #[wasm_bindgen(getter)]
     pub fn has_cmyk_profile(&self) -> bool {
         self.inner.has_cmyk_profile()

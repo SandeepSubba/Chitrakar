@@ -38,7 +38,8 @@ export function wordsFromHtml(html: string, plain: string): StyledWords | null {
     const spans = said.spans.filter(
       (s) => Number.isInteger(s?.from) && Number.isInteger(s?.to) && 0 <= s.from && s.from < s.to && s.to <= said.text.length && !!s.styling && typeof s.styling === "object",
     );
-    return { text: said.text, spans };
+    const block = said.block && typeof said.block === "object" ? { block: said.block } : {};
+    return { text: said.text, spans, ...block };
   } catch {
     return null;
   }

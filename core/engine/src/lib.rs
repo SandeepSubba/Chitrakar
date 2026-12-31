@@ -21324,11 +21324,27 @@ impl Session {
         let mut surface = self.render_scaled_unmarked(scale, region)?;
         if self.output_on_white {
             for px in &mut surface.pixels {
-                let left = 1.0 - px.a.clamp(0.0, 1.0);
+                // As the screen shows it on its white, and a JPEG is: mixed
+                // in light, a shadow on a page with nothing behind it was 170
+                // where both had 102.
+                let a = px.a.clamp(0.0, 1.0);
+                if a >= 1.0 {
+                    continue;
+                }
+                let on_white = |v: f32| {
+                    let own = if a > 0.0 {
+                        (v / a).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    chitrakar_color::srgb_to_linear(
+                        chitrakar_color::linear_to_srgb(own) * a + (1.0 - a),
+                    )
+                };
                 *px = chitrakar_color::LinearRgba {
-                    r: px.r + left,
-                    g: px.g + left,
-                    b: px.b + left,
+                    r: on_white(px.r),
+                    g: on_white(px.g),
+                    b: on_white(px.b),
                     a: 1.0,
                 };
             }
@@ -24518,6 +24534,16 @@ impl Session {
         let out = chitrakar_color::cms::RgbToCmyk::new(icc).ok()?;
         let ink = out.separate(&[r, g, b]).ok()?;
         (ink.len() == 4).then(|| [ink[0], ink[1], ink[2], ink[3]].map(|v| v as f32 / 255.0))
+    }
+
+    /// Take the press profile out again: inks are shown by the plain formula,
+    /// and what goes out is as a document that never had one's.
+    pub fn clear_cmyk_profile(&mut self) {
+        self.doc.clear_cmyk_profile();
+        self.proof_cms = None;
+        self.soft_proof = false;
+        self.gamut_warn = false;
+        self.mark_dirty(Bounds::Everything);
     }
 
     /// Set the CMYK press profile authored CMYK colors render through.

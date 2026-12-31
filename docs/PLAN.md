@@ -877,6 +877,8 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-eighth, print and press: shadows and fades in a PDF as dark as on
+     the page, bare page, group and ink alike; black type one ink; a page in mm made at 300 dpi.
      The hundred-and-eighty-seventh, speed: pictures of an opened file are drawn and written
      once; a photograph's part of the draft is made in a worker; JPEGs and the Wand faster.
      The hundred-and-eighty-sixth, nothing lost: Save writes the file that was opened, in a
@@ -13843,6 +13845,23 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-eighth audit (December 2026).** A card with its bleed, a flyer, an A2
+  poster, a booklet of eight, a postcard in inks and a photograph on an office printer, read
+  back with ghostscript and poppler. Sizes, boxes, marks, fonts and pages were right.
+  *Fades in a PDF* (`Meets`, `Below` in `pdf.rs`): over a page with nothing behind it they
+  were up to 68 levels too pale, since round 182 took paper to be a layer: it shows through as
+  the screen shows it, mixed as the colours are, and so now does a PNG with white behind it.
+  Inside a group with a mask or a fade they were up to 60 too dark (what is in the group is
+  matched to what it comes down on now, `within`), and in a file in ink some 32 (a share is
+  worked out in the press's own mixing, `Press`). A shadow half on a card and half off it has
+  a share for each. *Ink*: black type is the black ink alone, picked in the well, dropped off a
+  layer or black already; type has the four ink sliders a shape has; a profile can be taken
+  out again. *New in millimetres*: made at 300 dpi and not a screen's 72, and measured in from
+  then on. *Words copied* out of a block bring what the whole block says too.
+  Tests: seventy-two mixes in groups against the page, the ink's share against the profile;
+  smoke 9gz. Left: a CMYK TIFF separates every colour afresh, which its window says, and so is
+  a CMYK picture placed; one share serves red, green and blue, so half a red over blue is
+  still some 39 off; a picture too small for print is not said.
   **A hundred-and-eighty-seventh audit (December 2026).** Every everyday job timed as a
   person meets it, from the press to the picture, on photographs of 12, 24 and 45 megapixels,
   long texts, a hundred and a thousand layers.
