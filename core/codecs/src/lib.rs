@@ -16,6 +16,7 @@ pub mod pdf;
 mod presence;
 pub mod psd;
 pub mod psd_export;
+mod psd_looks;
 pub mod raw;
 pub mod resolution;
 mod strokes;
@@ -23,6 +24,7 @@ mod subset;
 pub mod svg;
 mod svg_css;
 pub mod svg_import;
+mod svg_labels;
 mod svg_vars;
 pub mod tiff_export;
 pub mod tiff_import;
@@ -49,7 +51,6 @@ pub fn threads() -> usize {
 }
 
 use chitrakar_color::LinearRgba;
-use image::ImageFormat;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -625,6 +626,41 @@ pub(crate) fn upright(img: SourceImage, orientation: image::metadata::Orientatio
     }
 }
 
+/// Whether a JPEG's file stops before its picture does, as one half copied
+/// from a card: its end is marked, and what stands for a missing end is
+/// decoded as plain grey. (Looked for in the last half: the small picture a
+/// camera keeps in front has an end of its own, and some write more after.)
+pub fn cut_short(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8, 0xff])
+        && bytes.len() > 1000
+        && !bytes[bytes.len() / 2..]
+            .windows(2)
+            .any(|w| w == [0xff, 0xd9])
+}
+
+/// Whether a layer's name is a picture's file's.
+pub fn is_picture_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return name == "Pasted image";
+    };
+    !stem.is_empty()
+        && (raw::is_raw_name(name)
+            || matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "jfif"
+                    | "png"
+                    | "webp"
+                    | "gif"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "heic"
+                    | "avif"
+            ))
+}
+
 /// Decode a picture whose file name is known. A camera's raw file is told
 /// by its name — many are TIFFs inside, and read as one they give the
 /// small preview at their front — and anything else by its bytes; a TIFF
@@ -697,16 +733,76 @@ fn eight_bit<D: image::ImageDecoder>(
 
 /// Encode 8-bit sRGB RGBA pixels as PNG.
 pub fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::write_buffer_with_format(
-        &mut out,
-        rgba8,
-        width,
-        height,
-        image::ExtendedColorType::Rgba8,
-        ImageFormat::Png,
-    )?;
-    Ok(out.into_inner())
+    use std::io::Write;
+    if rgba8.len() as u64 != width as u64 * height as u64 * 4 {
+        return Err(CodecError::Encode(format!(
+            "a picture said to be {width} × {height} with other pixels than that"
+        )));
+    }
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::OutOfMemory => CodecError::Format(NO_ROOM_FOR_PNG.into()),
+        _ => CodecError::Encode(e.to_string()),
+    };
+    let refused = |e: png::EncodingError| failed(e.into());
+    // Written a piece at a time into what is asked for a piece at a time:
+    // made whole and then copied, each time it doubled and once more at the
+    // end, the PNG of a photograph took four times its room, and on a page of
+    // two dozen the last of it stopped the engine.
+    let mut out = Asked(Vec::new());
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Adaptive);
+    let mut writer = encoder.write_header().map_err(refused)?;
+    let mut rows = writer.stream_writer_with_size(1 << 20).map_err(refused)?;
+    rows.write_all(rgba8).map_err(failed)?;
+    rows.finish().map_err(refused)?;
+    writer.finish().map_err(refused)?;
+    let mut out = out.0;
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// What is said where there is no memory for a picture's PNG.
+pub(crate) const NO_ROOM_FOR_PNG: &str = "there is not enough memory left to write the picture";
+
+/// Bytes written to memory that is asked for, and refused rather than fatal
+/// where there is none.
+struct Asked(Vec<u8>);
+
+impl std::io::Write for Asked {
+    fn write(&mut self, more: &[u8]) -> std::io::Result<usize> {
+        if self.0.capacity() - self.0.len() < more.len() {
+            // By a quarter past the first few megabytes, not twice over.
+            let grow = match self.0.len() {
+                n if n < 8 << 20 => n,
+                n => n / 4,
+            };
+            self.0
+                .try_reserve_exact(more.len().max(grow))
+                .or_else(|_| self.0.try_reserve_exact(more.len()))
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        }
+        self.0.extend_from_slice(more);
+        Ok(more.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A picture's PNG read and taken down to half its size, to be drawn where
+/// there is no room to hold it whole.
+pub fn small_of(png: &[u8]) -> Option<chitrakar_doc::Resource> {
+    let img = decode(png).ok()?;
+    Some(chitrakar_render::pyramid::half(&chitrakar_doc::Resource {
+        width: img.width,
+        height: img.height,
+        rgba8: std::sync::Arc::new(img.rgba8),
+        capture: None,
+    }))
 }
 
 /// A PNG or a JPEG that says how many of its pixels make an inch, so a

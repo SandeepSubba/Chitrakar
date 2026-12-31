@@ -460,7 +460,7 @@ fn shape_size(shape: &VectorShape) -> (f32, f32) {
             points, subpaths, ..
         } => points
             .iter()
-            .chain(subpaths.iter().flatten())
+            .chain(subpaths.iter().flat_map(|r| &r.points))
             .fold((0.0f32, 0.0f32), |(w, h), p| (w.max(p[0]), h.max(p[1]))),
     }
 }
@@ -475,14 +475,17 @@ pub fn gradient_box(shape: &VectorShape) -> (f32, f32, f32, f32) {
     local_bounds(flatten_shape(shape).as_ref())
 }
 
-fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
+pub fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
     match shape {
         VectorShape::Path {
             points, subpaths, ..
-        } => points.iter().chain(subpaths.iter().flatten()).fold(
-            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
-            |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
-        ),
+        } => points
+            .iter()
+            .chain(subpaths.iter().flat_map(|r| &r.points))
+            .fold(
+                (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+                |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
+            ),
         _ => {
             let (w, h) = shape_size(shape);
             (0.0, 0.0, w, h)
@@ -804,7 +807,7 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
                     true,
                 ) if !points.is_empty() => {
                     let (mut a, mut b, mut c, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                    for p in points.iter().chain(subpaths.iter().flatten()) {
+                    for p in points.iter().chain(subpaths.iter().flat_map(|r| &r.points)) {
                         let (x, y) = (t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f);
                         (a, b, c, d) = (a.min(x), b.min(y), c.max(x), d.max(y));
                     }
@@ -2624,6 +2627,8 @@ pub fn node_reach(doc: &Document, id: NodeId, node: &chitrakar_doc::Node) -> u32
 
 /// Render a document to a new full-size surface.
 pub fn render(doc: &Document) -> Result<Surface, DocError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     let mut surface = Surface::new(doc.meta.width, doc.meta.height);
     let clip = surface.full_clip();
     // The rows the drawing will reach, taken in order before it starts.
@@ -2774,6 +2779,12 @@ fn region_at(
     if clip.is_empty() {
         return Ok(());
     }
+    // (One layer shown by itself is shown as it is.)
+    let grouped = match showing {
+        Showing::Alone(_) => None,
+        _ => doc.runs_as_groups(),
+    };
+    let doc = grouped.as_ref().unwrap_or(doc);
     for y in clip.y0..clip.y1 {
         let row = (y * surface.width) as usize;
         surface.pixels[row + clip.x0 as usize..row + clip.x1 as usize]
@@ -2803,8 +2814,36 @@ fn region_at(
         return Ok(());
     }
     surface.page = Some(page);
+    // Where the page's far edges are part way across a pixel, as they are at
+    // nearly every zoom, that pixel is part page and part nothing, and is not
+    // what a filter carries on past the edge: a blurred photograph wore a pale
+    // rim down its right and along its foot.
+    let (right, foot) = (ends_between(x1), ends_between(y1));
+    if (right || foot)
+        && view.b.abs() <= 1e-6
+        && view.c.abs() <= 1e-6
+        && view.a > 0.0
+        && view.d > 0.0
+    {
+        // (Of the page's four edges only those: the others are further out.)
+        const OUT: f32 = 4.0;
+        surface.slant = Some((
+            (
+                (x1 - x0 + if right { OUT } else { 2.0 * OUT }) / view.a,
+                (y1 - y0 + if foot { OUT } else { 2.0 * OUT }) / view.d,
+            ),
+            Transform {
+                a: view.a,
+                d: view.d,
+                e: x0 - OUT,
+                f: y0 - OUT,
+                ..Transform::default()
+            },
+        ));
+    }
     let done = drawn(doc, surface, inside, view, showing);
     surface.page = None;
+    surface.slant = None;
     done?;
     // Turned, the page is not the box it was rounded out to above, and the
     // corners of that box are off the page: its edge is cut per pixel, as
@@ -2826,6 +2865,13 @@ fn region_at(
         }
     }
     Ok(())
+}
+
+/// Whether an edge of the page falls part way across a pixel: what a filter
+/// reads past it is then the last whole pixel's, not its own.
+pub fn ends_between(edge: f32) -> bool {
+    let hair = 1e-3 + edge.abs() * 2e-7;
+    (edge - (edge - hair).ceil()).abs() > 2.0 * hair
 }
 
 /// The drawing `region_at` asks for, inside the page's box.
@@ -3436,21 +3482,26 @@ fn carry_past_edges(
                 continue;
             }
             let (px, py) = nearest(x as f32 + 0.5, y as f32 + 0.5);
+            // (A hair short of a pixel's middle is its middle, and that alone
+            // is read: on the row at the clip's own edge there is no other.)
+            const HAIR: f32 = 1e-3;
             let (px, py) = (px - 0.5, py - 0.5);
-            let (fx, fy) = (px.floor(), py.floor());
+            let (fx, fy) = ((px + HAIR).floor(), (py + HAIR).floor());
+            let (kx, ky) = ((px - fx).max(0.0), (py - fy).max(0.0));
+            let (one_x, one_y) = (kx <= HAIR, ky <= HAIR);
             // Only from what is drawn: past the clip nothing that is wanted
             // reads this pixel either.
             if fx < clip.x0 as f32
                 || fy < clip.y0 as f32
-                || fx + 1.0 >= x1 as f32
-                || fy + 1.0 >= y1 as f32
+                || fx + if one_x { 0.0 } else { 1.0 } >= x1 as f32
+                || fy + if one_y { 0.0 } else { 1.0 } >= y1 as f32
             {
                 continue;
             }
             let at = fy as usize * dw + fx as usize;
-            let (kx, ky) = (px - fx, py - fy);
-            let top = lerp(dst.pixels[at], dst.pixels[at + 1], kx);
-            let low = lerp(dst.pixels[at + dw], dst.pixels[at + dw + 1], kx);
+            let (right, below) = (usize::from(!one_x), if one_y { 0 } else { dw });
+            let top = lerp(dst.pixels[at], dst.pixels[at + right], kx);
+            let low = lerp(dst.pixels[at + below], dst.pixels[at + below + right], kx);
             let here = &mut dst.pixels[y as usize * dw + x as usize];
             let given = lerp(top, low, ky);
             had.push((x, y, *here, given));
@@ -4116,7 +4167,7 @@ fn lay_clone(
             clip,
             blend,
             whole_at(doc, node.opacity, cover),
-            (1.0, HAIRLINE_SHARP),
+            (clone_most(behind.strokes), HAIRLINE_SHARP),
             cover,
         );
     }
@@ -4137,7 +4188,7 @@ fn lay_clone(
             clip,
             blend,
             whole_at(doc, node.opacity, cover),
-            (1.0, HAIRLINE_SHARP),
+            (clone_most(behind.strokes), HAIRLINE_SHARP),
             cover,
         );
     }
@@ -4207,7 +4258,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
-                        (1.0, HAIRLINE_SHARP),
+                        (clone_most(behind.strokes), HAIRLINE_SHARP),
                         None,
                     );
                 }
@@ -4224,7 +4275,7 @@ fn lay_levels(
                         region,
                         BlendMode::Normal,
                         node.opacity,
-                        (1.0, HAIRLINE_SHARP),
+                        (clone_most(behind.strokes), HAIRLINE_SHARP),
                         None,
                     );
                 }
@@ -6307,7 +6358,7 @@ fn render_child(
                 }
             }
             NodeKind::Raster(raster) => {
-                if let Some(res) = doc.resource(&raster.resource_id) {
+                if let Some(res) = doc.drawn(&raster.resource_id) {
                     if !res.rgba8.is_empty() {
                         match raster.projective_of(res.width, res.height) {
                             Some(warp) => draw_raster_warped(
@@ -6325,7 +6376,8 @@ fn render_child(
                                 dst,
                                 doc,
                                 (&raster.resource_id, res),
-                                t,
+                                // (A smaller copy of it, carried to its own size.)
+                                own_size(doc, &raster.resource_id, res, t),
                                 node.opacity,
                                 blend,
                                 clip,
@@ -6348,6 +6400,11 @@ fn render_child(
                         }
                         let i = (y * dst.width + x) as usize;
                         let adjusted = apply_adjustment(adj, ready.as_ref(), dst.pixels[i]);
+                        let adjusted = if node.blend == BlendMode::Normal {
+                            adjusted
+                        } else {
+                            blend_onto_itself(adjusted, dst.pixels[i], node.blend)
+                        };
                         dst.pixels[i] = lerp(dst.pixels[i], adjusted, weight);
                     }
                 }
@@ -6627,6 +6684,10 @@ fn draw_effect(
                 share,
                 fading,
             );
+            // By its own opacity: what holds it lets as much through of the
+            // two alike, and is taken at the stamp.
+            let own = layer_opacity / whole_at(doc, 1.0, held).max(1e-3);
+            let band = outline_faded(band, layer, held, origin, own);
             stamp(
                 dst,
                 Field::Cover(&band, layer.width, tint),
@@ -6641,6 +6702,43 @@ fn draw_effect(
             );
         }
     }
+}
+
+/// An outline's coverage where its layer is faded: the layer and its
+/// outline are one thing and fade as one, so what shows is as much of the
+/// outline as the layer at its whole would have left showing. Laid whole,
+/// the outline of a faded word stayed as strong as it was and showed
+/// through the word's own letters. (Under what is laid over it next, the
+/// layer at `whole`: what is left of `whole` where the layer is not, over
+/// what the layer lets through.)
+fn outline_faded(
+    mut band: Vec<f32>,
+    layer: &Surface,
+    held: Option<&Cover>,
+    origin: (u32, u32),
+    whole: f32,
+) -> Vec<f32> {
+    if whole >= 1.0 {
+        return band;
+    }
+    let width = layer.width.max(1);
+    for (i, b) in band.iter_mut().enumerate().filter(|(_, b)| **b > 0.0) {
+        let laid = layer.pixels[i].a;
+        let own = match held {
+            Some(c) => {
+                let (x, y) = (i as u32 % width, i as u32 / width);
+                let through = c.alpha_at(x + origin.0, y + origin.1);
+                if through > 1e-4 {
+                    laid / through
+                } else {
+                    0.0
+                }
+            }
+            None => laid,
+        };
+        *b *= ((whole - own).max(0.0) / (1.0 - laid).max(1e-4)).min(1.0);
+    }
+    band
 }
 
 /// A bevel's light on the layer, before it is kept inside it: the
@@ -6947,6 +7045,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
     use chitrakar_doc::MaskKind;
     let part_way = |s: &chitrakar_doc::PaintStroke| {
         s.softness > 0.0
+            || s.laid() < 1.0
             || s.clip
                 .as_ref()
                 .is_some_and(|c| c.is_soft() || c.holds_gradient(false))
@@ -7067,7 +7166,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
             None
         }
         NodeKind::Raster(r)
-            if doc.resource(&r.resource_id).is_some_and(|pic| {
+            if doc.drawn(&r.resource_id).is_some_and(|pic| {
                 // As thin as a line is there, in the picture's own pixels.
                 let thin = (0.7 * THICK / least).ceil();
                 thickness(at, pic.width as f32, pic.height as f32) >= THICK
@@ -7373,6 +7472,22 @@ pub fn border_under(
         })
 }
 
+/// The most a clone layer's strokes lay where they cover a pixel whole: all
+/// of what they lift, unless every one of them lays in part. Taken for all,
+/// an outline round a stroke laid at two fifths was drawn round nothing.
+pub fn clone_most(strokes: &[chitrakar_doc::PaintStroke]) -> f32 {
+    let most = strokes
+        .iter()
+        .filter(|s| !s.erase)
+        .map(|s| s.laid())
+        .fold(0.0, f32::max);
+    if most > 0.0 {
+        most
+    } else {
+        1.0
+    }
+}
+
 /// The most a layer can cover a pixel before its own opacity, by what it
 /// says of itself: its colours' alphas, its picture's, and its children's
 /// opacities. Read from the document and not from the pixels drawn, which
@@ -7441,17 +7556,17 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
             }
             NodeKind::Adjustment(_) | NodeKind::Filter(_) => 0.0,
             NodeKind::Raster(r) => doc
-                .resource(&r.resource_id)
+                .drawn(&r.resource_id)
                 .map_or(1.0, |pic| fullest_pixel(&r.resource_id, pic)),
             // (What an eraser takes off covers nothing.)
             NodeKind::Paint { strokes } => strokes
                 .iter()
                 .filter(|s| !s.erase)
-                .map(|s| s.color.alpha())
+                .map(|s| s.color.alpha() * s.laid())
                 .fold(0.0, f32::max),
             NodeKind::Clone { strokes } => {
                 if strokes.iter().any(|s| !s.erase) {
-                    1.0
+                    clone_most(strokes)
                 } else {
                     0.0
                 }
@@ -7530,7 +7645,7 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
                     .fold((own, own), |(l, m), a| (l.min(a), m.max(a)))
             }
             NodeKind::Raster(r) => {
-                let pic = doc.resource(&r.resource_id);
+                let pic = doc.drawn(&r.resource_id);
                 let most = pic.map_or(1.0, |p| fullest_pixel(&r.resource_id, p));
                 let soft = pic.is_some_and(|p| picture_fades(&r.resource_id, p));
                 (if soft { 0.0 } else { most }, most)
@@ -7546,7 +7661,7 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
                 let least = strokes
                     .iter()
                     .filter(|s| !s.erase)
-                    .map(|s| s.color.alpha())
+                    .map(|s| s.color.alpha() * s.laid())
                     .fold(most, f32::min);
                 (if soft { 0.0 } else { least }, most)
             }
@@ -7984,6 +8099,30 @@ fn blend_or_over(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgb
     }
 }
 
+/// What an adjustment makes of a pixel brought down onto that pixel by a
+/// blend: its colours alone, the pixel as covered as it was. A curve that
+/// changes nothing, in Multiply, darkens a photograph by itself, as every
+/// layer editor's does.
+fn blend_onto_itself(adjusted: LinearRgba, under: LinearRgba, mode: BlendMode) -> LinearRgba {
+    let a = under.a;
+    if a <= 0.0 {
+        return adjusted;
+    }
+    let whole = |p: LinearRgba| LinearRgba {
+        r: p.r / a,
+        g: p.g / a,
+        b: p.b / a,
+        a: 1.0,
+    };
+    let laid = blend_pixel(whole(adjusted), whole(under), mode);
+    LinearRgba {
+        r: laid.r * a,
+        g: laid.g * a,
+        b: laid.b * a,
+        a,
+    }
+}
+
 fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba {
     match mode {
         BlendMode::Normal => src.over(dst),
@@ -8033,7 +8172,43 @@ fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba 
         BlendMode::Luminosity => non_separable(src, dst, |s, b| {
             set_lum(b.map(|v| v.min(1.0)), lum(s.map(|v| v.min(1.0))))
         }),
+        // Photoshop's own, which the spec has not. What the page has past
+        // white is kept as far as the layer leaves what is under it.
+        BlendMode::LinearBurn => separable(src, dst, |s, d| {
+            let s = s.min(1.0);
+            (s + d.min(1.0) - 1.0).max(0.0) + s * (d - 1.0).max(0.0)
+        }),
+        BlendMode::LinearDodge => {
+            separable(src, dst, |s, d| past_white(s, d, |s, d| (s + d).min(1.0)))
+        }
+        BlendMode::VividLight => separable(src, dst, |s, d| {
+            half_past(s, d, |s, d| {
+                if s <= 0.5 {
+                    burn(2.0 * s, d)
+                } else {
+                    dodge(2.0 * s - 1.0, d)
+                }
+            })
+        }),
+        BlendMode::LinearLight => separable(src, dst, |s, d| {
+            half_past(s, d, |s, d| (d + 2.0 * s - 1.0).clamp(0.0, 1.0))
+        }),
+        BlendMode::PinLight => separable(src, dst, |s, d| {
+            half_past(s, d, |s, d| d.min(2.0 * s).max(2.0 * s - 1.0))
+        }),
+        BlendMode::Subtract => separable(src, dst, |s, d| {
+            let s = s.min(1.0);
+            (d.min(1.0) - s).max(0.0) + (1.0 - s) * (d - 1.0).max(0.0)
+        }),
+        BlendMode::Divide => separable(src, dst, |s, d| past_white(s, d, |s, d| dodge(1.0 - s, d))),
     }
+}
+
+/// [`past_white`] for a blend that darkens by a layer under its middle:
+/// what the page has past white goes as the layer does there.
+#[inline(always)]
+fn half_past(s: f32, d: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    f(s.min(1.0), d.min(1.0)) + (2.0 * s).min(1.0) * (d - 1.0).max(0.0)
 }
 
 /// A blend whose formula is written for nothing to white, over a page that
@@ -8791,40 +8966,42 @@ fn flatten_shape_at(shape: &VectorShape, scale: f32) -> std::borrow::Cow<'_, Vec
     };
     let n = points.len();
     let curved = handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
+    let bends = subpaths.iter().any(|r| r.curved());
+    // Each of the other outlines by its own handles.
+    let others = || -> Vec<chitrakar_doc::Ring> {
+        if !bends {
+            return subpaths.clone();
+        }
+        subpaths
+            .iter()
+            .map(|r| {
+                if r.curved() && r.points.len() >= 2 {
+                    flattened(&r.points, &r.handles, true, scale).into()
+                } else {
+                    r.points.clone().into()
+                }
+            })
+            .collect()
+    };
     if curved && n >= 2 {
-        let all = path_steps(points, handles, *closed, true, scale);
-        let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
-        for (i, &steps) in all.iter().enumerate() {
-            let j = (i + 1) % n;
-            let (a, b) = (points[i], points[j]);
-            // Control points are offsets from their anchors: the outgoing
-            // handle of this anchor and the incoming one of the next.
-            let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
-            let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
-            for s in 0..steps {
-                let t = s as f32 / steps as f32;
-                let u = 1.0 - t;
-                let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-                out.push([
-                    w0 * a[0] + w1 * c1[0] + w2 * c2[0] + w3 * b[0],
-                    w0 * a[1] + w1 * c1[1] + w2 * c2[1] + w3 * b[1],
-                ]);
-            }
-        }
-        if !closed {
-            out.push(points[n - 1]);
-        }
         return Cow::Owned(VectorShape::Path {
-            points: out,
+            points: flattened(points, handles, *closed, scale),
             closed: *closed,
             smooth: false,
             handles: Vec::new(),
-            // Subpaths are straight-sided, so they survive flattening
-            // untouched.
-            subpaths: subpaths.clone(),
+            subpaths: others(),
         });
     }
     if !smooth || n < 3 {
+        if bends {
+            return Cow::Owned(VectorShape::Path {
+                points: points.clone(),
+                closed: *closed,
+                smooth: false,
+                handles: Vec::new(),
+                subpaths: others(),
+            });
+        }
         return Cow::Borrowed(shape);
     }
     let get = |i: isize| -> [f32; 2] {
@@ -8859,8 +9036,37 @@ fn flatten_shape_at(shape: &VectorShape, scale: f32) -> std::borrow::Cow<'_, Vec
         closed: *closed,
         smooth: false,
         handles: Vec::new(),
-        subpaths: subpaths.clone(),
+        subpaths: others(),
     })
+}
+
+/// An outline drawn by its handles, as the points it is drawn through at
+/// `scale`: each side in as many steps as it takes to look round.
+fn flattened(points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool, scale: f32) -> Vec<[f32; 2]> {
+    let n = points.len();
+    let all = path_steps(points, handles, closed, true, scale);
+    let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
+    for (i, &steps) in all.iter().enumerate() {
+        let j = (i + 1) % n;
+        let (a, b) = (points[i], points[j]);
+        // Control points are offsets from their anchors: the outgoing
+        // handle of this anchor and the incoming one of the next.
+        let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
+        let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
+        for s in 0..steps {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            out.push([
+                w0 * a[0] + w1 * c1[0] + w2 * c2[0] + w3 * b[0],
+                w0 * a[1] + w1 * c1[1] + w2 * c2[1] + w3 * b[1],
+            ]);
+        }
+    }
+    if !closed {
+        out.push(points[n - 1]);
+    }
+    out
 }
 
 /// The same shape drawn `by` smaller on every side, for walking the
@@ -8937,7 +9143,7 @@ pub fn dashed_rings(
             subpaths,
             ..
         } => std::iter::once((points.clone(), *closed))
-            .chain(subpaths.iter().map(|r| (r.clone(), true)))
+            .chain(subpaths.iter().map(|r| (r.points.clone(), true)))
             .collect(),
         // A rect's or an ellipse's band need not straddle its edge, so
         // the dashes walk down the middle of whichever band they are
@@ -9339,7 +9545,7 @@ pub fn shape_rings_at(shape: &VectorShape, scale: f32) -> Vec<Vec<[f32; 2]>> {
                 return Vec::new();
             };
             std::iter::once(points.clone())
-                .chain(subpaths.iter().cloned())
+                .chain(subpaths.iter().map(|r| r.points.clone()))
                 .filter(|r| r.len() >= 3)
                 .collect()
         }
@@ -9403,44 +9609,54 @@ pub fn shape_curves_at(shape: &VectorShape, scale: f32) -> Vec<fit::Known> {
             closed,
             smooth,
             handles,
-            ..
+            subpaths,
         } => {
+            let known = |points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool, curved: bool| {
+                let n = points.len();
+                path_steps(points, handles, closed, curved, scale)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &steps)| {
+                        let j = (i + 1) % n;
+                        let (a, b) = (points[i], points[j]);
+                        let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
+                        let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
+                        fit::Known {
+                            curve: [a, c1, c2, b],
+                            points: (0..=steps)
+                                .map(|s| {
+                                    let t = s as f32 / steps as f32;
+                                    let u = 1.0 - t;
+                                    let w =
+                                        [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                                    [0, 1].map(|k| {
+                                        w[0] * a[k] + w[1] * c1[k] + w[2] * c2[k] + w[3] * b[k]
+                                    })
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             let n = points.len();
             let curved =
                 handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
-            if n < 2 || !(curved || *smooth && n >= 3) {
-                return Vec::new();
-            }
-            let made;
-            let handles = if curved {
-                handles
+            let mut all = if n < 2 {
+                Vec::new()
+            } else if curved {
+                known(points, handles, *closed, true)
+            } else if *smooth && n >= 3 {
+                known(points, &smooth_handles(points, *closed), *closed, false)
             } else {
-                made = smooth_handles(points, *closed);
-                &made
+                Vec::new()
             };
-            path_steps(points, handles, *closed, curved, scale)
+            for ring in subpaths
                 .iter()
-                .enumerate()
-                .map(|(i, &steps)| {
-                    let j = (i + 1) % n;
-                    let (a, b) = (points[i], points[j]);
-                    let c1 = [a[0] + handles[i][2], a[1] + handles[i][3]];
-                    let c2 = [b[0] + handles[j][0], b[1] + handles[j][1]];
-                    fit::Known {
-                        curve: [a, c1, c2, b],
-                        points: (0..=steps)
-                            .map(|s| {
-                                let t = s as f32 / steps as f32;
-                                let u = 1.0 - t;
-                                let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-                                [0, 1].map(|k| {
-                                    w[0] * a[k] + w[1] * c1[k] + w[2] * c2[k] + w[3] * b[k]
-                                })
-                            })
-                            .collect(),
-                    }
-                })
-                .collect()
+                .filter(|r| r.curved() && r.points.len() >= 2)
+            {
+                all.extend(known(&ring.points, &ring.handles, true, true));
+            }
+            all
         }
         VectorShape::Polygon { .. } => Vec::new(),
     }
@@ -9523,7 +9739,7 @@ fn shape_covers(shape: &VectorShape, x: f32, y: f32) -> bool {
             points, subpaths, ..
         } => {
             let mut inside = false;
-            for ring in std::iter::once(points).chain(subpaths) {
+            for ring in std::iter::once(points).chain(subpaths.iter().map(|r| &r.points)) {
                 if ring.len() < 3 {
                     continue;
                 }
@@ -10023,7 +10239,34 @@ fn rim_ring_at(shape: &VectorShape, t: f32, scale: f32) -> Option<Vec<[f32; 2]>>
 pub struct OutlinedLetter {
     pub text: String,
     pub fill: chitrakar_color::AuthoredColor,
-    pub rings: Vec<Vec<[f32; 2]>>,
+    pub rings: Vec<chitrakar_doc::Ring>,
+}
+
+/// Outlines worked out in straight steps, said again in the curves they
+/// were cut from (`known`), or, where they lie on none, in curves that stay
+/// within `tolerance` of them; straight where no curve says them in fewer
+/// anchors.
+pub fn rings_in_curves(
+    rings: &[Vec<[f32; 2]>],
+    known: &[fit::Known],
+    tolerance: f32,
+) -> Vec<chitrakar_doc::Ring> {
+    rings
+        .iter()
+        .map(|ring| {
+            if let Some((points, handles)) = fit::along_known(ring, known, tolerance) {
+                return chitrakar_doc::Ring::new(points, handles);
+            }
+            if ring.len() <= 8 {
+                return ring.clone().into();
+            }
+            let (points, handles) = fit::fit_curves(ring, true, tolerance);
+            if points.len() >= 3 && points.len() < ring.len() / 2 {
+                return chitrakar_doc::Ring::new(points, handles);
+            }
+            straightened(ring, tolerance).into()
+        })
+        .collect()
 }
 
 /// A block of text as shapes: each letter's outline as it is drawn —
@@ -10076,8 +10319,41 @@ pub fn text_outlines(
             // the steps, and a glyph's curves span at most an em.
             let steps = ((run.em * pixels / 0.4).sqrt().ceil() as usize).clamp(4, 64);
             let mut rings: Vec<Vec<[f32; 2]>> = Vec::new();
+            // The letter's own curves, which what is left of its outlines
+            // is said in.
+            let mut known: Vec<fit::Known> = Vec::new();
             let mut last: Option<[f32; 2]> = None;
             for c in &curves {
+                let of = match *c {
+                    GlyphCurve::Line(..) => None,
+                    GlyphCurve::Quad(a, q, b) => {
+                        let third = |p: [f32; 2]| {
+                            [
+                                p[0] + (q[0] - p[0]) * 2.0 / 3.0,
+                                p[1] + (q[1] - p[1]) * 2.0 / 3.0,
+                            ]
+                        };
+                        Some([a, third(a), third(b), b])
+                    }
+                    GlyphCurve::Cubic(a, p, q, b) => Some([a, p, q, b]),
+                };
+                if let Some([a, p, q, b]) = of {
+                    known.push(fit::Known {
+                        curve: [a, p, q, b].map(place),
+                        points: (0..=steps)
+                            .map(|s| {
+                                let t = s as f32 / steps as f32;
+                                let u = 1.0 - t;
+                                let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                                place(
+                                    [0, 1].map(|k| {
+                                        w[0] * a[k] + w[1] * p[k] + w[2] * q[k] + w[3] * b[k]
+                                    }),
+                                )
+                            })
+                            .collect(),
+                    });
+                }
                 let (from, to) = match *c {
                     GlyphCurve::Line(a, b) => (a, b),
                     GlyphCurve::Quad(a, _, b) => (a, b),
@@ -10124,6 +10400,9 @@ pub fn text_outlines(
             if rings.is_empty() {
                 continue;
             }
+            if run.thicken > 0.0 {
+                known.clear();
+            }
             let rings = if run.thicken > 0.0 {
                 let d = [run.thicken * cos, run.thicken * sin];
                 let n = ((run.thicken * 8.0 * pixels).ceil() as usize).clamp(1, 256);
@@ -10154,7 +10433,7 @@ pub fn text_outlines(
             letters.push(OutlinedLetter {
                 text: g.text.clone(),
                 fill: run.fill.clone(),
-                rings,
+                rings: rings_in_curves(&rings, &known, 0.1 / pixels),
             });
         }
     }
@@ -10895,7 +11174,7 @@ pub fn stroke_skeleton(shape: &VectorShape, width: f32, widths: &[f32]) -> Vec<S
         closed: *closed,
     }];
     // Extra rings are always closed and never carry varying widths.
-    for ring in subpaths {
+    for ring in subpaths.iter().map(|r| &r.points) {
         if ring.len() >= 2 {
             rings.push(StrokeRing {
                 half: vec![half; ring.len()],
@@ -10969,7 +11248,7 @@ fn miter_tips(
     };
     ring(points, *closed);
     for sub in subpaths {
-        ring(sub, true);
+        ring(&sub.points, true);
     }
     tips
 }
@@ -11087,7 +11366,7 @@ impl FillIndex {
         };
         let rings = || {
             std::iter::once(points)
-                .chain(subpaths)
+                .chain(subpaths.iter().map(|r| &r.points))
                 .filter(|r| r.len() >= 3)
         };
         let sides: usize = rings().map(|r| r.len()).sum();
@@ -11950,7 +12229,7 @@ fn path_plane(shape: &VectorShape, t: Transform, clip: ClipRect) -> Option<Vec<f
         return None;
     };
     let polys: Vec<Vec<(f32, f32)>> = std::iter::once(points.as_slice())
-        .chain(subpaths.iter().map(|r| r.as_slice()))
+        .chain(subpaths.iter().map(|r| r.points.as_slice()))
         .filter(|r| r.len() >= 3)
         .map(|r| r.iter().map(|p| to_device(t, p[0], p[1])).collect())
         .collect();
@@ -12823,7 +13102,7 @@ fn paint_shape(
     ) = (shape, stroke)
     {
         let rings: Vec<&[[f32; 2]]> = std::iter::once(points.as_slice())
-            .chain(subpaths.iter().map(|r| r.as_slice()))
+            .chain(subpaths.iter().map(|r| r.points.as_slice()))
             .collect();
         fill_path_scanlines(dst, doc, &rings, t, inv, paint, mode, bbox, mask);
         return;
@@ -13352,6 +13631,21 @@ thread_local! {
 #[cfg(test)]
 fn by_rows() -> bool {
     BY_ROWS.with(|b| b.get())
+}
+
+/// Where a picture's pixels lie under `t`, which is of the picture at its own
+/// size: the same, but for a smaller copy drawn in its place
+/// (`Document::drawn`), carried up to it. (One with its corners moved is
+/// carried by its corners, from whatever size it is.)
+fn own_size(doc: &Document, id: &str, drawn: &chitrakar_doc::Resource, t: Transform) -> Transform {
+    let Some(own) = doc.resource(id).filter(|_| doc.drawn_small(id)) else {
+        return t;
+    };
+    t.compose(Transform {
+        a: own.width as f32 / drawn.width.max(1) as f32,
+        d: own.height as f32 / drawn.height.max(1) as f32,
+        ..Default::default()
+    })
 }
 
 /// How a shrunk picture is drawn from its pyramid under `t`: the level,
@@ -16261,6 +16555,7 @@ fn paint_plane(
             // of. This is the one place that used to leave it unread — a
             // stroke on a mask spilled straight past a region that a
             // stroke on a layer respected.
+            let all = stroke.laid();
             let held = stroke.clip.as_deref().map(|m| {
                 let plane = MaskRef::plane_over(doc, Some(m), t, bbox, surface);
                 let r = MaskRef::new(Some(m), t).with_plane(plane.as_ref());
@@ -16278,7 +16573,7 @@ fn paint_plane(
             for py in bbox.y0..bbox.y1 {
                 for px in bbox.x0..bbox.x1 {
                     let at = ((py - bbox.y0) * bw + (px - bbox.x0)) as usize;
-                    let c = laid[at] * held.as_ref().map_or(1.0, |p| p[at]);
+                    let c = laid[at] * all * held.as_ref().map_or(1.0, |p| p[at]);
                     if c <= 0.0 {
                         continue;
                     }
@@ -16414,10 +16709,11 @@ fn lay_strokes(
             .as_deref()
             .map(|m| mask_plane_over(doc, m, t, bbox, (dst.width, dst.height)));
         let color = resolve_color(doc, &stroke.color);
+        let all = stroke.laid();
         for py in bbox.y0..bbox.y1 {
             for px in bbox.x0..bbox.x1 {
                 let at = ((py - bbox.y0) * w + (px - bbox.x0)) as usize;
-                let c = cover[at] * held.as_ref().map_or(1.0, |p| p[at]);
+                let c = cover[at] * all * held.as_ref().map_or(1.0, |p| p[at]);
                 if c <= 0.0 {
                     continue;
                 }
@@ -16701,7 +16997,7 @@ fn draw_clone(
                 if c <= 0.0 {
                     continue;
                 }
-                let weight = c * opacity * coverage_at(doc, mask, px, py);
+                let weight = c * stroke.laid() * opacity * coverage_at(doc, mask, px, py);
                 if weight <= 0.0 {
                     continue;
                 }
@@ -17535,6 +17831,44 @@ fn squared_distance(seed: &[bool], w: usize, h: usize) -> Vec<f64> {
     d
 }
 
+/// A region's coverage grown by `by` pixels, or shrunk by as many where it
+/// is less than nought, its soft edges as soft as they were: each pixel the
+/// most (or the least) there is within that of it. By steps of one, four
+/// ways and eight in turn, which keeps to within a few hundredths of round.
+pub fn grown_soft(cover: Vec<f32>, w: u32, h: u32, by: f32) -> Vec<f32> {
+    let (w, h) = (w as usize, h as usize);
+    let steps = by.abs().round() as usize;
+    if steps == 0 || w == 0 || h == 0 || cover.len() != w * h {
+        return cover;
+    }
+    let pick = |a: f32, b: f32| if by > 0.0 { a.max(b) } else { a.min(b) };
+    let mut now = cover;
+    for step in 0..steps {
+        let aslant = step % 2 == 1;
+        let mut next = now.clone();
+        for y in 0..h {
+            let row = &now[y * w..(y + 1) * w];
+            let out = &mut next[y * w..(y + 1) * w];
+            for (x, o) in out.iter_mut().enumerate() {
+                // (The page's edge is none: past it, as at it.)
+                *o = pick(*o, pick(row[x.saturating_sub(1)], row[(x + 1).min(w - 1)]));
+            }
+        }
+        let beside = aslant.then(|| next.clone());
+        let from = beside.as_ref().unwrap_or(&now);
+        for y in 0..h {
+            let up = &from[y.saturating_sub(1) * w..][..w];
+            let down = &from[(y + 1).min(h - 1) * w..][..w];
+            let out = &mut next[y * w..(y + 1) * w];
+            for ((o, a), b) in out.iter_mut().zip(up).zip(down) {
+                *o = pick(*o, pick(*a, *b));
+            }
+        }
+        now = next;
+    }
+    now
+}
+
 /// A set of pixels grown or shrunk by a distance, exactly.
 ///
 /// A positive `by` takes in every pixel within that distance of the
@@ -18305,7 +18639,7 @@ pub fn warped_pixels(doc: &Document, id: NodeId) -> Result<Option<PaintedPixels>
     let NodeKind::Raster(raster) = &node.kind else {
         return Ok(None);
     };
-    let Some(res) = doc.resource(&raster.resource_id) else {
+    let Some(res) = doc.drawn(&raster.resource_id) else {
         return Ok(None);
     };
     if res.rgba8.is_empty() {
@@ -18591,6 +18925,8 @@ pub enum Prepared {
     /// curve is monotone, with the formula itself asked only within a
     /// whisker of the level, where the two could round apart.
     Level(f32),
+    /// A white balance's gain for each channel.
+    Gains([f32; 3]),
     /// Levels' gamma as a power fetched once for the pass.
     Power(chitrakar_color::Exponent),
     /// Posterize: where each band ends, in light, and what each is. Read
@@ -18713,6 +19049,26 @@ pub fn prepare(doc: &Document, adj: &Adjustment) -> Option<Prepared> {
             .and_then(|r| chitrakar_doc::lut::decode(*size, r.width, r.height, &r.rgba8))
             .map(|t| Prepared::Table(*size, t)),
         Adjustment::Exposure { stops } => Some(Prepared::Gain(2f32.powf(*stops))),
+        Adjustment::WhiteBalance {
+            temperature,
+            tint,
+            whole: true,
+        } => Some(Prepared::Gains(balance_gains(*temperature, *tint))),
+        Adjustment::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+            shown: true,
+        } => {
+            let of = [*in_black, *in_white, *gamma, *out_black, *out_white];
+            let table = through_table(|v| levels_shown_channel(v, of));
+            Some(Prepared::Through(
+                [table.clone(), table.clone(), table],
+                [levels_carry(*out_black, *out_white); 3],
+            ))
+        }
         Adjustment::Levels { gamma, .. } => Some(Prepared::Power(chitrakar_color::Exponent::new(
             levels_exponent(*gamma),
         ))),
@@ -18893,6 +19249,62 @@ pub fn brightness_contrast_channel(v: f32, brightness: f32, contrast: f32) -> (f
         chitrakar_color::srgb_to_linear(brightness_contrast_shown(s, brightness, contrast)),
         over,
     )
+}
+
+/// How far a white balance's temperature takes red one way and blue the
+/// other, and its tint green, from the middle to an end, in stops.
+const BALANCE_STOPS: f32 = 1.5;
+
+/// A white balance's gain for each channel, over what they do to the
+/// brightness of a grey, which so stays as it was.
+pub fn balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    let held = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let (t, m) = (
+        held(temperature) * BALANCE_STOPS,
+        held(tint) * BALANCE_STOPS,
+    );
+    let g = [2f32.powf(t), 2f32.powf(-m), 2f32.powf(-t)];
+    let grey = chitrakar_doc::LUMA[0] * g[0]
+        + chitrakar_doc::LUMA[1] * g[1]
+        + chitrakar_doc::LUMA[2] * g[2];
+    g.map(|v| v / grey)
+}
+
+/// The temperature and tint that make a colour in light a grey.
+pub fn balance_for([r, g, b]: [f32; 3]) -> [f32; 2] {
+    let [r, g, b] = [r, g, b].map(|v| v.max(1e-5).log2());
+    [
+        ((b - r) / (2.0 * BALANCE_STOPS)).clamp(-1.0, 1.0),
+        ((g - (r + b) / 2.0) / BALANCE_STOPS).clamp(-1.0, 1.0),
+    ]
+}
+
+/// One channel through levels worked on the values a device shows:
+/// input black and white, the gamma, output black and white. What is above
+/// white is held at it, and carried by [`levels_carry`].
+fn levels_shown_channel(v: f32, of: [f32; 5]) -> f32 {
+    let [in_black, in_white, gamma, out_black, out_white] = of;
+    let span = (in_white - in_black).hi(1e-3);
+    let s = chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0));
+    let s = ((s - in_black) / span).clamp(0.0, 1.0);
+    let s = s.powf(levels_exponent(gamma));
+    chitrakar_color::srgb_to_linear((out_black + s * (out_white - out_black)).clamp(0.0, 1.0))
+}
+
+/// How much of the light above white goes on past levels: all of it where
+/// output white is white, and none under an output that is a ceiling.
+fn levels_carry(out_black: f32, out_white: f32) -> f32 {
+    if out_white >= 1.0 && out_white >= out_black {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// [`brightness_contrast_channel`] on a value as a device shows it.
@@ -19251,6 +19663,23 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             gamma,
             out_black,
             out_white,
+            shown: true,
+        } => match ready {
+            Some(Prepared::Through(tables, over)) => through(tables, over, r, g, b),
+            _ => {
+                let of = [*in_black, *in_white, *gamma, *out_black, *out_white];
+                let k = levels_carry(*out_black, *out_white);
+                let f = |v: f32| levels_shown_channel(v, of) + (v - 1.0).hi(0.0) * k;
+                (f(r), f(g), f(b))
+            }
+        },
+        Adjustment::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+            shown: false,
         } => {
             // An input range that has collapsed still has to map somewhere:
             // hold it a hair wide rather than divide by nothing.
@@ -19285,7 +19714,22 @@ fn apply_adjustment(adj: &Adjustment, ready: Option<&Prepared>, px: LinearRgba) 
             };
             (f(r), f(g), f(b))
         }
-        Adjustment::WhiteBalance { temperature, tint } => {
+        Adjustment::WhiteBalance {
+            temperature,
+            tint,
+            whole: true,
+        } => {
+            let [gr, gg, gb] = match ready {
+                Some(Prepared::Gains(g)) => *g,
+                _ => balance_gains(*temperature, *tint),
+            };
+            ((r * gr).hi(0.0), (g * gg).hi(0.0), (b * gb).hi(0.0))
+        }
+        Adjustment::WhiteBalance {
+            temperature,
+            tint,
+            whole: false,
+        } => {
             // A light's colour is a gain per channel, and that is what
             // balancing one is: warming lifts red and drops blue, and
             // the tint runs green against magenta. Half the slider's
@@ -19934,7 +20378,7 @@ fn hit_child(
                         if s.erase && left <= 0.0 {
                             continue;
                         }
-                        let mut laid = stroke_coverage(s, band, lx, ly);
+                        let mut laid = stroke_coverage(s, band, lx, ly) * s.laid();
                         if laid > 0.0 {
                             if let Some(held) = s.clip.as_deref() {
                                 laid *= match last {
@@ -20094,7 +20538,7 @@ mod tests {
                 closed: true,
                 smooth: false,
                 handles: vec![],
-                subpaths: vec![vec![[21.0, 3.0], [23.0, 3.0], [23.0, 103.0], [21.0, 103.0]]],
+                subpaths: vec![vec![[21.0, 3.0], [23.0, 3.0], [23.0, 103.0], [21.0, 103.0]].into()],
             };
             let sum: f32 = path_plane(&wires, t, clip).unwrap().iter().sum();
             // (Even-odd: where they cross is out of both.)
@@ -20143,7 +20587,7 @@ mod tests {
             let subpaths = (0..holes)
                 .map(|_| {
                     let n = 20 + (next() * 20.0) as usize;
-                    ring(&mut next, n, 90.0)
+                    ring(&mut next, n, 90.0).into()
                 })
                 .collect();
             let shape = VectorShape::Path {
@@ -21038,6 +21482,7 @@ mod tests {
             radii: vec![radius],
             color,
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0, 0.0],
             heal: false,
@@ -23154,6 +23599,157 @@ mod tests {
     }
 
     /// Every stroke can be taken back off, and the layer is what is left.
+    /// A stroke lays as much of itself as its opacity says, once over all
+    /// of it, and an eraser takes off as much; a mask's the same.
+    #[test]
+    fn a_strokes_opacity_is_how_much_of_it_is_laid() {
+        let mut doc = Document::new(40, 40, ColorMode::Rgb);
+        // Crossing itself in the middle.
+        let mut faint = stroke(&[[6.0, 10.0], [34.0, 10.0], [6.0, 10.0]], 4.0, RED);
+        faint.opacity = 0.4;
+        let whole = stroke(&[[6.0, 30.0], [34.0, 30.0]], 4.0, RED);
+        let mut rub = stroke(&[[20.0, 30.0]], 3.0, RED);
+        rub.erase = true;
+        rub.opacity = 0.25;
+        let id = painted(&mut doc, vec![faint.clone(), whole, rub.clone()]);
+        let s = render(&doc).unwrap();
+        for x in [8, 20, 32] {
+            assert!(
+                (s.get(x, 10).a - 0.4).abs() < 1e-3,
+                "{x}: {:?}",
+                s.get(x, 10)
+            );
+        }
+        assert!((s.get(20, 30).a - 0.75).abs() < 1e-3, "{:?}", s.get(20, 30));
+        assert!((s.get(8, 30).a - 1.0).abs() < 1e-3);
+        // Picked where it is, however faint.
+        assert_eq!(hit_test(&doc, 20.0, 10.0).unwrap(), Some(id));
+
+        doc.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(Mask {
+                kind: chitrakar_doc::MaskKind::Painted {
+                    strokes: vec![chitrakar_doc::PaintStroke {
+                        points: vec![[8.0, 30.0]],
+                        ..rub
+                    }],
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        })
+        .unwrap();
+        let s = render(&doc).unwrap();
+        assert!((s.get(8, 30).a - 0.75).abs() < 1e-3, "{:?}", s.get(8, 30));
+    }
+
+    /// A layer and its outline fade as one: at a half, the ring is half of
+    /// what it was and the fill inside it half of the fill, with none of the
+    /// ring behind it.
+    #[test]
+    fn an_outline_fades_with_its_layer() {
+        let blue = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let at = |opacity: f32| {
+            let mut doc = Document::new(60, 40, ColorMode::Rgb);
+            let mut node = filled_rect("card", 30.0, 20.0, blue.clone());
+            node.transform = Transform::translation(15.0, 10.0);
+            node.opacity = opacity;
+            node.effects = vec![Effect::Outline {
+                width: 4.0,
+                color: RED,
+                opacity: 1.0,
+            }];
+            add(&mut doc, node);
+            let s = render(&doc).unwrap();
+            (s.get(30, 20), s.get(12, 20))
+        };
+        let (inside, ring) = at(1.0);
+        assert!(inside.b > 0.99 && ring.r > 0.99);
+        for o in [0.75, 0.5, 0.1] {
+            let (inside, ring) = at(o);
+            assert!(
+                (inside.a - o).abs() < 0.01 && inside.r < 0.01,
+                "at {o}, the fill alone: {inside:?}"
+            );
+            assert!(
+                (ring.a - o).abs() < 0.01 && (ring.r - o).abs() < 0.01,
+                "at {o}, the ring as faint: {ring:?}"
+            );
+        }
+    }
+
+    /// An adjustment brought down by a blend: curves that change nothing, in
+    /// Multiply, are the page by itself, and see-through stays as it was.
+    #[test]
+    fn an_adjustment_meets_the_page_by_its_blend() {
+        let half = AuthoredColor::Srgb {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 0.5,
+        };
+        let mut doc = Document::new(4, 4, ColorMode::Rgb);
+        add(&mut doc, filled_rect("r", 4.0, 4.0, half));
+        let mut curves = Node::adjustment(
+            "c",
+            Adjustment::Curves {
+                points: vec![],
+                red: vec![],
+                green: vec![],
+                blue: vec![],
+            },
+        );
+        curves.blend = BlendMode::Multiply;
+        add(&mut doc, Box::new(curves));
+        let p = render(&doc).unwrap().get(1, 1);
+        assert!((p.a - 0.5).abs() < 1e-3);
+        let shown = chitrakar_color::linear_to_srgb(p.r / p.a);
+        assert!((shown - 0.25).abs() < 0.005, "a half by itself: {shown}");
+    }
+
+    /// Levels on the values a screen shows: a black point at a level takes
+    /// that level to black and leaves the ones over it evenly spread, as
+    /// other editors' do; by its table and by its formula alike.
+    #[test]
+    fn levels_shown_stretch_what_a_screen_shows() {
+        let adj = Adjustment::Levels {
+            in_black: 0.2,
+            in_white: 0.8,
+            gamma: 1.0,
+            out_black: 0.0,
+            out_white: 1.0,
+            shown: true,
+        };
+        let ready = prepare(&Document::new(1, 1, ColorMode::Rgb), &adj);
+        for (from, to) in [(0.1, 0.0), (0.2, 0.0), (0.35, 0.25), (0.5, 0.5), (0.8, 1.0)] {
+            let v = chitrakar_color::srgb_to_linear(from);
+            let px = LinearRgba {
+                r: v,
+                g: v,
+                b: v,
+                a: 1.0,
+            };
+            for ready in [None, ready.as_ref()] {
+                let got = chitrakar_color::linear_to_srgb(apply_adjustment(&adj, ready, px).r);
+                assert!((got - to).abs() < 0.004, "{from}: {got}, not {to}");
+            }
+        }
+        // What is above white goes on past them, at the neutral setting
+        // and any with white left at white.
+        let bright = LinearRgba {
+            r: 2.0,
+            g: 2.0,
+            b: 2.0,
+            a: 1.0,
+        };
+        assert!((apply_adjustment(&adj, ready.as_ref(), bright).r - 2.0).abs() < 1e-4);
+    }
+
     #[test]
     fn strokes_come_off_the_way_they_went_on() {
         let mut doc = Document::new(40, 40, ColorMode::Rgb);
@@ -23212,6 +23808,7 @@ mod tests {
                     radii: vec![14.0],
                     color: RED,
                     softness: 0.5,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,
@@ -26782,6 +27379,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: 0.5,
                 tint: 0.0,
+                whole: false,
             },
             None,
             under,
@@ -26792,6 +27390,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: -0.5,
                 tint: 0.0,
+                whole: false,
             },
             None,
             under,
@@ -26801,6 +27400,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: 0.0,
                 tint: 0.6,
+                whole: false,
             },
             None,
             under,
@@ -26814,6 +27414,7 @@ mod tests {
             &chitrakar_doc::Adjustment::WhiteBalance {
                 temperature: 0.0,
                 tint: 0.0,
+                whole: false,
             },
             None,
             under,
@@ -28174,7 +28775,7 @@ mod tests {
             closed: true,
             smooth: false,
             handles: Vec::new(),
-            subpaths: vec![vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]]],
+            subpaths: vec![vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]].into()],
         };
         let grown = offset_outline(&holed, 5.0).unwrap();
         assert!(inside(&grown, 23.0, 30.0) && !inside(&grown, 30.0, 30.0));
@@ -28246,6 +28847,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source,
             heal,
@@ -31979,6 +32581,7 @@ mod tests {
                     gamma: 1.0,
                     out_black: 0.0,
                     out_white: 1.0,
+                    shown: false,
                 },
             ),
             (
@@ -32013,6 +32616,7 @@ mod tests {
                 Adjustment::WhiteBalance {
                     temperature: 0.0,
                     tint: 0.0,
+                    whole: false,
                 },
             ),
             ("no vibrance", Adjustment::Vibrance { amount: 0.0 }),
@@ -32732,6 +33336,7 @@ mod tests {
                 radii: vec![10.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase,
                 source: [0.0, 0.0],
                 heal: false,
@@ -33572,7 +34177,10 @@ mod tests {
             closed: true,
             smooth: false,
             handles: Vec::new(),
-            subpaths: vec![ring(50.0, 50.0, 15.0, 90), ring(120.0, 60.0, 9.0, 40)],
+            subpaths: vec![
+                ring(50.0, 50.0, 15.0, 90).into(),
+                ring(120.0, 60.0, 9.0, 40).into(),
+            ],
         };
         let rows = FillIndex::of(&shape).expect("many sides");
         for i in 0..300 {
@@ -34203,6 +34811,7 @@ mod tests {
                 radii: vec![5.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -36233,8 +36842,8 @@ mod tests {
         .unwrap();
         let s = render(&doc).unwrap();
         assert!(
-            s.get(18, 30).a > 0.9,
-            "a faint layer still gets a solid outline: {:?}",
+            (s.get(18, 30).a - 0.3).abs() < 0.01,
+            "a faint layer still gets an outline, as faint as it is: {:?}",
             s.get(18, 30)
         );
         assert_eq!(s.get(14, 30).a, 0.0, "and it still stops at its width");
@@ -36335,6 +36944,7 @@ mod tests {
                             a: alpha,
                         },
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: false,
                         source: [0.0, 0.0],
                         heal: false,
@@ -36398,6 +37008,7 @@ mod tests {
                     radii: vec![20.0],
                     color: BLACK,
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [-60.0, 0.0],
                     heal: true,
@@ -36439,6 +37050,7 @@ mod tests {
             radii,
             color: BLACK,
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0; 2],
             heal: false,
@@ -36784,6 +37396,7 @@ mod tests {
                         radii: vec![8.0],
                         color: BLACK,
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: true,
                         source: [0.0, 0.0],
                         heal: false,
@@ -37825,8 +38438,8 @@ mod tests {
         }
         assert!(outside > 1000);
         // Held to one half shown, it is as faded by that as it was before it
-        // was blurred, and no more; and one filling what holds it fills it
-        // to its edge.
+        // was blurred, and no more: the two are half shown together. And one
+        // filling what holds it fills it to its edge.
         for soft in [false, true] {
             let mut doc = Document::new(80, 60, ColorMode::Rgb);
             let root = doc.root();
@@ -37850,8 +38463,8 @@ mod tests {
             for (x, y) in [(40, 30), (15, 30), (64, 10)] {
                 let p = shown.get(x, y);
                 assert!(
-                    (p.a - 0.75).abs() < 2e-3,
-                    "{x},{y} blurred {soft}: {p:?} is not a half over a half"
+                    (p.a - 0.5).abs() < 2e-3,
+                    "{x},{y} blurred {soft}: {p:?} is not a half"
                 );
             }
         }
@@ -37931,6 +38544,7 @@ mod tests {
             radii: vec![1e6],
             color: rgb(0.0, 0.0, 0.0),
             softness: 0.0,
+            opacity: 1.0,
             erase: true,
             source: [0.0, 0.0],
             heal: false,
@@ -40632,6 +41246,7 @@ mod tests {
                 gamma,
                 out_black: 0.02,
                 out_white: 0.97,
+                shown: false,
             };
             let ready = prepare(&Document::new(1, 1, ColorMode::Rgb), &adj);
             assert!(matches!(ready, Some(Prepared::Power(_))));
@@ -42274,6 +42889,7 @@ mod tests {
                         gamma: 1.0,
                         out_black,
                         out_white,
+                        shown: false,
                     },
                 )),
             })
@@ -42315,6 +42931,7 @@ mod tests {
                 gamma,
                 out_black,
                 out_white,
+                shown: false,
             }))
         };
         doc.apply(Command::AddNode {
@@ -42328,6 +42945,7 @@ mod tests {
                     gamma: 1.0,
                     out_black: 0.0,
                     out_white: 1.0,
+                    shown: false,
                 },
             )),
         })
@@ -42876,6 +43494,42 @@ mod tests {
                 B::Saturation => set_lum_(set_sat_(b, sat_(s)), lum_(b)),
                 B::Color => set_lum_(s, lum_(b)),
                 B::Luminosity => set_lum_(b, lum_(s)),
+                // Photoshop's, by what it says of each.
+                B::LinearBurn => sep(&|b: f32, s: f32| (b + s - 1.0).max(0.0)),
+                B::LinearDodge => sep(&|b: f32, s: f32| (b + s).min(1.0)),
+                B::VividLight => sep(&|b: f32, s: f32| {
+                    if s <= 0.5 {
+                        if b >= 1.0 {
+                            1.0
+                        } else if s <= 0.0 {
+                            0.0
+                        } else {
+                            1.0 - ((1.0 - b) / (2.0 * s)).min(1.0)
+                        }
+                    } else if b <= 0.0 {
+                        0.0
+                    } else {
+                        (b / (2.0 - 2.0 * s).max(1e-9)).min(1.0)
+                    }
+                }),
+                B::LinearLight => sep(&|b: f32, s: f32| (b + 2.0 * s - 1.0).clamp(0.0, 1.0)),
+                B::PinLight => sep(&|b: f32, s: f32| {
+                    if s <= 0.5 {
+                        b.min(2.0 * s)
+                    } else {
+                        b.max(2.0 * s - 1.0)
+                    }
+                }),
+                B::Subtract => sep(&|b: f32, s: f32| (b - s).max(0.0)),
+                B::Divide => sep(&|b: f32, s: f32| {
+                    if b <= 0.0 {
+                        0.0
+                    } else if s <= 0.0 {
+                        1.0
+                    } else {
+                        (b / s).min(1.0)
+                    }
+                }),
             }
         };
 
@@ -42907,6 +43561,13 @@ mod tests {
             B::Saturation,
             B::Color,
             B::Luminosity,
+            B::LinearBurn,
+            B::LinearDodge,
+            B::VividLight,
+            B::LinearLight,
+            B::PinLight,
+            B::Subtract,
+            B::Divide,
         ] {
             for (bs, ss) in pairs {
                 // Opaque either side, so the composite is the blend.
@@ -43495,6 +44156,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-20.0, 0.0],
                 heal: false,
@@ -43567,6 +44229,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-20.0, 0.0],
                 heal: false,
@@ -43719,6 +44382,7 @@ mod tests {
                     radii: vec![2.0],
                     color: WHITE,
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 10.0],
                     heal: false,
@@ -43800,6 +44464,7 @@ mod tests {
                     a: 1.0,
                 },
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 // Back into the ground, which is opaque, so what it
                 // lifts is opaque and its silhouette is its coverage.
@@ -44402,6 +45067,7 @@ mod tests {
                 Adjustment::WhiteBalance {
                     temperature: 0.0,
                     tint: 0.0,
+                    whole: false,
                 },
             ),
             ("Vibrance", Adjustment::Vibrance { amount: 0.0 }),
@@ -44428,6 +45094,7 @@ mod tests {
                     gamma: 1.0,
                     out_black: 0.0,
                     out_white: 1.0,
+                    shown: false,
                 },
             ),
             (
@@ -45660,6 +46327,191 @@ mod tests {
         assert!(x0 > 10.5 && y0 > 10.5, "{x0} {y0}");
     }
 
+    /// What is held to a blended or a faded layer works on that layer, and
+    /// the two meet the page as one, as in Photoshop: a Black & white held to
+    /// a picture on Screen made the photograph under both of them grey, and
+    /// one held to a picture half shown the page through it.
+    #[test]
+    fn an_adjustment_held_to_a_blended_layer_leaves_the_page_alone() {
+        let srgb = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        let page = |blend: BlendMode, opacity: f32, grouped: bool| {
+            let mut doc = Document::new(40, 40, ColorMode::Rgb);
+            let mut red = filled_rect("red", 40.0, 40.0, srgb(0.8, 0.1, 0.1));
+            red.transform = Transform::default();
+            let mut over = filled_rect("over", 20.0, 40.0, srgb(0.1, 0.5, 0.2));
+            let mut grey = Node::adjustment(
+                "grey",
+                Adjustment::HueSaturation {
+                    hue_degrees: 0.0,
+                    saturation: -1.0,
+                    lightness: 0.0,
+                    colorize: false,
+                },
+            );
+            grey.clipped = true;
+            let mut parent = doc.root();
+            let mut index = 1;
+            doc.apply(Command::AddNode {
+                parent,
+                index: 0,
+                node: red,
+            })
+            .unwrap();
+            if grouped {
+                let mut group = Node::group("both");
+                (group.blend, group.opacity) = (blend, opacity);
+                doc.apply(Command::AddNode {
+                    parent,
+                    index: 1,
+                    node: Box::new(group),
+                })
+                .unwrap();
+                parent = doc.children_of(doc.root()).unwrap()[1];
+                index = 0;
+            } else {
+                (over.blend, over.opacity) = (blend, opacity);
+            }
+            for (k, node) in [over, Box::new(grey)].into_iter().enumerate() {
+                doc.apply(Command::AddNode {
+                    parent,
+                    index: index + k,
+                    node,
+                })
+                .unwrap();
+            }
+            render(&doc).unwrap()
+        };
+        for (blend, opacity) in [
+            (BlendMode::Screen, 1.0),
+            (BlendMode::Normal, 0.5),
+            (BlendMode::Overlay, 0.6),
+        ] {
+            let (held, grouped) = (page(blend, opacity, false), page(blend, opacity, true));
+            assert_eq!(held.pixels, grouped.pixels, "{blend:?} at {opacity}");
+            let p = held.get(10, 20);
+            assert!(p.r > p.g + 0.05, "the red under it is red still: {p:?}");
+        }
+        // Held to a plain one it is as it was.
+        let doc = Document::new(4, 4, ColorMode::Rgb);
+        assert!(doc.runs_as_groups().is_none());
+    }
+
+    /// A picture there was no room to open whole is drawn from half its size,
+    /// where it lies and as large as it is.
+    #[test]
+    fn a_picture_kept_small_is_drawn_at_its_own_size() {
+        let (w, h) = (64u32, 48u32);
+        let px: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x * 4) as u8, (y * 5) as u8, 90, 255]
+            })
+            .collect();
+        let mut doc = Document::new(200, 150, ColorMode::Rgb);
+        let id = doc.add_resource(w, h, px.clone());
+        for corners in [
+            None,
+            Some([[0.0, 0.0], [70.0, 4.0], [60.0, 50.0], [3.0, 44.0]]),
+        ] {
+            let mut node = Node::raster(
+                "p",
+                chitrakar_doc::RasterRef {
+                    resource_id: id.clone(),
+                    width: w,
+                    height: h,
+                    corners,
+                    develop: None,
+                },
+            );
+            node.transform = Transform {
+                a: 2.0,
+                d: 2.0,
+                e: 20.0,
+                f: 10.0,
+                ..Transform::default()
+            };
+            let root = doc.root();
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let whole = render(&doc).unwrap();
+            // As it is opened from a file, with no pixels but its PNG's.
+            let mut file = Document::new(200, 150, ColorMode::Rgb);
+            file.add_unread(&id, w, h, std::sync::Arc::new(vec![1]));
+            file.apply(Command::AddNode {
+                parent: file.root(),
+                index: 0,
+                node: Box::new(doc.node(doc.children_of(root).unwrap()[0]).unwrap().clone()),
+            })
+            .unwrap();
+            assert_eq!(render(&file).unwrap().get(80, 60).a, 0.0, "not shown");
+            file.keep_small(&id, pyramid::half(doc.resource(&id).unwrap()));
+            assert!(file.drawn_small(&id) && file.unread(&id).is_some());
+            let small = render(&file).unwrap();
+            for (i, (p, q)) in whole.pixels.iter().zip(&small.pixels).enumerate() {
+                assert!(
+                    (p.a - q.a).abs() < 1e-3 && (p.r - q.r).abs() < 0.03,
+                    "{corners:?} at {}, {}: {p:?} against {q:?}",
+                    i % 200,
+                    i / 200
+                );
+            }
+            let top = doc.children_of(root).unwrap()[0];
+            doc.apply(Command::RemoveNode { id: top }).unwrap();
+        }
+    }
+
+    /// A page ending part way across a pixel, as one drawn to fit the window
+    /// does, has no pale rim under a blur: the pixel half off it was carried
+    /// on past its edge as if it were the picture.
+    #[test]
+    fn a_blurred_page_has_no_rim_where_it_ends_between_pixels() {
+        let mut doc = Document::new(100, 80, ColorMode::Rgb);
+        let root = doc.root();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 0,
+            node: filled_rect(
+                "card",
+                100.0,
+                80.0,
+                AuthoredColor::Srgb {
+                    r: 0.4,
+                    g: 0.3,
+                    b: 0.2,
+                    a: 1.0,
+                },
+            ),
+        })
+        .unwrap();
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node::filter("b", Filter::GaussianBlur { sigma: 6.0 })),
+        })
+        .unwrap();
+        for k in [0.503, 0.5, 0.517, 1.0] {
+            let (w, h) = ((100.0f32 * k).ceil() as u32, (80.0f32 * k).ceil() as u32);
+            let mut shown = Surface::new(w, h);
+            let whole = shown.full_clip();
+            let fit = Transform {
+                a: k,
+                d: k,
+                ..Transform::default()
+            };
+            render_region_at(&doc, &mut shown, whole, fit).unwrap();
+            for y in 0..h - 1 {
+                for x in 0..w - 1 {
+                    let p = shown.get(x, y);
+                    assert!((p.a - 1.0).abs() < 2e-3, "at {k}, {x},{y}: {p:?}");
+                }
+            }
+        }
+    }
+
     /// A blend never changes what a page covers.
     ///
     /// Compositing alpha is `as + ab(1 - as)` whatever the blend function
@@ -45716,6 +46568,12 @@ mod tests {
                 .collect();
             for id in ground {
                 let _ = doc.apply(Command::SetVisible { id, visible: false });
+            }
+            // (A run held to a blended layer is drawn as a group, and so it
+            // is with the blend taken off it here: what a blur held to it
+            // blurs is then the same.)
+            if let Some(grouped) = doc.runs_as_groups() {
+                doc = grouped;
             }
             let ids: Vec<NodeId> = doc.nodes().map(|(i, _)| *i).collect();
             let mut plain = doc.clone();

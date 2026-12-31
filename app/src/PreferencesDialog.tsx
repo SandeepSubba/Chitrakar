@@ -51,6 +51,7 @@ import {
   restoreChord,
   type CommandId,
 } from "./commands";
+import { forgetFaces, keptNames } from "./localFonts";
 import { UI_SCALES, withSettingsReset, type ExportFormat, type FingerDoes, type Prefs, type Theme, type Units } from "./prefs";
 import {
   ALWAYS_SHOWN,
@@ -189,6 +190,8 @@ export function PreferencesDialog({
   }, [group]);
   /** Whether the subject model is kept in this browser (null while it is
    * being looked for), and how much of it is fetched while it is. */
+  /** The faces added here or taken from the computer, by name. */
+  const [fonts, setFonts] = useState<string[]>([]);
   const [subjectKept, setSubjectKept] = useState<boolean | null>(null);
   // A download started here and left running when the window closed is
   // shown again when it opens, and joined rather than started twice.
@@ -219,6 +222,7 @@ export function PreferencesDialog({
   const lensInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (group === "raw") onListLensFiles?.();
+    if (group === "general") void keptNames().then(setFonts);
     // Listed again each time the page is opened, not on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [group]);
@@ -707,6 +711,33 @@ export function PreferencesDialog({
                     "falls back to the processor wherever the card cannot draw a frame exactly",
                   )}
               </>
+            )}
+
+            {group === "general" && fonts.length > 0 && (
+              <section className="prefs-fonts" aria-label="Fonts added here">
+                <h3>Fonts added here</h3>
+                <p className="modal-aside">
+                  Kept for every visit. One taken off stays in the list, and on the page, until the editor is next opened.
+                </p>
+                <ul className="lens-files">
+                  {fonts.map((name) => (
+                    <li key={name}>
+                      <span>{name}</span>
+                      <button
+                        type="button"
+                        className="mask-button"
+                        aria-label={`Take off ${name}`}
+                        onClick={() => {
+                          setFonts((all) => all.filter((n) => n !== name));
+                          void forgetFaces([name]);
+                        }}
+                      >
+                        Take off
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
             )}
 
             {group === "keys" && (

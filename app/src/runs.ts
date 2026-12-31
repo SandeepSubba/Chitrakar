@@ -6,7 +6,7 @@
  * and rebuilds the whole list on the way out — a block's text is short
  * enough that rebuilding is simpler and safer than patching ranges in
  * place, and it keeps the list in the shape the engine expects. */
-import type { AuthoredColor, StyleRun, TextSpec } from "./engine";
+import type { AuthoredColor, StyleRun, TextList, TextSpec } from "./engine";
 
 /** What one run can say. `null` clears a choice back to the block's. */
 export type Styling = {
@@ -21,9 +21,11 @@ export type Styling = {
   /** How far the run is raised off the line, in its own size; lowered
    * when negative. */
   baseline?: number | null;
+  /** What the paragraph it is in is (`paragraphLists`). */
+  list?: TextList | null;
 };
 
-const KEYS = ["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline"] as const;
+const KEYS = ["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline", "list"] as const;
 
 /** The byte offset of a UTF-16 index into `text`: the engine counts
  * bytes and a textarea counts code units, and they part company at the
@@ -220,6 +222,45 @@ export function styleBlock(t: TextSpec, range: [number, number] | null, change: 
   return { ...t, ...block, runs };
 }
 
+/** A block, or the bytes `range` of it, set in another face at the size it
+ * is seen at. A size is kept as the height a face says its letters take,
+ * which is more of the em in one face than in another: a heading given
+ * another font came out a tenth smaller. `share` is the em a face is set at
+ * for each unit of size. */
+export function inFont(t: TextSpec, range: [number, number] | null, font: string, share: (font: string) => number): TextSpec {
+  const exact = (v: number) => Math.round(v * 1e4) / 1e4;
+  const to = share(font);
+  const by = (from: string | null | undefined) => (from == null ? share(t.font ?? "") : share(from)) / to;
+  const whole = !range || (range[0] <= 0 && range[1] >= new TextEncoder().encode(t.text).length);
+  if (whole) {
+    const own = by(null);
+    const runs = (t.runs ?? []).map((r) =>
+      typeof r.size === "number" ? { ...r, size: exact(r.size * by(r.font)) } : r,
+    );
+    const next = styleBlock({ ...t, runs }, null, { font });
+    return {
+      ...next,
+      size: exact(t.size * own),
+      runs: (next.runs ?? []).map((r) => ({ ...r, font: null })).filter(says),
+    };
+  }
+  let runs = t.runs ?? [];
+  for (const piece of rangePieces(t.text, runs, range[0], range[1])) {
+    const [was, k] = [piece.run?.size ?? t.size, by(piece.run?.font)];
+    runs = styleRange(t.text, runs, piece.start, piece.end, k === 1 ? { font } : { font, size: exact(was * k) }, {
+      fill: t.fill,
+      bold: !!t.bold,
+      italic: !!t.italic,
+      underline: !!t.underline,
+      strike: !!t.strike,
+      font: t.font ?? "",
+      size: t.size,
+      baseline: 0,
+    });
+  }
+  return { ...t, runs };
+}
+
 /** What the whole of `start..end` says for one property, or `undefined`
  * when it is not all of one mind — which is what a toggle needs to know
  * to decide whether pressing it turns the property on or off. */
@@ -265,6 +306,120 @@ export function rangePieces(
     if (a < b) out.push({ start: a, end: b, run: governing(runs, a, b) });
   }
   return out;
+}
+
+/** What each paragraph of a block is, in order — an item of a list, and how
+ * marked, or none: what the first run in it that says so says, and else what
+ * the block does, as the engine reads it (`TextSpec::paragraph_lists`). An
+ * empty one, with no letter for a run to be on, is what the one before it is,
+ * so an item goes on past Enter; and after two, the list is over. */
+export function paragraphLists(text: string, runs: StyleRun[], block: TextList): TextList[] {
+  const enc = new TextEncoder();
+  const says = runs.filter((r) => r.list != null).sort((a, b) => a.start - b.start);
+  const out: TextList[] = [];
+  let at = 0;
+  let wasEmpty = true;
+  for (const paragraph of text.split("\n")) {
+    const [from, to] = [at, at + enc.encode(paragraph).length];
+    at = to + 1;
+    const empty = to === from;
+    out.push(
+      empty && !wasEmpty
+        ? out[out.length - 1]!
+        : (says.find((r) => r.start < to && r.end > from)?.list ?? block),
+    );
+    wasEmpty = empty;
+  }
+  return out;
+}
+
+/** The runs with each paragraph said to be what `lists` says it is. */
+function withLists(text: string, runs: StyleRun[], lists: TextList[], block: TextList): StyleRun[] {
+  const enc = new TextEncoder();
+  let out = runs.map((r): StyleRun => ({ ...r, list: null })).filter(says);
+  let at = 0;
+  text.split("\n").forEach((paragraph, i) => {
+    const to = at + enc.encode(paragraph).length;
+    const list = lists[i] ?? block;
+    if (to > at && list !== block) out = listed(out, at, to, list);
+    at = to + 1;
+  });
+  return out;
+}
+
+/** The runs with `start..end` said to be in `list`, their own words kept. */
+function listed(runs: StyleRun[], start: number, end: number, list: TextList): StyleRun[] {
+  const cuts = [...new Set([start, end, ...runs.flatMap((r) => [r.start, r.end])])]
+    .filter((p) => p >= start && p <= end)
+    .sort((a, b) => a - b);
+  const inside = cuts.slice(0, -1).map((a, i): StyleRun => {
+    const b = cuts[i + 1]!;
+    return { ...governing(runs, a, b), start: a, end: b, list };
+  });
+  const outside = runs.flatMap((r): StyleRun[] => [
+    ...(r.start < start ? [{ ...r, end: Math.min(r.end, start) }] : []),
+    ...(r.end > end ? [{ ...r, start: Math.max(r.start, end) }] : []),
+  ]);
+  return [...outside, ...inside].sort((a, b) => a.start - b.start);
+}
+
+/** A block with the paragraphs `range` is in made items of a list, or none:
+ * the whole block where nothing in it is picked. */
+export function listOver(t: TextSpec, range: [number, number] | null, list: TextList): TextSpec {
+  const runs = t.runs ?? [];
+  const block = t.list ?? "None";
+  const all = new TextEncoder().encode(t.text).length;
+  if (!range || (range[0] <= 0 && range[1] >= all)) {
+    return { ...t, list, runs: runs.map((r): StyleRun => ({ ...r, list: null })).filter(says) };
+  }
+  const enc = new TextEncoder();
+  let at = 0;
+  const lists = paragraphLists(t.text, runs, block).map((was, i) => {
+    const from = at;
+    const to = from + enc.encode(t.text.split("\n")[i]!).length;
+    at = to + 1;
+    return range[0] <= to && range[1] > from ? list : was;
+  });
+  return { ...t, runs: withLists(t.text, runs, lists, block) };
+}
+
+/** What the paragraphs `range` is in are, or undefined where they differ. */
+export function listSays(t: TextSpec, range: [number, number] | null): TextList | undefined {
+  const enc = new TextEncoder();
+  let at = 0;
+  const lists = paragraphLists(t.text, t.runs ?? [], t.list ?? "None").filter((_, i) => {
+    const from = at;
+    const to = from + enc.encode(t.text.split("\n")[i]!).length;
+    at = to + 1;
+    return to > from && (!range || (range[0] <= to && range[1] > from));
+  });
+  if (lists.length === 0) return t.list ?? "None";
+  return lists.every((l) => l === lists[0]) ? lists[0] : undefined;
+}
+
+/** The runs after an edit with each paragraph what it was before it: one
+ * begun with Enter is what the one it was begun in is. */
+export function listsTyped(t: TextSpec, after: string, runs: StyleRun[], edit?: [number, number]): StyleRun[] {
+  const before = t.text;
+  if (before === after || !(t.runs ?? []).some((r) => r.list != null)) return runs;
+  let [from, to] = edit ?? [-1, -1];
+  if (from < 0) {
+    from = 0;
+    while (from < before.length && from < after.length && before[from] === after[from]) from++;
+    let tail = 0;
+    while (tail < Math.min(before.length, after.length) - from && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+    to = before.length - tail;
+  }
+  const count = (s: string) => s.split("\n").length - 1;
+  const block = t.list ?? "None";
+  const lists = paragraphLists(before, t.runs ?? [], block);
+  const [first, last] = [count(before.slice(0, from)), count(before.slice(0, to))];
+  const begun = Math.max(0, count(after) - (count(before) - (last - first)));
+  // (An empty one joined to the next is the next: Enter before an item's
+  // first word, and Backspace, took its bullet.)
+  if (last > first && begun === 0 && before.split("\n")[first] === "") lists[first] = lists[last] ?? block;
+  const now = [...lists.slice(0, first + 1), ...Array<TextList>(begun).fill(lists[first] ?? block), ...lists.slice(last + 1)];
+  return withLists(after, runs, now, block);
 }
 
 /** The runs carried across an edit to the block's text.

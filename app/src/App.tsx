@@ -2,7 +2,7 @@ import { ask, askFor, asking, confirmed, isGranted } from "./ask";
 import { cloneElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Icon, IconName } from "./icons";
-import { commaIsDecimal, plainDigits, readAmount, readWritten } from "./numberText";
+import { commaIsDecimal, pixelsPer, plainDigits, readAmount, readWritten } from "./numberText";
 import {
   findEntry,
   isTauri,
@@ -12,7 +12,7 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
+import { byteAt, editOf, inFont, listOver, listSays, listsTyped, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -64,6 +64,9 @@ import {
   type CommandId,
 } from "./commands";
 import { ExportDialog } from "./ExportDialog";
+import { FontDialog } from "./FontDialog";
+import { borrowLayers, lendLayers } from "./carry";
+import { canListFonts, cutsOf, forgetFaces, keepFaces, keptFaces, type LocalFamily } from "./localFonts";
 import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
@@ -74,9 +77,9 @@ import {
   importKind,
   OPEN_ACCEPT,
   PLACE_ACCEPT,
+  PHOTOGRAPHS_ACCEPT,
   PLACE_EXTENSIONS,
   plainLines,
-  RAW_EXTENSIONS,
   said,
   startsAsSvg,
   unread as whyUnread,
@@ -383,6 +386,54 @@ function withHandles(path: Extract<VectorShape, { Path: unknown }>["Path"]) {
   return path.points.map((_, i) => path.handles[i] ?? zero());
 }
 
+/** A path the Pen has down, and the one it is carrying on, where it is. */
+type PenKept = {
+  pts: [number, number][];
+  hs: [number, number, number, number][];
+  on: { id: NodeId; had: number; front: boolean } | null;
+};
+type PathShape = Extract<VectorShape, { Path: unknown }>["Path"];
+type Bend = [number, number, number, number];
+/** Every anchor a path has, through all its outlines — the first's, then the
+ * others' — with their handles, and where each outline begins and ends. */
+function pathNodes(path: PathShape): { points: [number, number][]; handles: Bend[]; rings: { from: number; to: number; closed: boolean }[] } {
+  const points = [...path.points];
+  const handles = withHandles(path);
+  const rings = [{ from: 0, to: points.length, closed: path.closed }];
+  for (const ring of path.subpaths ?? []) {
+    const own = Array.isArray(ring) ? ring : ring.points;
+    const bends = Array.isArray(ring) ? [] : ring.handles;
+    rings.push({ from: points.length, to: points.length + own.length, closed: true });
+    own.forEach((p, i) => {
+      points.push(p);
+      handles.push(bends[i] ?? [0, 0, 0, 0]);
+    });
+  }
+  return { points, handles, rings };
+}
+/** How many anchors a layer's path has, through all its outlines; none for
+ * any other layer. */
+function anchorCount(s: WasmSession, id: number): number {
+  try {
+    const kind = JSON.parse(s.kind_json(id)) as NodeKind;
+    return typeof kind === "object" && "Vector" in kind && "Path" in kind.Vector.shape ? pathNodes(kind.Vector.shape.Path).points.length : 0;
+  } catch {
+    return 0;
+  }
+}
+/** The path with those anchors and handles in place of its own. */
+function withNodes(path: PathShape, points: [number, number][], handles: Bend[]): PathShape {
+  const bent = (hs: Bend[]) => hs.some((h) => h.some((v) => v !== 0));
+  const { rings } = pathNodes(path);
+  const [main, ...others] = rings.map(({ from, to }) => ({ points: points.slice(from, to), handles: handles.slice(from, to) }));
+  return {
+    ...path,
+    points: main!.points,
+    handles: bent(main!.handles) || path.handles.length > 0 ? main!.handles : [],
+    subpaths: others.map((r) => (bent(r.handles) ? r : r.points)),
+  };
+}
+
 /** Explicit handles that reproduce exactly what the path already draws, so
  * converting hands you controls without changing the shape under you.
  *
@@ -489,10 +540,10 @@ const KIND_ICONS: Record<string, IconName> = {
  * colour and leave the rest. */
 const BLEND_GROUPS: [string, BlendMode[]][] = [
   ["", ["Normal"]],
-  ["Darken", ["Darken", "Multiply", "ColorBurn"]],
-  ["Lighten", ["Lighten", "Screen", "ColorDodge"]],
-  ["Contrast", ["Overlay", "SoftLight", "HardLight"]],
-  ["Compare", ["Difference", "Exclusion"]],
+  ["Darken", ["Darken", "Multiply", "ColorBurn", "LinearBurn"]],
+  ["Lighten", ["Lighten", "Screen", "ColorDodge", "LinearDodge"]],
+  ["Contrast", ["Overlay", "SoftLight", "HardLight", "VividLight", "LinearLight", "PinLight"]],
+  ["Compare", ["Difference", "Exclusion", "Subtract", "Divide"]],
   ["Colour", ["Hue", "Saturation", "Color", "Luminosity"]],
 ];
 /** What each is called in the picker: the spec's CamelCase read as
@@ -503,6 +554,11 @@ const BLEND_NAMES: Partial<Record<BlendMode, string>> = {
   HardLight: "Hard light",
   SoftLight: "Soft light",
   Color: "Colour",
+  LinearBurn: "Linear burn",
+  LinearDodge: "Add (linear dodge)",
+  VividLight: "Vivid light",
+  LinearLight: "Linear light",
+  PinLight: "Pin light",
 };
 /** Minimum travel between recorded brush samples, and how far a simplified
  * stroke may stray from the one that was drawn — both in document units. */
@@ -1230,15 +1286,28 @@ async function getDraftParts(names: string[]): Promise<Map<string, Uint8Array>> 
 /** Where the tab that copied layers last says so, and this tab's name
  * for it there. */
 const COPIED_KEY = "chitrakar:copied-in";
+type VectorSpec = Extract<NodeKind, { Vector: unknown }>["Vector"];
+/** The words the last copy of layers put on the system clipboard. */
+const COPIED_WORDS = "chitrakar:copied-words";
 const THIS_TAB = Math.random().toString(36).slice(2);
+/** What is said there once that tab has gone, and its copy with it: a paste
+ * in another put down that one's own older copy, and nothing said. */
+const COPY_GONE = "gone";
 /** Whether this tab has copied layers this visit: only then has it a
  * copy that another tab's could have made stale. */
 let copiedHere = false;
+/** How many copies this tab has made, which with its name says which copy
+ * is the newest: `COPIED_KEY` holds both. */
+let copies = 0;
+const copiedByThisTab = (said: string | null) => said !== null && said.startsWith(`${THIS_TAB}:`);
+/** Another tab's copy this tab has fetched, by what `COPIED_KEY` said of
+ * it: pasted again, it is not fetched again. */
+let borrowed: string | null = null;
 // Gone with the page, as the copy is: left behind, a paste after a reload
 // said the layers were in another tab, and there was no other.
 window.addEventListener("pagehide", () => {
   try {
-    if (localStorage.getItem(COPIED_KEY) === THIS_TAB) localStorage.removeItem(COPIED_KEY);
+    if (copiedByThisTab(localStorage.getItem(COPIED_KEY))) localStorage.setItem(COPIED_KEY, COPY_GONE);
   } catch {
     /* storage refused: there is no mark */
   }
@@ -1247,7 +1316,7 @@ window.addEventListener("pageshow", (e) => {
   // Kept whole by the browser and come back to, copy and all.
   if (!e.persisted || !copiedHere) return;
   try {
-    if (localStorage.getItem(COPIED_KEY) === null) localStorage.setItem(COPIED_KEY, THIS_TAB);
+    if (localStorage.getItem(COPIED_KEY) === COPY_GONE) localStorage.setItem(COPIED_KEY, `${THIS_TAB}:${copies}`);
   } catch {
     /* as above */
   }
@@ -1985,6 +2054,8 @@ if (typeof window !== "undefined") {
  * canvas's menu — Escape that puts one of those away is not also a
  * deselect, and a layer chord pressed at one does not reach the
  * document behind it. */
+/** The last row of the Font list, which is not a face. */
+const ADD_FONT = "\u0000add";
 const WINDOWS = ".modal-scrim, .sheet-scrim, .straighten-panel, .menu-pop";
 
 /** A press on the page or a ruler that put an open menu away does only
@@ -2360,7 +2431,8 @@ function settleTyped(): void {
   // A layer's name being typed, taken as leaving its box takes it: Ctrl+S
   // saved the old name while the row showed the new, and the document
   // counted as saved, so the name was lost on closing.
-  else if (typed instanceof HTMLInputElement && typed.classList.contains("rename")) typed.blur();
+  // And a number typed over a slider's, the same.
+  else if (typed instanceof HTMLInputElement && typed.matches(".rename, .slider-typed")) typed.blur();
 }
 
 /** Whether a key pressed in a text box goes on to the editor: a chord
@@ -2387,6 +2459,10 @@ let textChords = new Set<string>();
 // `value`): known by what is typed into it however it gets there — a
 // paste, or a value filled in, is no key, and the bar's Undo settled it.
 if (typeof document !== "undefined") {
+  const pressedAgain = (e: Event) => {
+    if (e.target instanceof HTMLInputElement) delete e.target.dataset.entered;
+  };
+  document.addEventListener("pointerdown", pressedAgain, true);
   document.addEventListener(
     "input",
     (e) => {
@@ -2410,6 +2486,32 @@ function listForFocus(): HTMLElement | null {
 
 function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   settlesOnLeave.add(e.currentTarget);
+  // Entered, the box is kept for the next number; anything else is for the
+  // editor, as it is once a number is entered anywhere else: a V meant for
+  // Move was typed into X, and Ctrl+G did nothing.
+  // (A Ctrl or a Shift going down is not the key yet: it is always the
+  // first of the two, and taken for one, Ctrl+C and Ctrl+A were the box's.)
+  // (And pressed in again, the box is what is meant: `pressedAgain`.)
+  const entered = e.currentTarget.dataset.entered !== undefined;
+  if (!/^(Control|Meta|Shift|Alt|AltGraph)$/.test(e.key)) delete e.currentTarget.dataset.entered;
+  // (Copy, cut, paste, all, undo and Delete too: after the number is given,
+  // they are meant for the layers. A paste goes on by itself, to the page.)
+  // (An undo goes on by itself as well, and leaves the caret here: let go of,
+  // the Backspace after it took the layer.)
+  const chord = ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
+  if (entered && chord && /^v$/i.test(e.key)) {
+    e.currentTarget.blur();
+    return;
+  }
+  const letter = !e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/i.test(e.key);
+  if (entered && (chord || letter)) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.blur();
+    const { key, code, ctrlKey, metaKey, shiftKey } = e;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true }));
+    return;
+  }
   // Space in a number's field means nothing, and goes on to the editor,
   // where held it is the hand: kept here, a zoom typed into the bar's box
   // and Enter left Space unheard, and the drag after it moved the layer.
@@ -2445,6 +2547,7 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     );
     again?.focus({ preventScroll: true });
     again?.select();
+    if (again && settlesOnLeave.has(again)) again.dataset.entered = "";
   });
 }
 
@@ -2598,7 +2701,10 @@ const DOC_PRESETS: [string, number, number, number][] = [
   ["Full HD 1920×1080", 1920, 1080, 72],
   ["Square 1080×1080", 1080, 1080, 72],
   ["A4 at 300dpi", 2480, 3508, 300],
+  ["A5 at 300dpi", 1748, 2480, 300],
+  ["US Letter at 300dpi", 2550, 3300, 300],
   ["Postcard at 300dpi", 1748, 1240, 300],
+  ["Business card at 300dpi", 1004, 650, 300],
 ];
 
 /** Units the rulers and the geometry fields can read in. Pixels are the
@@ -2659,25 +2765,174 @@ const nextPaint = () =>
  * no more places than it has: 48 rather than 48.00, 0.5 rather than
  * 0.50. In figures of one width, so the value does not shift as it is
  * dragged. */
+/** The sliders whose number is a length on the page, which may be typed
+ * past the slider's end. */
+const FREE_LENGTHS =
+  /^(Size|Wrap width|(Drop shadow|Inner shadow|Outer glow|Inner glow) (x|y|blur)|Outline width|Bevel size|Layer blur amount|Mask feather|Blur sigma|Distance|High pass radius|Stroke width|Path offset|Corner radius)$/;
+
+/** The page's resolution, for a length typed in points or millimetres. */
+let typedAt = 72;
+/** The em a face is set at for each unit of a text's size: a size is said,
+ * and typed, as the em, which is what it is everywhere else — 100 written in
+ * the box was a font-size of 86 in the SVG. */
+const emShare = (font: string | null | undefined, bold = false, italic = false): number => WasmSession.em_share(font ?? "", bold, italic) || 1;
+/** A length typed with a unit of its own, in pixels. */
+function withUnit(text: string): number | null {
+  const m = /^\s*(-?[\d.,]+)\s*(px|pt|mm|cm|in|")\s*$/i.exec(text);
+  if (!m) return null;
+  const inInches = { px: 1 / typedAt, pt: 1 / 72, mm: 1 / 25.4, cm: 1 / 2.54, in: 1, '"': 1 }[m[2].toLowerCase()] ?? 0;
+  const px = Number(m[1].replace(",", ".")) * inInches * typedAt;
+  return Number.isFinite(px) ? px : null;
+}
+
 function SliderHead({
   label,
   value,
   unit = "",
   mixed = false,
+  at,
+  onSame,
 }: {
   label: string;
   value: number;
   unit?: string;
   /** Layers picked together that differ say so, as Blend does. */
   mixed?: boolean;
+  /** Where the slider stands for a value said, where that is not the value
+   * itself: a share for a percentage. */
+  at?: (said: number) => number;
+  /** Typed as the first of the picked layers has it already, where they
+   * differ: the others are to have it too. */
+  onSame?: () => void;
 }) {
   const shown = Math.round(value * 100) / 100;
+  /** The number being typed, while one is. */
+  const [typed, setTyped] = useState<string | null>(null);
+  const head = useRef<HTMLSpanElement>(null);
+  /** The box the number is typed in, and whether it is done with. */
+  const box = useRef<HTMLInputElement | null>(null);
+  const whole = useRef(false);
+  const sliderOf = () => head.current?.closest("label")?.querySelector<HTMLInputElement>('input[type="range"]') ?? null;
+  // A number begun with the slider in hand is typed for it.
+  useEffect(() => {
+    const slider = sliderOf();
+    if (!slider) return;
+    const begin = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || !/^[-0-9.,]$/.test(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      whole.current = false;
+      setTyped(e.key);
+    };
+    slider.addEventListener("keydown", begin);
+    return () => slider.removeEventListener("keydown", begin);
+  }, []);
+  /** Given to the slider as a hand gives it, so that whatever the slider
+   * does — a preview, a step in the history, every picked layer — is done. */
+  const give = (text: string) => {
+    if (!box.current) return;
+    box.current = null;
+    const slider = sliderOf();
+    const long = FREE_LENGTHS.test(slider?.getAttribute("aria-label") ?? "") ? withUnit(text) : null;
+    const said = Number(text.replace(",", ".").replace(/[^-0-9.]/g, ""));
+    if (!slider || !/\d/.test(text) || !Number.isFinite(said)) {
+      setTyped(null);
+      return;
+    }
+    // A length is as long as it is typed: a shadow for a photograph six
+    // thousand pixels wide was held to forty, and nothing said.
+    const far = FREE_LENGTHS.test(slider.getAttribute("aria-label") ?? "") ? 2000 : 0;
+    const [least, most] = [Number(slider.min), Number(slider.max)];
+    const to = Math.min(Math.max(most, far), Math.max(least < 0 ? Math.min(least, -far) : least, long ?? (at ? at(said) : said)));
+    if (Math.abs(to - Number(slider.value)) < 1e-9) {
+      setTyped(null);
+      if (mixed) onSame?.();
+      return;
+    }
+    // Drawn before it is let go of: let go of in the one breath, what keeps
+    // the step had not heard of the number, and an opacity typed was no step,
+    // gone at the next Escape.
+    flushSync(() => {
+      setTyped(null);
+      // (To the number typed, and not the nearest of the slider's own steps.)
+      const step = slider.step;
+      slider.step = "any";
+      slider.max = String(Math.max(most, to));
+      slider.min = String(Math.min(least, to));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(slider, String(to));
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      slider.step = step;
+    });
+    slider.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "mouse" }));
+  };
+  const giveNow = useRef(give);
+  giveNow.current = give;
+  // Taken before a press anywhere else does anything: the press picks another
+  // layer, whose slider this is by the time the box is left, and the number
+  // typed for the one went to the other.
+  useEffect(() => {
+    if (typed === null) return;
+    const away = (e: Event) => {
+      if (box.current && e.target !== box.current) giveNow.current(box.current.value);
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [typed === null]);
   return (
-    <span className="slider-head">
+    <span className="slider-head" ref={head}>
       <span>{label}</span>
-      <span className="slider-value">
-        {mixed ? "Mixed" : `${Object.is(shown, -0) ? 0 : shown}${unit}`}
-      </span>
+      {typed === null ? (
+        // (No button: the label round it all gives its presses to the first
+        // there is, and a double-click on a name to put it back typed the old
+        // number in again.)
+        <span
+          role="button"
+          // The slider is the stop on the way; a digit there begins this.
+          tabIndex={-1}
+          className="slider-value"
+          title={FREE_LENGTHS.test(label) ? "Click to type a number: 12, or 12pt, 5mm" : "Click to type a number"}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            whole.current = true;
+            setTyped(mixed ? "" : String(Object.is(shown, -0) ? 0 : shown));
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          {mixed ? "Mixed" : `${Object.is(shown, -0) ? 0 : shown}${unit}`}
+        </span>
+      ) : (
+        <input
+          ref={(el) => {
+            if (el) box.current = el;
+          }}
+          className="slider-typed"
+          type="text"
+          inputMode="decimal"
+          value={typed}
+          aria-label={`${label}, typed`}
+          autoFocus
+          data-own-undo=""
+          onFocus={(e) => {
+            if (whole.current) e.currentTarget.select();
+          }}
+          onClick={(e) => e.preventDefault()}
+          onChange={(e) => setTyped(e.target.value)}
+          onBlur={(e) => give(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" && e.key !== "Escape") return;
+            e.preventDefault();
+            e.stopPropagation();
+            const slider = sliderOf();
+            if (e.key === "Enter") give(e.currentTarget.value);
+            else {
+              box.current = null;
+              setTyped(null);
+            }
+            slider?.focus();
+          }}
+        />
+      )}
     </span>
   );
 }
@@ -2796,6 +3051,9 @@ interface ToolDrag {
   /** The drag began by making copies (alt), so its move and the copying
    * are one step in the history. */
   duplicated?: boolean;
+  /** Move tool: pressed with shift, on what, and whether it was picked
+   * already: let go of without a drag, it is taken out. */
+  shifted?: { id: NodeId; out: boolean };
   /** Move tool: pressed on one of several picked, all of which it drags; let
    * go of without a drag, that one alone is picked. */
   among?: boolean;
@@ -2930,6 +3188,63 @@ const EFFECT_DERIVED: Partial<
   },
 };
 
+/** What was done to one layer's effects, `was` become `now`, done to
+ * another's: null for what does not carry over (their order). */
+function effectsLike(was: Effect[], now: Effect[], theirs: Effect[]): Effect[] | null {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  if (now.length === 0) return theirs.length > 0 ? [] : null;
+  if (now.length > was.length) return [...theirs, ...now.slice(was.length)];
+  /** Which of its kind the effect at `at` is, and where that one is there. */
+  const there = (at: number) => {
+    const kind = effectKind(was[at]);
+    const nth = was.slice(0, at).filter((e) => effectKind(e) === kind).length;
+    return theirs.map((e, i) => [effectKind(e), i] as const).filter(([k]) => k === kind)[nth]?.[1] ?? -1;
+  };
+  const at = was.findIndex((e, i) => !same(e, now[i]));
+  if (at < 0) return null;
+  const its = there(at);
+  if (its < 0) return null;
+  if (now.length < was.length) return theirs.filter((_, i) => i !== its);
+  if (effectKind(was[at]) !== effectKind(now[at]) || was.some((e, i) => i !== at && !same(e, now[i]))) return null;
+  const [a, b] = [effectBody(was[at]), effectBody(now[at])] as Record<string, unknown>[];
+  const body = { ...(effectBody(theirs[its]) as Record<string, unknown>) };
+  for (const k of Object.keys(b)) if (!same(a[k], b[k])) body[k] = b[k];
+  return theirs.map((e, i) => (i === its ? ({ [effectKind(e)]: body } as unknown as Effect) : e));
+}
+
+/** `theirs` with what changed between `was` and `now` changed the same:
+ * each part by itself, so that a border made wider keeps its colour. What a
+ * layer has no such part of is left alone, but for one put on or taken off. */
+function changedLike(was: unknown, now: unknown, theirs: unknown, skip?: ReadonlySet<string>): unknown {
+  const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  if (!plain(was) || !plain(now) || !plain(theirs)) return theirs;
+  const out = { ...theirs };
+  for (const k of new Set([...Object.keys(was), ...Object.keys(now)])) {
+    if (skip?.has(k)) continue;
+    const [a, b] = [was[k], now[k]];
+    if (JSON.stringify(a) === JSON.stringify(b)) continue;
+    if (plain(a) && plain(b)) {
+      if (plain(theirs[k])) out[k] = changedLike(a, b, theirs[k]);
+    } else if (a == null) {
+      if (theirs[k] == null) out[k] = b;
+    } else if (k in was && k in now) {
+      if (k in theirs || !plain(b)) out[k] = b;
+    }
+  }
+  return out;
+}
+
+/** Whether two settings read the same: what is not said is as nothing, and a
+ * number worked out is not another for its last places. */
+function muchAlike(a: unknown, b: unknown): boolean {
+  if (typeof a === "number" && typeof b === "number") return Math.abs(a - b) <= 1e-3 * Math.max(1e-2, Math.abs(a), Math.abs(b));
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const [x, y] = [a, b] as Record<string, unknown>[];
+    return [...new Set([...Object.keys(x), ...Object.keys(y)])].every((k) => muchAlike(x[k], y[k]));
+  }
+  return a === b || (!a && !b);
+}
+
 /** What the picker offers beyond the effects themselves: a glow is a
  * shadow cast nowhere, in a light colour and hardened, so it is offered
  * by name and made as the shadow it is. */
@@ -2950,6 +3265,27 @@ function effectTitle(effect: Effect): string {
 
 /** A newly added effect, with defaults that read as the effect's name at
  * a glance rather than as nothing at all. */
+/** The parts of an effect that are lengths on the page. */
+const EFFECT_LENGTHS = new Set(["dx", "dy", "blur", "width", "size", "sigma"]);
+
+/** How much larger than a screen's a page is, in whole times: what the
+ * sliders' ends and a new effect's sizes go by. A shadow of six pixels on
+ * a camera's photograph could not be seen. */
+const pageTimes = ([w, h]: readonly [number, number]) => Math.max(1, Math.round(Math.max(w, h) / 1500));
+
+/** `newEffect` for a page `times` as large. */
+function newEffectFor(times: number, ...of: Parameters<typeof newEffect>): Effect {
+  const made = newEffect(...of);
+  if (times === 1) return made;
+  const kind = effectKind(made);
+  const body = effectBody(made) as Record<string, unknown>;
+  return {
+    [kind]: Object.fromEntries(
+      Object.entries(body).map(([k, v]) => [k, EFFECT_LENGTHS.has(k) && typeof v === "number" ? v * times : v]),
+    ),
+  } as unknown as Effect;
+}
+
 function newEffect(
   kind: EffectKind | keyof typeof EFFECT_PRESETS,
   color: AuthoredColor,
@@ -3509,7 +3845,7 @@ const COMMAND_ROWS = new Set([
   // The rows' own ids, which are not always their commands': New and the
   // two steps of Arrange were listed again under "Everything else" with
   // no chord, and one given a chord there showed two.
-  "new", "new-doc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "undo", "redo",
+  "new", "new-doc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "print", "undo", "redo",
   "cut", "copy", "paste", "duplicate", "copy-style", "paste-style",
   "find-replace", "select-all", "deselect", "pick-inverse", "bring-front", "send-back",
   "group", "ungroup", "clip", "zoom-in", "zoom-out", "actual-size", "fit",
@@ -3822,6 +4158,23 @@ export function App() {
   /** Waiting for a click to say which pixel of the picture is meant to
    * be grey, for the white balance to be worked out from. */
   const [pickingNeutral, setPickingNeutral] = useState(false);
+  /** Waiting for a press on each red eye. */
+  const [fixingEyes, setFixingEyes] = useState(false);
+  useEffect(() => {
+    if (!fixingEyes) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector(`${WINDOWS}, .tool-flyout`)) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      setFixingEyes(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [fixingEyes]);
+  // (Another tool taken up is the end of it; it is done with Move in hand.)
+  useEffect(() => {
+    if (tool !== "Move") setFixingEyes(false);
+  }, [tool]);
   // Let go of when the White balance it was for is no longer the one
   // picked, or on Escape: left waiting, the next press on the page was
   // swallowed, with nothing on screen to say a pick was still asked for.
@@ -4235,6 +4588,9 @@ export function App() {
     window.addEventListener("pointercancel", up);
   };
   const [paintSoftness, setPaintSoftness] = useState(() => readPrefs().paintSoftness);
+  /** How much of itself a stroke lays, or takes off: Photoshop's brush
+   * Opacity, for the brush, the eraser, the clone and a mask alike. */
+  const [paintOpacity, setPaintOpacity] = useState(() => readPrefs().paintOpacity);
   /** Rubbing out is the eraser tool rather than a switch on the paint
    * tool, and healing the heal tool rather than a switch on the clone:
    * a person looks for the eraser on the rail, as in every editor, and
@@ -4455,6 +4811,9 @@ export function App() {
    * everything, one only on the picked layer, or the picked lookup's own
    * table replaced. */
   const lookupInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  /** The picture a replacement was asked for. */
+  const replacing = useRef<NodeId | null>(null);
   const lookupFor = useRef<"over" | "only" | "replace">("over");
   const screenIccInputRef = useRef<HTMLInputElement>(null);
   const fontInputRef = useRef<HTMLInputElement>(null);
@@ -4466,6 +4825,7 @@ export function App() {
   /** The open document's resolution, and the units the rulers and the
    * geometry fields read in — the latter remembered across visits. */
   const [docDpi, setDocDpi] = useState(72);
+  typedAt = docDpi > 0 ? docDpi : 72;
   /** How you like to work, all of it, in one place — see `prefs.ts`.
    * The names below are bound so the call sites that used to hold their
    * own state read exactly as they did. */
@@ -4478,6 +4838,7 @@ export function App() {
     setBrushSize(as.brushWidth);
     setPaintSize(as.paintWidth);
     setPaintSoftness(as.paintSoftness);
+    setPaintOpacity(as.paintOpacity);
     reset();
   };
   // The brushes in hand are kept a breath after they last change, not on
@@ -4486,16 +4847,17 @@ export function App() {
     if (
       prefs.brushWidth === brushSize &&
       prefs.paintWidth === paintSize &&
-      prefs.paintSoftness === paintSoftness
+      prefs.paintSoftness === paintSoftness &&
+      prefs.paintOpacity === paintOpacity
     )
       return;
     const t = setTimeout(
-      () => setPrefs({ brushWidth: brushSize, paintWidth: paintSize, paintSoftness }),
+      () => setPrefs({ brushWidth: brushSize, paintWidth: paintSize, paintSoftness, paintOpacity }),
       400,
     );
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [brushSize, paintSize, paintSoftness]);
+  }, [brushSize, paintSize, paintSoftness, paintOpacity]);
   /** The tool keys as they stand, the person's rebindings over the
    * defaults: what the keyboard handler, the rail's tooltips and the
    * keys sheet all read. */
@@ -4689,6 +5051,8 @@ export function App() {
   const [opacityDraft, setOpacityDraft] = useState<number | null>(null);
   /** Whether a paste event followed the last Ctrl+V; see the keydown. */
   const pasteSeen = useRef(false);
+  /** When the chord last asked for a paste. */
+  const pasteAsked = useRef(-1e9);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   /** The pointer's place on the page, shown in the buttons' row. */
@@ -4783,6 +5147,8 @@ export function App() {
     x: number;
     y: number;
     pulled?: boolean;
+    /** It is the end of a path taken up: only the handle out is pulled. */
+    onto?: boolean;
     /** What undo had taken back when it was put down, which comes back to be
      * redone where the press was a pinch's or a palm's. */
     taken?: typeof penTaken.current;
@@ -5149,6 +5515,9 @@ export function App() {
             alert(
               "This document has grown too large for its crash draft to be kept. What is done from here on is only kept when you save it.",
             );
+          } else if (((err as Error | null)?.name === "QuotaExceededError" || /quota|storage is full|disk/i.test(said(err))) && !toldNoRoom.current) {
+            toldNoRoom.current = true;
+            alert("This browser has no room left to keep a crash draft. What is done from here on is only kept when you save it.");
           }
           // Except where every slot holds a draft nobody has answered: the
           // tab's work went without one, unsaid, until the bar was.
@@ -5235,7 +5604,21 @@ export function App() {
           // A face that will not load is simply not offered.
         }
       }),
-    ).then(() => {
+    ).then(async () => {
+      // And those added on an earlier visit, which were gone at the next.
+      for (const kept of await keptFaces()) {
+        try {
+          WasmSession.register_font(kept.name, kept.bytes);
+        } catch (err) {
+          if (isEngineTrap(err)) {
+            // It is not offered again to stop the next visit too.
+            await forgetFaces([kept.name]);
+            engineStopped(err);
+            return;
+          }
+        }
+      }
+    }).then(() => {
       setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
       // A document opened before the faces arrived is drawn in them.
       const now = liveSession.current;
@@ -5538,6 +5921,8 @@ export function App() {
   const refresh = useCallback(
     (s: WasmSession) => {
       setSaveTick((n) => n + 1);
+      // (An undo of a resize puts the resolution back with the size.)
+      setDocDpi(s.dpi);
       // Another edit made while Straighten or Feather stood open let its
       // preview go (`hold_preview`): the window has nothing left to
       // apply, and goes as its Cancel would.
@@ -5866,7 +6251,10 @@ export function App() {
     (s: WasmSession, was?: Set<NodeId>, undone?: number) => {
       // The anchor last taken hold of is let go of: undone or redone, it
       // was another anchor by then, and Delete or Split took that one.
-      pickedAnchorRef.current = null;
+      // (Not where the path has as many as it had, moved or bent: undone, a
+      // drag of an anchor left none held, and Delete took the whole layer.)
+      const held = pickedAnchorRef.current;
+      if (held && (held.of === undefined || anchorCount(s, held.id) !== held.of)) pickedAnchorRef.current = null;
       const alive = new Set(
         (JSON.parse(s.layers_json()) as LayerInfo[]).map((l) => l.id as NodeId),
       );
@@ -6102,6 +6490,28 @@ export function App() {
   };
   /** Pick a kept region up again — with the same modifiers a marquee
    * takes, since it is a region arriving the same way. */
+  /** What is picked, so many pixels further out or in: asked for, since the
+   * box for it stood under the foot of the rail in most windows. */
+  const growAsked = (way: 1 | -1, typed?: string) => {
+    if (!session) return;
+    if (antRings.length === 0) {
+      alert("Nothing is picked out: pick a part of the page first.");
+      return;
+    }
+    const by = typed ?? askFor(way > 0 ? "Expand by how many pixels?" : "Contract by how many pixels?", String(Math.abs(growBy) || 4), (said) => growAsked(way, said));
+    if (by === null) return;
+    const px = Math.round(Number(readWritten(plainDigits(by), commaIsDecimal())));
+    if (!Number.isFinite(px) || px < 1 || px > 200) {
+      alert("Type a whole number of pixels, from 1 to 200.");
+      return;
+    }
+    setGrowBy(px * way);
+    try {
+      if (session.grow_selection(px * way)) refresh(session);
+    } catch (err) {
+      alert(`Select: ${said(err)}`);
+    }
+  };
   const pickKept = (index: number, how: string) => {
     if (!session) return;
     try {
@@ -6531,6 +6941,33 @@ export function App() {
   };
   /** The region as a shape layer of its own, in the fill colour. A lasso
    * is the only way to draw some of these shapes at all. */
+  /** A layer the size of the page, under everything, in a colour: what
+   * filling the bare page makes. */
+  const colourThePage = (ink: AuthoredColor): NodeId | null => {
+    if (!session) return null;
+    const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
+    try {
+      session.apply(
+        JSON.stringify({
+          AddNode: {
+            parent: session.root_id,
+            index: 0,
+            node: nodePayload("Background", {
+              Vector: { shape: { Rect: { width: docSize[0], height: docSize[1], radius: 0 } }, fill: ink, stroke: null, gradient: null },
+            }),
+          },
+        }),
+      );
+    } catch (err) {
+      alert(`Fill: ${said(err)}`);
+      return null;
+    }
+    const added = (JSON.parse(session.layers_json()) as LayerInfo[]).find((l) => !before.has(l.id));
+    if (added) setSelected(added.id as NodeId);
+    setMultiSel([]);
+    refresh(session);
+    return (added?.id as NodeId) ?? null;
+  };
   const fillSelection = () => {
     if (!session) return;
     try {
@@ -6555,6 +6992,40 @@ export function App() {
     if (lost.length === 0) return true;
     session.take_back();
     const named = lost.map((id) => `“${layerAt(id)?.name}”`).join(" and ");
+    // The topmost in each group it is in, with all under it, which takes the
+    // others there in too: merged one by one, the second was gone by its
+    // turn, and no answer cropped the page.
+    const mergeLost = () => {
+      let merged = 0;
+      try {
+        for (const parent of new Set(lost.map((id) => layerAt(id)?.parent))) {
+          // (The list is topmost first.)
+          const beside = layers.filter((l) => l.parent === parent).map((l) => l.id as NodeId);
+          const from = beside.findIndex((id) => lost.includes(id));
+          session.merge_layers(new Float64Array(beside.slice(from).filter((b) => layerAt(b)?.visible)));
+          merged++;
+        }
+      } catch (err) {
+        for (; merged > 0; merged--) session.take_back();
+        throw err;
+      }
+      return merged;
+    };
+    // Where they cannot be merged — over a locked photograph, under a blend —
+    // the page can still be cut, and it is said what that does.
+    try {
+      for (let merged = mergeLost(); merged > 0; merged--) session.take_back();
+    } catch {
+      if (
+        !confirmed(
+          `${named} ${lost.length > 1 ? "were" : "was"} painted with parts of the picture this cuts away, and that retouching will come undone. Cut the page anyway?`,
+          again,
+        )
+      )
+        return false;
+      cut();
+      return true;
+    }
     if (
       !confirmed(
         `${named} ${lost.length > 1 ? "were" : "was"} painted with parts of the picture this cuts away, and that retouching would come undone. Merge ${lost.length > 1 ? "them" : "it"} into the picture first, so that it stays?`,
@@ -6562,21 +7033,9 @@ export function App() {
       )
     )
       return false;
-    let merged = 0;
-    try {
-      for (const id of lost) {
-        const parent = layerAt(id)?.parent;
-        const beside = layers.filter((l) => l.parent === parent).map((l) => l.id as NodeId);
-        // (The list is topmost first: it, and all under it.)
-        session.merge_layers(new Float64Array(beside.slice(beside.indexOf(id)).filter((b) => b === id || layerAt(b)?.visible)));
-        merged++;
-      }
-      cut();
-      return true;
-    } catch (err) {
-      for (; merged > 0; merged--) session.take_back();
-      throw err;
-    }
+    mergeLost();
+    cut();
+    return true;
   };
 
   const cropToSelection = () => {
@@ -6591,7 +7050,10 @@ export function App() {
     }
   };
 
+  const holdAll = useRef<() => boolean>(() => false);
   const selectAll = useCallback(() => {
+    // With the Node tool and a path in hand, all is its anchors.
+    if (holdAll.current()) return;
     // With the list narrowed by a search, all is what it shows: every
     // layer otherwise, unseen, went too, and Delete took the document.
     // A layer found inside a group found as well goes with the group.
@@ -6947,7 +7409,15 @@ export function App() {
   /** A text block dropped at a point of the page, picked and open for
    * typing — what the Text tool's press does, and the Layer menu's
    * "Add text" in the middle of the view. */
-  const dropText = (x: number, y: number) => {
+  const typeSizes = useRef(new WeakMap<WasmSession, number>());
+  const newTypeSize = (): number => {
+    const last = session ? typeSizes.current.get(session) : undefined;
+    if (last) return last;
+    const seen = 30 / Math.max(view.zoom, 0.01);
+    if (units === "px") return Math.min(1000, Math.max(40, Math.round(seen)));
+    return Math.min(1000, (Math.max(12, Math.ceil((seen * 72) / typedAt)) * typedAt) / 72);
+  };
+  const dropText = (x: number, y: number, pasted?: { words?: string; size?: number; width: number }) => {
     if (!session) return;
     // A path half drawn goes in before it: put down after, by the change
     // of tool, it was picked in the text's place and no box opened.
@@ -6962,21 +7432,24 @@ export function App() {
         index: place.index,
         node: {
           ...nodePayload(
-          `Text ${shapeCount.current}`,
+          pasted?.words ? graphemes(pasted.words.split("\n")[0].trim()).slice(0, 40).join("") || `Text ${shapeCount.current}` : `Text ${shapeCount.current}`,
           {
             Text: {
-              text: "Text",
+              text: pasted?.words ?? "Text",
               // Big enough to be seen where it is dropped: 48 on a
               // phone's photograph shown at a tenth was four pixels
               // tall, under its own handles. At least 36 on the screen.
-              size: Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01)))),
+              // Or the size last given to text in this document; and in
+              // whole points on a page measured for paper.
+              size: pasted?.size ?? newTypeSize() / emShare(fontNames.includes(prefs.textFont) ? prefs.textFont : ""),
               fill: currentInk(),
               align: "Left",
               line_height: 1,
               letter_spacing: 0,
               paragraph_spacing: 0,
-              width: 0,
-              font: "",
+              width: pasted?.width ?? 0,
+              // In the face the last was set in, where it is here still.
+              font: fontNames.includes(prefs.textFont) ? prefs.textFont : "",
               italic: false,
               bold: false,
               underline: false,
@@ -7005,6 +7478,7 @@ export function App() {
     if (added) {
       setSelected(added.id as NodeId);
       setMultiSel([]);
+      if (pasted?.words) return;
       typeIntoNewText.current = added.id as NodeId;
       justDropped.current = { mark: session.history_mark(), at: performance.now(), pointer: null };
     }
@@ -7202,7 +7676,7 @@ export function App() {
     (
       closed: boolean,
       upTo?: number,
-      given?: { pts: [number, number][]; hs: [number, number, number, number][] },
+      given?: PenKept,
     ) => {
       if (!session) return;
       // Once for what is down: a chord or a menu row puts the path in, and
@@ -7218,6 +7692,50 @@ export function App() {
       {
         if (drawn.length < (closed ? 3 : 2)) return;
         if (!given) putDown.current = penPoints;
+        // Carried on, it is the path it was, in its own space and look.
+        const onto = given ? given.on : penCarries.current;
+        const carries = onto?.id ?? null;
+        // Taken up and nothing put on it, it is as it was.
+        if (onto && !closed && drawn.length === onto.had && !hs[hs.length - 1]!.some((v, k) => k > 1 && v !== 0)) {
+          setPenPoints([]);
+          setPenHandles([]);
+          penDragRef.current = null;
+          return;
+        }
+        if (onto && carries !== null && layerAt(carries)) {
+          const back = invertT(composeT(toTransform(session.parent_space_of(carries)), toTransform(session.transform_of(carries))));
+          if (back) {
+            const put = (p: [number, number]): [number, number] => [
+              back.a * p[0] + back.c * p[1] + back.e,
+              back.b * p[0] + back.d * p[1] + back.f,
+            ];
+            const turn = (u: number, v: number): [number, number] => [back.a * u + back.c * v, back.b * u + back.d * v];
+            const bends = hs.some((h) => h.some((v) => v !== 0));
+            const [points, bent] = [drawn.map(put), hs.map((h) => [...turn(h[0], h[1]), ...turn(h[2], h[3])])];
+            if (onto.front) {
+              points.reverse();
+              bent.reverse();
+              bent.forEach((h, k) => (bent[k] = [h[2]!, h[3]!, h[0]!, h[1]!]));
+            }
+            try {
+              session.set_path(
+                carries,
+                JSON.stringify({ Path: { points, closed, smooth: false, handles: bends ? bent : [], subpaths: [] } }),
+                "Carry the path on",
+                onto.front ? Math.max(0, drawn.length - onto.had) : 0,
+              );
+              setSelected(carries);
+              setMultiSel([]);
+              refresh(session);
+            } catch (err) {
+              alert(`Could not carry the path on: ${said(err)}`);
+            }
+            setPenPoints([]);
+            setPenHandles([]);
+            penDragRef.current = null;
+            return;
+          }
+        }
         // Written on the page as drawn, handles and all, then carried
         // into the frame it was drawn in by the frame's whole space.
         const minX = Math.min(...drawn.map((p) => p[0]));
@@ -7300,6 +7818,39 @@ export function App() {
     },
     [session, layers, fill, cmyk, run, penPoints, penHandles],
   );
+  /** The path the Pen is carrying on, from one of its ends: what is drawn
+   * goes on it, and not on a layer of its own. */
+  const penCarries = useRef<{ id: NodeId; had: number; front: boolean } | null>(null);
+  useEffect(() => {
+    if (penPoints.length === 0) penCarries.current = null;
+  }, [penPoints]);
+  /** The picked open path taken up at the end a press is on. */
+  const takeUpPath = (x: number, y: number): { index: number; x: number; y: number } | null => {
+    if (!session || selected === null || multiSel.length > 0 || heldByLock(selected)) return null;
+    const kind = selectedKind;
+    if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return null;
+    const path = kind.Vector.shape.Path;
+    if (path.closed || path.points.length < 2 || (path.subpaths ?? []).length > 0) return null;
+    const t = composeT(toTransform(session.parent_space_of(selected)), toTransform(session.transform_of(selected)));
+    const put = (p: [number, number]): [number, number] => [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f];
+    const turn = (u: number, v: number): [number, number] => [t.a * u + t.c * v, t.b * u + t.d * v];
+    let pts = path.points.map(put);
+    let hs = (path.smooth ? seedHandles(path) : withHandles(path)).map((h): Bend => [...turn(h[0], h[1]), ...turn(h[2], h[3])]);
+    const near = (p: [number, number]) => Math.hypot(p[0] - x, p[1] - y) < 8 / view.zoom;
+    const last = near(pts[pts.length - 1]!);
+    if (!last && !near(pts[0]!)) return null;
+    if (!last) {
+      pts = [...pts].reverse();
+      hs = [...hs].reverse().map(([a, b, c, d]): Bend => [c, d, a, b]);
+    }
+    // (Its own way round is put back when it is put down: turned round, an
+    // arrow's head jumped to its tail.)
+    penCarries.current = { id: selected, had: pts.length, front: !last };
+    setPenPoints(pts);
+    setPenHandles(hs);
+    const [ex, ey] = pts[pts.length - 1]!;
+    return { index: pts.length - 1, x: ex, y: ey };
+  };
   /** A path half drawn with the Pen, or words being typed on the canvas,
    * are put down before a row or a command that writes the file acts:
    * Save and Export left the path out while its anchors stayed up. */
@@ -7494,6 +8045,13 @@ export function App() {
           // Not the Pen again: the path in hand goes on, where it was
           // thrown away without a word.
           if (shortcut !== "Pen") setPenPoints([]);
+        }
+        // A digit with a paint tool in hand is how strong it lays, tens
+        // of a per cent and 0 for all of it, as in Photoshop — unless the
+        // person has given the digit to a tool.
+        if (!shortcut && !e.shiftKey && /^[0-9]$/.test(pressed) && (painting || cloning)) {
+          e.preventDefault();
+          setPaintOpacity(pressed === "0" ? 1 : Number(pressed) / 10);
         }
         // Brackets resize the brush, as they do everywhere else. By a
         // ratio rather than a step, so the small sizes stay adjustable
@@ -8130,6 +8688,31 @@ export function App() {
     return found;
   };
 
+  /** What a press on the canvas takes hold of, over the layer `hit`: the
+   * group it is in, whole, as everywhere — a frame's layers are each their
+   * own. Gone into, by a double-click or by a layer in it picked in the
+   * list, a group gives what is in it. A press took the one piece under the
+   * pointer, and a drag of a logo pulled a letter out of it. */
+  const pressTakes = (hit: NodeId, within?: NodeId): NodeId => {
+    const path: NodeId[] = [hit];
+    for (
+      let up = layerAt(hit)?.parent as NodeId | undefined;
+      up !== undefined && up !== session?.root_id && path.length <= layers.length;
+      up = layerAt(up)?.parent as NodeId | undefined
+    )
+      path.push(up);
+    const open = new Set<NodeId>(within === undefined ? [] : [within]);
+    for (const one of within === undefined ? selectionSet : [within])
+      for (
+        let up = layerAt(one)?.parent as NodeId | undefined, hops = 0;
+        up !== undefined && up !== session?.root_id && hops <= layers.length;
+        up = layerAt(up)?.parent as NodeId | undefined, hops++
+      )
+        open.add(up);
+    for (const at of path.reverse()) if (at === hit || (layerAt(at)?.kind === "group" && !open.has(at))) return at;
+    return hit;
+  };
+
   /** Whether `id` travels with `target` — it is the node itself, one of its
    * ancestors, or one of its descendants. Such a layer is no use to snap
    * against, because it moves too. */
@@ -8385,8 +8968,19 @@ export function App() {
     if (!session) return null;
     let acc: [number, number, number, number] | null = null;
     for (const id of boxedOnly(ids)) {
-      const b = drawn ? session.drawn_bounds_of(id) : session.bounds_of(id);
+      const b = session.bounds_of(id);
       if (b.length !== 4) continue;
+      if (drawn) {
+        // Held to where its mask lets it be seen, and as far round that as
+        // its effects go round it: someone cut out of a photograph was
+        // written the size of the photograph, the rest of it empty.
+        const [d, s] = [session.drawn_bounds_of(id), session.shown_bounds_of(id)];
+        if (d.length === 4 && s.length === 4) {
+          const [left, top] = [b[0]! - d[0]!, b[1]! - d[1]!];
+          const [right, foot] = [d[0]! + d[2]! - b[0]! - b[2]!, d[1]! + d[3]! - b[1]! - b[3]!];
+          [b[0], b[1], b[2], b[3]] = [s[0]! - left, s[1]! - top, s[2]! + left + right, s[3]! + top + foot];
+        }
+      }
       const box: [number, number, number, number] = [
         b[0],
         b[1],
@@ -8660,7 +9254,7 @@ export function App() {
       const [x, y] = docPoint({ clientX, clientY });
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       if (hit !== undefined && !selectionSet.includes(hit) && pickedAround(hit) === null) {
-        setSelected(hit);
+        setSelected(pressTakes(hit));
         setMultiSel([]);
       }
       // (Inside the box of what is picked, it is about that still: a ring's
@@ -8900,6 +9494,12 @@ export function App() {
     const pen = penDragRef.current;
     if (!pen) return;
     penDragRef.current = null;
+    // (A path taken up by its end is let go of whole, as it was.)
+    if (pen.onto) {
+      setPenPoints([]);
+      setPenHandles([]);
+      return;
+    }
     setPenPoints((ps) => ps.slice(0, pen.index));
     setPenHandles((hs) => hs.slice(0, pen.index));
     if (pen.taken) penTaken.current = pen.taken;
@@ -8980,15 +9580,15 @@ export function App() {
   // and Escape keep it — every way of changing tool used to throw it
   // away. What the pen had down is remembered while it is in hand, since
   // the switch has already let go of the anchors by the time this runs.
-  const penKept = useRef<{ pts: [number, number][]; hs: [number, number, number, number][] }>({ pts: [], hs: [] });
-  if (tool === "Pen") penKept.current = { pts: penPoints, hs: penHandles };
+  const penKept = useRef<PenKept>({ pts: [], hs: [], on: null });
+  if (tool === "Pen") penKept.current = { pts: penPoints, hs: penHandles, on: penPoints.length > 0 ? penCarries.current : null };
   const toolWas = useRef(tool);
   useEffect(() => {
     const was = toolWas.current;
     toolWas.current = tool;
     if (was !== "Pen" || tool === "Pen") return;
     const kept = penKept.current;
-    penKept.current = { pts: [], hs: [] };
+    penKept.current = { pts: [], hs: [], on: null };
     // (Not one the change of tool came with already put in: a text added
     // from the menu put the path in twice, the second over the text.)
     if (kept.pts.length >= 2 && putDown.current !== kept.pts) finishPath(false, undefined, kept);
@@ -9559,6 +10159,36 @@ export function App() {
       return;
     }
     if (tool !== "Move" || !session || selected === null) return;
+    // A double-click on a picked group goes into it: what is under the
+    // pointer there is picked, and pressed from then on by itself. Words
+    // are typed into, however deep.
+    if (selectedLayer?.kind === "group" && multiSel.length === 0) {
+      const [x, y] = docPoint(e);
+      const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom) as NodeId | undefined;
+      if (hit !== undefined && pickedAround(hit) === selected) {
+        if (layerAt(hit)?.kind === "text") {
+          typeIntoText.current = hit;
+          setSelected(hit);
+        }
+        else setSelected(pressTakes(hit, selected));
+      }
+      return;
+    }
+    // The words of a live copy that are its own are typed into where they
+    // are, as any others: a double-click on them did nothing.
+    if (selectedLayer?.kind === "instance" && multiSel.length === 0) {
+      const [x, y] = docPoint(e);
+      const words = layers.find((l) => {
+        if (l.parent !== selected || l.kind !== "text") return false;
+        const b = session.shown_bounds_of(l.id);
+        return b.length >= 4 && x >= b[0]! && y >= b[1]! && x <= b[0]! + b[2]! && y <= b[1]! + b[3]!;
+      });
+      if (words) {
+        typeIntoText.current = words.id as NodeId;
+        setSelected(words.id as NodeId);
+      }
+      return;
+    }
     // Double-clicking a picked path's outline puts an anchor on it,
     // which is what the gesture means in every vector editor. A block of
     // text has its own meaning for it, and takes precedence.
@@ -9595,6 +10225,11 @@ export function App() {
     y0: number;
     add: NodeId[];
     band: [number, number, number, number];
+    /** The Text tool's, for how wide a block of text is to be. */
+    text?: boolean;
+    /** The Node tool's, round the picked path's anchors: those held before
+     * it, where it adds to them. */
+    anchors?: number[];
   } | null>(null);
   const [marquee, setMarquee] = useState<
     [number, number, number, number] | null
@@ -9653,6 +10288,27 @@ export function App() {
     return inside.length > 0 && inside.every((l) => pictorial(l.id, depth + 1));
   };
 
+  /** Whether all a layer does is change what is under it: an adjustment, a
+   * filter, a clone or a heal, or a group of nothing else. */
+  const worksOnWhatIsUnder = (id: NodeId, depth = 0): boolean => {
+    const k = layerAt(id)?.kind;
+    if (k === "adjustment" || k === "filter" || k === "clone") return true;
+    if (k !== "group" || depth > 64) return false;
+    const inside = layers.filter((l) => l.parent === id);
+    return inside.length > 0 && inside.every((l) => worksOnWhatIsUnder(l.id, depth + 1));
+  };
+
+  /** The frame picked, or the one the picked layer is in, to put things
+   * into; none where it is locked. */
+  const pickedFrame = (): NodeId | null => {
+    let at = layerAt(selected);
+    for (let hops = 0; at && hops < 256; hops++) {
+      if (at.kind === "artboard") return at.locked ? null : (at.id as NodeId);
+      at = layerAt(at.parent as NodeId);
+    }
+    return null;
+  };
+
   /** The layer a paint stroke should land on: the picked one when it is a
    * paint layer, and a fresh one when it is not — so the first stroke of a
    * session makes its own layer and every stroke after it joins that one. */
@@ -9703,13 +10359,24 @@ export function App() {
       return at?.index ?? -1;
     };
     const hidden = here !== under && picked !== undefined && placeOf(picked.id as NodeId) < placeOf(under as NodeId);
+    // A frame with a photograph lying over it there is not where the work on
+    // that photograph goes: thirty spots healed were thirty layers.
+    const covered =
+      picked !== undefined &&
+      here >= 0 &&
+      frameOf(picked.parent as NodeId | undefined) < 0 &&
+      layers.some((l) => {
+        if (l.depth > 0 || !pictorial(l.id) || placeOf(l.id) <= placeOf(here as NodeId) || placeOf(l.id) >= placeOf(picked.id as NodeId)) return false;
+        const [x, y, w, h] = Array.from(s.bounds_of(l.id) ?? []);
+        return at[0] >= x && at[1] >= y && at[0] <= x + w && at[1] <= y + h;
+      });
     if (
       picked &&
       !hidden &&
       picked.kind === want &&
       !heldByLock(picked.id as NodeId) &&
       still(picked.id) &&
-      frameOf(picked.parent as NodeId | undefined) === here
+      (covered || frameOf(picked.parent as NodeId | undefined) === here)
     )
       return picked.id;
     bumpCount(paintCount);
@@ -10124,7 +10791,7 @@ export function App() {
       touchesRef.current.size === 1 &&
       // And a grey asked for, which a press answers: the first finger of
       // a pinch, or of a two-finger tap, set the white balance.
-      (ACTS_ON_PRESS.includes(tool) || pickingNeutral)
+      (ACTS_ON_PRESS.includes(tool) || pickingNeutral || fixingEyes)
     ) {
       dropHeldPress();
       heldPress.current = { e, timer: window.setTimeout(releaseHeldPress, TOUCH_SETTLE_MS) };
@@ -10135,6 +10802,10 @@ export function App() {
     // and nothing else happens — the tool in hand waits its turn.
     if (pickingNeutral) {
       pickNeutral(x, y);
+      return;
+    }
+    if (fixingEyes) {
+      fixEye(x, y);
       return;
     }
     // The zoom tool looks closer at where it is pressed, and steps back
@@ -10194,7 +10865,19 @@ export function App() {
           break;
         }
       }
-      if (id === null || vector === null) return;
+      // On the bare page, the page itself, as a layer under everything.
+      if (hit === undefined && id === null && x >= 0 && y >= 0 && x < docSize[0] && y < docSize[1]) {
+        id = colourThePage(currentInk());
+        const k = id === null ? null : (JSON.parse(session.kind_json(id)) as NodeKind);
+        if (k && typeof k === "object" && "Vector" in k) vector = k.Vector;
+      }
+      if (id === null || vector === null) {
+        if (hit !== undefined)
+          alert(
+            `Gradient: it goes across shapes and the bare page, and ${layerAt(hit)?.name ?? "that layer"} ${heldByLock(hit) ? "is locked" : "is not one"}. To fade a picture, give it a Graduated mask.`,
+          );
+        return;
+      }
       const lb = session.local_bounds_of(id);
       if (lb.length !== 4) return;
       const inv = inverseOf(toTransform(session.transform_of(id)));
@@ -10267,6 +10950,29 @@ export function App() {
         }
       }
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
+      // A band round the picked path's anchors, from bare page or from
+      // inside the path itself. (Let go of with nothing dragged, off the
+      // path, it lets the path go, as a press there does.)
+      if (
+        selected !== null &&
+        (hit === undefined || hit === selected) &&
+        selectedKind &&
+        typeof selectedKind === "object" &&
+        "Vector" in selectedKind &&
+        "Path" in selectedKind.Vector.shape &&
+        !e.altKey
+      ) {
+        marqueeRef.current = {
+          x0: x,
+          y0: y,
+          add: hit === undefined ? [] : [hit],
+          band: [x, y, x, y],
+          anchors: e.shiftKey ? heldAnchors() : [],
+        };
+        setMarquee([x, y, x, y]);
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
       if (hit === undefined) {
         setSelected(null);
         setMultiSel([]);
@@ -10381,6 +11087,16 @@ export function App() {
         }
       }
       if (antRings.length > 0) fillSelection();
+      // The bare page is coloured, as a layer under everything; and what
+      // takes no colour says so.
+      else if (hit === undefined) {
+        if (x >= 0 && y >= 0 && x < docSize[0] && y < docSize[1]) colourThePage(ink);
+      } else
+        alert(
+          heldByLock(hit)
+            ? `Fill: ${layerAt(hit)?.name ?? "that layer"} is locked.`
+            : `Fill: it colours shapes, text, frames and the bare page, and ${layerAt(hit)?.name ?? "that layer"} is none of them. To colour part of a picture, pick that part out first, or use Paint.`,
+        );
       return;
     }
     // Asked for a line along something level, the next drag draws it.
@@ -10398,8 +11114,16 @@ export function App() {
         setCloneFrom([x, y]);
         return;
       }
-      if (cloneFrom === null) {
-        alert(macWords("Alt-click the place to clone from first."));
+      // A heal finds its own place to take from, close by, unless it has been
+      // given one: a click on the spot is all it asks. A clone is of a place
+      // only the person knows.
+      let from = cloneFrom;
+      if (from === null && healing) {
+        const by = session.heal_from(x, y, paintSize / 2);
+        if (by.length === 2) from = [x + by[0], y + by[1]];
+      }
+      if (from === null) {
+        alert(macWords(healing ? "Nothing close by is like this place: alt-click where to heal it from first." : "Alt-click the place to clone from first."));
         return;
       }
       strokeMade.current = false;
@@ -10416,7 +11140,8 @@ export function App() {
           false,
           false,
         );
-        session.paint_source(cloneFrom[0] - x, cloneFrom[1] - y, healing);
+        session.paint_source(from[0] - x, from[1] - y, healing);
+        if (paintOpacity < 1) session.paint_opacity(paintOpacity);
       } catch (err) {
         alert(`Clone: ${said(err)}`);
         return;
@@ -10447,11 +11172,44 @@ export function App() {
       // piece back. Once a layer has such a mask the brush keeps working
       // on it, which is how what was rubbed out is painted back in.
       const picked = layerAt(selected);
+      // An adjustment or a filter with no mask is brushed in: it shows where
+      // the brush has been and nowhere else, as Dodge and Burn begin. Its
+      // layer has nothing else to paint, and the paint's own colour was laid
+      // over the photograph.
+      const brushIn =
+        !!picked &&
+        !erasing &&
+        selectedMask === null &&
+        (picked.kind === "adjustment" || picked.kind === "filter") &&
+        !heldByLock(picked.id as NodeId);
       const onMask =
+        brushIn ||
         !!picked &&
         picked.kind !== "paint" &&
         !heldByLock(picked.id as NodeId) &&
-        (erasing || picked.painted_mask);
+        // (The brush, only where something is rubbed out to be brushed back:
+        // on what shows already it changed nothing, and no paint came. By
+        // whatever mask it is: over a piece cut away by a region, paint was
+        // laid on the photograph where the piece was to be brought back.)
+        // (An adjustment has nothing but its mask to paint in, wherever the
+        // stroke begins: judged by the point pressed, a second Dodge over a
+        // cheek already lightened laid the paint's own blue on the face. Near
+        // what has been rubbed out, a stroke has come to bring it back; and of
+        // a mask not brushed by hand, near its edge, to widen it. Far from
+        // that it is paint: a brush across the page from a small cut-out
+        // changed its mask, and nothing was seen to happen.)
+        (erasing ||
+          (selectedMask !== null &&
+            (picked.kind === "adjustment" ||
+              picked.kind === "filter" ||
+              // (A mask not brushed by hand, only from where it hides: begun
+              // where the piece shows, a brush as wide as a cut-out is near
+              // its edge wherever it is pressed, and it showed what showed
+              // already, colour after colour, and nothing was seen to come.)
+              (picked.painted_mask
+                ? (session.mask_near(picked.id, x, y, Math.max(paintSize * 2, 12 / view.zoom)) & 1) === 1
+                : session.mask_near(picked.id, x, y, 0) === 1 &&
+                  session.mask_near(picked.id, x, y, Math.max(paintSize * 2, 40 / view.zoom)) === 3))));
       let layer: NodeId | null;
       // The eraser with nothing it can rub at — nothing picked, or a
       // locked layer — does nothing; it used to make an empty paint layer
@@ -10493,7 +11251,8 @@ export function App() {
       if (onMask) {
         const hadMask = picked.painted_mask;
         try {
-          if (!session.ensure_painted_mask(picked.id)) {
+          if (brushIn) session.hide_for_brush(picked.id);
+          else if (!session.ensure_painted_mask(picked.id)) {
             alert(`${picked.name} already carries a mask of another kind.`);
             return;
           }
@@ -10540,6 +11299,7 @@ export function App() {
           erasing !== inverted,
           onMask,
         );
+        if (paintOpacity < 1) session.paint_opacity(paintOpacity);
         if (from) session.paint_extend(x, y, (paintSize / 2) * pressed(e));
       } catch (err) {
         alert(`Paint: ${said(err)}`);
@@ -10561,6 +11321,25 @@ export function App() {
       return;
     }
     if (tool === "Text") {
+      // On words already there, those are typed in: a new block was put down
+      // on top of them.
+      const under = session.hit_test_near(x, y, 0);
+      if (under !== undefined && !heldByLock(under as NodeId) && layerAt(under as NodeId)?.kind === "text") {
+        setSelected(under as NodeId);
+        setMultiSel([]);
+        setTool("Move");
+        typeIntoText.current = under as NodeId;
+        return;
+      }
+      // A mouse may go on to draw how wide the text is to be, so nothing is
+      // put down till it lets go. (Put down at the press, the box opened under
+      // a mouse still moving, the browser took its words for being dragged,
+      // and the block went: what was typed next picked tools.)
+      if (e.pointerType === "mouse") {
+        marqueeRef.current = { x0: x, y0: y, add: [], band: [x, y, x, y], text: true };
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
       dropText(x, y);
       // The finger that dropped it, for a pinch it goes on into to take
       // the block back (`abandonGesture`).
@@ -10687,6 +11466,16 @@ export function App() {
       return;
     }
     if (tool === "Pen") {
+      // On an end of the picked open path, it is that path that goes on, as
+      // in every drawing program: a second one was begun on top of it.
+      // (Dragged, it bends off from there, and what is drawn stays.)
+      const end = penPoints.length === 0 && !e.altKey ? takeUpPath(x, y) : null;
+      if (end) {
+        penPressAt.current = e.timeStamp;
+        penDragRef.current = { ...end, onto: true };
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
       // Clicking the first anchor again closes the path.
       const closeRadius = 8 / view.zoom;
       const first = penPoints[0];
@@ -10795,7 +11584,8 @@ export function App() {
       // ever reports leaves, so without this a group could be selected in
       // the panel and still not be draggable — you would grab whichever
       // child happened to be under the cursor.
-      let target = pickedAround(hit) ?? hit;
+      // (Ctrl, or Cmd, reaches past the groups to the piece itself.)
+      let target = pickedAround(hit) ?? (e.ctrlKey || e.metaKey ? hit : pressTakes(hit));
       // Shift adds what was clicked to the selection and takes it out
       // again — the same thing shift does to a band dragged over the
       // canvas, and what every editor does with it. It is shift rather
@@ -10803,35 +11593,27 @@ export function App() {
       // snapping, and a modifier cannot mean two things about the same
       // gesture. Nothing is dragged by such a click: it is about what is
       // picked, not about where anything goes.
-      if (e.shiftKey) {
-        (e.target as Element).setPointerCapture(e.pointerId);
-        if (selected === null) {
-          setSelected(target);
-          setMultiSel([]);
-        } else if (!selectionSet.includes(target)) {
-          setMultiSel((prev) => [...prev, target]);
-        } else {
-          // Out again. The primary can go too, and the next one picked
-          // takes its place, so a selection can be whittled down to any
-          // of its members.
-          const rest = selectionSet.filter((id) => id !== target);
-          setSelected(rest.length > 0 ? rest[0] : null);
-          setMultiSel(rest.slice(1));
-        }
-        return;
-      }
+      //
+      // Unless it goes on to be dragged: shift holds a drag to one axis, as
+      // it does everywhere, and what was picked is what goes. So the taking
+      // out waits for the release (`drag.shifted`).
+      const wasIn = selectionSet.includes(target);
+      if (e.shiftKey) drag.shifted = { id: target, out: wasIn };
+      const pickedNow = e.shiftKey && !wasIn ? [...selectionSet, target] : selectionSet;
       // Grabbing any member of a multi-selection drags the whole of it;
       // grabbing anything else starts a fresh single selection.
       // A locked layer among them stays where it is; the target itself is
       // never locked, since the pick fell through anything that was.
-      const inPicked = selectionSet.length > 1 && selectionSet.includes(target);
-      let together = inPicked ? movableSelection : [target];
+      const inPicked = pickedNow.length > 1 && pickedNow.includes(target);
+      let together = inPicked ? boxedOnly(withoutNested(pickedNow).filter((id) => !heldByLock(id))) : [target];
       // Grabbed with an adjustment picked beside it, the shape is dragged
       // alone and the adjustment stays picked with it.
       // Grabbed by another than the first picked, the first is one of the
       // rest now: let go of, it was left behind by a Delete or a second drag.
-      setMultiSel(inPicked ? selectionSet.filter((id) => id !== target) : []);
-      drag.among = inPicked;
+      // (Shift leaves the first picked the first.)
+      const first = e.shiftKey && selected !== null ? selected : target;
+      setMultiSel(inPicked ? pickedNow.filter((id) => id !== first) : []);
+      drag.among = inPicked && !e.shiftKey;
       // Alt drags a copy and leaves the original where it was: the copies
       // are made where they stand, and the drag carries them off. Two
       // commands, folded into one step when the drag ends, so one Undo
@@ -10841,7 +11623,7 @@ export function App() {
         // takes it; only the layers with a box are carried off. Copied
         // from the boxed ones alone, the adjustment was left behind.
         const copyOf = inPicked
-          ? withoutNested(selectionSet).filter((id) => !heldByLock(id))
+          ? withoutNested(pickedNow).filter((id) => !heldByLock(id))
           : together;
         try {
           const copies = Array.from(
@@ -10876,7 +11658,7 @@ export function App() {
         [drag.snapX, drag.snapY] = snapTargets(together);
         drag.spacers = spacerBoxes(together);
       }
-      setSelected(target);
+      setSelected(drag.duplicated ? target : first);
     }
     if (BOX_TOOLS.has(tool) || tool === "Line") {
       // Nothing is moving yet, so every layer is a line to catch on —
@@ -11192,7 +11974,7 @@ export function App() {
         if (pull.pulled || Math.hypot(ox, oy) * view.zoom > wobble) {
           pull.pulled = true;
           setPenHandles((hs) =>
-            hs.map((h, i) => (i === pull.index ? [-ox, -oy, ox, oy] : h)),
+            hs.map((h, i) => (i === pull.index ? (pull.onto ? [h[0], h[1], ox, oy] : [-ox, -oy, ox, oy]) : h)),
           );
         }
         return;
@@ -11526,6 +12308,12 @@ export function App() {
       // layers', in document space, before the delta is carried into the
       // layer's own space. Ctrl (or Cmd) drags free of it.
       let [mx, my] = [drag.lastX - drag.startX, drag.lastY - drag.startY];
+      // A press with shift is a click till it has gone somewhere.
+      if (drag.shifted && !drag.moved && Math.hypot(mx, my) * view.zoom < 4) return;
+      // Shift holds it to the way it has gone furthest.
+      const level = e.shiftKey ? (Math.abs(mx) >= Math.abs(my) ? "x" : "y") : null;
+      if (level === "x") my = 0;
+      if (level === "y") mx = 0;
       const snapping =
         drag.b0 && drag.snapX && drag.snapY && !(e.ctrlKey || e.metaKey);
       const next: Guides = { x: [], y: [] };
@@ -11536,6 +12324,8 @@ export function App() {
         const b = drag.b0!;
         const sx = snapAxis(snapLines(b[0] + mx, b[2] + mx), drag.snapX!, tol);
         const sy = snapAxis(snapLines(b[1] + my, b[3] + my), drag.snapY!, tol);
+        if (level === "y") Object.assign(sx, { delta: 0, guide: null });
+        if (level === "x") Object.assign(sy, { delta: 0, guide: null });
         mx += sx.delta;
         my += sy.delta;
         if (sx.guide !== null) next.x.push(sx.guide);
@@ -11547,6 +12337,7 @@ export function App() {
         // shows equal gaps when they are equal there — it just is not
         // moved off the line to make them so.
         for (const axis of ["x", "y"] as const) {
+          if (level !== null && level !== axis) continue;
           const caught = axis === "x" ? sx.guide !== null : sy.guide !== null;
           const box: Box = [b[0] + mx, b[1] + my, b[2] + mx, b[3] + my];
           const even = (drag.spacers ?? [])
@@ -11847,6 +12638,34 @@ export function App() {
       marqueeRef.current = null;
       const rect = band.band;
       setMarquee(null);
+      if (band.text) {
+        if ((rect[2] - rect[0]) * view.zoom >= 12) dropText(rect[0], rect[1], { width: Math.round(rect[2] - rect[0]) });
+        else dropText(band.x0, band.y0);
+        return;
+      }
+      if (band.anchors) {
+        if (!session || selected === null) return;
+        const drawn = (rect[2] - rect[0]) * view.zoom > 3 || (rect[3] - rect[1]) * view.zoom > 3;
+        if (!drawn) {
+          // A press: on the path's own inside it lets the anchors go, and
+          // off it the path.
+          if (band.add.length > 0) holdAnchors(selected, []);
+          else {
+            setSelected(null);
+            setMultiSel([]);
+          }
+          return;
+        }
+        const kind = selectedKind;
+        if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return;
+        const t = composeT(toTransform(session.parent_space_of(selected)), toTransform(session.transform_of(selected)));
+        const caught = pathNodes(kind.Vector.shape.Path).points.flatMap((p, i) => {
+          const [px, py] = [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f];
+          return px >= rect[0] && px <= rect[2] && py >= rect[1] && py <= rect[3] ? [i] : [];
+        });
+        holdAnchors(selected, [...new Set([...band.anchors, ...caught])]);
+        return;
+      }
       // A band with no width or height is a click on empty canvas, which
       // has already cleared the selection.
       if (rect && (rect[2] - rect[0] > 1 || rect[3] - rect[1] > 1)) {
@@ -11944,6 +12763,13 @@ export function App() {
         // original.
         session.cancel_preview();
         dropCopies(drag);
+      } else if (drag.shifted?.out && !drag.moved) {
+        // Out again. The primary can go too, and the next one picked takes
+        // its place, so a selection can be whittled down to any of its
+        // members.
+        const rest = selectionSet.filter((id) => id !== drag.shifted!.id);
+        setSelected(rest.length > 0 ? rest[0] : null);
+        setMultiSel(rest.slice(1));
       } else if (drag.among && !drag.moved) {
         // Pressed and let go of where it was: a click on one of several is
         // of that one. With all of them kept, shift on the next took it out
@@ -12037,6 +12863,15 @@ export function App() {
 
     // Shape tools: commit the dragged bounds as a new object.
     const [x0, y0, w, h] = dragBox(drag);
+    // On whole pixels, by whichever end lies nearer one — the end that
+    // caught a line: place and size rounded apart, a frame begun on half
+    // a pixel at 200% ended one past the guide it was drawn to.
+    const whole = (at: number, len: number): [number, number] => {
+      const n = Math.max(1, Math.round(len));
+      const end = at + len;
+      const far = Math.abs(end - Math.round(end)) < Math.abs(at - Math.round(at)) - 1e-6;
+      return [far ? Math.round(end) - n : Math.round(at), n];
+    };
     // A box needs both its sides; a line only needs its length. A
     // horizontal line's box is a side high, so asking every shape for
     // both sides would throw the line away as it was drawn.
@@ -12071,15 +12906,6 @@ export function App() {
       // and it goes under everything already there so it does not cover
       // loose layers. White ground, which is what a page is.
       bumpCount(frameCount);
-      // On whole pixels, by whichever end lies nearer one — the end that
-      // caught a line: place and size rounded apart, a frame begun on half
-      // a pixel at 200% ended one past the guide it was drawn to.
-      const whole = (at: number, len: number): [number, number] => {
-        const n = Math.max(1, Math.round(len));
-        const end = at + len;
-        const far = Math.abs(end - Math.round(end)) < Math.abs(at - Math.round(at)) - 1e-6;
-        return [far ? Math.round(end) - n : Math.round(at), n];
-      };
       const [left, wide] = whole(x0, w);
       const [top, tall] = whole(y0, h);
       try {
@@ -12106,8 +12932,13 @@ export function App() {
     // coordinates, so it lands under the cursor rather than at the
     // frame's offset. Both corners are carried across, so a frame that
     // has been scaled gets a shape the size it was dragged.
-    const place = placeAt(x0, y0, [drag.startX, drag.startY]);
-    const [lw, lh] = [w, h];
+    // A shape with sides on whole pixels too: a page fitted to the window
+    // lies between them, and every box drawn on it had a grey edge all
+    // round in what was exported. (Not where it is a pixel or two in all.)
+    const sided = drag.tool !== "Line" && Math.min(w, h) >= 1;
+    const [bx, lw] = sided ? whole(x0, w) : [x0, w];
+    const [by, lh] = sided ? whole(y0, h) : [y0, h];
+    const place = placeAt(bx, by, [drag.startX, drag.startY]);
     // A polygon and a star come out as paths rather than as shapes of
     // their own: every anchor is then draggable the moment it is drawn,
     // and every exporter already knows what a path is.
@@ -12752,7 +13583,7 @@ export function App() {
     },
     "white-balance": {
       name: "White balance",
-      kind: { Adjustment: { WhiteBalance: { temperature: 0, tint: 0 } } },
+      kind: { Adjustment: { WhiteBalance: { temperature: 0, tint: 0, whole: true } } },
     },
     vibrance: {
       name: "Vibrance",
@@ -12867,6 +13698,7 @@ export function App() {
             gamma: 1,
             out_black: 0,
             out_white: 1,
+            shown: true,
           },
         },
       },
@@ -13089,6 +13921,19 @@ export function App() {
     return [session.root_id, session.child_count(session.root_id)];
   };
 
+  /** The red eye pressed on, put right over the photograph picked. */
+  const fixEye = (x: number, y: number) => {
+    if (!session) return;
+    try {
+      const id = session.fix_red_eye(...adjustmentPlace(), x, y) as NodeId;
+      setSelected(id);
+      setMultiSel([]);
+      refresh(session);
+    } catch (err) {
+      alert(`Red eye: ${said(err)}`);
+    }
+  };
+
   const putAdjustment = (only: boolean, name: string, kind: NodeKind) => {
     const preset = { name, kind };
     if (!session) return;
@@ -13118,6 +13963,7 @@ export function App() {
           try {
             session.mask_from_selection(inside.id as NodeId, false);
             session.merge_last();
+            letRegionGo();
           } catch {
             // Not held, it is still the adjustment asked for.
           }
@@ -13145,12 +13991,22 @@ export function App() {
         JSON.stringify(nodePayload(preset.name, preset.kind)),
       ) as number;
       madeOver(session, id as NodeId, selected);
+      letRegionGo();
       setSelected(id as NodeId);
       setMultiSel([]);
       refresh(session);
     } catch (err) {
       alert(`Adjust: ${said(err)}`);
     }
+  };
+  /** The region an adjustment or a filter was just made of, let go of in the
+   * same step, as Photoshop has it: it is the layer's mask now. Left standing,
+   * it was what the next copy took — a patch of a screenshot, and not the
+   * page with the patch blurred. */
+  const letRegionGo = () => {
+    if (!session || antRings.length === 0) return;
+    session.apply(JSON.stringify({ SetSelection: { selection: null } }));
+    session.merge_last();
   };
 
   /** Commit the running slider/drag gesture as one undo step. */
@@ -13579,9 +14435,10 @@ export function App() {
       }
       // A group cannot go inside itself: over one of its own layers no
       // line is drawn, where one used to promise a drop that did nothing.
+      const carried = rowsCarried(drag.id);
       let up = over === null ? undefined : layerAt(over)?.parent;
       for (let hops = 0; up !== undefined && hops < 256; hops++) {
-        if (up === drag.id) {
+        if (carried.includes(up)) {
           over = null;
           break;
         }
@@ -13643,12 +14500,38 @@ export function App() {
     const next = at >= 0 ? rows[at + 1] : undefined;
     return next !== undefined && layerAt(Number(next.dataset.id))?.parent === id;
   };
+  /** The rows a drag of one carries: every picked one, where it is among
+   * them. Several picked and one of them dragged, it went by itself. */
+  const rowsCarried = (id: NodeId): NodeId[] =>
+    selectionSet.includes(id) && selectionSet.length > 1 ? selectionSet : [id];
   const dropLayer = (
     id: NodeId,
     over: NodeId,
     where: "above" | "below" | "into",
   ) => {
-    if (!session || id === over) return;
+    if (!session) return;
+    const carried = rowsCarried(id);
+    if (carried.length > 1) {
+      const target = layerAt(over);
+      if (!target) return;
+      const inside = where === "into" || (where === "below" && shownOpen(target.id));
+      if (inside && carried.includes(target.id)) return;
+      const into = inside ? target.id : target.parent;
+      const slot = inside
+        ? layers.filter((l) => l.parent === target.id).length
+        : where === "above"
+          ? target.index + 1
+          : target.index;
+      try {
+        session.reparent_all(Float64Array.from(carried), into, slot);
+        unfoldTo(into);
+        refresh(session);
+      } catch (err) {
+        alert(`Move: ${said(err)}`);
+      }
+      return;
+    }
+    if (id === over) return;
     const me = layerAt(id);
     const target = layerAt(over);
     if (!me || !target) return;
@@ -13684,19 +14567,89 @@ export function App() {
       // and the engine undoes that so the layer does not jump when it is
       // dropped into a group or a frame that sits away from the origin.
       session.reparent(id, parent, index);
-      // And where it went is unfolded, as a layer picked inside a folded
-      // group is: dropped into one folded, the picked layer had no row.
-      const opened: number[] = [];
-      for (let up: number | undefined = parent; up !== undefined && up !== session.root_id; ) {
-        opened.push(up);
-        const next: number | undefined = layerAt(up)?.parent;
-        up = next === up ? undefined : next;
-      }
-      setCollapsed((prev) => (prev.some((c) => opened.includes(c)) ? prev.filter((c) => !opened.includes(c)) : prev));
+      unfoldTo(parent);
       refresh(session);
     } catch (err) {
       alert(`Move: ${said(err)}`);
     }
+  };
+  /** Where a row was dropped is unfolded, as a layer picked inside a folded
+   * group is: dropped into one folded, the picked layer had no row. */
+  const unfoldTo = (parent: NodeId) => {
+    const opened: number[] = [];
+    for (let up: number | undefined = parent; up !== undefined && up !== session?.root_id; ) {
+      opened.push(up);
+      const next: number | undefined = layerAt(up)?.parent;
+      up = next === up ? undefined : next;
+    }
+    setCollapsed((prev) => (prev.some((c) => opened.includes(c)) ? prev.filter((c) => !opened.includes(c)) : prev));
+  };
+
+  /** Shift on a row takes every row from the picked one to it, as every
+   * list does: it took the one pressed alone, and ten layers were ten
+   * clicks. Not what is inside a group that is taken itself. */
+  const pickRowsTo = (id: NodeId) => {
+    const at = panelRows.findIndex((r) => r.id === id);
+    const from = panelRows.findIndex((r) => r.id === selected);
+    if (at < 0) return;
+    if (from < 0 || selected === null) {
+      setSelected(id);
+      setMultiSel([]);
+      return;
+    }
+    const run = panelRows.slice(Math.min(at, from), Math.max(at, from) + 1).map((r) => r.id as NodeId);
+    // From a group to a layer of its own, the layers and not the group.
+    const ends = [selected, id];
+    const outer = ends.find((e) => ends.some((o) => isIn(o, e)));
+    const pool = run.filter((one) => one !== outer);
+    const there = new Set(pool);
+    const taken = pool.filter((one) => {
+      for (let up = layerAt(one)?.parent; up !== undefined && up !== session?.root_id; up = layerAt(up)?.parent)
+        if (there.has(up)) return false;
+      return true;
+    });
+    if (!taken.includes(selected)) setSelected(id);
+    const first = taken.includes(selected) ? selected : id;
+    setMultiSel(taken.filter((one) => one !== first));
+  };
+  const isIn = (one: NodeId, group: NodeId): boolean => {
+    for (let up = layerAt(one)?.parent; up !== undefined && up !== session?.root_id; up = layerAt(up)?.parent)
+      if (up === group) return true;
+    return false;
+  };
+
+  /** A press on an eye and a drag down the others: all of them go as the
+   * first went, in one step. They were a press each. */
+  const eyesDone = useRef(0);
+  const onEyeDown = (e: React.PointerEvent, id: NodeId, visible: boolean) => {
+    if (e.button !== 0 || e.altKey || e.pointerType === "touch" || !session) return;
+    const s = session;
+    const by = e.pointerId;
+    const to = !visible;
+    const taken: NodeId[] = [id];
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== by) return;
+      if (ev.buttons === 0) return end();
+      const row = document
+        .elementsFromPoint(ev.clientX, ev.clientY)
+        .find((el) => el.matches("button.visibility"))
+        ?.closest<HTMLElement>("li[data-id]");
+      const over = row ? (Number(row.dataset.id) as NodeId) : null;
+      if (over === null || taken.includes(over)) return;
+      taken.push(over);
+      preview({ Batch: taken.map((one) => ({ SetVisible: { id: one, visible: to } })) });
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      if (taken.length < 2) return;
+      eyesDone.current = Date.now();
+      if (keptPreview(s)) refresh(s);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
   };
 
   /** Typing into a text block on the canvas: which block, and the text as
@@ -13917,18 +14870,43 @@ export function App() {
       fresh: fresh ? session.history_mark() : undefined,
       kept,
     });
-    setTimeout(() => {
+    const take = () => {
       inlineRef.current?.focus();
       if (caret) inlineRef.current?.setSelectionRange(caret[0], caret[1]);
       else inlineRef.current?.select();
+    };
+    // (Not where a press still going on opened it: the rest of the press
+    // gives the focus to the canvas, and left, the box closed at once.)
+    if (fresh && justDropped.current?.pointer === null) takeCaret.current = take;
+    setTimeout(() => {
+      if (document.activeElement !== inlineRef.current) take();
     }, 0);
   };
+  /** The caret into the box as it is drawn, and not a breath later: letters
+   * typed straight after the press are handed over before any timer, and
+   * picked tools. */
+  const takeCaret = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    if (!takeCaret.current || !inlineRef.current) return;
+    takeCaret.current();
+    takeCaret.current = null;
+  });
   const beginInlineRef = useRef(beginInlineText);
   beginInlineRef.current = beginInlineText;
   /** A block just dropped by the Text tool, to open for typing once it
    * is the picked layer (the render after it was added). */
   const typeIntoNewText = useRef<NodeId | null>(null);
+  /** And one that was there, pressed with the Text tool. */
+  const typeIntoText = useRef<NodeId | null>(null);
   useEffect(() => {
+    if (typeIntoText.current === null || selected !== typeIntoText.current) return;
+    typeIntoText.current = null;
+    if (selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) {
+      const end = selectedKind.Text.text.length;
+      beginInlineText(false, [end, end]);
+    }
+  });
+  useLayoutEffect(() => {
     const added = typeIntoNewText.current;
     if (added === null) return;
     // Not for a render from before the press, which can come after it on
@@ -13984,12 +14962,17 @@ export function App() {
           Text: {
             ...was,
             text: value,
-            runs: typedRuns(
-              was.text,
+            runs: listsTyped(
+              was,
               value,
-              was.runs ?? [],
+              typedRuns(
+                was.text,
+                value,
+                was.runs ?? [],
+                caret === undefined ? undefined : editOf(was.text, value, inlineSel.current, caret),
+                typedOn,
+              ),
               caret === undefined ? undefined : editOf(was.text, value, inlineSel.current, caret),
-              typedOn,
             ),
           },
         },
@@ -14053,17 +15036,17 @@ export function App() {
     // taken out) was never wanted.
     const fresh =
       inlineText.fresh !== undefined && session.history_mark() === inlineText.fresh;
-    // Escape on a block just put down keeps what was typed into it, as
-    // Figma and Illustrator do: there is no old text to put back, and the
-    // words were thrown away where no Redo could reach them. On a block
-    // that was already there, Escape still puts its old words back.
+    // Escape keeps what was typed, as Figma, Illustrator and Photoshop do:
+    // thrown away, the words were where no Redo could reach them, and undo
+    // takes them back out for who did not want them. A block emptied has its
+    // old words put back.
     const typed = inlineText.value.trim() !== "" && inlineText.value !== inlineText.start;
     if (fresh && (keep ? inlineText.value.trim() === "" : !typed)) {
       session.cancel_preview();
       session.take_back();
       if (selected === inlineText.id) setSelected(null);
       refresh(session);
-    } else if (keep || fresh || inlineText.kept) {
+    } else if (keep || fresh || inlineText.kept || inlineText.value.trim() !== "") {
       if (session.commit_preview()) {
         if (fresh) session.merge_last();
         refresh(session);
@@ -14199,14 +15182,21 @@ export function App() {
       anchor.id === selected &&
       selectionSet.length < 2
     ) {
-      pickedAnchorRef.current = null;
+      const held = heldAnchors();
+      let left = true;
       try {
-        session.remove_anchor(anchor.id, anchor.idx);
-        refresh(session);
+        // Together: one at a time, those of a hole took some of the outline
+        // after it with them.
+        left = session.remove_anchors(anchor.id, Uint32Array.from(held));
       } catch (err) {
         alert(`Remove anchor: ${said(err)}`);
       }
-      return;
+      pickedAnchorRef.current = null;
+      // With none of the path to be left, it is the layer that goes.
+      if (left) {
+        refresh(session);
+        return;
+      }
     }
     const ids = only !== undefined ? [only] : withoutNested(selectionSet);
     if (ids.length === 0 || !session) return;
@@ -14329,20 +15319,98 @@ export function App() {
     const names = selectionSet.map(
       (id) => layerAt(id)?.name ?? "layer",
     );
-    navigator.clipboard?.writeText(names.join(", ")).catch(() => {
-      /* a browser that will not have it goes on preferring the picture */
-    });
+    const words = names.join(", ");
+    try {
+      localStorage.removeItem(COPIED_WORDS);
+    } catch {
+      /* storage refused */
+    }
+    navigator.clipboard
+      ?.writeText(words)
+      .then(() => {
+        // Told from words copied elsewhere since, by any tab, which are the
+        // newer copy and what a paste is of (`placeWords`).
+        try {
+          localStorage.setItem(COPIED_WORDS, words);
+        } catch {
+          /* storage refused: the layers win */
+        }
+      })
+      .catch(() => {
+        /* a browser that will not have it goes on preferring the picture */
+      });
     // Which tab copied last, for a paste in another to know its own copy
     // is no longer the newest (`pasteClipboard`).
     copiedHere = true;
     try {
-      localStorage.setItem(COPIED_KEY, THIS_TAB);
+      localStorage.setItem(COPIED_KEY, `${THIS_TAB}:${++copies}`);
     } catch {
       /* storage refused: each tab pastes its own copy, as before */
     }
     return true;
   };
 
+  /** Words copied in another program, pasted as a block of text in the
+   * middle of the view: whether they were. Not the names a copy of layers
+   * here puts on the clipboard, nor where this editor has copied layers and
+   * could not say so there. */
+  const placeWords = (from: string): boolean => {
+    const words = plainLines(from).replace(/\s+$/, "");
+    if (!session || words.trim() === "") return false;
+    let ours: string | null = null;
+    try {
+      ours = localStorage.getItem(COPIED_WORDS);
+    } catch {
+      ours = null;
+    }
+    if (ours === null ? session.has_clipboard : ours.trim() === words.trim()) return false;
+    const letters = [...words].length;
+    if (letters > 20_000) {
+      alert(`Paste: ${letters.toLocaleString()} letters are more than one block of text holds well. Paste it in parts of up to 20,000.`);
+      return true;
+    }
+    const host = hostRef.current;
+    // Into the picked frame's middle, as a picture goes.
+    const picked = pickedFrame();
+    const f = picked !== null ? session.shown_bounds_of(picked) : [];
+    const middle =
+      f.length >= 4
+        ? [f[0]! + f[2]! / 2, f[1]! + f[3]! / 2]
+        : host
+          ? [(host.clientWidth / 2 - view.x) / view.zoom, (host.clientHeight / 2 - view.y) / view.zoom]
+          : [docSize[0] / 2, docSize[1] / 2];
+    // A few words stand as a title does; more are set as reading, broken
+    // into lines across most of the page.
+    const long = letters > 40 || words.includes("\n");
+    const size = long
+      ? Math.max(8, Math.round(docSize[0] / 45))
+      : Math.min(1000, Math.max(48, Math.round(36 / Math.max(view.zoom, 0.01))));
+    // (Rows of a table keep their columns, which a width would break up.)
+    const rows = words.split("\n").filter((l) => l.trim() !== "");
+    const table = rows.length > 1 && rows.every((l) => l.includes("\t"));
+    const width = long && !table ? Math.round(docSize[0] * 0.7) : 0;
+    dropText(
+      Math.max(0, Math.min(docSize[0] - 1, middle[0] - (table ? docSize[0] * 0.35 : long ? width / 2 : (letters * size) / 4))),
+      Math.max(0, Math.min(docSize[1] - 1, middle[1] - (long ? Math.min(docSize[1] / 3, (size * letters) / 90) : size / 2))),
+      { words, size, width },
+    );
+    return true;
+  };
+
+  /** The paste as it is now, for one that has waited on another tab. */
+  const pasteNow = useRef<() => void>(() => {});
+  useEffect(() => {
+    return lendLayers(
+      () => liveSession.current,
+      () => {
+        try {
+          return copiedByThisTab(localStorage.getItem(COPIED_KEY));
+        } catch {
+          return false;
+        }
+      },
+    );
+  }, []);
   const pasteClipboard = () => {
     if (!session) return;
     // Copied last in another tab: the layers are that tab's — each page
@@ -14354,12 +15422,43 @@ export function App() {
     } catch {
       copiedIn = null;
     }
-    // A tab that has copied nothing has nothing stale to paste, and
-    // nothing to say: the mark outlives the tab that left it.
-    if (copiedHere && copiedIn !== null && copiedIn !== THIS_TAB) {
+    if (copiedIn === COPY_GONE) {
+      // Said once; the next paste is of what this tab has itself.
+      try {
+        localStorage.removeItem(COPIED_KEY);
+        localStorage.removeItem(COPIED_WORDS);
+      } catch {
+        /* storage refused: there was no mark */
+      }
       alert(
-        "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document, open it in this tab and copy them here, then open this one again and paste.",
+        session.has_clipboard
+          ? "Paste: the layers copied last were in a tab that has been closed or loaded again, and went with it. Paste again for what was copied here before."
+          : "Paste: there is nothing to paste. Layers copied in a tab go when it is closed or loaded again: copy them again first.",
       );
+      return;
+    }
+    // So they are asked for (`carry.ts`), and pasted once they are here.
+    if (copiedIn !== null && !copiedByThisTab(copiedIn) && copiedIn !== borrowed) {
+      const from = copiedIn;
+      const slow = window.setTimeout(() => setImporting("Fetching the copied layers…"), 400);
+      borrowLayers(session)
+        .then((came) => {
+          if (liveSession.current !== session) return;
+          if (!came) {
+            alert("Paste: those layers were copied in another tab, which is closed or asleep. Open it, copy them again and paste here.");
+            return;
+          }
+          borrowed = from;
+          copiedOutOf.current = null;
+          // (And the faces their words are set in, which came with them.)
+          setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
+          pasteNow.current();
+        })
+        .catch((err) => alert(`Paste: ${said(err)}`))
+        .finally(() => {
+          window.clearTimeout(slow);
+          setImporting(null);
+        });
       return;
     }
     let ids: NodeId[];
@@ -14367,9 +15466,15 @@ export function App() {
     // each layer then taken in by itself, an adjustment changed every frame
     // there is, a header as wide as its frame lay on the page over it, and a
     // photograph and its adjustment ended in two frames.
+    // Or into the frame picked since, where it was in its own: a header
+    // copied in one frame and pasted with the next picked went back into
+    // the first, unseen.
     const out = copiedOutOf.current;
-    const home =
+    const own =
       out && out.from === session && layerAt(out.frame)?.kind === "artboard" && !heldByLock(out.frame) ? out : null;
+    const wanted = pickedFrame();
+    const other = own !== null && wanted !== null && wanted !== own.frame && !heldByLock(wanted);
+    const home = own && other ? { ...own, frame: wanted } : own;
     let together = home !== null;
     try {
       // A photograph, or work done over one, goes just above the one
@@ -14386,7 +15491,7 @@ export function App() {
       /** On top of the frame, or for a photograph and what is done over one,
        * just above where it was. */
       const back = (h: NonNullable<typeof home>): [number, number] => {
-        if (!session.clipboard_is_pictorial) return [h.frame, session.child_count(h.frame)];
+        if (other || !session.clipboard_is_pictorial) return [h.frame, session.child_count(h.frame)];
         const kids = layers.filter((l) => l.parent === h.frame).map((l) => l.id as NodeId);
         const below = layerAt(h.under.find((id) => kids.includes(id)) ?? null);
         return [h.frame, below === undefined ? 0 : overClipped(below)];
@@ -14407,20 +15512,17 @@ export function App() {
       return;
     }
     if (ids.length === 0) {
-      // Nothing here to paste, and layers copied in another tab: said,
-      // as it is to a tab whose own copy is older. Without a copy of its
-      // own this tab said nothing at all.
-      if (copiedIn !== null && copiedIn !== THIS_TAB) {
-        alert(
-          "Paste: those layers were copied in another tab, and layers paste only in the tab they were copied in. Save that document, open it in this tab and copy them here, then open this one again and paste.",
-        );
-      }
       return;
     }
     // Put down over a frame, into it, as a shape drawn there goes: a piece
     // cut from a picture in a frame and pasted in place covered the page
     // and left the frame's export a hole.
-    if (!together) settleIntoFrames(session, ids);
+    if (!together) {
+      // Copied on the page and pasted with a frame picked, into its middle,
+      // however many there are.
+      if (wanted !== null && !heldByLock(wanted)) intoFrame(session, ids, wanted);
+      else settleIntoFrames(session, ids);
+    }
     // The frame moved since, what was in it goes where it was in it: put
     // where it had been on the page, it was cut away by the frame, unseen.
     if (together && home) {
@@ -14453,6 +15555,8 @@ export function App() {
     refresh(session);
   };
 
+  pasteNow.current = pasteClipboard;
+
   /** Paste from a menu row (Edit › Paste, the canvas's menu), as the
    * keystroke pastes: a picture another application put on the system
    * clipboard first, else the layers copied here. The rows pasted the
@@ -14481,11 +15585,13 @@ export function App() {
             return;
           }
           if (item.types.includes("text/plain")) {
-            const svg = svgFile(await (await item.getType("text/plain")).text());
+            const words = await (await item.getType("text/plain")).text();
+            const svg = svgFile(words);
             if (svg) {
               placeImageFile(svg);
               return;
             }
+            if (!item.types.some((t) => t.startsWith("image/")) && placeWords(words)) return;
           }
           const kind = item.types.find((t) => t.startsWith("image/"));
           if (kind) {
@@ -14547,6 +15653,17 @@ export function App() {
       // string now, so the two cannot be confused and the order of the
       // rows does not matter.
       const pressedNow = chordFromEvent(e);
+      // Bold, italic and underline while words are being typed, as anywhere
+      // words are: the panel's own buttons, which know what is picked.
+      const styles: Record<string, string> = { "mod+b": "Bold", "mod+i": "Italic", "mod+u": "Underline" };
+      if (e.target instanceof HTMLTextAreaElement && styles[pressedNow] && !chords.byChord[pressedNow] && !chords.menuByChord[pressedNow]) {
+        const button = document.querySelector<HTMLButtonElement>(`.layer-props button[aria-label="${styles[pressedNow]}"]`);
+        if (button) {
+          e.preventDefault();
+          button.click();
+          return;
+        }
+      }
       const fired = chords.byChord[pressedNow];
       // Words picked out of a note or a window are what Copy is for there:
       // the layer's went on the clipboard in their place.
@@ -14607,6 +15724,7 @@ export function App() {
               return;
             }
             pasteSeen.current = false;
+            pasteAsked.current = performance.now();
             window.setTimeout(() => {
               if (!pasteSeen.current) pasteClipboard();
             }, 80);
@@ -14626,6 +15744,9 @@ export function App() {
           case "export-window":
             setExportOpen(true);
             return;
+          case "print":
+            printPage();
+            return;
           case "preferences":
             setPrefsOpen(true);
             return;
@@ -14641,7 +15762,10 @@ export function App() {
             openDocument();
             return;
           case "save-as":
+            // In a browser every save is a new file, so this is Save: it did
+            // nothing at all, and work was thought saved that was not.
             if (isTauri()) saveFileAs();
+            else saveFile();
             return;
           case "to-front":
             orderSelected(true);
@@ -14945,6 +16069,8 @@ export function App() {
       }
       e.preventDefault();
       const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
+      // The anchors held, with the Node tool: they moved the whole shape.
+      if (tool === "Node" && selectionSet.length === 1 && nudgeAnchors(step[0] * k, step[1] * k)) return;
       // Not an adjustment or a filter: it covers the page wherever it
       // is said to be, and its mask is laid in its parent's space, so a
       // nudge moved nothing — each press a step that did nothing.
@@ -15612,7 +16738,7 @@ export function App() {
    * path's points and transform captured at drag start (each move derives
    * from these, so renormalization never accumulates drift). */
   /** The anchor last pressed, on which layer: where Cut the path cuts. */
-  const pickedAnchorRef = useRef<{ id: number; idx: number } | null>(null);
+  const pickedAnchorRef = useRef<{ id: number; idx: number; of?: number } | null>(null);
   // Nor is it held past the Node tool: Round corners from the Move tool
   // rounded the one corner last dragged instead of them all.
   useEffect(() => {
@@ -15624,7 +16750,109 @@ export function App() {
     if (pickedAnchorRef.current && pickedAnchorRef.current.id !== selected) pickedAnchorRef.current = null;
   }, [selected]);
 
+  /** The anchors held together, of the picked path: pressed with shift, or
+   * caught in a band. */
+  const [anchorsHeld, setAnchorsHeld] = useState<{ id: number; at: number[] } | null>(null);
+  /** Those held now: the ones held together while the one last pressed is
+   * among them, else that one by itself. */
+  const heldAnchors = (): number[] => {
+    const last = pickedAnchorRef.current;
+    if (!last || last.id !== selected) return [];
+    return anchorsHeld && anchorsHeld.id === last.id && anchorsHeld.at.includes(last.idx) ? anchorsHeld.at : [last.idx];
+  };
+  const holdAnchors = (id: number, at: number[]) => {
+    pickedAnchorRef.current = at.length > 0 ? { id, idx: at[at.length - 1]!, of: session ? anchorCount(session, id) : undefined } : null;
+    setAnchorsHeld(at.length > 0 ? { id, at } : null);
+  };
+  holdAll.current = () => {
+    if (tool !== "Node" || !session || selected === null || selectionSet.length > 1) return false;
+    const n = anchorCount(session, selected);
+    if (n === 0) return false;
+    holdAnchors(selected, Array.from({ length: n }, (_, i) => i));
+    return true;
+  };
+  /** The picked path with its anchors moved, `by` in the path's own space. */
+  const anchorsMoved = (path: PathShape, held: ReadonlySet<number>, by: [number, number], t0: Transform) => {
+    const nodes = pathNodes(path);
+    const pts = nodes.points.map((p, i) => (held.has(i) ? ([p[0] + by[0], p[1] + by[1]] as [number, number]) : p));
+    // Kept at a (0,0) origin over all its outlines; the shift goes into the
+    // layer's place, so bounds and handles stay right.
+    const [minX, minY] = [Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1]))];
+    const norm = pts.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
+    const placed = { ...t0, e: t0.e + minX * t0.a + minY * t0.c, f: t0.f + minX * t0.b + minY * t0.d };
+    return { path: withNodes(path, norm, nodes.handles), placed };
+  };
+  /** What says so, with the copies and comps that follow the path. */
+  const anchorCommand = (id: NodeId, vector: VectorSpec, path: PathShape, placed: Transform): Command => {
+    const following = session?.following_path(id, JSON.stringify(placed));
+    return {
+      Batch: [
+        { SetKind: { id, kind: { Vector: { ...vector, shape: { Path: path } } } } },
+        { SetTransform: { id, transform: placed } },
+        ...(following ? [JSON.parse(following) as Command] : []),
+      ],
+    };
+  };
+  /** The anchors held moved by so much on the page. */
+  const nudgeAnchors = (dx: number, dy: number): boolean => {
+    const held = heldAnchors();
+    if (!session || selected === null || held.length === 0 || selectedLocked()) return false;
+    const kind = selectedKind;
+    if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return false;
+    const t0 = toTransform(session.transform_of(selected));
+    const W = composeT(toTransform(session.parent_space_of(selected)), t0);
+    const back = invertT(W);
+    if (!back) return false;
+    const by: [number, number] = [back.a * dx + back.c * dy, back.b * dx + back.d * dy];
+    const { path, placed } = anchorsMoved(kind.Vector.shape.Path, new Set(held), by, t0);
+    run(anchorCommand(selected, kind.Vector, path, placed));
+    return true;
+  };
+  /** The anchors held made smooth, their handles along the line between the
+   * anchors either side, or corners, with none. */
+  const shapeAnchors = (smooth: boolean) => {
+    const held = heldAnchors();
+    if (!session || selected === null || held.length === 0 || lockedAgainst(smooth ? "Smooth" : "Corner")) return;
+    const kind = selectedKind;
+    if (!kind || typeof kind !== "object" || !("Vector" in kind) || !("Path" in kind.Vector.shape)) return;
+    const was = kind.Vector.shape.Path;
+    // One smoothed as a whole is said in handles first: it is drawn the same.
+    const path: PathShape = was.smooth ? { ...was, smooth: false, handles: seedHandles(was) } : was;
+    const { points, handles, rings } = pathNodes(path);
+    for (const i of held) {
+      const ring = rings.find((r) => i >= r.from && i < r.to);
+      if (!ring) continue;
+      if (!smooth) {
+        handles[i] = [0, 0, 0, 0];
+        continue;
+      }
+      const n = ring.to - ring.from;
+      const beside = (step: number) => {
+        const k = i - ring.from + step;
+        return ring.closed ? points[ring.from + ((k + n) % n)]! : k >= 0 && k < n ? points[ring.from + k]! : null;
+      };
+      const [p, at, q] = [beside(-1), points[i]!, beside(1)];
+      const [from, to] = [p ?? at, q ?? at];
+      const long = Math.hypot(to[0] - from[0], to[1] - from[1]);
+      if (long < 1e-6) continue;
+      const [ux, uy] = [(to[0] - from[0]) / long, (to[1] - from[1]) / long];
+      const reach = (o: [number, number] | null) => (o ? Math.hypot(o[0] - at[0], o[1] - at[1]) / 3 : 0);
+      const [a, b] = [reach(p), reach(q)];
+      handles[i] = [-ux * a, -uy * a, ux * b, uy * b];
+    }
+    try {
+      session.set_path(selected, JSON.stringify({ Path: withNodes(path, points, handles) }), smooth ? "Smooth anchors" : "Corner anchors", 0);
+      refresh(session);
+    } catch (err) {
+      alert(`${smooth ? "Smooth" : "Corner"}: ${said(err)}`);
+    }
+  };
+
   const anchorDragRef = useRef<{
+    /** Those that go with it, itself among them. */
+    held: number[];
+    /** Pressed while held with others, and not dragged, it is held alone. */
+    alone: boolean;
     idx: number;
     vector: Extract<NodeKind, { Vector: unknown }>["Vector"];
     t0: Transform;
@@ -15659,7 +16887,18 @@ export function App() {
     // A locked path's anchors are as held as the rest of it.
     if (selectedLocked()) return;
     // The anchor last taken hold of is the one a cut is made at.
-    pickedAnchorRef.current = { id: selected, idx };
+    let held = heldAnchors();
+    const among = held.includes(idx);
+    if (e.shiftKey && !e.altKey) {
+      held = among ? held.filter((i) => i !== idx) : [...held, idx];
+      holdAnchors(selected, held);
+      if (among) return;
+    } else if (among) {
+      pickedAnchorRef.current = { id: selected, idx };
+    } else {
+      held = [idx];
+      holdAnchors(selected, held);
+    }
     // Alt takes the anchor off rather than moving it — the gesture that
     // pairs with double-clicking the outline to put one on.
     if (e.altKey) {
@@ -15681,12 +16920,14 @@ export function App() {
     // anything was dragged.
     const t0 = toTransform(session.transform_of(selected));
     const shape = selectedKind.Vector.shape;
-    const at = "Path" in shape ? shape.Path.points[idx] : undefined;
+    const at = "Path" in shape ? pathNodes(shape.Path).points[idx] : undefined;
     const [lx, ly] = layerPoint(e);
     const grab: [number, number] = at
       ? [t0.a * at[0] + t0.c * at[1] + t0.e - lx, t0.b * at[0] + t0.d * at[1] + t0.f - ly]
       : [0, 0];
     anchorDragRef.current = {
+      held,
+      alone: among && !e.shiftKey && held.length > 1,
       idx,
       vector: JSON.parse(JSON.stringify(selectedKind.Vector)),
       t0,
@@ -15704,53 +16945,20 @@ export function App() {
     const [dx, dy] = [px + drag.grab[0], py + drag.grab[1]];
     const { t0 } = drag;
     const path = drag.vector.shape.Path;
-    const pts = path.points.map((p) => [...p] as [number, number]);
     // Into the path's own space through the whole of its transform, a
     // turn and a skew as well as a scale.
     const own = inverseOf(t0);
-    if (!own) return;
-    pts[drag.idx] = own(dx, dy);
-    // Keep anchors normalized to a (0,0) origin; the shift moves into the
-    // node transform so bounds and handles stay correct.
-    const minX = Math.min(...pts.map((p) => p[0]));
-    const minY = Math.min(...pts.map((p) => p[1]));
-    const norm = pts.map((p) => [p[0] - minX, p[1] - minY] as [number, number]);
-    // A compound path's other rings are in the same space: they move by
-    // the same shift, or every hole slid with the corner being dragged.
-    const subpaths = (path.subpaths ?? []).map((ring) =>
-      ring.map((p) => [p[0] - minX, p[1] - minY] as [number, number]),
-    );
-    const placed = {
-      ...t0,
-      e: t0.e + minX * t0.a + minY * t0.c,
-      f: t0.f + minX * t0.b + minY * t0.d,
-    };
-    // Its live copies, and the comps that keep it, follow its new origin:
-    // left as they were, the drag slid the rest of each copy the other way,
-    // and showing a comp after it put the path back by its move.
-    const following = session.following_path(selected, JSON.stringify(placed));
-    preview({
-      Batch: [
-        {
-          SetKind: {
-            id: selected,
-            kind: {
-              Vector: {
-                ...drag.vector,
-                shape: {
-                  Path: { ...path, points: norm, subpaths },
-                },
-              },
-            },
-          },
-        },
-        { SetTransform: { id: selected, transform: placed } },
-        ...(following ? [JSON.parse(following) as Command] : []),
-      ],
-    });
+    const from = pathNodes(path).points[drag.idx];
+    if (!own || !from) return;
+    drag.alone = false;
+    const to = own(dx, dy);
+    const moved = anchorsMoved(path, new Set(drag.held), [to[0] - from[0], to[1] - from[1]], t0);
+    preview(anchorCommand(selected, drag.vector, moved.path, moved.placed));
   };
 
   const onAnchorPointerUp = () => {
+    const drag = anchorDragRef.current;
+    if (drag?.alone && selected !== null) holdAnchors(selected, [drag.idx]);
     anchorDragRef.current = null;
     if (session && keptPreview(session)) refresh(session);
   };
@@ -15786,9 +16994,9 @@ export function App() {
     let grab: [number, number] | undefined;
     const own = inverseOf(t0);
     if (own && "Path" in vector.shape) {
-      const path = vector.shape.Path;
-      const anchor = path.points[idx];
-      const h = withHandles(path)[idx];
+      const nodes = pathNodes(vector.shape.Path);
+      const anchor = nodes.points[idx];
+      const h = nodes.handles[idx];
       if (anchor && h) {
         const [px, py] = own(...layerPoint(e));
         grab = [anchor[0] + h[side] - px, anchor[1] + h[side + 1] - py];
@@ -15810,7 +17018,8 @@ export function App() {
     const [dx, dy] = layerPoint(e);
     const { t0, idx, side } = drag;
     const path = drag.vector.shape.Path;
-    const anchor = path.points[idx];
+    const nodes = pathNodes(path);
+    const anchor = nodes.points[idx]!;
     // Offsets are in the path's own space, like the anchors themselves.
     const own = inverseOf(t0);
     if (!own) return;
@@ -15818,9 +17027,7 @@ export function App() {
     const [lx, ly] = drag.grab ? [px + drag.grab[0], py + drag.grab[1]] : [px, py];
     const ox = lx - anchor[0];
     const oy = ly - anchor[1];
-    const handles = withHandles(path).map(
-      (h, i) => (i === idx ? [...h] : h) as [number, number, number, number],
-    );
+    const handles = nodes.handles.map((h, i) => (i === idx ? [...h] : h) as Bend);
     handles[idx][side] = ox;
     handles[idx][side + 1] = oy;
     // The pair points opposite ways so the curve stays smooth through its
@@ -15837,7 +17044,7 @@ export function App() {
         kind: {
           Vector: {
             ...drag.vector,
-            shape: { Path: { ...path, handles } },
+            shape: { Path: withNodes(path, nodes.points, handles) },
           },
         },
       },
@@ -16194,17 +17401,26 @@ export function App() {
     box: [number, number, number, number];
     transform: Transform;
     start: [number, number];
+    /** How far the corner itself is from its knob, on the screen: a box's
+     * knobs are set in from its corners (`maskKnobIn`). */
+    inset: [number, number];
   } | null>(null);
 
-  /** The ellipse's box in its own space, and the transform carrying it. */
-  const maskBox = (m: Mask | null): { box: [number, number, number, number]; transform: Transform } | null => {
+  /** The ellipse's or the box's four sides in its own space, and the
+   * transform carrying it. A box had no knobs, and laid over the whole of a
+   * layer it showed nothing had come of it. */
+  const maskBox = (
+    m: Mask | null,
+  ): { box: [number, number, number, number]; transform: Transform; radius: number | null } | null => {
     if (!m || !("Vector" in m.kind)) return null;
     const { shape, transform } = m.kind.Vector;
+    if ("Rect" in shape)
+      return { box: [0, 0, shape.Rect.width, shape.Rect.height], transform, radius: shape.Rect.radius ?? 0 };
     if (!("Ellipse" in shape)) return null;
-    return { box: [0, 0, shape.Ellipse.rx * 2, shape.Ellipse.ry * 2], transform };
+    return { box: [0, 0, shape.Ellipse.rx * 2, shape.Ellipse.ry * 2], transform, radius: null };
   };
 
-  const onMaskHandleDown = (e: React.PointerEvent, corner: Handle | "move") => {
+  const onMaskHandleDown = (e: React.PointerEvent, corner: Handle | "move", inset: [number, number] = [0, 0]) => {
     if (handleRefuses(e, true)) return;
     if (!session || selected === null || !selectedMask || heldByLock(selected)) return;
     const held = maskBox(selectedMask);
@@ -16217,6 +17433,7 @@ export function App() {
       box: held.box,
       transform: held.transform,
       start: layerPoint(e),
+      inset,
     };
     (e.target as Element).setPointerCapture(e.pointerId);
   };
@@ -16237,7 +17454,8 @@ export function App() {
       // The pointer read in the mask's own space, where the box is
       // upright; the corner across from the one held stays put.
       const inv = invertT(t)!;
-      const [px, py] = layerPoint(atKnob(e));
+      const knob = atKnob(e);
+      const [px, py] = layerPoint({ clientX: knob.clientX + drag.inset[0], clientY: knob.clientY + drag.inset[1] });
       const [qx, qy] = [inv.a * px + inv.c * py + inv.e, inv.b * px + inv.d * py + inv.f];
       const west = drag.corner === "nw" || drag.corner === "sw";
       const north = drag.corner === "nw" || drag.corner === "ne";
@@ -16246,6 +17464,8 @@ export function App() {
       [y0, y1] = [Math.min(qy, fy), Math.max(qy, fy)];
       transform = { ...t, e: t.a * x0 + t.c * y0 + t.e, f: t.b * x0 + t.d * y0 + t.f };
     }
+    const [w, h] = [Math.max(MIN_SIZE, x1 - x0), Math.max(MIN_SIZE, y1 - y0)];
+    const radius = maskBox(drag.mask)?.radius ?? null;
     preview({
       SetMask: {
         id: selected,
@@ -16253,12 +17473,10 @@ export function App() {
           ...drag.mask,
           kind: {
             Vector: {
-              shape: {
-                Ellipse: {
-                  rx: Math.max(MIN_SIZE, x1 - x0) / 2,
-                  ry: Math.max(MIN_SIZE, y1 - y0) / 2,
-                },
-              },
+              shape:
+                radius === null
+                  ? { Ellipse: { rx: w / 2, ry: h / 2 } }
+                  : { Rect: { width: w, height: h, radius } },
               transform,
             },
           },
@@ -16552,6 +17770,34 @@ export function App() {
     return box;
   })();
   /** Maps a point in the selected layer's own space to screen. */
+  /** The corners on the page of every frame that shows. */
+  const frameEdges = ((): { id: number; at: [number, number][] }[] => {
+    if (!session) return [];
+    const hidden = new Set<number>();
+    const out: { id: number; at: [number, number][] }[] = [];
+    for (const l of layers) {
+      if (!l.visible || hidden.has(l.parent as number)) {
+        hidden.add(l.id as number);
+        continue;
+      }
+      if (l.kind !== "artboard" || out.length >= 300) continue;
+      try {
+        const b = session.local_bounds_of(l.id);
+        if (b.length !== 4) continue;
+        const t = composeT(toTransform(session.parent_space_of(l.id)), toTransform(session.transform_of(l.id)));
+        const corners: [number, number][] = [
+          [b[0]!, b[1]!],
+          [b[2]!, b[1]!],
+          [b[2]!, b[3]!],
+          [b[0]!, b[3]!],
+        ];
+        out.push({ id: l.id as number, at: corners.map(([x, y]) => [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]) });
+      } catch {
+        // Gone since the list was read.
+      }
+    }
+    return out;
+  })();
   let selToScreen: ((x: number, y: number) => [number, number]) | null = null;
   /** The selected layer's parent space — the space its own transform, and
    * its mask's, are written against. */
@@ -16704,8 +17950,9 @@ export function App() {
   const colourGoesTo = ((): string | null => {
     const kind = selectedLayer?.kind;
     if (selectionSet.length < 2 || (kind !== "text" && kind !== "vector")) return null;
-    if (selectionSet.every((id) => layerAt(id)?.kind === kind)) return kind === "text" ? "them all" : "those that have one";
-    return kind === "text" ? "the text among them" : "the shapes among them that have one";
+    if (selectionSet.every((id) => layerAt(id)?.kind === kind))
+      return kind === "text" ? "how the text is set to them all" : "fill and stroke to them all";
+    return kind === "text" ? "how the text is set to the text among them" : "fill and stroke to the shapes among them";
   })();
   /** The palette entry the picked layer's colour stands for, if it stands
    * for one. Shown on the entry itself: a colour reached for by name has
@@ -16761,7 +18008,8 @@ export function App() {
     // another is what "select the same fill" is for. A layer with no
     // fill to take (a picture, an adjustment) is passed over.
     if (!session) return;
-    const ids = [...new Set([...(selected !== null ? [selected] : []), ...multiSel])];
+    // A group's shapes and words, for a group.
+    const ids = [...new Set(leavesOf([...(selected !== null ? [selected] : []), ...multiSel]))];
     const cmds: Command[] = ids.flatMap((id): Command[] => {
       const kind =
         id === selected && selectedKind
@@ -16799,11 +18047,100 @@ export function App() {
     else if (cmds.length > 1) run({ Batch: cmds });
   };
 
+  /** Every layer under these, and these where they are not groups. */
+  const leavesOf = (ids: NodeId[]): NodeId[] => {
+    const inside = new Map<NodeId, NodeId[]>();
+    for (const l of layers) {
+      const at = inside.get(l.parent as NodeId);
+      if (at) at.push(l.id as NodeId);
+      else inside.set(l.parent as NodeId, [l.id as NodeId]);
+    }
+    const out: NodeId[] = [];
+    const walk = (id: NodeId, depth: number) => {
+      if (layerAt(id)?.kind !== "group") out.push(id);
+      else if (depth < 256) for (const c of inside.get(id) ?? []) walk(c, depth + 1);
+    };
+    for (const id of ids) walk(id, 0);
+    return out;
+  };
+
+  /** The colours a picked group is drawn in, the most used first, and where
+   * each is: a pasted icon or a word made shapes is a group, and could be
+   * recoloured only a path at a time. */
+  type GroupInk = { hex: string; at: { id: NodeId; part: "fill" | "stroke" | "text" }[] };
+  const groupInks = useMemo((): GroupInk[] => {
+    if (!session || selectedLayer?.kind !== "group") return [];
+    const by = new Map<string, GroupInk>();
+    const add = (c: AuthoredColor, id: NodeId, part: "fill" | "stroke" | "text") => {
+      const hex = colorToHex(c).slice(0, 7).toLowerCase();
+      const ink = by.get(hex) ?? { hex, at: [] };
+      ink.at.push({ id, part });
+      by.set(hex, ink);
+    };
+    for (const id of leavesOf([selectedLayer.id as NodeId]).slice(0, 2000)) {
+      const l = layerAt(id);
+      if (l?.kind !== "vector" && l?.kind !== "text") continue;
+      try {
+        const k = JSON.parse(session.kind_json(id)) as NodeKind;
+        if (typeof k !== "object") continue;
+        if ("Vector" in k) {
+          if (k.Vector.fill && !k.Vector.gradient) add(k.Vector.fill, id, "fill");
+          if (k.Vector.stroke) add(k.Vector.stroke.color, id, "stroke");
+        } else if ("Text" in k) add(k.Text.fill, id, "text");
+      } catch {
+        /* gone since the list was read */
+      }
+    }
+    return [...by.values()].sort((a, b) => b.at.length - a.at.length).slice(0, 12);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, selected, layers, saveTick]);
+  /** The colours as they were when one began to be changed: worked out
+   * afresh at each step, one dragged through another of them on its way was
+   * taken for that one, and the two went on together. */
+  const [inksHeld, setInksHeld] = useState<{ group: NodeId; inks: GroupInk[] } | null>(null);
+  const inksShown = inksHeld && inksHeld.group === selected ? inksHeld.inks : groupInks;
+  /** One of a group's colours made another, wherever in it that one is. */
+  const recolourGroup = (ink: GroupInk, hex: string) => {
+    if (!session || selected === null || selectedLocked()) return;
+    setInksHeld({ group: selected, inks: inksShown.map((i) => (i === ink ? { ...i, hex } : i)) });
+    const next = inkOf(hex);
+    const each = new Map<NodeId, NodeKind>();
+    for (const { id, part } of ink.at) {
+      const k = each.get(id) ?? (JSON.parse(session.kind_json(id)) as NodeKind);
+      if (typeof k !== "object") continue;
+      if ("Vector" in k) {
+        const v = k.Vector;
+        each.set(id, {
+          Vector:
+            part === "stroke" && v.stroke
+              ? { ...v, stroke: { ...v.stroke, color: withAlphaOf(next, v.stroke.color) } }
+              : { ...v, fill: withAlphaOf(next, v.fill) },
+        });
+      } else if ("Text" in k) each.set(id, { Text: { ...k.Text, fill: withAlphaOf(next, k.Text.fill) } });
+    }
+    preview({ Batch: [...each].map(([id, kind]) => ({ SetKind: { id, kind } })) });
+  };
+
   /** Replace the selected layer's effect list. Slider drags preview, so a
    * whole drag is one history entry. */
   const setEffects = (effects: Effect[], gesture = false) => {
     if (!selectedLayer) return;
-    const cmd: Command = { SetEffects: { id: selectedLayer.id, effects } };
+    let cmd: Command = { SetEffects: { id: selectedLayer.id, effects } };
+    // The same done to every other picked layer: a shadow added, one taken
+    // off, or one tuned, by what kind it is and which of its kind.
+    const others = selectionSet.filter((id) => id !== selectedLayer.id && blends(id) && layerAt(id)?.kind !== "adjustment");
+    if (session && others.length > 0) {
+      const more = others.flatMap((id): Command[] => {
+        try {
+          const theirs = JSON.parse(session.effects_json(id)) as Effect[];
+          const next = effectsLike(selectedEffects, effects, theirs);
+          return next ? [{ SetEffects: { id, effects: next } }] : [];
+        } catch {
+          return [];
+        }
+      });
+      if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+    }
     if (gesture) preview(cmd);
     else run(cmd);
   };
@@ -16901,13 +18238,54 @@ export function App() {
     return true;
   };
 
+  /** The box round all of them, where several are picked: what the numbers
+   * say, and what is typed there moves and sizes. */
+  const allBox = ((): [number, number, number, number] | null => {
+    if (selectionSet.length < 2) return null;
+    const b = unionBounds(selectionSet);
+    return b ? [b[0], b[1], b[2] - b[0], b[3] - b[1]] : null;
+  })();
+  const setGeometryOfAll = (field: "x" | "y" | "w" | "h", value: number, [x, y, w, h]: [number, number, number, number]) => {
+    if (!session) return;
+    const ids = boxedOnly(withoutNested(selectionSet)).filter((id) => !heldByLock(id));
+    if (ids.length === 0) {
+      alert(`${field === "x" || field === "y" ? "Move" : "Resize"}: what is picked is locked.`);
+      return;
+    }
+    const from = { x, y, w, h }[field];
+    if ((field === "w" || field === "h") && (!(value > 0) || !(from > 0))) return;
+    const ratio = Math.max(value, 0.1) / from;
+    const [sx, sy] = field === "x" || field === "y" ? [1, 1] : keepRatio ? [ratio, ratio] : field === "w" ? [ratio, 1] : [1, ratio];
+    const by: Transform = {
+      a: sx,
+      b: 0,
+      c: 0,
+      d: sy,
+      e: field === "x" ? value - x : (1 - sx) * x,
+      f: field === "y" ? value - y : (1 - sy) * y,
+    };
+    if (by.a === 1 && by.d === 1 && by.e === 0 && by.f === 0) return;
+    const cmds = ids.flatMap((id): Command[] => {
+      const parent = toTransform(session.parent_space_of(id));
+      const back = invertT(parent);
+      const own = toTransform(session.transform_of(id));
+      return back ? [{ SetTransform: { id, transform: composeT(back, composeT(by, composeT(parent, own))) } }] : [];
+    });
+    run({ Batch: cmds });
+  };
+
   /** Type an exact position or size. Moving is a translation in the
    * layer's own parent space; resizing scales it about its own top-left,
    * exactly as dragging the south-east handle does. For a turned layer the
    * box is the one around it, so a size typed there is the size of that
    * box rather than of the layer's own axes. */
   const setGeometry = (field: "x" | "y" | "w" | "h", value: number) => {
-    if (!session || selected === null || !selBox || lockedAgainst(field === "x" || field === "y" ? "Move" : "Resize")) return;
+    if (!session || selected === null || !selBox) return;
+    if (allBox) {
+      setGeometryOfAll(field, value, allBox);
+      return;
+    }
+    if (lockedAgainst(field === "x" || field === "y" ? "Move" : "Resize")) return;
     const [x, y, w, h] = selBox;
     const t0 = toTransform(session.transform_of(selected));
     if (field === "x" || field === "y") {
@@ -17018,6 +18396,19 @@ export function App() {
     // with an adjustment Only on it, a frequency-separation pair — which
     // came out twelve pixels off the photograph it was made over.
     const inPlace = ids.every((id) => pictorial(id));
+    // With a region picked out, what of the layer is inside it.
+    if (aboutRegion()) {
+      try {
+        const made = Array.from(session.duplicate_region(selected!)) as NodeId[];
+        for (const copy of made) madeOver(session, copy, selected, selectionSet);
+        setSelected(made[0] ?? null);
+        setMultiSel(made.slice(1));
+        refresh(session);
+      } catch (err) {
+        alert(`Duplicate: ${said(err)}`);
+      }
+      return;
+    }
     try {
       const copies = Array.from(
         session.duplicate_nodes(new Float64Array(ids), !inPlace),
@@ -17320,14 +18711,73 @@ export function App() {
     return () => shorter.disconnect();
   }, [hasLayers]);
 
-  const setKind = (kind: NodeKind, gesture: boolean) => {
-    if (!selectedLayer) return;
-    let cmd: Command = { SetKind: { id: selectedLayer.id, kind } };
+  /** A block's settings as another picked block takes them: what was changed
+   * from `a` to `b`, a size taking its raised and lowered letters with it. */
+  const textLike = (a: TextSpec, b: TextSpec, theirs: TextSpec, own: ReadonlySet<string>): TextSpec =>
+    // (A size as it is seen: another face's is another number. And a face
+    // given to them all leaves each the size it was.)
+    a.font !== b.font
+      ? { ...(changedLike(a, b, theirs, new Set([...own, "size", "font"])) as TextSpec), ...sizedAs(inFont(theirs, null, b.font ?? "", emShare)) }
+      : (changedLike(
+          a,
+          b,
+          a.size !== b.size ? sizeBlock(theirs, (b.size * emShare(b.font, b.bold, b.italic)) / emShare(theirs.font, theirs.bold, theirs.italic)) : theirs,
+          new Set([...own, "size"]),
+        ) as TextSpec);
+  const sizedAs = (t: TextSpec) => ({ font: t.font, size: t.size, runs: t.runs });
+  /** A shape's paint and line as another picked shape takes them. A fill, a
+   * line or a gradient put on goes on those without one, and taken off
+   * comes off them all, each one's kept for if it is put back. */
+  const paintLike = (id: NodeId, a: VectorSpec, b: VectorSpec, theirs: VectorSpec, own: ReadonlySet<string>): VectorSpec => {
+    const away = putAwayIn(session!);
+    const kept = away.get(id);
+    const painted = (v: VectorSpec) => !!v.fill || !!v.gradient;
+    const kindOf = (g: Gradient | null | undefined) => (g ? Object.keys(g)[0] : null);
+    const skip = new Set(own);
+    if (!a.stroke !== !b.stroke) skip.add("stroke");
+    const next = changedLike(a, b, theirs, skip) as VectorSpec;
+    if (!a.stroke && b.stroke && !theirs.stroke) {
+      const line = kept?.stroke ?? b.stroke;
+      const anchors = "Path" in theirs.shape ? theirs.shape.Path.points.length : 0;
+      next.stroke = (line.widths ?? []).length === anchors ? line : { ...line, widths: [] };
+    } else if (a.stroke && !b.stroke && theirs.stroke) {
+      away.set(id, { ...kept, stroke: theirs.stroke });
+      next.stroke = null;
+    }
+    if (painted(a) && !painted(b)) {
+      if (painted(theirs)) away.set(id, { ...kept, fill: { fill: theirs.fill, gradient: theirs.gradient } });
+      next.fill = null;
+      next.gradient = null;
+    } else if (!painted(a) && painted(b)) {
+      if (!painted(theirs)) {
+        next.fill = (kept?.fill ? kept.fill.fill : b.fill) ?? null;
+        next.gradient = (kept?.fill ? kept.fill.gradient : b.gradient) ?? null;
+      }
+    } else if (kindOf(a.gradient) !== kindOf(b.gradient)) {
+      if (b.gradient && painted(theirs)) {
+        // From its own colour, as the first one's is from its own.
+        const stops = gradientStops(theirs.gradient ?? b.gradient);
+        const from = !theirs.gradient && !a.gradient && theirs.fill ? [{ ...stops[0]!, color: theirs.fill }, ...stops.slice(1)] : stops;
+        const [[kind, body]] = Object.entries(b.gradient) as [string, object][];
+        next.gradient = { [kind!]: { ...body, stops: from } } as unknown as Gradient;
+      } else if (!b.gradient && theirs.gradient) {
+        next.gradient = null;
+        next.fill = theirs.fill ?? gradientStops(theirs.gradient)[0]?.color ?? b.fill;
+      }
+    } else if (a.gradient && b.gradient && kindOf(theirs.gradient) === kindOf(b.gradient)) {
+      next.gradient = changedLike(a.gradient, b.gradient, theirs.gradient) as Gradient;
+    }
+    return next;
+  };
+
+  /** What a picked layer's kind is, as JSON. */
+  const kindOfLayer = (id: NodeId): string => session!.kind_json(id);
+  /** The steps that give every other picked layer what was changed from
+   * `was` to `kind` in the first of them. */
+  const alongWith = (was: NodeKind | null | undefined, kind: NodeKind, others: NodeId[], read: (id: NodeId) => string): Command[] => {
     // A shape's fill or line colour given in the panel with other shapes
     // picked too reaches them all, as Opacity and Blend do and as a
     // palette click does: it changed the first alone.
-    const was = selectedKind;
-    const others = selectionSet.filter((id) => id !== selectedLayer.id);
     if (
       session &&
       others.length > 0 &&
@@ -17352,7 +18802,7 @@ export function App() {
         const more = others.flatMap((id): Command[] => {
           let k: NodeKind;
           try {
-            k = JSON.parse(session.kind_json(id)) as NodeKind;
+            k = JSON.parse(read(id)) as NodeKind;
           } catch {
             return [];
           }
@@ -17382,7 +18832,7 @@ export function App() {
             ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]
             : [];
         });
-        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+        if (more.length > 0) return more;
       }
     }
     // And a block of text's colour, every block of text's.
@@ -17401,18 +18851,80 @@ export function App() {
         const more = others.flatMap((id): Command[] => {
           if (layerAt(id)?.kind !== "text") return [];
           try {
-            const k = JSON.parse(session.kind_json(id)) as NodeKind;
+            const k = JSON.parse(read(id)) as NodeKind;
             if (!k || typeof k !== "object" || !("Text" in k)) return [];
             return [{ SetKind: { id, kind: { Text: { ...k.Text, fill: withAlphaOf(b.fill, k.Text.fill) } } } }];
           } catch {
             return [];
           }
         });
-        if (more.length > 0) cmd = { Batch: [cmd, ...more] };
+        if (more.length > 0) return more;
       }
     }
+    // And everything else set in the panel, given to the others of its kind:
+    // the font of three captions, the width of four lines. Only what was
+    // changed, each keeping the rest of its own; and nothing put on or taken
+    // off, nor what is a layer's own — its words, its shape.
+    if (session && others.length > 0 && was && typeof was === "object" && typeof kind === "object") {
+      const of = "Vector" in was && "Vector" in kind ? "Vector" : "Text" in was && "Text" in kind ? "Text" : null;
+      if (of) {
+        const [a, b] = [(was as Record<string, object>)[of]!, (kind as Record<string, object>)[of]!];
+        const own = new Set(of === "Text" ? ["text", "runs", "along", "along_offset", "fill"] : ["shape", "fill", "gradient"]);
+        const corner = (v: object) => {
+          const shape = "shape" in v ? (v.shape as VectorShape) : null;
+          return shape && typeof shape === "object" && "Rect" in shape ? shape.Rect : null;
+        };
+        const [ra, rb] = [corner(a), corner(b)];
+        const rounded = !!ra && !!rb && ra.radius !== rb.radius && ra.width === rb.width && ra.height === rb.height;
+        const more = others.flatMap((id): Command[] => {
+          if (layerAt(id)?.kind !== (of === "Text" ? "text" : "vector")) return [];
+          try {
+            const k = JSON.parse(read(id)) as Record<string, object>;
+            const theirs = k?.[of];
+            if (!theirs) return [];
+            let next = (
+              of === "Text" ? textLike(a as TextSpec, b as TextSpec, theirs as TextSpec, own) : paintLike(id, a as VectorSpec, b as VectorSpec, theirs as VectorSpec, own)
+            ) as object;
+            const rect = corner(next);
+            if (rounded && rect) next = { ...next, shape: { Rect: { ...rect, radius: rb!.radius } } };
+            if (JSON.stringify(next) === JSON.stringify(theirs)) return [];
+            return [{ SetKind: { id, kind: { [of]: next } as NodeKind } }];
+          } catch {
+            return [];
+          }
+        });
+        if (more.length > 0) return more;
+      }
+    }
+    return [];
+  };
+
+  const setKind = (kind: NodeKind, gesture: boolean, from?: NodeKind) => {
+    if (!selectedLayer) return;
+    const others = selectionSet.filter((id) => id !== selectedLayer.id);
+    const more = alongWith(from ?? selectedKind, kind, others, kindOfLayer);
+    // (Given what the first has already, as if it had been `from`: the rest
+    // are made like it, and it is no step of its own.)
+    if (from && more.length === 0) return;
+    const cmd: Command = more.length > 0 ? { Batch: from ? more : [{ SetKind: { id: selectedLayer.id, kind } }, ...more] } : { SetKind: { id: selectedLayer.id, kind } };
     if (gesture) preview(cmd);
     else run(cmd);
+  };
+  /** Whether the picked layers differ in what `from` and `kind` do: said as
+   * Mixed, and given to them all even where it is what the first has. (The
+   * first hundred are asked: it is asked for each slider at every drawing.) */
+  const kindsRead = new Map<NodeId, string>();
+  const kindsVary = (from: NodeKind, kind: NodeKind): boolean => {
+    if (!session || !selectedLayer || selectionSet.length < 2) return false;
+    const read = (id: NodeId) => {
+      let k = kindsRead.get(id);
+      if (k === undefined) kindsRead.set(id, (k = kindOfLayer(id)));
+      return k;
+    };
+    const others = selectionSet.filter((id) => id !== selectedLayer.id).slice(0, 100);
+    return others.some((id) =>
+      alongWith(from, kind, [id], read).some((c) => typeof c === "object" && "SetKind" in c && !muchAlike(c.SetKind.kind, JSON.parse(read(id)))),
+    );
   };
 
   /** Set the picked levels layer's input points to where the picture it
@@ -17437,7 +18949,11 @@ export function App() {
     setKind(
       {
         Adjustment: {
-          Levels: { ...adj.Levels, in_black: points[0], in_white: points[1] },
+          // (Read in light, which is what a document from before
+          // `shown` works its levels in.)
+          Levels: adj.Levels.shown
+            ? { ...adj.Levels, in_black: toShown(points[0]), in_white: toShown(points[1]) }
+            : { ...adj.Levels, in_black: points[0], in_white: points[1] },
         },
       },
       false,
@@ -17511,7 +19027,9 @@ export function App() {
     }
     if (read.length !== 2) return; // nothing there to balance
     setKind(
-      { Adjustment: { WhiteBalance: { temperature: read[0], tint: read[1] } } },
+      // (Read for the whole picture, and set so: a layer from before
+      // `whole` was given the numbers and went on working its own way.)
+      { Adjustment: { WhiteBalance: { ...adj.WhiteBalance, temperature: read[0], tint: read[1], whole: true } } },
       false,
     );
   };
@@ -17717,12 +19235,11 @@ export function App() {
   /** Whether a layer can be blended: an adjustment or a filter rewrites
    * what is under it and has nothing of its own to blend. */
   const blends = (id: NodeId) => {
-    const kind = layerAt(id)?.kind;
-    return kind !== "adjustment" && kind !== "filter";
+    return layerAt(id)?.kind !== "filter";
   };
   const setBlendOfSelection = (blend: BlendMode) => {
     // Given to the picked layers that can take it: a mode written onto
-    // an adjustment picked beside a shape did nothing, and stayed.
+    // a filter picked beside a shape did nothing, and stayed.
     const ids = selectionSet.filter(blends);
     if (!session || ids.length === 0) return;
     session.set_blend_of(new Float64Array(ids), blend);
@@ -17875,9 +19392,61 @@ export function App() {
   const exportPng = () => {
     if (!session) return;
     letHeldGo();
-    saveAs("PNG export", `${exportName()}.png`, "image/png", () =>
-      session.export_png(),
-    );
+    // (On white or clear as the Export window was last told.)
+    saveAs("PNG export", `${exportName()}.png`, "image/png", () => {
+      session.set_output_on_white(prefs.exportOnWhite);
+      try {
+        return session.export_png();
+      } finally {
+        session.set_output_on_white(false);
+      }
+    });
+  };
+
+  /** The page on paper: its picture, handed to the browser's own print
+   * window on a sheet of the page's size. The browser's Print of the page
+   * it stands in printed the panels. */
+  const printPage = () => {
+    if (!session) return;
+    letHeldGo();
+    let png: Uint8Array;
+    try {
+      png = session.export_png();
+    } catch (err) {
+      alert(`Print: ${said(err)}`);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" }));
+    const dpi = session.dpi > 0 ? session.dpi : 72;
+    const [w, h] = [session.width, session.height].map((v) => `${((v / dpi) * 25.4).toFixed(2)}mm`);
+    const frame = document.createElement("iframe");
+    frame.setAttribute("aria-hidden", "true");
+    frame.title = "Print";
+    frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none";
+    const done = () => {
+      frame.remove();
+      URL.revokeObjectURL(url);
+    };
+    frame.onload = () => {
+      const inside = frame.contentWindow;
+      const picture = inside?.document.querySelector("img");
+      if (!inside || !picture) return done();
+      const print = () => {
+        // (Taken away as the next is printed, where nothing says it is over.)
+        inside.addEventListener("afterprint", () => window.setTimeout(done, 0));
+        inside.focus();
+        inside.print();
+      };
+      picture.decode().then(print, () => {
+        done();
+        alert("Print: the picture of the page could not be read back.");
+      });
+    };
+    document.querySelectorAll("iframe[title=Print]").forEach((old) => old.remove());
+    const title = fileName().replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+    // (A hair under the sheet's height, or a second one comes out blank.)
+    frame.srcdoc = `<!doctype html><title>${title}</title><style>@page{size:${w} ${h};margin:0}html,body{margin:0}img{display:block;width:${w};max-width:100vw;max-height:99.9vh;object-fit:contain}</style><img alt="" src="${url}">`;
+    document.body.append(frame);
   };
 
   /** Every frame on the page, each as its own PNG at its own size —
@@ -17924,7 +19493,16 @@ export function App() {
     if (!f || f.length < 4 || layerAt(board.id)?.parent !== session.root_id) return [];
     return layers.filter((l, i) => {
       if (i > at || l.parent !== session.root_id || !l.visible || l.kind === "artboard") return false;
-      if (["adjustment", "filter"].includes(l.kind)) return false;
+      // An adjustment over the page changes the frame under it as much as a
+      // photograph laid there: a contact sheet under a black and white was
+      // written in colour, with nothing asked. (One wearing a mask is where
+      // that shows.)
+      if (["adjustment", "filter"].includes(l.kind)) {
+        const on = session.shown_bounds_of(l.id);
+        return (
+          !on || on.length < 4 || (on[0] < f[0] + f[2] && on[0] + on[2] > f[0] && on[1] < f[1] + f[3] && on[1] + on[3] > f[1])
+        );
+      }
       const b = session.shown_bounds_of(l.id);
       if (!b || b.length < 4) return false;
       const w = Math.min(b[0] + b[2], f[0] + f[2]) - Math.max(b[0], f[0]);
@@ -18025,7 +19603,7 @@ export function App() {
     saveAs("PDF export", `${exportName()}-pages.pdf`, "application/pdf", () =>
       // The bleed and marks the export window was last left asking for:
       // a brochure goes to the same press as its pages.
-      session.export_pdf_marked(true, prefs.pdfBleed, prefs.pdfCropMarks),
+      session.export_pdf_marked(true, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures),
     );
   };
 
@@ -18055,16 +19633,65 @@ export function App() {
       ? [box[0], box[1], box[2] - box[0], box[3] - box[1]]
       : [0, 0, 0, 0];
     if (!region && !(w > 0 && h > 0)) return;
+    // By themselves, as Export writes them, unless it was last told to have
+    // what is round them too: a logo copied came with the page behind it.
+    // But an adjustment, a filter or a retouch has nothing of its own to
+    // show, and is the layer left picked by the work just done: the page as
+    // it shows there, where the copy came out clear and empty.
+    const alone = !region && !prefs.exportAround && selectionSet.some((id) => !worksOnWhatIsUnder(id));
     try {
-      const png = region
-        ? session.selection_png(1)
-        : session.export_png_at(1, x, y, w, h);
+      let png: Uint8Array;
+      try {
+        if (alone) session.only_these(new Float64Array(selectionSet));
+        png = region ? session.selection_png(1) : session.export_png_at(1, x, y, w, h);
+      } finally {
+        if (alone) session.all_again();
+      }
       const blob = new Blob([png as BlobPart], { type: "image/png" });
       await navigator.clipboard.write([
         new ClipboardItem({ "image/png": blob }),
       ]);
     } catch (err) {
       alert(`Copy as image: ${said(err)}`);
+    }
+  };
+
+  /** Another picture in the picked one's place. */
+  const askReplacement = () => {
+    if (!selectedLayer || selectedLayer.kind !== "raster" || lockedAgainst("Replace picture")) return;
+    replacing.current = selectedLayer.id as NodeId;
+    pick(replaceInputRef);
+  };
+  const replacePicture = async (file: File) => {
+    const id = replacing.current;
+    replacing.current = null;
+    if (!session || id === null) return;
+    const name = file.name || "Pasted image";
+    try {
+      const raw = new Uint8Array(await file.arrayBuffer());
+      const kind = importKind(file.name, raw, file.type) ?? "picture";
+      if (kind === "raw") {
+        alert(`Replace picture: ${name} is a camera's raw file. Develop it first (File › Place…), export it as a JPEG, and put that in.`);
+        return;
+      }
+      if (kind !== "picture") {
+        alert(`Replace picture: ${name} is not a photograph or a picture (JPEG, PNG, WebP, TIFF). File › Place… brings it in as a layer.`);
+        return;
+      }
+      if (raw.length > 4e6) {
+        setImporting(`Reading ${name}…`);
+        await nextPaint();
+      }
+      const picture = await enginePicture(raw, file.type);
+      await handsFree(name);
+      // (The document closed, or the layer deleted, while it was read.)
+      if (liveSession.current !== session) return;
+      session.replace_picture(id, picture, name);
+      refresh(session);
+    } catch (err) {
+      alert(`Replace picture: ${said(err)}`);
+    } finally {
+      setImporting(null);
     }
   };
 
@@ -18434,7 +20061,12 @@ export function App() {
   const [pdfDrawing, setPdfDrawing] = useState<{ name: string; stop: () => void; reading?: boolean } | null>(null);
   /** What a file had that did not come across as itself (a Photoshop
    * file's effects, adjustments, drawn shapes), said once it is in. */
-  const [importNotes, setImportNotes] = useState<{ name: string; notes: string[] } | null>(null);
+  const [importNotes, setImportNotes] = useState<{
+    name: string;
+    notes: string[];
+    /** A Photoshop file's own picture of itself, which came in hidden. */
+    drawn?: NodeId;
+  } | null>(null);
   /** A PDF or Illustrator file waiting to be told which page, and at
    * what resolution, it comes in as. */
   const [pdfAsk, setPdfAsk] = useState<{
@@ -18449,14 +20081,110 @@ export function App() {
 
   /** After it is placed: pick it, and frame the page if the page took
    * the picture's size with it. */
+  /** Where on the page each file was let go of, for one that was dropped. */
+  const droppedAt = useRef(new WeakMap<File, [number, number]>());
+  /** Put what was just placed where it was dropped: its middle there, as
+   * near as keeps it on the page — or on the frame it was dropped over, taken
+   * down to fit one smaller than it is. It was laid in the middle of the page
+   * wherever it was dropped, and eight photographs dropped on a board of
+   * eight frames were one pile. */
+  const bringTo = (s: WasmSession, id: number, [x, y]: [number, number]) => {
+    const b = boxOf(s.bounds_of(id));
+    if (!b) return;
+    const [w, h] = [b[2] - b[0], b[3] - b[1]];
+    const frame = s.frame_under(x, y, Float64Array.of(id));
+    const room = (frame >= 0 && boxOf(s.bounds_of(frame))) || [0, 0, s.width, s.height];
+    const [rw, rh] = [room[2] - room[0], room[3] - room[1]];
+    const k = frame >= 0 && w > 0 && h > 0 ? Math.min(1, rw / w, rh / h) : 1;
+    // One larger than the page is left as it lies across it.
+    const along = (at: number, size: number, from: number, span: number, lies: number) =>
+      size > span + 0.5 ? (k < 1 ? from : lies) : Math.min(from + span - size, Math.max(from, at - size / 2));
+    const nx = along(x, w * k, room[0], rw, b[0]);
+    const ny = along(y, h * k, room[1], rh, b[1]);
+    if (k === 1 && Math.abs(nx - b[0]) < 0.01 && Math.abs(ny - b[1]) < 0.01) return;
+    const t = toTransform(s.transform_of(id));
+    const transform = { a: t.a * k, b: t.b * k, c: t.c * k, d: t.d * k, e: nx + (t.e - b[0]) * k, f: ny + (t.f - b[1]) * k };
+    s.apply(commandJson({ SetTransform: { id: id as NodeId, transform } }));
+    s.merge_last();
+  };
+  /** Where something brought in with no place of its own goes: the middle
+   * of the picked frame, or of what is seen where the page's own middle is
+   * out of sight. Of five frames with the last picked, a picture landed in
+   * the third, and an SVG at the page's corner. */
+  const framePicked = useRef<() => NodeId | null>(() => null);
+  framePicked.current = () => {
+    const frame = pickedFrame();
+    return frame !== null && !heldByLock(frame) ? frame : null;
+  };
+  /** Layers just put on the page, put in a frame: together, about its middle
+   * where they lie off it, and where they are where they lie on it. */
+  const intoFrame = (s: WasmSession, ids: NodeId[], frame: NodeId) => {
+    const f = s.shown_bounds_of(frame);
+    const boxes = ids.map((id) => s.shown_bounds_of(id)).filter((b) => b.length >= 4);
+    if (f.length >= 4 && boxes.length > 0) {
+      const [x0, y0] = [Math.min(...boxes.map((b) => b[0]!)), Math.min(...boxes.map((b) => b[1]!))];
+      const [x1, y1] = [Math.max(...boxes.map((b) => b[0]! + b[2]!)), Math.max(...boxes.map((b) => b[1]! + b[3]!))];
+      const [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+      const over = cx >= f[0]! && cy >= f[1]! && cx <= f[0]! + f[2]! && cy <= f[1]! + f[3]!;
+      if (!over) {
+        // (By whole pixels, so nothing is drawn between them.)
+        const [dx, dy] = [Math.round(f[0]! + f[2]! / 2 - cx), Math.round(f[1]! + f[3]! / 2 - cy)];
+        const moved = ids
+          .filter((id) => s.shown_bounds_of(id).length >= 4)
+          .map((id) => {
+            const t = toTransform(s.transform_of(id));
+            return { SetTransform: { id, transform: { ...t, e: t.e + dx, f: t.f + dy } } };
+          });
+        if (moved.length > 0) {
+          s.set_masks_stay(false);
+          s.apply(commandJson({ Batch: moved }));
+          s.set_masks_stay(prefs.masksStay);
+          s.merge_last();
+        }
+      }
+    }
+    for (const id of ids) {
+      try {
+        s.reparent(id, frame, s.child_count(frame));
+        s.merge_last();
+      } catch (err) {
+        console.warn("into the frame:", err);
+      }
+    }
+  };
+  const landing = useRef<(id: NodeId) => [number, number] | undefined>(() => undefined);
+  landing.current = (id) => {
+    if (!session) return undefined;
+    const frame = pickedFrame();
+    if (frame !== null && frame !== id) {
+      const f = session.shown_bounds_of(frame);
+      if (f.length >= 4) return [f[0]! + f[2]! / 2, f[1]! + f[3]! / 2];
+    }
+    const box = session.shown_bounds_of(id);
+    const host = hostRef.current;
+    if (!host || box.length < 4) return undefined;
+    const seen = [-view.x / view.zoom, -view.y / view.zoom, (host.clientWidth - view.x) / view.zoom, (host.clientHeight - view.y) / view.zoom] as const;
+    const inSight = box[0]! < seen[2] && box[1]! < seen[3] && box[0]! + box[2]! > seen[0] && box[1]! + box[3]! > seen[1];
+    if (inSight) return undefined;
+    return [
+      Math.max(0, Math.min(session.width, (seen[0] + seen[2]) / 2)),
+      Math.max(0, Math.min(session.height, (seen[1] + seen[3]) / 2)),
+    ];
+  };
   const placed = useCallback(
-    (id: number, was: [number, number]) => {
+    (id: number, was: [number, number], at?: [number, number]) => {
       if (!session) return;
+      const to = at ?? landing.current(id as NodeId);
+      if (to && session.width === was[0] && session.height === was[1]) bringTo(session, id, to);
+      const frame = at ? null : framePicked.current();
       // Into the frame it was put down over, as a pasted layer goes: a
       // picture pasted from another program, dropped or placed over a
       // frame stayed on the page above it, and the frame's export left
       // it out. (Not one being opened, which has the page to itself.)
-      if (session.width === was[0] && session.height === was[1]) settleIntoFrames(session, [id as NodeId]);
+      if (session.width === was[0] && session.height === was[1]) {
+        if (frame !== null && frame !== id) intoFrame(session, [id as NodeId], frame);
+        else settleIntoFrames(session, [id as NodeId]);
+      }
       // Not picked from under a number half typed: what was typed next
       // was given to the picture, and not to what it was begun for.
       if (!typedIn.current?.isConnected || typedIn.current !== document.activeElement) {
@@ -18617,7 +20345,7 @@ export function App() {
           if (kind === "svg") id = session.place_svg(raw, file.name || "Pasted drawing");
           else if (kind === "psd") id = session.place_psd(raw, name);
           else id = session.place_image(picture, name);
-          placed(id, was);
+          placed(id, was, droppedAt.current.get(file));
           // Placed on an empty page, the engine opens it (the page takes
           // its size and the step is "Open"): the document is then named
           // after it too, as File › Open names it, rather than saving as
@@ -18668,7 +20396,11 @@ export function App() {
           }
           if (kind === "psd" || kind === "picture" || kind === "svg") {
             const notes = JSON.parse(session.import_notes()) as string[];
-            setImportNotes(notes.length > 0 ? { name, notes } : null);
+            const drawn =
+              kind === "psd"
+                ? (JSON.parse(session.layers_json()) as LayerInfo[]).filter((l) => l.name === "As Photoshop drew it").pop()
+                : undefined;
+            setImportNotes(notes.length > 0 ? { name, notes, drawn: drawn?.id as NodeId | undefined } : null);
           }
         } catch (err) {
           alert(kind === "picture" ? unreadable(name, raw, err, verb) : `Could not ${verb} ${name}: ${said(err)}`);
@@ -19030,6 +20762,13 @@ export function App() {
         );
         sayRawNotes(d.name);
         rawDone.current += 1;
+        // One that opened the page is a photograph to be printed: at the
+        // screen's 72 to the inch its PDF was a sheet over a yard wide, as
+        // it is not in any program that opens raws.
+        if (session.width !== was[0] || session.height !== was[1]) {
+          session.set_dpi(300);
+          setDocDpi(300);
+        }
         // Dropped on an empty page, the raw opens it, and the document
         // is named after it as a picture's is: it saved as untitled.
         const past = (JSON.parse(session.history_json()) as { past?: string[] }).past ?? [];
@@ -19614,7 +21353,42 @@ export function App() {
    * placing them would put them into the session the open just replaced. */
   const onHostDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    takeFiles(Array.from(e.dataTransfer.files));
+    const files = Array.from(e.dataTransfer.files);
+    // (Let go of beside the page, it goes to the middle of it.)
+    const there = session ? docPoint(e) : null;
+    const at = session && there && there[0] >= 0 && there[1] >= 0 && there[0] <= session.width && there[1] <= session.height ? there : null;
+    // Several together are each a step down and along from the last, that
+    // all of them can be seen and taken hold of.
+    const dropped = (all: File[]) => {
+      if (at)
+        all.forEach((f, i) =>
+          droppedAt.current.set(f, [at[0] + (i * 28) / view.zoom, at[1] + (i * 28) / view.zoom]),
+        );
+      void takeFiles(all);
+    };
+    if (files.length > 0) return dropped(files);
+    // A picture dragged from another page comes as its address, or as the
+    // picture's own bytes written out in one: neither was taken, unsaid.
+    const html = e.dataTransfer.getData("text/html");
+    const shown = html ? new DOMParser().parseFromString(html, "text/html").querySelector("img")?.getAttribute("src") : null;
+    const listed = e.dataTransfer.getData("text/uri-list").split(/\r?\n/).find((l) => l && !l.startsWith("#"));
+    const from = shown && /^(https?|data|blob):/i.test(shown) ? shown : listed;
+    if (!from || !/^(https?|data):/i.test(from)) return;
+    void (async () => {
+      try {
+        const got = await fetch(from, { credentials: "omit", referrerPolicy: "no-referrer" });
+        const blob = await got.blob();
+        if (!got.ok || !/^image\//.test(blob.type)) throw new Error("not a picture");
+        const last = /^data:/i.test(from) ? "" : decodeURIComponent(new URL(from).pathname.split("/").pop() ?? "");
+        dropped([new File([blob], last || "Picture", { type: blob.type })]);
+      } catch {
+        alert(
+          shown || /\.(png|jpe?g|gif|webp|svg|avif|bmp)([?#]|$)/i.test(from)
+            ? "The site that picture is on does not hand it to other pages. Copy the picture there and paste it here, or save it and drop the file."
+            : "What was dropped is a link, not a picture.",
+        );
+      }
+    })();
   };
 
   /** Until the windows are closed, for files that wait on them: said in the
@@ -20275,7 +22049,15 @@ export function App() {
         pasteFromMenuRef.current();
         return;
       }
-      if (!image) return;
+      if (!image) {
+        // Words, where they were asked for by the chord: a middle button on
+        // Linux sends what is selected anywhere, as the view is dragged.
+        if (performance.now() - pasteAsked.current < 500 && placeWords(words)) {
+          pasteSeen.current = true;
+          e.preventDefault();
+        }
+        return;
+      }
       pasteSeen.current = true;
       e.preventDefault();
       placeImageFile(image);
@@ -20340,6 +22122,7 @@ export function App() {
         // text set in the old face was drawn in the new one, with no
         // step to undo, and the old face was lost from the file.
         name = WasmSession.register_font_beside(asked, new Uint8Array(buf));
+        void keepFaces([{ name, bytes: new Uint8Array(buf) }]);
       } catch (err) {
         // The engine stopping on it is the engine stopped, not a face
         // turned away: the page went on with an engine left half-written.
@@ -20377,9 +22160,78 @@ export function App() {
         return;
       }
       if (typeof now === "object" && "Text" in now) {
-        run({ SetKind: { id: forText, kind: { Text: { ...now.Text, font: name } } } });
+        run({ SetKind: { id: forText, kind: { Text: inFont(now.Text, null, name, emShare) } } });
       }
     }).catch((err) => alert(`Could not read ${file.name}: ${whyUnread(file, err)}`));
+  };
+
+  /** The computer's own fonts, asked for from the Text panel: whether the
+   * window is up, which text it is for, and the family being read. */
+  const [fontsFor, setFontsFor] = useState<{ id: NodeId | null; words: string } | null>(null);
+  const [fontReading, setFontReading] = useState<string | null>(null);
+  const askFonts = () => {
+    if (!canListFonts()) {
+      fontInputRef.current?.click();
+      return;
+    }
+    const kind = selectedKind;
+    const text = kind && typeof kind === "object" && "Text" in kind ? kind.Text.text : null;
+    setFontsFor({ id: text === null ? null : (selectedLayer!.id as NodeId), words: text ?? "" });
+  };
+  /** Set the text in one of them: its plain, bold and italic cuts read and
+   * registered, and kept for the next visit. */
+  const takeLocalFont = async (family: LocalFamily) => {
+    const forText = fontsFor?.id ?? null;
+    setFontReading(family.family);
+    try {
+      const kept: { name: string; bytes: Uint8Array }[] = [];
+      let name = family.family;
+      const refused: string[] = [];
+      const files: Uint8Array[] = [];
+      for (const { suffix, face } of cutsOf(family.faces)) {
+        try {
+          const file = await face.read();
+          // A font whose weights are one file of varying letters gives the
+          // same file for each, read at the plain one: its bold was no
+          // bolder. Left out, the bold is made from the plain.
+          // (A collection's file holds each cut apart.)
+          const collection = file[0] === 0x74 && file[1] === 0x74 && file[2] === 0x63 && file[3] === 0x66;
+          if (!collection && files.some((f) => f.length === file.length && f.every((v, i) => v === file[i]))) continue;
+          files.push(file);
+          const as = WasmSession.register_font_of(`${suffix === "" ? family.family : name}${suffix}`, file, face.postscript);
+          if (suffix === "") name = as;
+          kept.push({ name: as, bytes: session!.font_file(as) });
+        } catch (err) {
+          if (isEngineTrap(err)) {
+            engineStopped(err);
+            return;
+          }
+          if (suffix === "") throw err;
+          refused.push(suffix.trim().toLowerCase());
+        }
+      }
+      void keepFaces(kept.filter((f) => f.bytes.length > 0));
+      setFontNames(JSON.parse(WasmSession.font_names()) as string[]);
+      setPrefs({ textFont: name });
+      setFontsFor(null);
+      session?.invalidate();
+      if (session) refresh(session);
+      if (forText !== null && session && liveSession.current === session) {
+        let now: NodeKind | null = null;
+        try {
+          now = JSON.parse(session.kind_json(forText)) as NodeKind;
+        } catch {
+          // Deleted meanwhile.
+        }
+        if (now && typeof now === "object" && "Text" in now)
+          run({ SetKind: { id: forText, kind: { Text: inFont(now.Text, null, name, emShare) } } });
+      }
+      if (refused.length > 0) alert(`${family.family}: its ${refused.join(" and ")} could not be read, and is made from the plain one.`);
+    } catch (err) {
+      alert(`Could not use ${family.family}: ${said(err)}`);
+    } finally {
+      setFontReading(null);
+    }
   };
 
   /** A `.cube` file read into the document as a colour lookup's table,
@@ -20606,6 +22458,7 @@ export function App() {
         // Place takes whatever Open can read — a photograph, a camera's
         // raw file, a PDF, a Photoshop file — so it is not "image".
         item("place-image", "image", "Place…", () => pick(placeInputRef)),
+        ...(canListFonts() ? [item("local-fonts", "text", "Fonts on this computer…", askFonts)] : []),
         item("load-font", "text", "Add font…", () => pick(fontInputRef)),
         SEP,
         // Thirteen rows lived here: PNG, PNG at 2×, at 3×, the same
@@ -20615,13 +22468,15 @@ export function App() {
         // — and still no way to ask for JPEG at 80, or a PNG at half
         // size. That is a dialog's job, and it is one now.
         item("export", "export", "Export…", () => setExportOpen(true), hint("export-window")),
-        // A shoot out in one go: raw files developed with one setting
-        // and written as JPEGs, none of them opened on the page.
-        item("batch-export", "export", "Develop and export raws…", () => pick(batchInputRef)),
+        // A shoot out in one go: raw files developed with one setting,
+        // photographs with this page's adjustments, all written as JPEGs,
+        // none of them opened on the page.
+        item("batch-export", "export", "Export many photographs…", () => pick(batchInputRef)),
         // Kept beside it because it is the one people press without
         // looking: the whole page, as it is, right now.
         // Photoshop's Quick Export as PNG.
         item("export-png", "export", "Quick export as PNG", exportPng, hint("export")),
+        item("print", "export", "Print…", printPage, hint("print")),
         // These stay rows because they are not one file. The window
         // exports a picture; these write a file per frame and a page per
         // frame, which is a different act with a different result. One
@@ -20731,7 +22586,15 @@ export function App() {
           item("pick-layer-mask", "mask", "Layer's mask", pickLayerMask),
         ]),
         SEP,
-        sub("modify", "feather", "Modify", [item("feather", "mask", "Feather…", openFeather)]),
+        sub("modify", "feather", "Modify", [
+          item("expand", "marquee", "Expand…", () => growAsked(1)),
+          item("contract", "marquee", "Contract…", () => growAsked(-1)),
+          item("feather", "mask", "Feather…", openFeather),
+        ]),
+        item("keep-picked", "marquee", "Save selection…", () => keepSelection()),
+        ...(kept.length > 0
+          ? [sub("kept-regions", "marquee", "Saved selections", kept.map((name, i) => item(`kept-${i}`, "marquee", name, () => pickKept(i, "replace"))))]
+          : []),
       ],
     },
     {
@@ -20847,6 +22710,7 @@ export function App() {
           item("trace-picture", "image", "Picture to shapes…", tracePicture),
         ]),
         item("merge-layers", "image", "Merge layers", mergeLayers),
+        ...(selectedLayer?.kind === "raster" ? [item("replace-picture", "image", "Replace picture…", askReplacement)] : []),
         ...(selectedLayer?.developed
           ? [
               SEP,
@@ -20891,7 +22755,16 @@ export function App() {
       // person looks. One menu, named after what it holds.
       id: "adjust",
       label: "Adjust",
-      entries: presetRows("Adjustment", "adjust"),
+      entries: [
+        ...presetRows("Adjustment", "adjust"),
+        SEP,
+        // A flash's red eyes, clicked one after another.
+        item("red-eye", "eye", "Fix red eyes…", () => {
+          setTool("Move");
+          setPickingNeutral(false);
+          setFixingEyes(true);
+        }),
+      ],
     },
     {
       id: "filter",
@@ -21084,6 +22957,9 @@ export function App() {
       "clear-guides": docGuides.length === 0,
       "paste-style": styleClip.current === null,
       feather: noRegion,
+      expand: noRegion,
+      contract: noRegion,
+      "keep-picked": noRegion,
       // A region handed to a layer as its mask needs a region; a layer's
       // mask picked out needs the layer to wear one.
       "mask-from-picked": noRegion,
@@ -21205,8 +23081,92 @@ export function App() {
     });
   }, [menuShape]);
 
+  /** What some tools are told: how far the wand's colour may stray, and
+   * whether it keeps to the run of pixels clicked or takes the colour wherever
+   * it is; how many sides, or points; what the crop is held to. */
+  const wandToleranceBox = (
+            <NumberField
+              className="tool-number"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(wandTolerance * 100)}
+              title="How far the colour may stray, in percent"
+              aria-label="Wand tolerance"
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
+              onValue={(v) => setWandTolerance(v / 100)}
+            />
+  );
+  const wandReachBox = (
+            <select
+              className="tool-ratio"
+              value={wandTouching ? "touching" : "anywhere"}
+              onChange={(e) => setWandTouching(e.target.value === "touching")}
+              title="Whether to keep to the run of pixels clicked, or take that colour wherever it is on the page"
+              aria-label="Wand reach"
+            >
+              <option value="touching">Touching</option>
+              <option value="anywhere">Anywhere</option>
+            </select>
+  );
+  const sidesBox = (
+            <NumberField
+              className="tool-number"
+              min={3}
+              max={24}
+              integer
+              value={sides}
+              onValue={setSides}
+              title={tool === "Star" ? "Points" : "Sides"}
+              aria-label={tool === "Star" ? "Points" : "Sides"}
+              // A tool's setting, not a step: its own undo takes it back.
+              data-own-undo=""
+            />
+  );
+  const cropRatioBox = (
+            <select
+              className="tool-ratio"
+              value={cropRatio}
+              onChange={(e) => {
+                setCropRatio(e.target.value);
+                // A frame already drawn takes it: the largest of that ratio
+                // inside what is framed, about its middle. Left as it was, it
+                // showed one crop and Crop made another. Inside the frame as
+                // it was drawn, not as the last ratio tried left it: each
+                // tried cut it down further, to a stamp by the end of the list.
+                if (!cropFrame || cropFrame[2] <= 0 || cropFrame[3] <= 0) return;
+                const f = cropRefit.current?.shown === cropFrame ? cropRefit.current.drawn : cropFrame;
+                const ratio = cropRatioOf(e.target.value, docSize);
+                let shown = f;
+                if (ratio) {
+                  const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
+                  shown = [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
+                }
+                cropRefit.current = { drawn: f, shown };
+                setCropFrame(shown);
+              }}
+              title="Hold the crop to a ratio"
+              aria-label="Crop ratio"
+            >
+              {Object.keys(CROP_RATIOS).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+  );
+
   return (
     <div className="editor">
+      {fixingEyes && (
+        <div className="recover importing" role="status" aria-label="Red eye">
+          <span>Click the red of each eye.</span>
+          <button type="button" className="mask-button" onClick={() => setFixingEyes(false)}>
+            Done
+          </button>
+        </div>
+      )}
       {importing && (
         <div className="recover importing" role="status" aria-label="Reading">
           <span>{importing}</span>
@@ -21236,9 +23196,22 @@ export function App() {
       )}
       {importNotes && (
         <div className="recover import-notes" role="status" aria-label="Import notes">
+          {/* (A Photoshop file's notes name what is not as it was, and said
+              alone — "the effects on Mark" — said nothing of what had
+              become of it, nor of the right picture lying hidden.) */}
           <span>
-            {importNotes.name}: {importNotes.notes.join("; ")}
+            {importNotes.drawn === undefined
+              ? `${importNotes.name}: ${importNotes.notes.join("; ")}`
+              : `${importNotes.name} is not all here as it was in Photoshop. Left out or changed: ${importNotes.notes.join("; ")}. Photoshop’s own picture of it is in the hidden layer “As Photoshop drew it”.`}
           </span>
+          {importNotes.drawn !== undefined && layerAt(importNotes.drawn)?.visible === false && (
+            <button
+              type="button"
+              onClick={() => run({ SetVisible: { id: importNotes.drawn!, visible: true } })}
+            >
+              Show it
+            </button>
+          )}
           <button type="button" onClick={() => setImportNotes(null)}>
             OK
           </button>
@@ -21795,24 +23768,24 @@ export function App() {
           ref={batchInputRef}
           type="file"
           multiple
-          accept={RAW_EXTENSIONS.map((e) => `.${e}`).join(",")}
+          accept={PHOTOGRAPHS_ACCEPT}
           onChange={async (e) => {
             const chosen = Array.from(e.target.files ?? []);
             e.target.value = "";
-            const raws = chosen.filter((f) => importKind(f.name) === "raw");
-            // Said: a choice with no raw in it did nothing, and the files
-            // in a mixed one that were not raws went unsaid.
-            const others = chosen.filter((f) => importKind(f.name) !== "raw").map((f) => f.name);
-            if (raws.length === 0) {
+            const photograph = (f: File) => ["raw", "picture"].includes(importKind(f.name, undefined, f.type) ?? "");
+            const taken = chosen.filter(photograph);
+            // Said: a choice with none in it did nothing, and the files
+            // in a mixed one that were not went unsaid.
+            const others = chosen.filter((f) => !photograph(f)).map((f) => f.name);
+            if (taken.length === 0) {
               if (chosen.length > 0)
-                alert(`Develop and export raws: ${others.join(", ")} ${others.length === 1 ? "is not a camera's raw file" : "are not camera raw files"} — this develops raws only.`);
+                alert(`Export many photographs: ${others.join(", ")} ${others.length === 1 ? "is not a photograph" : "are not photographs"}.`);
               return;
             }
-            if (others.length > 0)
-              alert(`Left out, not being camera raw files: ${others.join(", ")}.`);
-            setBatch(raws.map((f) => ({ name: f.name, read: async () => new Uint8Array(await f.arrayBuffer()) })));
+            if (others.length > 0) alert(`Left out, not being photographs: ${others.join(", ")}.`);
+            setBatch(taken.map((f) => ({ name: f.name, read: async () => new Uint8Array(await f.arrayBuffer()) })));
           }}
-          aria-label="Raw files to develop and export"
+          aria-label="Photographs to export"
           hidden
         />
         <input
@@ -21820,6 +23793,18 @@ export function App() {
           type="file"
           accept=".icc,.icm"
           onChange={loadIccProfile}
+          hidden
+        />
+        <input
+          ref={replaceInputRef}
+          type="file"
+          accept=".tif,.tiff,image/*"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void replacePicture(file);
+          }}
+          aria-label="Picture to put in this one's place"
           hidden
         />
         <input
@@ -22013,11 +23998,15 @@ export function App() {
           units={units}
           dpi={docDpi}
           onCancel={() => setScalePageOpen(false)}
-          onScale={(factor) => {
+          onScale={(factor, dpi) => {
             setScalePageOpen(false);
             if (!session) return;
             try {
-              session.scale_canvas(factor);
+              session.resample(factor, dpi);
+              if (Math.abs(factor - 1) <= 1e-6) {
+                refresh(session);
+                return;
+              }
               setDocumentSize(session.width, session.height);
               refresh(session);
               fitView();
@@ -22230,6 +24219,7 @@ export function App() {
       {batch && (
         <BatchDialog
           files={batch}
+          adjustments={session?.adjustments_told() ?? null}
           presets={prefs.developPresets}
           prefs={prefs}
           setPrefs={setPrefs}
@@ -22258,6 +24248,12 @@ export function App() {
       {repeatFor && (
         <RepeatDialog
           count={repeatFor.length}
+          units={units}
+          dpi={docDpi}
+          across={(() => {
+            const b = unionBounds(repeatFor);
+            return b ? b[2] - b[0] : 0;
+          })()}
           onCancel={() => setRepeatFor(null)}
           onRepeat={repeatAs}
         />
@@ -22281,6 +24277,7 @@ export function App() {
           share={canShareFiles() ? (files) => shareFiles(fileName(), files) : undefined}
           hasRegion={antRings.length > 0}
           pickedIds={() => selectionSet}
+          pickedWorksUnder={() => selectionSet.length > 0 && selectionSet.every((id) => worksOnWhatIsUnder(id))}
           selectionBounds={() => {
             // A region is what leaves when there is one, so the box the
             // engine exports it in is what the window should be sizing
@@ -22296,6 +24293,18 @@ export function App() {
           keptRegions={kept}
           keptComps={comps.map((c) => c.name)}
           onClose={() => setExportOpen(false)}
+        />
+      )}
+      {fontsFor && (
+        <FontDialog
+          text={fontsFor.words}
+          busy={fontReading}
+          onUse={(f) => void takeLocalFont(f)}
+          onFile={() => {
+            setFontsFor(null);
+            fontInputRef.current?.click();
+          }}
+          onClose={() => setFontsFor(null)}
         />
       )}
       {prefsOpen && (
@@ -22345,6 +24354,7 @@ export function App() {
           startW={prefs.newWidth}
           startH={prefs.newHeight}
           startDpi={prefs.newDpi}
+          startUnits={units}
           onCancel={() => setNewDocOpen(false)}
           onCreate={(w, h, useCmyk, dpi) => {
             setNewDocOpen(false);
@@ -22734,7 +24744,7 @@ export function App() {
           {/* Whether to show what is picked as a wash rather than only
               as an outline. The ants cannot say how soft an edge is or
               which side of it is picked; this can. */}
-          {SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+          {compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
             <button
               className={`chrome-button icon-only${veilOn ? " active" : ""}`}
               aria-label="Show what is picked as a wash"
@@ -22753,7 +24763,7 @@ export function App() {
               the region reaches. Applied on Enter rather than as it is
               typed: each press is an edit of its own, so "grow by two"
               twice is four, and 2 on the way to 20 is not. */}
-          {SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+          {compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
             <NumberField
               className="tool-number"
               min={-200}
@@ -22774,35 +24784,14 @@ export function App() {
               }}
             />
           )}
-          {/* How far the wand's colour may stray. Only while it is the
-              tool in hand, like the sides box below. */}
-          {tool === "Wand" && (
-            <NumberField
-              className="tool-number"
-              min={0}
-              max={100}
-              step={1}
-              value={Math.round(wandTolerance * 100)}
-              title="How far the colour may stray, in percent"
-              aria-label="Wand tolerance"
-              // A tool's setting, not a step: its own undo takes it back.
-              data-own-undo=""
-              onValue={(v) => setWandTolerance(v / 100)}
-            />
-          )}
-          {/* And whether it is a question about the run of pixels the
-              click landed in or about the colour wherever it is. */}
-          {tool === "Wand" && (
-            <select
-              className="tool-ratio"
-              value={wandTouching ? "touching" : "anywhere"}
-              onChange={(e) => setWandTouching(e.target.value === "touching")}
-              title="Whether to keep to the run of pixels clicked, or take that colour wherever it is on the page"
-              aria-label="Wand reach"
-            >
-              <option value="touching">Touching</option>
-              <option value="anywhere">Anywhere</option>
-            </select>
+          {/* What a tool in hand is told, on a phone: elsewhere it is in the
+              strip over the canvas, named (`tool-options`). Here at the
+              rail's foot it was below the edge of most windows. */}
+          {compact && tool === "Wand" && (
+            <>
+              {wandToleranceBox}
+              {wandReachBox}
+            </>
           )}
           {/* Picking the subject out of a photograph, and how far a
               colour may stray from one the picture's edge shows and
@@ -22861,54 +24850,8 @@ export function App() {
               })}
             </div>
           )}
-          {(tool === "Polygon" || tool === "Star") && (
-            <NumberField
-              className="tool-number"
-              min={3}
-              max={24}
-              integer
-              value={sides}
-              onValue={setSides}
-              title={tool === "Star" ? "Points" : "Sides"}
-              aria-label={tool === "Star" ? "Points" : "Sides"}
-              // A tool's setting, not a step: its own undo takes it back.
-              data-own-undo=""
-            />
-          )}
-          {/* What the crop is held to. Only while the crop tool is in
-              hand, like the number of sides above it. */}
-          {tool === "Crop" && (
-            <select
-              className="tool-ratio"
-              value={cropRatio}
-              onChange={(e) => {
-                setCropRatio(e.target.value);
-                // A frame already drawn takes it: the largest of that ratio
-                // inside what is framed, about its middle. Left as it was, it
-                // showed one crop and Crop made another. Inside the frame as
-                // it was drawn, not as the last ratio tried left it: each
-                // tried cut it down further, to a stamp by the end of the list.
-                if (!cropFrame || cropFrame[2] <= 0 || cropFrame[3] <= 0) return;
-                const f = cropRefit.current?.shown === cropFrame ? cropRefit.current.drawn : cropFrame;
-                const ratio = cropRatioOf(e.target.value, docSize);
-                let shown = f;
-                if (ratio) {
-                  const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
-                  shown = [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
-                }
-                cropRefit.current = { drawn: f, shown };
-                setCropFrame(shown);
-              }}
-              title="Hold the crop to a ratio"
-              aria-label="Crop ratio"
-            >
-              {Object.keys(CROP_RATIOS).map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          )}
+          {compact && (tool === "Polygon" || tool === "Star") && sidesBox}
+          {compact && tool === "Crop" && cropRatioBox}
           {/* A kept frame is taken, or let go, here as well as by Enter
               and Escape — for a hand without a keyboard. (A finger has
               the larger pair beside the frame: these are 19 pixels tall and
@@ -23094,7 +25037,7 @@ export function App() {
                     }}
                     title={macWords(`${st.name} — give this look to what is picked${
                       st.look.text
-                        ? `, and set text in ${st.look.text.size}px${st.look.text.bold ? " bold" : ""}${
+                        ? `, and set text in ${Math.round(st.look.text.size * emShare(st.look.text.font, st.look.text.bold, st.look.text.italic) * 10) / 10}px${st.look.text.bold ? " bold" : ""}${
                             st.look.text.italic ? " italic" : ""
                           }`
                         : ""
@@ -23194,7 +25137,11 @@ export function App() {
               of the canvas. It had been squeezed into the foot of the
               rail as a bare number and an unlabelled slider, two and a
               half rem wide. A press here never reaches the canvas. */}
-          {(painting || cloning || tool === "Brush") && (
+          {(painting ||
+            cloning ||
+            tool === "Brush" ||
+            (!compact && ["Fill", "Wand", "Crop", "Polygon", "Star"].includes(tool)) ||
+            (!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0)) && (
             <div
               className="tool-options"
               role="toolbar"
@@ -23202,6 +25149,82 @@ export function App() {
               onPointerDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.stopPropagation()}
             >
+              {/* The colour first: it was only at the foot of the rail, below
+                  the edge of a laptop's window, and a brush painted in blue
+                  with nothing in sight to change it. */}
+              {!compact && ["Paint", "Brush", "Fill"].includes(tool) && (
+                <label className="tool-option">
+                  Colour
+                  <input
+                    type="color"
+                    value={fill}
+                    onChange={(e) => {
+                      setFill(e.target.value);
+                      setInkFrom(null);
+                    }}
+                    title="The colour to paint with"
+                    aria-label="Paint colour"
+                    className="fill-swatch"
+                  />
+                </label>
+              )}
+              {!compact && tool === "Wand" && (
+                <>
+                  <label className="tool-option">Tolerance {wandToleranceBox}%</label>
+                  <label className="tool-option">Take {wandReachBox}</label>
+                </>
+              )}
+              {/* What is done with what is picked, named: at the rail's foot
+                  these were bare boxes under the edge of the window. */}
+              {!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+                <>
+                  <label className="tool-option">
+                    Grow by
+                    <NumberField
+                      min={-200}
+                      max={200}
+                      step={1}
+                      integer
+                      value={growBy}
+                      title="Press Enter to take what is picked this many page pixels further out; a minus sign takes it in"
+                      aria-label="Grow what is picked"
+                      className="brush-size"
+                      onValue={setGrowBy}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        try {
+                          if (session?.grow_selection(growBy)) refresh(session);
+                        } catch (err) {
+                          alert(`Select: ${said(err)}`);
+                        }
+                      }}
+                    />
+                    px
+                  </label>
+                  <button
+                    className={`mask-button${veilOn ? " active" : ""}`}
+                    aria-label="Show what is picked as a wash"
+                    aria-pressed={veilOn}
+                    title="Show what is picked as a wash over the rest"
+                    onClick={() => {
+                      showVeil.current = !veilOn;
+                      setVeilOn(!veilOn);
+                      if (session) refresh(session);
+                    }}
+                  >
+                    Wash
+                  </button>
+                  <button className="mask-button" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
+                    Save selection
+                  </button>
+                </>
+              )}
+              {!compact && (tool === "Polygon" || tool === "Star") && (
+                <label className="tool-option">
+                  {tool === "Star" ? "Points" : "Sides"} {sidesBox}
+                </label>
+              )}
+              {!compact && tool === "Crop" && <label className="tool-option">Ratio {cropRatioBox}</label>}
               {(painting || cloning) && (
                 <>
                   <label className="tool-option">
@@ -23237,6 +25260,22 @@ export function App() {
                       {Math.round(paintSoftness * 100)}%
                     </span>
                   </label>
+                  <label className="tool-option">
+                    Opacity
+                    <input
+                      type="range"
+                      min={1}
+                      max={100}
+                      value={Math.round(paintOpacity * 100)}
+                      onChange={(e) => setPaintOpacity(Number(e.target.value) / 100)}
+                      title="How much of itself a stroke lays (1 to 9 set it to 10 to 90%, 0 to all of it)"
+                      aria-label="Brush opacity"
+                      className="paint-opacity"
+                    />
+                    <span className="tool-option-value">
+                      {Math.round(paintOpacity * 100)}%
+                    </span>
+                  </label>
                   <span className="tool-option-sep" />
                   <span className="tool-option-name">Brushes</span>
               {/* The brushes kept by name: a press takes one up, alt
@@ -23247,12 +25286,14 @@ export function App() {
               <div className="palette brushes" role="group" aria-label="Brushes">
                 {prefs.brushes.map((br) => {
                   const inHand =
-                    br.size === Math.round(paintSize) && Math.abs(br.softness - paintSoftness) < 0.005;
+                    br.size === Math.round(paintSize) &&
+                    Math.abs(br.softness - paintSoftness) < 0.005 &&
+                    Math.abs((br.opacity ?? 1) - paintOpacity) < 0.005;
                   return (
                     <button
                       key={br.name}
                       className={inHand ? "swatch brush-chip active" : "swatch brush-chip"}
-                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft — alt-click, Delete or a long press to forget it`)}
+                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft${(br.opacity ?? 1) < 1 ? `, ${Math.round((br.opacity ?? 1) * 100)}% opacity` : ""} — alt-click, Delete or a long press to forget it`)}
                       aria-label={/^brush\b/i.test(br.name) ? br.name : `Brush ${br.name}`}
                       aria-pressed={inHand}
                       // A finger's way to forget one, as a preset's: the
@@ -23269,6 +25310,7 @@ export function App() {
                         }
                         setPaintSize(br.size);
                         setPaintSoftness(br.softness);
+                        setPaintOpacity(br.opacity ?? 1);
                       }}
                     >
                       <span
@@ -23287,7 +25329,7 @@ export function App() {
                   onClick={() => {
                     // The brush in hand kept already is kept once: pressed
                     // twice, it made two chips alike, both marked in hand.
-                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness);
+                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness && (o.opacity ?? 1) === paintOpacity);
                     if (same) {
                       alert(`This brush is kept already, as ${same.name}.`);
                       return;
@@ -23302,11 +25344,11 @@ export function App() {
                     setPrefs({
                       brushes: [
                         ...prefs.brushes,
-                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness },
+                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness, opacity: paintOpacity },
                       ],
                     });
                   }}
-                  title="Keep this brush — its width and softness — by name"
+                  title="Keep this brush — its width, softness and opacity — by name"
                   aria-label="Keep this brush"
                 >
                   +
@@ -23440,6 +25482,16 @@ export function App() {
                   }
                   return lines;
                 })()}
+            </svg>
+          )}
+          {/* Where each frame ends, over the page and never in a picture of
+              it: a frame put on a white page, white itself or with no ground
+              at all, could not be seen. */}
+          {frameEdges.length > 0 && (
+            <svg className="frame-edges" aria-hidden="true">
+              {frameEdges.map(({ id, at }) => (
+                <polygon key={id} points={at.map(([x, y]) => `${view.x + x * view.zoom},${view.y + y * view.zoom}`).join(" ")} />
+              ))}
             </svg>
           )}
           {showGuides && (
@@ -23825,7 +25877,8 @@ export function App() {
                 toTransform(session.transform_of(selected)),
               );
               const path = selectedKind.Vector.shape.Path;
-              const handles = withHandles(path);
+              const { points: anchors, handles } = pathNodes(path);
+              const held = tool === "Node" ? new Set(heldAnchors()) : null;
               // The dots are the Move and Node tools' to drag. With any
               // other tool in hand a press on them is that tool's: the
               // Pen's click there was swallowed (three clicks made two
@@ -23837,12 +25890,12 @@ export function App() {
                 top: view.y + (t.b * x + t.d * y + t.f) * view.zoom,
               });
               const reach = drawing ? ("none" as const) : undefined;
-              return path.points.flatMap((p, i) => {
+              return anchors.flatMap((p, i) => {
                 const at = screen(p[0], p[1]);
                 const dots = [
                   <div
                     key={`a${i}`}
-                    className="anchor"
+                    className={held?.has(i) ? "anchor held" : "anchor"}
                     data-anchor={i}
                     style={{ left: at.left, top: at.top, pointerEvents: reach }}
                     onPointerDown={(e) => onAnchorPointerDown(e, nearestAnchor(e, i))}
@@ -23966,11 +26019,15 @@ export function App() {
               const past = spec.width > 0 ? extra - trail : 0;
               const before =
                 padBefore - roomLeft + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
+              const columns = spec.width === 0 && spec.text.includes("\t");
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
+                !(spec.runs ?? []).some((r) => r.list != null && r.list !== "None") &&
+                // (Nor in columns, which a box of words has none of.)
+                !columns &&
                 !(spec.runs ?? []).some(
                   (r) =>
                     r.size != null ||
@@ -23980,7 +26037,7 @@ export function App() {
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
-              const lift = mirrored ? (step - spec.size) / 2 : 0;
+              const lift = mirrored || columns ? (step - spec.size) / 2 : 0;
               const handed = isPagesOwn(face)
                 ? []
                 : [face, own]
@@ -24603,17 +26660,31 @@ export function App() {
               at(x0, y1),
             ];
             const centre = at((x0 + x1) / 2, (y0 + y1) / 2);
+            // A box's knobs stand in from its corners, and the one that
+            // moves it in from its foot: over a whole picture its corners are
+            // the picture's own, which are for sizing that, and the middle of
+            // a piece cut out of one is where the piece is taken hold of.
+            const box = held.radius !== null;
+            const inward = (pt: [number, number], by: number): [number, number] => {
+              const [dx, dy] = [centre[0] - pt[0], centre[1] - pt[1]];
+              const far = Math.hypot(dx, dy) || 1;
+              const k = Math.min(by, far * 0.6) / far;
+              return [pt[0] + dx * k, pt[1] + dy * k];
+            };
+            const foot = at((x0 + x1) / 2, y1);
             const knob = (
               key: string,
               pt: [number, number],
               corner: Handle | "move",
+              of: [number, number] = pt,
             ) => (
               <div
                 key={key}
                 className={corner === "move" ? "mask-move" : "mask-handle"}
                 data-mask={key}
+                title={corner === "move" ? "Move the mask" : "Size the mask"}
                 style={{ left: pt[0], top: pt[1] }}
-                onPointerDown={(e) => onMaskHandleDown(e, corner)}
+                onPointerDown={(e) => onMaskHandleDown(e, corner, [of[0] - pt[0], of[1] - pt[1]])}
                 onPointerMove={onMaskHandleMove}
                 onPointerUp={onMaskHandleUp}
               />
@@ -24625,18 +26696,34 @@ export function App() {
                       screen whole: worked out from the corners as an
                       upright ellipse, one in a turned group came out a
                       sliver. */}
-                  <ellipse
-                    className="mask-outline"
-                    vectorEffect="non-scaling-stroke"
-                    transform={`matrix(${p.a * view.zoom} ${p.b * view.zoom} ${p.c * view.zoom} ${p.d * view.zoom} ${view.x + p.e * view.zoom} ${view.y + p.f * view.zoom})`}
-                    cx={(x0 + x1) / 2}
-                    cy={(y0 + y1) / 2}
-                    rx={Math.abs(x1 - x0) / 2}
-                    ry={Math.abs(y1 - y0) / 2}
-                  />
+                  {box ? (
+                    <rect
+                      className="mask-outline"
+                      vectorEffect="non-scaling-stroke"
+                      transform={`matrix(${p.a * view.zoom} ${p.b * view.zoom} ${p.c * view.zoom} ${p.d * view.zoom} ${view.x + p.e * view.zoom} ${view.y + p.f * view.zoom})`}
+                      x={x0}
+                      y={y0}
+                      width={x1 - x0}
+                      height={y1 - y0}
+                      rx={held.radius ?? 0}
+                    />
+                  ) : (
+                    <ellipse
+                      className="mask-outline"
+                      vectorEffect="non-scaling-stroke"
+                      transform={`matrix(${p.a * view.zoom} ${p.b * view.zoom} ${p.c * view.zoom} ${p.d * view.zoom} ${view.x + p.e * view.zoom} ${view.y + p.f * view.zoom})`}
+                      cx={(x0 + x1) / 2}
+                      cy={(y0 + y1) / 2}
+                      rx={Math.abs(x1 - x0) / 2}
+                      ry={Math.abs(y1 - y0) / 2}
+                    />
+                  )}
                 </svg>
-                {knob("move", centre, "move")}
-                {HANDLES.map((c, i) => knob(c, quad[HANDLE_CORNER[i]], c))}
+                {box ? knob("move", inward(foot, 18), "move") : knob("move", centre, "move")}
+                {HANDLES.map((c, i) => {
+                  const corner = quad[HANDLE_CORNER[i]];
+                  return knob(c, box ? inward(corner, 18) : corner, c, corner);
+                })}
               </>
             );
           })()}
@@ -25049,7 +27136,7 @@ export function App() {
                   layerDrag?.over === l.id && layerDrag.id !== l.id
                     ? `drop-${layerDrag.where}`
                     : "",
-                  layerDrag?.id === l.id ? "dragging" : "",
+                  layerDrag && (layerDrag.id === l.id || (pickedSet.has(layerDrag.id) && pickedSet.has(l.id))) ? "dragging" : "",
                 ]
                   .filter(Boolean)
                   .join(" ")}
@@ -25076,8 +27163,8 @@ export function App() {
                 ]
                   .filter(Boolean)
                   .join(", ")}
-                // Tab reaches a row; Enter picks it (with Ctrl or Shift,
-                // adds it) and F2 renames it. Not Space nor the arrows: a
+                // Tab reaches a row; Enter picks it (with Ctrl, adds it, and
+                // with Shift, all from the picked one to it) and F2 renames it. Not Space nor the arrows: a
                 // row keeps the caret after a click, and Space held pans
                 // the view and the arrows nudge the picked layer.
                 onKeyDown={(e) => {
@@ -25085,7 +27172,9 @@ export function App() {
                   if (e.key === "Enter") {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                    if (e.shiftKey && !e.ctrlKey && !e.metaKey && !coarse) {
+                      pickRowsTo(l.id);
+                    } else if (e.ctrlKey || e.metaKey || e.shiftKey) {
                       // As a click with them held: the primary let go of,
                       // the next picked takes its place.
                       if (l.id === selected) {
@@ -25148,11 +27237,11 @@ export function App() {
                 }}
                 onClick={(e) => {
                   if (Date.now() - layerDragDone.current < 300) return;
-                  if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                    // Toggle in the multi-selection. Shift does it too,
-                    // since that is what it does on the canvas and a
-                    // modifier should not change its mind between one
-                    // half of the window and the other — the primary
+                  // (The Shift a touch screen holds down adds one at a time still.)
+                  if (e.shiftKey && !e.ctrlKey && !e.metaKey && !coarse) {
+                    pickRowsTo(l.id);
+                  } else if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                    // Toggle in the multi-selection — the primary
                     // too: let go of, the next picked becomes primary.
                     if (l.id === selected) {
                       if (multiSel.length === 0) return;
@@ -25202,8 +27291,14 @@ export function App() {
                 )}
                 <button
                   className={`visibility${solo === l.id ? " active" : ""}`}
+                  onPointerDown={(e) => {
+                    // The eye's own press: it is not a drag of the row.
+                    if (e.pointerType !== "touch") e.stopPropagation();
+                    onEyeDown(e, l.id, l.visible);
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (Date.now() - eyesDone.current < 300) return;
                     // Alt on the eye asks the other question the eye is
                     // about: not "is this one shown" but "what does this
                     // one look like by itself". Alt again puts the page
@@ -25554,18 +27649,18 @@ export function App() {
                   with two picked scaled one, under the box round both. */}
               {selBox && !wholePageLayer && selectionSet.length > 1 && (
                 <p className="props-note" role="note">
-                  For {clipName(selectedLayer.name)}, the layer picked first. Opacity and blend go to all{" "}
-                  {selectionSet.length} picked{colourGoesTo ? `, and a fill or stroke colour to ${colourGoesTo}` : ""}.
+                  Of all {selectionSet.length} picked together. Opacity, blend and effects go to all{" "}
+                  {selectionSet.length} picked{colourGoesTo ? `, and ${colourGoesTo}` : ""}.
                 </p>
               )}
               {selBox && !wholePageLayer && (
                 <div className="geometry" aria-label="Position and size">
                   {(
                     [
-                      ["x", "X", selBox[0]],
-                      ["y", "Y", selBox[1]],
-                      ["w", "W", frameOwn?.[0] ?? selBox[2]],
-                      ["h", "H", frameOwn?.[1] ?? selBox[3]],
+                      ["x", "X", (allBox ?? selBox)[0]],
+                      ["y", "Y", (allBox ?? selBox)[1]],
+                      ["w", "W", allBox?.[2] ?? frameOwn?.[0] ?? selBox[2]],
+                      ["h", "H", allBox?.[3] ?? frameOwn?.[1] ?? selBox[3]],
                     ] as const
                   ).map(([field, label, value]) => (
                     <label key={field} className={`geo-${field}`}>
@@ -25750,12 +27845,23 @@ export function App() {
                   )}
                 </>
               )}
+              {selectedLayer.kind === "raster" && (
+                <button
+                  type="button"
+                  className="mask-button replace-picture"
+                  onClick={askReplacement}
+                  title="Put another picture in this one's place: same size, crop, mask and effects"
+                >
+                  Replace picture…
+                </button>
+              )}
               <h3 className="props-head">Appearance</h3>
               <label>
                 <SliderHead
                   label="Opacity"
                   value={Math.round((opacityDraft ?? selectedLayer.opacity) * 100)}
                   unit="%"
+                  at={(v) => v / 100}
                   mixed={
                     opacityDraft === null &&
                     selectionSet.some((id) => layerAt(id)?.opacity !== selectedLayer.opacity)
@@ -25807,7 +27913,7 @@ export function App() {
                   // Layers picked together that blend differently say so:
                   // shown as the first one's mode, choosing that mode
                   // changed nothing, and the others kept theirs.
-                  // And the mode shown is theirs: an adjustment leading
+                  // And the mode shown is theirs: a filter leading
                   // showed its own Normal over two layers on Multiply.
                   value={(() => {
                     const modes = new Set(selectionSet.filter(blends).map((id) => layerAt(id)?.blend));
@@ -25816,13 +27922,14 @@ export function App() {
                   onChange={(e) => {
                     if (e.target.value) setBlendOfSelection(e.target.value as BlendMode);
                   }}
-                  // An adjustment or a filter rewrites what is under it
-                  // and has nothing of its own left to blend: a mode
-                  // chosen for one was kept and did nothing.
+                  // A filter rewrites what is under it and has nothing of
+                  // its own left to blend: a mode chosen for one was kept
+                  // and did nothing. (An adjustment's is how what it makes
+                  // of the page meets the page as it was.)
                   disabled={!selectionSet.some(blends)}
                   title={
                     !selectionSet.some(blends)
-                      ? "An adjustment or a filter changes what is under it, and has nothing of its own to blend"
+                      ? "A filter changes what is under it, and has nothing of its own to blend"
                       : undefined
                   }
                   aria-label="Blend mode"
@@ -25849,6 +27956,27 @@ export function App() {
                   )}
                 </select>
               </label>
+              {selectedLayer.kind === "group" && inksShown.length > 0 && (
+                <>
+                  <h3 className="props-head">Colours in it</h3>
+                  <div className="group-inks" role="group" aria-label="Colours in it">
+                    {inksShown.map((ink, i) => (
+                      <input
+                        key={i}
+                        type="color"
+                        value={ink.hex}
+                        title={`${ink.hex}, used ${ink.at.length === 1 ? "once" : `${ink.at.length} times`}: another given here goes everywhere it is`}
+                        aria-label={`Colour ${i + 1} of the group`}
+                        onChange={(e) => recolourGroup(ink, e.target.value)}
+                        onBlur={() => {
+                          endGesture();
+                          setInksHeld(null);
+                        }}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
               {kindHead(selectedKind) && (
                 <h3 className="props-head">{kindHead(selectedKind)}</h3>
               )}
@@ -25882,6 +28010,7 @@ export function App() {
                     resizeFrame(selected, w, h, dx, dy, false);
                   }}
                   onEdit={setKind}
+                  varies={kindsVary}
                   onGestureEnd={endGesture}
                   onAutoLevels={autoLevels}
                   onPickNeutral={() => setPickingNeutral((on) => !on)}
@@ -25901,7 +28030,13 @@ export function App() {
                     )
                     .map((l) => ({ id: l.id, name: l.name }))}
                   lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
-                  onAddFont={() => fontInputRef.current?.click()}
+                  onAddFont={askFonts}
+                  onFont={(font) => setPrefs({ textFont: font })}
+                  onTypeSize={(em) => session && typeSizes.current.set(session, em)}
+                  units={units}
+                  anchorsNow={heldAnchors().length}
+                  onShapeAnchors={tool === "Node" && heldAnchors().length > 0 ? shapeAnchors : undefined}
+                  onAlongAt={(to) => session?.along_start(selectedLayer.id, to)}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
                     if (shape === null) {
@@ -26014,8 +28149,8 @@ export function App() {
                           <label key={field}>
                             <SliderHead label={label} value={shown} />
                             <StretchRange
-                              min={min}
-                              max={max}
+                              min={EFFECT_LENGTHS.has(field) && min < 0 ? min * pageTimes(docSize) : min}
+                              max={EFFECT_LENGTHS.has(field) ? max * pageTimes(docSize) : max}
                               step={step}
                               value={shown}
                               onValue={(v) =>
@@ -26045,7 +28180,7 @@ export function App() {
                         inkOf(hex);
                       setEffects([
                         ...selectedEffects,
-                        newEffect(kind, ink("#000000"), ink("#ffe08a"), ink("#ffffff")),
+                        newEffectFor(pageTimes(docSize), kind, ink("#000000"), ink("#ffe08a"), ink("#ffffff")),
                       ]);
                       // The new effect's rows come in above this box, which
                       // went below the panel's foot with the focus in it,
@@ -26176,6 +28311,48 @@ export function App() {
                     Mask moves with the layer
                   </label>
                 )}
+              {maskBox(selectedMask)?.radius != null && (
+                <label className="row">
+                  Corners
+                  <StretchRange
+                    min={0}
+                    max={Math.max(1, Math.round(Math.min(...maskBox(selectedMask)!.box.slice(2)) / 2))}
+                    step={1}
+                    value={Math.round(maskBox(selectedMask)!.radius!)}
+                    aria-label="Mask corner radius"
+                    disabled={heldByLock(selectedLayer.id)}
+                    onValue={(v) => {
+                      const held = maskBox(selectedMask);
+                      if (!session || !held) return;
+                      const whole = JSON.parse(session.mask_json(selectedLayer.id)) as Mask;
+                      preview({
+                        SetMask: {
+                          id: selectedLayer.id,
+                          mask: {
+                            ...whole,
+                            kind: {
+                              Vector: {
+                                shape: { Rect: { width: held.box[2], height: held.box[3], radius: v } },
+                                transform: held.transform,
+                              },
+                            },
+                          },
+                        },
+                      });
+                    }}
+                    onPointerUp={() => {
+                      if (session && keptPreview(session)) refresh(session);
+                    }}
+                    onKeyUp={() => {
+                      if (session && keptPreview(session)) refresh(session);
+                    }}
+                    onBlur={() => {
+                      if (session?.previewing() && keptPreview(session)) refresh(session);
+                    }}
+                  />
+                  <span className="num">{Math.round(maskBox(selectedMask)!.radius!)}</span>
+                </label>
+              )}
               {/* How far the mask's edge is softened over. A region
                   picked out of a photograph almost never wants the edge
                   the marquee drew, and a layer masked into another wants
@@ -26183,11 +28360,11 @@ export function App() {
                   so it previews as one history entry like every other
                   slider here. */}
               {selectedMask !== null && (
-                <label className="row">
-                  Feather
+                <label>
+                  <SliderHead label="Feather" value={selectedMask.feather ?? 0} />
                   <StretchRange
                     min={0}
-                    max={40}
+                    max={40 * pageTimes(docSize)}
                     step={0.5}
                     value={selectedMask.feather ?? 0}
                     aria-label="Mask feather"
@@ -26386,6 +28563,7 @@ const keyHelp = (
         [shifted("Clone"), "Heal — the same, laid down in the colour of the place it lands"],
         ["Alt-click (clone, heal)", "Set the place to clone from"],
         ["[  ]", "Thinner, thicker brush"],
+        ["1 to 9, 0", "With a brush in hand, its opacity: 10 to 90%, and all of it"],
         ["Alt-click (Paint)", "Take the colour under the brush"],
         ["Shift-click (brush)", "Paint a straight line on from the last stroke"],
         [k("Text"), "Text"],
@@ -26403,7 +28581,11 @@ const keyHelp = (
       ["Drag on bare canvas", "A band picks everything it touches"],
       ["Shift-drag a band", "Adds to what is picked"],
       ["Shift-click a layer", "Adds it to the selection, or takes it out"],
+      ["Drag down the eyes", "Hides or shows each layer passed over"],
       ["Ctrl-click a row", "The same, in the layer panel"],
+      ["Shift-click a row", "Every layer from the picked one to it"],
+      ["Double-click a group", "Go into it: the layers in it are picked one by one"],
+      ["Ctrl-click a layer in a group", "Pick that layer rather than the group"],
       ["Double-click text", "Type into it on the canvas"],
       ["Right-click", "What can be done with what is under the pointer"],
       ["Escape", "Let go of the selection"],
@@ -26455,6 +28637,7 @@ const keyHelp = (
       [c("save"), "Save"],
       [c("export"), "Export a PNG"],
       [c("export-window"), "Export window — any format, any size"],
+      [c("print"), "Print the page"],
       [c("preferences"), "Preferences"],
       [cs("copy-style", "paste-style"), "Copy, paste a layer's look"],
       [c("clip"), "Clip to layer below"],
@@ -26670,6 +28853,7 @@ function NewDocDialog({
   startW,
   startH,
   startDpi,
+  startUnits,
   onCreate,
   onCancel,
 }: {
@@ -26677,6 +28861,7 @@ function NewDocDialog({
   startW: number;
   startH: number;
   startDpi: number;
+  startUnits: Units;
   onCreate: (w: number, h: number, cmyk: boolean, dpi: number) => void;
   onCancel: () => void;
 }) {
@@ -26684,6 +28869,15 @@ function NewDocDialog({
   const [h, setH] = useState(startH);
   const [dpi, setDpi] = useState(startDpi);
   const [mode, setMode] = useState("rgb");
+  // What the size is typed in: the units things are measured in, or others
+  // for this page. Pixels alone, "148 mm" was a hundred and forty-eight of
+  // them, and a flyer was worked out on a calculator.
+  const [units, setUnits] = useState<Units>(startUnits);
+  /** The size as it was typed, kept as the resolution changes: a page of
+   * 148 mm is one still at another. */
+  const [typed, setTyped] = useState<[number, number] | null>(null);
+  const per = pixelsPer(units, dpi);
+  const shownIn = (px: number) => +(px / per).toFixed(units === "px" ? 0 : units === "mm" ? 1 : 3);
 
   // What will actually be made. A side larger than the ceiling used to
   // be clamped inside the field as you typed, so asking for 30000 got
@@ -26711,11 +28905,23 @@ function NewDocDialog({
     return () => document.removeEventListener("keydown", key);
   }, [create, onCancel]);
 
-  const size = (label: string, value: number, set: (v: number) => void) => (
+  const size = (label: string, which: 0 | 1, value: number, set: (v: number) => void) => (
     <label className="row">
       {label}
-      <NumberField min={1} max={30000} integer value={value} onValue={set} aria-label={label} />
-      <span className="hint unit">px</span>
+      <NumberField
+        key={units}
+        min={units === "px" ? 1 : shownIn(1)}
+        max={units === "px" ? 30000 : shownIn(30000)}
+        step={units === "px" ? 1 : units === "mm" ? 1 : 0.1}
+        integer={units === "px"}
+        value={typed ? typed[which] : shownIn(value)}
+        onValue={(v) => {
+          setTyped(units === "px" ? null : which === 0 ? [v, typed ? typed[1] : shownIn(h)] : [typed ? typed[0] : shownIn(w), v]);
+          set(Math.max(1, Math.round(v * per)));
+        }}
+        aria-label={label}
+      />
+      <span className="hint unit">{units}</span>
     </label>
   );
 
@@ -26739,6 +28945,7 @@ function NewDocDialog({
               }
               aria-pressed={w === pw && h === ph && dpi === pdpi}
               onClick={() => {
+                setTyped(null);
                 setW(pw);
                 setH(ph);
                 setDpi(pdpi);
@@ -26748,8 +28955,26 @@ function NewDocDialog({
             </button>
           ))}
         </div>
-        {size("Width", w, setW)}
-        {size("Height", h, setH)}
+        {size("Width", 0, w, setW)}
+        {size("Height", 1, h, setH)}
+        <label className="row">
+          Units
+          <select
+            value={units}
+            onChange={(e) => {
+              setTyped(null);
+              setUnits(e.target.value as Units);
+            }}
+            aria-label="Units"
+          >
+            {(Object.keys(UNIT_LABELS) as Units[]).map((u) => (
+              <option key={u} value={u}>
+                {UNIT_LABELS[u]}
+              </option>
+            ))}
+          </select>
+          <span className="hint unit" />
+        </label>
         {clamped && (
           <p className="modal-note" role="status">
             A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and{" "}
@@ -26758,13 +28983,31 @@ function NewDocDialog({
         )}
         <label className="row">
           Resolution
-          <NumberField min={1} max={9600} integer value={dpi} onValue={setDpi} aria-label="Resolution" />
+          <NumberField
+            min={1}
+            max={9600}
+            integer
+            value={dpi}
+            onValue={(d) => {
+              setDpi(d);
+              if (units === "px") return;
+              // The size on paper is what was asked for, and is kept.
+              const [aw, ah] = typed ?? [shownIn(w), shownIn(h)];
+              setTyped([aw, ah]);
+              const k = pixelsPer(units, d);
+              setW(Math.max(1, Math.round(aw * k)));
+              setH(Math.max(1, Math.round(ah * k)));
+            }}
+            aria-label="Resolution"
+          />
           <span className="hint unit">dpi</span>
         </label>
         {/* What the resolution means on paper, on a line of its own: beside
             the field it ran past the dialog's edge and lost its "mm". */}
         <p className="modal-aside print-size" role="status">
-          Prints at {inUnits(madeW, "mm", dpi)} × {inUnits(madeH, "mm", dpi)} mm
+          {units === "px"
+            ? `Prints at ${inUnits(madeW, "mm", dpi)} × ${inUnits(madeH, "mm", dpi)} mm`
+            : `${madeW.toLocaleString()} × ${madeH.toLocaleString()} pixels`}
         </p>
         <label className="row">
           Colour
@@ -27653,7 +29896,7 @@ function RawDevelopDialog({
             {/* Double-clicked, the light goes back to the camera's own, as
                 every other slider here goes back to where it began. */}
             <label onDoubleClick={asShot} title="Double-click to put it back as shot">
-              <SliderHead label="Temperature" value={white[0]} unit=" K" />
+              <SliderHead label="Temperature" value={white[0]} unit=" K" at={kelvinToSlider} />
               <input
                 type="range"
                 min={0}
@@ -28239,16 +30482,27 @@ function StrokeDialog({
 
 function RepeatDialog({
   count,
+  units,
+  dpi,
+  across,
   onCancel,
-  onRepeat,
+  onRepeat: onRepeatIn,
 }: {
   count: number;
+  /** What a length is asked in: on a page measured in millimetres, forty
+   * pixels were not a length anybody had. */
+  units: Units;
+  dpi: number;
+  /** How wide what is repeated is: on such a page, the first move offered. */
+  across: number;
   onCancel: () => void;
   onRepeat: (step: RepeatStep) => void;
 }) {
+  const per = perPixel(units, dpi);
+  const onRepeat = (s: RepeatStep) => onRepeatIn({ ...s, dx: s.dx / per, dy: s.dy / per, px: s.px / per, py: s.py / per });
   const [step, setStep] = useState<RepeatStep>({
     copies: 3,
-    dx: 40,
+    dx: units === "px" ? 40 : inUnits(across, units, dpi),
     dy: 0,
     degrees: 0,
     scale: 100,
@@ -28300,12 +30554,12 @@ function RepeatDialog({
       >
         <h2>Repeat {count === 1 ? "the layer" : `${count} layers`}</h2>
         {field("copies", "Copies", "", 1, 500)}
-        {field("dx", "Move across", "px")}
-        {field("dy", "Move down", "px")}
+        {field("dx", "Move across", units)}
+        {field("dy", "Move down", units)}
         {field("degrees", "Turn", "°")}
         {field("scale", "Scale", "%", 1, 10000)}
-        {field("px", "Turn about across", "px")}
-        {field("py", "Turn about down", "px")}
+        {field("px", "Turn about across", units)}
+        {field("py", "Turn about down", units)}
         <p className="modal-aside">
           Each copy is one step on from the one before: moved, turned about
           the point that far from the middle of what is picked, and scaled
@@ -28656,7 +30910,7 @@ function ScalePageDialog({
   width,
   height,
   units,
-  dpi,
+  dpi: dpiNow,
   onScale,
   onCancel,
 }: {
@@ -28664,10 +30918,13 @@ function ScalePageDialog({
   height: number;
   units: Units;
   dpi: number;
-  onScale: (factor: number) => void;
+  onScale: (factor: number, dpi: number) => void;
   onCancel: () => void;
 }) {
   const [factor, setFactor] = useState(1);
+  /** How many pixels an inch of paper has: its size there, and nothing of
+   * the pixels. It could be said only as a page was made. */
+  const [dpi, setDpi] = useState(dpiNow);
   const per = perPixel(units, dpi);
   const shown = (px: number) => inUnits(px, units, dpi);
   const fromWidth = (w: number) => setFactor(w / per / width);
@@ -28681,9 +30938,9 @@ function ScalePageDialog({
   // Canvas size says it: the window closed and said no after, with
   // what was typed gone.
   const fits = nw <= MAX_SIDE && nh <= MAX_SIDE && nw * nh <= 100e6;
-  const ok = Number.isFinite(factor) && factor > 0 && Math.abs(factor - 1) > 1e-6 && fits;
+  const ok = Number.isFinite(factor) && factor > 0 && (Math.abs(factor - 1) > 1e-6 || dpi !== dpiNow) && fits;
   const apply = () => {
-    if (ok) onScale(factor);
+    if (ok) onScale(factor, dpi);
   };
 
   useEffect(() => {
@@ -28749,6 +31006,26 @@ function ScalePageDialog({
           1,
           0.001,
         )}
+        <label className="row">
+          Resolution
+          <NumberField
+            min={1}
+            max={9600}
+            integer
+            value={dpi}
+            onValue={setDpi}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              e.preventDefault();
+              apply();
+            }}
+            aria-label="Page resolution"
+          />
+          <span className="unit">dpi</span>
+        </label>
+        <p className="modal-aside print-size" role="status">
+          {nw.toLocaleString()} × {nh.toLocaleString()} pixels, printed at {inUnits(nw, "mm", dpi)} × {inUnits(nh, "mm", dpi)} mm
+        </p>
         {Number.isFinite(factor) && !fits && (
           <p className="modal-aside" role="alert">
             A page can be up to {MAX_SIDE.toLocaleString()} pixels a side and {(100).toLocaleString()} megapixels;{" "}
@@ -30321,6 +32598,9 @@ interface KindPropsProps {
   /** Give a frame a size, which is not a plain kind edit: what is inside
    * it moves by how each layer is pinned. */
   onFrameSize: (width: number, height: number) => void;
+  /** Whether the layers picked with it differ in what changes between two
+   * kinds of it (`kindsVary`). */
+  varies: (from: NodeKind, kind: NodeKind) => boolean;
   /** How much a frame is grown on the page along its two sides
    * (`frameSides`): its Size row says, and its presets give, the size on
    * the page, as W and H do. */
@@ -30329,7 +32609,9 @@ interface KindPropsProps {
    * one. Null until the document has settled long enough to count them. */
   bins: Uint32Array | null;
   /** gesture=true routes through preview (live, uncommitted). */
-  onEdit: (kind: NodeKind, gesture: boolean) => void;
+  /** (Given what it has already, `from` is what it is to be taken to have
+   * had: the other picked layers are made like it.) */
+  onEdit: (kind: NodeKind, gesture: boolean, from?: NodeKind) => void;
   onGestureEnd: () => void;
   /** Document colour mode, so new colours are authored as ink in a CMYK
    * document exactly like the shape tools do. */
@@ -30340,9 +32622,21 @@ interface KindPropsProps {
    * one is picked (null takes the text off its path). */
   shapes: { id: number; name: string }[];
   onAlong: (shape: number | null) => void;
+  /** Where text along a path starts to stand at its start (0), its middle
+   * (0.5) or its end (1). */
+  onAlongAt: (to: number) => number | undefined;
+  /** The Node tool's anchors held, and what makes them smooth or corners;
+   * none where none are held. */
+  anchorsNow: number;
+  onShapeAnchors?: (smooth: boolean) => void;
+  units: Units;
   /** The letters of a text layer its fonts do not have. */
   lacking?: string;
   onAddFont?: () => void;
+  /** A face was chosen, which the next block of text is set in too. */
+  onFont?: (name: string) => void;
+  /** The size text was last given, as the em, for the next to begin at. */
+  onTypeSize?: (em: number) => void;
   /** Set a levels layer's input points from the picture it sees. It
    * needs the engine's own reading of the histogram, which lives a
    * level up. */
@@ -30400,11 +32694,18 @@ function KindProps({
   fonts,
   shapes,
   onAlong,
+  onAlongAt,
+  anchorsNow,
+  onShapeAnchors,
+  units,
   lacking,
   onAddFont,
+  onFont,
+  onTypeSize,
   onAutoLevels,
   onPickNeutral,
   pickingNeutral,
+  varies,
   onAutoColour,
   onLoadLookup,
   onRoundCorners,
@@ -30427,6 +32728,30 @@ function KindProps({
   /** The run of typing under way in the Text box: when its last letter came,
    * and how many have. */
   const typingRun = useRef({ at: 0, letters: 0 });
+  /** The Text box, and the words it last showed: undone or redone, its value
+   * is set from outside and the browser puts the caret at the end, so a slip
+   * put right in the middle of a paragraph was typed after its last word. The
+   * caret goes where the change was. */
+  const textBox = useRef<HTMLTextAreaElement>(null);
+  const textShown = useRef<string | null>(null);
+  const textTyped = useRef(false);
+  useLayoutEffect(() => {
+    const el = textBox.current;
+    const was = textShown.current;
+    const typed = textTyped.current;
+    textShown.current = el ? el.value : null;
+    textTyped.current = false;
+    if (!el || was === null || was === el.value || typed || document.activeElement !== el) return;
+    const now = el.value;
+    const most = Math.min(was.length, now.length);
+    let head = 0;
+    while (head < most && was[head] === now[head]) head++;
+    let tail = 0;
+    while (tail < most - head && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+    const at = now.length - tail;
+    el.setSelectionRange(at, at);
+    textSelections.set(el, [at, at]);
+  });
   const wellInHand = wellFor !== null && wellFor === layer;
   const setWellInHand = (on: boolean) => setWellFor(on ? (layer ?? null) : null);
   if (typeof kind !== "object") return null;
@@ -30439,9 +32764,27 @@ function KindProps({
     step: number,
     set: (v: number) => NodeKind,
     exact?: number,
-  ) => (
+    // What a whole one is said as. A share is said in hundredths, as every
+    // other program says it: shown "0.3" and typed as thirty, the picture
+    // went white at the far end of the slider.
+    whole = step === 0.01 && max >= 0.6 && max <= 2 ? 100 : 1,
+    // Or in a unit of its own, so many to one of the slider's.
+    as?: { unit: string; per: number },
+    // The same as `set`, asked only to know what it would make.
+    like = set,
+  ) => {
+    const from = like(value === min ? max : min);
+    const mixed = varies(from, kind);
+    return (
     <label key={label}>
-      <SliderHead label={label} value={value} />
+      <SliderHead
+        label={label}
+        value={as ? value * as.per : whole === 1 ? value : Math.round(value * whole * (whole === 100 ? 10 : 1)) / (whole === 100 ? 10 : 1)}
+        unit={as?.unit}
+        at={as ? (said) => said / as.per : whole === 1 ? undefined : (said) => said / whole}
+        mixed={mixed}
+        onSame={() => onEdit(set(value), false, from)}
+      />
       <StretchRange
         min={min}
         max={max}
@@ -30455,6 +32798,20 @@ function KindProps({
         aria-label={label}
       />
     </label>
+    );
+  };
+  /** A list's value and what choosing from it does, for layers that may
+   * differ in it: nothing chosen then, so that any of them can be. */
+  const even = <T extends string | number>(value: T, all: readonly T[], make: (v: T) => NodeKind) => {
+    const other = all.find((v) => v !== value);
+    const from = other === undefined ? undefined : make(other);
+    const mixed = from !== undefined && varies(from, kind);
+    return { mixed, value: mixed ? "" : value, choose: (v: T) => onEdit(make(v), false, mixed && v === value ? from : undefined) };
+  };
+  const mixedOption = (
+    <option value="" disabled>
+      Mixed
+    </option>
   );
 
   if ("Adjustment" in kind) {
@@ -30888,6 +33245,8 @@ function KindProps({
     if ("Threshold" in adj) {
       return slider("Level", adj.Threshold.level, 0, 1, 0.01, (v) =>
         wrap({ Threshold: { level: v } }),
+        undefined,
+        255,
       );
     }
     if ("Curves" in adj) {
@@ -30906,16 +33265,19 @@ function KindProps({
       const set = (patch: Partial<typeof p>) =>
         wrap({ Levels: { ...p, ...patch } });
       // The four points are shown in the encoding the histogram above
-      // them is drawn in, and kept in the linear light the adjustment
-      // works in. A black point set to where the picture starts has to
-      // be read off the graph that says where that is, and linear light
-      // puts the middle of a picture at a fifth of the way along.
+      // them is drawn in, which is how a layer keeps them now; one from
+      // before keeps them in light, and works there. A black point set to
+      // where the picture starts has to be read off the graph that says
+      // where that is, and linear light puts the middle of a picture at
+      // a fifth of the way along.
+      const seen = (v: number) => (p.shown ? v : toShown(v));
+      const kept = (v: number) => (p.shown ? v : toLinear(v));
       // In hundredths, as the slider steps: given whole, off its steps by a
       // millionth after a drag, the browser put the thumb on one, which was
       // heard as another change after the step was kept — and the next Undo
       // took that back and nothing seen. The whole of it goes beside, for a
       // finger that only scrolled the panel from here.
-      const at = (v: number) => Math.round(toShown(v) * 100) / 100;
+      const at = (v: number) => Math.round(seen(v) * 100) / 100;
       return (
         <>
           {/* The tones the sliders are about to move, so the black and
@@ -30939,21 +33301,25 @@ function KindProps({
             Auto
           </button>
           {slider("Input black", at(p.in_black), 0, 1, 0.01, (v) =>
-            set({ in_black: toLinear(v) }),
-            toShown(p.in_black),
+            set({ in_black: kept(v) }),
+            seen(p.in_black),
+            255,
           )}
           {slider("Input white", at(p.in_white), 0, 1, 0.01, (v) =>
-            set({ in_white: toLinear(v) }),
-            toShown(p.in_white),
+            set({ in_white: kept(v) }),
+            seen(p.in_white),
+            255,
           )}
           {slider("Gamma", p.gamma, 0.2, 3, 0.02, (v) => set({ gamma: v }))}
           {slider("Output black", at(p.out_black), 0, 1, 0.01, (v) =>
-            set({ out_black: toLinear(v) }),
-            toShown(p.out_black),
+            set({ out_black: kept(v) }),
+            seen(p.out_black),
+            255,
           )}
           {slider("Output white", at(p.out_white), 0, 1, 0.01, (v) =>
-            set({ out_white: toLinear(v) }),
-            toShown(p.out_white),
+            set({ out_white: kept(v) }),
+            seen(p.out_white),
+            255,
           )}
         </>
       );
@@ -31240,15 +33606,21 @@ function KindProps({
       if (!range) return block;
       return !!rangeSays(t.text, t.runs ?? [], range[0], range[1], key, block);
     };
+    /** Whether the first block is and another picked with it is not: the
+     * press makes them all so, before it can take it off them. */
+    const someNot = (key: "bold" | "italic" | "underline" | "strike"): boolean =>
+      !!t[key] && !selection() && varies({ Text: { ...t, [key]: false } }, kind);
     return (
       <>
         <label>
           Text
           <textarea
+            ref={textBox}
             value={t.text}
             rows={2}
             onChange={(e) => {
               const el = e.target;
+              textTyped.current = true;
               // Typing is written down a run at a time — a breath between two,
               // a new line, a word's end once there are a few — each a step
               // to take back. All of it since the box was clicked into was
@@ -31269,12 +33641,17 @@ function KindProps({
                   Text: {
                     ...t,
                     text: el.value,
-                    runs: typedRuns(
-                      t.text,
+                    runs: listsTyped(
+                      t,
                       el.value,
-                      t.runs ?? [],
+                      typedRuns(
+                        t.text,
+                        el.value,
+                        t.runs ?? [],
+                        was ? editOf(t.text, el.value, was, el.selectionEnd) : undefined,
+                        typedOn,
+                      ),
                       was ? editOf(t.text, el.value, was, el.selectionEnd) : undefined,
-                      typedOn,
                     ),
                   },
                 },
@@ -31304,11 +33681,21 @@ function KindProps({
           // The block's size takes its superscripts and subscripts with
           // it: kept at their old size, a superscript at 96 was a third of
           // the text, and turned off it came back at the old 48.
-          return slider("Size", shown, 8, 1000, 1, (v) =>
-            selection()
-              ? styled({ size: v })
-              : { Text: sizeBlock(t, v) },
+          // Said and typed as the em, whatever face it is in (`emShare`).
+          const share = emShare(range ? pickedFont() : t.font, isOn("bold"), isOn("italic"));
+          const ofSize = (v: number): NodeKind => (selection() ? styled({ size: v / share }) : { Text: sizeBlock(t, v / share) });
+          const sized = slider("Size", shown * share, 8, 1000, 1, (v) => {
+            onTypeSize?.(v);
+            return ofSize(v);
+          },
+            undefined,
+            1,
+            // On a page measured in millimetres or inches, in points, as
+            // type for paper is.
+            units === "px" ? undefined : { unit: " pt", per: 72 / typedAt },
+            ofSize,
           );
+          return sized;
         })()}
         <div className="align-bar" role="group" aria-label="Text alignment">
           {(
@@ -31318,21 +33705,33 @@ function KindProps({
               ["Right", "alignRight", "Align text right"],
               ["Justify", "textJustify", "Justify text"],
             ] as const
-          ).map(([mode, icon, title]) => (
+          ).map(([mode, icon, title]) => {
+            const set = (t.align ?? "Left") === mode;
+            // (Not so of all that are picked: pressed, it is made so.)
+            const from: NodeKind = { Text: { ...t, align: mode === "Left" ? "Right" : "Left" } };
+            const mixed = set && varies(from, kind);
+            return (
             <button
               key={mode}
-              className={(t.align ?? "Left") === mode ? "active" : undefined}
+              className={set && !mixed ? "active" : undefined}
               title={title}
               aria-label={title}
-              aria-pressed={(t.align ?? "Left") === mode}
+              aria-pressed={mixed ? "mixed" : set}
               // Already so, it is no step.
               onClick={() => {
-                if ((t.align ?? "Left") !== mode) onEdit({ Text: { ...t, align: mode } }, false);
+                // Along a path there is no box to be set in the middle of:
+                // it is started where that puts it on the path.
+                const along =
+                  t.along && mode !== "Justify" ? onAlongAt(mode === "Center" ? 0.5 : mode === "Right" ? 1 : 0) : undefined;
+                if (!set || (along !== undefined && Math.abs(along - t.along_offset) > 0.01))
+                  onEdit({ Text: { ...t, align: mode, ...(along !== undefined ? { along_offset: along } : {}) } }, false);
+                else if (mixed) onEdit(kind, false, from);
               }}
             >
               <Icon name={icon} />
             </button>
-          ))}
+            );
+          })}
         </div>
         {slider("Line height", t.line_height ?? 1, 0.5, 3, 0.05, (v) => ({
           Text: { ...t, line_height: v },
@@ -31362,12 +33761,18 @@ function KindProps({
         <label className="row">
           List
           <select
-            value={t.list ?? "None"}
-            onChange={(e) =>
-              onEdit({ Text: { ...t, list: e.target.value as TextList } }, false)
-            }
+            // Of the paragraphs picked in, where some are; a heading over a
+            // list was numbered with it, and only two blocks would do.
+            title="Bullets or numbers: for the paragraphs picked, or all of them"
+            value={listSays(t, selection()) ?? ""}
+            onChange={(e) => onEdit({ Text: listOver(t, selection(), e.target.value as TextList) }, false)}
             aria-label="List"
           >
+            {listSays(t, selection()) === undefined && (
+              <option value="" disabled>
+                Some are
+              </option>
+            )}
             <option value="None">None</option>
             <option value="Bullet">Bullets</option>
             <option value="Numbered">Numbers</option>
@@ -31411,13 +33816,17 @@ function KindProps({
             const bolded = () => isOn("bold") || named();
             return (
               <button
-                className={bolded() ? "active" : undefined}
+                className={bolded() && !someNot("bold") ? "active" : undefined}
                 title={alone() ? "Bold — this face is bold itself, and its regular one is not here" : "Bold"}
                 aria-label="Bold"
-                aria-pressed={bolded()}
+                aria-pressed={someNot("bold") ? "mixed" : bolded()}
                 onClick={() => {
                   if (alone()) {
                     if (isOn("bold")) onEdit(styled({ bold: false }), false);
+                    return;
+                  }
+                  if (someNot("bold")) {
+                    onEdit(kind, false, styled({ bold: false }));
                     return;
                   }
                   onEdit(
@@ -31443,29 +33852,29 @@ function KindProps({
           {/* Italic always works: the face's oblique twin when there is
               one, a lean the rasterizer synthesizes when there is not. */}
           <button
-            className={isOn("italic") ? "active" : undefined}
+            className={isOn("italic") && !someNot("italic") ? "active" : undefined}
             title="Italic"
             aria-label="Italic"
-            aria-pressed={isOn("italic")}
-            onClick={() => onEdit(styled({ italic: !isOn("italic") }), false)}
+            aria-pressed={someNot("italic") ? "mixed" : isOn("italic")}
+            onClick={() => (someNot("italic") ? onEdit(kind, false, styled({ italic: false })) : onEdit(styled({ italic: !isOn("italic") }), false))}
           >
             <em>I</em>
           </button>
           <button
-            className={isOn("underline") ? "active" : undefined}
+            className={isOn("underline") && !someNot("underline") ? "active" : undefined}
             title="Underline"
             aria-label="Underline"
-            aria-pressed={isOn("underline")}
-            onClick={() => onEdit(styled({ underline: !isOn("underline") }), false)}
+            aria-pressed={someNot("underline") ? "mixed" : isOn("underline")}
+            onClick={() => (someNot("underline") ? onEdit(kind, false, styled({ underline: false })) : onEdit(styled({ underline: !isOn("underline") }), false))}
           >
             <u>U</u>
           </button>
           <button
-            className={isOn("strike") ? "active" : undefined}
+            className={isOn("strike") && !someNot("strike") ? "active" : undefined}
             title="Strike-through"
             aria-label="Strike-through"
-            aria-pressed={isOn("strike")}
-            onClick={() => onEdit(styled({ strike: !isOn("strike") }), false)}
+            aria-pressed={someNot("strike") ? "mixed" : isOn("strike")}
+            onClick={() => (someNot("strike") ? onEdit(kind, false, styled({ strike: false })) : onEdit(styled({ strike: !isOn("strike") }), false))}
           >
             <s>S</s>
           </button>
@@ -31534,20 +33943,32 @@ function KindProps({
               </button>
             );
           })}
+          {(() => {
+            const otherFont: NodeKind = { Text: inFont(t, null, fonts.find((f) => f !== (t.font || fonts[0])) ?? "", emShare) };
+            const mixed = !selection() && varies(otherFont, kind);
+            return (
           <select
             id="text-font"
             // The picked words' where some are, as Size and Bold have it:
             // it was the one of them that took the whole block.
-            value={pickedFont()}
+            value={mixed ? "" : pickedFont()}
             onChange={(e) => {
               // The face it is shown in already (an unnamed block is in
               // the first): naming it changes nothing to see.
-              if (pickedFont() === e.target.value) return;
-              onEdit(styled({ font: e.target.value }), false);
+              if (e.target.value === ADD_FONT) {
+                onAddFont?.();
+                return;
+              }
+              if (pickedFont() === e.target.value) {
+                if (mixed) onEdit(kind, false, otherFont);
+                return;
+              }
+              onFont?.(e.target.value);
+              onEdit({ Text: inFont(t, selection(), e.target.value, emShare) }, false);
             }}
             aria-label="Font"
           >
-            {pickedFont() === "" && (
+            {(mixed || pickedFont() === "") && (
               <option value="" disabled>
                 Several fonts
               </option>
@@ -31567,7 +33988,12 @@ function KindProps({
                 {n}
               </option>
             ))}
+            {/* Last, where a list of five faces ended with no word that
+                there could be others. */}
+            {onAddFont && <option value={ADD_FONT}>{canListFonts() ? "More, on this computer…" : "Add a font…"}</option>}
           </select>
+            );
+          })()}
         </div>
         {lacking && (
           <p className="modal-aside font-lacks" role="status">
@@ -32065,24 +34491,21 @@ function KindProps({
           slider("Stroke width", v.stroke.width, 1, 50, 1, (w) =>
             patch({ stroke: { ...v.stroke!, width: w } }),
           )}
-        {v.stroke && (
+        {v.stroke && (() => {
+          const line = even(
+            DASHES.findIndex(([, pattern]) => pattern.join() === (v.stroke!.dash ?? []).join()),
+            DASHES.map((_, i) => i),
+            (at) => patch({ stroke: { ...v.stroke!, dash: DASHES[at]?.[1] ?? v.stroke!.dash } }),
+          );
+          return (
           <label className="row">
             Line
             <select
-              value={DASHES.findIndex(
-                ([, pattern]) => pattern.join() === (v.stroke!.dash ?? []).join(),
-              )}
-              onChange={(e) => {
-                const at = Number(e.target.value);
-                if (DASHES[at]) {
-                  onEdit(
-                    patch({ stroke: { ...v.stroke!, dash: DASHES[at][1] } }),
-                    false,
-                  );
-                }
-              }}
+              value={line.value}
+              onChange={(e) => line.choose(Number(e.target.value))}
               aria-label="Line pattern"
             >
+              {line.mixed && mixedOption}
               {DASHES.map(([name], i) => (
                 <option key={name} value={i}>
                   {name}
@@ -32095,7 +34518,8 @@ function KindProps({
               </option>
             </select>
           </label>
-        )}
+          );
+        })()}
         {/* Where along its pattern a dashed line starts — what a file
             calls `stroke-dashoffset`, and what lines dashes up with a
             corner. One period round is where it began, so that is as
@@ -32116,27 +34540,25 @@ function KindProps({
             rect's and an ellipse's border lies inside unless told; a
             path's, which was a line before there was a choice, across. */}
         {v.stroke &&
-          ("Rect" in v.shape || "Ellipse" in v.shape || "Polygon" in v.shape || ("Path" in v.shape && v.shape.Path.closed)) && (
+          ("Rect" in v.shape || "Ellipse" in v.shape || "Polygon" in v.shape || ("Path" in v.shape && v.shape.Path.closed)) &&
+          (() => {
+            const side = even<string>(
+              v.stroke.align ?? ("Rect" in v.shape || "Ellipse" in v.shape ? "Inside" : "Centre"),
+              ["Inside", "Centre", "Outside"],
+              (align) => patch({ stroke: { ...v.stroke!, align: align as never } }),
+            );
+            return (
           <label className="row">
             Border
-            <select
-              value={v.stroke.align ?? ("Rect" in v.shape || "Ellipse" in v.shape ? "Inside" : "Centre")}
-              onChange={(e) =>
-                onEdit(
-                  patch({
-                    stroke: { ...v.stroke!, align: e.target.value as never },
-                  }),
-                  false,
-                )
-              }
-              aria-label="Border side"
-            >
+            <select value={side.value} onChange={(e) => side.choose(e.target.value)} aria-label="Border side">
+              {side.mixed && mixedOption}
               <option value="Inside">Inside the edge</option>
               <option value="Centre">Across the edge</option>
               <option value="Outside">Outside the edge</option>
             </select>
           </label>
-        )}
+            );
+          })()}
         {/* What the line carries at its ends. An open path only: a ring,
             a rect and an ellipse have no ends to put anything on. */}
         {v.stroke &&
@@ -32147,27 +34569,23 @@ function KindProps({
               ["Start", "start_marker"],
               ["End", "end_marker"],
             ] as const
-          ).map(([label, key]) => (
+          ).map(([label, key]) => {
+            const ends = ["None", "Arrow", "Bar", "Dot"];
+            const end = even<string>(v.stroke![key] ?? "None", ends, (m) => patch({ stroke: { ...v.stroke!, [key]: m } }));
+            return (
             <label className="row" key={key}>
               {label}
-              <select
-                value={v.stroke![key] ?? "None"}
-                onChange={(e) =>
-                  onEdit(
-                    patch({ stroke: { ...v.stroke!, [key]: e.target.value } }),
-                    false,
-                  )
-                }
-                aria-label={`Line ${label.toLowerCase()}`}
-              >
-                {["None", "Arrow", "Bar", "Dot"].map((m) => (
+              <select value={end.value} onChange={(e) => end.choose(e.target.value)} aria-label={`Line ${label.toLowerCase()}`}>
+                {end.mixed && mixedOption}
+                {ends.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
                 ))}
               </select>
             </label>
-          ))}
+            );
+          })}
         {/* Where a line stops and how it turns a corner: for a path, for
             any dashed border (each dash has two ends), and for the corners
             of a rect, a polygon or a star. Asked of paths alone, every
@@ -32193,19 +34611,13 @@ function KindProps({
                     (v.stroke!.dash ?? []).length > 0 &&
                     v.stroke!.align !== "Outside")),
             )
-            .map(([label, key, choices]) => (
+            .map(([label, key, choices]) => {
+            const turn = even<string>(v.stroke![key] ?? choices[1], choices, (c) => patch({ stroke: { ...v.stroke!, [key]: c } }));
+            return (
             <label className="row" key={key}>
               {label}
-              <select
-                value={v.stroke![key] ?? choices[1]}
-                onChange={(e) =>
-                  onEdit(
-                    patch({ stroke: { ...v.stroke!, [key]: e.target.value } }),
-                    false,
-                  )
-                }
-                aria-label={`Line ${label.toLowerCase()}`}
-              >
+              <select value={turn.value} onChange={(e) => turn.choose(e.target.value)} aria-label={`Line ${label.toLowerCase()}`}>
+                {turn.mixed && mixedOption}
                 {choices.map((c) => (
                   <option key={c} value={c}>
                     {c}
@@ -32213,7 +34625,8 @@ function KindProps({
                 ))}
               </select>
             </label>
-          ))}
+            );
+          })}
         {"Rect" in v.shape &&
           (() => {
             const rect = v.shape.Rect;
@@ -32269,6 +34682,17 @@ function KindProps({
                 {/* A path keeps no radius of its own: its sharp corners
                     are rewritten as arcs — the anchor last pressed with
                     the anchor tool, or all of them. */}
+                {onShapeAnchors && (
+                  <div className="row" role="group" aria-label="Anchors held">
+                    <button className="mask-button" onClick={() => onShapeAnchors(true)} title="Bend the outline smoothly through the anchors held">
+                      Smooth
+                    </button>
+                    <button className="mask-button" onClick={() => onShapeAnchors(false)} title="Make the anchors held sharp corners">
+                      Corner
+                    </button>
+                    <span className="hint">{anchorsNow === 1 ? "the anchor held" : `the ${anchorsNow} anchors held`}</span>
+                  </div>
+                )}
                 {!path.smooth && (path.subpaths ?? []).length === 0 && (
                   <div className="row">
                     <NumberField

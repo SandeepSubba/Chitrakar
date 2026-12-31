@@ -906,7 +906,7 @@ fn set_sat(c: vec3f, most: f32) -> vec3f {
 // kept on top: `past_white` and its fellows in core/render.)
 fn blended(mode: i32, layer: vec3f, page: vec3f) -> vec3f {
     // (Normal, and anything that is no blend, is the layer as it is.)
-    if mode < 1 || mode > 15 {
+    if mode < 1 || mode > 22 {
         return layer;
     }
     if mode == 4 {
@@ -920,14 +920,22 @@ fn blended(mode: i32, layer: vec3f, page: vec3f) -> vec3f {
     let past = max(page - one, vec3f(0.0));
     var kept = past;
     switch mode {
-        case 1: { kept = s * past; }
-        case 8: { kept = min(2.0 * s, one) * past; }
-        case 10, 11: { kept = (one - s) * past; }
+        case 1, 16: { kept = s * past; }
+        case 8, 18, 19, 20: { kept = min(2.0 * s, one) * past; }
+        case 10, 11, 21: { kept = (one - s) * past; }
         case 12, 13, 14: { kept = vec3f(w3c_lum(past)); }
         case 15: { kept = vec3f(0.0); }
         default: {}
     }
     return blended_shown(mode, s, min(page, one)) + kept;
+}
+
+// Burn under the middle and dodge over it.
+fn vivid1(s: f32, d: f32) -> f32 {
+    if s <= 0.5 {
+        return burn1(2.0 * s, d);
+    }
+    return dodge1(2.0 * s - 1.0, d);
 }
 
 fn blended_shown(mode: i32, s: vec3f, d: vec3f) -> vec3f {
@@ -947,6 +955,13 @@ fn blended_shown(mode: i32, s: vec3f, d: vec3f) -> vec3f {
         case 13: { return set_lum(set_sat(d, saturation_of(s)), w3c_lum(d)); }
         case 14: { return set_lum(s, w3c_lum(d)); }
         case 15: { return set_lum(d, w3c_lum(s)); }
+        case 16: { return max(s + d - vec3f(1.0), vec3f(0.0)); }
+        case 17: { return min(s + d, vec3f(1.0)); }
+        case 18: { return vec3f(vivid1(s.r, d.r), vivid1(s.g, d.g), vivid1(s.b, d.b)); }
+        case 19: { return clamp(d + 2.0 * s - vec3f(1.0), vec3f(0.0), vec3f(1.0)); }
+        case 20: { return max(min(d, 2.0 * s), 2.0 * s - vec3f(1.0)); }
+        case 21: { return max(d - s, vec3f(0.0)); }
+        case 22: { return vec3f(dodge1(1.0 - s.r, d.r), dodge1(1.0 - s.g, d.g), dodge1(1.0 - s.b, d.b)); }
         default: { return s; }
     }
 }
@@ -959,7 +974,7 @@ fn fs_blend(in: ImageOut) -> @location(0) vec4f {
     // holds could read the page, mixed back by its fade and its mask —
     // the CPU renderer's `lerp(under, drawn, a)`. Where the frame drew
     // nothing the surface is still the copy, and the mix is nothing.
-    if in.mode >= 16.0 {
+    if in.mode >= 64.0 {
         let drawn = textureSampleLevel(image, image_sampler, in.uv, 0.0);
         return mix(dst, drawn, in.alpha * mask_cover(in.page, in.mask));
     }
@@ -1075,12 +1090,23 @@ fn adjusted(kind: i32, p: vec4f, q: vec4f, e: vec3f, c: vec3f) -> vec3f {
             // shows, light above white laid back on, as `apply_adjustment`.
             // Only where output white is white: below it, a ceiling.
             let over = select(vec3f(0.0), max(c - vec3f(1.0), vec3f(0.0)), q.y >= 1.0 && q.y >= q.x);
+            // On what a screen shows or on light, whichever the layer says.
+            if q.z > 0.5 {
+                let i = clamp(c, vec3f(0.0), vec3f(1.0));
+                let s = vec3f(to_shown(i.r), to_shown(i.g), to_shown(i.b));
+                let t = pow(clamp((s - vec3f(p.y)) / span, vec3f(0.0), vec3f(1.0)), vec3f(e));
+                let o = clamp(vec3f(q.x) + t * (q.y - q.x), vec3f(0.0), vec3f(1.0));
+                return vec3f(to_light(o.r), to_light(o.g), to_light(o.b)) + over;
+            }
             let v = pow(clamp((min(c, vec3f(1.0)) - vec3f(p.y)) / span, vec3f(0.0), vec3f(1.0)), vec3f(e));
             return max(vec3f(q.x) + v * (q.y - q.x), vec3f(0.0)) + over;
         }
         // White balance: a gain per channel, half the slider's travel at
         // each end so the extremes still hold a picture.
         case 5: {
+            if p.w > 0.5 {
+                return max(c * vec3f(q.x, q.y, q.z), vec3f(0.0));
+            }
             let warm = clamp(p.y, -1.0, 1.0) * 0.5;
             let mag = clamp(p.z, -1.0, 1.0) * 0.5;
             return max(c * vec3f(1.0 + warm, 1.0 - mag, 1.0 - warm), vec3f(0.0));
@@ -2604,6 +2630,20 @@ fn bevel_lit(in: ImageOut) -> vec4f {
     return in.grad * share * textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
 }
 
+// What a field is taken by of the layer it was grown from: by its cover,
+// for a shade kept inside it (`params.z` one), or for the outline of a faded
+// one (two) by as much of it as the layer at its whole, `grad.x`, would have
+// left showing — the CPU renderer's `outline_faded`. `params.w` is what the
+// surface still owes its own silhouette, which is a group's opacity and
+// nothing for anything else.
+fn of_the_layer(in: ImageOut) -> f32 {
+    let laid = textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
+    if in.params.z > 1.5 {
+        return min(max(in.grad.x - laid, 0.0) / max(1.0 - laid, 1e-4), 1.0);
+    }
+    return laid;
+}
+
 @fragment
 fn fs_effect(in: ImageOut) -> @location(0) vec4f {
     if in.extra.z != 0.0 {
@@ -2611,9 +2651,7 @@ fn fs_effect(in: ImageOut) -> @location(0) vec4f {
     }
     var out = gained(field_at(in.uv, vec2f(in.params.x, in.params.y)), in.extra.xy);
     if in.params.z != 0.0 {
-        // `params.w` is what the surface still owes its own silhouette,
-        // which is a group's opacity and nothing for anything else.
-        out = out * textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
+        out = out * of_the_layer(in);
     }
     return out * in.alpha * mask_cover(in.page, in.mask);
 }
@@ -2640,7 +2678,7 @@ fn fs_settle(in: ImageOut) -> @location(0) vec4f {
     }
     var out = gained(field_at(in.uv, vec2f(in.params.x, in.params.y)), in.extra.xy);
     if in.params.z != 0.0 {
-        out = out * textureSampleLevel(backdrop, backdrop_sampler, in.uv, 0.0).a * in.params.w;
+        out = out * of_the_layer(in);
     }
     return out;
 }

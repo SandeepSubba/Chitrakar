@@ -22,6 +22,7 @@ export const COMMANDS = [
   { id: "save-as", label: "Save as…", group: "File", chord: "mod+shift+s", typing: true },
   { id: "export", label: "Quick export as PNG", group: "File", chord: "mod+e", typing: true },
   { id: "export-window", label: "Export…", group: "File", chord: "mod+shift+e", typing: true },
+  { id: "print", label: "Print…", group: "File", chord: "mod+p", typing: true },
   { id: "preferences", label: "Preferences", group: "File", chord: "mod+,", typing: true },
   { id: "undo", label: "Undo", group: "Edit", chord: "mod+z" },
   { id: "redo", label: "Redo", group: "Edit", chord: "mod+shift+z" },

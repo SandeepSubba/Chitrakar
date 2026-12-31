@@ -14,7 +14,7 @@ import init, {
 
 export type NodeId = number;
 /** The W3C compositing modes, which is what SVG's mix-blend-mode and
- * PDF's /BM name too. */
+ * PDF's /BM name too, and seven of Photoshop's that neither does. */
 export type BlendMode =
   | "Normal"
   | "Multiply"
@@ -31,7 +31,14 @@ export type BlendMode =
   | "Hue"
   | "Saturation"
   | "Color"
-  | "Luminosity";
+  | "Luminosity"
+  | "LinearBurn"
+  | "LinearDodge"
+  | "VividLight"
+  | "LinearLight"
+  | "PinLight"
+  | "Subtract"
+  | "Divide";
 
 /** A colour with components of its own, as opposed to one standing for a
  * swatch. */
@@ -73,9 +80,13 @@ export type VectorShape =
         handles: [number, number, number, number][];
         /** Extra closed rings, filled even-odd with the main one — what a
          * boolean operation leaves behind when it makes a hole. */
-        subpaths: [number, number][][];
+        subpaths: PathRing[];
       };
     };
+
+/** An outline of a path after its first: its anchors alone where every side
+ * is straight, or with their handles (as `handles` above) where it bends. */
+export type PathRing = [number, number][] | { points: [number, number][]; handles: [number, number, number, number][] };
 
 export type Adjustment =
   | { BrightnessContrast: { brightness: number; contrast: number } }
@@ -97,6 +108,9 @@ export type Adjustment =
         gamma: number;
         out_black: number;
         out_white: number;
+        /** Worked on the values a device shows; without it, as in a
+         * document from before, in light. */
+        shown?: boolean;
       };
     }
   | {
@@ -110,7 +124,15 @@ export type Adjustment =
         blue: [number, number][];
       };
     }
-  | { WhiteBalance: { temperature: number; tint: number } }
+  | {
+      WhiteBalance: {
+        temperature: number;
+        tint: number;
+        /** Its ends as far as candlelight wants, a grey kept as bright;
+         * without it, as in a document from before, half a channel. */
+        whole?: boolean;
+      };
+    }
   | { Vibrance: { amount: number } }
   /** Monochrome, mixed by hand: the weights are normalized by their own
    * total, so moving one changes the mix and not the brightness. */
@@ -397,6 +419,8 @@ export interface StyleRun {
   /** Raised off the line by this share of its own size; lowered when
    * negative. */
   baseline?: number | null;
+  /** What the paragraphs it is in are, where not as the block says. */
+  list?: TextList | null;
 }
 
 export interface TextSpec {
@@ -581,6 +605,7 @@ export type Command =
   | { SetStyleLink: { id: NodeId; style: string | null } }
   | { SetMask: { id: NodeId; mask: Mask | null } }
   | { SetEffects: { id: NodeId; effects: Effect[] } }
+  | { SetDpi: { dpi: number } }
   | { SetGuides: { guides: ({ Vertical: number } | { Horizontal: number })[] } }
   | { SetSwatches: { swatches: Swatch[] } }
   | { SetSelection: { selection: Mask | null } }

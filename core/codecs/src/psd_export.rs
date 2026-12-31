@@ -172,6 +172,13 @@ fn blend_key(b: BlendMode) -> &'static [u8; 4] {
         BlendMode::Saturation => b"sat ",
         BlendMode::Color => b"colr",
         BlendMode::Luminosity => b"lum ",
+        BlendMode::LinearBurn => b"lbrn",
+        BlendMode::LinearDodge => b"lddg",
+        BlendMode::VividLight => b"vLit",
+        BlendMode::LinearLight => b"lLit",
+        BlendMode::PinLight => b"pLit",
+        BlendMode::Subtract => b"fsub",
+        BlendMode::Divide => b"fdiv",
     }
 }
 
@@ -574,6 +581,27 @@ pub fn write_psd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every blend goes out by the key it comes in by.
+    #[test]
+    fn a_blend_comes_back_as_itself() {
+        use BlendMode as B;
+        for b in [
+            B::Normal,
+            B::Multiply,
+            B::ColorDodge,
+            B::Luminosity,
+            B::LinearBurn,
+            B::LinearDodge,
+            B::VividLight,
+            B::LinearLight,
+            B::PinLight,
+            B::Subtract,
+            B::Divide,
+        ] {
+            assert_eq!(crate::psd::blend_of(blend_key(b)), Some(b));
+        }
+    }
     use crate::psd::{read_psd, PsdItem};
 
     fn unpack(mut src: &[u8]) -> Vec<u8> {

@@ -435,6 +435,11 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// The offset that stands text at the start, middle or end of its path.
+    pub fn along_start(&self, id: f64, to: f32) -> Option<f32> {
+        self.inner.along_start(NodeId(id as u64), to)
+    }
+
     /// The temperature and tint that would make the colour at a document
     /// point neutral, read from what the layer is given rather than from
     /// the finished page. Pass -1 for the page itself. Empty where there
@@ -480,6 +485,20 @@ impl WasmSession {
     pub fn reparent(&mut self, id: f64, parent: f64, index: usize) -> Result<(), JsError> {
         self.inner
             .reparent(NodeId(id as u64), NodeId(parent as u64), index)
+            .map_err(to_js)
+    }
+
+    /// Move several layers into one place, in one step (see
+    /// `Session::reparent_all`).
+    pub fn reparent_all(
+        &mut self,
+        ids: Vec<f64>,
+        parent: f64,
+        index: usize,
+    ) -> Result<(), JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner
+            .reparent_all(&ids, NodeId(parent as u64), index)
             .map_err(to_js)
     }
 
@@ -626,6 +645,12 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// A mask that shows none of a layer until it is brushed in
+    /// (`Session::hide_for_brush`).
+    pub fn hide_for_brush(&mut self, id: f64) -> Result<(), JsError> {
+        self.inner.hide_for_brush(NodeId(id as u64)).map_err(to_js)
+    }
+
     /// Put a new anchor on a path at the point nearest a document point,
     /// splitting the segment it lands on. Returns its index.
     pub fn insert_anchor(
@@ -644,6 +669,11 @@ impl WasmSession {
     /// it with it.
     pub fn scale_canvas(&mut self, factor: f32) -> Result<(), JsError> {
         self.inner.scale_canvas(factor).map_err(to_js)
+    }
+
+    /// The page resampled and its resolution set, as one step.
+    pub fn resample(&mut self, factor: f32, dpi: f32) -> Result<(), JsError> {
+        self.inner.resample(factor, dpi).map_err(to_js)
     }
 
     /// Make a rectangle or an ellipse a path, so its anchors can be taken
@@ -672,6 +702,11 @@ impl WasmSession {
     /// whether it heals rather than clones.
     pub fn paint_source(&mut self, dx: f32, dy: f32, heal: bool) -> Result<(), JsError> {
         self.inner.paint_source(dx, dy, heal).map_err(to_js)
+    }
+
+    /// How much of itself the stroke being drawn lays or takes off, 0..1.
+    pub fn paint_opacity(&mut self, opacity: f32) -> Result<(), JsError> {
+        self.inner.paint_opacity(opacity).map_err(to_js)
     }
 
     /// Carry the stroke being drawn on to another point.
@@ -858,6 +893,33 @@ impl WasmSession {
             .iter()
             .map(|i| i.0 as f64)
             .collect()
+    }
+
+    /// `Session::duplicate_region`.
+    pub fn duplicate_region(&mut self, id: f64) -> Result<Vec<f64>, JsError> {
+        self.inner
+            .duplicate_region(NodeId(id as u64))
+            .map(|v| v.into_iter().map(|n| n.0 as f64).collect())
+            .map_err(to_js)
+    }
+
+    /// `Session::mask_shows_at`.
+    pub fn mask_shows_at(&self, id: f64, x: f32, y: f32) -> f32 {
+        self.inner.mask_shows_at(NodeId(id as u64), x, y)
+    }
+
+    /// `Session::mask_near`: 1 where it hides, and 2 more where it shows.
+    pub fn mask_near(&self, id: f64, x: f32, y: f32, r: f32) -> u8 {
+        let (hides, shows) = self.inner.mask_near(NodeId(id as u64), x, y, r);
+        u8::from(hides) + 2 * u8::from(shows)
+    }
+
+    /// `Session::heal_from`: across and down, or nothing.
+    pub fn heal_from(&self, x: f32, y: f32, r: f32) -> Vec<f32> {
+        self.inner
+            .heal_from(x, y, r)
+            .map(|v| v.to_vec())
+            .unwrap_or_default()
     }
 
     /// `Session::letters_missing`.
@@ -1194,6 +1256,32 @@ impl WasmSession {
         self.inner.set_output_sharpen(amount);
     }
 
+    /// The layers that are half clear, as JSON (see `Session::half_clear`).
+    pub fn half_clear(&self) -> String {
+        serde_json::to_string(&self.inner.half_clear()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// White behind what goes out (see `Session::set_output_on_white`).
+    pub fn set_output_on_white(&mut self, on: bool) {
+        self.inner.set_output_on_white(on);
+    }
+
+    /// Whether the page is clear anywhere (see `Session::page_is_clear`).
+    pub fn page_is_clear(&self) -> bool {
+        self.inner.page_is_clear()
+    }
+
+    /// Hide all but these for an export (see `Session::only_these`).
+    pub fn only_these(&mut self, ids: Vec<f64>) -> Result<(), JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner.only_these(&ids).map_err(to_js)
+    }
+
+    /// The page as it is again (see `Session::all_again`).
+    pub fn all_again(&mut self) {
+        self.inner.all_again();
+    }
+
     /// A line laid on what goes out, as JSON (`{text, size, corner,
     /// opacity, dark}`); empty, or anything unreadable, for none. The
     /// export windows set it around their own encodes.
@@ -1311,6 +1399,14 @@ impl WasmSession {
     pub fn let_go(&mut self) {
         self.inner = Session::new(1, 1, ColorMode::Rgb);
         chitrakar_render::pyramid::let_go();
+    }
+
+    /// About to be let go of, a photograph exported among many: the smaller
+    /// copies its pictures were drawn from go with it. Kept as another
+    /// document's would be, fifty photographs of a shoot filled the memory and
+    /// the page the window was opened over could not be exported.
+    pub fn let_copies_go(&mut self) {
+        chitrakar_render::pyramid::forget(self.inner.document().resources().map(|(id, _)| id));
     }
 
     /// The page is one the person chose in the New window: the first
@@ -1458,6 +1554,92 @@ impl WasmSession {
         self.inner
             .paste_at(Some(NodeId(parent as u64)), Some(index))
             .map(|ids| ids.into_iter().map(|i| i.0 as f64).collect())
+            .map_err(to_js)
+    }
+
+    /// What is on this page's clipboard, as text for another tab's to take
+    /// (`carry`), and how many parts go with it.
+    pub fn clipboard_told(&self) -> Option<String> {
+        crate::carry::told()
+    }
+
+    pub fn clipboard_parts(&self) -> usize {
+        crate::carry::parts()
+    }
+
+    pub fn clipboard_part(&self, at: usize) -> Option<Vec<u8>> {
+        crate::carry::part(at)
+    }
+
+    /// And the same taken in: what it is, each part, and then all of it.
+    pub fn clipboard_hear(&self, json: &str) -> Result<(), JsError> {
+        crate::carry::hear_of(json).map_err(to_js)
+    }
+
+    pub fn clipboard_take(&self, bytes: Vec<u8>) -> Result<(), JsError> {
+        crate::carry::take_part(bytes).map_err(to_js)
+    }
+
+    pub fn clipboard_all_here(&self) -> Result<(), JsError> {
+        crate::carry::all_here().map_err(to_js)
+    }
+
+    pub fn clipboard_stop(&self) {
+        crate::carry::stop()
+    }
+
+    /// The page's adjustments, to be laid on other photographs
+    /// (`Session::adjustments_told`), and one page's laid on this.
+    pub fn adjustments_told(&self) -> Option<String> {
+        self.inner.adjustments_told()
+    }
+
+    pub fn lay_adjustments(&mut self, told: &str) -> Result<(), JsError> {
+        self.inner.lay_adjustments(told).map_err(to_js)
+    }
+
+    /// Several anchors taken off a path in one step
+    /// (`Session::remove_anchors`): whether anything would be left of it.
+    pub fn remove_anchors(&mut self, id: f64, gone: Vec<u32>) -> Result<bool, JsError> {
+        let gone: Vec<usize> = gone.iter().map(|g| *g as usize).collect();
+        self.inner
+            .remove_anchors(NodeId(id as u64), &gone)
+            .map_err(to_js)
+    }
+
+    /// A path's outline given anew (`Session::set_path`), as JSON.
+    pub fn set_path(
+        &mut self,
+        id: f64,
+        shape_json: &str,
+        label: &str,
+        before: usize,
+    ) -> Result<(), JsError> {
+        let shape = serde_json::from_str(shape_json)
+            .map_err(|e| JsError::new(&format!("bad shape: {e}")))?;
+        self.inner
+            .set_path(NodeId(id as u64), shape, label, before)
+            .map_err(to_js)
+    }
+
+    /// The red of an eye at a point made its own dark (`Session::fix_red_eye`).
+    pub fn fix_red_eye(
+        &mut self,
+        parent: f64,
+        index: usize,
+        x: f32,
+        y: f32,
+    ) -> Result<f64, JsError> {
+        self.inner
+            .fix_red_eye(NodeId(parent as u64), index, x, y)
+            .map(|id| id.0 as f64)
+            .map_err(to_js)
+    }
+
+    /// Another picture put where layer `id`'s is (`Session::replace_picture`).
+    pub fn replace_picture(&mut self, id: f64, bytes: &[u8], name: &str) -> Result<(), JsError> {
+        self.inner
+            .replace_picture(NodeId(id as u64), bytes, name)
             .map_err(to_js)
     }
 
@@ -2089,6 +2271,13 @@ impl WasmSession {
         Session::register_font_beside(name, bytes.to_vec()).map_err(to_js)
     }
 
+    /// The same of one face of a file that may hold several (a Mac's
+    /// `.ttc`), by its PostScript name.
+    pub fn register_font_of(name: &str, bytes: &[u8], postscript: &str) -> Result<String, JsError> {
+        let face = chitrakar_render::text::face_of_collection(bytes.to_vec(), postscript);
+        Session::register_font_beside(name, face).map_err(to_js)
+    }
+
     /// The resolution a picture file says it was made at, or 0 when it
     /// says none (PNG, JPEG, TIFF, PSD).
     pub fn picture_dpi(bytes: &[u8]) -> f64 {
@@ -2275,9 +2464,10 @@ impl WasmSession {
         frames: bool,
         bleed_mm: f32,
         crop_marks: bool,
+        jpeg: u8,
     ) -> Result<Vec<u8>, JsError> {
         self.inner
-            .export_pdf_marked(frames, bleed_mm, crop_marks)
+            .export_pdf_marked(frames, bleed_mm, crop_marks, jpeg)
             .map_err(to_js)
     }
 
@@ -2323,6 +2513,40 @@ impl WasmSession {
             .export_svg()
             .map(String::into_bytes)
             .map_err(to_js)
+    }
+
+    /// The same of a box of the page (`Session::part_of_the_page`).
+    pub fn export_svg_of(&self, x: f32, y: f32, w: f32, h: f32) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .part_of_the_page(x, y, w, h)
+            .and_then(|part| part.export_svg())
+            .map(String::into_bytes)
+            .map_err(to_js)
+    }
+
+    /// A box of the page as a PDF page of its own, bled and marked as the
+    /// whole page is (`export_pdf_marked`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_pdf_of(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        bleed_mm: f32,
+        crop_marks: bool,
+        jpeg: u8,
+    ) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .part_of_the_page(x, y, w, h)
+            .and_then(|part| part.export_pdf_marked(false, bleed_mm, crop_marks, jpeg))
+            .map_err(to_js)
+    }
+
+    /// The em a face is set at for each unit of a text's size
+    /// (`text::em_share`).
+    pub fn em_share(font: &str, bold: bool, italic: bool) -> f32 {
+        chitrakar_render::text::em_share(font, bold, italic)
     }
 
     /// Export a print-ready CMYK TIFF (needs a loaded press profile).

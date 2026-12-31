@@ -988,6 +988,18 @@ body {
   white-space: nowrap;
 }
 
+.tool-options .tool-ratio {
+  width: auto;
+  padding: 0.15rem 0.3rem;
+  font-size: 0.75rem;
+}
+
+.tool-options .fill-swatch {
+  margin-top: 0;
+  width: 2rem;
+  height: 1.35rem;
+}
+
 .tool-option-value {
   min-width: 2.2rem;
   color: var(--text);
@@ -1222,6 +1234,37 @@ body {
 .layer-props .mask-row .mask-button {
   margin: 0;
   white-space: nowrap;
+}
+
+.slider-value {
+  border: 0;
+  margin: -0.1rem -0.25rem;
+  padding: 0.1rem 0.25rem;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: text;
+}
+
+.slider-value:hover {
+  background: var(--bg);
+  outline: 1px solid var(--border);
+}
+
+.slider-typed {
+  box-sizing: border-box;
+  width: 4.2rem;
+  margin: -0.15rem -0.25rem;
+  padding: 0.1rem 0.25rem;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .layer-props .slider-head {
@@ -1920,6 +1963,13 @@ body {
   z-index: 2;
 }
 
+/* Held with the Node tool, to be moved, bent or taken off together. */
+.anchor.held {
+  background: var(--accent);
+  border-color: #fff;
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
 /* The rotation knob sits above the selection, clear of the corner handles
    so the two gestures never compete for the same pixels. */
 .rot-handle {
@@ -2086,6 +2136,24 @@ body {
 .veil {
   position: absolute;
   pointer-events: none;
+}
+
+/* The edges of the frames, over the page: a grey that shows on white and on
+   black, thin enough to stay out of the way. */
+.frame-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 1;
+}
+
+.frame-edges polygon {
+  fill: none;
+  stroke: rgb(128 128 128 / 0.55);
+  stroke-width: 1;
 }
 
 .ants {
@@ -5167,6 +5235,17 @@ button.fold:hover {
   align-self: flex-start;
 }
 
+/* The colours a group is drawn in, a well each. */
+.group-inks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.group-inks input {
+  width: 32px;
+  height: 24px;
+}
+
 /* Preferences › Camera raw: the lens profile files, a row each. */
 .lens-files {
   list-style: none;
@@ -5369,4 +5448,63 @@ button.fold:hover {
 }
 .fallen button {
   margin-top: 8px;
+}
+
+/* The computer's fonts: a name and the words in it, a row each. */
+.modal.font-dialog {
+  width: min(34rem, calc(100vw - 2rem));
+}
+
+.font-dialog input[type="search"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+}
+
+.font-list {
+  list-style: none;
+  margin: 0.6rem 0;
+  padding: 0;
+  height: min(22rem, 50vh);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.font-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.8rem;
+  padding: 0.3rem 0.6rem;
+  cursor: default;
+}
+
+.font-list .font-name {
+  flex: 0 0 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.font-list .font-sample {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 1.15rem;
+  line-height: 1.5;
+}
+
+.font-list li.picked {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.font-list .font-more {
+  opacity: 0.7;
 }

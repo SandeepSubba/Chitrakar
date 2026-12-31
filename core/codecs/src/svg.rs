@@ -15,6 +15,8 @@ use std::fmt::Write;
 
 /// Serialize the document's renderable tree as an SVG string.
 pub fn export_svg(doc: &Document) -> Result<String, DocError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     LAYER_IDS.with(|ids| ids.borrow_mut().clear());
     DEF_IDS.with(|ids| ids.borrow_mut().clear());
     WITHIN.with(|w| w.borrow_mut().clear());
@@ -1251,7 +1253,27 @@ fn write_node(
                         // which is what fill-rule="evenodd" needs to see to
                         // cut a hole rather than paint over it.
                         for ring in subpaths {
-                            for (i, p) in ring.iter().enumerate() {
+                            if ring.curved() {
+                                let (points, handles) = (&ring.points, &ring.handles);
+                                let _ = write!(d, " M{},{}", points[0][0], points[0][1]);
+                                for i in 0..points.len() {
+                                    let j = (i + 1) % points.len();
+                                    let (a, b) = (points[i], points[j]);
+                                    let _ = write!(
+                                        d,
+                                        " C{},{} {},{} {},{}",
+                                        a[0] + handles[i][2],
+                                        a[1] + handles[i][3],
+                                        b[0] + handles[j][0],
+                                        b[1] + handles[j][1],
+                                        b[0],
+                                        b[1]
+                                    );
+                                }
+                                d.push_str(" Z");
+                                continue;
+                            }
+                            for (i, p) in ring.points.iter().enumerate() {
                                 let _ = write!(
                                     d,
                                     "{}{},{}",
@@ -1294,8 +1316,14 @@ fn write_node(
                                     take(p[0] + h[2], p[1] + h[3]);
                                 }
                             }
-                            for p in subpaths.iter().flatten() {
-                                take(p[0], p[1]);
+                            for ring in subpaths {
+                                for (i, p) in ring.points.iter().enumerate() {
+                                    take(p[0], p[1]);
+                                    if let Some(h) = ring.handles.get(i) {
+                                        take(p[0] + h[0], p[1] + h[1]);
+                                        take(p[0] + h[2], p[1] + h[3]);
+                                    }
+                                }
                             }
                             [b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach]
                         };
@@ -1433,14 +1461,17 @@ fn write_node(
                 }
             }
             NodeKind::Raster(raster) => {
-                if let Some(res) = doc.resource(&raster.resource_id) {
+                if let (Some(own), Some(res)) = (
+                    doc.resource(&raster.resource_id),
+                    doc.drawn(&raster.resource_id),
+                ) {
                     if !res.rgba8.is_empty() {
                         if let Ok(png) = crate::encode_png(res.width, res.height, &res.rgba8) {
                             let _ = writeln!(
                                 out,
                                 r#"{pad}<image width="{}" height="{}"{common} href="data:image/png;base64,{}"/>"#,
-                                res.width,
-                                res.height,
+                                own.width,
+                                own.height,
                                 base64(&png)
                             );
                         }
@@ -2173,6 +2204,18 @@ fn effect_filter(
                     r#"<feFlood {}/><feComposite in2="{edge}" operator="in" result="{name}"/>"#,
                     tint(color, *opacity * under_at)
                 );
+                // Round a faded layer it fades with it, and is not under it
+                // (`outline_faded`): as much as the layer at its whole
+                // would have left of it, by its opacity less its cover.
+                let whole = node.opacity * least;
+                if node.opacity < 1.0 {
+                    let _ = write!(
+                        body,
+                        r#"<feComponentTransfer in="SourceAlpha" result="{name}k"><feFuncA type="linear" slope="-1" intercept="{whole}"/></feComponentTransfer><feComposite in="{name}" in2="{name}k" operator="in" result="{name}z"/>"#
+                    );
+                    under.push(format!("{name}z"));
+                    continue;
+                }
                 under.push(name);
             }
             chitrakar_doc::Effect::InnerShadow {
@@ -2517,8 +2560,10 @@ fn write_bands(doc: &Document, bands: &[([f32; 4], AuthoredColor)], pad: &str, o
 
 /// The CSS name for a blend mode: the spec's, hyphenated where it has
 /// two words.
+/// One of Photoshop's own is the nearest the spec has, which the export
+/// window says.
 fn css_blend(mode: BlendMode) -> &'static str {
-    match mode {
+    match mode.in_the_spec() {
         BlendMode::Normal => "normal",
         BlendMode::Multiply => "multiply",
         BlendMode::Screen => "screen",
@@ -2535,6 +2580,7 @@ fn css_blend(mode: BlendMode) -> &'static str {
         BlendMode::Saturation => "saturation",
         BlendMode::Color => "color",
         BlendMode::Luminosity => "luminosity",
+        _ => "normal",
     }
 }
 
@@ -3729,6 +3775,7 @@ mod tests {
             font: None,
             size: None,
             baseline: None,
+            list: None,
         }];
         doc.apply(Command::AddNode {
             parent: root,
@@ -3864,6 +3911,7 @@ mod tests {
             font: Some("Svg Run Tall".into()),
             size: None,
             baseline: None,
+            list: None,
         }];
         let block = chitrakar_render::text::em_of(&spec.styling_under(None));
         let run = chitrakar_render::text::em_of(&spec.styling_under(Some(&spec.runs[0])));
@@ -4732,6 +4780,7 @@ mod tests {
                 radii: vec![36.0, 6.0, 4.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -4835,6 +4884,7 @@ mod tests {
                 radii: vec![4.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [3.3, 5.1],
                 heal: false,
@@ -5014,6 +5064,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [10.0, 0.0],
                 heal: false,
@@ -5303,6 +5354,7 @@ mod tests {
                         radii: vec![10.0],
                         color: RED,
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: true,
                         source: [0.0, 0.0],
                         heal: false,
@@ -6130,6 +6182,7 @@ mod tests {
                 radii: vec![7.0],
                 color: srgb(0.0, 0.0, 0.0),
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-31.0, 0.0],
                 heal: false,
@@ -6457,7 +6510,9 @@ mod tests {
                         [0.0; 4],
                         [0.0; 4],
                     ],
-                    subpaths: vec![vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]],
+                    subpaths: vec![
+                        vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]].into()
+                    ],
                 },
                 BLUE,
             ),
@@ -7644,8 +7699,9 @@ mod tests {
                 );
             }
             if matches!(effect, chitrakar_doc::Effect::Outline { .. }) {
+                // (With its base, as faded as that and no more.)
                 let a = read[(50 * 140 + 37) * 4 + 3] as f32 / 255.0;
-                assert!(a > 0.55, "outlined over its base: {a}");
+                assert!((a - 0.4).abs() < 0.02, "outlined over its base: {a}");
             }
         }
     }
@@ -7748,7 +7804,11 @@ mod tests {
             export_svg(&doc).unwrap()
         };
         assert!(out("Room שלום\t50 euro").contains("שלום\u{200E}\t\u{200E}50"));
-        assert!(out("Room\t50 euro").contains("Room\t50"));
+        // (What is after it starts its column, said where; the tab stays, for
+        // whoever copies the words.)
+        let plain = out("Room\t50 euro");
+        assert!(plain.contains("Room\t</tspan>"), "{plain}");
+        assert!(plain.contains(">50 euro<") && !plain.contains('\u{200E}'));
     }
 
     /// A line whose paragraph starts in Hebrew is ordered right to left
@@ -8065,6 +8125,7 @@ mod tests {
                 radii: vec![3.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-20.0, 0.0],
                 heal: false,
@@ -8170,6 +8231,7 @@ mod tests {
                     radii: radii.to_vec(),
                     color,
                     softness,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,

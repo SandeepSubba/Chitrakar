@@ -277,6 +277,55 @@ pub fn build(res: &Resource) -> Pyramid {
     }
 }
 
+/// A picture at half its size, as a picture: what is drawn in place of one
+/// there is no room to hold whole (`Document::keep_small`).
+pub fn half(res: &Resource) -> Resource {
+    let mut lut = [0f32; 256];
+    for (v, out) in lut.iter_mut().enumerate() {
+        *out = chitrakar_color::srgb_to_linear(v as f32 / 255.0);
+    }
+    let (w, h) = (res.width as usize, res.height as usize);
+    let (hw, hh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    let mut rgba8 = Vec::with_capacity(hw * hh * 4);
+    for y in 0..hh {
+        for x in 0..hw {
+            let (mut sum, mut n) = ([0f32; 4], 0f32);
+            for sy in 2 * y..(2 * y + 2).min(h) {
+                for sx in 2 * x..(2 * x + 2).min(w) {
+                    let p = &res.rgba8[(sy * w + sx) * 4..][..4];
+                    let a = p[3] as f32 / 255.0;
+                    for c in 0..3 {
+                        sum[c] += lut[p[c] as usize] * a;
+                    }
+                    sum[3] += a;
+                    n += 1.0;
+                }
+            }
+            let [r, g, b, a] = sum.map(|v| v / n.max(1.0));
+            rgba8.extend_from_slice(&chitrakar_color::LinearRgba { r, g, b, a }.to_srgb8());
+        }
+    }
+    Resource {
+        width: hw as u32,
+        height: hh as u32,
+        rgba8: Arc::new(rgba8),
+        capture: None,
+    }
+}
+
+/// The levels kept of these pictures let go of: what they were drawn for has
+/// gone, and they are drawn by nothing else (or are made again if they are).
+pub fn forget<'a>(ids: impl Iterator<Item = &'a String>) {
+    let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(kept) = guard.as_mut() else { return };
+    for id in ids {
+        if let Some((gone, _)) = kept.by_id.remove(id) {
+            kept.order.retain(|k| k != id);
+            kept.bytes -= gone.bytes();
+        }
+    }
+}
+
 /// A picture's size and a few thousand of its bytes, spread across it.
 /// Levels kept under an id are checked to have been made from a picture
 /// like the one asking (`Resource::fingerprint`) before they are handed

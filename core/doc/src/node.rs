@@ -12,6 +12,10 @@ use std::sync::Arc;
 /// `mix-blend-mode` and PDF's `/BM` say too — so a page blends the same
 /// way in the engine and in what it exports.
 ///
+/// The last seven are Photoshop's and no part of the spec: a file of
+/// either kind says the nearest it has ([`BlendMode::in_the_spec`]), or
+/// is given a picture.
+///
 /// Additive: the three that existed keep their names, and a document
 /// written before the rest still reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,6 +46,38 @@ pub enum BlendMode {
     Saturation,
     Color,
     Luminosity,
+    /// The two added, less white.
+    LinearBurn,
+    /// The two added: light on light. Photoshop's Linear Dodge (Add).
+    LinearDodge,
+    /// Colour burn where the layer is dark and colour dodge where it is
+    /// light.
+    VividLight,
+    /// The backdrop moved by as far as the layer is from its middle: the
+    /// one a picture's detail, kept apart from its tones, is laid back by.
+    LinearLight,
+    /// Darken where the layer is dark and lighten where it is light.
+    PinLight,
+    /// The backdrop less the layer.
+    Subtract,
+    /// The backdrop over the layer.
+    Divide,
+}
+
+impl BlendMode {
+    /// Itself, or for one the spec does not have the nearest it does.
+    pub fn in_the_spec(self) -> BlendMode {
+        match self {
+            BlendMode::LinearBurn => BlendMode::ColorBurn,
+            BlendMode::LinearDodge => BlendMode::Screen,
+            BlendMode::VividLight | BlendMode::LinearLight | BlendMode::PinLight => {
+                BlendMode::HardLight
+            }
+            BlendMode::Subtract => BlendMode::Difference,
+            BlendMode::Divide => BlendMode::ColorDodge,
+            own => own,
+        }
+    }
 }
 
 /// 2D affine transform (row-major 2×3: `[a c e; b d f]` maps column vector
@@ -415,6 +451,12 @@ pub struct PaintStroke {
     /// written before softness existed reads as a hard one.
     #[serde(default)]
     pub softness: f32,
+    /// How much of itself the stroke lays, or takes off, where it covers
+    /// a pixel whole: 1 is all of it. Over the stroke, not a dab at a
+    /// time, so one that crosses itself is no stronger where it did.
+    /// Additive, so a stroke written before it existed lays all.
+    #[serde(default = "PaintStroke::whole")]
+    pub opacity: f32,
     /// Takes paint off the layer instead of laying it down.
     #[serde(default)]
     pub erase: bool,
@@ -465,6 +507,8 @@ pub mod strokes_written {
         radii: &'a [f32],
         color: &'a AuthoredColor,
         softness: f32,
+        #[serde(skip_serializing_if = "PaintStroke::is_whole")]
+        opacity: f32,
         erase: bool,
         source: [f32; 2],
         heal: bool,
@@ -481,6 +525,8 @@ pub mod strokes_written {
         color: AuthoredColor,
         #[serde(default)]
         softness: f32,
+        #[serde(default = "PaintStroke::whole")]
+        opacity: f32,
         #[serde(default)]
         erase: bool,
         #[serde(default)]
@@ -508,6 +554,7 @@ pub mod strokes_written {
                 radii: &s.radii,
                 color: &s.color,
                 softness: s.softness,
+                opacity: s.opacity,
                 erase: s.erase,
                 source: s.source,
                 heal: s.heal,
@@ -549,6 +596,7 @@ pub mod strokes_written {
                         radii: r.radii,
                         color: r.color,
                         softness: r.softness,
+                        opacity: r.opacity,
                         erase: r.erase,
                         source: r.source,
                         heal: r.heal,
@@ -559,6 +607,26 @@ pub mod strokes_written {
             }
         }
         from.deserialize_seq(Strokes)
+    }
+}
+
+impl PaintStroke {
+    fn whole() -> f32 {
+        1.0
+    }
+
+    fn is_whole(v: &f32) -> bool {
+        *v == 1.0
+    }
+
+    /// How much of itself it lays, held to what there can be; a number
+    /// that is no number is all of it.
+    pub fn laid(&self) -> f32 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -641,6 +709,119 @@ impl PaintStroke {
     }
 }
 
+/// One more outline of a path, always closed: its anchors, and a handle
+/// pair for each as `VectorShape::Path::handles` has them, or none where
+/// every side is straight.
+///
+/// Written as a list of anchors where it is straight, which is all it once
+/// was, and as both where it is not.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ring {
+    pub points: Vec<[f32; 2]>,
+    pub handles: Vec<[f32; 4]>,
+}
+
+impl Ring {
+    pub fn new(points: Vec<[f32; 2]>, handles: Vec<[f32; 4]>) -> Ring {
+        Ring { points, handles }
+    }
+
+    /// Whether any of its sides bends.
+    pub fn curved(&self) -> bool {
+        self.handles.len() == self.points.len()
+            && self
+                .handles
+                .iter()
+                .any(|h| h.iter().any(|v| v.abs() > 1e-6))
+    }
+
+    /// With every anchor put through `at`, and its handles, which are
+    /// offsets, through the same less its shift.
+    pub fn mapped(&self, at: impl Fn([f32; 2]) -> [f32; 2]) -> Ring {
+        let zero = at([0.0, 0.0]);
+        let turn = |x: f32, y: f32| {
+            let p = at([x, y]);
+            [p[0] - zero[0], p[1] - zero[1]]
+        };
+        Ring {
+            points: self.points.iter().map(|p| at(*p)).collect(),
+            handles: self
+                .handles
+                .iter()
+                .map(|h| {
+                    let (a, b) = (turn(h[0], h[1]), turn(h[2], h[3]));
+                    [a[0], a[1], b[0], b[1]]
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<Vec<[f32; 2]>> for Ring {
+    fn from(points: Vec<[f32; 2]>) -> Ring {
+        Ring {
+            points,
+            handles: Vec::new(),
+        }
+    }
+}
+
+impl FromIterator<[f32; 2]> for Ring {
+    fn from_iter<I: IntoIterator<Item = [f32; 2]>>(points: I) -> Ring {
+        points.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl Serialize for Ring {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if !self.curved() {
+            return self.points.serialize(to);
+        }
+        let mut both = to.serialize_struct("Ring", 2)?;
+        both.serialize_field("points", &self.points)?;
+        both.serialize_field("handles", &self.handles)?;
+        both.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Ring {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Ring, D::Error> {
+        struct Either;
+        impl<'de> serde::de::Visitor<'de> for Either {
+            type Value = Ring;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an outline's anchors, or its anchors and their handles")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Ring, A::Error> {
+                let mut points = Vec::new();
+                while let Some(p) = seq.next_element()? {
+                    points.push(p);
+                }
+                Ok(Ring::from(points))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Ring, A::Error> {
+                let mut ring = Ring::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "points" => ring.points = map.next_value()?,
+                        "handles" => ring.handles = map.next_value()?,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                // Handles for other anchors than these are none.
+                if ring.handles.len() != ring.points.len() {
+                    ring.handles = Vec::new();
+                }
+                Ok(ring)
+            }
+        }
+        from.deserialize_any(Either)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VectorShape {
     Rect {
@@ -673,9 +854,10 @@ pub enum VectorShape {
         /// even-odd across all of them, so a ring inside another cuts a
         /// hole and a ring beside it is a second island — which is what
         /// makes a compound path, and what a boolean operation produces.
-        /// Straight-sided: only the main ring carries curves. Additive.
+        /// Each with handles of its own where it bends ([`Ring`]); a file
+        /// from before they could has only straight ones. Additive.
         #[serde(default)]
-        subpaths: Vec<Vec<[f32; 2]>>,
+        subpaths: Vec<Ring>,
     },
     /// A regular polygon, or a star: `points` corners (3..=100) round an
     /// ellipse of `rx` by `ry`, in the same box an ellipse of that size
@@ -1288,16 +1470,24 @@ pub enum Adjustment {
         #[serde(default)]
         colorize: bool,
     },
-    /// Levels, in linear light like every adjustment here: the input
-    /// range `in_black..in_white` is stretched to 0..1, a gamma lifts or
-    /// sinks the midtones (above 1 lightens), and the result lands in
-    /// `out_black..out_white`.
+    /// Levels: the input range `in_black..in_white` is stretched to
+    /// 0..1, a gamma lifts or sinks the midtones (above 1 lightens), and
+    /// the result lands in `out_black..out_white`.
+    ///
+    /// With `shown`, all of it on the values a device shows, which is
+    /// what the graph over the sliders is of and what every other
+    /// editor's does: a black point brought up in light was half as
+    /// strong again in the shadows as the same one in Photoshop. Without
+    /// it, in linear light, which is how a document from before it was
+    /// has its own, and it goes on looking as it did.
     Levels {
         in_black: f32,
         in_white: f32,
         gamma: f32,
         out_black: f32,
         out_white: f32,
+        #[serde(default)]
+        shown: bool,
     },
     /// A tone curve through `points` (input, output), both 0..1 in the
     /// display encoding — the way every photo editor draws one, so the
@@ -1324,9 +1514,18 @@ pub enum Adjustment {
     /// other way a light source strays, green against magenta. Both act
     /// on the linear channels, which is where a light's colour actually
     /// lives.
+    ///
+    /// With `whole` they are powers rather than shares: from end to end the
+    /// temperature takes red against blue eight times either way, which is
+    /// as far as candlelight wants, and a grey stays as bright as it was.
+    /// Without it, as in a document from before it was, a channel is taken
+    /// half way up or down at the most and the brightness goes with it: a
+    /// room lit by a lamp could not be made neutral at all.
     WhiteBalance {
         temperature: f32,
         tint: f32,
+        #[serde(default)]
+        whole: bool,
     },
     /// Saturation that leaves the already-vivid alone: the further a
     /// colour is from grey, the less of the change it takes. That is
@@ -1902,6 +2101,12 @@ pub struct StyleRun {
     /// written before this sat on the baseline.
     #[serde(default)]
     pub baseline: Option<f32>,
+    /// Whether the paragraphs the run is in are the items of a list, and how
+    /// each is marked, where that is not as the block says
+    /// ([`TextSpec::paragraph_lists`]): some of a block's paragraphs a list
+    /// and the rest not. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<TextList>,
 }
 
 /// The furthest a run is raised or lowered, in its own size.
@@ -1921,6 +2126,7 @@ impl StyleRun {
             font: None,
             size: None,
             baseline: None,
+            list: None,
         }
     }
 
@@ -1944,6 +2150,7 @@ impl StyleRun {
             || self.font.is_some()
             || self.size.is_some()
             || self.baseline.is_some()
+            || self.list.is_some()
     }
 }
 
@@ -1983,17 +2190,54 @@ impl TextSpec {
         let mut item = 0usize;
         self.text
             .split('\n')
-            .map(|paragraph| {
-                if self.list == TextList::None || paragraph.is_empty() {
+            .zip(self.paragraph_lists())
+            .map(|(paragraph, list)| {
+                if paragraph.is_empty() {
                     return None;
                 }
-                item += 1;
-                Some(match self.list {
-                    TextList::Bullet => "\u{2022}".to_string(),
-                    _ => format!("{item}."),
-                })
+                match list {
+                    // (A paragraph that is no item ends the list: the next
+                    // is counted from one.)
+                    TextList::None => {
+                        item = 0;
+                        None
+                    }
+                    TextList::Bullet => Some("\u{2022}".to_string()),
+                    TextList::Numbered => {
+                        item += 1;
+                        Some(format!("{item}."))
+                    }
+                }
             })
             .collect()
+    }
+
+    /// What each paragraph is, in order: what the first run in it that says
+    /// so says, or else what the block does.
+    pub fn paragraph_lists(&self) -> Vec<TextList> {
+        let mut at = 0usize;
+        self.text
+            .split('\n')
+            .map(|paragraph| {
+                let (from, to) = (at, at + paragraph.len());
+                at = to + 1;
+                self.runs
+                    .iter()
+                    .filter(|r| r.list.is_some() && r.start < to && r.end > from)
+                    .min_by_key(|r| r.start)
+                    .and_then(|r| r.list)
+                    .unwrap_or(self.list)
+            })
+            .collect()
+    }
+
+    /// Whether any paragraph is an item of a list.
+    pub fn has_list(&self) -> bool {
+        self.list != TextList::None
+            || self
+                .runs
+                .iter()
+                .any(|r| r.list.is_some_and(|l| l != TextList::None))
     }
 
     /// The line height actually used, guarded against a zero or negative
@@ -2815,7 +3059,7 @@ impl Mask {
     pub fn is_soft(&self) -> bool {
         self.feather > 0.0
             || matches!(&self.kind, MaskKind::Painted { strokes } if strokes.iter().any(|s| {
-                s.softness > 0.0 || s.clip.as_ref().is_some_and(|c| c.is_soft())
+                s.softness > 0.0 || s.laid() < 1.0 || s.clip.as_ref().is_some_and(|c| c.is_soft())
             }))
     }
 

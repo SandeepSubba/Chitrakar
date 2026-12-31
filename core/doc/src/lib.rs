@@ -14,10 +14,10 @@ pub use node::{
     bevel_light, bevel_shares, conic_turn, convex, focal_offset, focal_ramp, invert_axes,
     round_corners, spread_gain, stroke_align, stroke_lies_under, Adjustment, BevelLight, BlendMode,
     Developed, Effect, Filter, Gradient, GradientStop, Grading, Guide, Marker, Mask, MaskKind,
-    Node, NodeKind, PaintStroke, Pin, Pinning, Projective, RasterRef, RawDevelop, Rounded, Spread,
-    Stroke, StrokeAlign, StrokeCap, StrokeJoin, StyleRun, TextAlign, TextList, TextSpec, Transform,
-    VectorShape, BASELINE_MOST, BEVEL_DEPTH_MOST, LUMA, MARKER_LENGTH, MARKER_REACH, MITER_LIMIT,
-    SPREAD_MOST,
+    Node, NodeKind, PaintStroke, Pin, Pinning, Projective, RasterRef, RawDevelop, Ring, Rounded,
+    Spread, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StyleRun, TextAlign, TextList, TextSpec,
+    Transform, VectorShape, BASELINE_MOST, BEVEL_DEPTH_MOST, LUMA, MARKER_LENGTH, MARKER_REACH,
+    MITER_LIMIT, SPREAD_MOST,
 };
 
 use chitrakar_color::ColorMode;
@@ -335,6 +335,11 @@ pub struct Document {
     /// them for good.
     #[serde(skip)]
     unread: HashMap<String, std::sync::Arc<Vec<u8>>>,
+    /// Each of those at a smaller size, where there was room for that, to be
+    /// drawn in its place: a page of twenty-four photographs opened with
+    /// seven of them missing.
+    #[serde(skip)]
+    small: HashMap<String, Resource>,
     #[serde(skip)]
     cmyk_profile_bytes: Option<Vec<u8>>,
     #[serde(skip)]
@@ -792,6 +797,12 @@ pub struct Capture {
     pub iso: u32,
     /// Exposure compensation in stops, as a fraction.
     pub bias: Option<[i32; 2]>,
+    /// Who took it, and whose it is, as they had the camera or another
+    /// program write it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub artist: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub copyright: String,
 }
 
 impl Capture {
@@ -890,6 +901,7 @@ impl Document {
             parents_built: true,
             parents_read: std::sync::OnceLock::new(),
             unread: HashMap::new(),
+            small: HashMap::new(),
             cmyk_profile_bytes: None,
             cmyk_cms: None,
             guides: Vec::new(),
@@ -1106,6 +1118,148 @@ impl Document {
             .get(id)
             .filter(|r| r.rgba8.is_empty())
             .and(self.unread.get(id))
+    }
+
+    /// The same picture at a smaller size, to be drawn where its own pixels
+    /// are kept unread.
+    pub fn keep_small(&mut self, id: &str, small: Resource) {
+        if self.unread(id).is_some() {
+            self.small.insert(id.to_string(), small);
+        }
+    }
+
+    /// The pixels a picture is drawn from: its own, or the smaller ones kept
+    /// for one whose own are unread (`keep_small`). A picture of its own size
+    /// either way, so what draws it carries these to that.
+    pub fn drawn(&self, id: &str) -> Option<&Resource> {
+        match self.unread(id) {
+            Some(_) => self.small.get(id).or(self.resources.get(id)),
+            None => self.resources.get(id),
+        }
+    }
+
+    /// The document with each run of layers held to one that has a blend or
+    /// a fade of its own made the group it is drawn as: that layer plain and
+    /// whole inside it with what is held to it, and the blend and the fade
+    /// the group's. So an adjustment held to a photograph on Screen works on
+    /// that photograph, as it does everywhere else a layer can be held to
+    /// another; it worked on the page the two made. `None` where there is
+    /// none, which is nearly always.
+    ///
+    /// Not where the page itself is what a layer of the run works on or
+    /// reads (one held to an adjustment, a clone layer), nor where a live
+    /// copy draws one of them by itself.
+    pub fn runs_as_groups(&self) -> Option<Document> {
+        let plain = |n: &Node| {
+            matches!(
+                n.kind,
+                NodeKind::Vector { .. }
+                    | NodeKind::Raster(_)
+                    | NodeKind::Text(_)
+                    | NodeKind::Paint { .. }
+                    | NodeKind::Group
+            )
+        };
+        let mut runs: Vec<(NodeId, usize, usize)> = Vec::new();
+        for (parent, kids) in &self.children {
+            let held = |k: usize| {
+                kids.get(k)
+                    .and_then(|c| self.nodes.get(c))
+                    .is_some_and(|n| n.clipped)
+            };
+            let mut i = 0;
+            while i < kids.len() {
+                let mut end = i + 1;
+                while held(end) {
+                    end += 1;
+                }
+                let base = self.nodes.get(&kids[i]);
+                if end > i + 1
+                    && base.is_some_and(|b| {
+                        b.visible
+                            && b.opacity > 0.0
+                            && (b.blend != BlendMode::Normal || b.opacity < 1.0)
+                            && plain(b)
+                    })
+                    && kids[i + 1..end]
+                        .iter()
+                        .filter_map(|c| self.nodes.get(c))
+                        .any(|n| n.visible)
+                    && !kids[i + 1..end]
+                        .iter()
+                        .filter_map(|c| self.nodes.get(c))
+                        .any(|n| {
+                            matches!(n.kind, NodeKind::Clone { .. } | NodeKind::Instance { .. })
+                        })
+                {
+                    runs.push((*parent, i, end));
+                }
+                i = end;
+            }
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        let mut copies: Vec<(NodeId, NodeId)> = Vec::new();
+        for (id, node) in &self.nodes {
+            if let NodeKind::Instance { of, replaces } = &node.kind {
+                copies.push((*id, *of));
+                runs.retain(|(parent, i, end)| {
+                    self.children
+                        .get(parent)
+                        .is_some_and(|kids| !kids[*i..*end].iter().any(|k| replaces.contains(k)))
+                });
+            }
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        let mut doc = self.clone();
+        // From the last of a list back, so the places before it stand.
+        runs.sort_unstable_by_key(|(_, i, _)| std::cmp::Reverse(*i));
+        for (parent, i, end) in runs {
+            let Some(kids) = doc.children.get_mut(&parent) else {
+                continue;
+            };
+            let run: Vec<NodeId> = kids[i..end].to_vec();
+            // An id no layer has, the same each time it is asked.
+            let id = NodeId(u64::MAX - run[0].0);
+            if doc.nodes.contains_key(&id) {
+                continue;
+            }
+            kids.splice(i..end, [id]);
+            let Some(base) = doc.nodes.get_mut(&run[0]) else {
+                continue;
+            };
+            let mut group = Node::group(&base.name);
+            group.blend = std::mem::replace(&mut base.blend, BlendMode::Normal);
+            group.opacity = std::mem::replace(&mut base.opacity, 1.0);
+            base.clipped = false;
+            // A copy of it alone is drawn as it was, with them its own.
+            for (copy, _) in copies.iter().filter(|(_, of)| *of == run[0]) {
+                if let Some(copy) = doc.nodes.get_mut(copy) {
+                    copy.opacity *= group.opacity;
+                    if copy.blend == BlendMode::Normal {
+                        copy.blend = group.blend;
+                    }
+                }
+            }
+            doc.nodes.insert(id, group);
+            doc.children.insert(id, run);
+        }
+        // What is worked out from the lists is worked out again.
+        doc.parents = HashMap::new();
+        doc.parents_built = false;
+        doc.parents_read = std::sync::OnceLock::new();
+        doc.nesting = None;
+        doc.copied = None;
+        doc.drawn = None;
+        Some(doc)
+    }
+
+    /// Whether a picture is drawn from a smaller copy of itself (`drawn`).
+    pub fn drawn_small(&self, id: &str) -> bool {
+        self.unread(id).is_some() && self.small.contains_key(id)
     }
 
     pub fn restore_resource_bytes(&mut self, id: &str, rgba8: Vec<u8>) -> bool {
@@ -2044,6 +2198,7 @@ impl Document {
             | Command::SetBlendMode { .. }
             | Command::SetTransform { .. }
             | Command::SetGuides { .. }
+            | Command::SetDpi { .. }
             // A comp keeps where layers were, and no colour.
             | Command::SetComps { .. }
             // A kept style holds its colours flat, so a palette change
@@ -2761,6 +2916,10 @@ impl Document {
                     styles: styles_were,
                 });
                 Ok(Command::Batch(cmds))
+            }
+            Command::SetDpi { dpi } => {
+                let prev = std::mem::replace(&mut self.meta.dpi, dpi);
+                Ok(Command::SetDpi { dpi: prev })
             }
             Command::SetGuides { guides } => {
                 let prev = std::mem::replace(&mut self.guides, guides);
@@ -3488,6 +3647,12 @@ pub enum Command {
         id: NodeId,
         effects: Vec<Effect>,
     },
+    /// The page's pixels an inch: what a millimetre of it is. Nothing on
+    /// it moves; with the page resampled it is one step, which taken back
+    /// leaves it the size on paper it was.
+    SetDpi {
+        dpi: f32,
+    },
     /// Replace the document's guides. Whole-list, like effects: adding,
     /// moving and clearing one are then the same command with the same
     /// obvious inverse.
@@ -3732,6 +3897,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0, 0.0],
             heal: false,
@@ -4114,6 +4280,7 @@ mod tests {
             font: None,
             size: Some(size),
             baseline,
+            list: None,
         };
         spec.runs = vec![run(28.8, Some(0.33))];
         let big = TextLook::of(&TextSpec::new("Heading", 96.0, black.clone()));
@@ -6210,6 +6377,7 @@ mod tests {
                     radii: vec![2.0],
                     color: stale.clone(),
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,
@@ -6421,6 +6589,7 @@ mod tests {
                     a: 1.0,
                 },
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,

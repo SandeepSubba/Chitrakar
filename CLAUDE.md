@@ -39,7 +39,8 @@ ICC profile (`core/codecs`).
   `core/render` and `adjusted` in `core/gpu/src/shader.wgsl`. Change both
   in one commit; the GPU audits catch drift, and skip without an adapter
   (`apt-get install mesa-vulkan-drivers` gives llvmpipe locally). The
-  tone sliders (brightness, contrast, lightness, shadows/highlights) work
+  tone sliders (brightness, contrast, lightness, shadows/highlights, and
+  Levels made since `Levels::shown`) work
   on the values a device shows and keep black and white; exposure and
   the vignette are gains in light. Sharpen pushes brightness as shown,
   eased before either end (`edged`); grain is laid on as shown,
@@ -47,6 +48,10 @@ ICC profile (`core/codecs`).
   on the middle grey a screen shows (128, what Overlay leaves alone),
   and find edges reads the channels as shown (`seen`). The same holds for
   filters in `fs_blur_down` and the filter arm of the shader.
+- A run of layers clipped to one with a blend or a fade is drawn as a group:
+  every renderer and exporter starts from `Document::runs_as_groups`. A
+  picture's pixels are read through `Document::drawn`, which may answer with
+  a copy at half its size where there was no room to open it whole.
 - Old `.chitra` files must keep loading: new node kinds/fields are additive
   with `#[serde(default)]`.
 
@@ -168,6 +173,15 @@ and handles the vector Brush keeps of a stroke; and
 temperature scale, histogram and clipping; and
 `app/e2e/chitraFile.test.mjs` over `src/chitraFile.ts`, which joins and
 takes apart the ZIP of a document too large for the engine to hold twice.
+
+Fonts: the editor carries a few DejaVu faces, and the Font list ends in
+the computer's own. `app/src/localFonts.ts` asks for them (Chrome's
+`queryLocalFonts`, or the shell's `system_fonts.rs`), `FontDialog.tsx`
+shows them, and one used is registered with the engine
+(`register_font_of`, out of a `.ttc` where it is in one) and kept in
+IndexedDB for the next visit. An SVG's text is set in whatever is
+registered, and `core/codecs/src/svg_labels.rs` turns a diagram's
+`<foreignObject>` labels into text before it is read.
 
 The keyboard has three shared pieces in `app/src`: `windowFocus.ts`
 watches the page for windows (a dialog's scrim, the phone's drawer, the
@@ -344,15 +358,19 @@ browser's decoder (`app/src/picture.ts`); `Set` writes @1x, @2x and
 @3x in one press, and a Long edge in pixels (`prefs.exportLongEdge`)
 sizes a photograph for elsewhere; a JPEG carries the photograph's
 camera data as EXIF (`Resource::capture`, read from a camera's JPEG
-or a raw file, `core/codecs/src/exif.rs`; never GPS); File › Develop and export raws… (`BatchDialog.tsx`) does a
-shoot at a time, each raw on an engine of its own; both lay on a
+or a raw file, `core/codecs/src/exif.rs`; never GPS); File › Export many photographs… (`BatchDialog.tsx`) does a
+shoot at a time, raws and pictures, each on an engine of its own, with the
+page's adjustments where asked (`Session::lay_adjustments`); both lay on a
 watermark when asked (`prefs.exportWatermark`, `WatermarkRow.tsx`,
 `Session::set_output_watermark`, laid on in `render_scaled` and never
 put in the document);
 `prefs.exportSetups` keeps a window's answers by name
 as chips above the formats; the area "Each kept region" writes a file per
 region the document keeps by name (`Session::kept_region_png` reads one
-where it is kept, so exporting moves neither the selection nor history). Above four megapixels it waits to be asked. Two exports
+where it is kept, so exporting moves neither the selection nor history). Above four megapixels it waits to be asked. A PDF's photographs are
+JPEGs (`prefs.pdfPictures`, `PrintMarks::jpeg`; told from drawings by
+`like_a_photograph`), and File › Print… prints the page's picture from a
+frame of its own (`printPage`). Two exports
 are still menu rows and should stay that way: a frame's export multiple
 and its name are the *document's* (`export_scale`), which the window's
 own scale cannot express.
@@ -364,7 +382,8 @@ by name for a camera's raw file, which is a TIFF inside), read by Place,
 Open (a non-`.chitra` opens as a new document named after it), drops,
 shares and the shell's "Open with". The readers are the engine's, in
 `core/codecs`: `tiff_import.rs` (bits, CMYK, ICC), `psd.rs` (our own:
-layers, groups, masks, blend modes; what it cannot keep goes to
+layers, groups, masks, blend modes, and by `psd_looks.rs` its adjustment
+layers and effects as ours; what it cannot keep goes to
 `Session::import_notes` and Photoshop's composite comes in hidden beside
 the layers), `core/pdfin` (its own WASM module, `chitrakar-pdf-in`,
 which `app/src/pdf.ts` fetches only when a PDF is first opened: `hayro`

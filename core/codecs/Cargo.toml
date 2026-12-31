@@ -13,6 +13,8 @@ chitrakar-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# (Already in the build as `image`'s own.)
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # The JPEG decoder `image` already carries, asked directly for a CMYK
 # JPEG's inks, which `image` turns into RGB the plain way before a

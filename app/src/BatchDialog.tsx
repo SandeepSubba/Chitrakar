@@ -1,9 +1,10 @@
 /**
- * A shoot developed and sent out in one go: raw files chosen together,
+ * A shoot sent out in one go: photographs chosen together, the raw ones
  * each developed with the same settings (the plain development or one
- * kept by name) and written as a JPEG — at a long edge, sharpened for a
- * screen, carrying its camera's data — without one of them being opened
- * on the page. What a raw developer's batch export is.
+ * kept by name), the page's own adjustments laid on each where asked, and
+ * all written as JPEGs — at a long edge, sharpened for a screen, carrying
+ * their cameras' data — without one of them being opened on the page.
+ * What a raw developer's batch export is.
  *
  * Each photograph is developed on a session of its own (an engine of
  * its own, made and let go of per file), so the page's document is not
@@ -14,9 +15,10 @@
  */
 import { confirmed } from "./ask";
 import { whileHeld } from "./leaving";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { withDefaults, type DevelopPreset } from "./develop";
-import { said } from "./imports";
+import { importKind, said } from "./imports";
+import { enginePicture } from "./picture";
 import { WasmSession } from "./engine";
 import { ShareAgain, type Outgoing } from "./files";
 import { developElsewhere } from "./developer";
@@ -45,22 +47,42 @@ const SHARPEN: [string, number][] = [
 export async function developToJpeg(
   file: BatchFile,
   settings: string,
-  opts: { longEdge: number; quality: number; sharpen: number; cameraData: boolean; watermark: string },
+  opts: {
+    longEdge: number;
+    quality: number;
+    sharpen: number;
+    cameraData: boolean;
+    watermark: string;
+    /** The page's adjustments, to be laid on it. */
+    adjustments: string | null;
+  },
 ): Promise<Outgoing & { smaller: string | null }> {
   const raw = await file.read();
-  const packed = await readRaw(raw);
+  const isRaw = (importKind(file.name, raw) ?? "picture") === "raw";
+  const packed = isRaw ? await readRaw(raw) : null;
+  const picture = isRaw ? null : await enginePicture(raw, "");
   const temp = new WasmSession(1, 1, false);
   try {
-    await giveLensProfiles(temp);
-    temp.raw_open(packed, raw, file.name);
-    // On every core where the page can wait for them (the develop
-    // worker), else here.
-    const got = await developElsewhere(packed, file.name, settings, await lensProfileTexts());
-    if (got) temp.place_raw_pixels(got.rgba, got.width, got.height, settings);
-    else temp.place_raw(settings);
-    // One larger than a page can be was placed taken down to fit.
-    const taken = (JSON.parse(temp.import_notes()) as string[]).length > 0;
-    temp.raw_close();
+    if (packed) {
+      await giveLensProfiles(temp);
+      temp.raw_open(packed, raw, file.name);
+      // On every core where the page can wait for them (the develop
+      // worker), else here.
+      const got = await developElsewhere(packed, file.name, settings, await lensProfileTexts());
+      if (got) temp.place_raw_pixels(got.rgba, got.width, got.height, settings);
+      else temp.place_raw(settings);
+    } else if (picture) {
+      temp.place_image(picture, file.name);
+      const dpi = WasmSession.picture_dpi(raw);
+      if (dpi > 0) temp.set_dpi(dpi);
+    }
+    // One larger than a page can be was placed taken down to fit; and one
+    // whose file is cut short is said, or it went out half grey unseen.
+    const notes = JSON.parse(temp.import_notes()) as string[];
+    const cut = notes.find((n) => n.startsWith("its file ends"));
+    const taken = notes.some((n) => n !== cut);
+    if (packed) temp.raw_close();
+    if (opts.adjustments) temp.lay_adjustments(opts.adjustments);
     const long = Math.max(temp.width, temp.height, 1);
     const scale = opts.longEdge > 0 ? Math.min(1, opts.longEdge / long) : 1;
     temp.set_output_sharpen(opts.sharpen);
@@ -69,12 +91,14 @@ export async function developToJpeg(
     if (opts.cameraData) bytes = temp.jpeg_with_capture(bytes);
     const base = file.name.replace(/\.[^.]+$/, "");
     const edge = opts.longEdge > 0 && scale < 1 ? `-${opts.longEdge}` : "";
-    const smaller =
-      taken && scale === 1
+    const smaller = cut
+      ? `${file.name}: ${cut}`
+      : taken && scale === 1
         ? `${file.name}: larger than a page can be, so it is written taken down to ${temp.width} × ${temp.height}`
         : null;
     return { name: `${base}${edge}.jpg`, type: "image/jpeg", make: () => bytes, smaller };
   } finally {
+    temp.let_copies_go();
     temp.free();
   }
 }
@@ -85,9 +109,12 @@ export function BatchDialog({
   prefs,
   setPrefs,
   write,
+  adjustments,
   onClose,
 }: {
   files: BatchFile[];
+  /** The open page's adjustments (`adjustments_told`), or none. */
+  adjustments: string | null;
   presets: DevelopPreset[];
   prefs: Prefs;
   setPrefs: (p: Partial<Prefs>) => void;
@@ -104,6 +131,15 @@ export function BatchDialog({
     choosePreset(name);
     setPrefs({ batchPreset: name });
   };
+  const anyRaw = files.some((f) => importKind(f.name) === "raw");
+  /** What the page's adjustments are, by name, and how many are of its own
+   * photograph alone. */
+  const theirs = useMemo(() => {
+    if (!adjustments) return null;
+    const told = JSON.parse(adjustments) as { layers: { name: string }[]; left_out: number };
+    return { names: told.layers.map((l) => l.name), left: told.left_out };
+  }, [adjustments]);
+  const [lay, setLay] = useState(false);
   const [running, setRunning] = useState<string | null>(null);
   const [failures, setFailures] = useState<string[]>([]);
   const stop = useRef(false);
@@ -157,6 +193,7 @@ export function BatchDialog({
       sharpen: prefs.exportSharpen,
       cameraData: prefs.exportCameraData,
       watermark: watermarkJson(prefs.exportWatermark),
+      adjustments: lay ? adjustments : null,
     };
     stop.current = false;
     // What was developed and not written — a folder panel put away, a
@@ -172,11 +209,11 @@ export function BatchDialog({
         // of two written and nothing said of the other.
         const left = files.slice(i).map((g) => g.name);
         failed.push(
-          `Stopped: ${left.length} not developed (${left.slice(0, 6).join(", ")}${left.length > 6 ? ", …" : ""})`,
+          `Stopped: ${left.length} not done (${left.slice(0, 6).join(", ")}${left.length > 6 ? ", …" : ""})`,
         );
         break;
       }
-      setRunning(`Developing ${i + 1} of ${files.length}: ${f.name}`);
+      setRunning(`${importKind(f.name) === "raw" ? "Developing" : "Making"} ${i + 1} of ${files.length}: ${f.name}`);
       try {
         const { smaller, ...made } = await developToJpeg(f, settings, opts);
         done.push(made);
@@ -192,7 +229,7 @@ export function BatchDialog({
             ? `${f.name}: the file is damaged (its parts point outside it)`
             : plain !== text.replace(/^(?:Error|RuntimeError|JsError):\s*/i, "").trim()
               ? `${f.name}: ${plain}`
-              : /camera raw|decode|EOF|corrupt/i.test(text)
+              : importKind(f.name) === "raw" && /camera raw|decode|EOF|corrupt/i.test(text)
                 ? `${f.name}: it may be damaged, or from a camera this editor does not know yet`
                 : `${f.name}: ${plain}`,
         );
@@ -234,14 +271,14 @@ export function BatchDialog({
     <div className="modal-scrim">
       <div className="modal batch" role="dialog" aria-label="Batch export" onPointerDown={(e) => e.stopPropagation()}>
         <h2>
-          Develop and export {files.length} {files.length === 1 ? "photograph" : "photographs"}
+          {anyRaw ? "Develop and export" : "Export"} {files.length} {files.length === 1 ? "photograph" : "photographs"}
         </h2>
         <p className="modal-aside" aria-label="Files">
           {files.length <= 4
             ? files.map((f) => f.name).join(", ")
             : `${files.slice(0, 3).map((f) => f.name).join(", ")} and ${files.length - 3} more`}
         </p>
-        <label className="row">
+        {anyRaw && <label className="row">
           Develop with
           <select value={preset} onChange={(e) => setPreset(e.target.value)} aria-label="Develop with" disabled={!!running}>
             <option value="">The plain development</option>
@@ -251,7 +288,24 @@ export function BatchDialog({
               </option>
             ))}
           </select>
-        </label>
+        </label>}
+        {theirs && theirs.names.length > 0 && (
+          <label className="row check">
+            <input
+              type="checkbox"
+              checked={lay}
+              disabled={!!running}
+              onChange={(e) => setLay(e.target.checked)}
+              aria-label="With this page's adjustments"
+            />
+            With this page's adjustments
+            <span className="hint">
+              {theirs.names.slice(0, 4).join(", ")}
+              {theirs.names.length > 4 ? ` and ${theirs.names.length - 4} more` : ""}
+              {theirs.left > 0 ? `; not ${theirs.left} masked by hand, which ${theirs.left === 1 ? "is" : "are"} of this photograph alone` : ""}
+            </span>
+          </label>
+        )}
         <label className="row">
           Long edge
           <NumberField
@@ -309,7 +363,7 @@ export function BatchDialog({
             onChange={(e) => setPrefs({ exportCameraData: e.target.checked })}
             aria-label="Batch camera data"
           />
-          Camera data (never where it was taken)
+          Camera data, your name and copyright (never where it was taken)
         </label>
         {running && (
           <p className="modal-aside" role="status" aria-label="Batch progress">

@@ -209,6 +209,30 @@ const KAPPA: f32 = 0.552_284_8;
 pub struct PrintMarks {
     pub bleed: f32,
     pub crop_marks: bool,
+    /// How good a JPEG a photograph is written as, of a hundred; nought
+    /// writes it exactly, which is six or eight times as large.
+    pub jpeg: u8,
+}
+
+/// Whether pixels are a photograph's, which a JPEG is made for: few of them
+/// the same as the one beside them. A drawing or a screenshot, whose are
+/// nearly all, shows what a JPEG does to an edge and is smaller without.
+fn like_a_photograph(width: usize, height: usize, rgba8: &[u8]) -> bool {
+    if width < 64 || height < 64 {
+        return false;
+    }
+    let (mut pairs, mut same) = (0usize, 0usize);
+    for y in (0..height).step_by((height / 64).max(1)) {
+        let row = &rgba8[y * width * 4..(y + 1) * width * 4];
+        for two in row.windows(8).step_by(4) {
+            if two[3] == 0 || two[7] == 0 {
+                continue;
+            }
+            pairs += 1;
+            same += usize::from(two[..3] == two[4..7]);
+        }
+    }
+    pairs > 0 && same * 2 < pairs
 }
 
 /// The box `t` carries `b` into.
@@ -251,6 +275,8 @@ pub fn export_pdf_document(doc: &Document) -> Result<Vec<u8>, PdfError> {
 /// edge, the trim and the bleed said in the page's boxes, and crop marks
 /// at its corners when asked for.
 pub fn export_pdf_document_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     let icc = doc.cmyk_profile_bytes();
     let mut page = Page {
         doc: bled_frames(doc, marks.bleed())?,
@@ -415,6 +441,8 @@ pub fn export_pdf_frames(doc: &Document) -> Result<Vec<u8>, PdfError> {
 /// The frames as pages for the press, each carried past its edge and
 /// marked as `export_pdf_document_marked` marks the document.
 pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
     let root = doc.root();
     // Every frame that shows, wherever it is: in a group, or inside
     // another frame, as Each frame as a picture finds them. Only those at
@@ -824,6 +852,11 @@ fn works_on_what_is_under(doc: &Document, id: NodeId) -> bool {
         Ok(NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. })
     ) || chitrakar_render::rewrites_what_is_under_it(doc, id)
         || chitrakar_render::copies_a_clone(doc, id)
+        // Or it meets it by a blend PDF has no name for.
+        || doc.node(id).is_ok_and(|n| {
+            let blend = landing_blend(doc, id, n);
+            blend != blend.in_the_spec()
+        })
 }
 
 /// Whether the engine draws a layer where it stands for what it holds or
@@ -1798,12 +1831,34 @@ impl Page {
             String::new()
         };
         debug_assert_eq!(alpha.len(), n);
+        // A photograph as a JPEG, unless it is wanted exactly: eight of them
+        // on an A2 page came to 281 MB. (Never one in a press's inks, which
+        // is written for being right.)
+        let jpeg = self.marks.jpeg > 0
+            && self.separate.is_none()
+            && width <= 65_535
+            && height <= 65_535
+            && like_a_photograph(width as usize, height as usize, rgba8);
+        let lossy = jpeg
+            .then(|| {
+                let mut out = std::io::Cursor::new(Vec::new());
+                let quality = self.marks.jpeg.min(100);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+                    .encode(&samples, width, height, image::ExtendedColorType::Rgb8)
+                    .ok()?;
+                Some(out.into_inner())
+            })
+            .flatten();
+        let (filter, bytes) = match lossy {
+            Some(bytes) => ("DCTDecode", bytes),
+            None => ("FlateDecode", deflate(&samples)?),
+        };
         let obj = self.push(&stream_object(
             &format!(
                 "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
-                 /ColorSpace {space} /BitsPerComponent 8 /Interpolate true /Filter /FlateDecode{smask}"
+                 /ColorSpace {space} /BitsPerComponent 8 /Interpolate true /Filter /{filter}{smask}"
             ),
-            &deflate(&samples)?,
+            &bytes,
         ));
         let name = format!("Im{}", self.xobjects.len() + 1);
         self.xobjects.push((name.clone(), obj));
@@ -1852,7 +1907,7 @@ impl Page {
             Some((g, read)) => format!(" /SMask << /Type /Mask /S /{read} /G {g} 0 R >>"),
             None => String::new(),
         };
-        let mode = match blend {
+        let mode = match blend.in_the_spec() {
             BlendMode::Normal => "Normal",
             BlendMode::Multiply => "Multiply",
             BlendMode::Screen => "Screen",
@@ -1870,6 +1925,7 @@ impl Page {
             BlendMode::Saturation => "Saturation",
             BlendMode::Color => "Color",
             BlendMode::Luminosity => "Luminosity",
+            _ => "Normal",
         };
         let obj = self.push(
             format!(
@@ -2688,7 +2744,10 @@ impl Page {
                 }
             }
             NodeKind::Raster(raster) => {
-                if let Some(res) = self.doc.resource(&raster.resource_id).cloned() {
+                if let (Some(own), Some(res)) = (
+                    self.doc.resource(&raster.resource_id).cloned(),
+                    self.doc.drawn(&raster.resource_id).cloned(),
+                ) {
                     if !res.rgba8.is_empty() {
                         if let Some(gs) = self.gstate(opacity, opacity, blend) {
                             let _ = writeln!(self.content, "/{gs} gs");
@@ -2699,9 +2758,9 @@ impl Page {
                         let _ = writeln!(
                             self.content,
                             "{} 0 0 {} 0 {} cm\n/{name} Do",
-                            res.width,
-                            -(res.height as i64),
-                            res.height
+                            own.width,
+                            -(own.height as i64),
+                            own.height
                         );
                     }
                 }
@@ -4144,12 +4203,26 @@ fn path_ops(shape: &VectorShape) -> String {
                 d.push_str("h\n");
             }
             for ring in subpaths {
-                if ring.is_empty() {
+                let (points, handles, n) = (&ring.points, &ring.handles, ring.points.len());
+                if n == 0 {
                     continue;
                 }
-                p(&mut d, "m", &[ring[0]]);
-                for q in &ring[1..] {
-                    p(&mut d, "l", &[*q]);
+                p(&mut d, "m", &[points[0]]);
+                if ring.curved() {
+                    for i in 0..n {
+                        let j = (i + 1) % n;
+                        let (a, b) = (points[i], points[j]);
+                        let bend = [
+                            [a[0] + handles[i][2], a[1] + handles[i][3]],
+                            [b[0] + handles[j][0], b[1] + handles[j][1]],
+                            b,
+                        ];
+                        p(&mut d, "c", &bend);
+                    }
+                } else {
+                    for q in &points[1..] {
+                        p(&mut d, "l", &[*q]);
+                    }
                 }
                 d.push_str("h\n");
             }
@@ -4749,6 +4822,7 @@ mod tests {
                 radii: vec![4.5],
                 color: RED,
                 softness: 0.5,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -4981,7 +5055,9 @@ mod tests {
                         [0.0; 4],
                         [0.0; 4],
                     ],
-                    subpaths: vec![vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]],
+                    subpaths: vec![
+                        vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]].into()
+                    ],
                 },
                 Some(BLUE),
             ),
@@ -5467,6 +5543,7 @@ mod tests {
                 font: None,
                 size: None,
                 baseline: None,
+                list: None,
             }];
             add(&mut doc, chitrakar_doc::Node::text("t", spec), [10.0, 10.0]);
             String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string()
@@ -5845,6 +5922,7 @@ mod tests {
             PrintMarks {
                 bleed: 9.0,
                 crop_marks: true,
+                ..PrintMarks::default()
             },
             "marked",
         );
@@ -5896,6 +5974,7 @@ mod tests {
             PrintMarks {
                 bleed: 9.0,
                 crop_marks: false,
+                ..PrintMarks::default()
             },
             "bled",
         );
@@ -6201,6 +6280,7 @@ mod tests {
             PrintMarks {
                 bleed: 9.0,
                 crop_marks: false,
+                ..PrintMarks::default()
             },
         )
         .unwrap();
@@ -6322,6 +6402,7 @@ mod tests {
                 radii: vec![7.0],
                 color: srgb(0.0, 0.0, 0.0),
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-31.0, 0.0],
                 heal: false,
@@ -7772,6 +7853,7 @@ mod tests {
                 a: alpha,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0, 0.0],
             heal: false,
@@ -8839,6 +8921,7 @@ mod tests {
                 radii: vec![30.0],
                 color: RED,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-390.0, 0.0],
                 heal: false,
@@ -10078,5 +10161,53 @@ mod tests {
             }
         }
         assert!(asked > 1000, "asked of enough of it ({asked})");
+    }
+
+    /// A photograph goes in as a JPEG where it may, and a flat picture and
+    /// one asked for exactly do not.
+    #[test]
+    fn a_photograph_is_written_as_a_jpeg() {
+        let page = |flat: bool| {
+            let mut doc = Document::new(200, 200, chitrakar_color::ColorMode::Rgb);
+            let mut px = Vec::new();
+            for y in 0..200u32 {
+                for x in 0..200u32 {
+                    let v = if flat { 90 } else { x * 7 + y * 3 + x * y / 9 };
+                    px.extend([(v % 251) as u8, (x + y / 2) as u8, (y + x / 3) as u8, 255]);
+                    if flat {
+                        let at = px.len() - 4;
+                        px[at..].copy_from_slice(&[90, 40, 20, 255]);
+                    }
+                }
+            }
+            let id = doc.add_resource(200, 200, px);
+            let raster = chitrakar_doc::RasterRef {
+                resource_id: id,
+                width: 200,
+                height: 200,
+                corners: None,
+                develop: None,
+            };
+            doc.apply(Command::AddNode {
+                parent: doc.root(),
+                index: 0,
+                node: Box::new(chitrakar_doc::Node::raster("photo", raster)),
+            })
+            .unwrap();
+            doc
+        };
+        let has = |pdf: &[u8]| pdf.windows(9).any(|w| w == b"DCTDecode");
+        let write = |doc: &Document, jpeg: u8| {
+            let marks = PrintMarks {
+                jpeg,
+                ..PrintMarks::default()
+            };
+            export_pdf_document_marked(doc, marks).unwrap()
+        };
+        let photo = page(false);
+        let (lossy, exact) = (write(&photo, 92), write(&photo, 0));
+        assert!(has(&lossy) && !has(&exact));
+        assert!(lossy.len() < exact.len());
+        assert!(!has(&write(&page(true), 92)), "a flat one is kept exact");
     }
 }

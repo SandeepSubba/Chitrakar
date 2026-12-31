@@ -51,7 +51,7 @@ export type ExportArea = "page" | "selection" | "regions" | "comps";
  * chips over the same two numbers, since a brush is those two numbers
  * and a name. About the person, not the file — the same brushes in
  * every document — so it lives here. */
-export type BrushPreset = { name: string; size: number; softness: number };
+export type BrushPreset = { name: string; size: number; softness: number; /** All of it, where a brush kept before it existed does not say. */ opacity?: number };
 
 /** An export kept by name: the four answers the export window asks
  * for, so a setup reached for often — the JPEG at 80 for the web, the
@@ -75,7 +75,16 @@ export type ExportSetup = {
   sharpen?: number;
   watermark?: boolean;
   cameraData?: boolean;
+  /** How good a JPEG a PDF's photographs are, 0 for exactly; and whether
+   * what is picked goes with what is round it, and a PNG on white. */
+  pdfPictures?: number;
+  around?: boolean;
+  onWhite?: boolean;
 };
+
+/** What a PDF's photographs can be written as: a JPEG of this quality, or
+ * exactly (0). */
+export const PDF_PICTURES: readonly number[] = [92, 80, 0];
 
 export const EXPORT_FORMATS: readonly ExportFormat[] = ["png", "jpeg", "webp", "pdf", "svg", "tiff", "psd"];
 
@@ -117,6 +126,8 @@ export type Prefs = {
   brushWidth: number;
   paintWidth: number;
   paintSoftness: number;
+  /** And how much of itself a stroke of it lays, or takes off. */
+  paintOpacity: number;
   /** How far an arrow key moves a layer, and how far with shift held. */
   nudge: number;
   nudgeBig: number;
@@ -129,6 +140,14 @@ export type Prefs = {
   /** What the export window opens on. */
   exportFormat: ExportFormat;
   exportArea: ExportArea;
+  /** Of what is picked, the page as it shows there rather than the layers by
+   * themselves. */
+  exportAround: boolean;
+  /** White behind a PNG or a WebP where the page has nothing, as it is
+   * shown, rather than clear. */
+  exportOnWhite: boolean;
+  /** The face the last block of text was set in, which the next one is. */
+  textFont: string;
   exportScale: number;
   /** A size asked for as its long edge in pixels — 2048 for the web,
    * whatever the photograph's own — which then stands in for the scale;
@@ -155,6 +174,8 @@ export type Prefs = {
   pdfBleed: number;
   /** Whether a PDF carries crop marks in a slug round its trim. */
   pdfCropMarks: boolean;
+  /** How good a JPEG a PDF's photographs are written as, 0 for exactly. */
+  pdfPictures: number;
   /** How far the edge of a picked region is softened, in pixels. */
   feather: number;
   /** How readily the subject pick lets go of a colour, 0–1. */
@@ -234,6 +255,7 @@ export const DEFAULTS: Prefs = {
   brushWidth: 8,
   paintWidth: 24,
   paintSoftness: 0.5,
+  paintOpacity: 1,
   nudge: 1,
   nudgeBig: 10,
   keepDraft: true,
@@ -242,6 +264,9 @@ export const DEFAULTS: Prefs = {
   newDpi: 72,
   exportFormat: "png",
   exportArea: "page",
+  exportAround: false,
+  exportOnWhite: false,
+  textFont: "",
   exportScale: 1,
   exportLongEdge: 0,
   batchPreset: "",
@@ -252,6 +277,7 @@ export const DEFAULTS: Prefs = {
   jpegQuality: 92,
   pdfBleed: 0,
   pdfCropMarks: false,
+  pdfPictures: 92,
   feather: 0,
   subjectTolerance: 0.5,
   subjectQuick: false,
@@ -400,6 +426,9 @@ export function clamp(p: Prefs): Prefs {
         ? p.exportArea
         : "page",
     exportFormat: EXPORT_FORMATS.includes(p.exportFormat) ? p.exportFormat : "png",
+    exportAround: p.exportAround === true,
+    exportOnWhite: p.exportOnWhite === true,
+    textFont: typeof p.textFont === "string" ? p.textFont.slice(0, 200) : "",
     theme: p.theme === "dark" || p.theme === "light" ? p.theme : "system",
     // A colour the stylesheet can take whole, or the theme's own.
     accent: HEX.test(p.accent) ? p.accent.toLowerCase() : "",
@@ -415,6 +444,7 @@ export function clamp(p: Prefs): Prefs {
     brushWidth: n(p.brushWidth, 1, 64, 8),
     paintWidth: n(p.paintWidth, 1, 1000, 24),
     paintSoftness: n(p.paintSoftness, 0, 1, 0.5),
+    paintOpacity: n(p.paintOpacity, 0.01, 1, 1),
     nudge: n(p.nudge, 0.1, 100, 1),
     nudgeBig: n(p.nudgeBig, 0.1, 1000, 10),
     newWidth: n(Math.round(p.newWidth), 1, 30000, 1024),
@@ -439,6 +469,7 @@ export function clamp(p: Prefs): Prefs {
     // The engine keeps a bleed to 25 mm as well; held here so the field
     // does not show what will not be written.
     pdfBleed: n(p.pdfBleed, 0, 25, 0),
+    pdfPictures: PDF_PICTURES.includes(p.pdfPictures as number) ? (p.pdfPictures as number) : 92,
     feather: n(p.feather, 0, 200, 0),
     subjectTolerance: n(p.subjectTolerance, 0, 1, 0.5),
     // Only names that are tools, each once, and never the one tool the
@@ -541,6 +572,9 @@ export function clamp(p: Prefs): Prefs {
             ...([0, 0.3, 0.6, 1].includes(e.sharpen as number) ? { sharpen: e.sharpen } : {}),
             ...(typeof e.watermark === "boolean" ? { watermark: e.watermark } : {}),
             ...(typeof e.cameraData === "boolean" ? { cameraData: e.cameraData } : {}),
+            ...(PDF_PICTURES.includes(e.pdfPictures as number) ? { pdfPictures: e.pdfPictures } : {}),
+            ...(typeof e.around === "boolean" ? { around: e.around } : {}),
+            ...(typeof e.onWhite === "boolean" ? { onWhite: e.onWhite } : {}),
           }))
       : [],
     // Paths each once, as many as the menu shows.
@@ -578,6 +612,7 @@ export function clamp(p: Prefs): Prefs {
             name: b.name.slice(0, NAME_MOST),
             size: n(Math.round(b.size), 1, 1000, 24),
             softness: n(b.softness, 0, 1, 0.5),
+            opacity: n(b.opacity ?? 1, 0.01, 1, 1),
           }))
       : [],
   };

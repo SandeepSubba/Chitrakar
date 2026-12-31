@@ -1527,6 +1527,8 @@ impl GpuRenderer {
         view: Transform,
         size: (u32, u32),
     ) -> Option<Surface> {
+        let grouped = doc.runs_as_groups();
+        let doc = grouped.as_ref().unwrap_or(doc);
         let mut scene = Scene {
             max_texture: self.max_texture,
             max_buffer: self.max_buffer,
@@ -1566,6 +1568,8 @@ impl GpuRenderer {
     /// with the textures every adapter guarantees. A renderer in hand
     /// may draw more ([`draws_view`](Self::draws_view)).
     pub fn can_render_view(doc: &Document, view: Transform, size: (u32, u32)) -> bool {
+        let grouped = doc.runs_as_groups();
+        let doc = grouped.as_ref().unwrap_or(doc);
         let Some((view, size)) = with_room(doc, view, size) else {
             return false;
         };
@@ -1580,6 +1584,8 @@ impl GpuRenderer {
             max_buffer: self.max_buffer,
             ..Scene::default()
         };
+        let grouped = doc.runs_as_groups();
+        let doc = grouped.as_ref().unwrap_or(doc);
         let Some((view, size)) = with_room(doc, view, size) else {
             return false;
         };
@@ -3227,6 +3233,15 @@ fn gather(doc: &Document, view: Transform, size: (u32, u32), out: &mut Scene) ->
         x1: (x1.ceil().max(0.0) as u32).min(size.0),
         y1: (y1.ceil().max(0.0) as u32).min(size.1),
     };
+    // A filter reads the page's far edges carried on from the last pixel
+    // wholly on it (`region_at`), where they fall between two: not here, so
+    // such a page is the processor's.
+    if chitrakar_render::filter_reach(doc) > 0
+        && ((x1 < size.0 as f32 && chitrakar_render::ends_between(x1))
+            || (y1 < size.1 as f32 && chitrakar_render::ends_between(y1)))
+    {
+        return none!();
+    }
     // Turned, the page is not the box it was rounded out to above: the
     // CPU renderer draws into that box and then cuts the page's own edge
     // per pixel (`region_at`), and nothing here cuts it — so anything
@@ -3569,7 +3584,10 @@ fn gathered(
         // pages went from 3081 drawn to 3107 with none apart.
 
         let fullest = match wearing_clone {
-            Some(_) => 1.0,
+            Some(k) => match &k.kind {
+                NodeKind::Clone { strokes } => chitrakar_render::clone_most(strokes),
+                _ => 1.0,
+            },
             None => chitrakar_render::fullest_cover(doc, child),
         };
         let share = if chitrakar_doc::Effect::blur_of(effects_here) > 0.0 {
@@ -3595,6 +3613,16 @@ fn gathered(
                 _ => false,
             })
         }) {
+            return none!();
+        }
+        // An outline round a faded layer held to another is worked out from
+        // what each lets through at a pixel (`outline_faded`).
+        if under.is_some()
+            && worn_opacity < 1.0
+            && effects_here.iter().any(
+                |e| matches!(e, chitrakar_doc::Effect::Outline { width, opacity, .. } if *width > 0.0 && *opacity > 0.0),
+            )
+        {
             return none!();
         }
         let worn_opacity =
@@ -4360,6 +4388,8 @@ fn gathered(
                 } else {
                     premultiplied_color(doc, &stroke.color, 1.0)
                 };
+                // As much of it as the stroke lays, or takes off.
+                let colour = colour.map(|v| v * stroke.laid());
                 let segments = stroke_segments(stroke, t, band, out);
                 if segments.is_empty() {
                     continue;
@@ -4436,7 +4466,7 @@ fn gathered(
                 };
                 let quad = out.push(page_quad(
                     (out.page, out.surface),
-                    alpha,
+                    alpha * stroke.laid(),
                     [
                         blend_index(blend_over.unwrap_or(node.blend)) as f32,
                         sx,
@@ -4477,6 +4507,10 @@ fn gathered(
                 // nobody; the CPU skips it too.
                 return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
             };
+            // One drawn from a smaller copy of itself is the processor's.
+            if doc.drawn_small(&raster.resource_id) {
+                return none!();
+            }
             if res.rgba8.is_empty() {
                 return nothing_drawn(alone, wearing, outer, mark, placed_from, out);
             }
@@ -4661,6 +4695,8 @@ fn gathered(
         NodeKind::Text(spec) => {
             text(doc, spec, t, alpha, out)?;
         }
+        // (One brought down by a blend is the reference's.)
+        NodeKind::Adjustment(_) if node.blend != BlendMode::Normal => return none!(),
         NodeKind::Adjustment(adj) => {
             // An adjustment rewrites what is composited below it,
             // weighted by its own opacity and its mask. It reads
@@ -5455,12 +5491,26 @@ fn gathered(
                 // layer's coverage, so they go on a pass of their own
                 // beforehand and the stamp is left an ordinary picture
                 // to bring down.
+                // An outline fades with its layer (`outline_faded`): it
+                // reads the layer's coverage too, and the layer's whole.
+                let faded = matches!(s.spread, Spread::Band { .. }) && worn_opacity < 1.0;
                 let carried = [
                     s.offset[0],
                     s.offset[1],
-                    if s.inside { 1.0 } else { 0.0 },
+                    if s.inside {
+                        1.0
+                    } else if faded {
+                        2.0
+                    } else {
+                        0.0
+                    },
                     owed,
                 ];
+                let whole_of = if faded {
+                    [worn_opacity, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0; 4]
+                };
                 // The spread goes with the offset: whichever pass reads
                 // the field at it gains what it read.
                 let gain = [s.gain[0], s.gain[1], 0.0];
@@ -5487,7 +5537,7 @@ fn gathered(
                         let (params, tint, extra) = lit_by(lit);
                         out.push(page_quad(on, 1.0, params, tint, extra))
                     }
-                    (true, None) => out.push(page_quad(on, 1.0, carried, [0.0; 4], gain)),
+                    (true, None) => out.push(page_quad(on, 1.0, carried, whole_of, gain)),
                     (false, _) => 0..0,
                 };
                 let quad = match s.lit {
@@ -5503,13 +5553,13 @@ fn gathered(
                         } else {
                             carried
                         },
-                        [0.0; 4],
+                        if blended { [0.0; 4] } else { whole_of },
                         if blended { [0.0; 3] } else { gain },
                     )),
                 };
                 Painted {
                     over: s.over,
-                    inside: s.inside,
+                    inside: s.inside || faded,
                     band: matches!(s.spread, Spread::Band { .. }),
                     settle,
                     field,
@@ -7038,11 +7088,25 @@ fn adjustment_of(doc: &Document, adj: &chitrakar_doc::Adjustment) -> Option<Adju
             gamma,
             out_black,
             out_white,
+            shown,
         } => plain(
             [4.0, *in_black, *in_white, *gamma],
-            [*out_black, *out_white, 0.0, 0.0],
+            [*out_black, *out_white, if *shown { 1.0 } else { 0.0 }, 0.0],
         ),
-        A::WhiteBalance { temperature, tint } => plain([5.0, *temperature, *tint, 0.0], [0.0; 4]),
+        A::WhiteBalance {
+            temperature,
+            tint,
+            whole: true,
+        } => {
+            // The gains worked out where the CPU works them out.
+            let [r, g, b] = chitrakar_render::balance_gains(*temperature, *tint);
+            plain([5.0, 0.0, 0.0, 1.0], [r, g, b, 0.0])
+        }
+        A::WhiteBalance {
+            temperature,
+            tint,
+            whole: false,
+        } => plain([5.0, *temperature, *tint, 0.0], [0.0; 4]),
         A::Vibrance { amount } => plain([6.0, *amount, 0.0, 0.0], [0.0; 4]),
         A::BlackAndWhite { red, green, blue } => plain([7.0, *red, *green, *blue], [0.0; 4]),
         A::Invert { amount } => plain([8.0, *amount, 0.0, 0.0], [0.0; 4]),
@@ -7789,7 +7853,7 @@ fn is_a_needle(shape: &VectorShape, t: Transform) -> bool {
     match shape {
         VectorShape::Path {
             points, subpaths, ..
-        } => sharp(points) || subpaths.iter().any(|ring| sharp(ring)),
+        } => sharp(points) || subpaths.iter().any(|ring| sharp(&ring.points)),
         _ => false,
     }
 }
@@ -8179,7 +8243,7 @@ struct Adjusting {
 /// composites normally is laid down by the plain image pipeline.
 /// Past the last blend mode: what the quad that mixes a surface back
 /// into the copy it began as says where a blend mode would go.
-const MIX_BACK: f32 = 16.0;
+const MIX_BACK: f32 = 64.0;
 
 fn blend_index(mode: BlendMode) -> u32 {
     match mode {
@@ -8199,6 +8263,13 @@ fn blend_index(mode: BlendMode) -> u32 {
         BlendMode::Saturation => 13,
         BlendMode::Color => 14,
         BlendMode::Luminosity => 15,
+        BlendMode::LinearBurn => 16,
+        BlendMode::LinearDodge => 17,
+        BlendMode::VividLight => 18,
+        BlendMode::LinearLight => 19,
+        BlendMode::PinLight => 20,
+        BlendMode::Subtract => 21,
+        BlendMode::Divide => 22,
     }
 }
 
@@ -9555,6 +9626,7 @@ mod tests {
                     radii: vec![5.0],
                     color: RED,
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [6.0, -20.0],
                     heal: false,
@@ -9617,6 +9689,7 @@ mod tests {
             radii: vec![4.0],
             color: RED,
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [10.0, 4.0],
             heal: false,
@@ -10394,6 +10467,7 @@ mod tests {
                         radii: vec![4.0],
                         color: RED,
                         softness: 0.2,
+                        opacity: 1.0,
                         erase: false,
                         source: [26.0, 2.0],
                         heal: false,
@@ -10543,6 +10617,7 @@ mod tests {
                         radii: vec![4.0],
                         color: RED,
                         softness: 0.2,
+                        opacity: 1.0,
                         erase: false,
                         source: [26.0, 2.0],
                         heal: false,
@@ -10647,6 +10722,7 @@ mod tests {
                     radii: vec![4.0],
                     color: RED,
                     softness: 0.2,
+                    opacity: 1.0,
                     erase: false,
                     source: [26.0, 2.0],
                     heal: false,
@@ -10778,6 +10854,7 @@ mod tests {
                         radii: vec![4.0],
                         color: RED,
                         softness: 0.2,
+                        opacity: 1.0,
                         erase: false,
                         source: [26.0, 2.0],
                         heal: false,
@@ -10862,6 +10939,7 @@ mod tests {
                     radii: vec![4.0],
                     color: RED,
                     softness: 0.2,
+                    opacity: 1.0,
                     erase: false,
                     source: [26.0, 2.0],
                     heal: false,
@@ -11776,6 +11854,7 @@ mod tests {
                         radii: vec![9.4],
                         color: ink(0.15, 0.2, 0.6, 1.0),
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: false,
                         source: [0.0, 0.0],
                         heal: false,
@@ -12288,7 +12367,9 @@ mod tests {
                     closed: true,
                     smooth: false,
                     handles: Vec::new(),
-                    subpaths: vec![vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]]],
+                    subpaths: vec![
+                        vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]].into()
+                    ],
                 },
                 RED,
             ),
@@ -13120,7 +13201,7 @@ mod tests {
             closed: true,
             smooth: false,
             handles: Vec::new(),
-            subpaths: vec![vec![[12.0, 12.0], [28.0, 12.0], [28.0, 28.0], [12.0, 28.0]]],
+            subpaths: vec![vec![[12.0, 12.0], [28.0, 12.0], [28.0, 28.0], [12.0, 28.0]].into()],
         };
         for side in [
             chitrakar_doc::StrokeAlign::Inside,
@@ -13542,6 +13623,7 @@ mod tests {
                 radii: vec![6.0],
                 color: BLUE,
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [0.0, 0.0],
                 heal: false,
@@ -13719,6 +13801,7 @@ mod tests {
                     font: None,
                     size: None,
                     baseline: None,
+                    list: None,
                 }];
             }),
             Transform::translation(8.0, 10.0),
@@ -14035,6 +14118,7 @@ mod tests {
                             radii: vec![8.0],
                             color: RED,
                             softness: 0.0,
+                            opacity: 1.0,
                             erase: true,
                             source: [0.0; 2],
                             heal: false,
@@ -14426,7 +14510,7 @@ mod tests {
         );
     }
 
-    /// All sixteen blend modes, each over the same backdrop, against
+    /// Every blend mode, each over the same backdrop, against
     /// what the CPU makes of them. A blended layer is drawn on a surface
     /// of its own and brought down by a fragment that works out the
     /// whole answer — the backdrop read from a copy, since a pass cannot
@@ -14452,6 +14536,13 @@ mod tests {
             BlendMode::Saturation,
             BlendMode::Color,
             BlendMode::Luminosity,
+            BlendMode::LinearBurn,
+            BlendMode::LinearDodge,
+            BlendMode::VividLight,
+            BlendMode::LinearLight,
+            BlendMode::PinLight,
+            BlendMode::Subtract,
+            BlendMode::Divide,
         ];
         for mode in modes {
             let mut doc = Document::new(60, 40, ColorMode::Rgb);
@@ -14712,10 +14803,20 @@ mod tests {
                 gamma: 1.4,
                 out_black: 0.05,
                 out_white: 0.95,
+                shown: false,
+            },
+            A::Levels {
+                in_black: 0.1,
+                in_white: 0.85,
+                gamma: 1.4,
+                out_black: 0.05,
+                out_white: 0.95,
+                shown: true,
             },
             A::WhiteBalance {
                 temperature: 0.4,
                 tint: -0.2,
+                whole: false,
             },
             A::Vibrance { amount: 0.7 },
             // Weights that do not add to one, so that the normalizing is
@@ -16161,6 +16262,7 @@ mod tests {
             radii: vec![radius],
             color: ink(0.0, 0.0, 0.0, 1.0),
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source,
             heal: false,
@@ -16263,6 +16365,20 @@ mod tests {
                 (
                     "a line",
                     vec![dab(&[[40.0, 30.0], [64.0, 44.0]], 6.0, lift)],
+                ),
+                (
+                    "a faint line, and a faint heal over it",
+                    vec![
+                        chitrakar_doc::PaintStroke {
+                            opacity: 0.35,
+                            ..dab(&[[40.0, 30.0], [64.0, 44.0]], 6.0, lift)
+                        },
+                        chitrakar_doc::PaintStroke {
+                            opacity: 0.6,
+                            heal: true,
+                            ..dab(&[[50.0, 36.0]], 9.0, lift)
+                        },
+                    ],
                 ),
                 // Lifting from across a sharp edge in the source: the
                 // patch's own left edge falls inside what this dab
@@ -16671,6 +16787,7 @@ mod tests {
             radii: vec![5.0],
             color: ink(0.0, 0.0, 0.0, 1.0),
             softness: 0.2,
+            opacity: 1.0,
             erase: false,
             source: [0.0, -24.0],
             heal: true,
@@ -16832,6 +16949,7 @@ mod tests {
                 radii: vec![6.0],
                 color: ink(0.1, 0.2, 0.7, 1.0),
                 softness: 0.0,
+                opacity: 1.0,
                 erase,
                 source: [0.0, 0.0],
                 heal: false,
@@ -17035,6 +17153,7 @@ mod tests {
                 radii: radii.to_vec(),
                 color: ink(0.1, 0.2, 0.7, 1.0),
                 softness,
+                opacity: 1.0,
                 erase,
                 source: [0.0, 0.0],
                 heal: false,
@@ -17108,6 +17227,24 @@ mod tests {
                     0.35,
                     false,
                 )],
+            ),
+            (
+                "a faint one that crosses itself, and a faint eraser over it",
+                vec![
+                    chitrakar_doc::PaintStroke {
+                        opacity: 0.4,
+                        ..stroke(
+                            &[[15.0, 12.0], [45.0, 28.0], [15.0, 28.0], [45.0, 12.0]],
+                            &[4.0],
+                            0.35,
+                            false,
+                        )
+                    },
+                    chitrakar_doc::PaintStroke {
+                        opacity: 0.6,
+                        ..stroke(&[[30.0, 5.0], [30.0, 35.0]], &[5.0], 0.2, true)
+                    },
+                ],
             ),
             (
                 "one over another",
@@ -18398,10 +18535,10 @@ mod tests {
         assert!(GpuRenderer::can_render_view(
             &doc,
             Transform {
-                a: 0.8,
+                a: 0.75,
                 b: 0.0,
                 c: 0.0,
-                d: 0.8,
+                d: 0.75,
                 e: 10.0,
                 f: 5.0
             },
@@ -19365,7 +19502,8 @@ mod tests {
                     a: 1.3,
                     b: 0.0,
                     c: 0.0,
-                    d: 0.9,
+                    // (To a whole pixel at its foot.)
+                    d: 0.875,
                     e: 9.0,
                     f: -4.0,
                 },
@@ -20203,9 +20341,10 @@ mod tests {
             // to build an effect from on a layer that rewrites what is
             // under it. Handing the page back for an effect that changes
             // nothing was a page declined for no reason.
-            [true, true, true, true, true, true], // adjustment
-            [true, true, true, true, true, true], // filter
-            [true, true, true, true, true, true], // copy
+            // (One brought down by a blend is the reference's to work.)
+            [true, true, false, true, true, true], // adjustment
+            [true, true, true, true, true, true],  // filter
+            [true, true, true, true, true, true],  // copy
         ];
         let mut wrong = Vec::new();
         for (k, kind) in KINDS.iter().enumerate() {
@@ -20258,6 +20397,7 @@ mod tests {
                             radii: vec![2.0],
                             color: BLUE,
                             softness: 0.0,
+                            opacity: 1.0,
                             erase: false,
                             source: if *kind == "clone" {
                                 [8.0, 6.0]
@@ -20455,6 +20595,7 @@ mod tests {
                         radii: vec![4.0],
                         color: RED,
                         softness: 0.0,
+                        opacity: 1.0,
                         erase: false,
                         source: if kind == "clone" {
                             [8.0, 6.0]
@@ -21774,7 +21915,11 @@ mod tests {
         }
         for seed in [830, 1115, 2924, 2956, 3186, 4204] {
             let doc = chitrakar_doc::fixture::page(seed);
-            if lit_apart_somewhere(&doc) {
+            // (3186 has an adjustment brought down by a blend.)
+            let blended = |n: &Node| {
+                matches!(n.kind, NodeKind::Adjustment(_)) && n.blend != BlendMode::Normal
+            };
+            if lit_apart_somewhere(&doc) || doc.nodes().any(|(_, n)| blended(n)) {
                 assert!(!GpuRenderer::can_render(&doc), "page {seed} is handed back");
                 continue;
             }
@@ -22269,6 +22414,7 @@ mod tests {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [-20.0, -10.0],
                     heal: false,
@@ -22555,6 +22701,7 @@ mod tests {
                     a: 1.0,
                 },
                 softness: 0.0,
+                opacity: 1.0,
                 erase: false,
                 source: [-3.0, 2.0],
                 heal: false,
@@ -24325,6 +24472,7 @@ mod tests {
                         radii: vec![4.0],
                         color: ink(0.1, 0.1, 0.1),
                         softness: 0.3,
+                        opacity: 1.0,
                         erase: false,
                         source,
                         heal,

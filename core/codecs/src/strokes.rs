@@ -38,7 +38,7 @@ pub(crate) fn sayable(strokes: &[PaintStroke]) -> bool {
     !strokes.is_empty()
         && strokes
             .iter()
-            .all(|s| s.softness <= 0.0 && !s.erase && s.clip.is_none())
+            .all(|s| s.softness <= 0.0 && s.laid() >= 1.0 && !s.erase && s.clip.is_none())
 }
 
 /// A quarter turn of a circle as a cubic, the handles this far along
@@ -245,6 +245,7 @@ mod tests {
                 a: 1.0,
             },
             softness: 0.0,
+            opacity: 1.0,
             erase: false,
             source: [0.0, 0.0],
             heal: false,

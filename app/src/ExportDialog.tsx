@@ -63,6 +63,8 @@ const FORMATS: Record<
     scales: boolean;
     /** Whether it can carry less than the whole page. */
     area: boolean;
+    /** Whether it can carry what is picked, as a page of that size. */
+    picked?: boolean;
     /** Whether a browser can show the file itself, so the preview can
      * be the very bytes that will be written. */
     shows: boolean;
@@ -102,6 +104,7 @@ const FORMATS: Record<
     mime: "application/pdf",
     scales: false,
     area: false,
+    picked: true,
     shows: false,
     note: "Vectors stay vectors.",
   },
@@ -111,6 +114,7 @@ const FORMATS: Record<
     mime: "image/svg+xml",
     scales: false,
     area: false,
+    picked: true,
     shows: true,
     note: "Markup. Adjustment layers, most filters and clone layers cannot go this way.",
   },
@@ -130,7 +134,7 @@ const FORMATS: Record<
     scales: false,
     area: false,
     shows: false,
-    note: "Layers for Photoshop: groups, names, opacity, blend modes, hidden layers and clipping, as Photoshop's own.",
+    note: "Layers for Photoshop: groups, names, opacity, blend modes, hidden layers and clipping, as Photoshop's own. Text and shapes go as pixels, and adjustments as pictures of what they do.",
   },
 };
 
@@ -170,6 +174,7 @@ export function ExportDialog({
   hasRegion,
   selectionBounds,
   pickedIds,
+  pickedWorksUnder,
   hasIcc,
   keptRegions,
   keptComps,
@@ -191,6 +196,8 @@ export function ExportDialog({
   /** The picked layers, whose photograph's camera an export of what is
    * picked carries (not the bottom photograph on the page). */
   pickedIds: () => number[];
+  /** Whether all that is picked only changes what is under it. */
+  pickedWorksUnder: () => boolean;
   /** Whether a press profile is loaded — the only way a TIFF can go. */
   hasIcc: boolean;
   /** The regions kept by name, in the order the engine holds them: a
@@ -212,7 +219,7 @@ export function ExportDialog({
   const open = useRef(true);
   const format = prefs.exportFormat;
   const spec = FORMATS[format];
-  const asked: ExportArea = spec.area ? prefs.exportArea : "page";
+  const asked: ExportArea = spec.area || (spec.picked && prefs.exportArea === "selection") ? prefs.exportArea : "page";
   // Regions only where there are some, and only in a format that can
   // carry less than the whole page: a setup kept when there were
   // regions must not ask a PDF for one now.
@@ -224,6 +231,27 @@ export function ExportDialog({
   /** Layers picked, and only they going out (no region): their own
    * photograph's camera is what the file carries. */
   const pickedOnly = area === "selection" && !hasRegion;
+  /** The layers by themselves, on nothing: with what lay over and under them
+   * in the box, a logo went out with a piece of the poster behind it, and of
+   * six photographs in a pile each was the top one's picture. */
+  // (Nor what only changes what is under it, which by itself is nothing.)
+  const alone = pickedOnly && !prefs.exportAround && !pickedWorksUnder();
+  const canBeClear = format === "png" || format === "webp";
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const halfClear = useMemo(() => JSON.parse(session.half_clear()) as string[], [session]);
+  /** The layers shown whose blend is one of Photoshop's own. */
+  const beyondSvg = useMemo(
+    () =>
+      (JSON.parse(session.layers_json()) as { name: string; blend: string; visible: boolean }[])
+        .filter((l) => l.visible && ["LinearBurn", "LinearDodge", "VividLight", "LinearLight", "PinLight", "Subtract", "Divide"].includes(l.blend))
+        .map((l) => l.name),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session],
+  );
+  /** A region goes out in the shape it was picked in, clear round it. */
+  const hasRegionShape = (area === "selection" && hasRegion) || area === "regions";
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const pageIsClear = useMemo(() => session.page_is_clear(), [session]);
   /** The names a file each is written for, when the area is one of the
    * two that write several: the regions, or the comps. */
   const many: string[] = area === "regions" ? keptRegions : area === "comps" ? keptComps : [];
@@ -480,12 +508,16 @@ export function ExportDialog({
       // after, so no other export is sharpened by what this window asked.
       session.set_output_sharpen(pixels ? prefs.exportSharpen : 0);
       session.set_output_watermark(pixels ? watermarkJson(prefs.exportWatermark) : "");
+      session.set_output_on_white(canBeClear && prefs.exportOnWhite);
       let bytes: Uint8Array;
       try {
+        if (alone) session.only_these(new Float64Array(pickedIds()));
         bytes = encodePlain(scale, slice);
       } finally {
+        if (alone) session.all_again();
         session.set_output_sharpen(0);
         session.set_output_watermark("");
+        session.set_output_on_white(false);
       }
       // A comp's camera is its own photograph's, asked with the comp shown.
       const out =
@@ -499,7 +531,7 @@ export function ExportDialog({
       made.set(key, out);
       return out;
     };
-  }, [area, encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, session]);
+  }, [area, alone, canBeClear, encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportOnWhite, prefs.exportSharpen, prefs.exportWatermark, session]);
   /** How many layers a Photoshop file draws, each alone over the page. */
   const layerCount = useMemo(() => {
     try {
@@ -520,11 +552,40 @@ export function ExportDialog({
       // seconds after PDF was pressed.
       return (
         JSON.parse(session.layers_json()) as { has_mask?: boolean; has_effects?: boolean; kind?: string }[]
-      ).filter((l) => l.has_mask || l.has_effects || l.kind === "adjustment" || l.kind === "filter").length;
+      ).filter((l) => l.has_mask || l.has_effects || l.kind === "adjustment" || l.kind === "filter" || beyondSvg.length > 0).length;
     } catch {
       return 0;
     }
   }, [session]);
+  /** The sides of the page its artwork comes to and does not go past as far as
+   * the bleed asked for: a photograph the size of the page was printed with a
+   * white rim, and nothing had said so. */
+  const bareSides = useMemo((): string[] => {
+    if (format !== "pdf" || !(prefs.pdfBleed > 0) || area !== "page") return [];
+    try {
+      const shown = (JSON.parse(session.layers_json()) as { id: number; visible: boolean; depth: number; kind: string }[]).filter(
+        (l) => l.visible && l.depth === 0 && l.kind !== "adjustment" && l.kind !== "filter",
+      );
+      const [w, h, past] = [session.width, session.height, (prefs.pdfBleed / 25.4) * (session.dpi || 72) * 0.9];
+      let [left, top, right, foot] = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const l of shown) {
+        const b = session.drawn_bounds_of(l.id);
+        if (b.length !== 4) continue;
+        left = Math.min(left, b[0]!);
+        top = Math.min(top, b[1]!);
+        right = Math.max(right, b[0]! + b[2]!);
+        foot = Math.max(foot, b[1]! + b[3]!);
+      }
+      return [
+        left < 1 && left > -past ? "left" : "",
+        top < 1 && top > -past ? "top" : "",
+        right > w - 1 && right < w + past ? "right" : "",
+        foot > h - 1 && foot < h + past ? "bottom" : "",
+      ].filter(Boolean);
+    } catch {
+      return [];
+    }
+  }, [session, format, area, prefs.pdfBleed]);
   /** What no format will have as it should be: pictures kept unread, and
    * letters no font here has. */
   const lacks = useMemo(
@@ -545,10 +606,25 @@ export function ExportDialog({
   const encodeOne = useCallback((scale: number): Uint8Array => {
     switch (format) {
       case "pdf":
+        {
+          const box = area === "selection" ? selectionBounds() : null;
+          if (box)
+            return session.export_pdf_of(
+              box[0],
+              box[1],
+              box[2] - box[0],
+              box[3] - box[1],
+              prefs.pdfBleed,
+              prefs.pdfCropMarks,
+              prefs.pdfPictures,
+            );
+        }
         // Asked for no bleed and no marks, this is the PDF it always was.
-        return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks);
-      case "svg":
-        return session.export_svg();
+        return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures);
+      case "svg": {
+        const box = area === "selection" ? selectionBounds() : null;
+        return box ? session.export_svg_of(box[0], box[1], box[2] - box[0], box[3] - box[1]) : session.export_svg();
+      }
       // CMYK through the press profile when there is one; RGB, with its
       // transparency, when there is not — offered beside PNG and JPEG,
       // it was a button that could only say no.
@@ -603,9 +679,21 @@ export function ExportDialog({
     prefs.jpegQuality,
     prefs.pdfBleed,
     prefs.pdfCropMarks,
+    prefs.pdfPictures,
     session,
     selectionBounds,
   ]);
+  /** A picture of what goes out, for a format no browser shows. */
+  const pictureOfIt = (): Uint8Array => {
+    const box = area === "selection" ? selectionBounds() : null;
+    if (!box) return session.export_png_at(1, 0, 0, 0, 0);
+    try {
+      if (alone) session.only_these(new Float64Array(pickedIds()));
+      return session.export_png_at(1, box[0], box[1], box[2] - box[0], box[3] - box[1]);
+    } finally {
+      if (alone) session.all_again();
+    }
+  };
   /** The bytes at the one scale shown — the set's first, or the first
    * slice when a slice each is what is being written. */
   const encode = useCallback(
@@ -686,7 +774,7 @@ export function ExportDialog({
         const shown = spec.shows
           ? { bytes, mime: spec.mime, standIn: false }
           : {
-              bytes: session.export_png_at(1, 0, 0, 0, 0),
+              bytes: pictureOfIt(),
               mime: "image/png",
               standIn: true,
             };
@@ -709,7 +797,7 @@ export function ExportDialog({
   // any of it puts the question back.
   useEffect(
     () => setMeasure(0),
-    [format, area, scale, prefs.jpegQuality, prefs.pdfBleed, prefs.pdfCropMarks, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark],
+    [format, area, scale, prefs.jpegQuality, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures, prefs.exportCameraData, prefs.exportSharpen, prefs.exportWatermark, prefs.exportAround, prefs.exportOnWhite],
   );
 
   // Named for its size where a size was asked for — `-2048` — rather
@@ -841,7 +929,11 @@ export function ExportDialog({
               (longEdge > 0 || st.scale === (set ? 0 : scale)) &&
               (format !== "jpeg" || st.jpegQuality === prefs.jpegQuality) &&
               (format !== "pdf" ||
-                (st.pdfBleed === prefs.pdfBleed && st.pdfCropMarks === prefs.pdfCropMarks)) &&
+                (st.pdfBleed === prefs.pdfBleed &&
+                  st.pdfCropMarks === prefs.pdfCropMarks &&
+                  (st.pdfPictures === undefined || st.pdfPictures === prefs.pdfPictures))) &&
+              (area !== "selection" || st.around === undefined || st.around === prefs.exportAround) &&
+              (!canBeClear || st.onWhite === undefined || st.onWhite === prefs.exportOnWhite) &&
               (st.sharpen === undefined || st.sharpen === prefs.exportSharpen) &&
               (st.watermark === undefined || st.watermark === prefs.exportWatermark.on) &&
               (st.cameraData === undefined || st.cameraData === prefs.exportCameraData);
@@ -879,8 +971,15 @@ export function ExportDialog({
                     // A PDF kept for a press brings that press back; any
                     // other setup leaves what the PDF was last asked alone.
                     ...(st.format === "pdf"
-                      ? { pdfBleed: st.pdfBleed, pdfCropMarks: st.pdfCropMarks }
+                      ? {
+                          pdfBleed: st.pdfBleed,
+                          pdfCropMarks: st.pdfCropMarks,
+                          ...(st.pdfPictures !== undefined ? { pdfPictures: st.pdfPictures } : {}),
+                        }
                       : {}),
+                    // (Kept too: a logo kept clear came out on white.)
+                    ...(st.around !== undefined ? { exportAround: st.around } : {}),
+                    ...(st.onWhite !== undefined ? { exportOnWhite: st.onWhite } : {}),
                     // And how it was finished: kept and not given back, a
                     // setup said it was in hand with the watermark and the
                     // sharpening it was kept with both gone.
@@ -939,6 +1038,9 @@ export function ExportDialog({
                 sharpen: prefs.exportSharpen,
                 watermark: prefs.exportWatermark.on,
                 cameraData: prefs.exportCameraData,
+                ...(format === "pdf" ? { pdfPictures: prefs.pdfPictures } : {}),
+                ...(area === "selection" ? { around: prefs.exportAround } : {}),
+                ...(canBeClear ? { onWhite: prefs.exportOnWhite } : {}),
               };
               setPrefs({ exportSetups: [...prefs.exportSetups, kept] });
             }}
@@ -979,6 +1081,20 @@ export function ExportDialog({
               `${listed(lacks.boxes)} ${lacks.boxes.length > 1 ? "have" : "has"} letters the font does not, written as empty boxes: File › Add font… adds one that has them.`}
           </p>
         )}
+        {!spec.scales && format !== "tiff" && halfClear.length > 0 && (
+          <p className="modal-aside export-notes" role="status" aria-label="What is darker">
+            {listed(halfClear)} {halfClear.length > 1 ? "are" : "is"} partly see-through. The page mixes such layers with what
+            is under them as light does; {format === "psd" ? "Photoshop" : `${/^[AEIOS]/.test(spec.label) ? "an" : "a"} ${spec.label}`}{" "}
+            mixes them as the colours are shown, so they come out darker there than here. A PNG or a TIFF has them as they
+            look.
+          </p>
+        )}
+        {format === "svg" && beyondSvg.length > 0 && (
+          <p className="modal-aside export-notes" role="status" aria-label="What blends otherwise">
+            {listed(beyondSvg)} {beyondSvg.length > 1 ? "blend" : "blends"} in a way an SVG has no name for, so the file has the
+            nearest it does. A PNG has it as it looks.
+          </p>
+        )}
         {format === "psd" && psdNotes.length > 0 && (
           <p className="modal-aside export-notes" role="status" aria-label="What changes">
             Not as they are here: {psdNotes.join("; ")}.
@@ -989,7 +1105,7 @@ export function ExportDialog({
           Area
           <select
             value={area}
-            disabled={!spec.area}
+            disabled={!spec.area && !spec.picked}
             onChange={(e) =>
               setPrefs({ exportArea: e.target.value as ExportArea })
             }
@@ -997,23 +1113,53 @@ export function ExportDialog({
           >
             <option value="page">Whole page</option>
             <option value="selection">What is picked</option>
-            {keptRegions.length > 0 && (
+            {spec.area && keptRegions.length > 0 && (
               <option value="regions">
                 {/* How many will be written, of how many kept: the ones off
                     the page are left out, and seven said here wrote two. */}
                 Each kept region ({onPageRegions < keptRegions.length ? `${onPageRegions} of ${keptRegions.length}` : keptRegions.length})
               </option>
             )}
-            {keptComps.length > 0 && (
+            {spec.area && keptComps.length > 0 && (
               <option value="comps">Each layer comp ({keptComps.length})</option>
             )}
           </select>
-          {!spec.area ? (
+          {!spec.area && !spec.picked ? (
             <span className="hint">{spec.label} carries the whole page</span>
-          ) : format === "jpeg" && (area === "selection" || area === "regions") ? (
+          ) : (format === "jpeg" && (area === "selection" || area === "regions")) || (spec.picked && area === "selection" && hasRegion) ? (
             <span className="hint">as the box that holds it</span>
           ) : null}
         </label>
+
+        {pickedOnly && (
+          <label
+            className="row check"
+            title="The part of the page they are on, with what lies over them and under them and what adjusts them; otherwise the layers by themselves"
+          >
+            <input
+              type="checkbox"
+              checked={prefs.exportAround}
+              onChange={(e) => setPrefs({ exportAround: e.target.checked })}
+              aria-label="With what is around it"
+            />
+            With what is around it
+          </label>
+        )}
+        {canBeClear && !hasRegionShape && (alone || pageIsClear) && (
+          <label
+            className="row check"
+            title="Where there is no layer the page is shown white, and is clear in the file: tick this to have the white"
+          >
+            <input
+              type="checkbox"
+              checked={prefs.exportOnWhite}
+              onChange={(e) => setPrefs({ exportOnWhite: e.target.checked })}
+              aria-label="White behind it"
+            />
+            White behind it
+            {!prefs.exportOnWhite && <span className="hint">clear where there is nothing</span>}
+          </label>
+        )}
 
         <div className="row export-scale-row" role="group" aria-label="Scale">
           <span>Size</span>
@@ -1122,7 +1268,7 @@ export function ExportDialog({
         {format === "jpeg" && cameraSummary && (
           <label
             className="row check"
-            title="The camera, lens, exposure and date the photograph was taken with, as its EXIF — never where it was taken"
+            title="The camera, lens, exposure and date the photograph was taken with, and the name and copyright the file carries, as its EXIF — never where it was taken"
           >
             <input
               type="checkbox"
@@ -1158,9 +1304,28 @@ export function ExportDialog({
               />
               Crop marks
             </label>
+            {/* (In a press's inks they are always exact.) */}
+            {!(session.cmyk && hasIcc) && <label title="How photographs are written: a JPEG is a sixth of the size or less, and drawings and flat pictures are always kept exactly">
+              Photographs
+              <select
+                value={prefs.pdfPictures}
+                onChange={(e) => setPrefs({ pdfPictures: Number(e.target.value) })}
+                aria-label="Photographs"
+              >
+                <option value={92}>High quality</option>
+                <option value={80}>Smaller file</option>
+                <option value={0}>Exact, largest</option>
+              </select>
+            </label>}
           </div>
         )}
 
+        {format === "pdf" && prefs.pdfBleed > 0 && bareSides.length > 0 && (
+          <p className="modal-aside" role="status" aria-label="Bleed">
+            What is on the page ends at its {bareSides.length === 4 ? "edges" : `${bareSides.join(" and ")} edge`}, so the bleed past{" "}
+            {bareSides.length === 1 || bareSides.length === 4 ? "it" : "them"} will be white: draw it {prefs.pdfBleed} mm past the page.
+          </p>
+        )}
         </div>
         </div>
 

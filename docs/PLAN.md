@@ -844,6 +844,36 @@ without reading anything else.*
      adjustments switched off by Ctrl+G, a frame round artwork exported blank, a
      crop bringing back what was healed), and installers that would not have
      started on an Intel Mac, an older Mac or most Linux systems.
+     The hundred-and-sixty-seventh: what hands used to other editors reach for and
+     did not find (a group taken whole, a run of rows, a typed number, a picture
+     landing where it is dropped), a small SVG drawn with itself that took the
+     page down, and four faults of the round before.
+     The hundred-and-sixty-eighth: the computer's own fonts, a layer exported by
+     itself, a page made in millimetres, a diagram's labels, and what a photographer
+     met in a day, the first of it the round before's: a second Dodge that painted
+     blue on the face.
+     The hundred-and-sixty-ninth, of what that one had no room for: a Photoshop
+     file's adjustment layers and effects, a brush's opacity, Add and Linear
+     light, and Levels that do what the graph over them shows.
+     The hundred-and-seventieth, a first week's jobs: a change in the panel
+     reaching every layer picked, adjustments with a blend, a PDF of photographs
+     a sixth the size, Print, and an outline that fades with its layer.
+     The hundred-and-seventy-first, with a designer's week: layers pasted from
+     one tab into another, a picture replaced in place, photographs of any kind
+     exported many at once with the page's adjustments, a group recoloured, and
+     pasting that goes into the frame picked.
+     The hundred-and-seventy-second: a shape of several outlines keeps its curves,
+     red eyes clicked away, and the round before put right.
+     The hundred-and-seventy-third, with a photographer's season: twenty-four
+     large photographs on a page without the engine stopping, those there is no
+     room for shown at half size instead of not at all, a batch of any length,
+     adjustments held to a blended layer, and several anchors at once.
+     The hundred-and-seventy-fourth, with a week of a small business's jobs:
+     text that keeps its middle, sizes that are the em, lists of some of a
+     block's paragraphs, numbers for several layers, red eyes in brown faces,
+     and an SVG or a PDF of what is picked.
+     The hundred-and-seventy-fifth: prices after tabs in columns, several layers
+     made like the first of them, and a copied picture with all that covers it.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -11009,7 +11039,8 @@ without reading anything else.*
   masks; 1/8/16/32 bits, raw, RLE and ZIP with prediction; RGB, grey,
   CMYK, Lab, indexed, bitmap, duotone. Opened into an empty page they
   are the page's layers; placed on one, a group named for the file,
-  fitted. What it cannot keep — effects, adjustment layers, a shape
+  fitted. Its adjustment layers and layers' effects are the editor's own
+  (`psd_looks.rs`). What it cannot keep — an effect there is none of, a shape
   kept as a drawing, a blend mode it lacks — is said in one line across
   the top (`Session::import_notes`), and Photoshop's own picture of the
   file comes in beside the layers, hidden, as "As Photoshop drew it", so
@@ -12304,7 +12335,7 @@ without reading anything else.*
   that cannot act in the state it is in (Inverse with nothing picked
   out, Combine with one shape, Paste style with nothing copied) is
   enabled and does nothing; dragging one of several picked rows in the
-  panel moves only it; the panel's sliders take no typed number; a
+  panel moves only it, and the panel's sliders take no typed number (both until the hundred-and-sixty-seventh); a
   frame turned with the page exports upright; Repeat's step is in the
   group's own units; PSD export cuts layers to the page.
   **A twenty-second audit (November 2026).** Round 21's edges: a PSD
@@ -13756,7 +13787,7 @@ without reading anything else.*
   drawing tools fail without a word; the word "rebeccapurple" written as
   text after "fill:" is read as a colour; a PSD refused for its size
   says "Could not be made" with Export still live; Pinned down shows
-  "Top and bot…"; there are no Ctrl+B, I and U, no text commands on
+  "Top and bot…"; there are no Ctrl+B, I and U (until the hundred-and-sixty-seventh), no text commands on
   the Keys page, and Bold comes before Font in the Tab order; Group and
   Ungroup's tooltips show no chord, and a chord given to Delete shows
   only in the Edit menu; the toolbar's grip is a Tab stop that does
@@ -13772,6 +13803,260 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-fifth audit (December 2026).** Tabs, the round before
+  checked, and a pass for anything that can lose work.
+  *Text*: what comes after a tab lines up in columns, each as wide as its widest
+  (`tab_stops`: in a block of no width, set to the left, the middle or the right),
+  on the page, in an SVG and in a PDF.
+  *Several picked*: a size, a spacing, a border, a face or an alignment they differ
+  in says Mixed (`kindsVary`), and the one the first has, typed or chosen, is given
+  to the rest (`setKind`'s `from`), where it did nothing.
+  *What is seen is what is copied*: an adjustment or a blur held to a picture, and
+  what was healed or cloned over it, go out with it (`only_these`): a face covered
+  with Clone was bare in the picture copied.
+  *Nothing lost*: a number typed over a slider's and Ctrl+S straight after was in
+  neither the file nor the question asked on leaving (`settleTyped`); a browser with
+  no room for the crash draft says so once. About 4,750 documents of earlier rounds
+  open and save without a change.
+  *The rest*: after a number and Enter, Ctrl+C, X, V and A are the layers' in truth
+  (the Ctrl going down was taken for the key); a live copy of centred text stays where
+  it is held; Enter before a list item and Backspace leaves it one; strokes on a
+  photograph lying over a frame are one layer, where each was its own; a frame's edge
+  is drawn over the page; Repeat is asked in the page's units; and a bleed with
+  nothing in it is said to be white.
+  Left: a colour well shows the first one's colour where they differ; a frame drawn
+  over a photograph goes under it; a bold line in a face with no bold file comes back
+  from an SVG plain.
+  **A hundred-and-seventy-fourth audit (December 2026).** The two rounds before
+  checked, a week of a small business's jobs done on the page, and three gaps.
+  *Text*: a block set to the middle or the right grows from there, typed or set
+  larger (`Session::text_in_place`, for every step that changes one); Escape keeps
+  what was typed; a size is said and typed as the em (`text::em_share`), which is
+  what an SVG, a PDF and every other program call it, another face leaves it the
+  size it is (`inFont`), and new text begins at the size last given; bullets and
+  numbers are of the paragraphs picked (`StyleRun::list`, `runs.ts` listOver), each
+  list counted from one.
+  *Layers*: X, Y, W and H are of all that is picked, where they moved the first;
+  after a number and Enter, Copy, All, Undo and Delete are for the layers; an
+  adjustment made of a region lets the region go; and what is copied or exported by
+  itself has what works on it over it: account numbers blurred out of a screenshot
+  could be read in the picture copied of it.
+  *Exports*: SVG and PDF of what is picked, as a page of that size
+  (`Session::part_of_the_page`).
+  *Of the two rounds before*: anchors deleted from a hole took some of the next
+  outline's (`remove_anchors`); a path the Pen had carried on was a second layer when
+  a change of tool ended it, and an arrow taken up by its tail turned round; red eyes
+  were refused, or a whole face went grey, where the skin is brown; a stroke made a
+  shape was still hundreds of straight steps; the Export window refused a size that
+  there was room for; a name in Latin-1 was spoilt; and a live copy of a blended
+  layer changed how the layer's own run was drawn.
+  Left: an edit
+  copied with Ctrl+C is its layers' names to another program (Copy as image is its
+  picture); a red-eye fix stays where it was when its photograph is moved.
+  **A hundred-and-seventy-third audit (December 2026).** A photographer's season
+  on 24-megapixel files, and the Node tool.
+  *Memory*: a picture's PNG is written a piece at a time into memory that is asked
+  for (`encode_png`): placing twenty-four photographs stopped the engine five times
+  in nine. A picture there is no room to open whole is drawn from half its size
+  (`Document::drawn`, `keep_small`) and kept whole in the file; twenty-four saved and
+  opened again had seven of them missing, thirty had fifteen. Exporting many
+  photographs lets go of what each was drawn from (`let_copies_go`): fifty took all
+  four gigabytes, and the page could not be exported after; thirty now take 220 MB.
+  *Layers held to another*: a run held to a layer with a blend or a fade of its own
+  is drawn as a group with them (`Document::runs_as_groups`, read by every renderer
+  and exporter): an adjustment held to a picture on Screen changed the photograph
+  under both. A page saved with such a run looks different for it.
+  *The rest*: the brush on an adjustment or a filter with no mask brings it in where
+  it goes (`hide_for_brush`), where it laid paint on the photograph; a blur has no
+  pale rim where the page ends between two pixels; someone cut out of a photograph is
+  lined up, and exported, by what is seen of them; the photographer's name and
+  copyright stay in a JPEG.
+  *Anchors*: the Node tool holds several (shift, or a band round them), on every
+  outline a shape has; they move, nudge, go Smooth or Corner and are taken off
+  together; and the Pen on an end of the picked open path carries it on
+  (`Session::set_path`).
+  Left: a page past about seventeen 24-megapixel photographs shows the rest at half
+  size; Surface blur makes a full-size export six times as
+  long; several pictures placed at once lie on one another.
+  **A hundred-and-seventy-second audit (December 2026).** Every outline of a path
+  has handles (`chitrakar_doc::Ring`, written in a file as a list of anchors where it
+  is straight, as it always was): a circle cut from a circle is eight curves and not
+  a hundred and twenty-eight straight steps, an "o" made a shape keeps the font's own
+  curves, and an icon's holes, a traced picture's, a knife's pieces, an offset, a
+  stroke made a shape and what a combine leaves are said in curves
+  (`rings_in_curves`, `fit::along_known`), in the page, a PDF and an SVG and back. The
+  renderer reads them through `flatten_shape`, so nothing past it had to learn.
+  Adjust › Fix red eyes… takes the red out of each eye clicked
+  (`Session::fix_red_eye`: an adjustment masked to the pupil, the glint left).
+  Of the round before: the batch took a colour lookup without its table, an
+  adjustment held to a logo for the photograph's, and a lens correction off centre on
+  a photograph the other way up; text pasted into another tab lost its font; two
+  layers pasted with a frame picked stayed on the page, and so did words; a picture
+  replaced changed the size of its live copies; a group's colour dragged through
+  another of its colours took it along; and after the tab copied from last was
+  closed, an older copy was pasted with nothing said. A JPEG whose file is cut short
+  is said to be. Words of a live copy's own are typed into by a double-click.
+  **A hundred-and-seventy-first audit (December 2026).** The round before checked,
+  a working designer's week done on the page, and the gaps the last list named.
+  *New*: layers copied in one tab paste in another (`app/src/carry.ts`,
+  `core/engine/src/carry.rs`: the tab they were copied in is asked for them when
+  they are pasted, a picture at a time, so a copy costs what it did); Replace
+  picture… puts another where one is, its size, crop, mask and effects kept
+  (`Session::replace_picture`); File › Export many photographs… takes JPEGs and
+  other pictures as well as raws, and lays the page's adjustments on each
+  (`adjustments_told`, `lay_adjustments`; one masked by hand is of its own
+  photograph and is left out, and said); type is sized in points on a page measured
+  in millimetres or inches, and a length can be typed with its unit; fonts added can
+  be taken off (Preferences › General); and a group shows the colours in it, each to
+  be made another everywhere it is (`recolourGroup`), a palette colour going to all
+  of it.
+  *Put right*: with a frame picked, what is pasted or placed goes into it, and else
+  where it can be seen; boxes are drawn on whole pixels, where every edge was grey on
+  a page fitted to the window; a stroke, a fill or a gradient put on or taken off goes
+  to every picked shape (`paintLike`); after Enter in a number box the next letter is
+  a tool's key. Of the round before: Copy as image with an adjustment, a filter or a
+  retouch picked was clear and empty; and Pick a grey on a white balance layer from an
+  older document left a cast.
+  Left for the rounds after: a shape of more than one outline loses its curves (until
+  the hundred-and-seventy-second); the Node tool holds one anchor (until the
+  hundred-and-seventy-third); Size is not the em, a list is the whole block's, and SVG
+  and PDF are of the whole page (until the hundred-and-seventy-fourth).
+  **A hundred-and-seventieth audit (December 2026).** The two rounds before were
+  checked again, and a first week's jobs were done on the page: a flyer, a logo, a
+  poster of eight photographs, a retouch, a file from Photoshop and back.
+  *Several at once*: what the Text panel or a shape's changes goes to every picked
+  layer of the kind (`changedLike` in App.tsx: only what was changed, each keeping
+  the rest of its own; never its words or its shape, nor a fill or a line put on or
+  taken off), and an effect to all of them; it changed the first and said nothing
+  loud enough. *Adjustments* take a blend (`blend_onto_itself`; the graphics card
+  hands such a page back), which a Photoshop file has and lost; a folder of
+  adjustments that is faded or masked hands that on to them; and Photoshop's Fill
+  keeps its effects. An *outline* fades with its layer and does not show through
+  it (`outline_faded`, in the GPU and the SVG as well), so a faded, outlined layer
+  of an older document looks different, and so does an adjustment that had been
+  given a blend, which did nothing. New *white balance* layers work the whole
+  picture as a camera's temperature does (`WhiteBalance::whole`); one made before
+  works as it did. *Resize page* is one step with its resolution
+  (`Command::SetDpi`), and an undo puts both back.
+  *Out*: a PDF writes photographs as JPEGs unless told to write them exactly
+  (`PrintMarks::jpeg`, `like_a_photograph`; drawings, flat pictures and a press's
+  inks always exactly); File › Print… (Ctrl+P) prints the page and not the panels
+  round it; Copy as image copies what is picked by itself, as Export does; setups
+  keep whether the page went with it and whether it was on white; the PSD note says
+  text and shapes go as pixels. *In*: an SVG's letters no font here has are said,
+  and one added by any name is used for them; a rule of its style sheet keeps the
+  selectors that are read. A variable font's bold, which is the same file as its
+  plain, is made from the plain. And: lengths past a slider's end can be typed, new
+  effects are of a size with the page, text along a path can be centred on it, a
+  soft selection grown stays soft, and the font window keeps the keyboard.
+  Left, and known: twenty 24-megapixel photographs saved in one document reopen
+  with one not shown (the engine's memory ends at 4 GB); there is no red-eye tool (until the hundred-and-seventy-second); a
+  variable font has its default weight only; Contract pulls a selection in from the
+  page's edge too; a clone from outside a grounded frame is missing in a PSD; a
+  clipped adjustment on a faded base differs from Photoshop's; there is no Hard
+  mix. And half-clear layers mix in light, paler than Photoshop's and a browser's:
+  kept so by the owner's decision (December 2026), since every document with one
+  would look different; the Export window says which layers come out darker.
+  **A hundred-and-sixty-ninth audit (December 2026).** The limits the last one wrote
+  down. A Photoshop file's adjustment layers come in as the editor's own
+  (`psd_looks.rs`): Levels, Invert, Posterize, Exposure, a gradient map and a mixer
+  that only sends channels about as they are; Curves, Hue/Saturation (or its ranges,
+  where only they are used), Colour balance, Brightness/Contrast (the old kind as the
+  curve it is), Vibrance, Black & white, Photo filter, Threshold and other mixers close
+  to it, and said to be, together; over all of the page, through their masks. Levels
+  with a channel's own come as curves, and so does a curve of a channel's own under one
+  for all three, since Photoshop takes them in the other order. A layer's effects come
+  too: drop and inner shadows and glows, a stroke outside its edge, a colour overlay
+  and an inner bevel, lit from where the file is lit. A pass-through group with an
+  adjustment in it comes in as its layers, as one with a blend in it did. Checked
+  against files written by another program's writer (ag-psd).
+  A stroke has an opacity (`PaintStroke::opacity`): over all of it, once, for the
+  brush, the eraser, the clone and the heal and on a mask, on the strip, with a kept
+  brush, and on the digit keys. Levels made now work on the values a device shows
+  (`Levels::shown`), as the graph over the sliders does and as every other editor's;
+  a document from before keeps its own in light.
+  Seven blends of Photoshop's that the spec has none of: Linear burn, Add, Vivid,
+  Linear and Pin light, Subtract and Divide, on both renderers, in and out of a
+  Photoshop file; a PDF is given a picture of the page to there, and an SVG the nearest
+  it has, which the Export window says (`BlendMode::in_the_spec`).
+  Limits written down: Hard mix, Darker and Lighter colour are not here; Selective colour, a colour lookup's table, a stroke inside or
+  astride its edge, a gradient's or a pattern's stroke or overlay, and satin are only
+  said; a shadow in a colour is laid and not multiplied; a layer's Fill fades its
+  effects with it (until the hundred-and-seventieth); there is no brush flow.
+  **A hundred-and-sixty-eighth audit (December 2026).** What the round before found
+  and had no room for: the Font list ends in the fonts on this computer
+  (`localFonts.ts`, `FontDialog.tsx`: Chrome's and Edge's own list, or the shell's,
+  `system_fonts.rs`), read when one is chosen, its plain, bold and italic cuts, out of
+  a collection where that is how they are kept (`face_of_collection`); a font added or
+  used is there on the next visit (IndexedDB, 200 MB), and the next text is set in the
+  last one's (`prefs.textFont`); an SVG's text is set in the fonts there are, and one
+  it asks for that is not here is named; a `<foreignObject>` label is its words
+  (`svg_labels.rs`), where a Mermaid chart came in as empty boxes and a draw.io one
+  with its labels cut short; Export › What is picked writes the layers by themselves
+  (`only_these`), or with what is around them as before; a PNG or WebP can have the
+  white the page is shown on (`output_on_white`), and the window says where one will
+  be clear; New document takes millimetres and inches, with A5, US Letter and a
+  business card among its sizes.
+  A photographer's day: the brush with an adjustment picked works its mask wherever
+  the stroke begins (`mask_near`), where a second Dodge over a cheek laid blue paint on
+  it, and over a cut-out it widens the cut near its edge and paints far from it; the
+  sliders say hundredths where a program would say per cent, and Levels and Threshold
+  0 to 255, so that a number typed is the number meant (`whole`); Select has Expand,
+  Contract, Save selection and Saved selections, and the strip over the canvas has
+  what was under the foot of the rail; a raw opens at 300 dpi, and Resize page sets
+  the resolution; and the Export window says which layers a PDF, an SVG or a
+  Photoshop file will show darker (`half_clear`).
+  Its check of round 167: a number typed on a slider is a step, for the layer it was
+  typed for, and Escape lets it go; a shape dragged in the list with what is clipped to
+  it keeps it (`reparent_all`); a style sheet's rules are read as the reader reads them
+  before a circle is seen in them, and one there is is cut, where a chart hatched by
+  `.bars rect` was refused; and strokes held to one region count it once against the
+  history's limit.
+  Limits written down: brushes have no opacity or flow, and Levels stretch in light (both until
+  the hundred-and-sixty-ninth); there
+  is no Linear light, Add or Subtract (until the hundred-and-sixty-ninth); Auto white balance on a portrait before leaves
+  can go purple; a line healed in one drag may be healed with more of the line; a
+  Mermaid edge label has no ground behind it; the words of an SVG or a Photoshop file
+  come in as outlines or pixels, not as text.
+  **A hundred-and-sixty-seventh audit (December 2026).** On a computer again.
+  Its pass by habit, for what anyone used to another editor reaches for without
+  thinking: a press on the canvas takes the group a layer is in, whole, a
+  double-click goes into it and Ctrl reaches past it (`pressTakes`; a frame's layers
+  are each their own); Shift on a row takes the run of rows to it (`pickRowsTo`),
+  picked rows are dragged together (`Session::reparent_all`), and a drag down the
+  eyes hides each; Shift holds a drag to one axis (`drag.shifted`); a slider's number
+  is a button to type in, or a digit typed on the slider (`SliderHead`); the Text tool
+  on words types in them, and dragged makes a block that wide; words copied elsewhere
+  are pasted as text, whatever was copied here before (`COPIED_WORDS`); Ctrl+B, I and U
+  while typing; Heal in one press, finding what to take by itself (`heal_from`); Ctrl+J
+  with a region copies the region (`duplicate_region`); the bare page filled is a layer
+  under everything; what the Wand, Crop, Polygon, Fill and Paint are set to is on the
+  strip over the canvas and not below the foot of the rail; a box mask has knobs and a
+  corner radius; a dropped picture lands where it is
+  dropped, in the frame it is dropped on and no larger than that (`bringTo`), and one
+  dragged from another page is fetched where its site allows it; Ctrl+Shift+S saves in
+  a browser too.
+  Its check of round 166: a page with two retouching layers, or one over a locked
+  photograph, could not be cropped whatever was answered (`cutPage` merges them
+  together, or offers to cut the page anyway); a comp shown put a layer back without
+  its mask (`comp_mask`: a mask goes with its layer); each step that moved a layer with
+  a mask picked out of a photograph kept the whole outline, until the engine stopped
+  (`hold_outlines_within`, 256 MB); an adjustment grouped with a title lost the
+  photograph under both, unasked (`works_on_unpicked` asks where it reaches past what
+  it is grouped with), as did a frame's file with an adjustment lying over it; and an
+  undo in the Text box sent the caret to the end.
+  Its pass over some four thousand files of other programs against what those draw: an
+  SVG whose clip paths, patterns, masks or gradients come round to themselves stopped
+  the engine and took the page (`circles_cut`); what a Photoshop file lost is said in a
+  sentence, its text among it, with Photoshop's own picture a press away. And twelve
+  commissions, start to finish: the brush over a piece hidden by a mask of any kind
+  brings it back, where it laid paint on the photograph.
+  The installers are checked to have been made, and only they are kept
+  (`release.yml`).
+  Limits written down: colours are mixed in light and not as shown, so that half-clear
+  black on white is paler than in Photoshop, a browser or our own PDF and SVG; the
+  site of a picture dragged from a page may refuse it; an outline mask past 256 MB of
+  history lets the oldest steps go.
   **A hundred-and-sixty-sixth audit (December 2026).** Critical faults, on a
   computer (phones and tablets are paused). Its pass over every limit written down
   here, for those that an ordinary person meets:
@@ -13812,8 +14097,9 @@ without reading anything else.*
   Limits written down: a group is still a page of its own, not passed through; a
   frame's PDF leaves out what lies over it, and says so; a stroke on a photograph in a
   plain group goes over the group; Bring forward on a clip's base lets its clip go;
-  Shift-drag on a picked layer lets it go; words copied elsewhere since layers were
-  copied here are passed over by Ctrl+V; a clipped adjustment copied alone is pasted
+  Shift-drag on a picked layer lets it go (it holds an axis since the
+  hundred-and-sixty-seventh); words copied elsewhere since layers were copied here are
+  passed over by Ctrl+V (until the same); a clipped adjustment copied alone is pasted
   unclipped; Ctrl+S with a brush stroke held, or a window up, does nothing and does
   not say so; with the browser's storage full there is no crash draft, unsaid; the Mac
   and Windows faults were found by reading, not on such a machine.
@@ -14860,7 +15146,8 @@ without reading anything else.*
   does; a line of leaned, centred text is typed over its own letters
   (`wrap_room`, which says the widest line too); and a tab beside Hebrew or
   Arabic keeps the order of an SVG's words (`tabs_apart`). Limits: centred and
-  right-set text with no wrap grows from its left edge as it is typed; tracked
+  right-set text with no wrap grows from its left edge as it is typed (until the
+  hundred-and-seventy-fourth); tracked
   Arabic is pulled apart, where Chromium keeps its joins; a raised letter at
   full size loses its kerning.
   Its files pass, PSD and pictures: a faded card with a shadow parked off the
@@ -17232,7 +17519,7 @@ without reading anything else.*
   exported at a 12-megapixel photograph's own size, the whole circle
   counted as room past the page (only what hangs past it). Limits: Hue
   keeps luminance; a clipped adjustment acts on the page under a
-  see-through base; Levels stretch in light; a 1D lookup is resampled to
+  see-through base; Levels stretch in light (until the hundred-and-sixty-ninth); a 1D lookup is resampled to
   33 points; the largest blurs are slow on a 12-megapixel photograph.
   Its files pass, the editor's own files: a 1 MB file naming one zip
   stream a hundred times, each a picture declared 100000 × 100000, held
@@ -17252,7 +17539,7 @@ without reading anything else.*
   threw away another guide (found again by where it was). Limits: a
   half-pixel offset after a pan; a snap line can outlast Shift or
   Escape; Shift-drag on a picked layer lets it go rather than holding an
-  axis.
+  axis (until the hundred-and-sixty-seventh).
   **An eighty-eighth audit (December 2026).** Its check of round 87:
   the PDF reader's count of forms drawing forms was slipped past seven
   ways — a name spelt `#58`, a comment or a NUL before `Do`, the forms
@@ -19369,7 +19656,7 @@ without reading anything else.*
   Thai does not wrap; underline and strike-through are left off text
   set along a path; turned or skewed text is drawn soft; the font
   picker sets the whole block; Ctrl+B, I and U do nothing in the text
-  box; the Text tool on a block puts a new one over it and has no
+  box (until the hundred-and-sixty-seventh); the Text tool on a block puts a new one over it and has no
   drag-out box; Tab in the text box leaves it; U+2028 and U+2029 are
   not line breaks and a lone CR is a box; a loaded face's bold is not
   paired with it; there is no fallback face for scripts the bundled

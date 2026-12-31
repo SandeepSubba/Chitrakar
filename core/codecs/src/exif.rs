@@ -166,7 +166,7 @@ pub fn read_tiff(t: &[u8]) -> Option<Capture> {
         (kind == 2).then(|| {
             let raw = &t[at..at + count as usize];
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            String::from_utf8_lossy(&raw[..end]).trim().to_string()
+            read_words(&raw[..end])
         })
     };
     let ratio = |kind: u16, at: usize| -> Option<[u32; 2]> {
@@ -182,6 +182,17 @@ pub fn read_tiff(t: &[u8]) -> Option<Capture> {
         match tag {
             0x010F => c.make = text(kind, count, at).unwrap_or_default(),
             0x0110 => c.model = text(kind, count, at).unwrap_or_default(),
+            0x013B => c.artist = text(kind, count, at).unwrap_or_default(),
+            // (The photographer's, and after it, where there is one, the
+            // editor's.)
+            0x8298 if kind == 2 => {
+                c.copyright = t[at..at + count as usize]
+                    .split(|b| *b == 0)
+                    .map(read_words)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }
             // LONG, or IFD (13), which TIFF/EP and some cameras write
             // for the same offset: read only as LONG, a camera's exposure,
             // aperture, ISO and lens were all dropped.
@@ -229,6 +240,37 @@ fn ascii(tag: u16, s: &str) -> Option<Field> {
             .filter(|b| (0x20..0x7F).contains(b))
             .take(127)
             .collect();
+        v.push(0);
+        Field(tag, 2, v.len() as u32, v)
+    })
+}
+
+/// Words as a file has them: UTF-8, or one byte a letter as older programs
+/// wrote them ("©" and "ë" came out as marks for what could not be read).
+fn read_words(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => raw
+            .iter()
+            .map(|b| *b as char)
+            .collect::<String>()
+            .trim()
+            .to_string(),
+    }
+}
+
+/// A person's own words, as they wrote them: a name with an accent in it, a
+/// © — which every reader takes as UTF-8 — and no longer than a notice is.
+fn words(tag: u16, s: &str) -> Option<Field> {
+    let mut v = String::new();
+    for c in s.trim().chars().filter(|c| !c.is_control()) {
+        if v.len() + c.len_utf8() > 1000 {
+            break;
+        }
+        v.push(c);
+    }
+    (!v.is_empty()).then(|| {
+        let mut v = v.into_bytes();
         v.push(0);
         Field(tag, 2, v.len() as u32, v)
     })
@@ -306,6 +348,8 @@ pub fn write_tiff(c: &Capture) -> Vec<u8> {
         ascii(0x0110, &c.model),
         Some(Field(0x0112, 3, 1, 1u16.to_le_bytes().to_vec())),
         ascii(0x0131, "Chitrakar"),
+        words(0x013B, &c.artist),
+        words(0x8298, &c.copyright),
     ]
     .into_iter()
     .flatten()
@@ -390,6 +434,8 @@ mod tests {
             focal: Some([230, 10]),
             iso: 400,
             bias: Some([-2, 3]),
+            artist: "Zoë Nguyễn".into(),
+            copyright: "© 2026 Zoë Nguyễn, all rights reserved".into(),
         }
     }
 

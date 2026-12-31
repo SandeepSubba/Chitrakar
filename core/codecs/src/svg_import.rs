@@ -356,6 +356,15 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         }
         None => data,
     };
+    // The words in a diagram's labels, which it keeps as a page's markup.
+    let labelled;
+    let data = match crate::svg_labels::labels_read(data) {
+        Some(q) => {
+            labelled = q;
+            &labelled[..]
+        }
+        None => data,
+    };
     // A colour the reader does not know by name came in black; said by
     // its number instead.
     let renamed;
@@ -395,6 +404,14 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         Some(q) => {
             unfiltered = q;
             &unfiltered[..]
+        }
+        None => data,
+    };
+    let uncircled;
+    let data = match circles_cut(data)? {
+        Some(q) => {
+            uncircled = q;
+            &uncircled[..]
         }
         None => data,
     };
@@ -527,7 +544,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // to draw".
     // (Said where they are counted, with what else is left out.)
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let bundled: std::collections::HashSet<usvg::fontdb::ID>;
+    let mut bundled: std::collections::HashSet<usvg::fontdb::ID>;
     {
         let fonts = opt.fontdb_mut();
         fonts.load_font_data(FACE.to_vec());
@@ -547,6 +564,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
         // none first, and the Latin words went.
         let mut faces = carried_faces(data);
         faces.sort_by_key(|f| chitrakar_render::text::glyphs_of(&f.bytes, 0, &[' ']).is_empty());
+        let carried_names: Vec<String> = faces.iter().filter_map(|f| f.family.clone()).collect();
         for CarriedFace {
             family,
             weight,
@@ -612,11 +630,124 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
                 fonts.push_face_info(info);
             }
         }
+        // And those the editor has, which text here can be set in as any
+        // other is: the bundled bold and serif, the ones a person has added.
+        // Only what the file asks for by name, or by its family's.
+        for (name, face) in chitrakar_render::text::registered() {
+            let (family, _, _) = chitrakar_render::text::cut_of(&name);
+            let wanted = |n: &str| written.iter().any(|w| w.eq_ignore_ascii_case(n));
+            let own = chitrakar_render::text::family_of(face);
+            let known_as = [Some(name.as_str()), Some(family), own.as_deref()];
+            let known_as: Vec<&str> = known_as.into_iter().flatten().collect();
+            // (One the file carries of that name is what it was made with.)
+            let carries = |n: &&str| carried_names.iter().any(|c| c.eq_ignore_ascii_case(n));
+            if !known_as.iter().any(|n| wanted(n)) || known_as.iter().any(carries) {
+                continue;
+            }
+            let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
+            let Some(face) = crate::subset::without_hollow_glyphs(face.to_vec()) else {
+                continue;
+            };
+            fonts.load_font_data(face);
+            let added: Vec<usvg::fontdb::FaceInfo> = fonts
+                .faces()
+                .filter(|f| !before.contains(&f.id))
+                .cloned()
+                .collect();
+            for mut info in added {
+                fonts.remove_face(info.id);
+                for n in &written {
+                    if known_as.iter().any(|o| n.eq_ignore_ascii_case(o))
+                        && !info.families.iter().any(|(f, _)| f == n)
+                    {
+                        info.families
+                            .push((n.clone(), usvg::fontdb::Language::English_UnitedStates));
+                    }
+                }
+                fonts.push_face_info(info);
+            }
+        }
+        // And one with letters of the file's that the bundled one lacks —
+        // Chinese, Japanese, Arabic — whatever its name: a drawing's labels
+        // ask for "sans-serif", and came in as boxes with a face that has
+        // them added and at hand.
+        let mut without: Vec<char> = written_letters(data)
+            .into_iter()
+            .filter(|c| *c as u32 > 0x24f && !chitrakar_render::text::face_has_char(FACE, 0, *c))
+            .collect();
+        if !without.is_empty() {
+            for (_, face) in chitrakar_render::text::registered() {
+                let has: std::collections::HashSet<u32> =
+                    chitrakar_render::text::glyphs_of(face, 0, &without)
+                        .into_iter()
+                        .map(|p| p.0)
+                        .collect();
+                if has.is_empty() {
+                    continue;
+                }
+                let Some(face) = crate::subset::without_hollow_glyphs(face.to_vec()) else {
+                    continue;
+                };
+                without.retain(|c| !has.contains(&(*c as u32)));
+                let before: std::collections::HashSet<_> = fonts.faces().map(|f| f.id).collect();
+                fonts.load_font_data(face);
+                bundled.extend(
+                    fonts
+                        .faces()
+                        .map(|f| f.id)
+                        .filter(|id| !before.contains(id)),
+                );
+                if without.is_empty() {
+                    break;
+                }
+            }
+        }
         // Text in a face the file cannot supply is set in the bundled one
         // — whatever it asks for. Only text naming no face was: a family
         // named (Arial, "sans-serif") fell back to the generic serif,
         // which named a face nobody had, and the text was dropped (a file
         // of nothing but text was refused as holding nothing to draw).
+        // Which is said, where none of the names it asks for is here: words
+        // came in plain and wider than they were, with nothing to say why.
+        const ANY: [&str; 14] = [
+            "serif",
+            "sans-serif",
+            "monospace",
+            "cursive",
+            "fantasy",
+            "system-ui",
+            "ui-serif",
+            "ui-sans-serif",
+            "ui-monospace",
+            "ui-rounded",
+            "-apple-system",
+            "inherit",
+            "initial",
+            "unset",
+        ];
+        let here = |n: &str| {
+            fonts
+                .faces()
+                .any(|f| f.families.iter().any(|(o, _)| o.eq_ignore_ascii_case(n)))
+        };
+        let mut lacking: Vec<&String> = written
+            .iter()
+            .filter(|n| {
+                !ANY.contains(&n.to_ascii_lowercase().as_str()) && !n.contains(['"', '\\', '&'])
+            })
+            .collect();
+        lacking.sort();
+        if !lacking.is_empty()
+            && !lacking.iter().any(|n| here(n))
+            && data.windows(5).any(|w| w == b"<text" || w == b":text")
+        {
+            let named: Vec<String> = lacking.iter().take(3).map(|n| format!("“{n}”")).collect();
+            notes.push(format!(
+                "its words ask for {}, which {} not among the fonts here, and are set in DejaVu Sans: add the font first and place the file again to have them as they were",
+                named.join(" or "),
+                if lacking.len() == 1 { "is" } else { "are" },
+            ));
+        }
         fonts.set_serif_family("DejaVu Sans");
         fonts.set_sans_serif_family("DejaVu Sans");
         fonts.set_cursive_family("DejaVu Sans");
@@ -635,12 +766,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     // letter asked for, while there is one: the reader stops at the first
     // letter with no answer, and one ideograph no face had took every tick
     // and Greek letter after it.
-    let written: Vec<char> = std::str::from_utf8(data)
-        .map(|t| {
-            let set: std::collections::BTreeSet<char> = entities_read(t).chars().collect();
-            set.into_iter().filter(|c| !c.is_control()).collect()
-        })
-        .unwrap_or_default();
+    let written = written_letters(data);
     type Faces = Vec<usvg::fontdb::ID>;
     let lists: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<usvg::fontdb::ID, Faces>>,
@@ -882,6 +1008,13 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     MASK_REGIONS.with(|r| r.borrow_mut().clear());
     walk(tree.root(), 1.0, None, Place::default(), None, &mut got);
     MASK_REGIONS.with(|r| r.borrow_mut().clear());
+    let boxes = letters_as_boxes(tree.root());
+    if !boxes.is_empty() {
+        notes.push(format!(
+            "its words hold letters no font here has ({}), which come in as boxes: add a font that has them (File › Add font…) and place the file again",
+            boxes.iter().take(6).map(|c| c.to_string()).collect::<Vec<_>>().join(" "),
+        ));
+    }
     match REFUSED_PICTURES.with(|n| n.replace(0)) {
         0 => {}
         // Or past the memory left for them: sound pictures dropped for
@@ -958,7 +1091,11 @@ fn nested_svg_trouble(data: &[u8]) -> Option<String> {
             "it nests its elements more than {MAX_NESTING} deep, more than the editor reads"
         ));
     }
-    past_reason(data)
+    // (Handed to the reader as it is, with nothing cut out of it.)
+    match circles_cut(data) {
+        Ok(None) => past_reason(data),
+        _ => Some("something in it is drawn with itself, round in a circle".into()),
+    }
 }
 
 /// Whether the root element's width or height is a length of the
@@ -1683,6 +1820,39 @@ fn face_family(text: &str, lower: &str, at: std::ops::Range<usize>) -> Option<St
     (!value.is_empty()).then(|| value.to_string())
 }
 
+/// Every letter written anywhere in a file, its names and its style sheet
+/// with its words: more than are drawn, and never fewer.
+fn written_letters(data: &[u8]) -> Vec<char> {
+    std::str::from_utf8(data)
+        .map(|t| {
+            let set: std::collections::BTreeSet<char> = entities_read(t).chars().collect();
+            set.into_iter().filter(|c| !c.is_control()).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The letters of a drawing's words that no face at hand has, each once: the
+/// reader lays down the box a face keeps for what it lacks.
+fn letters_as_boxes(group: &usvg::Group) -> std::collections::BTreeSet<char> {
+    let mut lacked = std::collections::BTreeSet::new();
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => lacked.extend(letters_as_boxes(g)),
+            usvg::Node::Text(t) => {
+                for span in t.layouted().iter().filter(|s| s.visible) {
+                    for g in span.positioned_glyphs.iter().filter(|g| g.id.0 == 0) {
+                        let drawn =
+                            |c: &char| !c.is_whitespace() && !c.is_control() && c.is_alphanumeric();
+                        lacked.extend(g.text.chars().filter(drawn));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lacked
+}
+
 /// The families the file's text asks for by name, in its `font-family`
 /// attributes and style properties — not those its `@font-face` rules
 /// name, which name every face carried — as they are written, with each
@@ -2083,20 +2253,25 @@ impl<'a, 'i> Letters<'a, 'i> {
 fn references_in(text: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(at) = text[from..].find("url(#") {
+    while let Some(at) = text[from..].find("url(") {
         let start = from + at;
-        let id = text[start + 5..]
+        from = start + 4;
+        // (In quotes or out of them, and with room round it.)
+        let Some(id) = text[from..]
             .split(')')
             .next()
             .unwrap_or("")
-            .trim_matches(['\'', '"', ' ']);
+            .trim_matches(|c: char| matches!(c, '\'' | '"') || c.is_whitespace())
+            .strip_prefix('#')
+        else {
+            continue;
+        };
         // The property is the name before the nearest colon behind it,
         // within its own declaration.
         let before = &text[..start];
         let decl = before.rsplit([';', '{']).next().unwrap_or("");
         let property = decl.split(':').next().unwrap_or("").trim();
         out.push((property, id));
-        from = start + 5;
     }
     out
 }
@@ -2180,6 +2355,405 @@ fn filters_as_held(data: &[u8]) -> Option<Vec<u8>> {
     }
     out.push_str(&text[kept..]);
     Some(out.into_bytes())
+}
+
+/// One thing leading to another as it is drawn (`circles_cut`).
+#[derive(Clone, Copy, PartialEq)]
+enum Leads<'a> {
+    /// Holds it.
+    Child,
+    /// Names it, in an attribute of this name.
+    Names(&'a str),
+    /// Is painted with it by something round it (`fill`, `stroke`, a marker).
+    Handed(&'a str),
+    /// Is given it by a style sheet, as this property.
+    Sheet(&'a str),
+}
+
+/// The file with whatever is drawn with itself cut loose: a clip path that
+/// names a second that names the first, a pattern filled by what it lies in,
+/// a gradient taking after one that takes after it. The reader looks for the
+/// short circles and follows the long ones round until its stack is out,
+/// which stops the engine for good and the page with it. `Ok(None)` where
+/// there is no circle, and an error where there are too many to cut.
+fn circles_cut(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Ok(None);
+    };
+    if !text.contains("url(") && !text.contains("href") {
+        return Ok(None);
+    }
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(doc) = usvg::roxmltree::Document::parse_with_options(text, options) else {
+        return Ok(None);
+    };
+    const HANDED: [&str; 6] = [
+        "fill",
+        "stroke",
+        "marker",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+    ];
+    // Drawn only where something names it.
+    let kept = |n: &usvg::roxmltree::Node| {
+        matches!(
+            n.tag_name().name(),
+            "clipPath"
+                | "mask"
+                | "pattern"
+                | "marker"
+                | "filter"
+                | "symbol"
+                | "linearGradient"
+                | "radialGradient"
+                | "defs"
+        )
+    };
+    let nodes: Vec<_> = doc.descendants().filter(|n| n.is_element()).collect();
+    let place: std::collections::HashMap<_, usize> =
+        nodes.iter().enumerate().map(|(k, n)| (n.id(), k)).collect();
+    let mut ids: std::collections::HashMap<&str, usize> = Default::default();
+    for (k, n) in nodes.iter().enumerate() {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(k);
+        }
+    }
+    // What each names, as (property, its attribute, the id's element).
+    let said = |n: &usvg::roxmltree::Node<'_, '_>| -> Vec<(String, String, usize)> {
+        let mut out = Vec::new();
+        for a in n.attributes() {
+            if a.name() == "href" {
+                let follows = kept(n)
+                    || matches!(
+                        n.tag_name().name(),
+                        "use" | "feImage" | "tref" | "textPath" | "image"
+                    );
+                let to = a.value().trim().strip_prefix('#');
+                if let Some(&to) = to.filter(|_| follows).and_then(|id| ids.get(id)) {
+                    out.push(("href".into(), "href".into(), to));
+                }
+                continue;
+            }
+            if !a.value().contains("url(") {
+                continue;
+            }
+            let css = without_comments(a.value());
+            for (property, id) in references_in(&css) {
+                if let Some(&to) = ids.get(id) {
+                    let property = if a.name() == "style" {
+                        property
+                    } else {
+                        a.name()
+                    };
+                    out.push((property.to_string(), a.name().to_string(), to));
+                }
+            }
+        }
+        out
+    };
+    let mut leads: Vec<Vec<(usize, Leads)>> = vec![Vec::new(); nodes.len()];
+    // What a sheet gives, to what is in something named and to what holds
+    // such a thing: no circle goes through anything else.
+    let mut given: std::collections::HashMap<usize, Vec<(&'static str, Option<usize>)>> =
+        Default::default();
+    const GIVEN: [&str; 9] = [
+        "fill",
+        "stroke",
+        "marker",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "mask",
+        "clip-path",
+        "filter",
+    ];
+    let sheets: Vec<String> = nodes
+        .iter()
+        .filter(|n| n.tag_name().name() == "style")
+        .map(|n| without_comments(&n.children().filter_map(|c| c.text()).collect::<String>()))
+        .filter(|sheet| sheet.contains("url("))
+        .collect();
+    if !sheets.is_empty() {
+        let mut near: std::collections::BTreeSet<usize> = Default::default();
+        for n in nodes.iter().filter(|n| kept(n) && !n.has_tag_name("defs")) {
+            near.extend(
+                n.descendants()
+                    .chain(n.ancestors())
+                    .filter_map(|d| place.get(&d.id())),
+            );
+        }
+        // Filed by what a selector's last part names, as `Letters::sheets`
+        // files them and for its reason.
+        let mut filed: std::collections::HashMap<(char, &str), Vec<usize>> = Default::default();
+        for &k in &near {
+            filed.entry((' ', "")).or_default().push(k);
+            filed
+                .entry((' ', nodes[k].tag_name().name()))
+                .or_default()
+                .push(k);
+            for c in nodes[k].attribute("class").unwrap_or("").split_whitespace() {
+                filed.entry(('.', c)).or_default().push(k);
+            }
+            if let Some(id) = nodes[k].attribute("id") {
+                filed.entry(('#', id)).or_default().push(k);
+            }
+        }
+        for rule in sheets.iter().flat_map(|s| s.split('}')) {
+            let mut halves = rule.rsplitn(2, '{');
+            let (Some(declarations), Some(before)) = (halves.next(), halves.next()) else {
+                continue;
+            };
+            let found = references_in(declarations);
+            if found.is_empty() {
+                continue;
+            }
+            for selector in before.rsplit('{').next().unwrap_or("").split(',') {
+                let (name, wanted) = last_part(selector);
+                let by = match wanted.iter().max_by_key(|(kind, _)| *kind == '#') {
+                    Some((kind, word)) => (*kind, word.as_str()),
+                    None if name == "*" => (' ', ""),
+                    None => (' ', name.as_str()),
+                };
+                for &k in filed
+                    .get(&by)
+                    .into_iter()
+                    .flatten()
+                    .filter(|k| may_match(selector, nodes[**k]))
+                {
+                    if found.iter().any(|(_, id)| ids.contains_key(id)) {
+                        given.entry(k).or_default();
+                    }
+                }
+            }
+        }
+        // Read loosely so far, by a selector's last part: those that may be
+        // are asked again as the reader asks, by whole selectors and by
+        // which rule outranks which. By the last part alone, a chart whose
+        // bars were hatched by `.bars rect` was refused for the rectangle
+        // the hatch is made of.
+        let mut rules = simplecss::StyleSheet::new();
+        for sheet in nodes.iter().filter(|n| n.tag_name().name() == "style") {
+            for part in sheet.children().filter_map(|c| c.text()) {
+                rules.parse_more(part);
+            }
+        }
+        let known = |name: &str| GIVEN.iter().copied().find(|p| *p == name);
+        rules
+            .rules
+            .retain(|r| r.declarations.iter().any(|d| known(d.name).is_some()));
+        for (&k, mine) in given.iter_mut() {
+            let mut said: std::collections::BTreeMap<&'static str, (bool, bool, Option<usize>)> =
+                Default::default();
+            let mut give = |d: &simplecss::Declaration<'_>, sheet: bool| {
+                let Some(name) = known(d.name) else { return };
+                if d.important || said.get(name).is_none_or(|(kept, ..)| !*kept) {
+                    let to = references_in(d.value)
+                        .first()
+                        .and_then(|(_, id)| ids.get(id))
+                        .copied();
+                    said.insert(name, (d.important, sheet, to));
+                }
+            };
+            for rule in &rules.rules {
+                if rule.selector.matches(&Styled(nodes[k])) {
+                    rule.declarations.iter().for_each(|d| give(d, true));
+                }
+            }
+            let inline = nodes[k].attribute("style").unwrap_or("");
+            for d in simplecss::DeclarationTokenizer::from(inline) {
+                give(&d, false);
+            }
+            // (What its own style says is read with its attributes.)
+            mine.extend(
+                said.into_iter()
+                    .filter(|(_, (_, sheet, _))| *sheet)
+                    .map(|(name, (_, _, to))| (name, to)),
+            );
+        }
+    }
+    // What each is painted with by what is round it, handed down the file.
+    let mut handed: Vec<[Option<usize>; 6]> = vec![[None; 6]; nodes.len()];
+    let names: Vec<Vec<(String, String, usize)>> = nodes.iter().map(&said).collect();
+    for (k, n) in nodes.iter().enumerate() {
+        let up = n.parent().and_then(|p| place.get(&p.id())).copied();
+        let mut mine = up.map_or([None; 6], |u| handed[u]);
+        for (which, property) in HANDED.iter().enumerate() {
+            let here = names[k].iter().find(|(p, _, _)| p == property);
+            let sheet = given
+                .get(&k)
+                .and_then(|g| g.iter().find(|(p, _)| p == property));
+            let own = n.attribute(*property).is_some()
+                || n.attribute("style").is_some_and(|css| {
+                    css.split(';')
+                        .any(|d| d.split(':').next().is_some_and(|p| p.trim() == *property))
+                });
+            if let Some((_, to)) = sheet {
+                mine[which] = *to;
+            } else if let Some((_, _, to)) = here {
+                mine[which] = Some(*to);
+            } else if own {
+                mine[which] = None;
+            } else if let Some(to) = mine[which].filter(|_| is_shape(*n)) {
+                leads[k].push((to, Leads::Handed(property)));
+            }
+        }
+        handed[k] = mine;
+        if let Some(u) = up.filter(|_| !kept(n)) {
+            leads[u].push((k, Leads::Child));
+        }
+    }
+    for (k, n) in nodes.iter().enumerate() {
+        for (_, attribute, to) in &names[k] {
+            let a = n.attributes().find(|a| a.name() == attribute);
+            leads[k].push((*to, Leads::Names(a.map_or("", |a| a.name()))));
+        }
+        for (property, to) in given.get(&k).into_iter().flatten() {
+            if let Some(to) = to {
+                leads[k].push((*to, Leads::Sheet(property)));
+            }
+        }
+    }
+    // Round from each in turn, by hand: one leading back to something on the
+    // way to it closes a circle, and the last thing named on that way is
+    // what is taken off.
+    let mut cut: Vec<(usize, usize, Leads)> = Vec::new();
+    let mut done = vec![0u8; nodes.len()];
+    for start in 0..nodes.len() {
+        if done[start] != 0 {
+            continue;
+        }
+        let mut way: Vec<(usize, usize)> = vec![(start, 0)];
+        done[start] = 1;
+        while let Some(&(at, next)) = way.last() {
+            let Some(&(to, how)) = leads[at].get(next) else {
+                done[at] = 2;
+                way.pop();
+                continue;
+            };
+            way.last_mut().unwrap().1 += 1;
+            if cut.contains(&(at, to, how)) || done[to] == 2 {
+                continue;
+            }
+            if done[to] == 0 {
+                done[to] = 1;
+                way.push((to, 0));
+                continue;
+            }
+            // (`to` is on the way: from there on is the circle.)
+            let from = way.iter().position(|(n, _)| *n == to).unwrap_or(0);
+            let named = (from..way.len())
+                .rev()
+                .find(|&i| leads[way[i].0][way[i].1 - 1].1 != Leads::Child);
+            let Some(i) = named else { continue };
+            let (whose, taken) = (way[i].0, leads[way[i].0][way[i].1 - 1]);
+            if cut.len() >= 1000 {
+                return Err(
+                    "something in this SVG is drawn with itself, round in a circle, so it cannot be drawn"
+                        .into(),
+                );
+            }
+            cut.push((whose, taken.0, taken.1));
+            // What came after it on the way is gone round again, it may be
+            // by another road.
+            for (n, _) in way.drain(i + 1..) {
+                done[n] = 0;
+            }
+        }
+    }
+    if cut.is_empty() {
+        return Ok(None);
+    }
+    let escaped = |v: &str| {
+        v.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (k, n) in nodes.iter().enumerate() {
+        let mine: Vec<_> = cut.iter().filter(|c| c.0 == k).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        for (_, _, how) in &mine {
+            if let Leads::Handed(property) = how {
+                let start = n.range().start + 1;
+                let end = text[start..]
+                    .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                    .map_or(start, |e| start + e);
+                changes.push((end..end, format!(" {property}=\"none\"")));
+            }
+        }
+        // What a sheet gives is outranked on the element itself.
+        let mut over = String::new();
+        for (_, _, how) in &mine {
+            if let Leads::Sheet(property) = how {
+                over.push_str(&format!(";{property}:none !important"));
+            }
+        }
+        if !over.is_empty() && n.attribute("style").is_none() {
+            let start = n.range().start + 1;
+            let end = text[start..]
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .map_or(start, |e| start + e);
+            changes.push((end..end, format!(" style=\"{}\"", &over[1..])));
+        }
+        for a in n.attributes() {
+            let gone: Vec<&str> = mine
+                .iter()
+                .filter(|c| c.2 == Leads::Names(a.name()))
+                .filter_map(|c| nodes[c.1].attribute("id"))
+                .collect();
+            let over = if a.name() == "style" { &over[..] } else { "" };
+            if gone.is_empty() && over.is_empty() {
+                continue;
+            }
+            let without = if a.name() == "href" {
+                String::new()
+            } else {
+                without_named(&without_comments(a.value()), &gone) + over
+            };
+            changes.push((a.range_value(), escaped(&without)));
+        }
+    }
+    changes.sort_by_key(|(at, _)| at.start);
+    let mut out = String::with_capacity(text.len());
+    let mut upto = 0;
+    for (at, said) in changes {
+        if at.start < upto {
+            continue;
+        }
+        out.push_str(&text[upto..at.start]);
+        out.push_str(&said);
+        upto = at.end;
+    }
+    out.push_str(&text[upto..]);
+    Ok(Some(out.into_bytes()))
+}
+
+/// A value, or a list of declarations, with each `url(#id)` naming one of
+/// `gone` taken out: what is said beside it instead (`url(#p) red`), or
+/// `none`.
+fn without_named(css: &str, gone: &[&str]) -> String {
+    css.split(';')
+        .map(|d| {
+            let (said, value) = match d.split_once(':') {
+                Some((p, v)) if !p.contains('(') => (format!("{p}:"), v),
+                _ => (String::new(), d),
+            };
+            if !references_in(value).iter().any(|(_, id)| gone.contains(id)) {
+                return d.to_string();
+            }
+            let beside = value.rsplit(')').next().unwrap_or("").trim();
+            let instead = if beside.is_empty() { "none" } else { beside };
+            format!("{said}{instead}")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// What a family of faces a file carries has not.
@@ -4384,7 +4958,7 @@ fn mask_of(rings: &[Vec<[f32; 2]>]) -> chitrakar_doc::Mask {
                 points: main,
                 closed: true,
                 smooth: false,
-                subpaths: rings,
+                subpaths: rings.into_iter().map(Into::into).collect(),
             },
             transform: chitrakar_doc::Transform::default(),
         },
@@ -4548,7 +5122,8 @@ fn effects_of(
                             continue;
                         }
                     }
-                    let fx = page.tinted(named(inputs[k])?, &named, k > at_source)?;
+                    let fx =
+                        page.tinted(uncut(named(inputs[k])?, &named), &named, k > at_source)?;
                     out.push(fx);
                     k += 1;
                 }
@@ -4571,6 +5146,26 @@ fn effects_of(
         .map(|fade| fade.clamp(0.0, 1.0))
         .filter(|fade| *fade > 1e-3 && *fade < 0.999);
     Some((out, fade))
+}
+
+/// An outline as it was before it was cut by what is left of its faded
+/// layer (`svg::effect_filter`), or the primitive itself.
+fn uncut<'a>(
+    p: &'a usvg::filter::Primitive,
+    named: &dyn Fn(&usvg::filter::Input) -> Option<&'a usvg::filter::Primitive>,
+) -> &'a usvg::filter::Primitive {
+    use usvg::filter::{CompositeOperator, Kind, TransferFunction};
+    let Kind::Composite(c) = p.kind() else {
+        return p;
+    };
+    let turned = named(c.input2()).is_some_and(|k| {
+        matches!(k.kind(), Kind::ComponentTransfer(t)
+            if matches!(t.func_a(), TransferFunction::Linear { slope, .. } if *slope == -1.0))
+    });
+    match named(c.input1()) {
+        Some(whole) if turned && c.operator() == CompositeOperator::In => whole,
+        _ => p,
+    }
 }
 
 /// Whether what a filter is laid on is seen in what it makes: its picture
@@ -6278,7 +6873,7 @@ fn soft_mask(
                     points: main[0].clone(),
                     closed: true,
                     smooth: false,
-                    subpaths: main[1..].to_vec(),
+                    subpaths: main[1..].iter().cloned().map(Into::into).collect(),
                 },
             );
             if let NodeKind::Vector { fill, .. } = &mut node.kind {
@@ -7129,6 +7724,20 @@ struct Ring {
 }
 
 impl Ring {
+    /// As one of a path's outlines after its first, which are closed: one
+    /// left open is closed by a straight side.
+    fn another(mut self) -> chitrakar_doc::Ring {
+        if !self.closed {
+            if let Some(h) = self.handles.first_mut() {
+                (h[0], h[1]) = (0.0, 0.0);
+            }
+            if let Some(h) = self.handles.last_mut() {
+                (h[2], h[3]) = (0.0, 0.0);
+            }
+        }
+        chitrakar_doc::Ring::new(self.points, self.handles)
+    }
+
     fn curved(&self) -> bool {
         self.handles
             .iter()
@@ -7693,7 +8302,7 @@ fn band_of(line: &Node) -> Option<Node> {
         points: main,
         closed: true,
         smooth: false,
-        subpaths: rings,
+        subpaths: rings.into_iter().map(Into::into).collect(),
     };
     let mut band = Node::vector(&format!("{} stroke", line.name), outline);
     band.transform = line.transform;
@@ -7927,11 +8536,10 @@ fn shape_of(
     if rings.is_empty() {
         return None;
     }
-    // The main ring keeps its curves; the rest, straight-sided, cut holes
-    // or add islands. The first subpath is taken as the main one, which
-    // is how outlines are usually drawn.
+    // The first outline is the main one, which is how they are usually
+    // drawn; the rest cut holes or add islands, each in its own curves.
     let main = rings.remove(0);
-    let subpaths: Vec<Vec<[f32; 2]>> = rings.iter().map(Ring::flattened).collect();
+    let subpaths = rings.into_iter().map(Ring::another).collect();
     let name = if path.id().is_empty() {
         "Path"
     } else {
@@ -8449,7 +9057,7 @@ mod tests {
         };
         assert_eq!(subpaths.len(), 1);
         assert_eq!(bbox(&shapes[2]), [10.0, 50.0, 40.0, 80.0]);
-        assert_eq!(subpaths[0][0], [20.0, 60.0]);
+        assert_eq!(subpaths[0].points[0], [20.0, 60.0]);
         // The group's opacity rides on its child's colour.
         let NodeKind::Vector { fill, .. } = &shapes[3].kind else {
             panic!()
@@ -10249,7 +10857,7 @@ mod tests {
             } = &n.kind
             {
                 far.1 += 1 + subpaths.len();
-                for p in points.iter().chain(subpaths.iter().flatten()) {
+                for p in points.iter().chain(subpaths.iter().flat_map(|r| &r.points)) {
                     far.0 = far
                         .0
                         .max(n.transform.a * p[0] + n.transform.c * p[1] + n.transform.e);
@@ -10494,7 +11102,7 @@ mod tests {
         let bold = include_bytes!("../../../app/public/fonts/DejaVuSans-Bold.ttf");
         let svg = |sheet: &str| {
             format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><style>{sheet}</style><text id="Title" x="0" y="50" font-family="DejaVu Sans" font-weight="bold" font-size="40">Hamburgefonstiv</text></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><style>{sheet}</style><text id="Title" x="0" y="50" font-family="Quill Sans" font-weight="bold" font-size="40">Hamburgefonstiv</text></svg>"##
             )
         };
         let wide = |sheet: &str| {
@@ -10524,7 +11132,7 @@ mod tests {
         };
         let regular = wide("");
         let carried = wide(&format!(
-            r#"@font-face{{font-family:"DejaVu Sans";font-weight:bold;src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
+            r#"@font-face{{font-family:"Quill Sans";font-weight:bold;src:url(data:font/ttf;base64,{}) format("truetype")}}"#,
             crate::svg::base64_for_tests(bold)
         ));
         assert!(
@@ -10533,7 +11141,7 @@ mod tests {
         );
         // Quoted, as other programs write it, the same.
         let quoted = wide(&format!(
-            r#"@font-face{{font-family:"DejaVu Sans";font-weight:bold;src:url("data:font/ttf;base64,{}") format("truetype")}}"#,
+            r#"@font-face{{font-family:"Quill Sans";font-weight:bold;src:url("data:font/ttf;base64,{}") format("truetype")}}"#,
             crate::svg::base64_for_tests(bold)
         ));
         assert!(
@@ -13835,5 +14443,113 @@ mod tests {
                 assert_eq!(ink(&placed), along, "{fit}, {moved}");
             }
         }
+    }
+
+    /// Drawn with itself, by however long a way round, a file opens with the
+    /// circle cut, and does not run the reader's stack out; and one that only
+    /// looks like it is left as it is.
+    #[test]
+    fn a_thing_drawn_with_itself_is_cut_loose() {
+        let page = |body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 200 200">{body}</svg>"##
+            )
+        };
+        let shape = r##"<rect id="r" width="50" height="50"/>"##;
+        let circles = [
+            r##"<clipPath id="a" clip-path="url(#b)"><rect width="9" height="9"/></clipPath><clipPath id="b" clip-path="url(#c)"><rect width="9" height="9"/></clipPath><clipPath id="c" clip-path="url(#a)"><rect width="9" height="9"/></clipPath><rect width="20" height="20" clip-path="url(#a)"/>"##,
+            r##"<g fill="url(#p)"><pattern id="p" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="2" height="2" fill="green"/><rect x="2" width="2" height="2" stroke="blue"/></pattern><rect width="90" height="90"/></g>"##,
+            r##"<linearGradient id="g" xlink:href="#h"/><linearGradient id="h" xlink:href="#g" spreadMethod="reflect"/><linearGradient id="k" xlink:href="#g" x2=".25"><stop offset="0" stop-color="white"/><stop offset="1"/></linearGradient><rect width="90" height="90" fill="url(#k)"/>"##,
+            r##"<mask id="a"><rect width="9" height="9" fill="#fff" mask="url(#b)"/></mask><mask id="b"><g style="opacity:1;mask:url(#a)"><rect width="9" height="9" fill="#fff"/></g></mask><rect width="9" height="9" mask="url(#a)"/>"##,
+            r##"<filter id="f"><feImage xlink:href="#q"/></filter><filter id="e"><feImage xlink:href="#z"/></filter><rect id="q" width="9" height="9" filter="url(#e)"/><rect id="z" width="9" height="9" filter="url(#f)"/>"##,
+            r##"<pattern id="p" width="9" height="9" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#o) red"/></pattern><pattern id="o" width="9" height="9" patternUnits="userSpaceOnUse"><g stroke="url(#p)"><path d="M0 0H9"/></g></pattern><rect width="90" height="90" fill="url(#p)"/>"##,
+            r##"<symbol id="s"><use xlink:href="#t"/></symbol><symbol id="t"><rect width="3" height="3"/><use xlink:href="#s"/></symbol><use xlink:href="#s"/>"##,
+        ];
+        for body in circles {
+            let svg = page(&format!("{body}{shape}"));
+            let cut = circles_cut(svg.as_bytes()).unwrap().expect("a circle");
+            assert!(circles_cut(&cut).unwrap().is_none(), "once is enough");
+            let got = import_svg(svg.as_bytes());
+            assert!(got.is_ok(), "{body}: {:?}", got.err());
+        }
+        let kept = without_named(
+            "fill: url(#a) red; stroke:url(#b); clip-path: url('#c')",
+            &["a", "c"],
+        );
+        assert_eq!(kept, "fill:red; stroke:url(#b); clip-path:none");
+        // Said by a style sheet, it is outranked where it stands.
+        for body in [
+            r##"<style>.x, pattern > .y { fill: url(#p) }</style><pattern id="p" width="9" height="9"><rect class="y" width="4" height="4"/></pattern><rect class="x" width="9" height="9"/>"##,
+            r##"<style>rect { mask: url(#m) !important }</style><mask id="m"><rect style="fill:#fff" width="4" height="4"/></mask><rect width="9" height="9"/>"##,
+        ] {
+            let cut = circles_cut(page(body).as_bytes())
+                .unwrap()
+                .expect("a circle");
+            assert!(
+                circles_cut(&cut).unwrap().is_none(),
+                "{}",
+                String::from_utf8_lossy(&cut)
+            );
+            assert!(import_svg(page(body).as_bytes()).is_ok());
+        }
+        for body in [
+            r##"<g fill="url(#p)"><pattern id="p" width="4" height="4"><rect width="2" height="2" fill="green"/></pattern><rect width="90" height="90"/></g>"##,
+            r##"<clipPath id="a" clip-path="url(#b)"><rect width="9" height="9"/></clipPath><clipPath id="b"><rect width="9" height="9"/></clipPath><g clip-path="url(#a)"><g clip-path="url(#b)"><rect width="9" height="9" clip-path="url(#a)"/></g></g>"##,
+            // Hatched bars, by a rule that is not about the hatch's own.
+            r##"<style>.bars rect{fill:url(#h)} .card > rect, #photo rect{mask:url(#m)}</style><pattern id="h" width="4" height="4"><rect width="2" height="4"/></pattern><mask id="m"><rect width="9" height="9" fill="#fff"/></mask><g class="bars"><rect width="9" height="9"/></g><g class="card"><rect width="9" height="9"/></g>"##,
+            r##"<style>rect{fill:url(#h)} pattern rect{fill:red}</style><pattern id="h" width="4" height="4"><rect width="2" height="4"/></pattern><rect width="9" height="9"/>"##,
+            r##"<style>rect{fill:url(#h)}</style><pattern id="h" width="4" height="4"><rect width="2" height="4" style="fill:blue"/></pattern><rect width="9" height="9"/>"##,
+            r##"<style>rect{fill:url(#g)}</style><linearGradient id="g"><stop/></linearGradient><mask id="m"><rect width="9" height="9"/></mask><rect width="9" height="9" mask="url(#m)"/>"##,
+        ] {
+            assert!(
+                circles_cut(page(body).as_bytes()).unwrap().is_none(),
+                "{body}"
+            );
+        }
+    }
+
+    /// Text in a face the editor has is set in it, by its name or its
+    /// family's; in one that is nowhere, it is said which.
+    #[test]
+    fn text_is_set_in_the_faces_there_are() {
+        const MONO: &[u8] = include_bytes!("../../../app/public/fonts/DejaVuSansMono.ttf");
+        chitrakar_render::text::register_font("Svg Ask Mono", MONO.to_vec()).unwrap();
+        let wide = |family: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 60"><text x="5" y="40" font-size="30" font-family="{family}">iiiiiiii</text></svg>"##
+            );
+            let got = import_svg(svg.as_bytes()).unwrap();
+            let mut doc = Document::new(400, 60, chitrakar_color::ColorMode::Rgb);
+            let (root, notes) = (doc.root(), got.notes.clone());
+            let first = doc.peek_next_id();
+            for cmd in got.into_commands(&mut doc, root, 0, first) {
+                doc.apply(cmd).unwrap();
+            }
+            let b = chitrakar_render::node_bounds(&doc, doc.children_of(root).unwrap()[0]).unwrap();
+            let chitrakar_render::Bounds::Rect(x0, _, x1, _) = b else {
+                panic!("nothing drawn");
+            };
+            (x1 - x0, notes)
+        };
+        let (plain, said) = wide("Nowhere Sans");
+        assert!(said.iter().any(|n| n.contains("Nowhere Sans")), "{said:?}");
+        let (mono, said) = wide("svg ask mono, monospace");
+        assert!(mono > plain * 1.6, "{mono} against {plain}");
+        assert!(said.is_empty(), "{said:?}");
+        assert!(wide("sans-serif").1.is_empty(), "a kind is no name");
+    }
+
+    /// A letter no font at hand has is said: it is drawn as a box.
+    #[test]
+    fn a_letter_no_font_has_is_said() {
+        let notes = |words: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="40"><text x="4" y="30" font-size="20" font-family="sans-serif">{words}</text></svg>"#
+            );
+            import_svg(svg.as_bytes()).unwrap().notes.join("; ")
+        };
+        let said = notes("Tea \u{8336} \u{8336}");
+        assert!(said.contains("no font here has (\u{8336})"), "{said}");
+        assert_eq!(notes("Tea \u{3b1} \u{416}"), "");
     }
 }

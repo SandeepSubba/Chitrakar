@@ -80,6 +80,7 @@ fn an_edit_costs_about_what_the_edit_is() {
                         a: 1.0,
                     },
                     softness: 0.0,
+                    opacity: 1.0,
                     erase: false,
                     source: [0.0, 0.0],
                     heal: false,
