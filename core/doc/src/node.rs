@@ -991,15 +991,16 @@ pub struct Rounded {
 }
 
 /// The sharp corners of a path rounded off by arcs of `radius` — every
-/// one, or those `only` names. A corner is an anchor with no handles
-/// whose sides either way are straight; it becomes two anchors where an
-/// arc of the radius would touch those sides, joined by the cubic that
-/// draws the arc (handles `4/3·tan(sweep/4)` of the radius long, which
-/// strays from the circle by under three parts in ten thousand). A corner
-/// takes no more than half of either side, so two rounded corners on one
-/// side meet at its middle rather than crossing, and a radius too big for
-/// the corner is the biggest that fits. An end of an open path is no
-/// corner, and nor is an anchor its sides run straight through.
+/// one, or those `only` names. A corner is an anchor its two sides meet at
+/// an angle at, straight or curved; it becomes two anchors as far along
+/// each side as an arc of the radius between straight ones would touch
+/// them, joined by the cubic that draws the arc (handles
+/// `4/3·tan(sweep/4)` of the radius long, which strays from the circle by
+/// under three parts in ten thousand). A corner takes no more than half of
+/// either side, so two rounded corners on one side meet at its middle
+/// rather than crossing, and a radius too big for the corner is the
+/// biggest that fits. An end of an open path is no corner, and nor is an
+/// anchor its sides run smoothly through.
 ///
 /// `None` when nothing was rounded. Handles are offsets from their
 /// anchor, `[in_x, in_y, out_x, out_y]`; `handles` may be empty for a
@@ -1012,70 +1013,210 @@ pub fn round_corners(
     only: Option<&[usize]>,
 ) -> Option<Rounded> {
     let n = points.len();
-    if n < 3 || !radius.is_finite() || radius <= 0.0 || (!handles.is_empty() && handles.len() != n)
+    if n < 2 || !radius.is_finite() || radius <= 0.0 || (!handles.is_empty() && handles.len() != n)
     {
         return None;
     }
     let handle = |i: usize| handles.get(i).copied().unwrap_or([0.0; 4]);
-    let flat = |v: f32, w: f32| v.abs() <= 1e-6 && w.abs() <= 1e-6;
+    let sides = if closed { n } else { n - 1 };
+    // Each side as the cubic it is, and how long it is.
+    let side = |i: usize| -> [[f32; 2]; 4] {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        let (h, k) = (handle(i), handle((i + 1) % n));
+        [a, [a[0] + h[2], a[1] + h[3]], [b[0] + k[0], b[1] + k[1]], b]
+    };
+    let bent = |c: &[[f32; 2]; 4]| {
+        let far = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).abs().max((p[1] - q[1]).abs()) > 1e-6;
+        far(c[0], c[1]) || far(c[2], c[3])
+    };
+    let long = |c: &[[f32; 2]; 4]| match bent(c) {
+        true => *cubic_lengths(c).last().unwrap_or(&0.0),
+        false => (c[3][0] - c[0][0]).hypot(c[3][1] - c[0][1]),
+    };
+    // The way out of a side's end, along it.
+    let way = |c: [[f32; 2]; 4]| -> [f32; 2] {
+        for q in &c[1..] {
+            let d = [q[0] - c[0][0], q[1] - c[0][1]];
+            let l = d[0].hypot(d[1]);
+            if l > 1e-5 {
+                return [d[0] / l, d[1] / l];
+            }
+        }
+        [0.0, 0.0]
+    };
+    // How much of each side is cut off at its beginning and its end.
+    let mut cut = vec![[0.0f32; 2]; sides];
+    let mut round = vec![false; n];
+    for i in 0..n {
+        let end = !closed && (i == 0 || i == n - 1);
+        if end || only.is_some_and(|o| !o.contains(&i)) {
+            continue;
+        }
+        let (before, after) = (side((i + n - 1) % n), side(i));
+        let back = [before[3], before[2], before[1], before[0]];
+        let (u, v) = (way(back), way(after));
+        let (la, lb) = (long(&before), long(&after));
+        if la <= 1e-6 || lb <= 1e-6 {
+            continue;
+        }
+        // The angle at the corner, between the two sides.
+        let theta = (u[0] * v[0] + u[1] * v[1]).clamp(-1.0, 1.0).acos();
+        // (Drawn through by hand, a curve's two handles are seldom quite in
+        // line, and that is no corner.)
+        let least = if bent(&before) || bent(&after) {
+            0.1
+        } else {
+            1e-3
+        };
+        if !(1e-3..std::f32::consts::PI - least).contains(&theta) {
+            continue;
+        }
+        let t = (radius / (theta / 2.0).tan()).min(la.min(lb) / 2.0);
+        if t <= 1e-4 {
+            continue;
+        }
+        cut[(i + n - 1) % n][1] = t;
+        cut[i][0] = t;
+        round[i] = true;
+    }
+    if !round.contains(&true) {
+        return None;
+    }
+    let left: Vec<[[f32; 2]; 4]> = (0..sides)
+        .map(|i| {
+            let c = side(i);
+            if cut[i] == [0.0; 2] {
+                return c;
+            }
+            if !bent(&c) {
+                let u = way(c);
+                let [a, b] = cut[i];
+                let p = [c[0][0] + u[0] * a, c[0][1] + u[1] * a];
+                let q = [c[3][0] - u[0] * b, c[3][1] - u[1] * b];
+                return [p, p, q, q];
+            }
+            let lengths = cubic_lengths(&c);
+            let all = *lengths.last().unwrap_or(&0.0);
+            let at = |far: f32| -> f32 {
+                let j = lengths
+                    .partition_point(|l| *l < far)
+                    .clamp(1, lengths.len() - 1);
+                let (p, q) = (lengths[j - 1], lengths[j]);
+                let part = if q > p { (far - p) / (q - p) } else { 0.0 };
+                (j as f32 - 1.0 + part.clamp(0.0, 1.0)) / (lengths.len() - 1) as f32
+            };
+            cubic_between(&c, at(cut[i][0]), at(all - cut[i][1]))
+        })
+        .collect();
+    let off = |p: [f32; 2], q: [f32; 2]| [q[0] - p[0], q[1] - p[1]];
+    // The way out of what is left of a side; of a side with nothing left
+    // (two corners met on it, and a pill's ends came out pointed), the way
+    // the whole of it went there.
+    let leaving = |c: [[f32; 2]; 4], whole: &dyn Fn() -> [[f32; 2]; 4]| -> [f32; 2] {
+        if long(&c) > 1e-3 {
+            return way(c);
+        }
+        let whole = whole();
+        if !bent(&whole) {
+            return way(whole);
+        }
+        let (mut near, mut best) = (0.0, f32::MAX);
+        for s in 0..=64 {
+            let p = cubic_at(&whole, s as f32 / 64.0);
+            let far = (p[0] - c[0][0]).hypot(p[1] - c[0][1]);
+            if far < best {
+                (near, best) = (s as f32 / 64.0, far);
+            }
+        }
+        let near = near.min(63.0 / 64.0);
+        way(cubic_between(&whole, near, 1.0))
+    };
     let mut out = Rounded {
         points: Vec::with_capacity(n + 8),
         handles: Vec::with_capacity(n + 8),
         from: Vec::with_capacity(n + 8),
     };
-    let mut any = false;
     for i in 0..n {
-        let p = points[i];
-        let keep = |out: &mut Rounded| {
-            out.points.push(p);
-            out.handles.push(handle(i));
-            out.from.push(i);
+        let before = (closed || i > 0).then(|| left[(i + n - 1) % n]);
+        let after = (closed || i < n - 1).then(|| left[i]);
+        let into = before.map_or([0.0; 2], |c| off(c[3], c[2]));
+        let onto = after.map_or([0.0; 2], |c| off(c[0], c[1]));
+        let straight = |k: usize| !bent(&side(k));
+        let into = if before.is_some() && straight((i + n - 1) % n) {
+            [0.0; 2]
+        } else {
+            into
         };
-        let end = !closed && (i == 0 || i == n - 1);
-        if end || only.is_some_and(|o| !o.contains(&i)) {
-            keep(&mut out);
+        let onto = if after.is_some() && straight(i) {
+            [0.0; 2]
+        } else {
+            onto
+        };
+        let (Some(before), Some(after), true) = (before, after, round[i]) else {
+            out.points.push(points[i]);
+            out.handles.push([into[0], into[1], onto[0], onto[1]]);
+            out.from.push(i);
             continue;
-        }
-        let (prev, next) = ((i + n - 1) % n, (i + 1) % n);
-        let (h, hp, hn) = (handle(i), handle(prev), handle(next));
-        // Sharp, and straight either side: no handle here, none on the
-        // neighbours' ends that face it.
-        let sharp =
-            flat(h[0], h[1]) && flat(h[2], h[3]) && flat(hp[2], hp[3]) && flat(hn[0], hn[1]);
-        let (a, b) = (points[prev], points[next]);
-        let (ua, ub) = ([a[0] - p[0], a[1] - p[1]], [b[0] - p[0], b[1] - p[1]]);
-        let (la, lb) = (ua[0].hypot(ua[1]), ub[0].hypot(ub[1]));
-        if !sharp || la <= 1e-6 || lb <= 1e-6 {
-            keep(&mut out);
-            continue;
-        }
-        let (u, v) = ([ua[0] / la, ua[1] / la], [ub[0] / lb, ub[1] / lb]);
-        // The angle at the corner, between the two sides.
-        let theta = (u[0] * v[0] + u[1] * v[1]).clamp(-1.0, 1.0).acos();
-        if !(1e-3..std::f32::consts::PI - 1e-3).contains(&theta) {
-            keep(&mut out);
-            continue;
-        }
-        let half = (theta / 2.0).tan();
-        let t = (radius / half).min(la.min(lb) / 2.0);
-        if t <= 1e-4 {
-            keep(&mut out);
-            continue;
-        }
-        let r = t * half;
-        let sweep = std::f32::consts::PI - theta;
-        let k = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
-        let t1 = [p[0] + u[0] * t, p[1] + u[1] * t];
-        let t2 = [p[0] + v[0] * t, p[1] + v[1] * t];
-        out.points.extend([t1, t2]);
+        };
+        // From one side's end to the other's beginning, leaving each the way
+        // it was going.
+        let (p, q) = (before[3], after[0]);
+        let (u, v) = (
+            leaving([before[3], before[2], before[1], before[0]], &|| {
+                let [a, b, c, d] = side((i + n - 1) % n);
+                [d, c, b, a]
+            })
+            .map(|w| -w),
+            leaving(after, &|| side(i)).map(|w| -w),
+        );
+        let turn = (-(u[0] * v[0] + u[1] * v[1])).clamp(-1.0, 1.0).acos();
+        let chord = off(p, q);
+        let chord = chord[0].hypot(chord[1]);
+        let r = chord / (2.0 * (turn / 2.0).sin()).max(1e-6);
+        let k = 4.0 / 3.0 * (turn / 4.0).tan() * r;
+        out.points.extend([p, q]);
         out.handles.extend([
-            [0.0, 0.0, -u[0] * k, -u[1] * k],
-            [-v[0] * k, -v[1] * k, 0.0, 0.0],
+            [into[0], into[1], u[0] * k, u[1] * k],
+            [v[0] * k, v[1] * k, onto[0], onto[1]],
         ]);
         out.from.extend([i, i]);
-        any = true;
     }
-    any.then_some(out)
+    Some(out)
+}
+
+/// How far along a cubic each of its sixty-four steps ends.
+fn cubic_lengths(c: &[[f32; 2]; 4]) -> Vec<f32> {
+    let mut out = vec![0.0f32];
+    let mut last = c[0];
+    for s in 1..=64 {
+        let p = cubic_at(c, s as f32 / 64.0);
+        let far = (p[0] - last[0]).hypot(p[1] - last[1]);
+        out.push(out[s - 1] + far);
+        last = p;
+    }
+    out
+}
+
+fn cubic_at(c: &[[f32; 2]; 4], t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+    [0, 1].map(|k| (0..4).map(|i| w[i] * c[i][k]).sum())
+}
+
+/// The part of a cubic from `a` to `b` of the way through it, as a cubic.
+fn cubic_between(c: &[[f32; 2]; 4], a: f32, b: f32) -> [[f32; 2]; 4] {
+    let mix = |p: [f32; 2], q: [f32; 2], t: f32| [0, 1].map(|k| p[k] + (q[k] - p[k]) * t);
+    let blossom = |r: f32, s: f32, t: f32| {
+        let one = [mix(c[0], c[1], r), mix(c[1], c[2], r), mix(c[2], c[3], r)];
+        let two = [mix(one[0], one[1], s), mix(one[1], one[2], s)];
+        mix(two[0], two[1], t)
+    };
+    [
+        blossom(a, a, a),
+        blossom(a, a, b),
+        blossom(a, b, b),
+        blossom(b, b, b),
+    ]
 }
 
 /// Reference to an immutable pixel resource embedded in the document
@@ -4299,9 +4440,76 @@ mod tests {
         assert!((0.0..1.0).contains(&just) && just > 0.99, "{just}");
     }
 
+    /// A corner between two curves is rounded as one between straight sides is:
+    /// the outline leaves each side the way it was going, and stands off the
+    /// corner; the horns of a crescent were said to be no corners.
+    #[test]
+    fn a_corner_between_curves_is_rounded() {
+        // A lens: two arcs of a circle meeting at two horns.
+        let points = [[0.0, 0.0], [100.0, 0.0]];
+        let handles = [[20.0, 40.0, 20.0, -40.0], [-20.0, -40.0, -20.0, 40.0]];
+        let r = round_corners(&points, &handles, true, 6.0, None).unwrap();
+        assert_eq!((r.points.len(), r.from.clone()), (4, vec![0, 0, 1, 1]));
+        for (i, h) in r.handles.iter().enumerate() {
+            // Each anchor's two handles are in line: no corner is left.
+            let (a, b) = (h[0].hypot(h[1]), h[2].hypot(h[3]));
+            assert!(a > 0.1 && b > 0.1, "{i}: {h:?}");
+            let across = (h[0] * h[3] - h[1] * h[2]) / (a * b);
+            let along = (h[0] * h[2] + h[1] * h[3]) / (a * b);
+            assert!(across.abs() < 0.01 && along < 0.0, "{i}: {h:?}");
+        }
+        assert!(
+            r.points.iter().all(|p| p[0] > 0.5 && p[0] < 99.5),
+            "{:?}",
+            r.points
+        );
+        // One smooth already is left.
+        let round = [[0.0, 0.0], [100.0, 0.0]];
+        let bends = [[0.0, 40.0, 0.0, -40.0], [0.0, -40.0, 0.0, 40.0]];
+        assert!(round_corners(&round, &bends, true, 6.0, None).is_none());
+    }
+
     /// A polygon's corners: as many as asked, the first straight up,
     /// round the ellipse of its box; a star's every other one pulled in;
     /// and numbers that are no numbers held to what can be drawn.
+    /// Two corners that use up the side between them still leave it the way
+    /// it went: a pill's ends are round, and a hexagon goes to a circle.
+    #[test]
+    fn corners_that_meet_on_a_side_are_round() {
+        let pill = [[0.0, 0.0], [30.0, 0.0], [30.0, 10.0], [0.0, 10.0]];
+        let hexagon: Vec<[f32; 2]> = (0..6)
+            .map(|i| {
+                let (y, x) = (i as f32 * std::f32::consts::TAU / 6.0).sin_cos();
+                [x * 10.0, y * 10.0]
+            })
+            .collect();
+        let inner = 10.0 * (std::f32::consts::PI / 6.0).cos();
+        let of = |points: &[[f32; 2]], middle: &dyn Fn([f32; 2]) -> [f32; 2], r: f32| {
+            let out = round_corners(points, &[], true, 100.0, None).unwrap();
+            let n = out.points.len();
+            for i in (0..n).step_by(2) {
+                let (p, q) = (out.points[i], out.points[i + 1]);
+                let (a, b) = (out.handles[i], out.handles[i + 1]);
+                let c = [p, [p[0] + a[2], p[1] + a[3]], [q[0] + b[0], q[1] + b[1]], q];
+                for t in [0.25, 0.5, 0.75] {
+                    let at = cubic_at(&c, t);
+                    let m = middle(at);
+                    let far = (at[0] - m[0]).hypot(at[1] - m[1]);
+                    assert!((far - r).abs() < 0.02, "{i}: {far} for {r}");
+                }
+            }
+        };
+        of(&pill, &|p| [if p[0] < 15.0 { 5.0 } else { 25.0 }, 5.0], 5.0);
+        of(&hexagon, &|_| [0.0, 0.0], inner);
+        // And between curves: a lens rounded to its middle.
+        let points = [[0.0, 0.0], [100.0, 0.0]];
+        let handles = [[20.0, 40.0, 20.0, -40.0], [-20.0, -40.0, -20.0, 40.0]];
+        let r = round_corners(&points, &handles, true, 1e4, None).unwrap();
+        for h in &r.handles {
+            assert!(h[0].hypot(h[1]) + h[2].hypot(h[3]) > 5.0, "{h:?}");
+        }
+    }
+
     /// A corner rounded is two anchors on its sides and the arc between
     /// them: the arc on the circle of the radius that touches both sides,
     /// a radius too big held to half the shorter side, and only corners
@@ -4345,14 +4553,14 @@ mod tests {
         // An anchor its sides run straight through is no corner.
         let straight = [[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]];
         assert!(round_corners(&straight, &[], false, 2.0, None).is_none());
-        // A corner with a curve on one side keeps its anchor.
+        // And one with a curve on one side is rounded with the rest.
         let mut curved = [[0.0f32; 4]; 4];
         curved[1] = [0.0, 0.0, 0.0, 4.0];
         let kept = round_corners(&square, &curved, true, 2.0, None).unwrap();
         assert_eq!(
             kept.from,
-            vec![0, 0, 1, 2, 3, 3],
-            "the corners each side of the curve stay"
+            vec![0, 0, 1, 1, 2, 2, 3, 3],
+            "the corners each side of the curve too"
         );
         // Nothing to round by, nothing rounded.
         for radius in [0.0, -1.0, f32::NAN] {

@@ -2399,6 +2399,10 @@ fn effect_filter(
 /// its alpha, which reads the same whether the mask is taken by its
 /// luminance or by its alpha. Empty when the layer has no mask.
 fn mask_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
+    let own = doc.node(id).ok().and_then(|n| n.mask.as_ref());
+    if let Some((shape, at, invert)) = own.and_then(crate::pdf::hard_edged) {
+        return cut_by(&format!("mask{}", id.0), shape, at, invert, defs);
+    }
     let Ok(Some(m)) = chitrakar_render::mask_pixels(doc, id) else {
         return String::new();
     };
@@ -2414,6 +2418,51 @@ fn mask_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
         base64(&png)
     );
     format!(r#" mask="url(#{name})""#)
+}
+
+/// A `clip-path="url(#…)"` attribute, with a shape written into the defs as
+/// what is let through, or all but it. A region with a hard edge is a clip to
+/// every reader, sharp however large it is seen; written as a picture of its
+/// coverage, a logo's clipped edge was a stair of its page's pixels.
+fn cut_by(
+    base: &str,
+    shape: &VectorShape,
+    at: Transform,
+    invert: bool,
+    defs: &mut String,
+) -> String {
+    let name = fresh_def_id(base);
+    // The commands a PDF is written in, in SVG's letters.
+    let mut d = String::new();
+    if invert {
+        d.push_str("M-1000000,-1000000 H1000000 V1000000 H-1000000 Z ");
+    }
+    for line in crate::pdf::path_ops(shape).lines() {
+        let (at, op) = line.rsplit_once(' ').unwrap_or(("", line));
+        match op {
+            "m" => d.push('M'),
+            "l" => d.push('L'),
+            "c" => d.push('C'),
+            "re" => {
+                let v: Vec<&str> = at.split(' ').collect();
+                let _ = write!(d, "M{} {} h{} v{} h-{} Z ", v[0], v[1], v[2], v[3], v[2]);
+                continue;
+            }
+            _ => {
+                d.push_str("Z ");
+                continue;
+            }
+        }
+        d.push_str(at);
+        d.push(' ');
+    }
+    let _ = writeln!(
+        defs,
+        r#"<clipPath id="{name}"><path d="{}" clip-rule="evenodd"{}/></clipPath>"#,
+        d.trim_end(),
+        placement(at)
+    );
+    format!(r#" clip-path="url(#{name})""#)
 }
 
 /// An id for something written into the defs, not yet given in this
@@ -2459,6 +2508,15 @@ fn held_by(doc: &Document, id: NodeId) -> Option<NodeId> {
 /// pixel is let through as it stands. Empty when the layer is not clipped
 /// to anything.
 fn clip_attrs(doc: &Document, id: NodeId, gain: f32, defs: &mut String) -> (String, f32) {
+    // Held to a plain shape, it is cut by the shape.
+    if let Some(base) = held_by(doc, id).filter(|_| standing_in(doc, id).is_none()) {
+        if let Some((shape, at)) = plain_shape(doc, base) {
+            return (
+                cut_by(&format!("clip{}", id.0), shape, at, false, defs),
+                1.0,
+            );
+        }
+    }
     let Ok(Some(mut m)) = clip_seen(doc, id) else {
         return (String::new(), 1.0);
     };
@@ -2487,6 +2545,27 @@ fn edge_attrs(doc: &Document, id: NodeId, defs: &mut String) -> String {
         *a = if *a > 0 { 255 } else { 0 };
     }
     mask_of(id, &m, defs)
+}
+
+/// The shape a layer is and nothing besides, whole wherever it is: filled,
+/// with no stroke, fade, mask or effect; and where it stands.
+fn plain_shape(doc: &Document, id: NodeId) -> Option<(&VectorShape, Transform)> {
+    let node = doc.node(id).ok()?;
+    let NodeKind::Vector {
+        shape,
+        fill,
+        stroke: None,
+        gradient,
+    } = &node.kind
+    else {
+        return None;
+    };
+    let solid = match gradient {
+        Some(g) => g.stops().iter().all(|s| s.color.alpha() >= 1.0),
+        None => fill.as_ref().is_some_and(|c| c.alpha() >= 1.0),
+    };
+    let plain = node.visible && node.opacity >= 1.0 && node.mask.is_none() && !node.clipped;
+    (solid && plain && node.effects.is_empty()).then_some((shape, node.transform))
 }
 
 fn clip_seen(
@@ -5279,7 +5358,8 @@ mod tests {
     }
 
     /// SVG has no clipping to another layer's alpha, so a clipped layer
-    /// travels as a mask made of the layer it is clipped to.
+    /// travels as a mask made of the layer it is clipped to; or, where that is
+    /// a plain shape, cut by its outline.
     #[test]
     fn a_clipped_layer_travels_as_a_mask_of_the_layer_below() {
         let mut doc = Document::new(200, 200, ColorMode::Rgb);
@@ -5293,6 +5373,23 @@ mod tests {
         doc.apply(Command::SetClipped {
             id: over,
             clipped: true,
+        })
+        .unwrap();
+        let svg = export_svg(&doc).unwrap();
+        assert!(
+            svg.contains(r#"<clipPath id="clip"#)
+                && svg.contains(r#"clip-path="url(#clip"#)
+                && !svg.contains("<image"),
+            "cut by the shape below: {svg}"
+        );
+        let under = doc.children_of(doc.root()).unwrap()[0];
+        let mut kind = doc.node(under).unwrap().kind.clone();
+        if let NodeKind::Vector { fill, .. } = &mut kind {
+            *fill = Some(RED.with_alpha(0.5));
+        }
+        doc.apply(Command::SetKind {
+            id: under,
+            kind: Box::new(kind),
         })
         .unwrap();
         let svg = export_svg(&doc).unwrap();

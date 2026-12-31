@@ -21,6 +21,7 @@ pub mod fit;
 pub mod median;
 pub mod morph;
 pub mod pyramid;
+pub mod refine;
 pub mod text;
 pub mod tiles;
 pub mod trace;
@@ -392,9 +393,7 @@ fn painted_bounds(strokes: &[chitrakar_doc::PaintStroke]) -> Option<[f32; 4]> {
                 return Some(b);
             };
             let (region, transform) = match &held.kind {
-                MaskKind::Vector { shape, transform } => {
-                    (local_bounds(flatten_shape(shape).as_ref()), *transform)
-                }
+                MaskKind::Vector { shape, transform } => (outline_box(shape), *transform),
                 MaskKind::Raster {
                     width,
                     height,
@@ -472,7 +471,7 @@ fn shape_size(shape: &VectorShape) -> (f32, f32) {
 /// unit box a gradient's geometry is written against — for an exporter
 /// that draws the gradient itself.
 pub fn gradient_box(shape: &VectorShape) -> (f32, f32, f32, f32) {
-    local_bounds(flatten_shape(shape).as_ref())
+    outline_box(shape)
 }
 
 pub fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
@@ -759,8 +758,9 @@ fn visual_box(doc: &Document, id: NodeId, outer: Transform) -> Result<Bounds, Do
         NodeKind::Adjustment(_) | NodeKind::Filter(_) => Bounds::Everything,
         NodeKind::Group => layers_box(doc, doc.children_of(id)?, t)?,
         NodeKind::Vector { shape, stroke, .. } => {
-            let flat = flatten_shape(shape);
-            let (x0, y0, x1, y1) = local_bounds(flat.as_ref());
+            let (x0, y0, x1, y1) = outline_box(shape);
+            // (In steps fine enough for the furthest point of its curves.)
+            let flat = flatten_shape_at(shape, 16.0);
             let turned = t.b.abs() > 1e-6 || t.c.abs() > 1e-6;
             // Turned, a curve's box is round what it draws, not round its
             // own box's turned corners: an ellipse turned 45° was said to
@@ -1271,8 +1271,7 @@ fn bounds_in_parent_space_inner(
             }
         }
         NodeKind::Vector { shape, stroke, .. } => {
-            let flat = flatten_shape(shape);
-            let mut bounds = transformed_local_bounds(node.transform, local_bounds(flat.as_ref()));
+            let mut bounds = transformed_local_bounds(node.transform, outline_box(shape));
             // A stroke reaches past the shape's own box unless its band
             // lies inside the outline, which `stroke_pad` answers for.
             if let Some(stroke) = stroke {
@@ -1580,8 +1579,7 @@ pub fn local_bounds_of(doc: &Document, id: NodeId) -> Result<Option<[f32; 4]>, D
     let node = doc.node(id)?;
     Ok(match &node.kind {
         NodeKind::Vector { shape, .. } => {
-            let flat = flatten_shape(shape);
-            let (x0, y0, x1, y1) = local_bounds(flat.as_ref());
+            let (x0, y0, x1, y1) = outline_box(shape);
             (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
         }
         NodeKind::Text(spec) => Some(text::bounds(spec)),
@@ -2174,9 +2172,7 @@ fn mask_box_to(mask: &Mask, space: Transform, spreads: f32, room: f32) -> Option
         return None;
     }
     let (t, (x0, y0, x1, y1)) = match &mask.kind {
-        MaskKind::Vector { shape, transform } => {
-            (transform, local_bounds(flatten_shape(shape).as_ref()))
-        }
+        MaskKind::Vector { shape, transform } => (transform, outline_box(shape)),
         MaskKind::Raster {
             width,
             height,
@@ -6208,6 +6204,7 @@ fn render_child(
                 stroke,
                 gradient,
             } => {
+                let _seen = SeenAt::new(t);
                 // A polygon is drawn as the path through its corners,
                 // worked out once here rather than per pixel below.
                 let as_path = shape.as_path();
@@ -9025,7 +9022,115 @@ pub fn smooth_handles(points: &[[f32; 2]], closed: bool) -> Vec<[f32; 4]> {
 /// Everything else (and paths already polyline) borrows unchanged. Call once
 /// per operation, not per pixel.
 fn flatten_shape(shape: &VectorShape) -> std::borrow::Cow<'_, VectorShape> {
-    flatten_shape_at(shape, 1.0)
+    flatten_shape_at(shape, SeenAt::now())
+}
+
+/// How many times its own size the shape being drawn is seen, for as long as
+/// it is held: its outline, the widths along it, its dashes and its joins are
+/// each cut into steps somewhere of their own, and all of them into as many
+/// (`path_steps`). Each was cut for its own size, and an icon seen or written
+/// sixteen times over was a polygon.
+pub struct SeenAt(f32);
+
+thread_local! {
+    static SEEN_AT: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+impl SeenAt {
+    pub fn new(t: Transform) -> Self {
+        // By doubles, so that a page zoomed a little is not cut anew.
+        SeenAt::times(max_scale(t))
+    }
+
+    fn times(scale: f32) -> Self {
+        let mut by = 1.0f32;
+        while by < scale && by < 256.0 {
+            by *= 2.0;
+        }
+        SeenAt(SEEN_AT.replace(by))
+    }
+
+    fn now() -> f32 {
+        SEEN_AT.get()
+    }
+}
+
+impl Drop for SeenAt {
+    fn drop(&mut self) {
+        SEEN_AT.set(self.0);
+    }
+}
+
+/// The box an outline lies in: of its curves as they are, and not of the
+/// steps they are drawn in, which fall short of a curve's furthest point by
+/// more the larger it is seen.
+fn outline_box(shape: &VectorShape) -> (f32, f32, f32, f32) {
+    if let Some(path) = shape.as_path() {
+        return outline_box(&path);
+    }
+    let VectorShape::Path {
+        points,
+        closed,
+        smooth,
+        handles,
+        subpaths,
+    } = shape
+    else {
+        return local_bounds(shape);
+    };
+    let n = points.len();
+    let curved = handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
+    let spline;
+    let own: &[[f32; 4]] = if curved {
+        handles
+    } else if *smooth && n >= 3 {
+        spline = smooth_handles(points, *closed);
+        &spline
+    } else {
+        &[]
+    };
+    let mut on = local_bounds(shape);
+    let mut ring = |points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool| {
+        let n = points.len();
+        if n < 2 || handles.len() != n {
+            return;
+        }
+        for i in 0..if closed { n } else { n - 1 } {
+            let j = (i + 1) % n;
+            for k in 0..2 {
+                let (a, d) = (points[i][k], points[j][k]);
+                let (b, c) = (a + handles[i][k + 2], d + handles[j][k]);
+                let (low, high) = match k {
+                    0 => (&mut on.0, &mut on.2),
+                    _ => (&mut on.1, &mut on.3),
+                };
+                if b >= *low && b <= *high && c >= *low && c <= *high {
+                    continue;
+                }
+                // Where it turns back: its own slope's noughts.
+                let (p, q, r) = (d - a + 3.0 * (b - c), 2.0 * (a - 2.0 * b + c), b - a);
+                let mut at = [f32::NAN; 2];
+                if p.abs() < 1e-6 * (q.abs() + r.abs()).max(1e-12) {
+                    at[0] = -r / q;
+                } else {
+                    let root = (q * q - 4.0 * p * r).sqrt();
+                    at = [(-q + root) / (2.0 * p), (-q - root) / (2.0 * p)];
+                }
+                for t in at.into_iter().filter(|t| *t > 0.0 && *t < 1.0) {
+                    let u = 1.0 - t;
+                    let v =
+                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                    *low = low.min(v);
+                    *high = high.max(v);
+                }
+            }
+        }
+    };
+    ring(points, own, *closed);
+    for r in subpaths.iter().filter(|r| r.curved()) {
+        ring(&r.points, &r.handles, true);
+    }
+    on
 }
 
 /// [`flatten_shape`] for a shape seen `scale` times its own size.
@@ -9666,7 +9771,7 @@ pub fn trace_pixels(inside: &[bool], width: u32, height: u32) -> Vec<Vec<[f32; 2
 /// rectangle's corners become arcs of segments. An open path is treated as
 /// closed, since only its filled area means anything here.
 pub fn shape_rings(shape: &VectorShape) -> Vec<Vec<[f32; 2]>> {
-    shape_rings_at(shape, 1.0)
+    shape_rings_at(shape, SeenAt::now())
 }
 
 /// [`shape_rings`] for a shape seen `scale` times its own size: a circle
@@ -9914,7 +10019,7 @@ fn flatten_widths(shape: &VectorShape, widths: &[f32]) -> Vec<f32> {
     // Each segment in as many steps as its outline is flattened in
     // (`path_steps`), so a width still sits at its point.
     let bezier = handles.len() == n && handles.iter().any(|h| h.iter().any(|v| v.abs() > 1e-6));
-    let all = path_steps(points, handles, *closed, bezier, 1.0);
+    let all = path_steps(points, handles, *closed, bezier, SeenAt::now());
     let mut out = Vec::with_capacity(all.iter().sum::<usize>() + 1);
     for (i, &steps) in all.iter().enumerate() {
         let j = (i + 1) % n;
@@ -10238,6 +10343,19 @@ pub fn stroke_pieces(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> Vec
     out
 }
 
+/// How many times finer than for a thousand pixels a shape's outline is worked
+/// out: an icon of sixty-four pixels is drawn as large as any page in the end,
+/// and one cut in eighths of its own pixels had dents in it for good.
+pub fn outline_detail(shape: &VectorShape) -> f32 {
+    let (x0, y0, x1, y1) = outline_box(shape);
+    let size = (x1 - x0).max(y1 - y0);
+    if size > 0.0 && size.is_finite() {
+        (1024.0 / size).clamp(1.0, 64.0)
+    } else {
+        1.0
+    }
+}
+
 /// The region a shape's stroke covers, as rings read even-odd, in the
 /// shape's own space — what "outline the stroke" turns a stroke into, so
 /// the line becomes a shape of its own that can be filled, combined or
@@ -10256,6 +10374,8 @@ pub fn stroke_outline(
     if !(stroke.width > 0.0 && stroke.width.is_finite()) {
         return None;
     }
+    let detail = outline_detail(shape);
+    let _seen = SeenAt::times(detail);
     let pieces = stroke_pieces(shape, stroke);
     if pieces.is_empty() {
         let (lo, hi) = match stroke_align(shape, stroke) {
@@ -10263,7 +10383,7 @@ pub fn stroke_outline(
             StrokeAlign::Centre => (-stroke.width / 2.0, stroke.width / 2.0),
             StrokeAlign::Outside => (0.0, stroke.width),
         };
-        let rim = |t: f32| rim_ring(shape, t);
+        let rim = |t: f32| rim_ring_at(shape, t, detail);
         let mut rings: Vec<Vec<[f32; 2]>> = Vec::new();
         rings.extend(rim(hi));
         rings.extend(rim(lo));
@@ -10276,8 +10396,9 @@ pub fn stroke_outline(
     // thing an intersection cannot be sure of. A grid of samples cannot
     // fail to close. So the pieces are laid on a grid up to eight to the
     // pixel, the grid traced, and the staircase it traces straightened
-    // back into runs, to within a cell — an eighth of a pixel.
-    let mut grid = SampleGrid::over(pieces_bounds(&pieces)?)?;
+    // back into runs, to within a cell — an eighth of a pixel, and of a small
+    // drawing's as much less as it is smaller (`outline_detail`).
+    let mut grid = SampleGrid::over_at(pieces_bounds(&pieces)?, detail)?;
     let mut inside = grid.blank();
     for piece in &pieces {
         grid.lay(piece, &mut inside);
@@ -10355,6 +10476,8 @@ pub fn offset_outline_at(shape: &VectorShape, by: f32, scale: f32) -> Option<Vec
     // that edge is as much the region's outline as the drawn ones.
     // Flattened first: a smooth path's curve near its ends depends on
     // whether it is closed, and the curve wanted is the one drawn.
+    let detail = outline_detail(shape).max(scale);
+    let _seen = SeenAt::times(detail);
     let closed = match flatten_shape(shape).into_owned() {
         VectorShape::Path {
             points, subpaths, ..
@@ -10377,7 +10500,7 @@ pub fn offset_outline_at(shape: &VectorShape, by: f32, scale: f32) -> Option<Vec
         y1 = y1.max(p[1]);
     }
     let reach = if by > 0.0 { d } else { 0.0 };
-    let mut grid = SampleGrid::over([x0 - reach, y0 - reach, x1 + reach, y1 + reach])?;
+    let mut grid = SampleGrid::over_at([x0 - reach, y0 - reach, x1 + reach, y1 + reach], detail)?;
     let filled = grid.filled(&rings);
     let mut near = grid.blank();
     for piece in &pieces {
@@ -10393,13 +10516,9 @@ pub fn offset_outline_at(shape: &VectorShape, by: f32, scale: f32) -> Option<Vec
 
 /// The rim a rect's or an ellipse's outline makes moved `t` outward (or
 /// inward, below zero): the level set of its distance that its stroke is
-/// drawn between. `None` for a path, or when nothing is left.
-fn rim_ring(shape: &VectorShape, t: f32) -> Option<Vec<[f32; 2]>> {
-    rim_ring_at(shape, t, 1.0)
-}
-
-/// [`rim_ring`] for a shape seen `scale` times its size, walked in as
-/// many steps as hold it to the outline there.
+/// drawn between. `None` for a path, or when nothing is left. The shape
+/// is seen `scale` times its size, and walked in as many steps as hold it
+/// to the outline there.
 fn rim_ring_at(shape: &VectorShape, t: f32, scale: f32) -> Option<Vec<[f32; 2]>> {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale.min(1e4)
@@ -10690,12 +10809,8 @@ struct SampleGrid {
 impl SampleGrid {
     /// Eight samples a pixel where that fits in four million of them,
     /// and fewer over a box so big it would not; a cell of margin all
-    /// round, so every ring traced off it closes.
-    fn over(b: [f32; 4]) -> Option<SampleGrid> {
-        SampleGrid::over_at(b, 1.0)
-    }
-
-    /// The same where a unit of the box is `pixels` pixels.
+    /// round, so every ring traced off it closes. A unit of the box is
+    /// `pixels` pixels.
     fn over_at([x0, y0, x1, y1]: [f32; 4], pixels: f32) -> Option<SampleGrid> {
         let (w, h) = (x1 - x0, y1 - y0);
         if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
@@ -12432,6 +12547,7 @@ fn pixel_coverage(
 fn path_plane(shape: &VectorShape, t: Transform, clip: ClipRect) -> Option<Vec<f32>> {
     // Its curves as the layer of the same shape draws them: read by its
     // anchors alone, a circle drawn with the pen masked as a diamond.
+    let _seen = SeenAt::new(t);
     let shape = &*flatten_shape(shape);
     let VectorShape::Path {
         points, subpaths, ..
@@ -29335,6 +29451,8 @@ mod tests {
             };
             let rings = stroke_outline(&shape, &s)
                 .unwrap_or_else(|| panic!("case {case} did not outline: {shape:?}"));
+            // (Its curves in as many steps as the outline takes them in.)
+            let _seen = SeenAt::times(outline_detail(&shape));
             let pieces = stroke_pieces(&shape, &s);
             let align = stroke_align(&shape, &s);
             for j in 0..30 {

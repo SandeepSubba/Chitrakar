@@ -2262,8 +2262,21 @@ const arms = async () => {
     [o[0] - a[0], o[1] - a[1]],
   ];
 };
-const opposite = ([i, o]) =>
-  Math.abs(i[0] + o[0]) < 3 && Math.abs(i[1] + o[1]) < 3;
+// In one line through it; each keeps its own length.
+const opposite = ([i, o]) => {
+  const [a, b] = [Math.hypot(...i), Math.hypot(...o)];
+  return Math.abs(i[0] / a + o[0] / b) < 0.05 && Math.abs(i[1] / a + o[1] / b) < 0.05;
+};
+
+// A corner's two go each their own way; smooth, they are a pair.
+// (An anchor at the box's corner is under its handle with the Move tool.)
+await page.keyboard.press("a");
+await page.waitForTimeout(150);
+await page.locator(`.anchor[data-anchor="${pairIndex}"]`).click();
+await page.waitForTimeout(150);
+await page.locator('[aria-label="Anchors held"] button:text-is("Smooth")').click();
+await page.keyboard.press("v");
+await page.waitForTimeout(250);
 
 const outHandle = page.locator(`[data-handle="${pairIndex}-2"]`);
 let ob = await outHandle.boundingBox();
@@ -2299,6 +2312,7 @@ assert(
   `alt-drag left the other handle where it was (${outBefore} -> ${armsAfterAlt[1]})`,
 );
 assert(!opposite(armsAfterAlt), "and the pair is no longer mirrored");
+await page.keyboard.press("Control+z");
 await page.keyboard.press("Control+z");
 await page.keyboard.press("Control+z");
 await page.waitForTimeout(250);
@@ -32635,8 +32649,8 @@ assert(
   await page.click('button[aria-label="Align right edges"]');
   await page.waitForTimeout(400);
   const x = Number(await page.locator('input[aria-label="X position"]').inputValue());
-  // (A feather left on by the Select tool is seen a little further out.)
-  assert(x > 400 && x <= 481, `a cut-out is lined up by what is seen of it (${x})`);
+  // (Its place is that of what is seen, a hundred wide.)
+  assert(Math.abs(x - 500) < 2, `a cut-out is lined up by what is seen of it (${x})`);
 }
 
 // 9gl. The hundred-and-seventy-fourth audit. A size is the em whatever face
@@ -34057,6 +34071,189 @@ assert(
   await page.waitForTimeout(250);
   const cut = await box();
   assert(Math.abs(cut[0] - 200) < 3 && cut[2] > 230 && cut[2] < 300 && Math.abs(cut[3] - 200) < 3, `a cut-out's place and size are those of what shows (${cut})`);
+}
+
+// 9gv. The hundred-and-eighty-fourth audit, of drawing a logo. A small drawing
+// is as round written sixteen times over as its curves are; a corner's handle
+// pulled leaves the other side's; the Pen makes a corner of an anchor pressed
+// again; corners between curves are rounded; a shape's mask is a clip in an SVG
+// and no picture; and the edge of a cut-out is worked out again from its
+// photograph, kept or let go of.
+{
+  await newDocument(64, 64, "rgb");
+  await page.waitForTimeout(300);
+  let r = await page.locator("#engine-page").boundingBox();
+  let k = r.width / 64;
+  let at = (x, y) => [r.x + x * k, r.y + y * k];
+  const pull = async (x0, y0, x1, y1) => {
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await setColor("Fill colour", "#000000");
+  await pickTool("Ellipse");
+  await pull(4, 12, 44, 52);
+  await pickTool("Ellipse");
+  await pull(26, 12, 62, 52);
+  await page.keyboard.press("v");
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Control+a");
+  await page.locator('[aria-label="Combine shapes"] button[title="Subtract the shapes above"]').click();
+  await page.waitForTimeout(500);
+  // (Asked for by its long edge, which the next export puts away.)
+  await page.keyboard.press("Control+Shift+E");
+  await page.waitForSelector('[role=dialog][aria-label="Export"]');
+  await page.click('.export-formats .preset:text-is("PNG")');
+  await page.locator('[role=dialog][aria-label="Export"] input[aria-label="Long edge"]').fill("1024");
+  await page.waitForTimeout(200);
+  const [large] = await Promise.all([page.waitForEvent("download"), page.click(".modal-actions .primary")]);
+  const big = await page.evaluate(
+    async (bytes) => {
+      const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const c = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const x = c.getContext("2d");
+      x.drawImage(bitmap, 0, 0);
+      const d = x.getImageData(0, 0, bitmap.width, bitmap.height).data;
+      const s = bitmap.width / 64;
+      // Out from the disc's middle, over the side with nothing taken off.
+      const reach = [];
+      for (let a = 110; a <= 250; a += 1) {
+        const [cos, sin] = [Math.cos((a * Math.PI) / 180), Math.sin((a * Math.PI) / 180)];
+        let far = 0;
+        for (let q = 15 * s; q < 25 * s; q += 0.25) {
+          const i = (Math.floor(32 * s + sin * q) * bitmap.width + Math.floor(24 * s + cos * q)) * 4;
+          if (d[i + 3] > 127) far = q;
+        }
+        reach.push(far);
+      }
+      return { width: bitmap.width, off: Math.max(...reach) - Math.min(...reach) };
+    },
+    [...readFileSync(await large.path())],
+  );
+  assert(big.width === 1024 && big.off < 1.6, `a disc of 64 pixels is round at ${big.width} (${big.off.toFixed(2)} px off)`);
+
+  // Its horns.
+  await pickTool("Node");
+  await page.waitForTimeout(250);
+  const arms = () =>
+    page.$$eval(".curve-handle", (all) => {
+      const middle = (el) => {
+        const b = el.getBoundingClientRect();
+        return [b.x + b.width / 2, b.y + b.height / 2];
+      };
+      const out = {};
+      for (const el of all) {
+        const [i, side] = el.dataset.handle.split("-");
+        const anchor = document.querySelector(`.anchor[data-anchor="${i}"]`);
+        if (!anchor) continue;
+        const [a, h] = [middle(anchor), middle(el)];
+        (out[i] ??= {})[side] = [h[0] - a[0], h[1] - a[1]];
+      }
+      return out;
+    });
+  const all = await arms();
+  const horn = Object.entries(all).find(([, h]) => h[0] && h[2] && Math.abs(h[0][0] * h[2][1] - h[0][1] * h[2][0]) > 0.3 * Math.hypot(...h[0]) * Math.hypot(...h[2]));
+  assert(!!horn, `the crescent has a horn (${JSON.stringify(all)})`);
+  const grip = await page.locator(`[data-handle="${horn[0]}-0"]`).boundingBox();
+  await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(grip.x + grip.width / 2 + 24, grip.y + grip.height / 2 + 18, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  const now = (await arms())[horn[0]];
+  assert(Math.hypot(now[2][0] - horn[1][2][0], now[2][1] - horn[1][2][1]) < 2 && Math.hypot(now[0][0] - horn[1][0][0], now[0][1] - horn[1][0][1]) > 15, `one handle of a corner moved, the other stays (${JSON.stringify([horn[1], now])})`);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(200);
+  await pickTool("Move");
+  const steps = await page.locator(".history li:not(.future)").count();
+  await page.locator('input[aria-label="Round by"]').fill("2");
+  await page.locator('button:text-is("Round corners")').click();
+  await page.waitForTimeout(250);
+  assert((await page.locator(".history li:not(.future)").count()) === steps + 1, "its horns are rounded");
+
+  // The Pen: a curve, then a corner.
+  await newDocument(400, 300, "rgb");
+  await page.waitForTimeout(300);
+  r = await page.locator("#engine-page").boundingBox();
+  k = r.width / 400;
+  await pickTool("Pen");
+  await pull(50, 200, 90, 140);
+  await pull(200, 100, 250, 100);
+  await page.mouse.click(...at(200, 100));
+  await page.waitForTimeout(150);
+  await page.mouse.click(...at(330, 220));
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(250);
+  await pickTool("Node");
+  await page.waitForTimeout(250);
+  const penned = await arms();
+  const anchors = await page.locator(".anchor").count();
+  const mid = penned["1"] ?? {};
+  assert(anchors === 3 && mid[0] && Math.hypot(...mid[0]) > 20 && (!mid[2] || Math.hypot(...mid[2]) < 3), `three anchors, the middle one a corner after its curve (${anchors}, ${JSON.stringify(penned)})`);
+
+  // A photograph cut out by an ellipse: a clip in an SVG, and its edge again.
+  await newDocument(200, 200, "rgb");
+  await page.waitForTimeout(300);
+  r = await page.locator("#engine-page").boundingBox();
+  k = r.width / 200;
+  const hair = Buffer.from(
+    await page.evaluate(() => {
+      const c = document.createElement("canvas");
+      [c.width, c.height] = [200, 200];
+      const x = c.getContext("2d");
+      x.fillStyle = "#40a050";
+      x.fillRect(0, 0, 200, 200);
+      x.fillStyle = "#402818";
+      x.beginPath();
+      x.arc(100, 110, 50, 0, 7);
+      x.fill();
+      for (let i = 60; i < 140; i += 8) x.fillRect(i, 45, 2, 40);
+      return c.toDataURL("image/png").split(",")[1];
+    }),
+    "base64",
+  );
+  await page.setInputFiles('input[accept^="image/*,"]', { name: "hair.png", mimeType: "image/png", buffer: hair });
+  await page.waitForTimeout(600);
+  await pickTool("Select ellipse");
+  await pull(50, 60, 150, 160);
+  await menuClick("Layer", "Reveal selection");
+  await page.waitForTimeout(300);
+  const svg = readFileSync(await (await exportAs("SVG")).path(), "utf8");
+  assert(/<clipPath id="mask/.test(svg) && !/<mask/.test(svg), "its mask is a clip in an SVG");
+  const seen = (x, y) =>
+    page.evaluate(
+      ([X, Y]) => {
+        const el = document.getElementById("engine-canvas");
+        const b = el.getBoundingClientRect();
+        const q = el.width / b.width;
+        return [...el.getContext("2d").getImageData(Math.round((X - b.x) * q), Math.round((Y - b.y) * q), 1, 1).data][3];
+      },
+      at(x, y),
+    );
+  const bare = await seen(93, 57);
+  await menuClick("Layer", "Refine edge…");
+  const win = page.locator('[role="dialog"][aria-label="Refine edge"]');
+  await win.waitFor();
+  await win.locator('input[aria-label="Refine reach"]').fill("24");
+  await page.waitForTimeout(400);
+  await win.locator("button.primary:not([disabled])").waitFor();
+  const before = await page.locator(".history li:not(.future)").count();
+  await win.locator("button.primary").click();
+  await page.waitForTimeout(400);
+  const strand = await seen(93, 57);
+  const gap = await seen(97, 57);
+  assert(bare < 8 && strand > 80 && gap < strand / 3 && (await page.locator(".history li:not(.future)").count()) === before + 1, `a strand past the edge is kept and the ground beside it is not (${bare}; ${strand}; ${gap})`);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  await menuClick("Layer", "Refine edge…");
+  await win.waitFor();
+  await page.waitForTimeout(500);
+  await win.locator('button:text-is("Cancel")').click();
+  await page.waitForTimeout(300);
+  assert((await seen(93, 57)) < 8, "let go of, it is as it was");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

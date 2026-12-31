@@ -877,6 +877,9 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-fourth, a logo designer's work: small shapes round however large
+     they are seen, corners rounded between curves, handles and Pen corners that do what the
+     hand means, a cut-out's edge refined, clips written as clips in SVG and PDF.
      The hundred-and-eighty-third, cutting out: a heal takes its tone from beside each part of
      it, the mask in hand for the brush, a cut-out's own box, smooth edges from paths and
      words, arrows that carry the selection, one page of several cropped, pages numbered.
@@ -13832,6 +13835,26 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-fourth audit (December 2026).** Logos and icons, drawn as somebody
+  does who comes from Illustrator; and the round before checked.
+  *Curves*: a shape's outline is worked out for the size it is seen at (`SeenAt` in
+  core/render, by doubles; every renderer sets it, the graphics card's too), so an icon of
+  64 pixels drawn at 1024 is round, where it had flats and corners. A stroke made a shape, an
+  offset and a rim are traced as finely as a small shape needs (`outline_detail`), and a
+  box is that of the curve itself (`outline_box`).
+  *Corners*: Round corners rounds one between two curves, or a curve and a line, by the
+  length along each, and a shape with holes in it (it took straight sides and one outline).
+  *Nodes and the Pen*: a handle dragged brings its other round only where the two were in
+  line, and the other keeps its length; pressing the last anchor with the Pen makes it a
+  corner, and Alt while dragging moves the outgoing handle alone.
+  *Refine edge* (Layer › Mask; `refine.rs`, `Session::refined_edge`): the edge of a
+  cut-out worked out again from the photograph within a reach (a guided filter, its three
+  channels guiding), strands kept and what is between them let go, and the old
+  background's colour taken out of them. A 24-megapixel portrait takes four seconds.
+  *Clips*: a mask that is a hard-edged shape, and a layer clipped to a plain shape, go to
+  an SVG as `clipPath` and to a PDF as a clip, where they went as pictures.
+  Left: the Pen catches a line's painted edge and not its anchors; no Divide, no mirrored
+  copy in one step, no gradient along a stroke, no EPS.
   **A hundred-and-eighty-third audit (December 2026).** A day of composites: people and
   products cut out, skies put behind trees, masks painted and carried; and the round before
   checked.
@@ -13853,7 +13876,7 @@ without reading anything else.*
   moved; the crop of several pages is of the one in hand (`crop_page`).
   *PDF*: a see-through colour over its opposite keeps its hue; past as many layers as are
   looked under, the rest are taken to be on paper.
-  Left: no refining of hair, nor taking the old background's colour out of an edge; the
+  Left: the
   Wand's edge is of whole pixels; no lasso of straight lines (the Pen's path made a selection
   does it); a fade inside a masked group is as dark in a PDF as it was.
   **A hundred-and-eighty-second audit (December 2026).** A photographer's day: raws of
@@ -19677,8 +19700,8 @@ without reading anything else.*
   ellipse makes it a path and moves its dashes; our SVG reader points a
   start arrow along the chord where the first handle is nought (the
   reader's own markers); thin curves are picked within their half-width
-  only; a live copy is picked over its whole box; a broken handle pair
-  mirrors again when one is dragged; the Pen cannot make a cusp; anchors
+  only; a live copy is picked over its whole box;
+  anchors
   are not converted one at a time; there is no Reverse path; stretching a
   stroked shape stretches its stroke; Offset closes an open path; dashes
   on a rounded star drift a pixel from SVG and PDF.
@@ -20474,7 +20497,7 @@ without reading anything else.*
   it alike (`curve_steps`). Finer still, a step to every four units, made
   the dashes and joins of small stroked curves differ more from what
   other readers draw, so a curve of under two hundred units keeps its
-  twelve, and one seen sixteen times over is still faceted.
+  twelve (until the hundred-and-eighty-fourth, by the size it is seen at).
   Its check of round 45: every subtree put back was asked the copies'
   count, so undoing a delete in a document past it lost the step and the
   layer (undo and redo are never refused for it); layers added to an

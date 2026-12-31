@@ -959,6 +959,22 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// `refined_edge`, tried on the page: kept or let go of as any preview is.
+    pub fn refine_edge(&mut self, id: f64, reach: f32, clean: bool) -> Result<(), JsError> {
+        self.inner.cancel_preview().map_err(to_js)?;
+        self.inner.let_go_of_tries();
+        let cmd = self
+            .inner
+            .refined_edge(NodeId(id as u64), reach, clean)
+            .map_err(to_js)?;
+        self.inner.preview_held(cmd).map_err(to_js)
+    }
+
+    /// The edges tried and not kept, let go of.
+    pub fn let_go_of_tries(&mut self) {
+        self.inner.let_go_of_tries();
+    }
+
     pub fn crop_page(&mut self, id: f64, dx: f32, dy: f32, w: f32, h: f32) -> Result<(), JsError> {
         self.inner
             .crop_page(NodeId(id as u64), [dx, dy], [w, h])

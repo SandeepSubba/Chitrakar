@@ -4830,6 +4830,10 @@ export function App() {
    * canvas can reach it; this is the way to it for somebody who does not
    * yet know the rail has one. */
   const [featherOpen, setFeatherOpen] = useState(false);
+  /** The Refine edge window, as it is set: of which layer, how far from the
+   * edge it looks, and whether the old background's colour is taken out. */
+  const [refining, setRefining] = useState<{ id: NodeId; reach: number; clean: boolean } | null>(null);
+  const [refineBusy, setRefineBusy] = useState(false);
   const featherOpenRef = useRef(false);
   featherOpenRef.current = featherOpen;
   /** The sheet of keys and gestures, opened with "?" or from the View
@@ -5225,6 +5229,8 @@ export function App() {
     pulled?: boolean;
     /** It is the end of a path taken up: only the handle out is pulled. */
     onto?: boolean;
+    /** The last anchor, pressed again to be a corner: the same. */
+    cusp?: boolean;
     /** What undo had taken back when it was put down, which comes back to be
      * redone where the press was a pinch's or a palm's. */
     taken?: typeof penTaken.current;
@@ -6012,6 +6018,7 @@ export function App() {
         setLevelling(false);
         featherOpenRef.current = false;
         setFeatherOpen(false);
+        setRefining(null);
       }
       if (!featherTyped.current && !featherOpenRef.current) setSelectionFeather(s.selection_feather());
       // What is picked out, as the engine flattens it. Read on every
@@ -6878,6 +6885,41 @@ export function App() {
     session?.cancel_preview();
     if (session) refresh(session);
   };
+  /** The edge of the picked cut-out worked out again from its photograph:
+   * shown on the page as the window is set, and kept by its button. */
+  const openRefine = () => {
+    if (!session || selected === null || maskLocked()) return;
+    if (!selectedLayer?.has_mask || selectedLayer.kind !== "raster") {
+      alert("Refine edge: pick a photograph that is cut out — one with a mask, as Layer › Mask › Reveal selection gives it.");
+      return;
+    }
+    setRefining({ id: selected, reach: Math.max(4, Math.min(40, Math.round(Math.max(docSize[0], docSize[1]) / 150))), clean: true });
+  };
+  const cancelRefine = () => {
+    setRefining(null);
+    session?.cancel_preview();
+    session?.let_go_of_tries();
+    if (session) refresh(session);
+  };
+  // Tried a moment after the last change to the window: it goes over every
+  // pixel round the edge, which on a camera's photograph takes a second.
+  useEffect(() => {
+    if (!refining || !session) return;
+    setRefineBusy(true);
+    const wait = setTimeout(() => {
+      try {
+        session.refine_edge(refining.id, refining.reach, refining.clean);
+      } catch (err) {
+        setRefining(null);
+        session.cancel_preview();
+        alert(`Refine edge: ${said(err)}`);
+      }
+      setRefineBusy(false);
+      refresh(session);
+    }, 200);
+    return () => clearTimeout(wait);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refining]);
   /** Straighten let go of: the page as it was. */
   const cancelStraighten = () => {
     setStraightenOpen(false);
@@ -6896,8 +6938,8 @@ export function App() {
   // moved or flipped beside Straighten kept the turn, a Save wrote it
   // down, and the two windows open at once shared one preview. A press
   // on the canvas while the level line is being drawn is the window's.
-  const heldWindows = useRef({ cancelStraighten, cancelFeather, straightenOpen, featherOpen, levelling, tool });
-  heldWindows.current = { cancelStraighten, cancelFeather, straightenOpen, featherOpen, levelling, tool };
+  const heldWindows = useRef({ cancelStraighten, cancelFeather, cancelRefine, straightenOpen, featherOpen, refining, levelling, tool });
+  heldWindows.current = { cancelStraighten, cancelFeather, cancelRefine, straightenOpen, featherOpen, refining, levelling, tool };
   /** Let a standing Straighten or Feather go before what writes the
    * document down: a save asked for from the system's own menu bar comes
    * with no press on the page, and wrote down a turn not applied, then
@@ -6906,12 +6948,13 @@ export function App() {
     const h = heldWindows.current;
     if (h.straightenOpen) h.cancelStraighten();
     if (h.featherOpen) h.cancelFeather();
+    if (h.refining) h.cancelRefine();
     // What is typed so far is a step of its own: undone after a save, what
     // was typed since went with what the file has, and the page read as saved.
     if (document.activeElement instanceof HTMLTextAreaElement) endGesture();
   };
   useEffect(() => {
-    if (!straightenOpen && !featherOpen) return;
+    if (!straightenOpen && !featherOpen && !refining) return;
     const panelOf = (t: EventTarget | null) =>
       t instanceof Element ? t.closest(".straighten-panel") : null;
     const letGo = (keep: Element | null) => {
@@ -6919,6 +6962,7 @@ export function App() {
       const label = keep?.getAttribute("aria-label");
       if (h.straightenOpen && label !== "Straighten") h.cancelStraighten();
       if (h.featherOpen && label !== "Feather") h.cancelFeather();
+      if (h.refining && label !== "Refine edge") h.cancelRefine();
     };
     const onDown = (e: PointerEvent) => {
       const panel = panelOf(e.target);
@@ -6976,7 +7020,7 @@ export function App() {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [straightenOpen, featherOpen]);
+  }, [straightenOpen, featherOpen, refining]);
   const previewFeather = (radius: number) => {
     if (!session) return;
     try {
@@ -9617,6 +9661,7 @@ export function App() {
     if (!pen) return;
     penDragRef.current = null;
     // (A path taken up by its end is let go of whole, as it was.)
+    if (pen.cusp) return;
     if (pen.onto) {
       setPenPoints([]);
       setPenHandles([]);
@@ -11744,6 +11789,17 @@ export function App() {
         const twice = (e.pointerType === "touch" ? TOUCH_SLOP * 2 : 4) / view.zoom;
         const before = last ?? penClosedAt.current;
         penClosedAt.current = null;
+        // On the last anchor, once it bends: its handle out is put away, and
+        // the next side leaves it as a corner; dragged, it goes off that way.
+        // It took no notice, or laid a second anchor on the first.
+        const at = penPoints.length - 1;
+        const out = penHandles[at];
+        if (last && out && Math.hypot(x - last[0], y - last[1]) < closeRadius && Math.hypot(out[2], out[3]) > 1e-6) {
+          setPenHandles((hs) => hs.map((h, i) => (i === at ? [h[0], h[1], 0, 0] : h)));
+          penDragRef.current = { index: at, x: last[0], y: last[1], cusp: true };
+          (e.target as Element).setPointerCapture(e.pointerId);
+          return;
+        }
         if (before && again && Math.hypot(ax - before[0], ay - before[1]) < twice) {
           return;
         }
@@ -12265,7 +12321,9 @@ export function App() {
         if (pull.pulled || Math.hypot(ox, oy) * view.zoom > wobble) {
           pull.pulled = true;
           setPenHandles((hs) =>
-            hs.map((h, i) => (i === pull.index ? (pull.onto ? [h[0], h[1], ox, oy] : [-ox, -oy, ox, oy]) : h)),
+            // (Alt held, the handle out goes alone, and the one in stays as
+            // it was pulled: a corner between two curves.)
+            hs.map((h, i) => (i === pull.index ? (pull.onto || pull.cusp || e.altKey ? [h[0], h[1], ox, oy] : [-ox, -oy, ox, oy]) : h)),
           );
         }
         return;
@@ -16722,7 +16780,7 @@ export function App() {
     try {
       const n = session.round_corners(new Float64Array(selectionSet), radius, only);
       if (n === 0) {
-        alert("Round the corners: nothing picked has a sharp corner between straight sides");
+        alert("Round the corners: nothing picked has a sharp corner");
         return;
       }
       if (only >= 0) pickedAnchorRef.current = null;
@@ -17508,9 +17566,26 @@ export function App() {
     // anchor, which is what dragging one of a pair is understood to mean.
     // Alt breaks the pairing and moves only the handle under the cursor —
     // how a corner gets made.
-    if (!e.altKey) {
-      handles[idx][side === 0 ? 2 : 0] = -ox;
-      handles[idx][side === 0 ? 3 : 1] = -oy;
+    // Only where they were a pair: a corner's go each their own way, and one
+    // pulled at a crescent's horn or a letter's threw the other side out to
+    // match. One longer than the other keeps its length.
+    const other = side === 0 ? 2 : 0;
+    const was = nodes.handles[idx]!;
+    const [mine, theirs] = [
+      [was[side], was[side + 1]],
+      [was[other], was[other + 1]],
+    ];
+    const [lm, lt] = [Math.hypot(...(mine as [number, number])), Math.hypot(...(theirs as [number, number]))];
+    const inLine =
+      lm > 1e-3 &&
+      lt > 1e-3 &&
+      mine[0] * theirs[0] + mine[1] * theirs[1] < 0 &&
+      Math.abs(mine[0] * theirs[1] - mine[1] * theirs[0]) < 0.035 * lm * lt;
+    if (!e.altKey && inLine) {
+      const now = Math.hypot(ox, oy);
+      const by = Math.abs(lm - lt) < 0.02 * lm || now < 1e-3 ? 1 : lt / now;
+      handles[idx][other] = -ox * by;
+      handles[idx][other + 1] = -oy * by;
     }
     preview({
       SetKind: {
@@ -23427,6 +23502,7 @@ export function App() {
           // Photoshop's Reveal and Hide Selection.
           item("mask-from-picked", "mask", "Reveal selection", () => maskFromSelection(false)),
           item("hide-picked", "trash", "Hide selection", () => maskFromSelection(true)),
+          item("refine-edge", "wand", "Refine edge…", openRefine),
           ...(selectedLayer && selectedMask !== null
             ? [
                 SEP,
@@ -24854,6 +24930,21 @@ export function App() {
           onApply={() => {
             featherOpenRef.current = false;
             setFeatherOpen(false);
+            session?.commit_preview();
+            refresh(session!);
+          }}
+        />
+      )}
+      {refining && (
+        <RefineDialog
+          reach={refining.reach}
+          clean={refining.clean}
+          busy={refineBusy}
+          onChange={(as) => setRefining({ ...refining, ...as })}
+          onCancel={cancelRefine}
+          onApply={() => {
+            if (refineBusy) return;
+            setRefining(null);
             session?.commit_preview();
             refresh(session!);
           }}
@@ -31650,6 +31741,70 @@ function TraceDialog({
  * crooked horizon can be laid level against the edge of the page rather
  * than guessed at, and cropped back to the page's own proportions when it
  * is taken. */
+/** The edge of a cut-out, worked out again: how far from it to look, and
+ * whether what is half see-through is to have the old background's colour in
+ * it. Over the canvas, as Feather is: it is judged on the page. */
+function RefineDialog({
+  reach,
+  clean,
+  busy,
+  onChange,
+  onCancel,
+  onApply,
+}: {
+  reach: number;
+  clean: boolean;
+  busy: boolean;
+  onChange: (as: { reach?: number; clean?: boolean }) => void;
+  onCancel: () => void;
+  onApply: () => void;
+}) {
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCancel();
+      if (enterMeansGo(e)) onApply();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [onCancel, onApply]);
+  return (
+    <div className="straighten-panel" role="dialog" aria-label="Refine edge">
+      <div>
+        <h2>Refine edge</h2>
+        <label className="row">
+          Hair reaches
+          <input
+            type="range"
+            min={1}
+            max={150}
+            value={reach}
+            onChange={(e) => onChange({ reach: Number(e.target.value) })}
+            aria-label="Refine reach"
+          />
+          <span className="hint">{reach} px</span>
+        </label>
+        <label className="row check">
+          <input type="checkbox" checked={clean} onChange={(e) => onChange({ clean: e.target.checked })} aria-label="Take the background's colour out" />
+          Take the old background's colour out of the edge
+        </label>
+        <p className="modal-aside" role="status">
+          {busy
+            ? "Working it out…"
+            : "The mask is worked out again from the photograph, as far from its edge as hair, fur or leaves stand out. The brush and the eraser put right what is left."}
+        </p>
+        <div className="modal-actions">
+          <button className="mask-button" onClick={onCancel}>
+            Cancel
+          </button>
+          <button className="mask-button primary" onClick={onApply} disabled={busy}>
+            Refine
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** How far the edge of what is picked is softened over.
  *
  * A window rather than only the rail's number, because a region picked
@@ -35675,7 +35830,7 @@ function KindProps({
                     <span className="hint">{anchorsNow === 1 ? "the anchor held" : `the ${anchorsNow} anchors held`}</span>
                   </div>
                 )}
-                {!path.smooth && (path.subpaths ?? []).length === 0 && (
+                {!path.smooth && (
                   <div className="row">
                     <NumberField
                       min={0}

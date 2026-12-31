@@ -3301,9 +3301,23 @@ impl Page {
             } else {
                 1.0
             };
+            // A shape's hard edge is a clip, sharp at any size, set in the
+            // space round the layer and taken back out of what follows.
+            let cut = node.mask.as_ref().and_then(hard_edged).and_then(|m| {
+                let at = chitrakar_render::invert(node.transform)?.compose(m.1);
+                Some((m.0, at, m.2, chitrakar_render::invert(at)?))
+            });
+            if let Some((shape, at, inverted, back)) = &cut {
+                let _ = writeln!(self.content, "{}", cm(*at));
+                if *inverted {
+                    self.content
+                        .push_str("-1000000 -1000000 2000000 2000000 re\n");
+                }
+                let _ = writeln!(self.content, "{}W* n\n{}", path_ops(shape), cm(*back));
+            }
             let mask = match node.mask {
-                Some(_) => Some(self.soft_mask(id, node.transform, alpha)?),
-                None => None,
+                Some(_) if cut.is_none() => Some(self.soft_mask(id, node.transform, alpha)?),
+                _ => None,
             };
             let mask = mask.map(|g| (g, "Luminosity"));
             // Held and masked both, the layer wants two soft masks and a
@@ -4539,6 +4553,27 @@ fn dashes(dash: &[f32]) -> Vec<String> {
     (0..twice).flat_map(|_| said.clone()).collect()
 }
 
+/// What puts a transform in force.
+fn cm(t: Transform) -> String {
+    let [a, b, c, d] = [t.a, t.b, t.c, t.d].map(num);
+    format!("{a} {b} {c} {d} {} {} cm", num(t.e), num(t.f))
+}
+
+/// A mask that is a shape with a hard edge, where it stands and whether it is
+/// all but the shape: a clip, and no picture.
+pub(crate) fn hard_edged(mask: &chitrakar_doc::Mask) -> Option<(&VectorShape, Transform, bool)> {
+    match &mask.kind {
+        chitrakar_doc::MaskKind::Vector { shape, transform }
+            if mask.feather <= 0.0 && chitrakar_render::invert(*transform).is_some() =>
+        {
+            // (Of no curve or corner, it lets nothing through.)
+            let some = path_ops(shape).lines().count() > 1 || path_ops(shape).contains("re");
+            some.then_some((shape, *transform, mask.invert))
+        }
+        _ => None,
+    }
+}
+
 fn outline_ops(outlines: &[crate::strokes::Outline]) -> String {
     let mut path = String::new();
     for o in outlines {
@@ -4563,7 +4598,7 @@ fn outline_ops(outlines: &[crate::strokes::Outline]) -> String {
     path
 }
 
-fn path_ops(shape: &VectorShape) -> String {
+pub(crate) fn path_ops(shape: &VectorShape) -> String {
     if let Some(path) = shape.as_path() {
         return path_ops(&path);
     }

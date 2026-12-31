@@ -6591,6 +6591,8 @@ fn vector(
     if out.exact > 0 && matches!(shape, VectorShape::Path { .. }) {
         return exact_vector(doc, id, t, alpha, out);
     }
+    // In as many steps as the reference draws its curves in.
+    let _seen = chitrakar_render::SeenAt::new(t);
     // A polygon is drawn as the path through its corners: stencilled
     // and covered, as every path is.
     let as_path = shape.as_path();

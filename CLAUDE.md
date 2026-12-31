@@ -52,6 +52,8 @@ ICC profile (`core/codecs`).
   every renderer and exporter starts from `Document::runs_as_groups`. A
   picture's pixels are read through `Document::drawn`, which may answer with
   a copy at half its size where there was no room to open it whole.
+- A curve becomes points as finely as it is seen: whoever flattens a shape to
+  draw it holds a `SeenAt` for the transform it is drawn with (core/render).
 - Old `.chitra` files must keep loading: new node kinds/fields are additive
   with `#[serde(default)]`.
 
@@ -272,7 +274,8 @@ is "in hand" (`maskHeld` in App.tsx): the brush and the eraser work in it
 and its box has its handles. Otherwise a cut-out's box is that of what its
 mask shows (`held_bounds_of`). A heal's shift of tone is worked out by cells
 along the stroke (`HealTones` in core/render, and the `fs_heal_*` passes of
-the shader, which change together).
+the shader, which change together). Refine edge (`core/render/src/refine.rs`,
+`Session::refined_edge`) works a cut-out's edge out again from its photograph.
 
 A document's pages are frames: Page › Add a page (`Session::add_page`)
 puts what is on the bare page into a first one, and `frames_are_pages`

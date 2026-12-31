@@ -1316,6 +1316,8 @@ pub struct Session {
     sources_cut: Vec<NodeId>,
     /// See [`Session::set_masks_stay`].
     masks_stay: bool,
+    /// Pictures made to be tried, and perhaps not kept (`let_go_of_tries`).
+    tried: Vec<String>,
     /// How the pages stood as they were last asked for (`pages_laid`).
     pages_stood: std::cell::Cell<Option<pages::Rows>>,
     /// Whether what is pasted lands exactly where it was copied from.
@@ -1525,6 +1527,7 @@ impl Session {
             preview_gesture: None,
             masks_stay: false,
             paste_in_place: false,
+            tried: Vec::new(),
             pages_stood: Default::default(),
             sources_cut: Vec::new(),
             held_gesture: false,
@@ -2534,6 +2537,27 @@ impl Session {
         self.clear_redo_for(serial);
         self.hold_history_in_memory();
         Ok(true)
+    }
+
+    /// Pictures made to be tried (`refined_edge`) and not kept, let go of:
+    /// those neither the page nor any step names. Each try of a large
+    /// photograph's edge is a hundred megabytes or two.
+    pub fn let_go_of_tries(&mut self) {
+        let tried = std::mem::take(&mut self.tried);
+        if tried.is_empty() {
+            return;
+        }
+        let used = self.pictures_in_use();
+        let cleared = self.cleared_redo.iter().flat_map(|(_, list)| list.iter());
+        let steps = self.undo.iter().chain(&self.redo).chain(cleared);
+        let said: Vec<String> = steps
+            .map(|e| serde_json::to_string(&e.inverse).unwrap_or_default())
+            .collect();
+        for id in tried {
+            if !used.contains(&id) && !said.iter().any(|s| s.contains(&id)) {
+                self.doc.remove_resource(&id);
+            }
+        }
     }
 
     /// Keep what the history holds onto in memory within reason. A step
@@ -5813,7 +5837,7 @@ impl Session {
         };
         let outline = in_curves(
             &rings.iter().map(shift).collect::<Vec<_>>(),
-            0.25 / seen.max_scale().max(1e-6),
+            (0.25 / seen.max_scale().max(1e-6)).min(0.2 / chitrakar_render::outline_detail(shape)),
         );
         let mut moved = node.clone();
         moved.name = format!("{} offset", node.name);
@@ -5934,8 +5958,20 @@ impl Session {
         let seen = chitrakar_render::ancestor_space(&self.doc, id)
             .compose(node.transform)
             .max_scale();
+        // A rectangle's and an ellipse's rims are worked out; any other
+        // stroke's outline is found on a grid, and said no closer than that:
+        // each of its cells came out a side of its own.
+        let detail = chitrakar_render::outline_detail(shape);
+        let rims = matches!(
+            shape,
+            VectorShape::Rect { .. } | VectorShape::Ellipse { .. }
+        ) && stroke.dash.is_empty();
+        let fine = match rims {
+            true => (0.03 / seen.max(1e-6)).min(0.16 / detail),
+            false => 0.16 / detail,
+        };
         let outline_kind = NodeKind::Vector {
-            shape: in_curves(&shifted, 0.03 / seen.max(1e-6)),
+            shape: in_curves(&shifted, fine),
             fill: Some(stroke.color.clone()),
             stroke: None,
             gradient: None,
@@ -8489,6 +8525,119 @@ impl Session {
         Ok(id)
     }
 
+    /// The step that works out the edge of a cut-out photograph again from the
+    /// photograph itself, within `reach` of its pixels of where its mask gives
+    /// way (`chitrakar_render::refine`): hair and leaves a line cut off are
+    /// kept, and what is between them is not. `clean`: the old background's
+    /// colour is taken out of what is half see-through, in a copy of the
+    /// picture. As a command, to be tried before it is kept.
+    pub fn refined_edge(
+        &mut self,
+        id: NodeId,
+        reach: f32,
+        clean: bool,
+    ) -> Result<Command, EngineError> {
+        self.unlocked(id)?;
+        let none = |why: &str| Err(EngineError::BadCommand(why.into()));
+        let node = self.doc.node(id)?.clone();
+        let NodeKind::Raster(picture) = &node.kind else {
+            return none("pick the photograph that is cut out: only a picture's edge can be worked out from it");
+        };
+        let Some(mask) = &node.mask else {
+            return none("cut it out first (Layer \u{203a} Mask \u{203a} Reveal selection): there is no edge to work on yet");
+        };
+        if picture.projective().is_some() {
+            return none(
+                "its corners have been moved: put them back first (Layer \u{203a} Reset corners)",
+            );
+        }
+        let (w, h) = (picture.width, picture.height);
+        let Some(space) = chitrakar_render::invert(node.transform) else {
+            return none("that layer is squashed flat");
+        };
+        let rgba = match self.doc.drawn(&picture.resource_id) {
+            Some(r) if (r.width, r.height) == (w, h) => r.rgba8.clone(),
+            _ => return none("that photograph is too large to have been opened whole"),
+        };
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        let keep = chitrakar_render::mask_plane_over(&self.doc, mask, space, clip, (w, h));
+        // What there is round the edge, and no more of a large photograph.
+        let soft = |c: &f32| (0.004..0.996).contains(c);
+        let (cw, ch) = (w as usize, h as usize);
+        let (mut l, mut t, mut r, mut b) = (cw, ch, 0usize, 0usize);
+        for y in 0..ch {
+            let row = &keep[y * cw..][..cw];
+            let above = (y > 0).then(|| &keep[(y - 1) * cw..][..cw]);
+            for x in 0..cw {
+                let c = row[x];
+                let turns = soft(&c)
+                    || (x > 0 && (c - row[x - 1]).abs() > 0.5)
+                    || above.is_some_and(|up| (c - up[x]).abs() > 0.5);
+                if turns {
+                    (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+                }
+            }
+        }
+        if r <= l || b <= t {
+            return none("its mask has no edge on it to work on");
+        }
+        let room = (reach.clamp(1.0, 250.0) * 3.0).ceil() as usize + 4;
+        let (l, t) = (l.saturating_sub(room), t.saturating_sub(room));
+        let (r, b) = ((r + room).min(cw), (b + room).min(ch));
+        let (pw, ph) = (r - l, b - t);
+        let mut part = Vec::with_capacity(pw * ph * 4);
+        let mut held = Vec::with_capacity(pw * ph);
+        for y in t..b {
+            part.extend_from_slice(&rgba[(y * cw + l) * 4..(y * cw + r) * 4]);
+            held.extend_from_slice(&keep[y * cw + l..y * cw + r]);
+        }
+        let told = chitrakar_render::refine::refined(&part, &held, pw, ph, reach);
+        let mut whole = keep;
+        for y in 0..ph {
+            whole[(y + t) * cw + l..][..pw].copy_from_slice(&told[y * pw..][..pw]);
+        }
+        let mut grey = Vec::with_capacity(cw * ch * 4);
+        for c in &whole {
+            grey.extend([255, 255, 255, (c.clamp(0.0, 1.0) * 255.0).round() as u8]);
+        }
+        let resource_id = self.doc.add_resource(w, h, grey);
+        self.tried.push(resource_id.clone());
+        let mut cmds = vec![Command::SetMask {
+            id,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                kind: chitrakar_doc::MaskKind::Raster {
+                    resource_id,
+                    width: w,
+                    height: h,
+                    transform: node.transform,
+                },
+                invert: false,
+                feather: 0.0,
+            })),
+        }];
+        if clean {
+            let part = chitrakar_render::refine::cleaned(&part, &told, pw, ph, reach);
+            let mut picture = picture.clone();
+            let mut rgba = rgba.to_vec();
+            for y in 0..ph {
+                rgba[((y + t) * cw + l) * 4..][..pw * 4]
+                    .copy_from_slice(&part[y * pw * 4..][..pw * 4]);
+            }
+            picture.resource_id = self.doc.add_resource(w, h, rgba);
+            self.tried.push(picture.resource_id.clone());
+            cmds.push(Command::SetKind {
+                id,
+                kind: Box::new(NodeKind::Raster(picture)),
+            });
+        }
+        Ok(Command::Batch(cmds))
+    }
+
     /// The offset that stands a text layer at the start, the middle or the
     /// end (nought, a half, one) of the path it goes along; `None` for text
     /// along none.
@@ -10996,9 +11145,8 @@ impl Session {
     /// rewritten as the two anchors and the arc between them
     /// ([`chitrakar_doc::round_corners`]), only the anchor `anchor` when
     /// one is named, and a brushed line's width at a corner going to
-    /// both of its anchors. A path drawn smooth or with holes has no
-    /// corners of that kind and is passed over, as is anything not a
-    /// shape. The answer is how many were rounded; none is refused.
+    /// both of its anchors. A path drawn smooth has no corners of that
+    /// kind and is passed over, as is anything not a shape. The answer is how many were rounded; none is refused.
     pub fn round_corners(
         &mut self,
         ids: &[NodeId],
@@ -11076,19 +11224,50 @@ impl Session {
                     handles,
                     subpaths,
                 } => {
-                    if smooth || !subpaths.is_empty() {
+                    if smooth {
                         continue;
                     }
-                    let only = anchor.map(|a| vec![a]);
-                    let Some(rounded) = chitrakar_doc::round_corners(
-                        &points,
-                        &handles,
-                        closed,
-                        radius,
-                        only.as_deref(),
-                    ) else {
-                        continue;
+                    // The anchor named is counted through the outlines, one
+                    // after another.
+                    let mut before = 0;
+                    let mut any = false;
+                    let mut round = |points: &[[f32; 2]], handles: &[[f32; 4]], closed: bool| {
+                        let only = anchor.map(|a| match a.checked_sub(before) {
+                            Some(a) if a < points.len() => vec![a],
+                            _ => Vec::new(),
+                        });
+                        before += points.len();
+                        let rounded = chitrakar_doc::round_corners(
+                            points,
+                            handles,
+                            closed,
+                            radius,
+                            only.as_deref(),
+                        );
+                        any |= rounded.is_some();
+                        rounded.unwrap_or_else(|| chitrakar_doc::Rounded {
+                            points: points.to_vec(),
+                            handles: match handles.is_empty() {
+                                true => vec![[0.0; 4]; points.len()],
+                                false => handles.to_vec(),
+                            },
+                            from: (0..points.len()).collect(),
+                        })
                     };
+                    let rounded = round(&points, &handles, closed);
+                    let subpaths: Vec<chitrakar_doc::Ring> = subpaths
+                        .iter()
+                        .map(|r| {
+                            let r = round(&r.points, &r.handles, true);
+                            chitrakar_doc::Ring {
+                                points: r.points,
+                                handles: r.handles,
+                            }
+                        })
+                        .collect();
+                    if !any {
+                        continue;
+                    }
                     let widths = stroke
                         .as_ref()
                         .filter(|s| s.widths.len() == points.len())
@@ -11100,7 +11279,7 @@ impl Session {
                             closed,
                             smooth: false,
                             handles: rounded.handles,
-                            subpaths: Vec::new(),
+                            subpaths,
                         },
                         widths,
                     )?;

@@ -1936,6 +1936,79 @@ mod tests {
         assert!(render_pdf_page(&one_page(), 3, 72.0).is_err());
     }
 
+    /// A shape's mask, and all but one, is a clip in the file and not a picture
+    /// of itself, where the page has it: on a layer moved, sized and turned.
+    #[test]
+    fn a_shapes_mask_is_a_clip_where_the_page_has_it() {
+        use chitrakar_color::{AuthoredColor, ColorMode};
+        use chitrakar_doc::{
+            Command, Document, Mask, MaskKind, Node, NodeKind, Transform, VectorShape,
+        };
+        for invert in [false, true] {
+            let mut doc = Document::new(200, 120, ColorMode::Rgb);
+            let shape = VectorShape::Rect {
+                width: 60.0,
+                height: 30.0,
+                radius: 0.0,
+            };
+            let mut node = Node::vector("r", shape);
+            if let NodeKind::Vector { fill, .. } = &mut node.kind {
+                *fill = Some(AuthoredColor::Srgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                });
+            }
+            node.transform = Transform {
+                a: 1.9,
+                b: 0.4,
+                c: -0.4,
+                d: 1.9,
+                e: 40.0,
+                f: 20.0,
+            };
+            node.mask = Some(Mask {
+                kind: MaskKind::Vector {
+                    shape: VectorShape::Ellipse { rx: 35.0, ry: 20.0 },
+                    transform: Transform::translation(60.0, 30.0),
+                },
+                invert,
+                feather: 0.0,
+            });
+            let parent = doc.root();
+            doc.apply(Command::AddNode {
+                parent,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            let pdf = chitrakar_codecs::export_pdf_document(&doc).unwrap();
+            assert!(!String::from_utf8_lossy(&pdf).contains("/SMask"));
+            let page = render_pdf_page(&pdf, 0, 72.0).unwrap();
+            let surface = chitrakar_render::render(&doc).unwrap();
+            for y in (3..117).step_by(6) {
+                for x in (3..197).step_by(6) {
+                    let own = |dx: i32, dy: i32| {
+                        let at = (y + dy) * 200 + x + dx;
+                        (surface.pixels[at as usize].a * 255.0).round() as i32
+                    };
+                    // (Away from an edge, which each lays its own way.)
+                    let here = own(0, 0);
+                    let near = [(-2, 0), (2, 0), (0, -2), (0, 2)];
+                    if near.iter().any(|(dx, dy)| own(*dx, *dy) != here) {
+                        continue;
+                    }
+                    let file = page.rgba8[((y * 200 + x) * 4 + 3) as usize];
+                    assert!(
+                        (here - i32::from(file)).abs() < 3,
+                        "{invert}: {here}, {file} at {x}, {y}"
+                    );
+                }
+            }
+        }
+    }
+
     /// What is see-through is as dark in the file as on the page, which
     /// mixes in light where a reader mixes the colours as they are shown:
     /// a black shadow at 60 per cent was 151 for the page's 208.
