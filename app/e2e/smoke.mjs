@@ -34569,6 +34569,54 @@ assert(
   await ctx.close();
 }
 {
+  // The opacity is the layer's: it shuts the box, and the words stay. What
+  // styles them leaves it open, and a control left as it was gives the keys
+  // back: Backspace takes a letter, and not the layer.
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 850 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const T = p.locator('textarea[aria-label="Text on canvas"]');
+  const words = () => p.locator('textarea[aria-label="Text content"]').inputValue();
+  const typed = async () => ((await T.count()) ? T.inputValue() : "shut");
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + 90, r.y + 90);
+  await p.keyboard.type("Hello brave world");
+  const see = p.locator('.layer-props label:has-text("Opacity") input[type="range"]').first();
+  const track = await see.boundingBox();
+  await p.mouse.move(track.x + track.width - 6, track.y + track.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(track.x + track.width / 2, track.y + track.height / 2, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(300);
+  const faded = [await words(), await typed(), Number(await see.inputValue()) < 0.9];
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(200);
+  assert(faded.join() === "Hello brave world,shut,true" && (await words()) === "Hello brave world" && Number(await see.inputValue()) === 1, `the opacity given while typing keeps the words, and Undo takes it back alone (${faded}; ${await words()})`);
+  await p.mouse.dblclick(r.x + 110, r.y + 110);
+  await p.waitForTimeout(200);
+  await p.keyboard.press("End");
+  const kept = [];
+  for (const key of ["Enter", "Escape"]) {
+    await p.locator('.text-looks .slider-value').first().click();
+    await p.waitForTimeout(100);
+    await p.keyboard.press(key);
+    await p.waitForTimeout(150);
+    await p.keyboard.type("zz");
+    await p.keyboard.press("Backspace");
+    await p.waitForTimeout(150);
+    kept.push(await typed());
+  }
+  await p.locator('.text-looks select[aria-label="List"]').focus();
+  await p.keyboard.press("Backspace");
+  await p.waitForTimeout(150);
+  kept.push(await typed(), await p.locator(".layer-list li[data-id]").count());
+  assert(kept.join() === "Hello brave worldz,Hello brave worldzz,Hello brave worldz,1", `a control left as it was gives the keys back to the words (${kept})`);
+  await ctx.close();
+}
+{
   // Where the browser lets a file be written back, Save writes the file the
   // document came from; one changed elsewhere since is asked about; and a
   // draft brought back is still that file's.

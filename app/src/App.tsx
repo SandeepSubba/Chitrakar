@@ -2270,12 +2270,14 @@ let lastMenuPress = 0;
  * menu it closed is gone, and the typing box blurred by one was held
  * open for the menus with nothing to give it its caret back. */
 let lastPressInMenus = false;
-/** Whether it was on what styles the words typed: the panel of the picked
- * layer, the palette and the colour in hand. The box typed in is held open
- * for those as for the menus, and has the caret back after. */
+/** Whether it was on what styles the words typed: the text's own part of the
+ * panel, the palette and the colour in hand. The box typed in is held open
+ * for those as for the menus, and has the caret back after. Not for the rest
+ * of the panel, which acts on the layer: held open for the opacity, the
+ * words were part of what its slider took back, and were lost. */
 let lastPressInLooks = false;
 const inLooks = (el: Element | null | undefined): boolean =>
-  !!el?.closest(".layer-props, .palette, .fill-swatch") && !(el instanceof HTMLTextAreaElement);
+  !!el?.closest(".text-looks, .palette, .fill-swatch") && !el.closest(".along-row") && !(el instanceof HTMLTextAreaElement);
 /** Whether the press going on began on a window's scrim: the rest of it
  * — the mouse's own press and the click, which land on whatever the
  * window was over, gone by then — reaches nothing. Let through, the
@@ -15747,11 +15749,42 @@ export function App() {
       window.removeEventListener("click", done, true);
       window.removeEventListener("change", done, true);
       document.removeEventListener("focusin", away, true);
+    // Nor is a control left as it was a trap: a size typed and entered or let
+    // go of, a list opened and shut again, and then Backspace, took the layer.
+    const keys = (e: KeyboardEvent) => {
+      const [box, at] = [inlineRef.current, document.activeElement];
+      if (!menuHeld.current || !box || at === box || aWindowIsUp() || at?.closest(MENU_PARTS)) return;
+      if (isTextEntry(at)) {
+        if (e.key === "Enter" || e.key === "Escape") setTimeout(() => menuHeld.current && !aWindowIsUp() && box.focus({ preventScroll: true }), 0);
+        return;
+      }
+      const steers = /^(Arrow|Page|Home|End|Tab$|Shift$|Control$|Alt$|Meta$| $)/.test(e.key);
+      const chosen =
+        (at instanceof HTMLSelectElement && (e.key.length === 1 || e.key === "Enter")) ||
+        // (A number typed with a slider in hand is the slider's.)
+        (at instanceof HTMLInputElement && at.type === "range" && /^[-0-9.,]$/.test(e.key));
+      if (steers || chosen || (e.key === "Enter" && at instanceof HTMLButtonElement)) return;
+      // The key itself is then the box's, and nobody else hears it: let on,
+      // it was the editor's still, whose Backspace takes the layer.
+      box.focus({ preventScroll: true });
+      e.stopPropagation();
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        if (!box.dispatchEvent(new KeyboardEvent("keydown", e))) e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      if (e.key === "Backspace") document.execCommand("delete");
+      else if (e.key === "Delete") document.execCommand("forwardDelete");
+      else if (e.key === "Enter") document.execCommand("insertText", false, "\n");
+      else if ([...e.key].length === 1) document.execCommand("insertText", false, e.key);
+    };
+    window.addEventListener("keydown", keys, true);
       window.removeEventListener("pointerdown", away, true);
       menuHeld.current = false;
     };
   }, [inlineOpen]);
   inlineMenuRow = (row) => {
+      window.removeEventListener("keydown", keys, true);
     const box = inlineRef.current;
     if (!menuHeld.current || !box) return;
     if (row && !["cut", "copy", "paste", "delete", "undo", "redo"].includes(row)) {
@@ -35281,7 +35314,9 @@ function KindProps({
     const someNot = (key: "bold" | "italic" | "underline" | "strike"): boolean =>
       !!t[key] && !selection() && varies({ Text: { ...t, [key]: false } }, kind);
     return (
-      <>
+      // (What styles the words: a box being typed in is held open for these,
+      // see `inLooks`.)
+      <div className="text-looks">
         <label>
           Text
           <textarea
@@ -35777,7 +35812,7 @@ function KindProps({
             aria-label="Text color"
           />
         </label>
-      </>
+      </div>
     );
   }
 

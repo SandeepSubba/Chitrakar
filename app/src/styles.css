@@ -3356,6 +3356,9 @@ body {
 .inline-text.laid::selection {
   background: transparent;
 }
+.text-looks {
+  display: contents;
+}
 .text-pick {
   position: absolute;
   left: 0;
