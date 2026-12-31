@@ -44,7 +44,7 @@ export type ExportFormat = "png" | "jpeg" | "webp" | "pdf" | "svg" | "tiff" | "p
 /** What leaves the document: the whole page, whatever is picked out,
  * every region kept by name — a slice each, in one press — or the page
  * once for every layer comp. */
-export type ExportArea = "page" | "selection" | "regions" | "comps";
+export type ExportArea = "page" | "selection" | "regions" | "comps" | "frames";
 
 /** A brush kept under a name: how wide, and how soft its edge. What
  * Photoshop's and Affinity's brush panels are a panel of; here a row of
@@ -422,7 +422,7 @@ export function clamp(p: Prefs): Prefs {
     // A value written by a version that offered more than these two
     // must not reach the window as an area it cannot show.
     exportArea:
-      p.exportArea === "selection" || p.exportArea === "regions" || p.exportArea === "comps"
+      p.exportArea === "selection" || p.exportArea === "regions" || p.exportArea === "comps" || p.exportArea === "frames"
         ? p.exportArea
         : "page",
     exportFormat: EXPORT_FORMATS.includes(p.exportFormat) ? p.exportFormat : "png",
@@ -559,7 +559,7 @@ export function clamp(p: Prefs): Prefs {
             name: e.name.slice(0, NAME_MOST),
             format: e.format,
             area:
-              e.area === "selection" || e.area === "regions" || e.area === "comps"
+              e.area === "selection" || e.area === "regions" || e.area === "comps" || e.area === "frames"
                 ? e.area
                 : "page",
             scale: e.scale === 0 ? 0 : n(e.scale, 0.05, 16, 1),

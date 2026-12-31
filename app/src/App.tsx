@@ -2498,8 +2498,8 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   // they are meant for the layers. A paste goes on by itself, to the page.)
   // (An undo goes on by itself as well, and leaves the caret here: let go of,
   // the Backspace after it took the layer.)
-  const chord = ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
-  if (entered && chord && /^v$/i.test(e.key)) {
+  const chord = ((e.ctrlKey || e.metaKey) && !e.nativeEvent.getModifierState?.("AltGraph") && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
+  if (entered && chord && !e.altKey && /^v$/i.test(e.key)) {
     e.currentTarget.blur();
     return;
   }
@@ -2508,8 +2508,8 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.blur();
-    const { key, code, ctrlKey, metaKey, shiftKey } = e;
-    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true }));
+    const { key, code, ctrlKey, metaKey, shiftKey, altKey } = e;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, altKey, bubbles: true, cancelable: true }));
     return;
   }
   // Space in a number's field means nothing, and goes on to the editor,
@@ -3057,6 +3057,9 @@ interface ToolDrag {
   /** Move tool: pressed on one of several picked, all of which it drags; let
    * go of without a drag, that one alone is picked. */
   among?: boolean;
+  /** Move tool: pressed on something in a picked frame, which it drags; let
+   * go of without a drag, that thing is picked. */
+  inFrame?: NodeId;
   /** What was picked before the copies were made, picked again if the
    * drag comes to nothing and the copies go. */
   copiedFrom?: NodeId[];
@@ -10225,6 +10228,9 @@ export function App() {
     y0: number;
     add: NodeId[];
     band: [number, number, number, number];
+    /** The frame whose bare ground it was begun on: let go of without a
+     * drag, that is what is picked. */
+    ground?: NodeId;
     /** The Text tool's, for how wide a block of text is to be. */
     text?: boolean;
     /** The Node tool's, round the picked path's anchors: those held before
@@ -10235,9 +10241,10 @@ export function App() {
     [number, number, number, number] | null
   >(null);
 
-  /** Every top-level layer the band touches, topmost first. Nested layers
-   * are not offered: a band picks the objects on the page, and a group is
-   * one object. Locked layers, and the adjustment and filter layers that
+  /** Every object the band touches, topmost first: a group is one, and a
+   * frame is a page of its own, whose objects are offered as the page's are.
+   * The frame itself is one only where all of it is in the band: touched, it
+   * was picked in place of what was meant in it. Locked layers, and the adjustment and filter layers that
    * have no box of their own, are not picked. */
   const layersInBand = (band: [number, number, number, number]): NodeId[] => {
     if (!session) return [];
@@ -10246,18 +10253,45 @@ export function App() {
     // group: a band over the bare page picked what nobody could see, for
     // an arrow or Delete.
     const seen = seenLayers();
+    const by = new Map(layers.map((l) => [l.id as number, l] as const));
+    const onPage = (l: LayerInfo): boolean => {
+      let up = l.depth === 0 ? undefined : by.get(l.parent);
+      for (let hops = 0; up && hops <= layers.length; hops++) {
+        if (up.kind !== "artboard" || up.locked) return false;
+        up = up.depth === 0 ? undefined : by.get(up.parent);
+      }
+      return true;
+    };
     const over = layers
       .filter(
         (l) =>
-          l.depth === 0 &&
           !l.locked &&
           seen.has(l.id) &&
           l.kind !== "adjustment" &&
-          l.kind !== "filter",
+          l.kind !== "filter" &&
+          onPage(l),
       );
     const boxes = seenBoxes(over.map((l) => l.id));
+    const whole = new Set(
+      over
+        .filter((l) => {
+          const b = boxes.get(l.id);
+          return l.kind === "artboard" && !!b && b[0] >= x0 && b[1] >= y0 && b[2] <= x1 && b[3] <= y1;
+        })
+        .map((l) => l.id as number),
+    );
+    const inWhole = (l: LayerInfo): boolean => {
+      let up = l.depth === 0 ? undefined : by.get(l.parent);
+      for (let hops = 0; up && hops <= layers.length; hops++) {
+        if (whole.has(up.id)) return true;
+        up = up.depth === 0 ? undefined : by.get(up.parent);
+      }
+      return false;
+    };
     return over
       .filter((l) => {
+        if (l.kind === "artboard" && !whole.has(l.id)) return false;
+        if (inWhole(l)) return false;
         // (Where it is seen; and a live copy of an adjustment is one, which
         // a band over any bare corner picked.)
         const b = boxes.get(l.id);
@@ -11563,7 +11597,22 @@ export function App() {
     }
     if (tool === "Move") {
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
-      if (hit === undefined) {
+      // The bare ground of a frame with something in it, not picked yet, is
+      // as the page is: a drag picks what is in it, and a press the frame. A
+      // drag there took the whole page away with it.
+      const ground =
+        hit !== undefined &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        layerAt(hit)?.kind === "artboard" &&
+        !pickedSet.has(hit) &&
+        pickedAround(hit) === null &&
+        pressTakes(hit) === hit &&
+        layers.some((l) => l.parent === hit)
+          ? (hit as NodeId)
+          : undefined;
+      if (hit === undefined || ground !== undefined) {
         // Empty canvas: drag a band over what should be picked. Shift
         // keeps what is already picked and adds to it.
         marqueeRef.current = {
@@ -11571,6 +11620,7 @@ export function App() {
           y0: y,
           add: e.shiftKey ? selectionSet : [],
           band: [x, y, x, y],
+          ground,
         };
         setMarquee([x, y, x, y]);
         if (!e.shiftKey) {
@@ -11598,6 +11648,12 @@ export function App() {
       // it does everywhere, and what was picked is what goes. So the taking
       // out waits for the release (`drag.shifted`).
       const wasIn = selectionSet.includes(target);
+      // On something in a picked frame, a press without a drag is of that: a
+      // page once picked was all that a click on it could pick.
+      if (target !== hit && !e.shiftKey && !e.altKey && layerAt(target)?.kind === "artboard") {
+        const its = pressTakes(hit, target);
+        if (its !== target && !heldByLock(its)) drag.inFrame = its;
+      }
       if (e.shiftKey) drag.shifted = { id: target, out: wasIn };
       const pickedNow = e.shiftKey && !wasIn ? [...selectionSet, target] : selectionSet;
       // Grabbing any member of a multi-selection drags the whole of it;
@@ -12679,6 +12735,10 @@ export function App() {
         // second click would grab — or the one that led already, added to.
         setSelected(picked[0] ?? null);
         setMultiSel(picked.length > 1 ? picked : []);
+      } else if (band.ground !== undefined) {
+        const picked = [...band.add, band.ground];
+        setSelected(picked[0]);
+        setMultiSel(picked.length > 1 ? picked : []);
       }
       return;
     }
@@ -12770,6 +12830,9 @@ export function App() {
         const rest = selectionSet.filter((id) => id !== drag.shifted!.id);
         setSelected(rest.length > 0 ? rest[0] : null);
         setMultiSel(rest.slice(1));
+      } else if (drag.inFrame !== undefined && !drag.moved) {
+        setSelected(drag.inFrame);
+        setMultiSel([]);
       } else if (drag.among && !drag.moved) {
         // Pressed and let go of where it was: a click on one of several is
         // of that one. With all of them kept, shift on the next took it out
@@ -19409,35 +19472,54 @@ export function App() {
   const printPage = () => {
     if (!session) return;
     letHeldGo();
-    let png: Uint8Array;
+    const dpi = session.dpi > 0 ? session.dpi : 72;
+    // Frames side by side are the pages, a sheet each: twelve pages of a
+    // brochure were printed as one sheet, a stamp each.
+    const boards = Array.from(session.frames_in_order()).flatMap((id) => {
+      const [l, b] = [layerAt(id as NodeId), session.bounds_of(id)];
+      return l && l.depth === 0 && b.length === 4 && b[2] > 0 && b[3] > 0 ? [{ l, b: Array.from(b) }] : [];
+    });
+    const sheets: { url: string; w: string; h: string }[] = [];
+    const sheet = (png: Uint8Array, w: number, h: number) => {
+      const mm = (v: number) => `${((v / dpi) * 25.4).toFixed(2)}mm`;
+      sheets.push({ url: URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" })), w: mm(w), h: mm(h) });
+    };
     try {
-      png = session.export_png();
+      if (boards.length > 1) {
+        for (const { l, b } of boards) {
+          const alone = lyingOver(l).length === 0;
+          try {
+            if (alone) session.only_these(new Float64Array([l.id]));
+            sheet(session.export_png_at(1, b[0], b[1], b[2], b[3]), b[2], b[3]);
+          } finally {
+            if (alone) session.all_again();
+          }
+        }
+      } else sheet(session.export_png(), session.width, session.height);
     } catch (err) {
+      sheets.forEach((s) => URL.revokeObjectURL(s.url));
       alert(`Print: ${said(err)}`);
       return;
     }
-    const url = URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" }));
-    const dpi = session.dpi > 0 ? session.dpi : 72;
-    const [w, h] = [session.width, session.height].map((v) => `${((v / dpi) * 25.4).toFixed(2)}mm`);
     const frame = document.createElement("iframe");
     frame.setAttribute("aria-hidden", "true");
     frame.title = "Print";
     frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none";
     const done = () => {
       frame.remove();
-      URL.revokeObjectURL(url);
+      sheets.forEach((s) => URL.revokeObjectURL(s.url));
     };
     frame.onload = () => {
       const inside = frame.contentWindow;
-      const picture = inside?.document.querySelector("img");
-      if (!inside || !picture) return done();
+      const pictures = [...(inside?.document.querySelectorAll("img") ?? [])];
+      if (!inside || pictures.length === 0) return done();
       const print = () => {
         // (Taken away as the next is printed, where nothing says it is over.)
         inside.addEventListener("afterprint", () => window.setTimeout(done, 0));
         inside.focus();
         inside.print();
       };
-      picture.decode().then(print, () => {
+      Promise.all(pictures.map((p) => p.decode())).then(print, () => {
         done();
         alert("Print: the picture of the page could not be read back.");
       });
@@ -19445,7 +19527,11 @@ export function App() {
     document.querySelectorAll("iframe[title=Print]").forEach((old) => old.remove());
     const title = fileName().replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
     // (A hair under the sheet's height, or a second one comes out blank.)
-    frame.srcdoc = `<!doctype html><title>${title}</title><style>@page{size:${w} ${h};margin:0}html,body{margin:0}img{display:block;width:${w};max-width:100vw;max-height:99.9vh;object-fit:contain}</style><img alt="" src="${url}">`;
+    frame.srcdoc = `<!doctype html><title>${title}</title><style>@page{size:${sheets[0].w} ${sheets[0].h};margin:0}${sheets
+      .map(({ w, h }, i) => (sheets.length > 1 ? `@page s${i}{size:${w} ${h};margin:0}.s${i}{page:s${i};width:${w};height:calc(${h} - 0.2mm)}` : `.s${i}{width:${w}}`))
+      .join("")}html,body{margin:0}img{display:block;max-width:100vw;max-height:99.9vh;object-fit:contain}img+img{break-before:page}</style>${sheets
+      .map(({ url }, i) => `<img class="s${i}" alt="" src="${url}">`)
+      .join("")}`;
     document.body.append(frame);
   };
 
@@ -19515,6 +19601,18 @@ export function App() {
     const said = [...new Set(over.map((l) => `“${l.name}”`))];
     return said.length > 3 ? `${said.slice(0, 2).join(", ")} and ${said.length - 2} other layers` : said.join(said.length === 2 ? " and " : ", ");
   };
+  /** The frames that show as the Export window lists them: pages, in the order
+   * they stand. Worked out as it is open, over a page that does not change. */
+  const exportFrames = useMemo(() => {
+    if (!exportOpen || !session) return [];
+    return Array.from(session.frames_in_order()).flatMap((id) => {
+      const [l, b] = [layerAt(id as NodeId), session.bounds_of(id)];
+      if (!l || b.length !== 4 || !(b[2] > 0 && b[3] > 0)) return [];
+      const box: [number, number, number, number] = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
+      return [{ id, name: l.name, box, over: lyingOver(l).map((o) => o.name) }];
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportOpen, session, layers]);
   /** Whether frames are written as the page shows them, asked where that is
    * not what they hold. */
   const asThePageShows = async (boards: LayerInfo[]): Promise<Set<number>> => {
@@ -20171,6 +20269,8 @@ export function App() {
       Math.max(0, Math.min(session.height, (seen[1] + seen[3]) / 2)),
     ];
   };
+  /** What has been placed of a run of files placed together, while one goes. */
+  const placedRun = useRef<NodeId[] | null>(null);
   const placed = useCallback(
     (id: number, was: [number, number], at?: [number, number]) => {
       if (!session) return;
@@ -20191,6 +20291,7 @@ export function App() {
         setSelected(id);
         setMultiSel([]);
       }
+      placedRun.current?.push(id as NodeId);
       refresh(session);
       // A picture that took the page's size with it was a picture
       // being opened, and the view was framed for the page that is
@@ -21407,6 +21508,45 @@ export function App() {
     }
   };
 
+  /** Pictures placed together, set beside one another in the frame they went
+   * into, or in what is seen of the page, and all picked: they lay on one
+   * another, and only the last was seen. Not where they are photographs the
+   * size of the page, one over the other as exposures to blend are; and
+   * Undo puts them back so. */
+  const laySideBySide = (ids: NodeId[]) => {
+    if (!session || liveSession.current !== session || ids.length < 2) return;
+    try {
+      const rows = (JSON.parse(session.layers_json()) as LayerInfo[]).filter((l) => ids.includes(l.id));
+      const boxes = rows.map((l) => Array.from(session.bounds_of(l.id) ?? [])).filter((b) => b.length === 4);
+      if (boxes.length < 2) return;
+      const [W, H] = [session.width, session.height];
+      if (boxes.every(([x, y, w, h]) => Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - W) < 1 && Math.abs(h - H) < 1)) return;
+      const over = boxes.some(([x, y, w, h], i) => boxes.slice(i + 1).some(([a, b, c, d]) => a < x + w && x < a + c && b < y + h && y < b + d));
+      if (!over) return;
+      const parent = rows[0].parent as NodeId;
+      const frame = rows.every((l) => l.parent === parent) && parent !== session.root_id ? Array.from(session.bounds_of(parent) ?? []) : [];
+      const host = hostRef.current?.getBoundingClientRect();
+      const v = view;
+      let area = [0, 0, W, H];
+      if (frame.length === 4) area = frame;
+      else if (host) {
+        const [x0, y0] = [Math.max(0, -v.x / v.zoom), Math.max(0, -v.y / v.zoom)];
+        const [x1, y1] = [Math.min(W, (host.width - v.x) / v.zoom), Math.min(H, (host.height - v.y) / v.zoom)];
+        if (x1 - x0 > 0.05 * W && y1 - y0 > 0.05 * H) area = [x0, y0, x1 - x0, y1 - y0];
+      }
+      if (!session.lay_out(new Float64Array(ids), area[0], area[1], area[2], area[3])) return;
+      if (!typedIn.current?.isConnected || typedIn.current !== document.activeElement) {
+        setSelected(ids[ids.length - 1]);
+        setMultiSel(ids.slice(0, -1));
+      }
+      refresh(session);
+    } catch (err) {
+      console.warn("pictures not laid side by side:", err);
+    }
+  };
+  const laySideBySideRef = useRef(laySideBySide);
+  laySideBySideRef.current = laySideBySide;
+
   /** Files handed to the page — dropped on it, shared to it from another
    * app, opened with it from a phone's files: a document opens, and
    * every picture is placed. */
@@ -21587,7 +21727,10 @@ export function App() {
       // made close after the first took the first's messages ("4 of the 2
       // files"), and the first said nothing.
       if (gathering) {
-        const start = () => gatherAlerts(gathered);
+        const start = () => {
+          gatherAlerts(gathered);
+          placedRun.current = [];
+        };
         placing.current = placing.current.then(start, start);
       }
       // What is on the page is kept before a pile of files is taken in.
@@ -21601,11 +21744,14 @@ export function App() {
         placing.current = placing.current.then(
           () => {
             stopGathering(gathered);
+            laySideBySideRef.current(placedRun.current ?? []);
+            placedRun.current = null;
             if (gathered.length === 1) alert(gathered[0]);
             else if (gathered.length > 1) alert(`${gathered.length} of the ${placed.length} files were not placed:\n\n${gathered.join("\n")}`);
           },
           () => {
             stopGathering(gathered);
+            placedRun.current = null;
           },
         );
       }
@@ -24292,6 +24438,7 @@ export function App() {
           hasIcc={hasIcc}
           keptRegions={kept}
           keptComps={comps.map((c) => c.name)}
+          frames={exportFrames}
           onClose={() => setExportOpen(false)}
         />
       )}
@@ -26019,7 +26166,7 @@ export function App() {
               const past = spec.width > 0 ? extra - trail : 0;
               const before =
                 padBefore - roomLeft + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
-              const columns = spec.width === 0 && spec.text.includes("\t");
+              const columns = spec.align !== "Justify" && spec.text.includes("\t");
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
@@ -26219,6 +26366,14 @@ export function App() {
                       e.preventDefault();
                       e.stopPropagation();
                       stepInline(fired === "undo");
+                      return;
+                    }
+                    // A tab is typed, for a price beside its dish: it went on
+                    // to the panel, and what was typed next to the tools.
+                    if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      document.execCommand("insertText", false, "\t");
                       return;
                     }
                     if (e.key === "Escape") {
@@ -32728,6 +32883,8 @@ function KindProps({
   /** The run of typing under way in the Text box: when its last letter came,
    * and how many have. */
   const typingRun = useRef({ at: 0, letters: 0 });
+  /** Whether the Text box has been typed in since it was come to. */
+  const typedHere = useRef(false);
   /** The Text box, and the words it last showed: undone or redone, its value
    * is set from outside and the browser puts the caret at the end, so a slip
    * put right in the middle of a paragraph was typed after its last word. The
@@ -33621,6 +33778,7 @@ function KindProps({
             onChange={(e) => {
               const el = e.target;
               textTyped.current = true;
+              typedHere.current = true;
               // Typing is written down a run at a time — a breath between two,
               // a new line, a word's end once there are a few — each a step
               // to take back. All of it since the box was clicked into was
@@ -33659,7 +33817,27 @@ function KindProps({
               );
             }}
             onSelect={(e) => textSelections.set(e.currentTarget, [e.currentTarget.selectionStart, e.currentTarget.selectionEnd])}
-            onBlur={onGestureEnd}
+            onBlur={() => {
+              typedHere.current = false;
+              onGestureEnd();
+            }}
+            // Done with, as on the page: either keeps what is typed. Ctrl+Enter
+            // did nothing here, and the Escape after it threw the words away.
+            onKeyDown={(e) => {
+              // A tab, once something has been typed: before that the key goes
+              // on to the next field, as it does from every other.
+              if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && typedHere.current && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.stopPropagation();
+                document.execCommand("insertText", false, "\t");
+                return;
+              }
+              if (e.nativeEvent.isComposing || !(e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey)))) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onGestureEnd();
+              e.currentTarget.blur();
+            }}
             // Each paragraph read the way its first letter goes, as the
             // page sets it: Hebrew came out left to right here.
             dir="auto"
@@ -34034,9 +34212,19 @@ function KindProps({
         {/* Zero is a block that fits its text; anything else wraps to it. */}
         {/* To ten thousand: 2000 was 169 mm on an A4 page at 300 dpi,
             short of a column of 180. */}
-        {slider("Wrap width", t.width ?? 0, 0, 10000, 10, (v) => ({
-          Text: { ...t, width: v },
-        }))}
+        {slider(
+          "Wrap width",
+          t.width ?? 0,
+          0,
+          10000,
+          10,
+          (v) => ({ Text: { ...t, width: v } }),
+          undefined,
+          1,
+          // As W beside it says it: 61 typed on a page in millimetres was
+          // sixty-one pixels, a column a word wide.
+          units === "px" ? undefined : { unit: ` ${units}`, per: perPixel(units, typedAt) },
+        )}
         <label className="row">
           Colour
           <input

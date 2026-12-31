@@ -1271,6 +1271,27 @@ impl WasmSession {
         self.inner.page_is_clear()
     }
 
+    /// Set these side by side in a box of the page (see `Session::lay_out`).
+    pub fn lay_out(
+        &mut self,
+        ids: Vec<f64>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> Result<bool, JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner.lay_out(&ids, [x, y, w, h]).map_err(to_js)
+    }
+
+    /// The frames that show, as pages, in the order they stand on the page.
+    pub fn frames_in_order(&self) -> Vec<f64> {
+        chitrakar_codecs::pdf::frames_of(self.inner.document())
+            .into_iter()
+            .map(|id| id.0 as f64)
+            .collect()
+    }
+
     /// Hide all but these for an export (see `Session::only_these`).
     pub fn only_these(&mut self, ids: Vec<f64>) -> Result<(), JsError> {
         let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();

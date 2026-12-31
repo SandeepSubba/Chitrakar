@@ -591,6 +591,37 @@ pub struct Look {
 }
 
 impl Look {
+    /// Every colour in it, to be read or changed: every kind of effect is
+    /// asked, as [`Node::each_color_mut`] asks every kind of layer.
+    pub fn each_color_mut(&mut self, f: &mut impl FnMut(&mut chitrakar_color::AuthoredColor)) {
+        if let Some(c) = &mut self.fill {
+            f(c);
+        }
+        if let Some(s) = &mut self.stroke {
+            f(&mut s.color);
+        }
+        if let Some(g) = &mut self.gradient {
+            for stop in g.stops_mut() {
+                f(&mut stop.color);
+            }
+        }
+        for effect in &mut self.effects {
+            match effect {
+                Effect::DropShadow { color, .. }
+                | Effect::InnerShadow { color, .. }
+                | Effect::Outline { color, .. }
+                | Effect::ColorOverlay { color, .. } => f(color),
+                Effect::Bevel {
+                    highlight, shadow, ..
+                } => {
+                    f(highlight);
+                    f(shadow);
+                }
+                Effect::Blur { .. } => {}
+            }
+        }
+    }
+
     /// The look with its border's lengths grown `k` times: a border is
     /// drawn through the layer's own transform, and a look taken off a
     /// shape grown three times by its handles drew three times the border
@@ -741,8 +772,10 @@ impl TextLook {
 /// A look kept by name in the document — Affinity's styles, Photoshop's
 /// layer styles — so a look is chosen once and reached for rather than
 /// rebuilt on every layer that wants it. It travels with the file, like
-/// the palette, and unlike the palette it keeps its colours as colours:
-/// a style names a look, not the entries that look was made from.
+/// the palette, and a colour of it that stands for a palette entry goes on
+/// standing for it, so that the entry changed changes the style and all that
+/// follow it. (Kept as plain colours, as they were until the audit of round
+/// 176, a brand colour changed missed every heading given a style.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeptStyle {
     pub name: String,
@@ -2201,8 +2234,8 @@ impl Document {
             | Command::SetDpi { .. }
             // A comp keeps where layers were, and no colour.
             | Command::SetComps { .. }
-            // A kept style holds its colours flat, so a palette change
-            // does not reach it and it cannot disagree with one.
+            // A kept style's colours are settled with the palette, and
+            // again on whatever layer it is given to.
             | Command::SetStyles { .. }
             | Command::ResizeCanvas { .. }
             | Command::TurnCanvas { .. }
@@ -3368,6 +3401,9 @@ impl Document {
         for kept in &mut self.regions {
             kept.mask.each_color_mut(&mut settle);
         }
+        for kept in &mut self.styles {
+            kept.look.each_color_mut(&mut settle);
+        }
         moved
     }
 
@@ -3408,8 +3444,14 @@ impl Document {
             kept.mask.each_color_mut(&mut |c| kept_moves |= would(c));
         }
         let kept_was = kept_moves.then(|| self.regions.clone());
+        let mut style_moves = false;
+        for kept in &mut self.styles {
+            kept.look.each_color_mut(&mut |c| style_moves |= would(c));
+        }
+        let styles_were = style_moves.then(|| self.styles.clone());
         self.settle_swatches();
-        if moving.is_empty() && picked_was.is_none() && kept_was.is_none() {
+        if moving.is_empty() && picked_was.is_none() && kept_was.is_none() && styles_were.is_none()
+        {
             return inverse;
         }
         moving.sort_by_key(|(id, _)| *id);
@@ -3433,6 +3475,9 @@ impl Document {
         }
         if let Some(regions) = kept_was {
             back.push(Command::SetRegions { regions });
+        }
+        if let Some(styles) = styles_were {
+            back.push(Command::SetStyles { styles });
         }
         Command::Batch(back)
     }

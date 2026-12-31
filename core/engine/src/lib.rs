@@ -824,8 +824,20 @@ fn slots_of(cmd: &Command) -> Option<Vec<Slot>> {
     }
 }
 
-/// Where masked layers were, and the masks they wore, before they were moved.
-type Began = std::collections::HashMap<NodeId, (Transform, chitrakar_doc::Mask)>;
+/// What goes along with a layer that is moved, as it was before the move.
+#[derive(Clone)]
+struct Along {
+    /// Where the layer moved was.
+    from: Transform,
+    /// The mask that goes, if one does.
+    mask: Option<chitrakar_doc::Mask>,
+    /// Where the layer that goes along was, where it is one with a place of
+    /// its own (a retouch over a photograph).
+    own: Option<Transform>,
+}
+/// What goes along with the layers moved, by layer; `None` for one looked at
+/// and found not to.
+type Began = std::collections::HashMap<NodeId, Option<Along>>;
 
 /// The layers a command moves and does nothing else to, with where to: what a
 /// drag, a nudge, a typed place or an alignment sends. A layer given another
@@ -1347,6 +1359,8 @@ pub struct Session {
     /// What puts the page back as it was before all but some layers were
     /// hidden for an export (`only_these`).
     hidden_for_export: Vec<Command>,
+    /// Pictures made for such an export, taken out after it.
+    made_for_export: Vec<String>,
     /// The PNG each picture was last saved as, for the next save (and the
     /// draft kept after every edit) to write again rather than encode.
     written: std::sync::Mutex<chitrakar_codecs::WrittenPictures>,
@@ -1518,6 +1532,7 @@ impl Session {
             output_watermark: None,
             output_on_white: false,
             hidden_for_export: Vec::new(),
+            made_for_export: Vec::new(),
             written: Default::default(),
             made_room: false,
             proof_cms: None,
@@ -3170,40 +3185,73 @@ impl Session {
             return cmd;
         }
         let mut along = Vec::new();
-        for (id, to) in only_moved(&cmd) {
-            let Ok(node) = self.doc.node(id) else {
-                continue;
-            };
-            let Some(mask) = &node.mask else {
+        let moved = only_moved(&cmd);
+        for (id, to) in &moved {
+            let Ok(node) = self.doc.node(*id) else {
                 continue;
             };
             // (What fills whatever it is in is moved by nothing.)
             if matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_)) {
                 continue;
             }
-            let (from, was) = began
-                .entry(id)
-                .or_insert_with(|| (node.transform, mask.clone()));
-            let mask = if to == *from {
-                was.clone()
-            } else {
-                let Some(back) = from.inverted() else {
+            if node.mask.is_some() {
+                began.entry(*id).or_insert_with(|| {
+                    Some(Along {
+                        from: node.transform,
+                        mask: node.mask.clone(),
+                        own: None,
+                    })
+                });
+            }
+            let mut go = vec![*id];
+            for over in self.work_on(*id) {
+                if moved.iter().any(|(m, _)| *m == over) {
+                    continue;
+                }
+                began
+                    .entry(over)
+                    .or_insert_with(|| self.goes_along(*id, over));
+                go.push(over);
+            }
+            for id in go {
+                let Some(Some(was)) = began.get(&id) else {
                     continue;
                 };
-                let by = to.compose(back);
-                // Grown or shrunk evenly, its soft edge and its brushes are
-                // too; stretched one way they stay as they are.
-                let (across, down) = (by.a.hypot(by.b), by.c.hypot(by.d));
-                if (across - down).abs() <= 1e-3 * across.max(down) {
-                    was.carried_through(by)
+                let by = if *to == was.from {
+                    None
                 } else {
-                    was.moved_through(by)
+                    let Some(back) = was.from.inverted() else {
+                        continue;
+                    };
+                    Some(to.compose(back))
+                };
+                if let Some(own) = was.own {
+                    along.push(Command::SetTransform {
+                        id,
+                        transform: by.map_or(own, |by| by.compose(own)),
+                    });
                 }
-            };
-            along.push(Command::SetMask {
-                id,
-                mask: Some(Box::new(mask)),
-            });
+                let Some(mask) = &was.mask else {
+                    continue;
+                };
+                let mask = by.map_or_else(
+                    || mask.clone(),
+                    |by| {
+                        // Grown or shrunk evenly, its soft edge and its brushes
+                        // are too; stretched one way they stay as they are.
+                        let (across, down) = (by.a.hypot(by.b), by.c.hypot(by.d));
+                        if (across - down).abs() <= 1e-3 * across.max(down) {
+                            mask.carried_through(by)
+                        } else {
+                            mask.moved_through(by)
+                        }
+                    },
+                );
+                along.push(Command::SetMask {
+                    id,
+                    mask: Some(Box::new(mask)),
+                });
+            }
         }
         if along.is_empty() {
             return cmd;
@@ -3217,6 +3265,72 @@ impl Session {
                 along.insert(0, one);
                 Command::Batch(along)
             }
+        }
+    }
+
+    /// The layers right over a picture that work on what is under them, or are
+    /// held to it: its corrections and its retouching, as far up as they go on.
+    fn work_on(&self, id: NodeId) -> Vec<NodeId> {
+        let base = match self.doc.node(id) {
+            Ok(n) if !n.clipped => n,
+            _ => return Vec::new(),
+        };
+        let retouched = matches!(base.kind, NodeKind::Raster(_));
+        let siblings = self
+            .doc
+            .parent_of(id)
+            .and_then(|up| self.doc.children_of(up).ok())
+            .unwrap_or(&[]);
+        let at = siblings.iter().position(|s| *s == id);
+        siblings
+            .iter()
+            .skip(at.map_or(usize::MAX, |i| i.saturating_add(1)))
+            .copied()
+            .take_while(|s| {
+                self.doc.node(*s).is_ok_and(|n| {
+                    n.clipped
+                        || retouched
+                            && matches!(
+                                n.kind,
+                                NodeKind::Adjustment(_)
+                                    | NodeKind::Filter(_)
+                                    | NodeKind::Clone { .. }
+                            )
+                })
+            })
+            .collect()
+    }
+
+    /// What of `over`, a layer over `base` (`work_on`), goes where `base` is
+    /// moved by itself: the mask of a correction held to it, and spots healed
+    /// or cloned on it and nowhere else. Red eyes put right stayed on the page
+    /// as the face was moved from under them, and so did every healed spot.
+    fn goes_along(&self, base: NodeId, over: NodeId) -> Option<Along> {
+        let (under, node) = (self.doc.node(base).ok()?, self.doc.node(over).ok()?);
+        if node.locked {
+            return None;
+        }
+        let along = |own| Along {
+            from: under.transform,
+            mask: node.mask.clone(),
+            own,
+        };
+        match node.kind {
+            NodeKind::Adjustment(_) | NodeKind::Filter(_) => {
+                (node.clipped && node.mask.is_some()).then(|| along(None))
+            }
+            NodeKind::Clone { .. } if matches!(under.kind, NodeKind::Raster(_)) => {
+                let [x, y, w, h] = self.bounds_of(base)?;
+                let [a, b, c, d] = self.bounds_of(over)?;
+                let inside = c > 0.0
+                    && d > 0.0
+                    && a >= x - 2.0
+                    && b >= y - 2.0
+                    && a + c <= x + w + 2.0
+                    && b + d <= y + h + 2.0;
+                inside.then(|| along(Some(node.transform)))
+            }
+            _ => None,
         }
     }
 
@@ -8108,6 +8222,17 @@ impl Session {
             invert: false,
             feather: 0.0,
         });
+        // Held to the photograph it is over, and moved with it.
+        let siblings = self.doc.children_of(parent)?;
+        node.clipped = siblings[..index.min(siblings.len())]
+            .iter()
+            .rev()
+            .find(|s| self.doc.node(**s).is_ok_and(|n| !n.clipped))
+            .is_some_and(|s| {
+                self.doc
+                    .node(*s)
+                    .is_ok_and(|n| matches!(n.kind, NodeKind::Raster(_)))
+            });
         let id = self.doc.peek_next_id();
         self.apply_labeled(
             Command::AddNode {
@@ -16728,43 +16853,15 @@ impl Session {
     }
 
     /// Keep a layer's look in the document under a name, replacing a
-    /// style of that name if there is one. The look is kept with its
-    /// colours flat: a style names a look, not the palette entries the
-    /// look was made from, so a palette change does not reach it — and
-    /// the document need not walk its styles to settle them.
+    /// style of that name if there is one. A colour of it that stands for
+    /// an entry of the palette goes on doing so: the entry changed changes
+    /// the style, and every layer that follows it.
     pub fn keep_style(&mut self, name: &str, id: NodeId) -> Result<(), EngineError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(EngineError::BadCommand("a style needs a name".into()));
         }
-        let mut look = self.look_of(id)?;
-        let flat = |c: &mut chitrakar_color::AuthoredColor| *c = c.flat().clone();
-        if let Some(c) = &mut look.fill {
-            flat(c);
-        }
-        if let Some(s) = &mut look.stroke {
-            flat(&mut s.color);
-        }
-        if let Some(g) = &mut look.gradient {
-            for stop in g.stops_mut() {
-                flat(&mut stop.color);
-            }
-        }
-        for effect in &mut look.effects {
-            match effect {
-                chitrakar_doc::Effect::DropShadow { color, .. }
-                | chitrakar_doc::Effect::InnerShadow { color, .. }
-                | chitrakar_doc::Effect::Outline { color, .. }
-                | chitrakar_doc::Effect::ColorOverlay { color, .. } => flat(color),
-                chitrakar_doc::Effect::Bevel {
-                    highlight, shadow, ..
-                } => {
-                    flat(highlight);
-                    flat(shadow);
-                }
-                chitrakar_doc::Effect::Blur { .. } => {}
-            }
-        }
+        let look = self.look_of(id)?;
         let mut styles = self.doc.styles().to_vec();
         // Every other layer following the style takes the new look: a
         // style kept again is a style changed, everywhere it is used.
@@ -20521,6 +20618,97 @@ impl Session {
             .is_ok_and(|s| s.pixels.iter().any(|p| p.a < 0.996))
     }
 
+    /// Set `ids` side by side in rows, in the order given, in a box of the
+    /// page: each as large as it is or as fits, none over another. Pictures
+    /// placed together lay on one another in the middle, and only the last of
+    /// them was seen. Whether anything moved.
+    pub fn lay_out(&mut self, ids: &[NodeId], area: [f32; 4]) -> Result<bool, EngineError> {
+        let [x, y, w, h] = area;
+        let boxes: Vec<(NodeId, [f32; 4])> = ids
+            .iter()
+            .filter(|id| self.doc.node(**id).is_ok_and(|n| !n.locked))
+            .filter_map(|id| Some((*id, self.bounds_of(*id)?)))
+            .filter(|(_, b)| b[2] > 0.0 && b[3] > 0.0)
+            .collect();
+        let n = boxes.len();
+        if n < 2 || !(w > 1.0 && h > 1.0 && x.is_finite() && y.is_finite()) {
+            return Ok(false);
+        }
+        let gap = 0.02 * w.min(h);
+        // As many to a row as shows the most of them.
+        let scales = |cols: usize| -> Vec<f32> {
+            let rows = n.div_ceil(cols);
+            let cw = (w - gap * (cols + 1) as f32) / cols as f32;
+            let ch = (h - gap * (rows + 1) as f32) / rows as f32;
+            boxes
+                .iter()
+                .map(|(_, b)| (cw / b[2]).min(ch / b[3]).min(1.0))
+                .collect()
+        };
+        let shown = |cols: usize| -> f32 {
+            let k = scales(cols);
+            if k.iter().any(|k| *k <= 0.0) {
+                return 0.0;
+            }
+            // (Of as much shown, the squarer.)
+            let rows = n.div_ceil(cols) as f32;
+            let odd = (cols as f32 / rows).max(rows / cols as f32);
+            k.iter()
+                .zip(&boxes)
+                .map(|(k, (_, b))| k * k * b[2] * b[3])
+                .sum::<f32>()
+                * (1.0 - 1e-4 * odd)
+        };
+        let cols = (1..=n)
+            .max_by(|a, b| shown(*a).total_cmp(&shown(*b)))
+            .unwrap_or(1);
+        let k = scales(cols);
+        if k.iter().any(|k| *k <= 0.0) {
+            return Ok(false);
+        }
+        let most = |of: &mut dyn Iterator<Item = f32>| of.fold(0.0f32, f32::max);
+        let across: Vec<f32> = (0..cols)
+            .map(|c| most(&mut (c..n).step_by(cols).map(|i| boxes[i].1[2] * k[i])))
+            .collect();
+        let down: Vec<f32> = (0..n.div_ceil(cols))
+            .map(|r| most(&mut (r * cols..((r + 1) * cols).min(n)).map(|i| boxes[i].1[3] * k[i])))
+            .collect();
+        let whole = |of: &[f32]| of.iter().sum::<f32>() + gap * (of.len() - 1) as f32;
+        let (left, top) = (x + (w - whole(&across)) / 2.0, y + (h - whole(&down)) / 2.0);
+        let mut cmds = Vec::new();
+        for (i, (id, b)) in boxes.iter().enumerate() {
+            let (c, r) = (i % cols, i / cols);
+            let cx = left + across[..c].iter().sum::<f32>() + gap * c as f32 + across[c] / 2.0;
+            let cy = top + down[..r].iter().sum::<f32>() + gap * r as f32 + down[r] / 2.0;
+            let k = k[i];
+            let to = Transform {
+                a: k,
+                b: 0.0,
+                c: 0.0,
+                d: k,
+                e: cx - k * (b[0] + b[2] / 2.0),
+                f: cy - k * (b[1] + b[3] / 2.0),
+            };
+            let parent = self.doc.parent_of(*id).unwrap_or(self.doc.root());
+            let space = chitrakar_render::own_space(&self.doc, parent)?;
+            let Some(back) = chitrakar_render::invert(space) else {
+                continue;
+            };
+            cmds.push(Command::SetTransform {
+                id: *id,
+                transform: back
+                    .compose(to)
+                    .compose(space)
+                    .compose(self.doc.node(*id)?.transform),
+            });
+        }
+        if cmds.is_empty() {
+            return Ok(false);
+        }
+        self.apply_labeled(Command::Batch(cmds), Some("Lay side by side".into()))?;
+        Ok(true)
+    }
+
     /// Hide all but `ids`, and what they are in or clipped to, until
     /// `all_again`: for an export of what is picked by itself. No step in
     /// the history, and nothing of it is saved. A frame they are in keeps
@@ -20610,6 +20798,59 @@ impl Session {
         }
         let far = 4.0 * self.doc.meta.width.max(self.doc.meta.height) as f32 + 10_000.0;
         let mut cmds = Vec::new();
+        // What was cloned from a layer that is about to be hidden goes as the
+        // picture it is: with nothing left to lift, a face covered from the
+        // wall beside it was bare in the copy.
+        let shown: Vec<[f32; 4]> = ids
+            .iter()
+            .filter_map(|i| self.shown_bounds_of(*i))
+            .collect();
+        let retouches: Vec<NodeId> = kept
+            .iter()
+            .copied()
+            .filter(|id| !ids.contains(id) && !within(self, *id))
+            .collect();
+        for id in retouches {
+            let NodeKind::Clone { strokes } = &self.doc.node(id)?.kind else {
+                continue;
+            };
+            let space = chitrakar_render::own_space(&self.doc, id)?;
+            let lifts_from_them = strokes.iter().all(|s| {
+                s.points.iter().all(|p| {
+                    let (x, y) = (p[0] + s.source[0], p[1] + s.source[1]);
+                    let (x, y) = (
+                        space.a * x + space.c * y + space.e,
+                        space.b * x + space.d * y + space.f,
+                    );
+                    shown
+                        .iter()
+                        .any(|b| x >= b[0] && y >= b[1] && x <= b[0] + b[2] && y <= b[1] + b[3])
+                })
+            });
+            if lifts_from_them {
+                continue;
+            }
+            let Some((laid, at)) = chitrakar_render::clone_pixels_placed(&self.doc, id)? else {
+                continue;
+            };
+            let transform = self.doc.node(id)?.transform.compose(at);
+            let had = self.doc.resources().count();
+            let resource_id = self.doc.add_resource(laid.width, laid.height, laid.rgba8);
+            if self.doc.resources().count() > had {
+                self.made_for_export.push(resource_id.clone());
+            }
+            cmds.push(Command::SetKind {
+                id,
+                kind: Box::new(NodeKind::Raster(chitrakar_doc::RasterRef {
+                    resource_id,
+                    width: laid.width,
+                    height: laid.height,
+                    corners: None,
+                    develop: None,
+                })),
+            });
+            cmds.push(Command::SetTransform { id, transform });
+        }
         for up in open
             .iter()
             .copied()
@@ -20677,6 +20918,9 @@ impl Session {
     pub fn all_again(&mut self) {
         while let Some(back) = self.hidden_for_export.pop() {
             let _ = self.doc.apply(back);
+        }
+        for id in self.made_for_export.drain(..) {
+            self.doc.remove_resource(&id);
         }
     }
 
@@ -33213,8 +33457,8 @@ mod tests {
         let kept = s.document().styles()[0].clone();
         assert_eq!(kept.name, "warm");
         assert!(
-            matches!(kept.look.fill, Some(AuthoredColor::Srgb { .. })),
-            "kept with its colours flat rather than by name: {:?}",
+            matches!(&kept.look.fill, Some(AuthoredColor::Named { name, .. }) if name == "brick"),
+            "kept standing for the palette's entry: {:?}",
             kept.look.fill
         );
         assert_eq!(kept.look.opacity, 0.5);
@@ -58238,6 +58482,216 @@ mod tests {
         }
     }
 
+    /// A colour of the palette changed reaches what a style gave it to, and the
+    /// style; a style kept again leaves its followers on the palette; and undo
+    /// puts it all back.
+    #[test]
+    fn the_palette_reaches_through_a_style() {
+        let mut s = Session::new(100, 100, ColorMode::Rgb);
+        let swatch = |r: f32| chitrakar_doc::Swatch {
+            name: "Brand".into(),
+            color: srgb(r, 0.0, 0.0),
+        };
+        s.apply(Command::SetSwatches {
+            swatches: vec![swatch(1.0)],
+        })
+        .unwrap();
+        let [a, b] = [0, 1].map(|i| {
+            let id = add_rect(&mut s, "r", 20.0 + i as f32, 20.0);
+            let NodeKind::Vector { shape, .. } = s.document().node(id).unwrap().kind.clone() else {
+                panic!("a shape");
+            };
+            s.apply(Command::SetKind {
+                id,
+                kind: Box::new(NodeKind::Vector {
+                    shape,
+                    fill: Some(if i == 0 {
+                        chitrakar_color::AuthoredColor::Named {
+                            name: "Brand".into(),
+                            means: Box::new(srgb(1.0, 0.0, 0.0)),
+                        }
+                    } else {
+                        srgb(0.0, 1.0, 0.0)
+                    }),
+                    stroke: None,
+                    gradient: None,
+                }),
+            })
+            .unwrap();
+            id
+        });
+        let red = |s: &Session, id| {
+            let NodeKind::Vector { fill, .. } = &s.document().node(id).unwrap().kind else {
+                panic!("a shape");
+            };
+            let fill = fill.clone().unwrap();
+            let chitrakar_color::AuthoredColor::Srgb { r, .. } = fill.flat() else {
+                panic!("in light");
+            };
+            *r
+        };
+        s.keep_style("Heading", a).unwrap();
+        s.apply_style("Heading", &[b]).unwrap();
+        s.keep_style("Heading", a).unwrap();
+        let before = serde_json::to_string(s.document()).unwrap();
+        s.apply(Command::SetSwatches {
+            swatches: vec![swatch(0.25)],
+        })
+        .unwrap();
+        assert_eq!((red(&s, a), red(&s, b)), (0.25, 0.25));
+        assert!(s.styles_json().contains("0.25"), "{}", s.styles_json());
+        s.undo().unwrap();
+        assert_eq!(serde_json::to_string(s.document()).unwrap(), before);
+    }
+
+    /// Pictures laid side by side are inside the box, none over another, as
+    /// large as they may be and no larger than they were.
+    #[test]
+    fn pictures_are_laid_side_by_side() {
+        for (sizes, area) in [
+            (vec![(600.0, 400.0); 5], [0.0, 0.0, 800.0, 600.0]),
+            (
+                vec![(60.0, 40.0), (30.0, 90.0), (50.0, 50.0)],
+                [100.0, 50.0, 600.0, 400.0],
+            ),
+            (
+                vec![(3000.0, 200.0), (100.0, 2000.0)],
+                [10.0, 10.0, 500.0, 300.0],
+            ),
+        ] {
+            let mut s = Session::new(800, 600, ColorMode::Rgb);
+            let frame = s.add_artboard("f", 20.0, 30.0, 700.0, 500.0, None).unwrap();
+            let ids: Vec<NodeId> = sizes
+                .iter()
+                .map(|(w, h)| {
+                    let id = add_rect(&mut s, "p", *w, *h);
+                    s.reparent(id, frame, 0).unwrap();
+                    id
+                })
+                .collect();
+            let steps = s.undo.len();
+            assert!(s.lay_out(&ids, area).unwrap());
+            assert_eq!(s.undo.len(), steps + 1);
+            let at: Vec<[f32; 4]> = ids.iter().map(|i| s.bounds_of(*i).unwrap()).collect();
+            for (i, a) in at.iter().enumerate() {
+                assert!(a[0] >= area[0] - 0.1 && a[0] + a[2] <= area[0] + area[2] + 0.1);
+                assert!(a[1] >= area[1] - 0.1 && a[1] + a[3] <= area[1] + area[3] + 0.1);
+                assert!(a[2] <= sizes[i].0 + 0.1);
+                assert!((a[2] / a[3] / (sizes[i].0 / sizes[i].1) - 1.0).abs() < 1e-2);
+                for b in &at[i + 1..] {
+                    assert!(
+                        a[0] + a[2] <= b[0] + 0.1
+                            || b[0] + b[2] <= a[0] + 0.1
+                            || a[1] + a[3] <= b[1] + 0.1
+                            || b[1] + b[3] <= a[1] + 0.1,
+                        "{a:?} {b:?}"
+                    );
+                }
+            }
+            assert!(!s.lay_out(&ids[..1], area).unwrap());
+        }
+    }
+
+    /// A photograph moved or made smaller takes its red-eye fixes and its
+    /// healed spots with it, by a drag and by a step; a spot healed across its
+    /// edge, and a correction of the whole page, stay.
+    #[test]
+    fn retouching_goes_with_its_photograph() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let mut px = Vec::new();
+        for y in 0..150i32 {
+            for x in 0..200i32 {
+                let red = (x - 60).pow(2) + (y - 50).pow(2) <= 64;
+                px.extend(if red {
+                    [230, 40, 40, 255]
+                } else {
+                    [205, 165, 140, 255]
+                });
+            }
+        }
+        // (Placed on an empty page, a picture would make the page its own.)
+        add_rect(&mut s, "ground", 400.0, 300.0);
+        s.place_rendered(200, 150, px, "face").unwrap();
+        let root = s.document().root();
+        let photo = s.document().children_of(root).unwrap()[1];
+        s.apply(Command::SetTransform {
+            id: photo,
+            transform: Transform::translation(20.0, 20.0),
+        })
+        .unwrap();
+        let eye = s.fix_red_eye(root, 2, 80.0, 70.0).unwrap();
+        assert!(s.document().node(eye).unwrap().clipped);
+        let stroke = |x: f32, y: f32| -> chitrakar_doc::PaintStroke {
+            serde_json::from_value(serde_json::json!({
+                "points": [[x, y], [x + 1.0, y]],
+                "radii": [8.0, 8.0],
+                "color": srgb(0.0, 0.0, 0.0),
+                "source": [-30.0, 0.0],
+                "heal": true,
+            }))
+            .unwrap()
+        };
+        let heal = |s: &mut Session, name: &str, x: f32, y: f32| {
+            let at = s.document().children_of(root).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index: at,
+                node: Box::new(Node {
+                    kind: NodeKind::Clone {
+                        strokes: vec![stroke(x, y)],
+                    },
+                    ..Node::group(name)
+                }),
+            })
+            .unwrap();
+            s.document().children_of(root).unwrap()[at]
+        };
+        let on = heal(&mut s, "on", 150.0, 120.0);
+        let across = heal(&mut s, "across", 220.0, 100.0);
+        let was = shown_page(&s);
+        let steps = s.undo.len();
+        let to = Transform::translation(170.0, 120.0);
+        // By a drag that wanders, and by one step.
+        for t in [Transform::translation(50.0, 0.0), to] {
+            s.preview(Command::SetTransform {
+                id: photo,
+                transform: t,
+            })
+            .unwrap();
+        }
+        s.commit_preview();
+        assert_eq!(s.undo.len(), steps + 1);
+        let now = shown_page(&s);
+        for (x, y) in [(80, 70), (78, 66), (150, 120), (30, 30)] {
+            assert_eq!(now[(y + 100) * 400 + x + 150], was[y * 400 + x], "{x},{y}");
+        }
+        let at = |s: &Session, id| s.document().node(id).unwrap().transform;
+        assert_eq!(at(&s, on), Transform::translation(150.0, 100.0));
+        assert_eq!(at(&s, across), Transform::default());
+        s.undo().unwrap();
+        assert_eq!(shown_page(&s), was);
+        s.apply(Command::SetTransform {
+            id: photo,
+            transform: to,
+        })
+        .unwrap();
+        assert_eq!(shown_page(&s), now);
+        // Moved together, each goes once.
+        s.undo().unwrap();
+        s.apply(Command::Batch(vec![
+            Command::SetTransform {
+                id: photo,
+                transform: to,
+            },
+            Command::SetTransform {
+                id: on,
+                transform: Transform::translation(150.0, 100.0),
+            },
+        ]))
+        .unwrap();
+        assert_eq!(shown_page(&s), now);
+    }
+
     /// A picture copied by itself has what is blurred over it blurred.
     #[test]
     fn what_works_on_a_layer_goes_out_with_it() {
@@ -58307,6 +58761,57 @@ mod tests {
         s.only_these(&[id]).unwrap();
         assert!(s.document().node(cover).unwrap().visible);
         s.all_again();
+        // Lifted from another layer than the one copied, it is there still.
+        let mut s = Session::new(120, 40, ColorMode::Rgb);
+        for (x, c) in [(0.0, 0.9), (60.0, 0.1)] {
+            let id = add_rect(&mut s, "half", 60.0, 40.0);
+            let NodeKind::Vector { shape, .. } = s.document().node(id).unwrap().kind.clone() else {
+                panic!("a shape");
+            };
+            s.apply(Command::SetKind {
+                id,
+                kind: Box::new(NodeKind::Vector {
+                    shape,
+                    fill: Some(srgb(c, c, c)),
+                    stroke: None,
+                    gradient: None,
+                }),
+            })
+            .unwrap();
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform::translation(x, 0.0),
+            })
+            .unwrap();
+        }
+        let root = s.document().root();
+        let dark = s.document().children_of(root).unwrap()[1];
+        let strokes = vec![serde_json::from_value(serde_json::json!({
+            "points": [[88.0, 20.0], [92.0, 20.0]],
+            "radii": [8.0, 8.0],
+            "color": srgb(0.0, 0.0, 0.0),
+            "source": [-60.0, 0.0],
+        }))
+        .unwrap()];
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 2,
+            node: Box::new(Node {
+                kind: NodeKind::Clone { strokes },
+                ..Node::group("cover")
+            }),
+        })
+        .unwrap();
+        let page = shown_page(&s);
+        let before = serde_json::to_string(s.document()).unwrap();
+        s.only_these(&[dark]).unwrap();
+        let copy = shown_page(&s);
+        for x in [65, 88, 90, 115] {
+            assert_eq!(copy[20 * 120 + x], page[20 * 120 + x], "{x}");
+        }
+        s.all_again();
+        assert_eq!(shown_page(&s), page);
+        assert_eq!(serde_json::to_string(s.document()).unwrap(), before);
     }
 
     /// A live copy of a block set to the right keeps its right edge as the

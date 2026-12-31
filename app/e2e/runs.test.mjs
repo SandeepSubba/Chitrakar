@@ -426,6 +426,9 @@ check(byteAt("😀", 2) === 4, "and the whole of it is four");
   const before = text.indexOf("milk");
   const back = typed(typed(some, before, before, "\n"), before, before + 1, "");
   check(lists(back) === "NBBN", `Enter before an item and taken back is as it was (${lists(back)})`);
+  const out = (word) => typed(some, text.indexOf(word), text.indexOf(word) + word.length + 1, "");
+  check(lists(out("bread")) === "NBN", `an item taken out whole leaves the next as it was (${lists(out("bread"))})`);
+  check(lists(out("Buy")) === "BBN", `and so does the heading over them (${lists(out("Buy"))})`);
   let x = 11;
   const next = (n) => (x = (x * 48271) % 2147483647) % n;
   for (let i = 0; i < 600; i++) {

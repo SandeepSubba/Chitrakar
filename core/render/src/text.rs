@@ -2133,8 +2133,11 @@ struct Shaped {
 /// ligature's own shape.
 fn shape_line(line: &str, at: usize, spec: &TextSpec, scale: f32) -> (Vec<Shaped>, f32) {
     if line.contains('\t') {
-        if let Some(stops) = tab_stops(line, at, spec, scale) {
-            return shape_cells(line, at, spec, scale, &stops);
+        if let Some((stops, whole)) = tab_stops(line, at, spec, scale) {
+            // As wide as the table, so that one set to the middle or the right
+            // goes there as one: each row by itself, its columns were ragged.
+            let (glyphs, width) = shape_cells(line, at, spec, scale, &stops);
+            return (glyphs, width.max(whole));
         }
     }
     shape_line_in(line, at, spec, scale, None)
@@ -2182,11 +2185,22 @@ fn shape_cells(
 
 /// Where the columns of a line with tabs in it start: each as far along as the
 /// widest of it needs, in this line and in those over and under it that have
-/// tabs too. None where a tab is a space as it was: in a block set to a
-/// width, whose lines are broken at its spaces, along a path, spread to both
-/// edges, and in a line read right to left.
-fn tab_stops(line: &str, at: usize, spec: &TextSpec, scale: f32) -> Option<std::rc::Rc<Vec<f32>>> {
+/// tabs too; and how wide they come to. None where a tab is a space as it was:
+/// in a block set to a width there is no room for the columns in, whose lines
+/// are broken at its spaces, along a path, spread to both edges, and in a line
+/// read right to left.
+fn tab_stops(
+    line: &str,
+    at: usize,
+    spec: &TextSpec,
+    scale: f32,
+) -> Option<(std::rc::Rc<Vec<f32>>, f32)> {
+    let ends = |b: Option<&u8>| b.is_none_or(|b| *b == b'\n');
+    let bytes = spec.text.as_bytes();
+    // (Of a block set to a width, a whole paragraph: part of one is a line it
+    // was broken into.)
     if spec.width > 0.0
+        && !(ends(at.checked_sub(1).and_then(|i| bytes.get(i))) && ends(bytes.get(at + line.len())))
         || spec.along.is_some()
         || spec.align == chitrakar_doc::TextAlign::Justify
         || spec.text.get(at..at + line.len()) != Some(line)
@@ -2194,40 +2208,54 @@ fn tab_stops(line: &str, at: usize, spec: &TextSpec, scale: f32) -> Option<std::
     {
         return None;
     }
-    type Tables = Vec<(usize, usize, std::rc::Rc<Vec<f32>>)>;
+    type Tables = Vec<(usize, usize, std::rc::Rc<Vec<f32>>, f32)>;
     thread_local! {
         static KEPT: std::cell::RefCell<Option<(String, Tables)>> =
             const { std::cell::RefCell::new(None) };
     }
-    // All that says how wide a word of it is.
+    // All that says how wide a word of it is: the faces it is drawn in among
+    // it, since one missing may be added under the name.
+    let faces: Vec<usize> = std::iter::once(None)
+        .chain(spec.runs.iter().map(Some))
+        .map(|run| std::ptr::from_ref(fonts_for(&spec.styling_under(run))) as usize)
+        .collect();
     let key = format!(
-        "{}|{}|{}|{}{}|{}|{scale}|{:?}",
-        spec.text, spec.font, spec.size, spec.bold, spec.italic, spec.letter_spacing, spec.runs
+        "{}|{faces:?}|{}|{}{}|{}|{scale}|{:?}",
+        spec.text, spec.size, spec.bold, spec.italic, spec.letter_spacing, spec.runs
     );
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.as_ref().is_none_or(|(k, _)| *k != key) {
             let gap = spec.size.max(0.1) * scale;
             let mut tables: Tables = Vec::new();
-            let mut open: Option<(usize, Vec<f32>)> = None;
+            // (Where it starts, its columns' widths, and its rows' last cells:
+            // which column each is in, and how wide.)
+            type Open = Option<(usize, Vec<f32>, Vec<(usize, f32)>)>;
+            let mut open: Open = None;
             let mut from = 0usize;
-            let mut close = |open: &mut Option<(usize, Vec<f32>)>, end: usize| {
-                if let Some((start, widest)) = open.take() {
+            let mut close = |open: &mut Open, end: usize| {
+                if let Some((start, widest, last)) = open.take() {
                     let mut stops = vec![0f32];
                     for w in widest {
                         stops.push(stops[stops.len() - 1] + w + gap);
                     }
-                    tables.push((start, end, std::rc::Rc::new(stops)));
+                    let whole = last.iter().map(|(k, w)| stops[*k] + w).fold(0f32, f32::max);
+                    tables.push((start, end, std::rc::Rc::new(stops), whole));
                 }
             };
             for row in spec.text.split('\n') {
                 if row.contains('\t') {
-                    let (_, widest) = open.get_or_insert_with(|| (from, Vec::new()));
+                    let (_, widest, last) =
+                        open.get_or_insert_with(|| (from, Vec::new(), Vec::new()));
                     let mut cell_at = from;
                     let cells: Vec<&str> = row.split('\t').collect();
-                    // (The last of a row holds nothing after it apart.)
-                    for (k, cell) in cells[..cells.len() - 1].iter().enumerate() {
+                    for (k, cell) in cells.iter().enumerate() {
                         let w = shape_line_in(cell, cell_at, spec, scale, None).1;
+                        // (The last of a row holds nothing after it apart.)
+                        if k + 1 == cells.len() {
+                            last.push((k, w));
+                            break;
+                        }
                         match widest.get_mut(k) {
                             Some(most) => *most = most.max(w),
                             None => widest.push(w),
@@ -2243,10 +2271,15 @@ fn tab_stops(line: &str, at: usize, spec: &TextSpec, scale: f32) -> Option<std::
             *kept = Some((key, tables));
         }
         let (_, tables) = kept.as_ref()?;
+        // (A list's items are set in by their bullets as well.)
+        let listed = spec.list != chitrakar_doc::TextList::None
+            || spec.runs.iter().any(|r| r.list.is_some());
+        let room = spec.width * scale - if listed { 2.5 * spec.size * scale } else { 0.0 };
         tables
             .iter()
-            .find(|(start, end, _)| (*start..*end).contains(&at))
-            .map(|(_, _, stops)| stops.clone())
+            .find(|(start, end, ..)| (*start..*end).contains(&at))
+            .filter(|(_, _, _, whole)| spec.width <= 0.0 || *whole <= room)
+            .map(|(_, _, stops, whole)| (stops.clone(), *whole))
     })
 }
 
@@ -5811,10 +5844,29 @@ mod tests {
         assert_eq!(block.lines[2].turns.len(), 0);
         let mut set = s.clone();
         set.width = 900.0;
-        let l = layout(&set, 1.0);
-        let (glyphs, _) = shape_line(&l.lines[0].0, 0, &set, 1.0);
-        let two = glyphs.iter().find(|g| g.cluster == 4).unwrap().x;
-        assert!(two < tea - 100.0, "{two}");
+        let two = |set: &TextSpec| {
+            let l = layout(set, 1.0);
+            let (glyphs, _) = shape_line(&l.lines[0].0, 0, set, 1.0);
+            glyphs.iter().find(|g| g.cluster == 4).unwrap().x
+        };
+        // In a box with room for the columns they are columns, and in one
+        // without, the lines are broken as any are.
+        assert!((two(&set) - tea).abs() < 1e-3, "{}", two(&set));
+        set.width = 200.0;
+        assert!(two(&set) < tea - 100.0, "{}", two(&set));
+        // Set to the middle or the right, the table goes as one.
+        for (align, width) in [
+            (chitrakar_doc::TextAlign::Center, 0.0),
+            (chitrakar_doc::TextAlign::Right, 0.0),
+            (chitrakar_doc::TextAlign::Center, 900.0),
+        ] {
+            let mut set = s.clone();
+            (set.align, set.width) = (align, width);
+            let l = layout(&set, 1.0);
+            let at = |k| line_start(&set, &l, k);
+            assert!((at(0) - at(1)).abs() < 1e-2, "{} {}", at(0), at(1));
+            assert!(at(2) > at(0) + 50.0, "a line with none by itself");
+        }
     }
 
     /// Some paragraphs of a block items of a list and the rest not: a heading

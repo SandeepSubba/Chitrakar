@@ -874,6 +874,9 @@ without reading anything else.*
      and an SVG or a PDF of what is picked.
      The hundred-and-seventy-fifth: prices after tabs in columns, several layers
      made like the first of them, and a copied picture with all that covers it.
+     The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
+     page picked by a band, styles on the palette, pages in reading order, every
+     frame from the Export window, and pictures placed side by side.
   2. *The release pipeline has never run.* `release.yml` is on this
      branch only — GitHub registers a workflow from the default branch —
      so no installer has ever been built by it, and CI never builds on
@@ -13803,6 +13806,29 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-seventy-sixth audit (December 2026).** The round before checked,
+  and a twelve-page product catalogue made as a designer makes one.
+  *Pages*: a band begun on a frame's bare ground picks what is in it (`layersInBand`),
+  where the drag took the page away; the frame itself is dragged once picked, and is
+  in a band only whole. With a page picked, a click on a thing in it picks that.
+  *Palette and styles*: a kept style's colours go on standing for palette entries
+  (`Look::each_color_mut`, settled with the palette): a brand colour changed missed
+  every heading given a style, and a style kept again cut its followers off.
+  *Out*: the frames' PDF goes in the order the pages stand (`pdf::frames_of`), not the
+  one they were made in; the Export window has Each frame, as pictures or as one PDF
+  with its bleed and marks in sight; Print gives a sheet to each frame.
+  *Pictures*: placed together they are set side by side (`Session::lay_out`), in the
+  frame picked or in what is seen; red-eye fixes and healed or cloned spots go with
+  the photograph they are on (`goes_along`), as do masked corrections held to it.
+  *Text*: Tab types a tab, on the page and in the panel once typed in, where it left
+  for the panel and the price was lost; columns in a drawn box with room for them, and
+  a centred or right-set table moved as one; a line taken out whole leaves the next its
+  own bullet; Ctrl+Enter and Escape in the panel's box keep the words; Wrap width is in
+  the page's units.
+  *The rest*: something cloned over a photograph from another layer is in the
+  photograph's copy; Ctrl+Alt+G is heard after a number and Enter.
+  Left: a table typed in on the page is shown in single spaces until it is done; a
+  picture too small for print is not said; copies made by Repeat are named alike.
   **A hundred-and-seventy-fifth audit (December 2026).** Tabs, the round before
   checked, and a pass for anything that can lose work.
   *Text*: what comes after a tab lines up in columns, each as wide as its widest

@@ -32967,6 +32967,195 @@ assert(
   assert((await rows.count()) === placed.length + 1, `three strokes on it are one layer (${await rows.allTextContents()})`);
 }
 
+// 9gn. The hundred-and-seventy-sixth audit. Pictures placed together are set
+// side by side, in the frame picked where one is; and a spot healed on a
+// photograph goes with it.
+{
+  await newDocument(900, 600, "rgb");
+  const files = async (sizes) =>
+    page.evaluate(async (all) => {
+      const out = [];
+      for (const [i, [w, h]] of all.entries()) {
+        const c = new OffscreenCanvas(w, h);
+        const x = c.getContext("2d");
+        x.fillStyle = ["#c04020", "#2060c0", "#20a040", "#a0a020"][i % 4];
+        x.fillRect(0, 0, w, h);
+        x.fillStyle = "#000";
+        x.fillRect(w / 2 - 10, h / 2 - 10, 20, 20);
+        out.push([...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())]);
+      }
+      return out;
+    }, sizes);
+  const place = async (sizes) => {
+    const made = await files(sizes);
+    await page.setInputFiles(
+      'input[accept^="image/*,"]',
+      made.map((b, i) => ({ name: `p${i + 1}.png`, mimeType: "image/png", buffer: Buffer.from(b) })),
+    );
+    await page.waitForTimeout(1500);
+  };
+  const rows = page.locator(".layer-list .layer-name");
+  const boxes = async () => {
+    const out = [];
+    for (const n of await rows.allTextContents()) {
+      if (!/^p\d/.test(n)) continue;
+      await page.locator(".layer-list .layer-name", { hasText: n }).click();
+      await page.waitForTimeout(120);
+      out.push(await page.locator(".geometry input").evaluateAll((all) => all.slice(0, 4).map((i) => Number(i.value))));
+    }
+    return out;
+  };
+  const apart = (all) => all.every(([x, y, w, h], i) => all.slice(i + 1).every(([a, b, c, d]) => a >= x + w - 1 || x >= a + c - 1 || b >= y + h - 1 || y >= b + d - 1));
+  // (On a page with something on it: on an empty one the first opens as it.)
+  await pickTool("Rect");
+  const r = await page.locator("#engine-page").boundingBox();
+  await page.mouse.move(r.x + 5, r.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 30, r.y + 30, { steps: 3 });
+  await page.mouse.up();
+  await place([[600, 400], [600, 400], [400, 600], [300, 300]]);
+  assert((await page.locator(".layer-list li.selected, .layer-list li.multi").count()) === 4, `all four are picked (${await page.locator(".layer-list li.selected, .layer-list li.multi").count()})`);
+  const four = await boxes();
+  assert(four.length === 4 && apart(four), `four pictures side by side (${JSON.stringify(four)})`);
+  assert(four.every(([x, y, w, h]) => x >= -1 && y >= -1 && x + w <= 901 && y + h <= 601), "on the page");
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert(!apart(await boxes()), "and one Undo has them where each was placed");
+
+  // A spot healed on a photograph is where it was on it once it is moved.
+  await newDocument(900, 600, "rgb");
+  await pickTool("Rect");
+  await page.mouse.move(r.x + 5, r.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 30, r.y + 30, { steps: 3 });
+  await page.mouse.up();
+  await place([[300, 200]]);
+  const s = r.width / 900;
+  const seen = (x, y) =>
+    page.evaluate(
+      ([px, py]) => {
+        const el = document.getElementById("engine-canvas");
+        const b = el.getBoundingClientRect();
+        const q = el.width / b.width;
+        return [...el.getContext("2d").getImageData(Math.round((px - b.x) * q), Math.round((py - b.y) * q), 1, 1).data].slice(0, 3);
+      },
+      [r.x + x * s, r.y + y * s],
+    );
+  assert((await seen(450, 300))[0] < 20, `a dark spot in the middle (${await seen(450, 300)})`);
+  await pickTool("Heal");
+  await page.mouse.click(r.x + 450 * s, r.y + 300 * s);
+  await page.waitForTimeout(500);
+  const healed = await rows.allTextContents();
+  assert(healed.some((n) => /^Heal/.test(n)), `healed (${healed})`);
+  const clean = await seen(450, 300);
+  await pickTool("Move");
+  await page.locator(".layer-list .layer-name", { hasText: "p1.png" }).click();
+  const X = page.locator('input[aria-label="X position"]');
+  await X.fill(String(Number(await X.inputValue()) + 150));
+  await X.press("Enter");
+  await page.waitForTimeout(400);
+  const after = await seen(600, 300);
+  assert(clean[0] > 30 && Math.abs(after[0] - clean[0]) < 12, `the healed spot goes with its photograph (${clean} then ${after})`);
+
+  // A page's own things: a band begun on its bare ground picks them, a click on
+  // one of them does with the page picked, and the page is dragged once picked.
+  await newDocument(900, 600, "rgb");
+  const at = (x, y) => [r.x + x * s, r.y + y * s];
+  const draw = async (tool, x0, y0, x1, y1) => {
+    await pickTool(tool);
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await draw("Frame", 100, 100, 500, 400);
+  await draw("Rect", 150, 150, 200, 200);
+  await draw("Rect", 250, 150, 300, 200);
+  await page.keyboard.press("v");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  const picked = () => page.locator(".layer-list li.selected .layer-name, .layer-list li.multi .layer-name").allTextContents();
+  const drag = async (x0, y0, x1, y1) => {
+    await page.mouse.move(...at(x0, y0));
+    await page.mouse.down();
+    await page.mouse.move(...at(x1, y1), { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  await drag(120, 350, 320, 160);
+  assert(String((await picked()).sort()) === "Rect 1,Rect 2" || (await picked()).every((n) => /^Rect/.test(n)) && (await picked()).length === 2, `a band in a page picks what is in it (${await picked()})`);
+  await page.mouse.click(...at(400, 350));
+  await page.waitForTimeout(200);
+  assert(/^Frame/.test(String(await picked())), `a press on its ground picks the page (${await picked()})`);
+  await page.mouse.click(...at(175, 175));
+  await page.waitForTimeout(200);
+  assert(/^Rect/.test(String(await picked())), `and one on a thing in it, the thing (${await picked()})`);
+  await page.mouse.click(...at(400, 350));
+  await page.waitForTimeout(200);
+  await drag(400, 350, 500, 350);
+  assert(Math.abs(Number(await X.inputValue()) - 200) < 3, `the page picked is dragged by its ground (${await X.inputValue()})`);
+  await drag(20, 20, 260, 260);
+  assert((await picked()).every((n) => /^Rect/.test(n)) && (await picked()).length >= 1, `and a band over some of it picks what is there, not the page (${await picked()})`);
+
+  // Tab types a tab, on the page and in the panel once typed in; Ctrl+Enter in
+  // the panel keeps the words.
+  await newDocument(900, 600, "rgb");
+  await pickTool("Text");
+  await page.mouse.click(...at(100, 100));
+  await page.waitForTimeout(250);
+  await page.keyboard.type("Tea");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("2.40");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Espresso");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("3.10");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(300);
+  const words = page.locator('textarea[aria-label="Text content"]');
+  assert((await words.inputValue()) === "Tea\t2.40\nEspresso\t3.10", `Tab is typed (${JSON.stringify(await words.inputValue())})`);
+  await words.click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("0");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("x");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  await page.locator(".layer-list .layer-name").first().click();
+  await page.waitForTimeout(200);
+  assert((await words.inputValue()).endsWith("3.100\tx"), `and kept in the panel (${JSON.stringify(await words.inputValue())})`);
+
+  // Every frame, from the Export window: a picture each, or a PDF of pages in
+  // the order they stand.
+  await newDocument(900, 600, "rgb");
+  await draw("Frame", 500, 100, 700, 300);
+  await draw("Frame", 100, 100, 400, 300);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForTimeout(500);
+  const win = page.locator('[role="dialog"]');
+  await win.locator(".export-formats button", { hasText: "PDF" }).click();
+  await win.locator('select[aria-label="Area"]').selectOption("frames");
+  await page.waitForTimeout(500);
+  assert(/-pages\.pdf/.test(await win.locator(".export-size").first().textContent()), "the frames as pages");
+  const [pdf] = await Promise.all([page.waitForEvent("download"), win.locator("button", { hasText: /^Export$/ }).click()]);
+  const sheets = [...readFileSync(await pdf.path()).toString("latin1").matchAll(/\/MediaBox\s*\[\s*0 0 ([\d.]+)/g)].map((m) => Math.round(Number(m[1])));
+  assert(sheets.length === 2 && sheets[0] > sheets[1], `the page on the left is the first (${sheets})`);
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Control+Shift+e");
+  await page.waitForTimeout(500);
+  await win.locator(".export-formats button", { hasText: "JPEG" }).click();
+  await page.waitForTimeout(500);
+  assert((await win.locator('select[aria-label="Area"]').inputValue()) === "frames", "and a JPEG of each");
+  assert(/and 1 more/.test(await win.locator(".export-size").first().textContent()), `one for each (${await win.locator(".export-size").first().textContent()})`);
+  await win.locator('select[aria-label="Area"]').selectOption("page");
+  await win.locator(".export-formats button", { hasText: "PNG" }).click();
+  await page.keyboard.press("Escape");
+}
+
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
 // typed into the panel and not yet taken undid the step before, and the
 // typing was then settled over it, losing that step's redo; Space no

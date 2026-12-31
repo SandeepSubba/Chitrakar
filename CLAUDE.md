@@ -296,10 +296,10 @@ is how a layer copied while following a style is told whether to follow
 it when pasted. A layer given one follows it (`Node::style`,
 `Command::SetStyleLink`): keeping the style again under the same name
 gives its new look to every follower in the same step, forgetting it
-lets them go with their look, and the panel's Detach lets one go. A style keeps its colours *flat*
-(`keep_style` reads past every name), so it is outside the settling
-above by design: it names a look, not the entries the look was made
-from.
+lets them go with their look, and the panel's Detach lets one go. A style's colours
+go on standing for the palette's entries, and are settled with it
+(`Look::each_color_mut`): an entry changed changes the style and its
+followers. (Styles in older files hold plain colours until kept again.)
 
 ## Settings, and getting a picture out
 
