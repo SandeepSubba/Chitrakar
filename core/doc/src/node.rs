@@ -2259,6 +2259,15 @@ pub struct StyleRun {
     /// and the rest not. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<TextList>,
+    /// Tracking of the run's own, in ems of its size: two letters kerned
+    /// by hand, or a heading's spread. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f32>,
+    /// How the paragraphs the run is in are set, where that is not as the
+    /// block is ([`TextSpec::align_at`]): a heading in the middle over text
+    /// set left. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<TextAlign>,
 }
 
 /// The furthest a run is raised or lowered, in its own size.
@@ -2279,6 +2288,8 @@ impl StyleRun {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }
     }
 
@@ -2303,6 +2314,8 @@ impl StyleRun {
             || self.size.is_some()
             || self.baseline.is_some()
             || self.list.is_some()
+            || self.letter_spacing.is_some()
+            || self.align.is_some()
     }
 }
 
@@ -2381,6 +2394,30 @@ impl TextSpec {
                     .unwrap_or(self.list)
             })
             .collect()
+    }
+
+    /// How the paragraph with the byte `at` in it is set: as the first run in
+    /// it that says so says, or else as the block is.
+    pub fn align_at(&self, at: usize) -> TextAlign {
+        if self.runs.iter().all(|r| r.align.is_none()) {
+            return self.align;
+        }
+        let bytes = self.text.as_bytes();
+        let at = at.min(bytes.len());
+        let from = bytes[..at]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        let to = bytes[at..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| at + i);
+        self.runs
+            .iter()
+            .filter(|r| r.align.is_some() && r.start < to && r.end > from)
+            .min_by_key(|r| r.start)
+            .and_then(|r| r.align)
+            .unwrap_or(self.align)
     }
 
     /// Whether any paragraph is an item of a list.
@@ -2529,6 +2566,9 @@ impl TextSpec {
         // A size that is no size is the block's.
         if let Some(size) = run.size.filter(|s| s.is_finite() && *s > 0.0) {
             spec.size = size;
+        }
+        if let Some(track) = run.letter_spacing.filter(|t| t.is_finite()) {
+            spec.letter_spacing = track.clamp(-1.0, 10.0);
         }
         spec
     }

@@ -18732,14 +18732,61 @@ impl Session {
             },
         };
         let mut spec = spec.clone();
+        // Round a closed one, in the middle of its top: from where a circle
+        // is begun (its right) half the words were on their heads.
+        let round = matches!(along, chitrakar_doc::VectorShape::Path { closed: true, .. });
         spec.along = Some(along);
         spec.along_offset = 0.0;
+        if round {
+            spec.align = chitrakar_doc::TextAlign::Center;
+            spec.along_offset = chitrakar_render::text::along_start(&spec, 0.5).unwrap_or(0.0);
+        }
         self.apply_labeled(
             Command::SetKind {
                 id: text,
                 kind: Box::new(NodeKind::Text(spec)),
             },
             Some("Text on path".to_string()),
+        )
+    }
+
+    /// Text along a path set on its other side, running the other way: into
+    /// a circle it went round, where it reads upright along the foot.
+    pub fn turn_along(&mut self, text: NodeId) -> Result<(), EngineError> {
+        self.none_locked(&[text], "turned over")?;
+        let NodeKind::Text(spec) = &self.doc.node(text)?.kind else {
+            return Err(EngineError::BadCommand("only text is turned over".into()));
+        };
+        let mut spec = spec.clone();
+        let Some(chitrakar_doc::VectorShape::Path {
+            points,
+            handles,
+            closed,
+            ..
+        }) = &mut spec.along
+        else {
+            return Err(EngineError::BadCommand(
+                "that text goes along no path".into(),
+            ));
+        };
+        points.reverse();
+        handles.reverse();
+        for h in handles.iter_mut() {
+            *h = [h[2], h[3], h[0], h[1]];
+        }
+        let to = match spec.align {
+            _ if *closed => 0.5,
+            chitrakar_doc::TextAlign::Center => 0.5,
+            chitrakar_doc::TextAlign::Right => 1.0,
+            _ => 0.0,
+        };
+        spec.along_offset = chitrakar_render::text::along_start(&spec, to).unwrap_or(0.0);
+        self.apply_labeled(
+            Command::SetKind {
+                id: text,
+                kind: Box::new(NodeKind::Text(spec)),
+            },
+            Some("Other side of the path".to_string()),
         )
     }
 
@@ -39087,6 +39134,8 @@ mod tests {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }];
         let mut words = chitrakar_doc::Node::text("words", spec);
         words.transform = Transform::translation(14.0, 20.0);
@@ -46573,6 +46622,8 @@ mod tests {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }];
         for (index, spec) in [heading.clone(), body.clone()].into_iter().enumerate() {
             s.apply(Command::AddNode {
@@ -54159,6 +54210,27 @@ mod tests {
             panic!("a path was copied in")
         };
         assert!(*closed && points.len() >= 16);
+        // It stands over the circle, in the middle of its top; turned over,
+        // it is in it, along the foot.
+        assert!(
+            after[1] < 100.0 && (after[0] + after[2] / 2.0 - 150.0).abs() < 3.0,
+            "{after:?}"
+        );
+        let (points, held) = (points.clone(), spec.clone());
+        session.turn_along(text).unwrap();
+        let inside = session.bounds_of(text).unwrap();
+        assert!(
+            inside[1] > 130.0
+                && inside[1] + inside[3] < 162.0
+                && (inside[0] + inside[2] / 2.0 - 150.0).abs() < 3.0,
+            "{inside:?}"
+        );
+        session.turn_along(text).unwrap();
+        let NodeKind::Text(again) = &session.document().node(text).unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(again.along, held.along);
+        assert!(session.undo().unwrap() && session.undo().unwrap());
         // The ellipse's own origin is its top-left, so its centre is at
         // (150, 130) on the page — (130, 110) in the block's own space.
         let (cx, cy) = points.iter().fold((0.0, 0.0), |(x, y), p| {

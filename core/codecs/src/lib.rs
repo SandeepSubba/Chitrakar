@@ -29,6 +29,7 @@ mod svg_vars;
 mod svg_words;
 pub mod tiff_export;
 pub mod tiff_import;
+pub mod varied;
 
 pub use container::{
     draft_part, draft_parts, load_chitra, load_chitra_with_fonts, load_chitra_within, restore_part,

@@ -877,6 +877,9 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-fifth, type: every block typed in over the page as it is set,
+     paragraphs aligned and letters spaced by themselves, prices that keep their column, Undo
+     by the word, pasted words with their looks, a family's every weight, variable fonts.
      The hundred-and-eighty-fourth, a logo designer's work: small shapes round however large
      they are seen, corners rounded between curves, handles and Pen corners that do what the
      hand means, a cut-out's edge refined, clips written as clips in SVG and PDF.
@@ -13835,6 +13838,30 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-fifth audit (December 2026).** Type, set by somebody who does it for a
+  living: menus, brochures, badges, in several languages; and the round before checked.
+  *Typing on the page*: the engine says where the caret stands and what a pick covers
+  (`text::caret_lines`, read by `app/src/caretLines.ts`), so a block with a heading, a list,
+  columns or space between its paragraphs is typed in as it is set; it was plain words on a
+  slab. By the same lines a press and a drag land where they are on a page drawn small
+  (Chromium misplaces them in a box under its own size), the caret goes where the text is
+  pressed, and a double press picks the word and not all of them.
+  *Undo* while typing goes back a word at a time, not a letter.
+  *Parts of a block*: `StyleRun::letter_spacing` (two letters picked are kerned) and
+  `StyleRun::align`, said of whole paragraphs as a list is (`TextSpec::align_at`).
+  *Columns*: one row too long for the block is broken into lines, its price in the column still,
+  and the others keep theirs; it had turned every tab of the table into a space.
+  *Pasting* keeps bold, italics, lines and lists (`app/src/pastedText.ts`), where the HTML's
+  letters are the plain text's own.
+  *Fonts*: a family's other weights and widths are listed under it, each a family of its own
+  with its italic (`withOthers`). A variable font is written out as plain ones, a cut each
+  (`core/codecs/src/varied.rs`): Montserrat, whose first is its thinnest, was a hairline.
+  *Type round a circle* starts in the middle of its top; Other side puts it in, along the foot.
+  *SVG*: words set letter by letter carry a face of only their letters and kerning
+  (`subset::small_face`): one word was 182 KB, and is 3.
+  Left: no hyphenation; boxes are not linked into columns or pages, nor is text running off
+  the page said; no small capitals, old figures or alternates; a variable font's widths by
+  its named ones alone; cubic (CFF2) ones as they were.
   **A hundred-and-eighty-fourth audit (December 2026).** Logos and icons, drawn as somebody
   does who comes from Illustrator; and the round before checked.
   *Curves*: a shape's outline is worked out for the size it is seen at (`SeenAt` in

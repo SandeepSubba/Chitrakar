@@ -327,6 +327,11 @@ impl WasmSession {
             .map_err(to_js)
     }
 
+    /// Text along a path to its other side (see `Session::turn_along`).
+    pub fn turn_along(&mut self, text: f64) -> Result<(), JsError> {
+        self.inner.turn_along(NodeId(text as u64)).map_err(to_js)
+    }
+
     /// A small square picture of one layer on its own: RGBA8, `size`
     /// across. Empty when the layer has no picture of its own.
     pub fn thumbnail(&self, id: f64, size: u32) -> Vec<u8> {
@@ -1852,6 +1857,16 @@ impl WasmSession {
         }
     }
 
+    /// Where the caret stands in a text layer and what a pick covers (see
+    /// `text::caret_lines`); empty for what has no lines.
+    pub fn caret_lines(&self, id: f64) -> Vec<f32> {
+        let node = self.inner.document().node(NodeId(id as u64));
+        match node.map(|n| &n.kind) {
+            Ok(chitrakar_doc::NodeKind::Text(spec)) => chitrakar_render::text::caret_lines(spec),
+            _ => Vec::new(),
+        }
+    }
+
     /// A node's kind parameters as JSON (see `Session::kind_json`).
     pub fn kind_json(&self, id: f64) -> Result<String, JsError> {
         self.inner.kind_json(NodeId(id as u64)).map_err(to_js)
@@ -2429,6 +2444,22 @@ impl WasmSession {
     pub fn register_font_of(name: &str, bytes: &[u8], postscript: &str) -> Result<String, JsError> {
         let face = chitrakar_render::text::face_of_collection(bytes.to_vec(), postscript);
         Session::register_font_beside(name, face).map_err(to_js)
+    }
+
+    /// The cuts a variable font holds, as JSON: `[{name, weight, italic,
+    /// plain, at}]`, none for a font of one cut (see `codecs::varied`).
+    pub fn font_cuts(bytes: &[u8]) -> String {
+        let cuts = chitrakar_codecs::varied::cuts(bytes);
+        serde_json::to_string(&cuts).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// One of them as a font of its own, by its `at` said as JSON; empty
+    /// where it cannot be written.
+    pub fn font_cut(bytes: &[u8], at: &str) -> Vec<u8> {
+        serde_json::from_str::<Vec<(String, f32)>>(at)
+            .ok()
+            .and_then(|at| chitrakar_codecs::varied::cut_out(bytes, &at))
+            .unwrap_or_default()
     }
 
     /// The resolution a picture file says it was made at, or 0 when it

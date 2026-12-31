@@ -70,10 +70,14 @@ pub fn export_svg(doc: &Document) -> Result<String, DocError> {
 /// not have is left for the reader to make, as the editor makes it.
 fn carried_faces(doc: &Document) -> String {
     type Key = (String, bool, bool, String);
-    let mut faces: std::collections::BTreeMap<
-        Key,
-        (&'static [u8], std::collections::BTreeSet<u16>),
-    > = std::collections::BTreeMap::new();
+    // Its file, the glyphs asked of it, and, as long as all of them are set
+    // letter by letter, how.
+    type Asked = (
+        &'static [u8],
+        std::collections::BTreeSet<u16>,
+        Option<chitrakar_render::text::PlainSetting>,
+    );
+    let mut faces: std::collections::BTreeMap<Key, Asked> = std::collections::BTreeMap::new();
     // Not a hidden layer's (nor one inside a hidden group), which the
     // file does not draw: its face went in all the same, cut to the very
     // letters of the hidden words. One a live copy draws is drawn.
@@ -140,7 +144,8 @@ fn carried_faces(doc: &Document) -> String {
                 if asked.insert((bytes.as_ptr() as usize, name.clone())) {
                     let entry = faces
                         .entry((run.family.clone(), false, false, name.clone()))
-                        .or_insert_with(|| (bytes, Default::default()));
+                        .or_insert_with(|| (bytes, Default::default(), None));
+                    entry.2 = None;
                     let all = chitrakar_render::text::glyphs_a_reader_may_ask(bytes, &spec.text);
                     entry.1.extend(all);
                 }
@@ -154,7 +159,7 @@ fn carried_faces(doc: &Document) -> String {
             );
             let entry = faces
                 .entry(key)
-                .or_insert_with(|| (run.face.bytes, Default::default()));
+                .or_insert_with(|| (run.face.bytes, Default::default(), Some(Default::default())));
             entry.1.extend(run.glyphs.iter().map(|g| g.id));
             // And what a browser may ask of the face that this did not set.
             if asked.insert((run.face.bytes.as_ptr() as usize, run.face.name.clone())) {
@@ -164,6 +169,14 @@ fn carried_faces(doc: &Document) -> String {
                         run.face.bytes,
                         &spec.text,
                     ));
+                // As long as all of it is set letter by letter, a small face
+                // will do; what is not here at all is another face's.
+                let plainly = entry.2.as_mut().is_some_and(|plain| {
+                    chitrakar_render::text::set_plainly(run.face.bytes, &spec.text, plain)
+                });
+                if !plainly {
+                    entry.2 = None;
+                }
                 if let Some(more) = by_stretch.get(&run.face.name) {
                     entry.1.extend(more);
                 }
@@ -171,10 +184,13 @@ fn carried_faces(doc: &Document) -> String {
         }
     }
     let mut css = String::new();
-    for ((family, bold, italic, _), (bytes, glyphs)) in faces {
+    for ((family, bold, italic, _), (bytes, glyphs, plain)) in faces {
         // Of a collection, its first face — the one drawn — and no more:
         // a whole .ttc made a file of 22 MB a browser would not load.
-        let cut = crate::subset::subset_ttf_for_web(bytes, &glyphs)
+        // A few letters set plainly go with only what sets them.
+        let cut = plain
+            .and_then(|plain| crate::subset::small_face(bytes, &plain))
+            .or_else(|| crate::subset::subset_ttf_for_web(bytes, &glyphs))
             .or_else(|| crate::subset::as_it_stands(bytes));
         let bytes = cut.as_deref().unwrap_or(bytes);
         let kind = if bytes.starts_with(b"OTTO") {
@@ -3386,8 +3402,11 @@ fn run_look(doc: &Document, spec: &chitrakar_doc::TextSpec, run: Option<usize>) 
     let styling = spec.styling_under(Some(run));
     let em = chitrakar_render::text::em_of(&styling);
     let block = chitrakar_render::text::em_of(&spec.styling_under(None));
-    if run.size.is_some() || (em - block).abs() > 0.005 {
+    let sized = run.size.is_some() || (em - block).abs() > 0.005;
+    if sized {
         let _ = write!(out, r#" font-size="{em:.2}""#);
+    }
+    if sized || run.letter_spacing.is_some() {
         // Tracking is quoted in ems of the size, and the block's is
         // written as a length at the block's size: a run at its own size
         // tracks at its own, which a reader can only be told again.
@@ -3855,6 +3874,8 @@ mod tests {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }];
         doc.apply(Command::AddNode {
             parent: root,
@@ -3991,6 +4012,8 @@ mod tests {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }];
         let block = chitrakar_render::text::em_of(&spec.styling_under(None));
         let run = chitrakar_render::text::em_of(&spec.styling_under(Some(&spec.runs[0])));

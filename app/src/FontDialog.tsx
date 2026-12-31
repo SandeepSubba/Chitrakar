@@ -25,6 +25,8 @@ export function FontDialog({
   const [failed, setFailed] = useState<string | null>(null);
   const [asked, setAsked] = useState("");
   const [picked, setPicked] = useState(0);
+  /** The family whose other weights are listed under it. */
+  const [open, setOpen] = useState<string | null>(null);
   const list = useRef<HTMLUListElement>(null);
   const find = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -41,7 +43,17 @@ export function FontDialog({
     const words = asked.toLowerCase().split(/\s+/).filter(Boolean);
     return (all ?? []).filter((f) => words.every((w) => f.family.toLowerCase().includes(w)));
   }, [all, asked]);
-  const shown = found.slice(0, SHOWN);
+  // The weights beside its plain and bold under the family picked, and under
+  // each where the name typed leaves few.
+  const rows = useMemo(() => {
+    const words = asked.toLowerCase().split(/\s+/).filter(Boolean);
+    const cuts = (all ?? []).flatMap((f) => f.others ?? []);
+    const named = words.length > 1 ? cuts.filter((f) => words.every((w) => f.family.toLowerCase().includes(w))) : [];
+    const few = found.length <= 8;
+    const out = found.flatMap((f) => [f, ...(few || f.family === open ? (f.others ?? []) : [])]);
+    return [...out, ...named.filter((f) => !out.includes(f))];
+  }, [all, found, asked, open]);
+  const shown = rows.slice(0, SHOWN);
   const at = Math.min(picked, shown.length - 1);
   useEffect(() => {
     list.current?.querySelector(".picked")?.scrollIntoView({ block: "nearest" });
@@ -64,6 +76,9 @@ export function FontDialog({
           } else if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement) && shown[at] && !busy) {
             e.preventDefault();
             onUse(shown[at]);
+          } else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && shown[at]?.others && asked === "") {
+            e.preventDefault();
+            setOpen(e.key === "ArrowRight" ? shown[at]!.family : null);
           }
         }}
       >
@@ -91,12 +106,15 @@ export function FontDialog({
           </p>
         ) : (
           <ul ref={list} className="font-list" role="listbox" aria-label="Fonts">
-            {shown.map((f, i) => (
+            {shown.map((f, i) => {
+              const cuts = f.others?.length ?? 0;
+              const isOpen = cuts > 0 && shown[i + 1] === f.others![0];
+              return (
               <li
                 key={f.family}
                 role="option"
                 aria-selected={i === at}
-                className={i === at ? "picked" : ""}
+                className={`${i === at ? "picked" : ""}${f.shown ? " font-cut" : ""}`}
                 // (The keys stay with the window: a press on a row took them
                 // to the page, and the arrows and Enter did nothing.)
                 onMouseDown={(e) => e.preventDefault()}
@@ -106,13 +124,38 @@ export function FontDialog({
                 }}
                 onDoubleClick={() => !busy && onUse(f)}
               >
-                <span className="font-name">{f.family}</span>
-                <span className="font-sample" style={{ fontFamily: `"${f.family.replace(/["\\]/g, "\\$&")}"` }}>
+                <span className="font-name">
+                  {f.family}
+                  {cuts > 0 && !isOpen && (
+                    <button
+                      type="button"
+                      className="font-cuts"
+                      tabIndex={-1}
+                      title={`${f.family} in ${f.others!.map((o) => o.family.slice(f.family.length + 1)).join(", ")}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPicked(i);
+                        setOpen(f.family);
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                    >
+                      +{cuts} {cuts === 1 ? "weight" : "weights"}
+                    </button>
+                  )}
+                </span>
+                <span
+                  className="font-sample"
+                  style={{
+                    fontFamily: `"${(f.shown?.family ?? f.family).replace(/["\\]/g, "\\$&")}"`,
+                    fontWeight: f.shown?.weight,
+                  }}
+                >
                   {sample}
                 </span>
               </li>
-            ))}
-            {found.length > shown.length && <li className="font-more">and {found.length - shown.length} more: type part of the name</li>}
+              );
+            })}
+            {rows.length > shown.length && <li className="font-more">and {rows.length - shown.length} more: type part of the name</li>}
             {found.length === 0 && <li className="font-more">{all.length === 0 ? "None were given." : "None is called that."}</li>}
           </ul>
         )}

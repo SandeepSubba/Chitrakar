@@ -6,7 +6,7 @@
  * and rebuilds the whole list on the way out — a block's text is short
  * enough that rebuilding is simpler and safer than patching ranges in
  * place, and it keeps the list in the shape the engine expects. */
-import type { AuthoredColor, StyleRun, TextList, TextSpec } from "./engine";
+import type { AuthoredColor, StyleRun, TextAlign, TextList, TextSpec } from "./engine";
 
 /** What one run can say. `null` clears a choice back to the block's. */
 export type Styling = {
@@ -23,9 +23,13 @@ export type Styling = {
   baseline?: number | null;
   /** What the paragraph it is in is (`paragraphLists`). */
   list?: TextList | null;
+  /** Tracking of its own, in ems of its size. */
+  letter_spacing?: number | null;
+  /** How the paragraph it is in is set (`paragraphAligns`). */
+  align?: TextAlign | null;
 };
 
-const KEYS = ["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline", "list"] as const;
+const KEYS = ["fill", "bold", "italic", "underline", "strike", "font", "size", "baseline", "list", "letter_spacing", "align"] as const;
 
 /** The byte offset of a UTF-16 index into `text`: the engine counts
  * bytes and a textarea counts code units, and they part company at the
@@ -199,6 +203,7 @@ export function styleBlock(t: TextSpec, range: [number, number] | null, change: 
         font: t.font ?? "",
         size: t.size,
         baseline: 0,
+        letter_spacing: t.letter_spacing ?? 0,
       }),
     };
   }
@@ -314,9 +319,21 @@ export function rangePieces(
  * empty one, with no letter for a run to be on, is what the one before it is,
  * so an item goes on past Enter; and after two, the list is over. */
 export function paragraphLists(text: string, runs: StyleRun[], block: TextList): TextList[] {
+  return paragraphsSay(text, runs, "list", block);
+}
+
+/** The same of either thing said of a paragraph and not of its letters: what
+ * list it is in, or how it is set across the block. */
+type OfParagraph = { list: TextList; align: TextAlign };
+function paragraphsSay<K extends keyof OfParagraph>(
+  text: string,
+  runs: StyleRun[],
+  key: K,
+  block: OfParagraph[K],
+): OfParagraph[K][] {
   const enc = new TextEncoder();
-  const says = runs.filter((r) => r.list != null).sort((a, b) => a.start - b.start);
-  const out: TextList[] = [];
+  const says = runs.filter((r) => r[key] != null).sort((a, b) => a.start - b.start);
+  const out: OfParagraph[K][] = [];
   let at = 0;
   let wasEmpty = true;
   for (const paragraph of text.split("\n")) {
@@ -326,7 +343,7 @@ export function paragraphLists(text: string, runs: StyleRun[], block: TextList):
     out.push(
       empty && !wasEmpty
         ? out[out.length - 1]!
-        : (says.find((r) => r.start < to && r.end > from)?.list ?? block),
+        : ((says.find((r) => r.start < to && r.end > from)?.[key] as OfParagraph[K] | undefined) ?? block),
     );
     wasEmpty = empty;
   }
@@ -334,27 +351,33 @@ export function paragraphLists(text: string, runs: StyleRun[], block: TextList):
 }
 
 /** The runs with each paragraph said to be what `lists` says it is. */
-function withLists(text: string, runs: StyleRun[], lists: TextList[], block: TextList): StyleRun[] {
+function withSaid<K extends keyof OfParagraph>(
+  text: string,
+  runs: StyleRun[],
+  key: K,
+  each: OfParagraph[K][],
+  block: OfParagraph[K],
+): StyleRun[] {
   const enc = new TextEncoder();
-  let out = runs.map((r): StyleRun => ({ ...r, list: null })).filter(says);
+  let out = runs.map((r): StyleRun => ({ ...r, [key]: null })).filter(says);
   let at = 0;
   text.split("\n").forEach((paragraph, i) => {
     const to = at + enc.encode(paragraph).length;
-    const list = lists[i] ?? block;
-    if (to > at && list !== block) out = listed(out, at, to, list);
+    const said = each[i] ?? block;
+    if (to > at && said !== block) out = saidOver(out, at, to, { [key]: said });
     at = to + 1;
   });
   return out;
 }
 
-/** The runs with `start..end` said to be in `list`, their own words kept. */
-function listed(runs: StyleRun[], start: number, end: number, list: TextList): StyleRun[] {
+/** The runs with `start..end` said to be `what`, their own words kept. */
+function saidOver(runs: StyleRun[], start: number, end: number, what: Styling): StyleRun[] {
   const cuts = [...new Set([start, end, ...runs.flatMap((r) => [r.start, r.end])])]
     .filter((p) => p >= start && p <= end)
     .sort((a, b) => a - b);
   const inside = cuts.slice(0, -1).map((a, i): StyleRun => {
     const b = cuts[i + 1]!;
-    return { ...governing(runs, a, b), start: a, end: b, list };
+    return { ...governing(runs, a, b), start: a, end: b, ...what };
   });
   const outside = runs.flatMap((r): StyleRun[] => [
     ...(r.start < start ? [{ ...r, end: Math.min(r.end, start) }] : []),
@@ -366,42 +389,82 @@ function listed(runs: StyleRun[], start: number, end: number, list: TextList): S
 /** A block with the paragraphs `range` is in made items of a list, or none:
  * the whole block where nothing in it is picked. */
 export function listOver(t: TextSpec, range: [number, number] | null, list: TextList): TextSpec {
+  return paragraphsOver(t, range, "list", list);
+}
+
+/** And set across the block one way or another. */
+export function alignOver(t: TextSpec, range: [number, number] | null, align: TextAlign): TextSpec {
+  return paragraphsOver(t, range, "align", align);
+}
+
+const blockSays = { list: "None", align: "Left" } as const;
+
+function paragraphsOver<K extends keyof OfParagraph>(
+  t: TextSpec,
+  range: [number, number] | null,
+  key: K,
+  what: OfParagraph[K],
+): TextSpec {
   const runs = t.runs ?? [];
-  const block = t.list ?? "None";
+  const block = (t[key] ?? blockSays[key]) as OfParagraph[K];
   const all = new TextEncoder().encode(t.text).length;
   if (!range || (range[0] <= 0 && range[1] >= all)) {
-    return { ...t, list, runs: runs.map((r): StyleRun => ({ ...r, list: null })).filter(says) };
+    return { ...t, [key]: what, runs: runs.map((r): StyleRun => ({ ...r, [key]: null })).filter(says) };
   }
   const enc = new TextEncoder();
   let at = 0;
-  const lists = paragraphLists(t.text, runs, block).map((was, i) => {
+  const each = paragraphsSay(t.text, runs, key, block).map((was, i) => {
     const from = at;
     const to = from + enc.encode(t.text.split("\n")[i]!).length;
     at = to + 1;
-    return range[0] <= to && range[1] > from ? list : was;
+    return range[0] <= to && range[1] > from ? what : was;
   });
-  return { ...t, runs: withLists(t.text, runs, lists, block) };
+  return { ...t, runs: withSaid(t.text, runs, key, each, block) };
 }
 
 /** What the paragraphs `range` is in are, or undefined where they differ. */
 export function listSays(t: TextSpec, range: [number, number] | null): TextList | undefined {
+  return pickedSays(t, range, "list");
+}
+
+/** And how they are set, or undefined where they differ. */
+export function alignSays(t: TextSpec, range: [number, number] | null): TextAlign | undefined {
+  return pickedSays(t, range, "align");
+}
+
+function pickedSays<K extends keyof OfParagraph>(
+  t: TextSpec,
+  range: [number, number] | null,
+  key: K,
+): OfParagraph[K] | undefined {
   const enc = new TextEncoder();
   let at = 0;
-  const lists = paragraphLists(t.text, t.runs ?? [], t.list ?? "None").filter((_, i) => {
+  const block = (t[key] ?? blockSays[key]) as OfParagraph[K];
+  const each = paragraphsSay(t.text, t.runs ?? [], key, block).filter((_, i) => {
     const from = at;
     const to = from + enc.encode(t.text.split("\n")[i]!).length;
     at = to + 1;
     return to > from && (!range || (range[0] <= to && range[1] > from));
   });
-  if (lists.length === 0) return t.list ?? "None";
-  return lists.every((l) => l === lists[0]) ? lists[0] : undefined;
+  if (each.length === 0) return block;
+  return each.every((l) => l === each[0]) ? each[0] : undefined;
 }
 
 /** The runs after an edit with each paragraph what it was before it: one
  * begun with Enter is what the one it was begun in is. */
 export function listsTyped(t: TextSpec, after: string, runs: StyleRun[], edit?: [number, number]): StyleRun[] {
+  return saidTyped(t, after, saidTyped(t, after, runs, "list", edit), "align", edit);
+}
+
+function saidTyped<K extends keyof OfParagraph>(
+  t: TextSpec,
+  after: string,
+  runs: StyleRun[],
+  key: K,
+  edit?: [number, number],
+): StyleRun[] {
   const before = t.text;
-  if (before === after || !(t.runs ?? []).some((r) => r.list != null)) return runs;
+  if (before === after || !(t.runs ?? []).some((r) => r[key] != null)) return runs;
   let [from, to] = edit ?? [-1, -1];
   if (from < 0) {
     from = 0;
@@ -411,16 +474,16 @@ export function listsTyped(t: TextSpec, after: string, runs: StyleRun[], edit?: 
     to = before.length - tail;
   }
   const count = (s: string) => s.split("\n").length - 1;
-  const block = t.list ?? "None";
-  const lists = paragraphLists(before, t.runs ?? [], block);
+  const block = (t[key] ?? blockSays[key]) as OfParagraph[K];
+  const lists = paragraphsSay(before, t.runs ?? [], key, block);
   const [first, last] = [count(before.slice(0, from)), count(before.slice(0, to))];
   const begun = Math.max(0, count(after) - (count(before) - (last - first)));
   // (One with nothing left of it joined to the next is the next: Enter before
   // an item's first word, and Backspace, took its bullet; and a line taken out
   // whole gave its own to the line after it.)
   if (last > first && begun === 0 && (from === 0 || before[from - 1] === "\n")) lists[first] = lists[last] ?? block;
-  const now = [...lists.slice(0, first + 1), ...Array<TextList>(begun).fill(lists[first] ?? block), ...lists.slice(last + 1)];
-  return withLists(after, runs, now, block);
+  const now = [...lists.slice(0, first + 1), ...Array<OfParagraph[K]>(begun).fill(lists[first] ?? block), ...lists.slice(last + 1)];
+  return withSaid(after, runs, key, now, block);
 }
 
 /** The runs carried across an edit to the block's text.

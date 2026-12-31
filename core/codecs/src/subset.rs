@@ -10,11 +10,11 @@
 
 use std::collections::BTreeSet;
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+pub(crate) fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]))
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes([
         *b.get(at)?,
         *b.get(at + 1)?,
@@ -36,7 +36,7 @@ fn directory(font: &[u8]) -> Option<usize> {
 
 /// The tables of an sfnt file, by tag — of its first face, for a
 /// collection, whose tables are addressed from the start of the file.
-fn tables(font: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+pub(crate) fn tables(font: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     let dir = directory(font)?;
     let count = u16_at(font, dir + 4)? as usize;
     let mut out = Vec::with_capacity(count);
@@ -186,6 +186,194 @@ fn subset(font: &[u8], glyphs: &BTreeSet<u16>, web: bool) -> Option<Vec<u8>> {
     Some(write_sfnt(0x0001_0000, out_tables))
 }
 
+/// A glyph's outline without its hints, which want tables a small face does
+/// not carry, its parts under their new numbers. `None` where it cannot be
+/// read.
+fn unhinted(data: &[u8], renumbered: &dyn Fn(u16) -> Option<u16>) -> Option<Vec<u8>> {
+    if data.len() < 10 {
+        return Some(Vec::new());
+    }
+    let contours = u16_at(data, 0)? as i16;
+    if contours >= 0 {
+        let said = 10 + contours as usize * 2;
+        let hints = u16_at(data, said)? as usize;
+        let mut out = data[..said].to_vec();
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(data.get(said + 2 + hints..)?);
+        return Some(out);
+    }
+    let mut out = data[..10].to_vec();
+    let mut at = 10;
+    loop {
+        let flags = u16_at(data, at)?;
+        let part = renumbered(u16_at(data, at + 2)?)?;
+        let mut long = if flags & 1 != 0 { 4 } else { 2 };
+        long += match flags {
+            f if f & 8 != 0 => 2,
+            f if f & 0x40 != 0 => 4,
+            f if f & 0x80 != 0 => 8,
+            _ => 0,
+        };
+        // (0x100: hints follow the last part.)
+        out.extend_from_slice(&(flags & !0x100).to_be_bytes());
+        out.extend_from_slice(&part.to_be_bytes());
+        out.extend_from_slice(data.get(at + 4..at + 4 + long)?);
+        at += 4 + long;
+        if flags & 0x20 == 0 {
+            return Some(out);
+        }
+    }
+}
+
+/// The face's own names, in one language: what it is called and whose it
+/// is, of a table that says it in a dozen.
+fn own_names(name: &[u8]) -> Option<Vec<u8>> {
+    let (count, texts) = (u16_at(name, 2)? as usize, u16_at(name, 4)? as usize);
+    let (mut records, mut store) = (Vec::new(), Vec::new());
+    for i in 0..count {
+        let at = 6 + i * 12;
+        let v = |k: usize| u16_at(name, at + k * 2);
+        if (v(0)?, v(2)?) != (3, 0x409) || !(v(3)? <= 7 || v(3)? == 14) {
+            continue;
+        }
+        let (long, from) = (v(4)? as usize, texts + v(5)? as usize);
+        records.push(([v(0)?, v(1)?, v(2)?, v(3)?], store.len(), long));
+        store.extend_from_slice(name.get(from..from + long)?);
+    }
+    if records.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for v in [0, records.len() as u16, 6 + records.len() as u16 * 12] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    for (head, at, long) in records {
+        for v in head.into_iter().chain([long as u16, at as u16]) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&store);
+    Some(out)
+}
+
+/// A small face for a page, of the letters of some plainly set text
+/// (`chitrakar_render::text::set_plainly`): only their glyphs, numbered
+/// anew, and only their kerning. A word of a logo in DejaVu carried a
+/// hundred and eighty kilobytes of how the face sets everything else.
+/// `None` where the face is of another kind, or there are more pairs than
+/// its kerning table counts.
+pub fn small_face(font: &[u8], plain: &chitrakar_render::text::PlainSetting) -> Option<Vec<u8>> {
+    let tables = tables(font)?;
+    let table = |tag: &[u8; 4]| tables.iter().find(|(t, _)| t == tag).map(|(_, d)| *d);
+    let (head, maxp, hhea) = (table(b"head")?, table(b"maxp")?, table(b"hhea")?);
+    let (loca, glyf, hmtx) = (table(b"loca")?, table(b"glyf")?, table(b"hmtx")?);
+    let long_loca = u16_at(head, 50)? != 0;
+    let glyph_data = |g: u16| -> Option<&[u8]> {
+        let offset = |g: usize| {
+            if long_loca {
+                u32_at(loca, g * 4).map(|v| v as usize)
+            } else {
+                u16_at(loca, g * 2).map(|v| v as usize * 2)
+            }
+        };
+        let (start, end) = (offset(g as usize)?, offset(g as usize + 1)?);
+        glyf.get(start..end.max(start))
+    };
+    let mut keep: BTreeSet<u16> = plain.glyphs.values().copied().collect();
+    keep.insert(0);
+    let mut pending: Vec<u16> = keep.iter().copied().collect();
+    while let Some(g) = pending.pop() {
+        let parts = std::cell::RefCell::new(Vec::new());
+        unhinted(glyph_data(g)?, &|part| {
+            parts.borrow_mut().push(part);
+            Some(part)
+        })?;
+        for part in parts.into_inner() {
+            if keep.insert(part) {
+                pending.push(part);
+            }
+        }
+    }
+    let olds: Vec<u16> = keep.into_iter().collect();
+    let new = |g: u16| olds.binary_search(&g).ok().map(|i| i as u16);
+    let wide = (u16_at(hhea, 34)? as usize).max(1);
+    let (mut new_glyf, mut new_loca, mut new_hmtx) = (Vec::new(), Vec::new(), Vec::new());
+    for &g in &olds {
+        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+        new_glyf.extend(unhinted(glyph_data(g)?, &new)?);
+        while new_glyf.len() % 4 != 0 {
+            new_glyf.push(0);
+        }
+        let g = g as usize;
+        new_hmtx.extend_from_slice(&u16_at(hmtx, g.min(wide - 1) * 4)?.to_be_bytes());
+        let left = if g < wide {
+            u16_at(hmtx, g * 4 + 2)?
+        } else {
+            u16_at(hmtx, wide * 4 + (g - wide) * 2)?
+        };
+        new_hmtx.extend_from_slice(&left.to_be_bytes());
+    }
+    new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+    let mut new_head = head.to_vec();
+    new_head[8..12].copy_from_slice(&[0; 4]);
+    new_head[50..52].copy_from_slice(&1u16.to_be_bytes());
+    let count = (olds.len() as u16).to_be_bytes();
+    let (mut new_maxp, mut new_hhea) = (maxp.to_vec(), hhea.to_vec());
+    new_maxp.get_mut(4..6)?.copy_from_slice(&count);
+    new_hhea.get_mut(34..36)?.copy_from_slice(&count);
+    let mut post = table(b"post")?.get(..32)?.to_vec();
+    post[..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    let mut out = vec![
+        (*b"head", new_head),
+        (*b"hhea", new_hhea),
+        (*b"maxp", new_maxp),
+        (*b"hmtx", new_hmtx),
+        (*b"loca", new_loca),
+        (*b"glyf", new_glyf),
+        (*b"OS/2", table(b"OS/2")?.to_vec()),
+        (
+            *b"name",
+            own_names(table(b"name")?).unwrap_or_else(|| table(b"name").unwrap().to_vec()),
+        ),
+        (*b"post", post),
+    ];
+    let pairs: Vec<(u16, u16, i16)> = plain
+        .kerning
+        .iter()
+        .filter(|(_, by)| **by != 0)
+        .map(|((a, b), by)| Some((new(*a)?, new(*b)?, *by)))
+        .collect::<Option<_>>()?;
+    if pairs.len() > 10_000 {
+        return None;
+    }
+    if !pairs.is_empty() {
+        let n = pairs.len() as u16;
+        let step = n.ilog2() as u16;
+        let range = (1u16 << step) * 6;
+        let mut kern = Vec::new();
+        // One table, across, of pairs in order and how to halve them.
+        for v in [0, 1, 0, 14 + n * 6, 1, n, range, step, n * 6 - range] {
+            kern.extend_from_slice(&v.to_be_bytes());
+        }
+        for (a, b, by) in pairs {
+            for v in [a, b, by as u16] {
+                kern.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        out.push((*b"kern", kern));
+    }
+    let map = plain
+        .glyphs
+        .iter()
+        .map(|(c, g)| Some((*c as u32, new(*g)?)))
+        .collect::<Option<Vec<_>>>()?;
+    let face = write_sfnt(0x0001_0000, {
+        out.push((*b"cmap", Vec::new()));
+        out
+    });
+    answering_only(&face, map)
+}
+
 /// The face with every glyph of no contours said in no bytes past its
 /// header, or `None` where that cannot be said. Such a glyph with bytes
 /// left over — a space written as sixteen zeros — is drawn as nothing by
@@ -322,7 +510,7 @@ pub fn first_face(font: &[u8]) -> Option<Vec<u8>> {
 
 /// An sfnt file of these tables: the directory, then the tables, each
 /// padded to four bytes, and the whole file's checksum put in `head`.
-fn write_sfnt(version: u32, mut out_tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+pub(crate) fn write_sfnt(version: u32, mut out_tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     out_tables.sort_by_key(|(tag, _)| *tag);
     let n = out_tables.len();
     let mut out = Vec::new();
@@ -395,6 +583,44 @@ mod tests {
                 String::from_utf8_lossy(tag)
             );
         }
+    }
+
+    /// A word set plainly takes a face of a few kilobytes, which sets it as
+    /// the whole one does; one with a ligature has none.
+    #[test]
+    fn a_small_face_sets_its_words_as_the_whole_one() {
+        use chitrakar_render::text::{set_plainly, PlainSetting};
+        let mut plain = PlainSetting::default();
+        let words = "Té AV, Wavy\nTo Yo";
+        assert!(set_plainly(SANS, words, &mut plain));
+        assert!(plain.kerning.values().any(|by| *by != 0));
+        let small = small_face(SANS, &plain).expect("it is cut down");
+        assert!(small.len() < 12_000, "{} bytes", small.len());
+        let mut again = PlainSetting::default();
+        assert!(set_plainly(&small, words, &mut again));
+        let of = |p: &PlainSetting, face: &[u8]| {
+            let face = ab_glyph::FontRef::try_from_slice(face)
+                .map(|f| {
+                    p.glyphs
+                        .iter()
+                        .map(|(c, g)| {
+                            let id = ab_glyph::GlyphId(*g);
+                            let curves = f.outline(id).map(|o| format!("{:?}", o.curves));
+                            (*c, f.h_advance_unscaled(id), curves)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap();
+            let named = |g: &u16| p.glyphs.iter().find(|(_, h)| *h == g).map(|(c, _)| *c);
+            let kerning: std::collections::BTreeMap<_, _> = p
+                .kerning
+                .iter()
+                .map(|((a, b), by)| ((named(a), named(b)), *by))
+                .collect();
+            (face, kerning)
+        };
+        assert_eq!(of(&plain, SANS), of(&again, &small));
+        assert!(!set_plainly(SANS, "office ﬁ مرحبا", &mut plain));
     }
 
     /// A face from a collection (a `.ttc`) is cut down like any other —

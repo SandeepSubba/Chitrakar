@@ -3347,6 +3347,41 @@ body {
 .inline-text::selection {
   background: rgba(88, 130, 255, 0.35);
 }
+/* And typed in over the page's own lines where only those say where a
+   letter is: the box is there for the keys, and what is picked and the
+   caret are drawn beside it. */
+.inline-text.laid {
+  cursor: text;
+}
+.inline-text.laid::selection {
+  background: transparent;
+}
+.text-pick {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  z-index: 3;
+}
+.text-pick > i,
+.text-pick > b {
+  position: absolute;
+  display: block;
+}
+.text-pick > i {
+  background: rgba(88, 130, 255, 0.35);
+}
+.text-caret {
+  animation: text-caret 1.06s steps(1) infinite;
+}
+@keyframes text-caret {
+  50% {
+    opacity: 0;
+  }
+}
 
 /* Reordering by drag: a line where the row would land, a frame on a
    group it would go into, and the row being carried dimmed. */
@@ -5507,6 +5542,25 @@ button.fold:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.font-list .font-cut {
+  padding-left: 1.6rem;
+}
+
+.font-list .font-cut .font-name {
+  flex-basis: 11rem;
+}
+
+.font-list .font-cuts {
+  margin-left: 0.5rem;
+  padding: 0 0.35rem;
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  background: none;
+  color: inherit;
+  font-size: 0.72rem;
+  opacity: 0.75;
 }
 
 .font-list .font-sample {

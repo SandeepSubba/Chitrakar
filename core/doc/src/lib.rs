@@ -4381,6 +4381,8 @@ mod tests {
             size: Some(size),
             baseline,
             list: None,
+            letter_spacing: None,
+            align: None,
         };
         spec.runs = vec![run(28.8, Some(0.33))];
         let big = TextLook::of(&TextSpec::new("Heading", 96.0, black.clone()));

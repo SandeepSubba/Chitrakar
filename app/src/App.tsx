@@ -12,7 +12,9 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { byteAt, editOf, inFont, listOver, listSays, listsTyped, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
+import { styledFromHtml } from "./pastedText";
+import { caretAt, indexAt, lineEnd, lineOf, lineStep, paragraphAt, pickBoxes, readCaretLines, wordAt, type CaretLine } from "./caretLines";
+import { alignOver, alignSays, byteAt, editOf, inFont, listOver, listSays, listsTyped, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -66,7 +68,7 @@ import {
 import { ExportDialog } from "./ExportDialog";
 import { FontDialog } from "./FontDialog";
 import { borrowLayers, lendLayers } from "./carry";
-import { canListFonts, cutsOf, forgetFaces, keepFaces, keptFaces, type LocalFamily } from "./localFonts";
+import { canListFonts, cutName, cutsOf, fontCuts, nearestCut, weightOf, forgetFaces, keepFaces, keptFaces, type LocalFamily } from "./localFonts";
 import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
@@ -10426,7 +10428,14 @@ export function App() {
       refresh(session);
       return;
     }
-    if (!inlineText) beginInlineText();
+    if (inlineText) return;
+    // The caret where the words were pressed, or the word that was: all of
+    // them picked, the first key typed took them all.
+    const [x, y] = docPoint(e);
+    const at = selectedKind && typeof selectedKind === "object" && "Text" in selectedKind ? placeInText(selected, x, y) : null;
+    if (at !== null && selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) {
+      beginInlineText(false, wordAt(selectedKind.Text.text, at));
+    } else beginInlineText();
   };
 
   /** A rubber band being dragged on empty canvas, in document
@@ -11603,6 +11612,7 @@ export function App() {
         setSelected(under as NodeId);
         setMultiSel([]);
         setTool("Move");
+        typePress.current = { x, y };
         typeIntoText.current = under as NodeId;
         return;
       }
@@ -15177,6 +15187,9 @@ export function App() {
       const caretLine = (() => {
         const el = inlineRef.current;
         if (!el || el.offsetHeight <= 0) return null;
+        // Drawn over the page's own lines, the caret says where it is.
+        const laid = document.querySelector(".text-caret")?.getBoundingClientRect();
+        if (laid) return [laid.top + owed.y, laid.bottom + owed.y, laid.left + owed.x, laid.right + owed.x] as const;
         // Where the caret is, laid out as the box lays it out: a copy of
         // the box's words up to the caret, in its width and type, with a
         // mark where the caret stands. By typed lines alone, a wrapped
@@ -15303,6 +15316,28 @@ export function App() {
       box?.removeEventListener("pointerup", settle);
     };
   }, [editing]);
+  // What is picked in the box, by whatever way: the caret drawn over the page
+  // follows it.
+  useEffect(() => {
+    if (!editing) return;
+    const follow = () => {
+      const el = inlineRef.current;
+      if (!el || document.activeElement !== el) return;
+      const now: [number, number, boolean] = [el.selectionStart, el.selectionEnd, el.selectionDirection === "backward"];
+      setInlinePick((was) => (was.every((v, i) => v === now[i]) ? was : now));
+    };
+    const box = inlineRef.current;
+    document.addEventListener("selectionchange", follow);
+    box?.addEventListener("selectionchange", follow);
+    box?.addEventListener("select", follow);
+    box?.addEventListener("focus", follow);
+    return () => {
+      document.removeEventListener("selectionchange", follow);
+      box?.removeEventListener("selectionchange", follow);
+      box?.removeEventListener("select", follow);
+      box?.removeEventListener("focus", follow);
+    };
+  }, [editing]);
   const beginInlineText = (fresh = false, caret?: [number, number], kept = false) => {
     if (
       !session ||
@@ -15348,12 +15383,28 @@ export function App() {
   const typeIntoNewText = useRef<NodeId | null>(null);
   /** And one that was there, pressed with the Text tool. */
   const typeIntoText = useRef<NodeId | null>(null);
+  /** Where on the page it was pressed, for the caret to stand there. */
+  const typePress = useRef<{ x: number; y: number; word?: boolean } | null>(null);
+  /** The place in a text layer's words nearest to a point of the page; null
+   * where it has no lines (along a path). */
+  const placeInText = (id: NodeId, x: number, y: number): number | null => {
+    if (!session) return null;
+    const lines = readCaretLines(session.caret_lines(id));
+    const to = composeT(toTransform(session.parent_space_of(id)), toTransform(session.transform_of(id)));
+    const det = to.a * to.d - to.b * to.c;
+    if (lines.length === 0 || Math.abs(det) < 1e-12) return null;
+    const [dx, dy] = [x - to.e, y - to.f];
+    return indexAt(lines, (dx * to.d - dy * to.c) / det, (dy * to.a - dx * to.b) / det);
+  };
   useEffect(() => {
     if (typeIntoText.current === null || selected !== typeIntoText.current) return;
     typeIntoText.current = null;
     if (selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) {
+      const at = typePress.current;
+      typePress.current = null;
       const end = selectedKind.Text.text.length;
-      beginInlineText(false, [end, end]);
+      const index = (at && placeInText(selected, at.x, at.y)) ?? end;
+      beginInlineText(false, at?.word ? wordAt(selectedKind.Text.text, index) : [index, index]);
     }
   });
   useLayoutEffect(() => {
@@ -15386,6 +15437,51 @@ export function App() {
    * is the other half of the one step: undone by halves, the word was
    * gone from the text until a second Undo. */
   const draggedOut = useRef(false);
+  /** What a change made for the person by the editor itself is, where the
+   * box would call it by another name. */
+  const typedHow = useRef<string | null>(null);
+  /** Where words carried in the box would land. */
+  const [inlineDrop, setInlineDrop] = useState<number | null>(null);
+  /** The key typed last, and where it left the caret. */
+  const typedRun = useRef<{ how: string; caret: number; at: number; word: boolean } | null>(null);
+  /** What is picked in the box typed in, for the caret drawn over the page. */
+  const [inlinePick, setInlinePick] = useState<[number, number, boolean]>([0, 0, false]);
+  /** The lines of the block typed in, as the page has them. */
+  const laidLines = useRef<{ spec: TextSpec; font: string; lines: CaretLine[] } | null>(null);
+  /** Where across the block Up and Down keep to, past shorter lines. */
+  const upDownX = useRef<number | null>(null);
+  /** Words pasted with their bold, their italics and their lists. */
+  const pasteStyled = (html: string, plain: string): boolean => {
+    if (!inlineText || !selectedKind || typeof selectedKind !== "object" || !("Text" in selectedKind)) return false;
+    const said = styledFromHtml(html, plain);
+    if (!said) return false;
+    const was = selectedKind.Text;
+    const [from, to] = inlineSel.current;
+    const value = was.text.slice(0, from) + said.text + was.text.slice(to);
+    const caret = from + said.text.length;
+    inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [from, to] });
+    inlineOn.current = [];
+    typedRun.current = null;
+    let next: TextSpec = {
+      ...was,
+      text: value,
+      runs: listsTyped(was, value, typedRuns(was.text, value, was.runs ?? [], [from, to], typedOn), [from, to]),
+    };
+    for (const { from: a, to: b, styling } of said.spans) {
+      const range: [number, number] = [byteAt(value, from + a), byteAt(value, from + b)];
+      const { list, ...letters } = styling;
+      if (Object.keys(letters).length > 0) next = styleBlock(next, range, letters);
+      if (list) next = listOver(next, range, list);
+    }
+    setInlineText({ ...inlineText, value, start: undefined });
+    preview({ SetKind: { id: inlineText.id, kind: { Text: next } } });
+    requestAnimationFrame(() => {
+      inlineRef.current?.setSelectionRange(caret, caret);
+      inlineSel.current = [caret, caret];
+      setInlinePick([caret, caret, false]);
+    });
+    return true;
+  };
   const typeInlineText = (value: string, caret?: number, how?: string) => {
     if (
       !inlineText ||
@@ -15400,7 +15496,23 @@ export function App() {
     const was = selectedKind.Text;
     const dropped = how === "insertFromDrop" && draggedOut.current;
     draggedOut.current = how === "deleteByDrag";
-    if (composing.current !== "kept" && !dropped) {
+    // Letters typed one after another are one step, a word of them; and so
+    // are those taken back.
+    const run = typedRun.current;
+    const now = performance.now();
+    const goesOn =
+      (how === "insertText" || how === "deleteContentBackward") &&
+      run?.how === how &&
+      now - run.at < 2000 &&
+      inlineSel.current[0] === inlineSel.current[1] &&
+      inlineSel.current[0] === run.caret &&
+      caret !== undefined &&
+      !(how === "insertText" && run.word && /\s/.test(was.text[run.caret - 1] ?? "") && !/\s/.test(value[caret - 1] ?? "")) &&
+      Math.abs(value.length - was.text.length) === 1;
+    typedRun.current = how !== undefined && caret !== undefined ? { how, caret, at: now, word: (goesOn && run!.word) || !/\s/.test(value[caret - 1] ?? " ") } : null;
+    if (goesOn) {
+      // (The step before the first of them is kept.)
+    } else if (composing.current !== "kept" && !dropped) {
       inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
       if (composing.current === "begun") composing.current = "kept";
     }
@@ -15433,6 +15545,7 @@ export function App() {
   const stepInline = (back: boolean) => {
     if (!inlineText || !selectedKind || typeof selectedKind !== "object" || !("Text" in selectedKind)) return;
     draggedOut.current = false;
+    typedRun.current = null;
     const [from, to] = back ? [inlineBack, inlineOn] : [inlineOn, inlineBack];
     const step = from.current.pop();
     if (!step) return;
@@ -15450,6 +15563,7 @@ export function App() {
       if (!el) return;
       el.setSelectionRange(step.sel[0], step.sel[1]);
       inlineSel.current = step.sel;
+      setInlinePick([...step.sel, false]);
     });
   };
   const closeInlineText = (keep: boolean) => {
@@ -22967,7 +23081,8 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !session) return;
-    const asked = file.name.replace(/\.(ttf|otf)$/i, "");
+    // (A variable font's file is named for its axes too.)
+    const asked = file.name.replace(/\.(ttf|otf)$/i, "").replace(/[-_ ]?(VariableFont.*|\[[\w, -]+\]|-?VF)$/i, "") || file.name;
     // The text picked now, as it is once the font has been read: set as it
     // was when the file was chosen, the words typed since were lost.
     const forText = selectedKind && typeof selectedKind === "object" && "Text" in selectedKind ? selectedLayer!.id : null;
@@ -22978,8 +23093,32 @@ export function App() {
         // Beside a face already called that, not over it: over it, the
         // text set in the old face was drawn in the new one, with no
         // step to undo, and the old face was lost from the file.
-        name = WasmSession.register_font_beside(asked, new Uint8Array(buf));
-        void keepFaces([{ name, bytes: new Uint8Array(buf) }]);
+        const bytes = new Uint8Array(buf);
+        const cuts = fontCuts(bytes).filter((c) => c.plain);
+        const faces: { name: string; bytes: Uint8Array }[] = [];
+        // Of a font that varies, each of its weights a font of its own: read
+        // as it stood it was the one, and that a hairline in many. (Of a very
+        // large one, its plain and its bold.)
+        const plain = nearestCut(cuts, 400, cuts.every((c) => c.italic));
+        const heavy = plain && nearestCut(cuts, 700, plain.italic);
+        for (const cut of plain ? [plain, ...cuts.filter((c) => c !== plain)] : []) {
+          const main = cut === plain || (cut === heavy && cut.weight >= 600);
+          if (!main && bytes.length > 6 << 20) continue;
+          const own = WasmSession.font_cut(bytes, JSON.stringify(cut.at));
+          if (own.length === 0) continue;
+          const said = cutName(cut.name);
+          const suffix =
+            cut === plain ? "" : `${cut === heavy && cut.weight >= 600 ? " Bold" : said ? ` ${said}` : ""}${cut.italic && !plain!.italic ? " Italic" : ""}`;
+          if (cut !== plain && suffix === "") continue;
+          const as = WasmSession.register_font_beside(cut === plain ? asked : `${name}${suffix}`, own);
+          if (cut === plain) name = as;
+          faces.push({ name: as, bytes: own });
+        }
+        if (faces.length === 0) {
+          name = WasmSession.register_font_beside(asked, bytes);
+          faces.push({ name, bytes });
+        }
+        void keepFaces(faces);
       } catch (err) {
         // The engine stopping on it is the engine stopped, not a face
         // turned away: the page went on with an engine left half-written.
@@ -23045,14 +23184,30 @@ export function App() {
       let name = family.family;
       const refused: string[] = [];
       const files: Uint8Array[] = [];
+      /** The cut of a variable font the plain one is. */
+      let plainCut = "";
       for (const { suffix, face } of cutsOf(family.faces)) {
         try {
           const file = await face.read();
           // A font whose weights are one file of varying letters gives the
           // same file for each, read at the plain one: its bold was no
           // bolder. Left out, the bold is made from the plain.
-          // (A collection's file holds each cut apart.)
+          // (A collection's file holds each cut apart, and one of varying
+          // letters is written out at the one asked for.)
           const collection = file[0] === 0x74 && file[1] === 0x74 && file[2] === 0x63 && file[3] === 0x66;
+          const varied = collection ? [] : fontCuts(file);
+          if (varied.length > 0) {
+            const heavy = suffix.includes("Bold") ? 700 : weightOf(face.cut);
+            const cut = nearestCut(varied, heavy, suffix.includes("Italic"), face.cut);
+            const bytes = cut ? WasmSession.font_cut(file, JSON.stringify(cut.at)) : new Uint8Array();
+            if (bytes.length > 0 && !(suffix !== "" && cut!.name === plainCut)) {
+              if (suffix === "") plainCut = cut!.name;
+              const as = WasmSession.register_font_of(`${suffix === "" ? family.family : name}${suffix}`, bytes, "");
+              if (suffix === "") name = as;
+              kept.push({ name: as, bytes });
+            }
+            continue;
+          }
           if (!collection && files.some((f) => f.length === file.length && f.every((v, i) => v === file[i]))) continue;
           files.push(file);
           const as = WasmSession.register_font_of(`${suffix === "" ? family.family : name}${suffix}`, file, face.postscript);
@@ -26960,21 +27115,204 @@ export function App() {
                   (r) =>
                     r.size != null ||
                     r.baseline != null ||
+                    r.bold != null ||
+                    r.italic != null ||
+                    r.letter_spacing != null ||
+                    r.align != null ||
                     (r.font != null && (r.font || "DejaVu Sans") !== (spec.font || "DejaVu Sans")),
                 );
               // The page puts a line's leading under it, and CSS half of it
               // above: at a line height of two the caret stood half a line
               // below its letters.
-              const lift = mirrored || columns ? (step - spec.size) / 2 : 0;
+              // What a box of a browser's cannot lay out so is typed in over the
+              // page itself, its caret and what is picked drawn by the page's
+              // own lines. (It was typed as plain words on a slab, with no
+              // bullet, column or size of its own to be seen till the end.)
+              const laid = !mirrored && spec.along == null;
+              const lift = mirrored ? (step - spec.size) / 2 : 0;
+              const scale = z * Math.hypot(t.a, t.b);
+              const lines = (() => {
+                if (!laid && scale >= 0.999) return [];
+                const kept = laidLines.current;
+                const font = String(session.words_face(selected));
+                if (kept && kept.spec === spec && kept.font === font) return kept.lines;
+                const read = readCaretLines(session.caret_lines(selected));
+                laidLines.current = { spec, font, lines: read };
+                return read;
+              })();
+              // Where a press is in the words, by the page's lines: a browser
+              // drawing the box smaller than it is puts it letters away.
+              const pressedAt = (e: { clientX: number; clientY: number }) => {
+                const [x, y] = docPoint(e);
+                const det = t.a * t.d - t.b * t.c || 1;
+                const [dx, dy] = [x - t.e, y - t.f];
+                return indexAt(lines, (dx * t.d - dy * t.c) / det, (dy * t.a - dx * t.b) / det);
+              };
+              const pickTo = (start: number, end: number) => {
+                const el = inlineRef.current;
+                if (!el) return;
+                el.setSelectionRange(Math.min(start, end), Math.max(start, end), end < start ? "backward" : "forward");
+                inlineSel.current = [Math.min(start, end), Math.max(start, end)];
+                setInlinePick([Math.min(start, end), Math.max(start, end), end < start]);
+              };
+              const pressInText = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+                if (e.button !== 0 || lines.length === 0) return;
+                e.preventDefault();
+                const el = e.currentTarget;
+                el.focus({ preventScroll: true });
+                upDownX.current = null;
+                typedRun.current = null;
+                const words = inlineText.value;
+                const unit = (at: number): [number, number] =>
+                  e.detail >= 3 ? paragraphAt(words, at) : e.detail === 2 ? wordAt(words, at) : [at, at];
+                const at = pressedAt(e);
+                // On what is picked, it may be carried elsewhere in the text, as
+                // in any box; let go where it was, the caret goes there.
+                const [first, last] = inlineSel.current;
+                if (e.detail === 1 && !e.shiftKey && at > first && at < last) {
+                  const from = [e.clientX, e.clientY];
+                  let drop: number | null = null;
+                  const carry = (m: MouseEvent) => {
+                    if (drop === null && Math.hypot(m.clientX - from[0]!, m.clientY - from[1]!) < 4) return;
+                    drop = pressedAt(m);
+                    setInlineDrop(drop);
+                  };
+                  const put = (m: MouseEvent) => {
+                    window.removeEventListener("mousemove", carry, true);
+                    window.removeEventListener("mouseup", put, true);
+                    setInlineDrop(null);
+                    if (drop === null) return pickTo(at, at);
+                    const copy = m.ctrlKey || m.altKey;
+                    if (!copy && drop >= first && drop <= last) return;
+                    const said = inlineText.value.slice(first, last);
+                    const to = copy || drop < first ? drop : drop - (last - first);
+                    const drawn = () => {
+                      pickTo(to, to);
+                      typedHow.current = "insertFromDrop";
+                      document.execCommand("insertText", false, said);
+                      typedHow.current = null;
+                      pickTo(to, to + said.length);
+                    };
+                    if (copy) return drawn();
+                    typedHow.current = "deleteByDrag";
+                    document.execCommand("delete");
+                    typedHow.current = null;
+                    requestAnimationFrame(drawn);
+                  };
+                  window.addEventListener("mousemove", carry, true);
+                  window.addEventListener("mouseup", put, true);
+                  return;
+                }
+                let held = unit(at);
+                if (e.shiftKey) {
+                  const from = el.selectionDirection === "backward" ? el.selectionEnd : el.selectionStart;
+                  held = [from, from];
+                  pickTo(from, at);
+                } else pickTo(held[0], held[1]);
+                const move = (m: MouseEvent) => {
+                  const [a, b] = unit(pressedAt(m));
+                  if (a < held[0]) pickTo(held[1], a);
+                  else pickTo(held[0], Math.max(b, held[1]));
+                };
+                const up = () => {
+                  window.removeEventListener("mousemove", move, true);
+                  window.removeEventListener("mouseup", up, true);
+                  // (What keeps the caret in sight listens to the box.)
+                  el.dispatchEvent(new PointerEvent("pointerup"));
+                };
+                window.addEventListener("mousemove", move, true);
+                window.addEventListener("mouseup", up, true);
+              };
+              /** The keys that go by lines, by the page's: up, down, a line's
+               * start and its end. */
+              const byLines = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+                if (e.nativeEvent.isComposing || e.altKey || lines.length === 0) return false;
+                const jump = e.key === "Home" || e.key === "End";
+                if (!(e.key === "ArrowUp" || e.key === "ArrowDown" || jump)) {
+                  upDownX.current = null;
+                  return false;
+                }
+                if (e.ctrlKey || e.metaKey) return false;
+                const el = e.currentTarget;
+                const back = el.selectionDirection === "backward";
+                const [from, to] = back ? [el.selectionEnd, el.selectionStart] : [el.selectionStart, el.selectionEnd];
+                const on = lineOf(lines, to);
+                let next: number;
+                if (jump) {
+                  next = e.key === "Home" ? lines[on]!.from : lineEnd(lines, on);
+                  upDownX.current = null;
+                } else {
+                  const by = e.key === "ArrowUp" ? -1 : 1;
+                  const start = !e.shiftKey && from !== to ? (by < 0 ? Math.min(from, to) : Math.max(from, to)) : to;
+                  const x = upDownX.current ?? caretAt(lines, start)?.x ?? 0;
+                  next = lineStep(lines, start, by, x);
+                  upDownX.current = x;
+                }
+                e.preventDefault();
+                pickTo(e.shiftKey ? from : next, next);
+                return true;
+              };
+              const matrix = (x: number, y: number) =>
+                `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e + t.a * x + t.c * y) * z}, ${view.y + (t.f + t.b * x + t.d * y) * z})`;
+              const caretPlace = laid ? caretAt(lines, inlinePick[2] ? inlinePick[0] : inlinePick[1]) : null;
+              const dropPlace = inlineDrop !== null ? caretAt(lines, inlineDrop) : null;
               const handed = isPagesOwn(face)
                 ? []
                 : [face, own]
                     .map((n) => (isPagesOwn(n) ? n : pageFamily(n, (f) => session.font_file(f))))
                     .filter((n) => n !== null);
               return (
+                <>
+                {dropPlace && (
+                  <div className="text-pick" aria-hidden="true" style={{ transform: matrix(0, 0) }}>
+                    <b
+                      style={{
+                        left: dropPlace.x - 1 / Math.max(scale, 1e-6),
+                        top: dropPlace.top,
+                        width: 2 / Math.max(scale, 1e-6),
+                        height: dropPlace.height,
+                        background: caret,
+                      }}
+                    />
+                  </div>
+                )}
+                {laid && (
+                  <div className="text-pick" aria-hidden="true" style={{ transform: matrix(0, 0) }}>
+                    {inlinePick[0] !== inlinePick[1] ? (
+                      <>
+                        {pickBoxes(lines, inlinePick[0], inlinePick[1]).map(([x, y, w, h], i) => (
+                          <i key={i} style={{ left: x, top: y, width: w, height: h }} />
+                        ))}
+                        {caretPlace && (
+                          <b className="text-caret at-pick" style={{ left: caretPlace.x, top: caretPlace.top, width: 0, height: caretPlace.height }} />
+                        )}
+                      </>
+                    ) : (
+                      caretPlace && (
+                        <b
+                          // (Begun anew as it moves, so that it shows there.)
+                          key={`${inlinePick[1]} ${inlineText.value.length}`}
+                          className="text-caret"
+                          style={{
+                            left: caretPlace.x - 0.6 / Math.max(scale, 1e-6),
+                            top: caretPlace.top,
+                            width: 1.4 / Math.max(scale, 1e-6),
+                            height: caretPlace.height,
+                            background: caret,
+                          }}
+                        />
+                      )
+                    )}
+                  </div>
+                )}
                 <textarea
                   ref={inlineRef}
-                  className={mirrored ? "inline-text" : "inline-text as-typed"}
+                  className={mirrored ? "inline-text" : laid ? "inline-text laid" : "inline-text as-typed"}
+                  onMouseDown={lines.length > 0 ? pressInText : undefined}
+                  onPaste={(e) => {
+                    const html = e.clipboardData.getData("text/html");
+                    if (html && pasteStyled(html, e.clipboardData.getData("text/plain"))) e.preventDefault();
+                  }}
                   aria-label="Text on canvas"
                   // The box's own menu, of the words picked in it: let on
                   // to the canvas, its Copy, Cut and Delete took the
@@ -27065,7 +27403,20 @@ export function App() {
                     // colour on whichever of near-black and white they read
                     // on: on the panel's colour, black words were all but
                     // gone on the dark theme, and white ones on the light.
-                    ...(mirrored ? {} : { color: caret, background: onColour(caret) }),
+                    ...(mirrored || laid ? {} : { color: caret, background: onColour(caret) }),
+                    // Over the page's own words, as large as they are, and
+                    // itself nothing to see.
+                    ...(laid
+                      ? {
+                          transform: matrix(Math.min(0, selLocal[0]), Math.min(0, selLocal[1])),
+                          width: Math.max(selLocal[2] - selLocal[0], spec.size / 4),
+                          height: selLocal[3] - selLocal[1],
+                          paddingLeft: 0,
+                          paddingRight: 0,
+                          caretColor: "transparent",
+                          letterSpacing: 0,
+                        }
+                      : {}),
                   }}
                   onChange={(e) => {
                     const box = e.target;
@@ -27081,9 +27432,10 @@ export function App() {
                     typeInlineText(
                       said,
                       caret,
-                      (e.nativeEvent as InputEvent).inputType,
+                      typedHow.current ?? (e.nativeEvent as InputEvent).inputType,
                     );
                     inlineSel.current = [e.target.selectionStart, e.target.selectionEnd];
+                    setInlinePick([...inlineSel.current, false]);
                   }}
                   onCompositionStart={() => {
                     composing.current = "begun";
@@ -27099,7 +27451,14 @@ export function App() {
                     if (inlineText?.start !== undefined) setInlineText((t) => (t ? { ...t, start: undefined } : t));
                   }}
                   onSelect={(e) => {
-                    inlineSel.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd];
+                    const el = e.currentTarget;
+                    inlineSel.current = [el.selectionStart, el.selectionEnd];
+                    const back = el.selectionDirection === "backward";
+                    setInlinePick((was) =>
+                      was[0] === el.selectionStart && was[1] === el.selectionEnd && was[2] === back
+                        ? was
+                        : [el.selectionStart, el.selectionEnd, back],
+                    );
                   }}
                   onBlur={(e) => {
                     // The window put aside, not the box: another tab or
@@ -27149,6 +27508,11 @@ export function App() {
                       stepInline(fired === "undo");
                       return;
                     }
+                    if (/^(Arrow|Home|End|Page)/.test(e.key)) typedRun.current = null;
+                    if (laid && byLines(e)) {
+                      e.stopPropagation();
+                      return;
+                    }
                     // A tab is typed, for a price beside its dish: it went on
                     // to the panel, and what was typed next to the tools.
                     if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.nativeEvent.isComposing) {
@@ -27167,6 +27531,7 @@ export function App() {
                     if (!passesChord(e)) e.stopPropagation();
                   }}
                 />
+                </>
               );
             })()}
           {/* Everything else picked is outlined too, more faintly: with
@@ -29012,6 +29377,15 @@ export function App() {
                   anchorsNow={heldAnchors().length}
                   onShapeAnchors={tool === "Node" && heldAnchors().length > 0 ? shapeAnchors : undefined}
                   onAlongAt={(to) => session?.along_start(selectedLayer.id, to)}
+                  onAlongTurn={() => {
+                    if (!session || !selectedLayer) return;
+                    try {
+                      session.turn_along(selectedLayer.id);
+                      refresh(session);
+                    } catch (err) {
+                      alert(`Other side: ${said(err)}`);
+                    }
+                  }}
                   onAlong={(shape) => {
                     if (!session || !selectedLayer) return;
                     if (shape === null) {
@@ -33729,6 +34103,8 @@ interface KindPropsProps {
   /** Where text along a path starts to stand at its start (0), its middle
    * (0.5) or its end (1). */
   onAlongAt: (to: number) => number | undefined;
+  /** Text along a path to its other side: into a circle it went round. */
+  onAlongTurn: () => void;
   /** The Node tool's anchors held, and what makes them smooth or corners;
    * none where none are held. */
   anchorsNow: number;
@@ -33798,6 +34174,7 @@ function KindProps({
   fonts,
   shapes,
   onAlong,
+  onAlongTurn,
   onAlongAt,
   anchorsNow,
   onShapeAnchors,
@@ -34833,10 +35210,13 @@ function KindProps({
               ["Justify", "textJustify", "Justify text"],
             ] as const
           ).map(([mode, icon, title]) => {
-            const set = (t.align ?? "Left") === mode;
+            // Of the paragraphs picked in, where some are.
+            const range = t.along ? null : selection();
+            const now = alignSays(t, range);
+            const set = now === mode;
             // (Not so of all that are picked: pressed, it is made so.)
             const from: NodeKind = { Text: { ...t, align: mode === "Left" ? "Right" : "Left" } };
-            const mixed = set && varies(from, kind);
+            const mixed = set && !range && varies(from, kind);
             return (
             <button
               key={mode}
@@ -34850,7 +35230,9 @@ function KindProps({
                 // it is started where that puts it on the path.
                 const along =
                   t.along && mode !== "Justify" ? onAlongAt(mode === "Center" ? 0.5 : mode === "Right" ? 1 : 0) : undefined;
-                if (!set || (along !== undefined && Math.abs(along - t.along_offset) > 0.01))
+                if (!t.along && (range || !set)) {
+                  if (!set) onEdit({ Text: alignOver(t, range, mode) }, false);
+                } else if (!set || (along !== undefined && Math.abs(along - t.along_offset) > 0.01))
                   onEdit({ Text: { ...t, align: mode, ...(along !== undefined ? { along_offset: along } : {}) } }, false);
                 else if (mixed) onEdit(kind, false, from);
               }}
@@ -34865,13 +35247,17 @@ function KindProps({
         }))}
         {slider(
           "Letter spacing",
-          t.letter_spacing ?? 0,
+          // Of the letters picked, where some are: two of them, and it is
+          // the room between the two.
+          (() => {
+            const range = selection();
+            const block = t.letter_spacing ?? 0;
+            return (range ? rangeSays(t.text, t.runs ?? [], range[0], range[1], "letter_spacing", block) : undefined) ?? block;
+          })(),
           -0.1,
           0.5,
           0.01,
-          (v) => ({
-            Text: { ...t, letter_spacing: v },
-          }),
+          (v) => (selection() ? styled({ letter_spacing: v }) : { Text: { ...t, letter_spacing: v } }),
         )}
         {slider(
           "Paragraph spacing",
@@ -35153,6 +35539,16 @@ function KindProps({
               </option>
             ))}
           </select>
+          {t.along && (
+            <button
+              type="button"
+              className="mask-button"
+              title="Set it on the path's other side, running the other way: inside a circle, it reads along the foot"
+              onClick={onAlongTurn}
+            >
+              Other side
+            </button>
+          )}
         </div>
         {t.along &&
           slider("Path offset", t.along_offset, 0, 2000, 1, (v) => ({

@@ -10,6 +10,7 @@
 use ab_glyph::{Font, FontRef, ScaleFont};
 use chitrakar_color::AuthoredColor;
 use chitrakar_doc::{TextSpec, VectorShape};
+pub use rustybuzz::ttf_parser;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
@@ -81,6 +82,76 @@ pub fn glyphs_a_reader_may_ask(face_bytes: &[u8], text: &str) -> std::collection
         }
     }
     out
+}
+
+/// How a face sets some text where all it does is to stand each letter's
+/// own glyph beside the last, a little nearer or farther by the two of them.
+#[derive(Debug, Clone, Default)]
+pub struct PlainSetting {
+    /// Each character's glyph.
+    pub glyphs: std::collections::BTreeMap<char, u16>,
+    /// What two glyphs together add to the first one's advance, in the
+    /// face's units; nought for a pair met and not moved.
+    pub kerning: std::collections::BTreeMap<(u16, u16), i16>,
+}
+
+/// Lay `text` to what `plain` holds of a face, and say whether it is set
+/// as plainly as that: no ligature, no mark, no letter shaped by those
+/// beside it. A face for such text needs its kerning said and nothing more.
+pub fn set_plainly(face_bytes: &[u8], text: &str, plain: &mut PlainSetting) -> bool {
+    let Some(face) = rustybuzz::Face::from_slice(face_bytes, 0) else {
+        return false;
+    };
+    for line in text.split('\n').filter(|l| !l.is_empty()) {
+        let line = line.replace('\t', " ");
+        let scripts = script_runs(&line);
+        let whole = (scripts.len() > 1).then_some((0, line.len()));
+        for (from, to) in scripts.iter().copied().chain(whole) {
+            let part = &line[from..to];
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(part);
+            let shaped = rustybuzz::shape(&face, &[], buffer);
+            let (infos, at) = (shaped.glyph_infos(), shaped.glyph_positions());
+            if infos.len() != part.chars().count() {
+                return false;
+            }
+            // Where each begins: a face may move a letter by its own place or
+            // by the width of the one before it, or half by each.
+            let mut pen = 0;
+            for (i, (k, c)) in part.char_indices().enumerate() {
+                let Some(own) = face.glyph_index(c) else {
+                    return false;
+                };
+                let (g, p) = (&infos[i], &at[i]);
+                if g.glyph_id != u32::from(own.0)
+                    || g.cluster as usize != k
+                    || (p.y_offset, p.y_advance) != (0, 0)
+                    || (i == 0 && p.x_offset != 0)
+                {
+                    return false;
+                }
+                plain.glyphs.insert(c, own.0);
+                let wide = i32::from(face.glyph_hor_advance(own).unwrap_or(0));
+                let begins = pen + p.x_offset;
+                pen += p.x_advance;
+                let next = pen + at.get(i + 1).map_or(0, |n| n.x_offset);
+                let Ok(by) = i16::try_from(next - begins - wide) else {
+                    return false;
+                };
+                match infos.get(i + 1) {
+                    Some(next) => {
+                        let pair = (own.0, next.glyph_id as u16);
+                        if *plain.kerning.entry(pair).or_insert(by) != by {
+                            return false;
+                        }
+                    }
+                    None if by != 0 => return false,
+                    None => {}
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The same for each stretch of a block a reader shapes on its own: a
@@ -2199,16 +2270,21 @@ fn tab_stops(
     let bytes = spec.text.as_bytes();
     // (Of a block set to a width, a whole paragraph: part of one is a line it
     // was broken into.)
-    if spec.width > 0.0
-        && !(ends(at.checked_sub(1).and_then(|i| bytes.get(i))) && ends(bytes.get(at + line.len())))
-        || spec.along.is_some()
-        || spec.align == chitrakar_doc::TextAlign::Justify
+    // (Of a row broken into lines, the one that begins it may still reach its
+    // column.)
+    let broken = spec.width > 0.0
+        && !(ends(at.checked_sub(1).and_then(|i| bytes.get(i)))
+            && ends(bytes.get(at + line.len())));
+    if spec.along.is_some()
+        || spec.align_at(at) == chitrakar_doc::TextAlign::Justify
         || spec.text.get(at..at + line.len()) != Some(line)
         || (!spec.text.is_ascii() && unicode_bidi::BidiInfo::new(&spec.text, None).has_rtl())
     {
         return None;
     }
-    type Tables = Vec<(usize, usize, std::rc::Rc<Vec<f32>>, f32)>;
+    // Where it starts and ends, where its columns start and how wide it is,
+    // and the rows too long for it.
+    type Tables = Vec<(usize, usize, std::rc::Rc<Vec<f32>>, f32, Vec<usize>)>;
     thread_local! {
         static KEPT: std::cell::RefCell<Option<(String, Tables)>> =
             const { std::cell::RefCell::new(None) };
@@ -2220,48 +2296,80 @@ fn tab_stops(
         .map(|run| std::ptr::from_ref(fonts_for(&spec.styling_under(run))) as usize)
         .collect();
     let key = format!(
-        "{}|{faces:?}|{}|{}{}|{}|{scale}|{:?}",
-        spec.text, spec.size, spec.bold, spec.italic, spec.letter_spacing, spec.runs
+        "{}|{faces:?}|{}|{}{}|{}|{scale}|{:?}|{}|{:?}",
+        spec.text,
+        spec.size,
+        spec.bold,
+        spec.italic,
+        spec.letter_spacing,
+        spec.runs,
+        spec.width,
+        spec.list
     );
+    // (A list's items are set in by their bullets as well.)
+    let listed =
+        spec.list != chitrakar_doc::TextList::None || spec.runs.iter().any(|r| r.list.is_some());
+    let room = if spec.width > 0.0 {
+        spec.width * scale - if listed { 2.5 * spec.size * scale } else { 0.0 }
+    } else {
+        f32::MAX
+    };
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.as_ref().is_none_or(|(k, _)| *k != key) {
             let gap = spec.size.max(0.1) * scale;
             let mut tables: Tables = Vec::new();
-            // (Where it starts, its columns' widths, and its rows' last cells:
-            // which column each is in, and how wide.)
-            type Open = Option<(usize, Vec<f32>, Vec<(usize, f32)>)>;
+            // (Where it starts, and each row of it: where that starts and its
+            // cells' widths.)
+            type Open = Option<(usize, Vec<(usize, Vec<f32>)>)>;
             let mut open: Open = None;
             let mut from = 0usize;
             let mut close = |open: &mut Open, end: usize| {
-                if let Some((start, widest, last)) = open.take() {
+                let Some((start, mut rows)) = open.take() else {
+                    return;
+                };
+                // A block set to a width may be too narrow for a row or two:
+                // the longest is left out, and broken into lines, until the
+                // rest has room. (One long dish took every price out of its
+                // column.)
+                let mut long = Vec::new();
+                while !rows.is_empty() {
+                    let columns = rows.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
                     let mut stops = vec![0f32];
-                    for w in widest {
-                        stops.push(stops[stops.len() - 1] + w + gap);
+                    for k in 1..columns {
+                        // (The last of a row holds nothing after it apart.)
+                        let widest = rows
+                            .iter()
+                            .filter(|(_, c)| c.len() > k)
+                            .map(|(_, c)| c[k - 1])
+                            .fold(0f32, f32::max);
+                        stops.push(stops[k - 1] + widest + gap);
                     }
-                    let whole = last.iter().map(|(k, w)| stops[*k] + w).fold(0f32, f32::max);
-                    tables.push((start, end, std::rc::Rc::new(stops), whole));
+                    let reach = |c: &[f32]| stops[c.len() - 1] + c.last().copied().unwrap_or(0.0);
+                    let whole = rows.iter().map(|(_, c)| reach(c)).fold(0f32, f32::max);
+                    if whole <= room {
+                        tables.push((start, end, std::rc::Rc::new(stops), whole, long));
+                        return;
+                    }
+                    // The one that holds the columns apart the most: the
+                    // widest in all its cells.
+                    let all = |c: &[f32]| c.iter().sum::<f32>();
+                    let most = (0..rows.len())
+                        .max_by(|a, b| all(&rows[*a].1).total_cmp(&all(&rows[*b].1)))
+                        .unwrap_or(0);
+                    long.push(rows.remove(most).0);
                 }
             };
             for row in spec.text.split('\n') {
                 if row.contains('\t') {
-                    let (_, widest, last) =
-                        open.get_or_insert_with(|| (from, Vec::new(), Vec::new()));
+                    let (_, rows) = open.get_or_insert_with(|| (from, Vec::new()));
                     let mut cell_at = from;
-                    let cells: Vec<&str> = row.split('\t').collect();
-                    for (k, cell) in cells.iter().enumerate() {
-                        let w = shape_line_in(cell, cell_at, spec, scale, None).1;
-                        // (The last of a row holds nothing after it apart.)
-                        if k + 1 == cells.len() {
-                            last.push((k, w));
-                            break;
-                        }
-                        match widest.get_mut(k) {
-                            Some(most) => *most = most.max(w),
-                            None => widest.push(w),
-                        }
+                    let mut cells = Vec::new();
+                    for cell in row.split('\t') {
+                        cells.push(shape_line_in(cell, cell_at, spec, scale, None).1);
                         cell_at += cell.len() + 1;
                     }
+                    rows.push((from, cells));
                 } else {
                     close(&mut open, from);
                 }
@@ -2271,15 +2379,29 @@ fn tab_stops(
             *kept = Some((key, tables));
         }
         let (_, tables) = kept.as_ref()?;
-        // (A list's items are set in by their bullets as well.)
-        let listed = spec.list != chitrakar_doc::TextList::None
-            || spec.runs.iter().any(|r| r.list.is_some());
-        let room = spec.width * scale - if listed { 2.5 * spec.size * scale } else { 0.0 };
-        tables
+        let (_, _, stops, whole, long) = tables
             .iter()
-            .find(|(start, end, ..)| (*start..*end).contains(&at))
-            .filter(|(_, _, _, whole)| spec.width <= 0.0 || *whole <= room)
-            .map(|(_, _, stops, whole)| (stops.clone(), *whole))
+            .find(|(start, end, ..)| (*start..*end).contains(&at))?;
+        if !broken && !long.contains(&at) {
+            return Some((stops.clone(), *whole));
+        }
+        // What a long row is broken into: the line with its first tab goes on
+        // from the column where it has room to.
+        let row = spec.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        if !broken || !long.contains(&row) || spec.text[row..at].contains('\t') {
+            return None;
+        }
+        let mut cell_at = at;
+        for (k, cell) in line.split('\t').enumerate() {
+            let w = shape_line_in(cell, cell_at, spec, scale, None).1;
+            let (from, to) = (stops.get(k)?, stops.get(k + 1).copied().unwrap_or(room));
+            let last = line[cell_at - at + cell.len()..].is_empty();
+            if from + w > if last { room } else { to } {
+                return None;
+            }
+            cell_at += cell.len() + 1;
+        }
+        Some((stops.clone(), *whole))
     })
 }
 
@@ -2313,7 +2435,6 @@ fn shape_line_in(
     scale: f32,
     way: Option<ParagraphWay>,
 ) -> (Vec<Shaped>, f32) {
-    let track = tracking(spec, scale);
     let mut glyphs = Vec::new();
     let mut pen = 0f32;
     // A block with no runs is one piece: the common case pays nothing
@@ -2433,8 +2554,8 @@ fn shape_line_in(
     }
     // The last glyph's tracking is not part of the line's width: nothing
     // follows it to be spaced from.
-    if !glyphs.is_empty() {
-        pen -= track;
+    if let (false, Some((_, _, run, _))) = (glyphs.is_empty(), pieces.last()) {
+        pen -= track_of(spec, *run, scale);
     }
     (glyphs, pen.max(0.0))
 }
@@ -3136,7 +3257,7 @@ fn line_start(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
     let slack = l.width - l.room.0 - l.room.1 - l.indents[line_no] - l.widths[line_no];
     l.room.0
         + l.indents[line_no]
-        + match spec.align {
+        + match l.aligns[line_no] {
             chitrakar_doc::TextAlign::Left => 0.0,
             // A justified line fills the width; one that is not filled — a
             // paragraph's last, a line with no space — sits where its
@@ -3175,7 +3296,7 @@ fn line_start(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
 /// at its own width, "1 250 €" stood tight in a line spread wide, and the
 /// same line in an SVG ran past its column by the share each took there.
 fn word_gap(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
-    if spec.align != chitrakar_doc::TextAlign::Justify || spec.width <= 0.0 {
+    if l.aligns[line_no] != chitrakar_doc::TextAlign::Justify || spec.width <= 0.0 {
         return 0.0;
     }
     let (line, at) = &l.lines[line_no];
@@ -3585,7 +3706,8 @@ fn along_glyphs(spec: &TextSpec, scale: f32) -> (Vec<AlongGlyph>, String) {
 /// Where text along a path starts to stand at the path's start, its
 /// middle or its end (`to` nought, a half or one), as `along_offset`. A
 /// closed path has neither end: it starts, is centred or ends at its top,
-/// which is where words round a circle are looked for.
+/// which is where words round a circle are looked for; at its foot where
+/// the words stand inside it, since they read upright there.
 pub fn along_start(spec: &TextSpec, to: f32) -> Option<f32> {
     let line = spec.text.replace('\n', " ");
     let (points, closed) = guide_points(spec)?;
@@ -3606,13 +3728,25 @@ pub fn along_start(spec: &TextSpec, to: f32) -> Option<f32> {
     // stretch of it, which may go over where the path starts and ends. (A
     // rectangle's start is a corner of its top, and words were centred on
     // the corner.)
-    let high = guide.points.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+    let n = guide.points.len();
+    let turns: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (guide.points[i], guide.points[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    let up = if turns < 0.0 { -1.0 } else { 1.0 };
+    let high = guide
+        .points
+        .iter()
+        .map(|p| p[1] * up)
+        .fold(f32::MAX, f32::min);
     let near = (total * 1e-3).max(1e-3);
     const PARTS: usize = 1000;
     let level = |i: usize| {
         guide
             .at(total * (i % PARTS) as f32 / PARTS as f32)
-            .is_some_and(|(p, _)| p[1] - high <= near)
+            .is_some_and(|(p, _)| p[1] * up - high <= near)
     };
     let (mut best, mut run) = ((0usize, 0usize), 0usize);
     for i in 0..PARTS * 2 {
@@ -4267,6 +4401,118 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
     }
 }
 
+/// Where a block's caret stands and what a pick in it covers, line by line,
+/// for an editor that draws them over the block itself: each line as
+/// `[from, to, top, height, carets.., lefts.., rights..]` in the block's own
+/// pixels, its text from `from` to `to` counted as a page's script counts
+/// (UTF-16), a caret before each letter and one past the last, and each
+/// letter's two sides. Nothing for text along a path.
+pub fn caret_lines(spec: &TextSpec) -> Vec<f32> {
+    if spec.along.is_some() {
+        return Vec::new();
+    }
+    let l = layout(spec, 1.0);
+    let mut out = Vec::new();
+    // How many of the script's letters come before a line's first.
+    let (mut counted, mut units) = (0usize, 0usize);
+    let mut units_to = |at: usize| {
+        units += spec.text[counted..at].encode_utf16().count();
+        counted = at;
+        units
+    };
+    for (line_no, (line, at)) in l.lines.iter().enumerate() {
+        // With the space it was broken at, which the line leaves out.
+        let next = match l.lines.get(line_no + 1) {
+            Some((_, n)) if spec.text.as_bytes().get(n - 1) == Some(&b'\n') => n - 1,
+            Some((_, n)) => *n,
+            None => spec.text.len(),
+        };
+        let from = units_to(*at);
+        let letters: Vec<(usize, char)> = spec.text[*at..next].char_indices().collect();
+        let (shaped, start, width) = set_line(spec, &l, line_no, 1.0);
+        let shaped: Vec<&Shaped> = shaped.iter().filter(|g| !g.marker).collect();
+        // Each letter's sides, by the glyphs that stand for it: those of one
+        // cluster share what it covers.
+        let clusters: std::collections::BTreeSet<usize> =
+            shaped.iter().map(|g| g.cluster).collect();
+        let mut boxes: std::collections::BTreeMap<usize, (f32, f32, bool)> = Default::default();
+        let order = in_reading_order_in(line, *at, spec, None);
+        for g in &shaped {
+            let leftward = order
+                .iter()
+                .any(|(f, t, _, rtl)| *rtl && (*f..*t).contains(&g.cluster));
+            let (a, b) = (start + g.x, start + g.x + g.advance);
+            let one = boxes
+                .entry(g.cluster)
+                .or_insert((f32::MAX, f32::MIN, leftward));
+            *one = (one.0.min(a), one.1.max(b), one.2 || leftward);
+        }
+        let rtl = paragraph_reads_leftward(spec, *at, line);
+        let end = if rtl { start } else { start + width };
+        let mut sides: Vec<(f32, f32, bool)> = Vec::with_capacity(letters.len());
+        for (i, _) in &letters {
+            let Some((&c, &(a, b, leftward))) = boxes.range(..=*i).next_back() else {
+                sides.push((end, end, rtl));
+                continue;
+            };
+            if *i >= line.len() {
+                sides.push((end, end, rtl));
+                continue;
+            }
+            // Which of its cluster's letters it is.
+            let stop = clusters
+                .range(c + 1..)
+                .next()
+                .copied()
+                .unwrap_or(line.len());
+            let of = line[c..stop].chars().count().max(1) as f32;
+            let k = line[c..*i].chars().count() as f32;
+            let (a, b) = if leftward {
+                (b - (b - a) * (k + 1.0) / of, b - (b - a) * k / of)
+            } else {
+                (a + (b - a) * k / of, a + (b - a) * (k + 1.0) / of)
+            };
+            sides.push((a, b, leftward));
+        }
+        let n: usize = letters.iter().map(|(_, c)| c.len_utf16()).sum();
+        let height = l.tops.get(line_no + 1).map_or(l.height, |t| *t) - l.tops[line_no];
+        // (An empty line is as tall as what is styled where it stands.)
+        let within = line.len().max(usize::from(*at < spec.text.len()));
+        let tallest = pieces_in(spec, *at, within)
+            .into_iter()
+            .map(|(_, _, run)| spec.styling_under(run.map(|r| &spec.runs[r])).size)
+            .fold(0f32, f32::max);
+        let tallest = if tallest > 0.0 { tallest } else { spec.size };
+        let head = [
+            from as f32,
+            (from + n) as f32,
+            l.tops[line_no],
+            tallest.max(1.0).min(height.max(1.0) * 2.0),
+        ];
+        out.extend(head);
+        // (A letter past the first plane is two of the script's: its caret
+        // and its sides are said twice.)
+        let twice = |i: usize| std::iter::repeat_n(i, letters[i].1.len_utf16());
+        let each: Vec<usize> = (0..letters.len()).flat_map(twice).collect();
+        out.extend(each.iter().map(|i| {
+            let (a, b, leftward) = sides[*i];
+            if leftward {
+                b
+            } else {
+                a
+            }
+        }));
+        out.push(match sides.last() {
+            Some((a, _, true)) => *a,
+            Some((_, b, false)) => *b,
+            None => end,
+        });
+        out.extend(each.iter().map(|i| sides[*i].0));
+        out.extend(each.iter().map(|i| sides[*i].1));
+    }
+    out
+}
+
 /// A rasterized text block: alpha coverage (0..=1) at natural size.
 pub struct TextRaster {
     pub width: u32,
@@ -4703,6 +4949,8 @@ struct Layout {
     /// How far each line is set in, past its markers: those of a list's
     /// items, all as far; nothing for a line that is in none.
     indents: Vec<f32>,
+    /// How each line is set across the block: as its paragraph is.
+    aligns: Vec<chitrakar_doc::TextAlign>,
     /// The marker each line starts with: a list item's first line has its
     /// item's, every other line none.
     marks: Vec<Option<Mark>>,
@@ -4777,6 +5025,15 @@ fn layout(spec: &TextSpec, scale: f32) -> Layout {
             y += gap;
         }
     }
+    // (Of a line that goes on the paragraph before, what that is.)
+    let mut aligns: Vec<chitrakar_doc::TextAlign> = Vec::with_capacity(lines.len());
+    for (_, at) in &lines {
+        let begins = *at == 0 || spec.text.as_bytes()[at - 1] == b'\n';
+        aligns.push(match aligns.last() {
+            Some(last) if !begins => *last,
+            _ => spec.align_at(*at),
+        });
+    }
     Layout {
         height: tops.last().map_or(step, |t| t + last).max(1.0),
         tops,
@@ -4787,6 +5044,7 @@ fn layout(spec: &TextSpec, scale: f32) -> Layout {
         wrap: spec.width.max(0.0) * scale,
         room,
         indents,
+        aligns,
         marks,
     }
 }
@@ -4809,7 +5067,22 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
         0.0
     };
     let lists = spec.paragraph_lists();
-    let track = tracking(spec, scale);
+    // The tracking after the letter at a byte: of the run it is in, where any
+    // is spaced or sized by itself.
+    let uneven = spec
+        .runs
+        .iter()
+        .any(|r| r.letter_spacing.is_some() || r.size.is_some());
+    let even = tracking(spec, scale);
+    let track_at = |at: usize| {
+        if !uneven {
+            return even;
+        }
+        let run = pieces_in(spec, at.min(spec.text.len().saturating_sub(1)), 1)
+            .first()
+            .and_then(|p| p.2);
+        track_of(spec, run, scale)
+    };
     let mut out = Vec::new();
     let mut para_at = 0usize; // where the paragraph begins in the block
     for (paragraph, list) in spec.text.split('\n').zip(lists) {
@@ -4846,11 +5119,17 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
             // last letter and after the space: measured without it, a
             // tracked paragraph wrapped past its width and was right- and
             // centre-aligned against the wider block.
+            let (before, after) = if pos == 0 {
+                (0.0, 0.0)
+            } else {
+                let space = para_at + pos - 1;
+                (track_at(space.saturating_sub(1)), track_at(space))
+            };
             let joined = space
                 + if word.is_empty() {
-                    track
+                    before
                 } else {
-                    w + 2.0 * track
+                    w + before + after
                 };
             let end = pos + word.len();
             let width = |from: usize, to: usize| {
@@ -4937,8 +5216,11 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                 // left of this one first, as a browser's does: "Hello"
                 // and then a run of Chinese left the rest of the line
                 // empty.
-                let room = limit - used - space - 2.0 * track;
-                match (room > 0.0).then(|| fill(pos, room)) {
+                let room = limit - used - space - before - after;
+                // (Not at a tab: a price goes down with the last word of its
+                // dish, and not by itself to the start of a line.)
+                let held = word.contains('\t') && w <= limit;
+                match (room > 0.0 && !held).then(|| fill(pos, room)) {
                     Some(Fill::At(c)) => {
                         out.push((
                             paragraph[start..hung(paragraph, c)].to_string(),
@@ -5324,6 +5606,14 @@ fn line_step(font: &impl ScaleFont<&'static FontRef<'static>>, spec: &TextSpec) 
 /// Tracking in raster pixels. Quoted in ems, so it follows the size.
 fn tracking(spec: &TextSpec, scale: f32) -> f32 {
     spec.letter_spacing * spec.size.max(0.1) * scale
+}
+
+/// The same of what one of the block's runs sets, or the block itself.
+fn track_of(spec: &TextSpec, run: Option<usize>, scale: f32) -> f32 {
+    match run {
+        Some(i) => tracking(&spec.styling_under(Some(&spec.runs[i])), scale),
+        None => tracking(spec, scale),
+    }
 }
 
 fn line_width(line: &str, at: usize, spec: &TextSpec, scale: f32) -> f32 {
@@ -5867,6 +6157,130 @@ mod tests {
             assert!((at(0) - at(1)).abs() < 1e-2, "{} {}", at(0), at(1));
             assert!(at(2) > at(0) + 50.0, "a line with none by itself");
         }
+    }
+
+    /// One row of a table too long for its block is broken into lines and the
+    /// others keep their columns, its own price in the same one where the
+    /// line it ends on has room; a paragraph begun with a tab leaves them be.
+    #[test]
+    fn one_long_row_leaves_the_others_their_columns() {
+        let long = "Slow roast shoulder of lamb with quite a lot said about it\t24";
+        let text = format!("Tea\t2.40\nEspresso\t3.10\n{long}\nWater\t1");
+        let mut s = spec(&text, 20.0);
+        s.width = 260.0;
+        let l = layout(&s, 1.0);
+        let after_tab = |k: usize| {
+            let (line, at) = &l.lines[k];
+            let b = line.find('\t').unwrap() + 1;
+            let (glyphs, _) = shape_line(line, *at, &s, 1.0);
+            glyphs.iter().find(|g| g.cluster == b).unwrap().x
+        };
+        let with: Vec<usize> = (0..l.lines.len())
+            .filter(|k| l.lines[*k].0.contains('\t'))
+            .collect();
+        assert_eq!(with.len(), 4, "{:?}", l.lines);
+        let at: Vec<f32> = with.iter().map(|k| after_tab(*k)).collect();
+        assert!((at[0] - at[1]).abs() < 1e-3 && (at[0] - at[3]).abs() < 1e-3);
+        assert!(at[0] > 90.0, "{at:?}");
+        assert!(l.widths.iter().all(|w| *w <= 260.5), "{:?}", l.widths);
+        let begun = format!("Tea\t2.40\nEspresso\t3.10\n\t{}", "word ".repeat(20));
+        let mut t = spec(&begun, 20.0);
+        t.width = 260.0;
+        let (glyphs, _) = shape_line(&layout(&t, 1.0).lines[0].0, 0, &t, 1.0);
+        assert!((glyphs.iter().find(|g| g.cluster == 4).unwrap().x - at[0]).abs() < 1e-3);
+    }
+
+    /// The caret stands before each letter where the page has it, counted as
+    /// a script counts, a line's end past its last, and in a word read
+    /// leftward on each letter's right.
+    #[test]
+    fn a_caret_stands_where_the_letters_are() {
+        type Line = (usize, usize, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>);
+        let read = |s: &TextSpec| -> Vec<Line> {
+            let v = caret_lines(s);
+            let (mut out, mut at) = (Vec::new(), 0);
+            while at < v.len() {
+                let n = (v[at + 1] - v[at]) as usize;
+                let part = |k: usize, m: usize| v[at + k..at + k + m].to_vec();
+                out.push((
+                    v[at] as usize,
+                    v[at + 1] as usize,
+                    v[at + 2],
+                    v[at + 3],
+                    part(4, n + 1),
+                    part(5 + n, n),
+                    part(5 + n * 2, n),
+                ));
+                at += 5 + n * 3;
+            }
+            out
+        };
+        let mut s = spec("Heading\nan item 😀 of a list\n\nTea\t2.40", 20.0);
+        let mut run = chitrakar_doc::StyleRun::over(0, 7);
+        run.size = Some(48.0);
+        s.runs.push(run);
+        s.width = 120.0;
+        let lines = read(&s);
+        let whole = s.text.encode_utf16().count();
+        assert_eq!((lines[0].0, lines[0].1, lines[0].3), (0, 7, 48.0));
+        assert_eq!(lines.last().unwrap().1, whole);
+        // Each goes on where the last left off, but for a line break.
+        for w in lines.windows(2) {
+            assert!(w[1].0 - w[0].1 <= 1 && w[1].2 > w[0].2 + 15.0, "{w:?}");
+        }
+        for (_, _, _, height, carets, lefts, rights) in &lines {
+            assert!(*height > 10.0);
+            assert!(carets.windows(2).all(|c| c[1] >= c[0]), "{carets:?}");
+            assert!(lefts.iter().zip(rights).all(|(a, b)| b >= a));
+        }
+        let empty = lines.iter().find(|l| l.0 == l.1).expect("the empty line");
+        assert_eq!((empty.3, empty.4.len()), (20.0, 1));
+        // A word that reads leftward.
+        let lines = read(&spec("ab שלום cd", 20.0));
+        let (.., carets, lefts, rights) = &lines[0];
+        assert_eq!(carets[3], rights[3]);
+        assert!(lefts[3] > lefts[6], "{lefts:?}");
+        assert!(read(&spec("", 20.0))[0].4.len() == 1);
+    }
+
+    /// A heading set in the middle over text set left, spread by its own
+    /// tracking, and two letters of the text brought together by hand.
+    #[test]
+    fn a_part_is_set_its_own_way() {
+        let text = "Title\nThe body is longer and goes on, AV too";
+        let mut s = spec(text, 20.0);
+        s.width = 300.0;
+        let plain = layout(&s, 1.0);
+        let mut run = chitrakar_doc::StyleRun::over(0, 5);
+        run.align = Some(chitrakar_doc::TextAlign::Center);
+        run.letter_spacing = Some(0.5);
+        s.runs.push(run);
+        let a = text.find("AV").unwrap();
+        let mut run = chitrakar_doc::StyleRun::over(a, a + 1);
+        run.letter_spacing = Some(-0.1);
+        s.runs.push(run);
+        let l = layout(&s, 1.0);
+        // Four gaps of half the size, none after the last letter.
+        assert!(
+            (l.widths[0] - plain.widths[0] - 40.0).abs() < 0.6,
+            "{:?}",
+            l.widths
+        );
+        let middle = line_start(&s, &l, 0) + l.widths[0] / 2.0;
+        assert!((middle - 150.0).abs() < 0.6, "{middle}");
+        assert_eq!(line_start(&s, &l, 1), 0.0);
+        let (line, at) = l.lines.iter().find(|l| l.0.contains("AV")).unwrap();
+        let x = |c: usize| {
+            let (glyphs, _) = shape_line(line, *at, &s, 1.0);
+            glyphs.iter().find(|g| g.cluster == c).unwrap().x
+        };
+        let k = line.find("AV").unwrap();
+        let wide = line_width("A", 0, &spec("A", 20.0), 1.0);
+        assert!((x(k + 1) - x(k) - (wide - 2.0)).abs() < 0.1);
+        // Justified under it, only the heading has no gaps.
+        s.align = chitrakar_doc::TextAlign::Justify;
+        let l = layout(&s, 1.0);
+        assert!(word_gap(&s, &l, 1) > 0.0 && word_gap(&s, &l, 0) == 0.0);
     }
 
     /// Some paragraphs of a block items of a list and the rest not: a heading
@@ -6621,10 +7035,10 @@ mod tests {
         assert!(wrap_room(&spec).unwrap().2 > 390.0);
     }
 
-    /// A line ends at a tab as at a space, the tab hanging past its edge:
-    /// counted in it, a line that just fit came out a word short.
+    /// A line ends at a wide space as at a plain one, the space hanging past
+    /// its edge: counted in it, a line that just fit came out a word short.
     #[test]
-    fn a_tab_at_a_lines_end_hangs() {
+    fn a_wide_space_at_a_lines_end_hangs() {
         let black = AuthoredColor::Srgb {
             r: 0.0,
             g: 0.0,
@@ -6641,7 +7055,8 @@ mod tests {
         let fits = measure(&whole).0 + 1.0;
         assert_eq!(
             lines("Soup of the day\t4.50 euro", fits),
-            ["Soup of the day", "4.50 euro"]
+            ["Soup of the", "day\t4.50 euro"],
+            "a price goes down with the last word of its dish"
         );
         assert_eq!(
             lines("Soup of the day\u{2003}4.50 euro", fits),
@@ -7409,6 +7824,8 @@ mod tests {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }];
         let last = faces(&words).pop();
         assert_eq!(last, Some(own(true, "\u{644}\u{633}")));
@@ -8024,6 +8441,8 @@ mod tests {
             size: None,
             baseline: None,
             list: None,
+            letter_spacing: None,
+            align: None,
         }];
         let by = glyphs_by_stretch(&spec);
         let plain: std::collections::BTreeSet<u16> = "off"

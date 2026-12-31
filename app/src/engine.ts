@@ -424,6 +424,10 @@ export interface StyleRun {
   baseline?: number | null;
   /** What the paragraphs it is in are, where not as the block says. */
   list?: TextList | null;
+  /** Tracking of its own, in ems of its size. */
+  letter_spacing?: number | null;
+  /** How the paragraphs it is in are set, where not as the block is. */
+  align?: TextAlign | null;
 }
 
 export interface TextSpec {

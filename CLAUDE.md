@@ -174,12 +174,17 @@ and handles the vector Brush keeps of a stroke; and
 `app/e2e/develop.test.mjs` over `src/develop.ts`, the develop window's
 temperature scale, histogram and clipping; and
 `app/e2e/chitraFile.test.mjs` over `src/chitraFile.ts`, which joins and
-takes apart the ZIP of a document too large for the engine to hold twice.
+takes apart the ZIP of a document too large for the engine to hold twice; and
+`app/e2e/caretLines.test.mjs` over `src/caretLines.ts`, the caret and the pick in
+a block typed on the canvas: the engine says where they are (`text::caret_lines`),
+and a hidden box takes the keys.
 
 Fonts: the editor carries a few DejaVu faces, and the Font list ends in
 the computer's own. `app/src/localFonts.ts` asks for them (Chrome's
 `queryLocalFonts`, or the shell's `system_fonts.rs`), `FontDialog.tsx`
-shows them, and one used is registered with the engine
+shows them, a family's weights beside its plain and bold each as a family of
+its own (`withOthers`), and a variable font as plain ones, a cut each
+(`core/codecs/src/varied.rs`). One used is registered with the engine
 (`register_font_of`, out of a `.ttc` where it is in one) and kept in
 IndexedDB for the next visit. An SVG's text is set in whatever is
 registered, and `core/codecs/src/svg_labels.rs` turns a diagram's

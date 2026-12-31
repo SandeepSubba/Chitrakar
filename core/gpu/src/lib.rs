@@ -13922,6 +13922,8 @@ mod tests {
                     size: None,
                     baseline: None,
                     list: None,
+                    letter_spacing: None,
+                    align: None,
                 }];
             }),
             Transform::translation(8.0, 10.0),

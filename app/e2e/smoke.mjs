@@ -2552,8 +2552,7 @@ assert(
   );
   // A plain block is typed into an invisible box over its own letters.
   // One the box cannot lay out as the engine does — here, with space
-  // after its paragraphs — shows its text as typed, so the caret and the
-  // letters it is among agree.
+  // after its paragraphs — has its caret drawn by the engine's own lines.
   const opened = async () => {
     await page.mouse.dblclick(box.x + 780 * sx, box.y + 625 * sy);
     await page.waitForTimeout(250);
@@ -2571,8 +2570,8 @@ assert(
   await page.waitForTimeout(200);
   const [spacedClass, spacedColour] = await opened();
   assert(
-    spacedClass.includes("as-typed") && spacedColour !== "rgba(0, 0, 0, 0)",
-    `a spaced block is typed as it is seen (${spacedClass}, ${spacedColour})`,
+    spacedClass.includes("laid") && spacedColour === "rgba(0, 0, 0, 0)",
+    `a spaced block is typed over its own letters too (${spacedClass}, ${spacedColour})`,
   );
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(250);
@@ -27441,8 +27440,9 @@ assert(
   const topOf = async () => {
     await again();
     const top = await box.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return r.top + (parseFloat(getComputedStyle(el).lineHeight) / 2) * (r.height / el.offsetHeight);
+      // (Its caret is drawn by the page's own line, in columns.)
+      const r = document.querySelector(".text-caret").getBoundingClientRect();
+      return r.top + r.height / 2;
     });
     await page.keyboard.press("Control+Enter");
     await page.waitForTimeout(150);
@@ -31468,8 +31468,8 @@ assert(
   await p.keyboard.press("Escape");
   await p.waitForTimeout(250);
   assert(
-    (await p.locator(".layer-list li[data-id]").count()) === 4 && (await box.inputValue()).endsWith("lines!"),
-    `and pressed on words, types in them (${await box.inputValue()})`,
+    (await p.locator(".layer-list li[data-id]").count()) === 4 && /^A .*!/.test(await box.inputValue()) && !(await box.inputValue()).endsWith("!"),
+    `and pressed on words, types in them where they were pressed (${await box.inputValue()})`,
   );
   // Its size, typed.
   const size = p.locator('.layer-props input[type="range"][aria-label="Size"]');
@@ -34254,6 +34254,191 @@ assert(
   await win.locator('button:text-is("Cancel")').click();
   await page.waitForTimeout(300);
   assert((await seen(93, 57)) < 8, "let go of, it is as it was");
+}
+
+// 9gw. The hundred-and-eighty-fifth audit's: type. A menu typed in columns
+// over the page itself, its heading set in the middle alone; Undo by the
+// word; a press and a drag landing where they are, drawn small; words pasted
+// with their looks; two letters brought together; type round a circle at its
+// top and in it; a family's other weights; and a word's small SVG.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 850 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  await p.addInitScript(() => {
+    const face = (family, style, file) => ({
+      family,
+      fullName: `${family} ${style}`,
+      postscriptName: `${family}-${style}`,
+      style,
+      blob: async () => (await fetch(`fonts/${file}.ttf`)).blob(),
+    });
+    window.queryLocalFonts = async () => [
+      face("Quill", "Regular", "DejaVuSerif"),
+      face("Quill", "Light", "DejaVuSansMono"),
+      face("Quill", "Light Italic", "DejaVuSansMono-Oblique"),
+      face("Quill", "Semi Bold", "DejaVuSans-Bold"),
+      ...Array.from({ length: 20 }, (_, i) => face(`Other ${i}`, "Regular", "DejaVuSerif")),
+    ];
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + r.width * x, r.y + r.height * y];
+  const drag = async (a, b) => {
+    await p.mouse.move(...a);
+    await p.mouse.down();
+    await p.mouse.move(...b, { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(200);
+  };
+  const T = p.locator('textarea[aria-label="Text on canvas"]');
+  const typed = () => T.evaluate((e) => [e.value, e.selectionStart, e.selectionEnd]);
+  const boxes = () =>
+    p.evaluate(() => [...document.querySelectorAll(".text-pick i")].map((e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); }));
+  await p.keyboard.press("t");
+  await drag(at(0.05, 0.05), at(0.45, 0.5));
+  for (const [i, cell] of ["Our menu\nTea", "2.40\nEspresso doppio", "3.10\nLamb slowly roasted with a great deal said of it", "24"].entries()) {
+    if (i) await p.keyboard.press("Tab");
+    await p.keyboard.type(cell);
+  }
+  await p.waitForTimeout(250);
+  const [words] = await typed();
+  const pickOf = async (word) => {
+    const i = words.indexOf(word);
+    await T.evaluate((e, [a, b]) => e.setSelectionRange(a, b), [i, i + word.length]);
+    await p.waitForTimeout(150);
+    return (await boxes())[0];
+  };
+  const [a, b, c] = [await pickOf("2.40"), await pickOf("3.10"), await pickOf("24")];
+  assert(Math.abs(a[0] - b[0]) <= 1 && Math.abs(a[0] - c[0]) <= 1 && a[1] < b[1] && b[1] < c[1], `prices stand in a column, a long dish's too (${a}; ${b}; ${c})`);
+  await p.keyboard.press("Control+End");
+  await p.keyboard.type(" for two");
+  await p.keyboard.press("Control+z");
+  const once = (await typed())[0];
+  await p.keyboard.press("Control+z");
+  assert(once.endsWith("24 for ") && (await typed())[0] === words, `Undo takes back a word at a time (${once.slice(-12)}; ${(await typed())[0].slice(-12)})`);
+  // The heading alone, by the keys that go by lines.
+  await p.keyboard.press("Control+Home");
+  await p.keyboard.press("Shift+End");
+  const [, from, to] = await typed();
+  const left = (await boxes())[0];
+  await p.locator('button[aria-label="Centre text"]').click();
+  await p.waitForTimeout(250);
+  // And opened where it is pressed: before "roasted", with the Text tool.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("t");
+  await p.mouse.click(left[0] + 4, c[1] + 3);
+  await p.waitForTimeout(250);
+  const where = (await typed())[1];
+  const middle = await pickOf("Our menu");
+  const wide = await T.boundingBox();
+  assert(from === 0 && to === 8 && Math.abs((middle[0] + middle[2]) / 2 - (wide.x + wide.width / 2)) < 3 && middle[0] > left[0] + 40, `a heading is centred by itself (${left} -> ${middle})`);
+  assert(where > words.indexOf("Lamb") && where < words.length - 3 && (await pickOf("Tea"))[0] === left[0], `the caret goes where the text is pressed (${where} of ${words.length})`);
+  // Dragged from a word to past the end, on a page drawn small.
+  const tea = await pickOf("Tea");
+  await drag([tea[0] + 1, tea[1] + 6], [c[2] + 200, c[3] + 60]);
+  const [, d0, d1] = await typed();
+  assert(d0 === words.indexOf("Tea") && d1 === words.length, `a drag past the end picks to the end (${d0}..${d1} of ${words.length})`);
+  // Words with their looks, pasted.
+  await p.keyboard.press("Control+End");
+  await T.evaluate((el) => {
+    const data = new DataTransfer();
+    data.setData("text/html", "<p>Ask for <b>the wine</b></p><ul><li>red</li><li><i>white</i></li></ul>");
+    data.setData("text/plain", "Ask for the wine\n\n\u2022 red\n\u2022 white");
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await p.waitForTimeout(250);
+  const pasted = (await typed())[0];
+  const look = async (word) => {
+    const i = pasted.indexOf(word);
+    await T.evaluate((e, [a, b]) => e.setSelectionRange(a, b), [i, i + word.length]);
+    await p.waitForTimeout(120);
+    return [await p.locator('button[aria-label="Bold"]').getAttribute("aria-pressed"), await p.locator('button[aria-label="Italic"]').getAttribute("aria-pressed"), await p.locator('select[aria-label="List"]').inputValue()].join();
+  };
+  const looks = [await look("Ask"), await look("the wine"), await look("white")];
+  assert(pasted.endsWith("24Ask for the wine\nred\nwhite") && looks.join("; ") === "false,false,None; true,false,None; false,true,Bullet", `pasted words keep their looks (${JSON.stringify(pasted.slice(-30))}: ${looks.join("; ")})`);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+
+  // Two letters brought together, by the room after the first of them.
+  await p.keyboard.press("t");
+  await p.mouse.click(...at(0.55, 0.1));
+  await p.keyboard.type("AVATAR");
+  await p.keyboard.press("Control+Enter");
+  await p.waitForTimeout(200);
+  const W = async () => Number(await p.locator('input[aria-label="W size"]').first().inputValue());
+  const loose = await W();
+  await p.mouse.dblclick(...at(0.57, 0.13));
+  await p.waitForTimeout(200);
+  await T.evaluate((e) => e.setSelectionRange(0, 1));
+  await p.locator('input[aria-label="Letter spacing"]').fill("-0.1");
+  await p.waitForTimeout(250);
+  const kerned = await W();
+  assert(loose - kerned > 2 && loose - kerned < 6, `two letters are brought together (${loose} -> ${kerned})`);
+  await p.keyboard.press("Escape");
+
+  // A family's other weights, listed under it.
+  await p.locator(".layer-list li[data-id]").first().click();
+  const font = p.locator('select[aria-label="Font"]');
+  await font.selectOption({ label: "More, on this computer…" });
+  await p.waitForSelector('.font-list li[role="option"]');
+  await p.keyboard.type("quill");
+  await p.waitForTimeout(200);
+  const cuts = await p.locator('.font-list li[role="option"] .font-name').allTextContents();
+  await p.locator('.font-list li[role="option"]', { hasText: "Quill Light" }).click();
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(700);
+  const names = await font.locator("option").allTextContents();
+  assert(cuts.join() === "Quill,Quill Light,Quill SemiBold" && (await font.inputValue()) === "Quill Light" && names.includes("Quill Light"), `a family's other weights are to be had (${cuts}; ${await font.inputValue()})`);
+
+  // Round a circle: at its top, and in it along the foot.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("e");
+  await drag(at(0.6, 0.35), at(0.85, 0.35 + (0.25 * r.width) / r.height));
+  await p.locator(".layer-list li[data-id]", { hasText: "Text 2" }).click();
+  await p.waitForTimeout(150);
+  await p.locator('select[aria-label="Along"]').selectOption({ index: 1 });
+  await p.waitForTimeout(300);
+  const place = async () => Promise.all(["X position", "Y position", "W size", "H size"].map(async (n) => Number(await p.locator(`input[aria-label="${n}"]`).first().inputValue())));
+  const top = await place();
+  await p.locator('button:text-is("Other side")').click();
+  await p.waitForTimeout(300);
+  const foot = await place();
+  const mid = 0.725 * 1280;
+  assert(Math.abs(top[0] + top[2] / 2 - mid) < 4 && top[1] < 0.35 * 720 && Math.abs(foot[0] + foot[2] / 2 - mid) < 4 && foot[1] > 0.35 * 720 + 160, `type stands at a circle's top, and in it along its foot (${top.map(Math.round)}; ${foot.map(Math.round)}, middle ${mid})`);
+  await ctx.close();
+}
+{
+  // A word in an SVG carries the few letters it is of, in a face a browser
+  // takes and sets as the whole one.
+  await newDocument(400, 200, "rgb");
+  await page.waitForTimeout(300);
+  const r = await page.locator("#engine-page").boundingBox();
+  await page.keyboard.press("t");
+  await page.mouse.click(r.x + 20, r.y + 20);
+  await page.keyboard.type("Tomatin AV");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(250);
+  // (In whatever face was used last, till it is said.)
+  await page.locator('select[aria-label="Font"]').selectOption("DejaVu Sans");
+  await page.waitForTimeout(200);
+  const svg = readFileSync(await (await exportAs("SVG")).path(), "utf8");
+  const [set, whole] = await page.evaluate(async (svg) => {
+    const url = /src:url\((data:font[^)]+)\)/.exec(svg)[1];
+    const small = await new FontFace("Small", `url(${url})`).load();
+    const full = await new FontFace("Full", "url(fonts/DejaVuSans.ttf)").load().catch(() => null);
+    document.fonts.add(small);
+    if (full) document.fonts.add(full);
+    const g = document.createElement("canvas").getContext("2d");
+    const wide = (f) => ((g.font = `100px ${f}`), g.measureText("Tomatin AV").width);
+    const out = [wide("Small"), full ? wide("Full") : 0];
+    document.fonts.delete(small);
+    if (full) document.fonts.delete(full);
+    return out;
+  }, svg);
+  assert(svg.length < 24000 && set > 300 && (whole === 0 || Math.abs(set - whole) < 0.5), `a word's SVG is small and set the same (${svg.length} bytes; ${set}, ${whole})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number
