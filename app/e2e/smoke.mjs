@@ -33565,7 +33565,7 @@ assert(
   await page.keyboard.press("Control+j");
   await page.waitForTimeout(500);
   const copied = await page.locator(".geometry input").evaluateAll((all) => all.slice(0, 4).map((i) => Number(i.value)));
-  assert(copied[0] > 1000 && copied[2] === 500, `a page made again stands beside the last (${copied})`);
+  assert(copied[0] === 525 && copied[2] === 500, `a page made again stands after it (${copied})`);
   await page.keyboard.press("Control+z");
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(300);
@@ -33684,6 +33684,126 @@ assert(
   const pdf = await readFile(await file.path());
   assert(pdf.includes("/FontFile"), "the first page's words are words");
   assert((pdf.toString("latin1").match(/\/Type \/Page\b/g) ?? []).length === 2, "and there are two pages");
+}
+
+// 9gs. The hundred-and-eighty-first audit, of documents of several pages. One
+// is added after the page picked, made again after itself, moved among the
+// others by the menu and by its row, and taken out with the rest closing up;
+// Page Down goes to the next. What is copied on one page lands where it was on
+// every page picked; words are of a size for the page and not for the view; a
+// page made taller holds the canvas; and a search's rows are taken without the
+// pages they are on.
+{
+  await newDocument(400, 300, "rgb");
+  await pickTool("Rect");
+  let r = await page.locator("#engine-page").boundingBox();
+  await page.mouse.move(r.x + 40, r.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 120, r.y + 90, { steps: 4 });
+  await page.mouse.up();
+  const rows = page.locator(".layer-list .layer-name");
+  const row = (name) => rows.filter({ hasText: new RegExp(`^${name}$`) });
+  const geometry = async () => page.locator(".geometry input").evaluateAll((all) => all.slice(0, 4).map((i) => Math.round(Number(i.value))));
+  const pages = async () => {
+    const out = [];
+    for (const n of (await rows.allTextContents()).filter((n) => /^(Page \d|Cover)/.test(n)).reverse()) {
+      await row(n).click();
+      await page.waitForTimeout(80);
+      out.push([n, ...(await geometry())]);
+    }
+    return out;
+  };
+  await menuClick("Page", "Add a page");
+  await menuClick("Page", "Add a page");
+  await page.waitForTimeout(300);
+  assert(JSON.stringify(await pages()) === JSON.stringify([["Page 1", 0, 0, 400, 300], ["Page 2", 420, 0, 400, 300], ["Page 3", 840, 0, 400, 300]]), `three pages in a row (${JSON.stringify(await pages())})`);
+  assert(await page.locator("#engine-page.boards").count(), "on a desk that is not paper");
+  // Named, so that it can be followed.
+  await row("Page 1").dblclick();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("Cover");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(200);
+  await menuClick("Page", "Move page later");
+  await page.waitForTimeout(300);
+  assert((await pages()).map((p) => p[0]).join() === "Page 1,Cover,Page 3", `moved, and the others numbered as they come (${JSON.stringify(await pages())})`);
+  // By its row: up in the list is later in the pages.
+  const from = await row("Cover").boundingBox();
+  const to = await row("Page 3").boundingBox();
+  await page.mouse.move(from.x + 10, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 12, from.y - 4, { steps: 4 });
+  await page.mouse.move(to.x + 10, to.y - 6, { steps: 8 });
+  await page.waitForTimeout(150);
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const last = await pages();
+  assert(last.map((p) => p[0]).join() === "Page 1,Page 2,Cover" && last[2][1] === 840, `its row carried up, it is the last page (${JSON.stringify(last)})`);
+  // Taken out of the middle.
+  await row("Page 2").click();
+  await page.keyboard.press("Delete");
+  await page.waitForTimeout(300);
+  const two = await pages();
+  assert(two.length === 2 && two[1][1] === 420, `one taken out, the rest close up (${JSON.stringify(two)})`);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  assert((await pages()).length === 3, "one Undo has it back");
+  // Page Down.
+  await row("Page 1").click();
+  await page.locator("#engine-canvas").hover();
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("PageDown");
+  await page.waitForTimeout(300);
+  assert((await page.locator(".layer-list li.selected .layer-name").textContent()) === "Page 2", "Page Down is the next page");
+  // The rectangle, on the cover, onto the others at once.
+  await row("Rect 1").click();
+  const at = await geometry();
+  const cover = (await pages()).find((p) => p[0] === "Cover");
+  await row("Rect 1").click();
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Control+c");
+  await row("Page 1").click();
+  await row("Page 2").click({ modifiers: ["Control"] });
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Control+v");
+  await page.waitForTimeout(500);
+  assert((await row("Rect 1").count()) === 3, `on each page picked (${await rows.allTextContents()})`);
+  await row("Rect 1").last().click();
+  const there = await geometry();
+  assert(there[0] % 420 === at[0] % 420 && there[1] === at[1], `where it was on its own (${at}, ${cover}; ${there})`);
+  // Words on the last page of several, with all of them in view.
+  await page.keyboard.press("Escape");
+  await menuClick("View", "Fit on screen");
+  await page.waitForTimeout(300);
+  r = await page.locator("#engine-page").boundingBox();
+  await pickTool("Text");
+  await page.mouse.click(r.x + (r.width * 860) / 1240, r.y + r.height * 0.7);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("Hello");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  const size = Number(await page.locator('.panel input[aria-label="Size"]').inputValue());
+  assert(size <= 40, `words are of a size for their page (${size})`);
+  // A page of another size.
+  await row("Page 1").click();
+  const H = page.locator('input[aria-label="Height"]').first();
+  const before = await geometry();
+  await page.locator(".geometry input").nth(3).fill("700");
+  await page.locator(".geometry input").nth(3).press("Enter");
+  await page.waitForTimeout(400);
+  const grown = await pages();
+  assert(grown[0][4] === 700 && grown[1][1] === grown[0][3] + 20, `made taller, the others move along (${before}; ${JSON.stringify(grown)}; ${await H.count()})`);
+  const canvas = await page.locator("body").innerText();
+  assert(/×700/.test(canvas.replace(/\s/g, "")), "and the canvas holds it");
+  // A search's rows, without what they are in.
+  await page.locator('input[aria-label="Find layers"]').fill("Rect");
+  await page.waitForTimeout(200);
+  await row("Rect 1").first().click();
+  await row("Rect 1").last().click({ modifiers: ["Shift"] });
+  await page.waitForTimeout(200);
+  const picked = await page.locator(".layer-list li.selected .layer-name, .layer-list li.multi .layer-name").allTextContents();
+  assert(picked.length === 3 && picked.every((n) => n === "Rect 1"), `three rectangles and no pages (${picked})`);
+  await page.locator('input[aria-label="Find layers"]').fill("");
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

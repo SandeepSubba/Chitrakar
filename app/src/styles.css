@@ -2788,6 +2788,11 @@ body {
   box-shadow: 0 4px 24px var(--shadow-deep);
   pointer-events: none;
 }
+#engine-page.boards {
+  background: transparent;
+  box-shadow: none;
+  outline: 1px dashed var(--border);
+}
 
 .panel {
   position: relative;

@@ -269,7 +269,10 @@ photograph goes; older files' loose ones are still taken along by
 
 A document's pages are frames: Page › Add a page (`Session::add_page`)
 puts what is on the bare page into a first one, and `frames_are_pages`
-tells them from frames that crop a photograph on a flyer. A PDF of them
+tells them from frames that crop a photograph on a flyer. Their order is
+where they stand, so `core/engine/src/pages.rs` keeps pages that stand in
+even rows standing so: ask `pages_laid` before a change to one and give
+the answer to `settle_pages` after it. A PDF of them
 unwraps each (`lay_bare` in `pdf.rs`), so it is drawn as a bare page is.
 
 A mask can also be a gradient (`MaskKind::Gradient`: all at `from`,

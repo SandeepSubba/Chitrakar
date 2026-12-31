@@ -10,6 +10,7 @@
 //! live previews) re-render only the pixels they can affect.
 
 pub mod carry;
+mod pages;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
@@ -1315,6 +1316,10 @@ pub struct Session {
     sources_cut: Vec<NodeId>,
     /// See [`Session::set_masks_stay`].
     masks_stay: bool,
+    /// How the pages stood as they were last asked for (`pages_laid`).
+    pages_stood: std::cell::Cell<Option<pages::Rows>>,
+    /// Whether what is pasted lands exactly where it was copied from.
+    paste_in_place: bool,
     /// Whether the gesture in progress is a window's that stays open
     /// beside the rest of the editor (Straighten, Feather), begun by
     /// `preview_held`: another edit, or another preview, lets it go
@@ -1519,6 +1524,8 @@ impl Session {
             viewport: None,
             preview_gesture: None,
             masks_stay: false,
+            paste_in_place: false,
+            pages_stood: Default::default(),
             sources_cut: Vec::new(),
             held_gesture: false,
             region_picture: None,
@@ -3544,6 +3551,10 @@ impl Session {
     /// about behind one.
     pub fn set_masks_stay(&mut self, stay: bool) {
         self.masks_stay = stay;
+    }
+
+    pub fn set_paste_in_place(&mut self, there: bool) {
+        self.paste_in_place = there;
     }
 
     pub fn preview_held_json(&mut self, json: &str) -> Result<(), EngineError> {
@@ -7794,201 +7805,6 @@ impl Session {
         Ok(self.doc.children_of(parent)?[index])
     }
 
-    /// Whether the frames at the top are the document's pages. On a page with
-    /// other things, covering little of it, they are photographs cropped by
-    /// them: a flyer's second side came out the size of its picture.
-    fn frames_are_pages(&self) -> bool {
-        let kids = self.doc.children_of(self.doc.root()).unwrap_or(&[]);
-        let shown = || kids.iter().filter_map(|id| self.doc.node(*id).ok());
-        let covered: f32 = shown()
-            .map(|n| match &n.kind {
-                NodeKind::Artboard { width, height, .. } => width * height,
-                _ => 0.0,
-            })
-            .sum();
-        let page = self.doc.meta.width as f32 * self.doc.meta.height as f32;
-        covered >= 0.5 * page
-            || !shown().any(|n| {
-                n.visible
-                    && !matches!(
-                        n.kind,
-                        NodeKind::Artboard { .. } | NodeKind::Adjustment(_) | NodeKind::Filter(_)
-                    )
-            })
-    }
-
-    /// A page made again beside the last, where it is one of the document's
-    /// pages and of their size; `None` where it is not, and is copied as any
-    /// layer is. Laid over the first by a nudge, its copy hid it.
-    pub fn copy_page(&mut self, id: NodeId) -> Result<Option<NodeId>, EngineError> {
-        let size = |s: &Self, id: NodeId| s.bounds_of(id).map(|[_, _, w, h]| (w, h));
-        let own = self.doc.parent_of(id) == Some(self.doc.root())
-            && self
-                .doc
-                .node(id)
-                .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }));
-        if !own || !self.frames_are_pages() {
-            return Ok(None);
-        }
-        let steps = self.undo.len();
-        let new = self.add_page()?;
-        let place = self.doc.node(new)?.transform;
-        if size(self, new) != size(self, id) {
-            self.take_back()?;
-            return Ok(None);
-        }
-        let copied = self
-            .apply(Command::RemoveNode { id: new })
-            .and_then(|_| self.duplicate_nodes(&[id], false));
-        let copy = match copied {
-            Ok(copies) => copies[0],
-            Err(e) => {
-                while self.undo.len() > steps && self.take_back()? {}
-                return Err(e);
-            }
-        };
-        self.apply(Command::SetTransform {
-            id: copy,
-            transform: place,
-        })?;
-        for _ in 0..3 {
-            self.merge_last();
-        }
-        if let Some(step) = self.undo.last_mut() {
-            step.label = "Duplicate page".into();
-        }
-        Ok(Some(copy))
-    }
-
-    /// One more page, beside the last and of its size: the other side of a
-    /// card, the next of a leaflet. Pages are frames here, so a document with
-    /// none has what is on it put into the first. One step; the answer is the
-    /// new page.
-    pub fn add_page(&mut self) -> Result<NodeId, EngineError> {
-        let root = self.doc.root();
-        let kids = self.doc.children_of(root)?.to_vec();
-        let (pw, ph) = (self.doc.meta.width, self.doc.meta.height);
-        // Each page there is: where it is, and its size and ground.
-        type Page = (Transform, f32, f32, Option<chitrakar_color::AuthoredColor>);
-        let mut pages: Vec<Page> = Vec::new();
-        for id in &kids {
-            let node = self.doc.node(*id)?;
-            if let NodeKind::Artboard {
-                width,
-                height,
-                background,
-                ..
-            } = &node.kind
-            {
-                pages.push((node.transform, *width, *height, background.clone()));
-            }
-        }
-        if !self.frames_are_pages() {
-            pages.clear();
-        }
-        let first = self.doc.peek_next_id();
-        let mut cmds = Vec::new();
-        let mut added = first;
-        if pages.is_empty() {
-            let white = chitrakar_color::AuthoredColor::Srgb {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 1.0,
-            };
-            cmds.push(Command::AddNode {
-                parent: root,
-                index: 0,
-                node: Box::new(chitrakar_doc::Node::artboard(
-                    "Page 1",
-                    pw as f32,
-                    ph as f32,
-                    Some(white.clone()),
-                )),
-            });
-            for (index, id) in kids.iter().enumerate() {
-                cmds.push(Command::MoveNode {
-                    id: *id,
-                    parent: first,
-                    index,
-                });
-            }
-            pages.push((Transform::default(), pw as f32, ph as f32, Some(white)));
-            added = NodeId(first.0 + 1);
-        }
-        // The last as they are read: the lowest, and of those the rightmost.
-        let last = pages
-            .iter()
-            .max_by(|a, b| {
-                let row = 0.5 * a.2.min(b.2);
-                if (a.0.f - b.0.f).abs() > row {
-                    a.0.f.total_cmp(&b.0.f)
-                } else {
-                    a.0.e.total_cmp(&b.0.e)
-                }
-            })
-            .cloned()
-            .ok_or_else(|| EngineError::BadCommand("there is no page".into()))?;
-        let (t, w, h, ground) = last;
-        let gap = (w * 0.05).round().max(20.0);
-        let (sx, sy) = (t.a.hypot(t.b).max(1e-6), t.c.hypot(t.d).max(1e-6));
-        let left = pages.iter().map(|p| p.0.e).fold(f32::INFINITY, f32::min);
-        let (w, h) = (w * sx, h * sy);
-        let places = [
-            [(t.e + w + gap).round(), t.f],
-            [left, (t.f + h + gap).round()],
-        ];
-        let size = |[x, y]: [f32; 2]| {
-            (
-                ((x + w).ceil() as u32).max(pw),
-                ((y + h).ceil() as u32).max(ph),
-            )
-        };
-        let Some(at) = places.into_iter().find(|p| {
-            let (w, h) = size(*p);
-            p[0] >= 0.0 && p[1] >= 0.0 && chitrakar_doc::canvas_fits(w, h)
-        }) else {
-            return Err(EngineError::BadCommand(
-                "one page more would be past what a document can hold; the next is better a document of its own".into(),
-            ));
-        };
-        let mut page = chitrakar_doc::Node::artboard(
-            &format!("Page {}", pages.len() + 1),
-            w.round(),
-            h.round(),
-            ground,
-        );
-        page.transform = Transform::translation(at[0], at[1]);
-        // Over the pages there are, under what lies on them.
-        let index = if added == first {
-            kids.iter()
-                .rposition(|c| {
-                    self.doc
-                        .node(*c)
-                        .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }))
-                })
-                .map_or(0, |at| at + 1)
-        } else {
-            1
-        };
-        cmds.push(Command::AddNode {
-            parent: root,
-            index,
-            node: Box::new(page),
-        });
-        let (width, height) = size(at);
-        if (width, height) != (pw, ph) {
-            cmds.push(Command::ResizeCanvas {
-                width,
-                height,
-                dx: 0.0,
-                dy: 0.0,
-            });
-        }
-        self.apply_labeled(Command::Batch(cmds), Some("Add a page".into()))?;
-        Ok(added)
-    }
-
     /// The document as a layer sees it: everything from that layer
     /// upward hidden, so what is left is what it is given rather than
     /// what it makes. `None` asks for the finished page.
@@ -9327,7 +9143,7 @@ impl Session {
     /// too: its stand-ins are matched to what they replace by place, and
     /// one deleted alone left the copy's next layer standing in for the
     /// wrong one, and a slot showing nothing.
-    pub fn delete_layers(&mut self, ids: &[NodeId]) -> Result<(), EngineError> {
+    pub(crate) fn delete_only(&mut self, ids: &[NodeId]) -> Result<(), EngineError> {
         let ids = self.in_document_order(&self.with_retouching(ids));
         if ids.is_empty() {
             return Ok(());
@@ -12469,7 +12285,30 @@ impl Session {
         // Nor a photograph, or work done over one, as Duplicate has it:
         // twelve pixels off, a dodge fell beside the spot it was brushed
         // for, and a copy blurred over its original drew everything twice.
+        // Nor in another frame than its original's, where nothing is hidden: a
+        // page number was a millimetre off on every other page.
+        let frame_of = |id: NodeId| {
+            let mut at = Some(id);
+            while let Some(id) = at {
+                if self
+                    .doc
+                    .node(id)
+                    .is_ok_and(|n| matches!(n.kind, NodeKind::Artboard { .. }))
+                {
+                    return Some(id);
+                }
+                at = self.doc.parent_of(id);
+            }
+            None
+        };
+        let elsewhere = clip.roots.iter().all(|r| {
+            self.doc
+                .parent_of(r.id)
+                .is_some_and(|up| frame_of(up) != frame_of(parent))
+        });
         let over_original = !clip.region
+            && !self.paste_in_place
+            && !elsewhere
             && !clip.roots.iter().all(ClipNode::pictorial)
             && clip.roots.iter().any(|r| {
                 self.doc.node(r.id).is_ok_and(|n| {
@@ -14852,8 +14691,7 @@ impl Session {
     /// Where a heal along `points` of the page, `r` to each side, is best
     /// taken from, as [`Session::heal_from`] is for one press: the nearest
     /// such patch clear of the stroke itself, with a rim like its own and
-    /// nothing in it that stands out. None for a stroke no longer than a
-    /// press is, and where there is no such place.
+    /// nothing in it that stands out. None where there is no such place.
     fn heal_all_from(&self, points: &[[f32; 2]], r: f32, on: Option<[f32; 4]>) -> Option<[f32; 2]> {
         let r = r.max(1.5);
         let apart2 = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
@@ -14887,10 +14725,7 @@ impl Session {
             }
             least *= 1.3;
         }
-        let first = *marks.first()?;
-        if marks.iter().all(|m| apart2(*m, first) < 0.75 * r) {
-            return None;
-        }
+        marks.first()?;
         let far = |k: usize| {
             let of = || marks.iter().map(move |m| m[k]);
             (
@@ -59659,16 +59494,17 @@ mod tests {
         assert_eq!(dark(&s), 0);
         s.undo().unwrap();
         assert_eq!(dark(&s), 3300);
-        // One press is as it was.
+        // One press the same, from clear of itself.
         s.paint_begin(on, 100.0, 100.0, 24.0, ink, 0.0, false, false)
             .unwrap();
-        s.paint_source(55.0, 0.0, true).unwrap();
-        assert!(!s.heal_settled().unwrap());
+        s.paint_source(5.0, 0.0, true).unwrap();
+        assert!(s.heal_settled().unwrap());
         s.commit_preview();
         match &s.document().node(on).unwrap().kind {
             NodeKind::Clone { strokes } => {
                 assert_eq!((strokes.len(), strokes[0].opacity), (1, 1.0));
-                assert_eq!(strokes[0].source, [55.0, 0.0]);
+                let [dx, dy] = strokes[0].source;
+                assert!(dx.hypot(dy) >= 48.0, "{dx} {dy}");
             }
             k => panic!("{k:?}"),
         }
@@ -59746,7 +59582,7 @@ mod tests {
         let root = s.document().root();
         let kids = |s: &Session, of| s.document().children_of(of).unwrap().to_vec();
         let had = kids(&s, root);
-        let second = s.add_page().unwrap();
+        let second = s.add_page(None).unwrap();
         let pages = kids(&s, root);
         assert_eq!(pages.len(), 2);
         assert_eq!(kids(&s, pages[0]), had);
@@ -59754,18 +59590,68 @@ mod tests {
         assert_eq!(s.document().node(second).unwrap().name, "Page 2");
         assert_eq!(s.bounds_of(second), Some([320.0, 0.0, 300.0, 200.0]));
         assert_eq!(s.document().meta.width, 620);
-        let third = s.add_page().unwrap();
+        let third = s.add_page(None).unwrap();
         assert_eq!(s.bounds_of(third), Some([640.0, 0.0, 300.0, 200.0]));
         s.undo().unwrap();
-        // Made again, a page stands there too, with what is on it: one step.
-        let copy = s.copy_page(pages[0]).unwrap().unwrap();
-        assert_eq!(s.bounds_of(copy), Some([640.0, 0.0, 300.0, 200.0]));
+        // Made again, a page stands after its first, with what is on it, and
+        // the rest move along; and so an empty one after the page picked.
+        let copy = s.copy_pages(&[pages[0]]).unwrap().unwrap()[0];
+        let at = |s: &Session, id| s.bounds_of(id).unwrap();
+        assert_eq!(at(&s, copy), [320.0, 0.0, 300.0, 200.0]);
+        assert_eq!(at(&s, second), [640.0, 0.0, 300.0, 200.0]);
+        let name = |s: &Session, id| s.document().node(id).unwrap().name.clone();
+        assert_eq!(
+            (name(&s, copy), name(&s, second)),
+            ("Page 2".into(), "Page 3".into())
+        );
         assert_eq!(kids(&s, copy).len(), 2);
-        assert_eq!(kids(&s, root).len(), 3);
+        assert_eq!(kids(&s, root), [pages[0], copy, second]);
         assert_eq!(s.undo.last().unwrap().label, "Duplicate page");
-        s.undo().unwrap();
+        // Put in another order, by itself and by its row; and taken out, the
+        // rest close up.
+        assert!(s.move_page(second, false).unwrap());
+        assert_eq!(s.pages_in_order(), [pages[0], second, copy]);
+        assert!(!s.move_page(copy, true).unwrap());
+        let laid = s.pages_laid();
+        s.apply(Command::MoveNode {
+            id: pages[0],
+            parent: root,
+            index: 2,
+        })
+        .unwrap();
+        assert!(s.settle_rows(&laid).unwrap());
+        assert_eq!(s.pages_in_order(), [second, copy, pages[0]]);
+        assert_eq!(name(&s, pages[0]), "Page 3");
+        s.delete_layers(&[copy]).unwrap();
+        assert_eq!(at(&s, pages[0]), [320.0, 0.0, 300.0, 200.0]);
+        assert_eq!(
+            (name(&s, pages[0]), s.document().meta.width),
+            ("Page 2".into(), 620)
+        );
+        for _ in 0..4 {
+            s.undo().unwrap();
+        }
         assert_eq!(kids(&s, root), pages);
-        assert_eq!(s.copy_page(had[0]).unwrap(), None);
+        assert_eq!(s.copy_pages(&[had[0]]).unwrap(), None);
+        // Of another size, it moves the rest along too.
+        let laid = s.pages_laid();
+        s.apply(Command::SetKind {
+            id: pages[0],
+            kind: Box::new(NodeKind::Artboard {
+                width: 400.0,
+                height: 500.0,
+                background: None,
+                export_scale: 1.0,
+            }),
+        })
+        .unwrap();
+        assert!(s.settle_pages(&laid).unwrap());
+        assert_eq!(at(&s, second)[0], 420.0);
+        assert_eq!(
+            (s.document().meta.width, s.document().meta.height),
+            (720, 500)
+        );
+        s.undo().unwrap();
         s.undo().unwrap();
         assert_eq!((kids(&s, root), s.document().meta.width), (had, 300));
     }
@@ -59800,7 +59686,7 @@ mod tests {
         add(&mut s, words);
         let fonts = |pdf: &[u8]| pdf.windows(9).filter(|w| w == b"/FontFile").count();
         assert!(fonts(&s.export_pdf().unwrap()) > 0);
-        s.add_page().unwrap();
+        s.add_page(None).unwrap();
         let shown = shown_page(&s);
         assert!(fonts(&s.export_pdf_frames().unwrap()) > 0);
         let (psd, notes) = s.export_psd().unwrap();
@@ -59837,7 +59723,7 @@ mod tests {
             .add_artboard("photo", 20.0, 20.0, 80.0, 60.0, None)
             .unwrap();
         add_rect(&mut s, "words", 100.0, 20.0);
-        let second = s.add_page().unwrap();
+        let second = s.add_page(None).unwrap();
         assert_eq!(s.bounds_of(second), Some([320.0, 0.0, 300.0, 200.0]));
         assert_eq!(s.document().meta.width, 620);
         let root = s.document().root();

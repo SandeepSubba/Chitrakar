@@ -877,6 +877,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-first, documents of several pages: a page added after the one
+     picked, made again, moved among the others by the menu or by its row, closed up on when
+     it goes; Page Down; a thing pasted on every page picked; and one click of Heal settled
+     as a drag is.
      The hundred-and-eightieth, the four before it checked: a text's sides pulled while it
      is typed and where it is one line, a leaflet's words still words in its PDF, frames as
      groups in a Photoshop file, a page made again beside the last, and heals that keep a
@@ -13821,6 +13825,27 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-first audit (December 2026).** Whole jobs of several pages (a
+  card, a booklet of eight, six pictures alike), and the round before checked.
+  *Pages* (`core/engine/src/pages.rs`): where frames stand says their order, so pages that
+  stand in even rows are kept so (`pages_laid`, `settle_pages`): one added goes after the
+  page picked, one made again after itself, several together; Move page earlier and later,
+  and a page's row carried past another's (`settle_rows`), put it there; one deleted, or of
+  another size, has the rest close up and the canvas hold them; those only numbered are
+  numbered as they come. Page Down and Page Up go from one to the next. Several pages lie
+  on the desk and not on one sheet of paper. A page copied and pasted is a page after the
+  one picked, where it was put into itself.
+  *Pasting*: into another frame a thing lands where it was in its own, on every page picked;
+  Paste in place (Ctrl+Shift+V).
+  *Text*: the first words typed are of a size for the page they are on and not for the view
+  of them all, which on the eighth page made them four times too large.
+  *Layers list*: shift-click in a search takes the rows it found, and not the pages they are
+  on, which Delete then took.
+  *Heal*: one click is settled as a drag is: on slanted lines 2 of 21 leave a step, where 14
+  did.
+  *Export*: the window begins with the pages wherever there are several.
+  Left: shadows and half-clear things are darker in a PDF than on the page (for the round on
+  print); page numbers are typed by hand.
   **A hundred-and-eightieth audit (December 2026).** The four rounds before it checked,
   and an hour's mixed work; nothing lost, stuck or slower.
   *Text*: its handles lie over the box it is typed in, whose words are set down as one is

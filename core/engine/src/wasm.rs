@@ -925,17 +925,62 @@ impl WasmSession {
         self.inner.mask_shows_at(NodeId(id as u64), x, y)
     }
 
-    /// One more page beside the last; its frame.
-    pub fn add_page(&mut self) -> Result<f64, JsError> {
-        self.inner.add_page().map(|id| id.0 as f64).map_err(to_js)
+    /// One more page after the one `after` is or is on; its frame.
+    pub fn add_page(&mut self, after: Option<f64>) -> Result<f64, JsError> {
+        self.inner
+            .add_page(after.map(|id| NodeId(id as u64)))
+            .map(|id| id.0 as f64)
+            .map_err(to_js)
     }
 
-    /// A page made again beside the last; nothing where it is no page.
-    pub fn copy_page(&mut self, id: f64) -> Result<Option<f64>, JsError> {
+    /// Pages made again; nothing where they are not pages all of them.
+    pub fn copy_pages(&mut self, ids: Vec<f64>) -> Result<Vec<f64>, JsError> {
         self.inner
-            .copy_page(NodeId(id as u64))
-            .map(|id| id.map(|id| id.0 as f64))
+            .copy_pages(&node_ids(ids))
+            .map(|made| {
+                made.unwrap_or_default()
+                    .iter()
+                    .map(|id| id.0 as f64)
+                    .collect()
+            })
             .map_err(to_js)
+    }
+
+    /// Pasted pages stood after a page; whether they were pages.
+    pub fn place_pages(&mut self, ids: Vec<f64>, after: Option<f64>) -> Result<bool, JsError> {
+        self.inner
+            .place_pages(&node_ids(ids), after.map(|id| NodeId(id as u64)))
+            .map_err(to_js)
+    }
+
+    pub fn move_page(&mut self, id: f64, later: bool) -> Result<bool, JsError> {
+        self.inner
+            .move_page(NodeId(id as u64), later)
+            .map_err(to_js)
+    }
+
+    pub fn pages_in_order(&self) -> Vec<f64> {
+        self.inner
+            .pages_in_order()
+            .iter()
+            .map(|id| id.0 as f64)
+            .collect()
+    }
+
+    pub fn pages_laid(&self) -> Vec<f64> {
+        self.inner
+            .pages_laid()
+            .iter()
+            .map(|id| id.0 as f64)
+            .collect()
+    }
+
+    pub fn settle_pages(&mut self, order: Vec<f64>) -> Result<bool, JsError> {
+        self.inner.settle_pages(&node_ids(order)).map_err(to_js)
+    }
+
+    pub fn settle_rows(&mut self, was: Vec<f64>) -> Result<bool, JsError> {
+        self.inner.settle_rows(&node_ids(was)).map_err(to_js)
     }
 
     /// `Session::mask_near`: 1 where it hides, and 2 more where it shows.
@@ -1263,6 +1308,10 @@ impl WasmSession {
     }
 
     /// See `Session::set_masks_stay`.
+    pub fn set_paste_in_place(&mut self, there: bool) {
+        self.inner.set_paste_in_place(there);
+    }
+
     pub fn set_masks_stay(&mut self, stay: bool) {
         self.inner.set_masks_stay(stay);
     }
@@ -2623,6 +2672,10 @@ impl WasmSession {
     pub fn export_rgb_tiff(&self) -> Result<Vec<u8>, JsError> {
         self.inner.export_rgb_tiff().map_err(to_js)
     }
+}
+
+fn node_ids(ids: Vec<f64>) -> Vec<NodeId> {
+    ids.into_iter().map(|id| NodeId(id as u64)).collect()
 }
 
 fn to_js(e: crate::EngineError) -> JsError {

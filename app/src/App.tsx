@@ -2550,7 +2550,12 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     );
     again?.focus({ preventScroll: true });
     again?.select();
-    if (again && settlesOnLeave.has(again)) again.dataset.entered = "";
+    // (Drawn anew meanwhile it is another element and the same box: not
+    // known for one, Ctrl+C and Ctrl+V after a number were the box's.)
+    if (again) {
+      settlesOnLeave.add(again);
+      again.dataset.entered = "";
+    }
   });
 }
 
@@ -3587,6 +3592,8 @@ interface HandleDrag {
    * way a frame behaves everywhere. Its ground travels here so the size
    * can be rewritten without reading the kind on every move. */
   frame?: { background: AuthoredColor | null };
+  /** The pages as they stood, where it is one of them. */
+  pages?: number[];
   /** Words set in lines: a side pulled gives them that much room, and they
    * wrap again, rather than being squashed into it. */
   text?: TextSpec;
@@ -4806,6 +4813,15 @@ export function App() {
    * through every layer for each made Select all over thirty thousand
    * layers take seconds. */
   const layerOf = useMemo(() => new Map(layers.map((l) => [l.id as number, l])), [layers]);
+  /** The document's pages in their order: its frames at the top, where those
+   * are its pages and not photographs cropped by them. */
+  const pageIds: NodeId[] = session && layers.some((l) => l.kind === "artboard") ? (Array.from(session.pages_in_order()) as NodeId[]) : [];
+  /** The Export window, which begins with the pages where there are several:
+   * the whole canvas has them side by side on one. */
+  const openExport = () => {
+    if (pageIds.length > 1 && prefs.exportArea === "page") setPrefs({ exportArea: "frames" });
+    setExportOpen(true);
+  };
   const layerAt = (id: number | null | undefined) => (id == null ? undefined : layerOf.get(id));
   const [selected, setSelected] = useState<NodeId | null>(null);
   const [cmyk, setCmyk] = useState(false);
@@ -7469,10 +7485,16 @@ export function App() {
    * typing — what the Text tool's press does, and the Layer menu's
    * "Add text" in the middle of the view. */
   const typeSizes = useRef(new WeakMap<WasmSession, number>());
-  const newTypeSize = (): number => {
+  const newTypeSize = (at?: [number, number]): number => {
     const last = session ? typeSizes.current.get(session) : undefined;
     if (last) return last;
-    const seen = 30 / Math.max(view.zoom, 0.01);
+    // By the page it is typed on, where several stand side by side and are
+    // seen all at once: by the view, a line on the fourth of four pages was
+    // wider than the page, and on the eighth twice that.
+    const host = hostRef.current;
+    const page = at && session ? pageIds.map((id) => session.bounds_of(id)).find((b) => b.length >= 4 && at[0] >= b[0] && at[1] >= b[1] && at[0] <= b[0] + b[2] && at[1] <= b[1] + b[3]) : undefined;
+    const fitted = page && host ? Math.min(host.clientWidth / page[2], host.clientHeight / page[3]) * 0.9 : 0;
+    const seen = 30 / Math.max(view.zoom, fitted, 0.01);
     if (units === "px") return Math.min(1000, Math.max(40, Math.round(seen)));
     return Math.min(1000, (Math.max(12, Math.ceil((seen * 72) / typedAt)) * typedAt) / 72);
   };
@@ -7500,7 +7522,7 @@ export function App() {
               // tall, under its own handles. At least 36 on the screen.
               // Or the size last given to text in this document; and in
               // whole points on a page measured for paper.
-              size: pasted?.size ?? newTypeSize() / emShare(fontNames.includes(prefs.textFont) ? prefs.textFont : ""),
+              size: pasted?.size ?? newTypeSize([x, y]) / emShare(fontNames.includes(prefs.textFont) ? prefs.textFont : ""),
               fill: currentInk(),
               align: "Left",
               line_height: 1,
@@ -13408,6 +13430,7 @@ export function App() {
         kind && typeof kind === "object" && "Artboard" in kind
           ? { background: kind.Artboard.background }
           : undefined,
+      pages: selectedLayer?.kind === "artboard" ? Array.from(session.pages_laid()) : undefined,
       text: kind && typeof kind === "object" && "Text" in kind && !kind.Text.along ? kind.Text : undefined,
     };
     grabHandle(handleDragRef.current, e);
@@ -13761,6 +13784,7 @@ export function App() {
     gesture: boolean,
   ) => {
     if (!session) return;
+    const laid = gesture ? [] : Array.from(session.pages_laid());
     try {
       // A drag says where the frame is to be from where the drag began
       // (its origin's shift, `dx`/`dy`, is from there), so each step is
@@ -13772,7 +13796,12 @@ export function App() {
         session.artboard_resize(id, width, height, dx, dy),
       ) as Command;
       if (gesture) preview(cmd);
-      else run(cmd);
+      else {
+        run(cmd);
+        // The pages after it move along, and the canvas holds it: made a
+        // Story, a Square ran off the canvas's foot, or under the next page.
+        if (laid.includes(id) && session.settle_pages(Float64Array.from(laid))) refresh(session);
+      }
     } catch (err) {
       alert(`Frame: ${said(err)}`);
     }
@@ -13810,7 +13839,10 @@ export function App() {
     handleDragRef.current = null;
     setGuides({ x: [], y: [] });
     setSpacing([]);
-    if (session && keptPreview(session)) refresh(session);
+    if (session && keptPreview(session)) {
+      if (sized?.pages?.includes(sized.id)) session.settle_pages(Float64Array.from(sized.pages));
+      refresh(session);
+    }
   };
 
   const ADJUSTMENT_PRESETS: Record<string, { name: string; kind: NodeKind }> = {
@@ -14758,6 +14790,19 @@ export function App() {
    * them. Several picked and one of them dragged, it went by itself. */
   const rowsCarried = (id: NodeId): NodeId[] =>
     selectionSet.includes(id) && selectionSet.length > 1 ? selectionSet : [id];
+  /** Do something to the rows of the layers; a page's carried past another's
+   * puts it there among the pages, whose order it is where their rows came in
+   * it: dragged up and down, a brochure's pages went out as they had. */
+  const withPages = (act: () => void) => {
+    if (!session) return;
+    const laid = Array.from(session.pages_laid());
+    const rows = layers
+      .filter((l) => l.parent === session.root_id && l.kind === "artboard")
+      .sort((a, b) => a.index - b.index)
+      .map((l) => l.id as number);
+    act();
+    if (laid.length > 1 && laid.join() === rows.join()) session.settle_rows(Float64Array.from(laid));
+  };
   const dropLayer = (
     id: NodeId,
     over: NodeId,
@@ -14777,7 +14822,7 @@ export function App() {
           ? target.index + 1
           : target.index;
       try {
-        session.reparent_all(Float64Array.from(carried), into, slot);
+        withPages(() => session.reparent_all(Float64Array.from(carried), into, slot));
         unfoldTo(into);
         refresh(session);
       } catch (err) {
@@ -14820,7 +14865,7 @@ export function App() {
       // parents changes the space the layer's transform is written in,
       // and the engine undoes that so the layer does not jump when it is
       // dropped into a group or a frame that sits away from the origin.
-      session.reparent(id, parent, index);
+      withPages(() => session.reparent(id, parent, index));
       unfoldTo(parent);
       refresh(session);
     } catch (err) {
@@ -14851,7 +14896,13 @@ export function App() {
       setMultiSel([]);
       return;
     }
-    const run = panelRows.slice(Math.min(at, from), Math.max(at, from) + 1).map((r) => r.id as NodeId);
+    // Of a search's rows those it found, and not what they are in, which is
+    // only shown round them: Text asked for and all of it taken, the pages it
+    // was on were what was picked, and Delete took them.
+    const run = panelRows
+      .slice(Math.min(at, from), Math.max(at, from) + 1)
+      .map((r) => r.id as NodeId)
+      .filter((one) => !searching || found.has(one) || one === selected || one === id);
     // From a group to a layer of its own, the layers and not the group.
     const ends = [selected, id];
     const outer = ends.find((e) => ends.some((o) => isIn(o, e)));
@@ -15522,6 +15573,22 @@ export function App() {
       return null;
     }
   };
+  /** Layers pasted into a frame put where they were in the one they were
+   * copied out of (`was`: its space then), in the step that pasted them. */
+  const carryIn = (s: WasmSession, ids: NodeId[], was: Transform | null, frame: NodeId) => {
+    const now = frameSpaceOf(s, frame);
+    const back = was && invertT(was);
+    if (!now || !back || JSON.stringify(now) === JSON.stringify(was)) return;
+    const by = composeT(back, now);
+    const at = (id: NodeId): Transform => {
+      const [a, b, c, d, e, f] = s.transform_of(id);
+      return { a, b, c, d, e, f };
+    };
+    s.set_masks_stay(false);
+    s.apply(JSON.stringify({ Batch: ids.map((id) => ({ SetTransform: { id, transform: composeT(by, at(id)) } })) }));
+    s.set_masks_stay(prefs.masksStay);
+    s.merge_last();
+  };
   const whereCopied = (s: WasmSession, ids: NodeId[]) => {
     const up = new Map(layers.map((l) => [l.id as NodeId, l]));
     /** The frame a layer is in, and the layer of the frame's it is, or is in. */
@@ -15716,6 +15783,32 @@ export function App() {
       return;
     }
     let ids: NodeId[];
+    // Onto each of the pages picked, where it was on its own: a logo, a page
+    // number. The first alone had it, and nothing said so.
+    const pagesPicked = selectionSet.filter((id) => pageIds.includes(id) && !heldByLock(id));
+    const from = copiedOutOf.current;
+    if (pagesPicked.length > 1 && pagesPicked.length === selectionSet.length && from && from.from === session && layerAt(from.frame)?.kind === "artboard") {
+      const made: NodeId[] = [];
+      let steps = 0;
+      try {
+        for (const page of pagesPicked) {
+          if (page === from.frame) continue;
+          const one = Array.from(session.paste_at(page, session.child_count(page))) as NodeId[];
+          steps++;
+          carryIn(session, one, from.at, page);
+          made.push(...one);
+        }
+      } catch (err) {
+        alert(`Paste: ${said(err)}`);
+      }
+      for (; steps > 1; steps--) session.merge_last();
+      if (made.length === 0) return;
+      for (const id of made) madeOver(session, id, selected, selectionSet);
+      setSelected(made[0]);
+      setMultiSel(made.slice(1));
+      refresh(session);
+      return;
+    }
     // Back into the frame it was copied out of, all of it: put on the page and
     // each layer then taken in by itself, an adjustment changed every frame
     // there is, a header as wide as its frame lay on the page over it, and a
@@ -15771,7 +15864,27 @@ export function App() {
     // Put down over a frame, into it, as a shape drawn there goes: a piece
     // cut from a picture in a frame and pasted in place covered the page
     // and left the frame's export a hole.
-    if (!together) {
+    // Pages pasted are pages, after the one picked: put into it, a page lay
+    // inside itself.
+    const all = JSON.parse(session.layers_json()) as LayerInfo[];
+    const boards = ids.every((id) => all.find((l) => l.id === id)?.kind === "artboard");
+    if (!together && boards) {
+      try {
+        if (session.place_pages(new Float64Array(ids), selected ?? undefined)) {
+          for (const id of ids) madeOver(session, id, selected, selectionSet);
+          setSelected(ids[0]);
+          setMultiSel(ids.slice(1));
+          refresh(session);
+          fitPage(ids[0]);
+          return;
+        }
+      } catch (err) {
+        alert(`Paste: ${said(err)}`);
+        refresh(session);
+        return;
+      }
+    }
+    if (!together && !boards) {
       // Copied on the page and pasted with a frame picked, into its middle,
       // however many there are.
       if (wanted !== null && !heldByLock(wanted)) intoFrame(session, ids, wanted);
@@ -15780,19 +15893,7 @@ export function App() {
     // The frame moved since, what was in it goes where it was in it: put
     // where it had been on the page, it was cut away by the frame, unseen.
     if (together && home) {
-      const now = frameSpaceOf(session, home.frame);
-      const back = home.at && invertT(home.at);
-      if (now && back && JSON.stringify(now) !== JSON.stringify(home.at)) {
-        const by = composeT(back, now);
-        const at = (id: NodeId): Transform => {
-          const [a, b, c, d, e, f] = session.transform_of(id);
-          return { a, b, c, d, e, f };
-        };
-        session.set_masks_stay(false);
-        session.apply(JSON.stringify({ Batch: ids.map((id) => ({ SetTransform: { id, transform: composeT(by, at(id)) } })) }));
-        session.set_masks_stay(prefs.masksStay);
-        session.merge_last();
-      }
+      carryIn(session, ids, home.at, home.frame);
       // And no longer over the frame at all, made smaller say, it goes on the
       // page to be seen.
       if (ids.every((id) => session.shown_bounds_of(id).length >= 4 && session.seen_bounds_of(id).length < 4)) {
@@ -15810,6 +15911,16 @@ export function App() {
   };
 
   pasteNow.current = pasteClipboard;
+  /** Pasted exactly where it was copied from, not a nudge off it. */
+  const pasteInPlace = () => {
+    if (!session?.has_clipboard) return;
+    session.set_paste_in_place(true);
+    try {
+      pasteClipboard();
+    } finally {
+      session.set_paste_in_place(false);
+    }
+  };
 
   /** Paste from a menu row (Edit › Paste, the canvas's menu), as the
    * keystroke pastes: a picture another application put on the system
@@ -15955,6 +16066,9 @@ export function App() {
           case "paste-style":
             pasteStyle();
             return;
+          case "paste-in-place":
+            pasteInPlace();
+            return;
           case "clip":
             clipSelection();
             return;
@@ -15996,7 +16110,7 @@ export function App() {
             exportPng();
             return;
           case "export-window":
-            setExportOpen(true);
+            openExport();
             return;
           case "print":
             printPage();
@@ -16275,6 +16389,12 @@ export function App() {
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLSelectElement ||
         isTextEntry(e.target);
+      // Page Down and Page Up go from page to page, where there are several.
+      if ((e.key === "PageDown" || e.key === "PageUp") && session && !inControl && !aWindowIsUp() && !e.ctrlKey && !e.metaKey && !e.altKey && pageIds.length > 1) {
+        e.preventDefault();
+        turnToPage(e.key === "PageDown" ? 1 : -1);
+        return;
+      }
       if (!step || !session || inControl || aWindowIsUp()) {
         return;
       }
@@ -18705,22 +18825,8 @@ export function App() {
       }
       return;
     }
-    // A page stands beside the last, as one added does.
-    if (ids.length === 1 && layerAt(ids[0])?.kind === "artboard") {
-      try {
-        const copy = session.copy_page(ids[0]) as NodeId | undefined;
-        if (copy !== undefined) {
-          madeOver(session, copy, selected, selectionSet);
-          setSelected(copy);
-          setMultiSel([]);
-          refresh(session);
-          fitView();
-          return;
-        }
-      } catch {
-        // No room for one more: copied as any layer is.
-      }
-    }
+    // Pages go after the last of them, and the rest move along.
+    if (copyPages(ids)) return;
     try {
       const copies = Array.from(
         session.duplicate_nodes(new Float64Array(ids), !inPlace),
@@ -19449,7 +19555,7 @@ export function App() {
     const picked = selectionSet.map((id) => layerAt(id)).filter((l) => l !== undefined);
     const label = picked.length === 1 ? `Move ${picked[0]!.name}` : `Move ${picked.length} layers`;
     try {
-      session.apply_as(commandJson(cmd), label);
+      withPages(() => session.apply_as(commandJson(cmd), label));
     } catch (err) {
       alert(`Move: ${said(err)}`);
     }
@@ -19740,16 +19846,86 @@ export function App() {
     if (!session) return;
     letHeldGo();
     try {
-      const id = session.add_page() as NodeId;
-      // What the Export window then offers first is the pages, a file or a
-      // sheet each: the whole canvas had them side by side on one.
-      if (prefs.exportArea === "page") setPrefs({ exportArea: "frames" });
+      const id = session.add_page(selected ?? undefined) as NodeId;
       setSelected(id);
       setMultiSel([]);
       refresh(session);
-      fitView();
+      fitPage(id);
     } catch (err) {
       alert(`Add a page: ${said(err)}`);
+    }
+  };
+  /** The page picked, or that what is picked is on, or the one in the middle
+   * of the view. */
+  const pageHere = (): NodeId | null => {
+    if (!session || pageIds.length === 0) return null;
+    for (let at = layerAt(selected), hops = 0; at && hops < 256; hops++) {
+      if (pageIds.includes(at.id as NodeId)) return at.id as NodeId;
+      at = layerAt(at.parent as NodeId);
+    }
+    const host = hostRef.current;
+    if (!host) return pageIds[0];
+    const [cx, cy] = [(host.clientWidth / 2 - view.x) / view.zoom, (host.clientHeight / 2 - view.y) / view.zoom];
+    const far = (id: NodeId) => {
+      const b = session.bounds_of(id);
+      return b.length < 4 ? Infinity : Math.hypot(b[0] + b[2] / 2 - cx, b[1] + b[3] / 2 - cy);
+    };
+    return [...pageIds].sort((a, b) => far(a) - far(b))[0];
+  };
+  /** One page filling the view. */
+  const fitPage = (id: NodeId) => {
+    const host = hostRef.current;
+    const b = session?.bounds_of(id) ?? [];
+    if (!host || b.length < 4) return;
+    const zoom = Math.min(MAX_ZOOM, Math.max(minZoom(), Math.min(host.clientWidth / Math.max(1, b[2]), host.clientHeight / Math.max(1, b[3])) * 0.9));
+    setView({
+      zoom,
+      x: onDevicePixel(host.clientWidth / 2 - (b[0] + b[2] / 2) * zoom),
+      y: onDevicePixel(host.clientHeight / 2 - (b[1] + b[3] / 2) * zoom),
+    });
+  };
+  const turnToPage = (by: number) => {
+    const now = pageHere();
+    if (now === null) return;
+    const to = pageIds[Math.min(pageIds.length - 1, Math.max(0, pageIds.indexOf(now) + by))];
+    setSelected(to);
+    setMultiSel([]);
+    fitPage(to);
+  };
+  /** Copies of pages, after the last of them; false where they are not pages
+   * all of them, or there is no room. */
+  const copyPages = (ids: NodeId[]): boolean => {
+    if (!session || !ids.every((id) => pageIds.includes(id))) return false;
+    try {
+      const copies = Array.from(session.copy_pages(new Float64Array(ids))) as NodeId[];
+      if (copies.length === 0) return false;
+      for (const copy of copies) madeOver(session, copy, selected, selectionSet);
+      setSelected(copies[0]);
+      setMultiSel(copies.length > 1 ? copies.slice(1) : []);
+      refresh(session);
+      if (copies.length === 1) fitPage(copies[0]);
+      else fitView();
+    } catch (err) {
+      alert(`Duplicate page: ${said(err)}`);
+    }
+    return true;
+  };
+  const duplicatePage = () => {
+    const page = pageHere();
+    if (page !== null) copyPages([page]);
+  };
+  const movePage = (later: boolean) => {
+    const page = pageHere();
+    if (!session || page === null) return;
+    letHeldGo();
+    try {
+      if (!session.move_page(page, later)) return;
+      setSelected(page);
+      setMultiSel([]);
+      refresh(session);
+      fitPage(page);
+    } catch (err) {
+      alert(`Move page: ${said(err)}`);
     }
   };
 
@@ -22939,7 +23115,7 @@ export function App() {
         // anybody might want, guessed in advance and frozen into a row
         // — and still no way to ask for JPEG at 80, or a PNG at half
         // size. That is a dialog's job, and it is one now.
-        item("export", "export", "Export…", () => setExportOpen(true), hint("export-window")),
+        item("export", "export", "Export…", () => openExport(), hint("export-window")),
         // A shoot out in one go: raw files developed with one setting,
         // photographs with this page's adjustments, all written as JPEGs,
         // none of them opened on the page.
@@ -23019,6 +23195,7 @@ export function App() {
         item("stroke-picked", "pen", "Stroke selection…", openStroke),
         SEP,
         item("copy-style", "copy", "Copy style", copyStyle, hint("copy-style")),
+        item("paste-in-place", "paste", "Paste in place", pasteInPlace, hint("paste-in-place")),
         item("paste-style", "paste", "Paste style", pasteStyle, hint("paste-style")),
         SEP,
         item("find-replace", "text", "Find and replace…", () => setFindOpen(true), hint("find-replace")),
@@ -23250,6 +23427,13 @@ export function App() {
         // The other side of a card, the next page of a leaflet: asked for
         // here, where there was nothing, and nobody knew a frame was one.
         item("add-page", "frame", "Add a page", addPage),
+        ...(pageIds.length > 0
+          ? [
+              item("duplicate-page", "duplicate", "Duplicate page", duplicatePage),
+              item("page-earlier", "lower", "Move page earlier", () => movePage(false)),
+              item("page-later", "raise", "Move page later", () => movePage(true)),
+            ]
+          : []),
         SEP,
         item("canvas-size", "crop", "Canvas size…", () => setCanvasSizeOpen(true)),
         // Canvas size is the same artwork on a page of another size;
@@ -23315,6 +23499,12 @@ export function App() {
         item("actual-size", "actualSize", "Actual size", () => zoomTo(1), hint("zoom-actual")),
         item("fit", "fit", "Fit on screen", fitView, hint("zoom-fit")),
         item("zoom-selection", "selectAll", "Zoom to selection", zoomToSelection),
+        ...(pageIds.length > 1
+          ? [
+              item("next-page", "frame", "Next page", () => turnToPage(1), "PgDn"),
+              item("previous-page", "frame", "Previous page", () => turnToPage(-1), "PgUp"),
+            ]
+          : []),
         SEP,
         // The picture as it was before the work: the bar's eye, named.
         item(
@@ -26036,6 +26226,9 @@ export function App() {
               extent has to be drawn. */}
           <div
             id="engine-page"
+            // Several pages are laid on the desk, and what is between them is
+            // not paper: white as they are, a gap looked like a blank page.
+            className={pageIds.length > 1 ? "boards" : undefined}
             style={{
               left: view.x,
               top: view.y,

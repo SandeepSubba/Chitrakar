@@ -29,6 +29,7 @@ export const COMMANDS = [
   { id: "cut", label: "Cut", group: "Edit", chord: "mod+x" },
   { id: "copy", label: "Copy", group: "Edit", chord: "mod+c" },
   { id: "paste", label: "Paste", group: "Edit", chord: "mod+v" },
+  { id: "paste-in-place", label: "Paste in place", group: "Edit", chord: "mod+shift+v" },
   // Fires while a field has the caret, as it always has. So do the
   // file chords above, which mean nothing to a field: Ctrl+S typed
   // into the zoom box reached the browser's own "save page".
