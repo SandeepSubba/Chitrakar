@@ -32,9 +32,10 @@ pub mod tiff_import;
 pub mod varied;
 
 pub use container::{
-    draft_part, draft_parts, load_chitra, load_chitra_with_fonts, load_chitra_within, restore_part,
-    restore_part_within, save_chitra, save_chitra_keeping, save_chitra_skeleton,
-    save_chitra_with_fonts, ContainerError, FontFile, Opened, WrittenPictures,
+    draft_part, draft_parts, keep_part, load_chitra, load_chitra_with_fonts, load_chitra_within,
+    part_unmade, restore_part, restore_part_within, save_chitra, save_chitra_keeping,
+    save_chitra_skeleton, save_chitra_with_fonts, ContainerError, FontFile, Opened,
+    WrittenPictures,
 };
 pub use pdf::{
     export_pdf, export_pdf_document, export_pdf_document_marked, export_pdf_frames,
@@ -931,8 +932,16 @@ pub fn encode_jpeg(
     quality: u8,
 ) -> Result<Vec<u8>, CodecError> {
     let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    // (By the table where there is nothing to mix, which is every pixel of
+    // most photographs: worked out for each, the curve took twice as long as
+    // the JPEG itself.)
+    let shown = chitrakar_color::Srgb8::new();
     for px in pixels {
         let a = px.a.clamp(0.0, 1.0);
+        if a >= 1.0 {
+            rgb.extend([px.r, px.g, px.b].map(|v| shown.channel(v)));
+            continue;
+        }
         let over_white = |v: f32| {
             let shown = if a > 0.0 {
                 chitrakar_color::linear_to_srgb((v / a).clamp(0.0, 1.0))
@@ -1111,6 +1120,18 @@ mod tests {
         );
         assert_eq!(read(100_000, true, true), [1, 55, 255, 255]);
         assert_eq!(read(45455, false, false), [1, 55, 255, 255]);
+    }
+
+    /// What is all there is written by the table, and is what the curve
+    /// worked out for each gave, to the level.
+    #[test]
+    fn a_jpeg_of_what_is_opaque_is_as_the_page_shows_it() {
+        let shown = chitrakar_color::Srgb8::new();
+        for i in 0..=100_000 {
+            let v = i as f32 / 90_000.0;
+            let curve = (chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            assert_eq!(shown.channel(v), curve, "{v}");
+        }
     }
 
     /// Laid on white the way the page shows it: half a red is the pink a

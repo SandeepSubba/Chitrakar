@@ -13,8 +13,9 @@ import {
   type MenuSpec,
 } from "./nativeMenu";
 import { styledFromHtml, wordsAsHtml, wordsFromHtml } from "./pastedText";
+import { partMadeAside } from "./pngMaker";
 import { caretAt, indexAt, lineEnd, lineOf, lineStep, paragraphAt, pickBoxes, readCaretLines, wordAt, type CaretLine } from "./caretLines";
-import { alignOver, alignSays, byteAt, editOf, inFont, listOver, listSays, listsTyped, putWords, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, wordsOf, type Styling } from "./runs";
+import { alignOver, alignSays, byteAt, editOf, inFont, listOver, listSays, listsTyped, putWords, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, wordsOf, type StyledWords, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -1178,7 +1179,11 @@ async function putDraft(
     // one written meanwhile by a draft begun after this one is not
     // written again.
     if (partsOnDisk.has(name)) continue;
-    const part = session.draft_part(name);
+    // (A photograph's in a worker, where there is one.)
+    const aside = await partMadeAside(session, name, () => emptied.has(session));
+    if (emptied.has(session)) return;
+    if (partsOnDisk.has(name)) continue;
+    const part = aside ?? session.draft_part(name);
     try {
       await draftWrite(db, [[PART + name, part]]);
     } catch (err) {
@@ -7633,7 +7638,7 @@ export function App() {
     if (units === "px") return Math.min(1000, Math.max(40, Math.round(seen)));
     return Math.min(1000, (Math.max(12, Math.ceil((seen * 72) / typedAt)) * typedAt) / 72);
   };
-  const dropText = (x: number, y: number, pasted?: { words?: string; size?: number; width: number }) => {
+  const dropText = (x: number, y: number, pasted?: { words?: string; size?: number; width: number; looks?: { said: StyledWords; own: boolean } }) => {
     if (!session) return;
     // A path half drawn goes in before it: put down after, by the change
     // of tool, it was picked in the text's place and no box opened.
@@ -7641,6 +7646,9 @@ export function App() {
     bumpShapeCount();
     const place = placeAt(x, y);
     const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
+    // Words pasted with their looks keep them, as in a block being typed.
+    const looked = (spec: TextSpec): TextSpec =>
+      pasted?.looks ? putWords({ ...spec, text: "" }, 0, 0, pasted.looks.said, pasted.looks.own) : spec;
     try {
     run({
       AddNode: {
@@ -7650,7 +7658,7 @@ export function App() {
           ...nodePayload(
           pasted?.words ? graphemes(pasted.words.split("\n")[0].trim()).slice(0, 40).join("") || `Text ${shapeCount.current}` : `Text ${shapeCount.current}`,
           {
-            Text: {
+            Text: looked({
               text: pasted?.words ?? "Text",
               // Big enough to be seen where it is dropped: 48 on a
               // phone's photograph shown at a tenth was four pixels
@@ -7673,7 +7681,7 @@ export function App() {
               along: null,
               along_offset: 0,
               runs: [],
-            },
+            }),
           },
           ),
           transform: place.at,
@@ -15741,14 +15749,6 @@ export function App() {
         box.focus({ preventScroll: true });
       });
     };
-    window.addEventListener("click", done, true);
-    window.addEventListener("change", done, true);
-    document.addEventListener("focusin", away, true);
-    window.addEventListener("pointerdown", away, true);
-    return () => {
-      window.removeEventListener("click", done, true);
-      window.removeEventListener("change", done, true);
-      document.removeEventListener("focusin", away, true);
     // Nor is a control left as it was a trap: a size typed and entered or let
     // go of, a list opened and shut again, and then Backspace, took the layer.
     const keys = (e: KeyboardEvent) => {
@@ -15779,12 +15779,20 @@ export function App() {
       else if ([...e.key].length === 1) document.execCommand("insertText", false, e.key);
     };
     window.addEventListener("keydown", keys, true);
+    window.addEventListener("click", done, true);
+    window.addEventListener("change", done, true);
+    document.addEventListener("focusin", away, true);
+    window.addEventListener("pointerdown", away, true);
+    return () => {
+      window.removeEventListener("keydown", keys, true);
+      window.removeEventListener("click", done, true);
+      window.removeEventListener("change", done, true);
+      document.removeEventListener("focusin", away, true);
       window.removeEventListener("pointerdown", away, true);
       menuHeld.current = false;
     };
   }, [inlineOpen]);
   inlineMenuRow = (row) => {
-      window.removeEventListener("keydown", keys, true);
     const box = inlineRef.current;
     if (!menuHeld.current || !box) return;
     if (row && !["cut", "copy", "paste", "delete", "undo", "redo"].includes(row)) {
@@ -16061,11 +16069,20 @@ export function App() {
     return true;
   };
 
+  /** The looks words were copied with, held to the words as they are
+   * placed (without the lines left empty at their end). */
+  const looksOf = (from: string, html: string, words: string): { said: StyledWords; own: boolean } | undefined => {
+    const own = wordsFromHtml(html, from);
+    const said = own ?? styledFromHtml(html, from);
+    if (!said || !said.text.startsWith(words)) return undefined;
+    const spans = said.spans.filter((s) => s.from < words.length).map((s) => ({ ...s, to: Math.min(s.to, words.length) }));
+    return spans.length > 0 ? { said: { text: words, spans }, own: own !== null } : undefined;
+  };
   /** Words copied in another program, pasted as a block of text in the
    * middle of the view: whether they were. Not the names a copy of layers
    * here puts on the clipboard, nor where this editor has copied layers and
    * could not say so there. */
-  const placeWords = (from: string): boolean => {
+  const placeWords = (from: string, html = ""): boolean => {
     const words = plainLines(from).replace(/\s+$/, "");
     if (!session || words.trim() === "") return false;
     let ours: string | null = null;
@@ -16103,7 +16120,7 @@ export function App() {
     dropText(
       Math.max(0, Math.min(docSize[0] - 1, middle[0] - (table ? docSize[0] * 0.35 : long ? width / 2 : (letters * size) / 4))),
       Math.max(0, Math.min(docSize[1] - 1, middle[1] - (long ? Math.min(docSize[1] / 3, (size * letters) / 90) : size / 2))),
-      { words, size, width },
+      { words, size, width, looks: looksOf(from, html, words) },
     );
     return true;
   };
@@ -16346,7 +16363,10 @@ export function App() {
               placeImageFile(svg);
               return;
             }
-            if (!item.types.some((t) => t.startsWith("image/")) && placeWords(words)) return;
+            if (!item.types.some((t) => t.startsWith("image/"))) {
+              const html = item.types.includes("text/html") ? await (await item.getType("text/html")).text() : "";
+              if (placeWords(words, html)) return;
+            }
           }
           const kind = item.types.find((t) => t.startsWith("image/"));
           if (kind) {
@@ -20268,6 +20288,13 @@ export function App() {
     try {
       let handle = to?.handle ?? null;
       if (handle && !(await mayWrite(handle))) handle = null;
+      // Moved, renamed or deleted while it was open here: written all the
+      // same, a second file came up where the first had been.
+      const gone = () => {
+        // (Asked where on the next press: the browser's panel opens only on one.)
+        if (session === liveSession.current) docFile.current = null;
+        alert(`Not saved: ${to!.handle.name} is no longer where it was. It has been moved, renamed or deleted. Press Save again to choose where to keep this one.`);
+      };
       if (!handle) {
         const asked = await whereToKeep(`${fileName()}.chitra`);
         if (asked === null) return;
@@ -20278,8 +20305,8 @@ export function App() {
         handle = asked;
       } else if (to?.stamp) {
         const now = await stampOfFile(handle);
+        if (now === null) return gone();
         if (
-          now !== null &&
           now !== to.stamp &&
           !(await ask(
             `${handle.name} has been changed by another program, or in another window, since it was opened here. Save over it? (Save as keeps both.)`,
@@ -20290,7 +20317,12 @@ export function App() {
       if (session !== liveSession.current) return;
       const bytes = fileOf(session);
       const written = session.history_mark();
-      await whileWritten(session, writeBack(handle, bytes));
+      try {
+        await whileWritten(session, writeBack(handle, bytes));
+      } catch (err) {
+        if (to?.handle === handle && err instanceof DOMException && err.name === "NotFoundError") return gone();
+        throw err;
+      }
       const stamp = await stampOfFile(handle);
       savedOnce.current.add(session);
       if (session !== liveSession.current) return;
@@ -23244,7 +23276,7 @@ export function App() {
       if (!image) {
         // Words, where they were asked for by the chord: a middle button on
         // Linux sends what is selected anywhere, as the view is dragged.
-        if (performance.now() - pasteAsked.current < 500 && placeWords(words)) {
+        if (performance.now() - pasteAsked.current < 500 && placeWords(words, e.clipboardData?.getData("text/html") ?? "")) {
           pasteSeen.current = true;
           e.preventDefault();
         }

@@ -192,6 +192,10 @@ pub struct Opened {
     /// What the file holds that could not be read and was left out, said
     /// in words for the person opening it.
     pub lost: Vec<String>,
+    /// The pictures' PNGs as the file has them, for what is saved next:
+    /// each was made again, half a second a photograph on the page's own
+    /// thread, though the file just read held it.
+    pub written: WrittenPictures,
 }
 
 /// Serialize a document to `.chitra` bytes. Resource pixels are stored as
@@ -315,6 +319,47 @@ pub fn draft_part(
         return Ok(None);
     };
     picture_png(doc, kept, id, res).map(Some)
+}
+
+/// A picture's PNG made somewhere else (a worker of the page's), kept as if
+/// it had been made here. `false` where it is not a picture of that size, or
+/// is no longer the document's.
+pub fn keep_part(doc: &Document, kept: &mut WrittenPictures, name: &str, png: Vec<u8>) -> bool {
+    let Some(id) = name
+        .strip_prefix("resources/")
+        .and_then(|n| n.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    let Some(res) = doc
+        .resource(id)
+        .filter(|r| !r.rgba8.is_empty() && crate::says_size(&png, r.width, r.height))
+    else {
+        return false;
+    };
+    if room_for(doc, kept, png.len(), ROOM_TO_WORK) {
+        kept.by_id.insert(
+            id.to_string(),
+            (res.fingerprint(), std::sync::Arc::new(png)),
+        );
+    }
+    true
+}
+
+/// The picture a part is made from, where the part has yet to be made: its
+/// size and its pixels.
+pub fn part_unmade<'a>(
+    doc: &'a Document,
+    kept: &WrittenPictures,
+    name: &str,
+) -> Option<&'a chitrakar_doc::Resource> {
+    let id = name.strip_prefix("resources/")?.strip_suffix(".png")?;
+    let res = doc.resource(id).filter(|r| !r.rgba8.is_empty())?;
+    let made = kept
+        .by_id
+        .get(id)
+        .is_some_and(|(p, _)| *p == res.fingerprint());
+    (!made).then_some(res)
 }
 
 /// A picture's PNG: kept from before if it was made from a picture like
@@ -956,6 +1001,15 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
     const UNREAD_MOST: u64 = 1 << 30;
     let mut pictures_so_far: u64 = 0;
     let mut unread_so_far: u64 = 0;
+    // The PNGs kept as they were read, as far as there is room for them
+    // beside the pictures still to come and a page being worked on.
+    let mut written_as_read = WrittenPictures::default();
+    let pictures_all: u64 = doc
+        .resources()
+        .filter(|(id, _)| used.pictures.contains(id.as_str()))
+        .map(|(_, r)| u64::from(r.width) * u64::from(r.height) * 4)
+        .sum::<u64>()
+        .min(pictures_most);
     for (written, name) in &entries {
         let Some(id) = name
             .strip_prefix("resources/")
@@ -1036,7 +1090,24 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
         };
         // Silently ignores entries the manifest doesn't reference or whose
         // size disagrees — the manifest is the source of truth.
-        doc.restore_resource_bytes(&id, img.rgba8);
+        if doc.restore_resource_bytes(&id, img.rgba8) {
+            let to_come = pictures_all.saturating_sub(pictures_so_far) as usize;
+            let levels = pictures_all as usize / 3 * 2;
+            if room_for(
+                &doc,
+                &written_as_read,
+                png.len(),
+                ROOM_TO_WORK + to_come + levels,
+            ) {
+                if let Some(res) = doc.resource(&id) {
+                    png.shrink_to_fit();
+                    let print = res.fingerprint();
+                    written_as_read
+                        .by_id
+                        .insert(id, (print, std::sync::Arc::new(png)));
+                }
+            }
+        }
     }
     let mut lost = Vec::new();
     if let Ok(entry) = zip.by_name(&named(CMYK_PROFILE_PATH)) {
@@ -1181,7 +1252,12 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
             None => {}
         }
     }
-    Ok(Opened { doc, fonts, lost })
+    Ok(Opened {
+        doc,
+        fonts,
+        lost,
+        written: written_as_read,
+    })
 }
 
 #[cfg(test)]
@@ -1652,6 +1728,39 @@ mod tests {
         assert!(draft_part(&doc, &mut kept, "resources/nothing.png")
             .unwrap()
             .is_none());
+    }
+
+    /// A file's pictures are written again as they were read, and one made
+    /// elsewhere (a worker's) as if it had been made here: made again, each
+    /// was half a second of the page's own time after every photograph
+    /// opened. Only a PNG of that picture's size is taken.
+    #[test]
+    fn pictures_read_or_made_elsewhere_are_not_made_again() {
+        let mut doc = Document::new(16, 16, ColorMode::Rgb);
+        let red = doc.add_resource(2, 3, [255, 0, 0, 255].repeat(6));
+        showing(&mut doc, &red, None);
+        let name = format!("resources/{red}.png");
+        let file = save_chitra(&doc).unwrap();
+        let opened = load_chitra_with_fonts(&file).unwrap();
+        assert_eq!(opened.written.len(), 1);
+        assert!(part_unmade(&opened.doc, &opened.written, &name).is_none());
+
+        let mut kept = WrittenPictures::default();
+        let unmade = part_unmade(&doc, &kept, &name).expect("yet to be made");
+        let png = crate::encode_png(unmade.width, unmade.height, &unmade.rgba8).unwrap();
+        let other = crate::encode_png(5, 5, &[9; 100]).unwrap();
+        assert!(!keep_part(&doc, &mut kept, &name, other));
+        assert!(!keep_part(
+            &doc,
+            &mut kept,
+            "resources/none.png",
+            png.clone()
+        ));
+        assert!(!keep_part(&doc, &mut kept, "manifest.json", png.clone()));
+        assert!(kept.is_empty());
+        assert!(keep_part(&doc, &mut kept, &name, png.clone()));
+        assert!(part_unmade(&doc, &kept, &name).is_none());
+        assert_eq!(*draft_part(&doc, &mut kept, &name).unwrap().unwrap(), png);
     }
 
     /// A picture's PNG is made once and written again by the next save;

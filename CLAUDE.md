@@ -222,7 +222,8 @@ opened once and kept open, and as the page is hidden or left the
 skeleton is written in one transaction committed there and then
 (`putDraftAtOnce`) when every part it lists is already on disk — a slow
 phone's page was gone before a fresh open finished. A picture's PNG is
-made once per session (`WrittenPictures`) for drafts and Save alike.
+made once per session (`WrittenPictures`) for drafts and Save alike: kept as read out of a
+`.chitra`, and of a photograph just placed made in a worker (`app/src/pngMaker.ts`).
 Each tab keeps its own draft in a slot it holds a Web Lock on
 (`claimDraftSlot`: slot 0 is those plain keys, slot n the same with
 `#n`); a visit offers, one after another, the drafts no open tab holds,

@@ -9650,76 +9650,63 @@ pub fn trace_pixels(inside: &[bool], width: u32, height: u32) -> Vec<Vec<[f32; 2
     if w == 0 || h == 0 || inside.len() < w * h {
         return Vec::new();
     }
-    let at = |x: usize, y: usize| inside[y * w + x];
-    // Directed boundary edges, from each corner to the next, kept in
-    // order so the same pixels always trace to the same rings — a map
-    // that iterates differently each run would give a different answer
-    // each run, and this one is compared against a picture.
-    let mut from: std::collections::BTreeMap<(u32, u32), Vec<(u32, u32)>> =
-        std::collections::BTreeMap::new();
-    let mut edge = |a: (u32, u32), b: (u32, u32)| from.entry(a).or_default().push(b);
+    // Directed boundary edges, by the corner each leaves: a bit for the way
+    // it goes, as a quarter turn clockwise from the last: +x, +y, -x, -y.
+    // Column by column, so the corners are met in the order rings start in.
+    // (A map of them by corner was a third of a wand's press on a grainy
+    // photograph of 24 megapixels.)
+    let tall = h + 1;
+    let corner = |x: usize, y: usize| x * tall + y;
+    let mut from = vec![0u8; (w + 1) * tall];
     for y in 0..h {
+        let row = &inside[y * w..(y + 1) * w];
+        let above = (y > 0).then(|| &inside[(y - 1) * w..y * w]);
+        let below = (y + 1 < h).then(|| &inside[(y + 1) * w..(y + 2) * w]);
         for x in 0..w {
-            if !at(x, y) {
+            if !row[x] {
                 continue;
             }
-            let (x0, y0, x1, y1) = (x as u32, y as u32, x as u32 + 1, y as u32 + 1);
             // Wound clockwise on a y-down page, so a ring's inside is on
             // its right and a hole comes out the other way round.
-            if y == 0 || !at(x, y - 1) {
-                edge((x0, y0), (x1, y0));
+            if above.is_none_or(|r| !r[x]) {
+                from[corner(x, y)] |= 1;
             }
-            if x + 1 == w || !at(x + 1, y) {
-                edge((x1, y0), (x1, y1));
+            if x + 1 == w || !row[x + 1] {
+                from[corner(x + 1, y)] |= 2;
             }
-            if y + 1 == h || !at(x, y + 1) {
-                edge((x1, y1), (x0, y1));
+            if below.is_none_or(|r| !r[x]) {
+                from[corner(x + 1, y + 1)] |= 4;
             }
-            if x == 0 || !at(x - 1, y) {
-                edge((x0, y1), (x0, y0));
+            if x == 0 || !row[x - 1] {
+                from[corner(x, y + 1)] |= 8;
             }
         }
     }
-    // Which way an edge goes, as a quarter turn clockwise from the last:
-    // +x, +y, -x, -y.
-    let heading = |a: (u32, u32), b: (u32, u32)| -> usize {
-        if b.0 > a.0 {
-            0
-        } else if b.1 > a.1 {
-            1
-        } else if b.0 < a.0 {
-            2
-        } else {
-            3
-        }
-    };
     let mut rings = Vec::new();
+    let mut ring: Vec<(u32, u32)> = Vec::new();
     // Each ring starts at the first corner, in order, that still has an
     // edge to give. Edges are only ever taken, so a corner passed over
     // empty stays empty and one cursor through the corners finds every
     // start: searching the whole map again for each ring (and sweeping
     // it clean after) made a grainy 12-megapixel wand take minutes.
-    let corners: Vec<(u32, u32)> = from.keys().copied().collect();
     let mut cursor = 0;
     loop {
-        while cursor < corners.len() && from[&corners[cursor]].is_empty() {
+        while cursor + 8 <= from.len() && from[cursor..cursor + 8] == [0; 8] {
+            cursor += 8;
+        }
+        while cursor < from.len() && from[cursor] == 0 {
             cursor += 1;
         }
-        let Some(&start) = corners.get(cursor) else {
+        if cursor >= from.len() {
             break;
-        };
-        let mut ring: Vec<(u32, u32)> = vec![start];
-        let mut at_point = start;
+        }
+        ring.clear();
+        ring.push(((cursor / tall) as u32, (cursor % tall) as u32));
+        let mut here = cursor;
         // The direction the walk arrived by, which decides what it does
         // where two of them meet.
         let mut came: Option<usize> = None;
-        loop {
-            let Some(out) = from.get_mut(&at_point) else {
-                break;
-            };
-            if out.is_empty() {
-                break;
-            }
+        while from[here] != 0 {
             // Where two pixels touch at a corner, four edges meet there
             // and the walk has to choose. Turning as far clockwise as it
             // can keeps the inside of the ring on its right the whole
@@ -9727,24 +9714,29 @@ pub fn trace_pixels(inside: &[bool], width: u32, height: u32) -> Vec<Vec<[f32; 2
             // corner two rings rather than one pinched figure of eight.
             // Taking whichever edge came to hand made that a coin toss —
             // and one that landed differently from run to run.
-            let pick = match came {
-                None => 0,
-                Some(d) => {
-                    let rank = |b: &(u32, u32)| (heading(at_point, *b) + 4 - (d + 1)) % 4;
-                    (0..out.len()).min_by_key(|&i| rank(&out[i])).unwrap_or(0)
-                }
+            let order = match came {
+                None => [2, 3, 1, 0],
+                Some(d) => [1, 2, 3, 4].map(|turn| (d + turn) % 4),
             };
-            let next = out.remove(pick);
-            came = Some(heading(at_point, next));
-            if next == start {
+            let Some(way) = order.into_iter().find(|d| from[here] & (1 << d) != 0) else {
+                break;
+            };
+            from[here] &= !(1 << way);
+            came = Some(way);
+            here = match way {
+                0 => here + tall,
+                1 => here + 1,
+                2 => here - tall,
+                _ => here - 1,
+            };
+            if here == cursor {
                 break;
             }
-            ring.push(next);
-            at_point = next;
+            ring.push(((here / tall) as u32, (here % tall) as u32));
         }
         // Corners only: three points in a row along one axis are two
         // points and a place nothing happens.
-        let mut out: Vec<[f32; 2]> = Vec::with_capacity(ring.len());
+        let mut out: Vec<[f32; 2]> = Vec::new();
         for i in 0..ring.len() {
             let (p, q, r) = (
                 ring[(i + ring.len() - 1) % ring.len()],
@@ -21956,6 +21948,145 @@ mod tests {
             other.get(40, 20).a,
             soft.get(40, 20).a
         );
+    }
+
+    /// The tracer as it was, by a map of the corners: what the quick one
+    /// has to give, ring for ring.
+    fn traced_by_a_map(inside: &[bool], width: u32, height: u32) -> Vec<Vec<[f32; 2]>> {
+        let (w, h) = (width as usize, height as usize);
+        let at = |x: usize, y: usize| inside[y * w + x];
+        // Directed boundary edges, from each corner to the next, kept in
+        // order so the same pixels always trace to the same rings — a map
+        // that iterates differently each run would give a different answer
+        // each run, and this one is compared against a picture.
+        let mut from: std::collections::BTreeMap<(u32, u32), Vec<(u32, u32)>> =
+            std::collections::BTreeMap::new();
+        let mut edge = |a: (u32, u32), b: (u32, u32)| from.entry(a).or_default().push(b);
+        for y in 0..h {
+            for x in 0..w {
+                if !at(x, y) {
+                    continue;
+                }
+                let (x0, y0, x1, y1) = (x as u32, y as u32, x as u32 + 1, y as u32 + 1);
+                // Wound clockwise on a y-down page, so a ring's inside is on
+                // its right and a hole comes out the other way round.
+                if y == 0 || !at(x, y - 1) {
+                    edge((x0, y0), (x1, y0));
+                }
+                if x + 1 == w || !at(x + 1, y) {
+                    edge((x1, y0), (x1, y1));
+                }
+                if y + 1 == h || !at(x, y + 1) {
+                    edge((x1, y1), (x0, y1));
+                }
+                if x == 0 || !at(x - 1, y) {
+                    edge((x0, y1), (x0, y0));
+                }
+            }
+        }
+        // Which way an edge goes, as a quarter turn clockwise from the last:
+        // +x, +y, -x, -y.
+        let heading = |a: (u32, u32), b: (u32, u32)| -> usize {
+            if b.0 > a.0 {
+                0
+            } else if b.1 > a.1 {
+                1
+            } else if b.0 < a.0 {
+                2
+            } else {
+                3
+            }
+        };
+        let mut rings = Vec::new();
+        // Each ring starts at the first corner, in order, that still has an
+        // edge to give. Edges are only ever taken, so a corner passed over
+        // empty stays empty and one cursor through the corners finds every
+        // start: searching the whole map again for each ring (and sweeping
+        // it clean after) made a grainy 12-megapixel wand take minutes.
+        let corners: Vec<(u32, u32)> = from.keys().copied().collect();
+        let mut cursor = 0;
+        loop {
+            while cursor < corners.len() && from[&corners[cursor]].is_empty() {
+                cursor += 1;
+            }
+            let Some(&start) = corners.get(cursor) else {
+                break;
+            };
+            let mut ring: Vec<(u32, u32)> = vec![start];
+            let mut at_point = start;
+            // The direction the walk arrived by, which decides what it does
+            // where two of them meet.
+            let mut came: Option<usize> = None;
+            loop {
+                let Some(out) = from.get_mut(&at_point) else {
+                    break;
+                };
+                if out.is_empty() {
+                    break;
+                }
+                // Where two pixels touch at a corner, four edges meet there
+                // and the walk has to choose. Turning as far clockwise as it
+                // can keeps the inside of the ring on its right the whole
+                // way round, which is what makes two pixels touching at a
+                // corner two rings rather than one pinched figure of eight.
+                // Taking whichever edge came to hand made that a coin toss —
+                // and one that landed differently from run to run.
+                let pick = match came {
+                    None => 0,
+                    Some(d) => {
+                        let rank = |b: &(u32, u32)| (heading(at_point, *b) + 4 - (d + 1)) % 4;
+                        (0..out.len()).min_by_key(|&i| rank(&out[i])).unwrap_or(0)
+                    }
+                };
+                let next = out.remove(pick);
+                came = Some(heading(at_point, next));
+                if next == start {
+                    break;
+                }
+                ring.push(next);
+                at_point = next;
+            }
+            // Corners only: three points in a row along one axis are two
+            // points and a place nothing happens.
+            let mut out: Vec<[f32; 2]> = Vec::with_capacity(ring.len());
+            for i in 0..ring.len() {
+                let (p, q, r) = (
+                    ring[(i + ring.len() - 1) % ring.len()],
+                    ring[i],
+                    ring[(i + 1) % ring.len()],
+                );
+                let straight = (p.0 == q.0 && q.0 == r.0) || (p.1 == q.1 && q.1 == r.1);
+                if !straight {
+                    out.push([q.0 as f32, q.1 as f32]);
+                }
+            }
+            if out.len() >= 3 {
+                rings.push(out);
+            }
+        }
+        rings
+    }
+
+    #[test]
+    fn pixels_trace_to_the_rings_a_map_of_corners_gave() {
+        let mut n = 0x2545_f491_u32;
+        for round in 0..300 {
+            let (w, h) = (1 + round % 23, 1 + (round * 7) % 19);
+            let part = [8, 128, 200, 250][round as usize % 4];
+            let inside: Vec<bool> = (0..w * h)
+                .map(|_| {
+                    n ^= n << 13;
+                    n ^= n >> 17;
+                    n ^= n << 5;
+                    n & 255 < part
+                })
+                .collect();
+            assert_eq!(
+                trace_pixels(&inside, w, h),
+                traced_by_a_map(&inside, w, h),
+                "{w} by {h}"
+            );
+        }
     }
 
     /// The outline of a set of pixels, traced along the pixel edges.

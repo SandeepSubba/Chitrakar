@@ -34718,6 +34718,20 @@ assert(
   await p.keyboard.press("Control+s");
   await p.waitForTimeout(700);
   assert(/Poster/.test(await name()) && (await p.evaluate(() => window.__asked.length)) === 0 && (await size("Poster.chitra")) !== three && !(await dot()), `one opened is saved back to its file (${await name()}; ${three} -> ${await size("Poster.chitra")})`);
+  // Its file moved away while it is open: said, and the next Save asks where.
+  await p.evaluate(async () => {
+    await (await navigator.storage.getDirectory()).removeEntry("Poster.chitra");
+    window.__name = "Again.chitra";
+  });
+  await rect(200);
+  said.length = 0;
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(700);
+  const gone = [...said, await dot()];
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(900);
+  const again = [await size("Again.chitra"), await name(), await dot()];
+  assert(/^Not saved: Poster\.chitra is no longer where it was/.test(gone[0]) && gone[1] === true && again[0] > 0 && /Again/.test(again[1]) && !again[2], `a file moved while it is open is said, and Save asks where next (${gone}; ${again})`);
   await ctx.close();
 }
 {
@@ -34749,6 +34763,81 @@ assert(
   });
   const met = ends.length === 2 && Math.hypot(ends[0][1][0] - ends[1][0][0], ends[0][1][1] - ends[1][0][1]);
   assert(met !== false && met < 0.02, `a line drawn from another's end starts on it (${JSON.stringify(ends)}: ${met} off)`);
+}
+
+// 9gy. The hundred-and-eighty-seventh audit's. A photograph just placed is
+// written into the draft by a worker, not on the page, and comes back whole;
+// and words pasted with no box open keep their looks.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 850 } });
+  await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://localhost:8123" }).catch(() => {});
+  const p = await ctx.newPage();
+  await p.addInitScript(() => {
+    const Real = window.Worker;
+    window.__made = [];
+    window.Worker = class extends Real {
+      constructor(url, how) {
+        super(url, how);
+        if (/pngWorker/.test(String(url))) this.addEventListener("message", (e) => window.__made.push(e.data.png?.length ?? 0));
+      }
+    };
+  });
+  const ready = async () => {
+    await p.goto("http://localhost:8123/");
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(1200);
+  };
+  await ready();
+  const photo = await p.evaluate(async () => {
+    const c = new OffscreenCanvas(1600, 1200);
+    const g = c.getContext("2d");
+    const d = g.createImageData(1600, 1200);
+    for (let i = 0; i < d.data.length; i += 4) {
+      const n = (i * 2654435761) >>> 24;
+      d.data[i] = 180 + (n & 31);
+      d.data[i + 1] = 60 + (n & 15);
+      d.data[i + 2] = 40;
+      d.data[i + 3] = 255;
+    }
+    g.putImageData(d, 0, 0);
+    return [...new Uint8Array(await (await c.convertToBlob({ type: "image/jpeg", quality: 0.9 })).arrayBuffer())];
+  });
+  await p.locator('input[type="file"][accept*="image"]').first().setInputFiles({ name: "photo.jpg", mimeType: "image/jpeg", buffer: Buffer.from(photo) });
+  await p.waitForTimeout(500);
+  await p.waitForFunction(() => window.__made.length > 0, null, { timeout: 20000 }).catch(() => {});
+  await p.waitForTimeout(1500);
+  const made = await p.evaluate(() => window.__made);
+  await ready();
+  await p.locator('button:text-is("Restore")').click();
+  await p.waitForTimeout(1500);
+  const box = await p.locator("#engine-page").boundingBox();
+  const shot = await p.screenshot({ clip: { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2), width: 4, height: 4 } });
+  const seen = await p.evaluate(async (b64) => {
+    const g = new OffscreenCanvas(4, 4).getContext("2d");
+    g.drawImage(await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob()), 0, 0);
+    return [...g.getImageData(1, 1, 1, 1).data.slice(0, 3)];
+  }, shot.toString("base64"));
+  assert(made.length === 1 && made[0] > 100000 && seen[0] > 150 && seen[1] < 110 && seen[2] < 80, `a photograph's part of the draft is made in a worker, and comes back (${made}; ${seen})`);
+
+  await p.evaluate(async () => {
+    const put = (type, said) => [type, new Blob([said], { type })];
+    await navigator.clipboard.write([new ClipboardItem(Object.fromEntries([put("text/plain", "Fresh bread daily"), put("text/html", "<p>Fresh <b>bread</b> <i>daily</i></p>")]))]);
+  });
+  await p.mouse.move(5, 5);
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(700);
+  const on = await p.locator("#engine-page").boundingBox();
+  await p.mouse.dblclick(on.x + on.width * 0.5, on.y + on.height * 0.5);
+  await p.waitForTimeout(400);
+  const T = p.locator('textarea[aria-label="Text on canvas"]');
+  const look = async (word, which) => {
+    await T.evaluate((e, w) => e.setSelectionRange(e.value.indexOf(w), e.value.indexOf(w) + w.length), word);
+    await p.waitForTimeout(120);
+    return (await p.locator(`button[aria-label="${which}"]`).getAttribute("aria-pressed")) === "true";
+  };
+  const looks = (await T.count()) === 1 ? [await T.inputValue(), await look("Fresh", "Bold"), await look("bread", "Bold"), await look("bread", "Italic"), await look("daily", "Italic")] : [];
+  assert(looks.join() === "Fresh bread daily,false,true,false,true", `words pasted on the page keep their bold and italics (${looks})`);
+  await ctx.close();
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

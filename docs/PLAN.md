@@ -877,6 +877,8 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-seventh, speed: pictures of an opened file are drawn and written
+     once; a photograph's part of the draft is made in a worker; JPEGs and the Wand faster.
      The hundred-and-eighty-sixth, nothing lost: Save writes the file that was opened, in a
      browser that lets it; styling leaves the text box open and is a step of its Undo; words
      moved keep their looks; a path half drawn is in the draft; long texts typed twice as fast.
@@ -13841,6 +13843,28 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-seventh audit (December 2026).** Every everyday job timed as a
+  person meets it, from the press to the picture, on photographs of 12, 24 and 45 megapixels,
+  long texts, a hundred and a thousand layers.
+  *Opening a document of photographs*: letting go of the one before dropped every document's
+  smaller copies (`pyramid::let_go`), so each picture was drawn small twice; only its own go
+  now. The pictures' PNGs are kept as they were read (`Opened::written`), where there is room:
+  made again for the draft, each held the page half a second to two.
+  *A photograph just placed* is written into the draft by a worker (`pngMaker.ts`,
+  `pngWorker.ts`, with `part_unmade`, `png_of` and `keep_part` in the engine), let go of five
+  seconds after; where there is none, on the page as before. *A JPEG* reads the curve off the
+  table where nothing is clear. *The Wand* asks where a likeness ends in light once
+  (`looks_alike`) rather than working out the curve for every pixel and its four neighbours,
+  and the tracer keeps a corner's edges in four bits rather than in a map: 3.6 s a press on a
+  very grainy 24 megapixels, now 2.1, a second of it the page drawn afresh. A photograph of
+  that size opened out of a `.chitra` holds the page 0.7 s where it was 1.1.
+  *Left by the round before*: the opacity, moved while typing, took the words typed with it;
+  only what styles the words holds the box open now (`.text-looks`), and a control left as it
+  was gives the keys back. A file moved, renamed or deleted while open is said, and the next
+  Save asks where. Words pasted with no box open keep their looks.
+  Tests: kept PNGs, the JPEG's levels, the Wand's judgement against the curve's, the tracer
+  against the map's rings; smoke 9gx, 9gy. Left: a document of twenty photographs of 12 megapixels takes 2.5 GB; an SVG of five
+  thousand paths up to two seconds a frame.
   **A hundred-and-eighty-sixth audit (December 2026).** A week of bad luck: tabs closed, killed
   and reloaded in the middle of everything, disks full, files cut short, 253 documents of
   earlier rounds, six photographs of 45 megapixels. No saved or committed work was lost.

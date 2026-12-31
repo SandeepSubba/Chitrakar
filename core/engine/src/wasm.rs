@@ -1547,8 +1547,17 @@ impl WasmSession {
     /// call a page still holding on to it makes, where a session freed
     /// would throw at them.
     pub fn let_go(&mut self) {
+        // Its own pictures' copies, and no others: another document has taken
+        // its place by now, and one of twenty photographs had each drawn small
+        // for its first frame and then all over again for its second.
+        let ids: Vec<String> = self
+            .inner
+            .document()
+            .resources()
+            .map(|(id, _)| id.clone())
+            .collect();
         self.inner = Session::new(1, 1, ColorMode::Rgb);
-        chitrakar_render::pyramid::let_go();
+        chitrakar_render::pyramid::forget(ids.iter());
     }
 
     /// About to be let go of, a photograph exported among many: the smaller
@@ -2564,6 +2573,32 @@ impl WasmSession {
             .draft_part(name)
             .map(|b| js_sys::Uint8Array::from(b.as_slice()))
             .map_err(to_js)
+    }
+
+    /// Where the picture a part is made from lies in the engine's memory, and
+    /// its size, `[at, length, width, height]`, where the part has yet to be
+    /// made: for a worker to make it (`keep_part`). Empty otherwise.
+    pub fn part_unmade(&self, name: &str) -> Vec<f64> {
+        self.inner.part_unmade(name).map_or_else(Vec::new, |r| {
+            vec![
+                r.rgba8.as_ptr() as usize as f64,
+                r.rgba8.len() as f64,
+                f64::from(r.width),
+                f64::from(r.height),
+            ]
+        })
+    }
+
+    /// The part made there, kept as if it had been made here.
+    pub fn keep_part(&self, name: &str, png: Vec<u8>) -> bool {
+        self.inner.keep_part(name, png)
+    }
+
+    /// A picture's pixels as a PNG, for the worker that makes them.
+    pub fn png_of(width: u32, height: u32, rgba: &[u8]) -> Result<js_sys::Uint8Array, JsError> {
+        chitrakar_codecs::encode_png(width, height, rgba)
+            .map(|b| js_sys::Uint8Array::from(b.as_slice()))
+            .map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// Let go of undo steps holding pictures taken off the page, for room to

@@ -13950,6 +13950,50 @@ impl Session {
         ]
     }
 
+    /// Whether a pixel looks like `seed` (as `shown` gives it), to within
+    /// `tolerance` in each of its four numbers.
+    fn looks_alike(seed: [f32; 4], tolerance: f32) -> impl Fn(chitrakar_color::LinearRgba) -> bool {
+        let within = tolerance.clamp(0.0, 1.0);
+        // Judged on what the screen shows, by where that lies in light: the
+        // curve worked out for three channels of every pixel, and again from
+        // each of its neighbours, was most of three seconds a press on a
+        // photograph of 24 megapixels. Worked out still for what falls so
+        // near an end that a rounding could tell.
+        let ends: [[f32; 4]; 3] = [0, 1, 2].map(|i| {
+            let light = chitrakar_color::srgb_to_linear;
+            let (from, to) = (seed[i] - within, seed[i] + within);
+            let (lo, hi) = (light(from), light(to.min(1.0)));
+            let slack = |v: f32| v.abs() * 1e-4 + 1e-6;
+            [
+                lo - slack(lo),
+                lo + slack(lo),
+                hi - slack(hi),
+                if to < 1.0 { hi + slack(hi) } else { f32::MAX },
+            ]
+        });
+        move |p| {
+            if (p.a - seed[3]).abs() > within {
+                return false;
+            }
+            let a = p.a.max(1e-6);
+            for ((v, at), [out_lo, in_lo, in_hi, out_hi]) in
+                [p.r, p.g, p.b].iter().zip(seed).zip(ends)
+            {
+                let v = v / a;
+                if v > in_lo && v < in_hi {
+                    continue;
+                }
+                if v < out_lo
+                    || v > out_hi
+                    || (chitrakar_color::linear_to_srgb(v) - at).abs() > within
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
     /// Pick out the run of pixels round `(x, y)` that look like it.
     ///
     /// The wand. It reads the page as it is drawn — everything, the way
@@ -13984,12 +14028,7 @@ impl Session {
         let page = self.render_shown()?;
         let shown = Self::shown;
         let seed = shown(page.get(sx as u32, sy as u32));
-        let near = |p: [f32; 4]| {
-            (0..4)
-                .map(|i| (p[i] - seed[i]).abs())
-                .fold(0.0f32, f32::max)
-                <= tolerance.clamp(0.0, 1.0)
-        };
+        let near = Self::looks_alike(seed, tolerance);
         // Spread out from the seed while the colour holds. Four-connected,
         // so pixels that touch only at a corner are separate runs — which
         // is what the tracer says about them too.
@@ -14007,7 +14046,7 @@ impl Session {
         if !touching {
             for y in 0..h {
                 for x in 0..w {
-                    inside[(y * w + x) as usize] = near(shown(page.get(x, y)));
+                    inside[(y * w + x) as usize] = near(page.get(x, y));
                 }
             }
             drop(page);
@@ -14033,7 +14072,7 @@ impl Session {
                     continue;
                 }
                 let at = (ny * w + nx) as usize;
-                if inside[at] || !near(shown(page.get(nx, ny))) {
+                if inside[at] || !near(page.get(nx, ny)) {
                     continue;
                 }
                 inside[at] = true;
@@ -24753,6 +24792,18 @@ impl Session {
             .ok_or_else(|| EngineError::BadCommand(format!("no part {name}")))
     }
 
+    /// The picture a part is made from, where it has yet to be made.
+    pub fn part_unmade(&self, name: &str) -> Option<&chitrakar_doc::Resource> {
+        let written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        chitrakar_codecs::part_unmade(&self.doc, &written, name)
+    }
+
+    /// A part made elsewhere, kept as if it had been made here.
+    pub fn keep_part(&self, name: &str, png: Vec<u8>) -> bool {
+        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        chitrakar_codecs::keep_part(&self.doc, &mut written, name, png)
+    }
+
     /// Put a part back into a document opened from a skeleton, before it
     /// is drawn. False when the bytes are not what belongs there.
     pub fn restore_part(&mut self, name: &str, bytes: Vec<u8>) -> bool {
@@ -25081,6 +25132,7 @@ impl Session {
         let numbers = opened.doc.hold_numbers_in_reason();
         let let_go = opened.doc.let_go_masks_past_reason();
         let mut session = Self::from_document(opened.doc);
+        session.written = std::sync::Mutex::new(opened.written);
         session.import_notes = renamed
             .iter()
             .map(|(from, to)| {
@@ -50416,6 +50468,62 @@ mod tests {
             plain.pick_subject(only, 0.5, 0.0, "replace").is_err(),
             "a photograph of a blank wall was said to have a subject in it"
         );
+    }
+
+    /// The wand judges by where a likeness ends in light, and picks what
+    /// working the curve out for every pixel picks.
+    #[test]
+    fn the_wand_judges_alike_as_the_curve_does() {
+        let mut n = 0x9e37_79b9_u32;
+        let mut next = || {
+            n ^= n << 13;
+            n ^= n >> 17;
+            n ^= n << 5;
+            n as f32 / u32::MAX as f32
+        };
+        let mut both = [0, 0];
+        for i in 0..400 {
+            let a = if i % 3 == 0 { next() } else { 1.0 };
+            let mut any = |a: f32| {
+                let c = [next(), next(), next()].map(|v| (v * 1.1 - 0.02) * a);
+                chitrakar_color::LinearRgba {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a,
+                }
+            };
+            let seed = Session::shown(any(a));
+            let within = [0.0, 0.004, 0.1, 0.3, 0.7, 1.0][i % 6];
+            let near = Session::looks_alike(seed, within);
+            for k in 0..500 {
+                let p = any(if k % 5 == 0 { a * 0.9 } else { a });
+                let s = Session::shown(p);
+                let want = (0..4).all(|i| (s[i] - seed[i]).abs() <= within);
+                assert_eq!(near(p), want, "{p:?} by {seed:?} within {within}");
+                both[want as usize] += 1;
+            }
+            // And at the very ends of it, where a rounding could tell.
+            for (k, v) in seed.iter().take(3).enumerate() {
+                for end in [v - within, v + within, *v] {
+                    for off in [-2e-5, -1e-7, 0.0, 1e-7, 2e-5] {
+                        let mut c = [seed[0], seed[1], seed[2]];
+                        c[k] = (end + off).clamp(0.0, 1.0);
+                        let c = c.map(|v| chitrakar_color::srgb_to_linear(v) * seed[3]);
+                        let p = chitrakar_color::LinearRgba {
+                            r: c[0],
+                            g: c[1],
+                            b: c[2],
+                            a: seed[3],
+                        };
+                        let s = Session::shown(p);
+                        let want = (0..4).all(|i| (s[i] - seed[i]).abs() <= within);
+                        assert_eq!(near(p), want, "{p:?} by {seed:?} within {within}");
+                    }
+                }
+            }
+        }
+        assert!(both[0] > 1000 && both[1] > 1000, "{both:?}");
     }
 
     /// The wand: the run of pixels round a click that look like it.
