@@ -31,6 +31,10 @@ export function unpackPage(out: Uint8Array): { width: number; height: number; rg
   return { width, height, rgba: out.subarray(8, 8 + width * height * 4) };
 }
 
+/** Whether a file was refused for want of its password (the module's own
+ * words, `core/pdfin`). */
+export const wantsPassword = (err: unknown) => err instanceof Error && /protected by a password/.test(err.message);
+
 /** What a drawing stopped by `stop` is refused with. */
 export const PDF_STOPPED = "stopped before the page was drawn";
 
@@ -42,6 +46,7 @@ export function drawPdfPage(
   bytes: Uint8Array,
   page: number,
   dpi: number,
+  password = "",
 ): { done: Promise<{ width: number; height: number; rgba: Uint8Array; missing: string }>; stop: () => void } {
   const worker = new Worker(new URL("./pdfWorker.ts", import.meta.url), { type: "module" });
   let stop = () => {};
@@ -72,14 +77,14 @@ export function drawPdfPage(
     };
   });
   const copy = bytes.slice();
-  worker.postMessage({ bytes: copy, page, dpi }, [copy.buffer]);
+  worker.postMessage({ bytes: copy, page, dpi, password }, [copy.buffer]);
   return { done, stop };
 }
 
 /** How large each of a PDF's pages is, read in the worker as a page is
  * drawn there, with `stop`: read here, a damaged file of many pages held
  * the editor with nothing to stop it. */
-export function readPdfPageSizes(bytes: Uint8Array): { done: Promise<[number, number][]>; stop: () => void } {
+export function readPdfPageSizes(bytes: Uint8Array, password = ""): { done: Promise<[number, number][]>; stop: () => void } {
   const worker = new Worker(new URL("./pdfWorker.ts", import.meta.url), { type: "module" });
   let stop = () => {};
   const done = new Promise<[number, number][]>((resolve, reject) => {
@@ -107,7 +112,7 @@ export function readPdfPageSizes(bytes: Uint8Array): { done: Promise<[number, nu
     };
   });
   const copy = bytes.slice();
-  worker.postMessage({ bytes: copy, page: 0, dpi: 0, sizes: true }, [copy.buffer]);
+  worker.postMessage({ bytes: copy, page: 0, dpi: 0, sizes: true, password }, [copy.buffer]);
   return { done, stop };
 }
 

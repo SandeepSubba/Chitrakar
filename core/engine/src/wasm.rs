@@ -367,16 +367,33 @@ impl WasmSession {
             .map_err(to_js)
     }
 
-    /// A clone layer into the frame the stroke begins in at (x, y), if any.
+    /// The heal or clone layer there is already for a stroke at a point,
+    /// with the clone layer `picked` picked.
+    pub fn clone_layer_for(&self, x: f32, y: f32, picked: f64) -> Option<f64> {
+        self.inner
+            .clone_layer_for(x, y, NodeId(picked as u64))
+            .map(|id| id.0 as f64)
+    }
+
+    /// A clone layer for a stroke begun at (x, y) and taking from
+    /// (`from_x`, `from_y`): held to the photograph there, or in the frame.
     pub fn add_clone_layer_at(
         &mut self,
         name: &str,
         x: f32,
         y: f32,
         above: Option<f64>,
+        from_x: f32,
+        from_y: f32,
     ) -> Result<f64, JsError> {
         self.inner
-            .add_clone_layer_above(name, x, y, above.map(|id| NodeId(id as u64)))
+            .add_clone_layer_above(
+                name,
+                x,
+                y,
+                above.map(|id| NodeId(id as u64)),
+                Some((from_x, from_y)),
+            )
             .map(|id| id.0 as f64)
             .map_err(to_js)
     }
@@ -908,10 +925,37 @@ impl WasmSession {
         self.inner.mask_shows_at(NodeId(id as u64), x, y)
     }
 
+    /// One more page beside the last; its frame.
+    pub fn add_page(&mut self) -> Result<f64, JsError> {
+        self.inner.add_page().map(|id| id.0 as f64).map_err(to_js)
+    }
+
+    /// A page made again beside the last; nothing where it is no page.
+    pub fn copy_page(&mut self, id: f64) -> Result<Option<f64>, JsError> {
+        self.inner
+            .copy_page(NodeId(id as u64))
+            .map(|id| id.map(|id| id.0 as f64))
+            .map_err(to_js)
+    }
+
     /// `Session::mask_near`: 1 where it hides, and 2 more where it shows.
     pub fn mask_near(&self, id: f64, x: f32, y: f32, r: f32) -> u8 {
         let (hides, shows) = self.inner.mask_near(NodeId(id as u64), x, y, r);
         u8::from(hides) + 2 * u8::from(shows)
+    }
+
+    /// The heal being drawn, taken from one place for all of its stroke.
+    pub fn heal_settled(&mut self) -> Result<bool, JsError> {
+        self.inner.heal_settled().map_err(to_js)
+    }
+
+    /// What gives texts drawn larger or smaller whole the size they are
+    /// drawn at, as JSON, or nothing.
+    pub fn text_sized(&self, ids: Vec<f64>) -> Option<String> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner
+            .text_sized(&ids)
+            .and_then(|cmd| serde_json::to_string(&cmd).ok())
     }
 
     /// `Session::heal_from`: across and down, or nothing.
@@ -1269,6 +1313,27 @@ impl WasmSession {
     /// Whether the page is clear anywhere (see `Session::page_is_clear`).
     pub fn page_is_clear(&self) -> bool {
         self.inner.page_is_clear()
+    }
+
+    /// Set these side by side in a box of the page (see `Session::lay_out`).
+    pub fn lay_out(
+        &mut self,
+        ids: Vec<f64>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> Result<bool, JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|id| NodeId(id as u64)).collect();
+        self.inner.lay_out(&ids, [x, y, w, h]).map_err(to_js)
+    }
+
+    /// The frames that show, as pages, in the order they stand on the page.
+    pub fn frames_in_order(&self) -> Vec<f64> {
+        chitrakar_codecs::pdf::frames_of(self.inner.document())
+            .into_iter()
+            .map(|id| id.0 as f64)
+            .collect()
     }
 
     /// Hide all but these for an export (see `Session::only_these`).

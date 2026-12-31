@@ -71,7 +71,7 @@ import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
 import { enginePicture } from "./picture";
-import { drawPdfPage, missingFontNotes, PDF_STOPPED, readPdfPageSizes } from "./pdf";
+import { drawPdfPage, missingFontNotes, PDF_STOPPED, readPdfPageSizes, wantsPassword } from "./pdf";
 import { readRaw } from "./raw";
 import {
   importKind,
@@ -540,9 +540,9 @@ const KIND_ICONS: Record<string, IconName> = {
  * colour and leave the rest. */
 const BLEND_GROUPS: [string, BlendMode[]][] = [
   ["", ["Normal"]],
-  ["Darken", ["Darken", "Multiply", "ColorBurn", "LinearBurn"]],
-  ["Lighten", ["Lighten", "Screen", "ColorDodge", "LinearDodge"]],
-  ["Contrast", ["Overlay", "SoftLight", "HardLight", "VividLight", "LinearLight", "PinLight"]],
+  ["Darken", ["Darken", "Multiply", "ColorBurn", "LinearBurn", "DarkerColor"]],
+  ["Lighten", ["Lighten", "Screen", "ColorDodge", "LinearDodge", "LighterColor"]],
+  ["Contrast", ["Overlay", "SoftLight", "HardLight", "VividLight", "LinearLight", "PinLight", "HardMix"]],
   ["Compare", ["Difference", "Exclusion", "Subtract", "Divide"]],
   ["Colour", ["Hue", "Saturation", "Color", "Luminosity"]],
 ];
@@ -559,6 +559,9 @@ const BLEND_NAMES: Partial<Record<BlendMode, string>> = {
   VividLight: "Vivid light",
   LinearLight: "Linear light",
   PinLight: "Pin light",
+  HardMix: "Hard mix",
+  DarkerColor: "Darker colour",
+  LighterColor: "Lighter colour",
 };
 /** Minimum travel between recorded brush samples, and how far a simplified
  * stroke may stray from the one that was drawn — both in document units. */
@@ -2498,8 +2501,8 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   // they are meant for the layers. A paste goes on by itself, to the page.)
   // (An undo goes on by itself as well, and leaves the caret here: let go of,
   // the Backspace after it took the layer.)
-  const chord = ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
-  if (entered && chord && /^v$/i.test(e.key)) {
+  const chord = ((e.ctrlKey || e.metaKey) && !e.nativeEvent.getModifierState?.("AltGraph") && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
+  if (entered && chord && !e.altKey && /^v$/i.test(e.key)) {
     e.currentTarget.blur();
     return;
   }
@@ -2508,8 +2511,8 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.blur();
-    const { key, code, ctrlKey, metaKey, shiftKey } = e;
-    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true }));
+    const { key, code, ctrlKey, metaKey, shiftKey, altKey } = e;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, altKey, bubbles: true, cancelable: true }));
     return;
   }
   // Space in a number's field means nothing, and goes on to the editor,
@@ -2547,7 +2550,12 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
     );
     again?.focus({ preventScroll: true });
     again?.select();
-    if (again && settlesOnLeave.has(again)) again.dataset.entered = "";
+    // (Drawn anew meanwhile it is another element and the same box: not
+    // known for one, Ctrl+C and Ctrl+V after a number were the box's.)
+    if (again) {
+      settlesOnLeave.add(again);
+      again.dataset.entered = "";
+    }
   });
 }
 
@@ -2967,6 +2975,9 @@ const MAX_ZOOM = 8;
  * moves (the view effect). Most pages are a few milliseconds and never
  * do; a phone drawing a heavy one is several times this. */
 const DRAFT_MS = 70;
+/** And one of an edit, which is redrawn whole or in part: only what is
+ * plainly slow. */
+const EDIT_DRAFT_MS = 180;
 /** How long the view keeps still before the draft is drawn sharp. */
 const SETTLE_MS = 160;
 
@@ -3057,6 +3068,9 @@ interface ToolDrag {
   /** Move tool: pressed on one of several picked, all of which it drags; let
    * go of without a drag, that one alone is picked. */
   among?: boolean;
+  /** Move tool: pressed on something in a picked frame, which it drags; let
+   * go of without a drag, that thing is picked. */
+  inFrame?: NodeId;
   /** What was picked before the copies were made, picked again if the
    * drag comes to nothing and the copies go. */
   copiedFrom?: NodeId[];
@@ -3252,6 +3266,10 @@ const EFFECT_PRESETS: Record<string, string> = {
   OuterGlow: "Outer glow",
   InnerGlow: "Inner glow",
 };
+
+/** How many rows the layers list draws all of, and how many past that. */
+const ROWS_ALL = 300;
+const ROWS_DRAWN = 90;
 
 /** What the effect's row is headed: a shadow cast nowhere is a glow. */
 function effectTitle(effect: Effect): string {
@@ -3574,6 +3592,9 @@ interface HandleDrag {
    * way a frame behaves everywhere. Its ground travels here so the size
    * can be rewritten without reading the kind on every move. */
   frame?: { background: AuthoredColor | null };
+  /** Words set in lines: a side pulled gives them that much room, and they
+   * wrap again, rather than being squashed into it. */
+  text?: TextSpec;
   /** Lines the dragged corner can catch on, as for a move. */
   snapX?: number[];
   snapY?: number[];
@@ -4669,7 +4690,15 @@ export function App() {
     session: unknown;
     drawn: boolean;
     byKey: Map<string, { px: Uint8Array; url: string }>;
-  }>({ session: null, drawn: false, byKey: new Map() });
+    /** The page they were made of, and which have been made of it. */
+    mark: string;
+    fresh: Set<number>;
+    /** The last document's are on the rows still. */
+    first: boolean;
+  }>({ session: null, drawn: false, byKey: new Map(), mark: "", fresh: new Set(), first: true });
+  /** Counted up as the list is scrolled, for the pictures of what comes into
+   * sight. */
+  const [thumbsFor, setThumbsFor] = useState(0);
   /** And a picture of each layer's mask, fitted the same way, so the row
    * shows what is being let through as well as what is under it. */
   const [maskThumbs, setMaskThumbs] = useState<Record<number, string>>({});
@@ -5843,6 +5872,7 @@ export function App() {
       canvas.dataset.draft = "1";
       return;
     }
+    editMsRef.current = performance.now() - started;
     // Only a whole frame says what a view change costs: an edit repaints
     // the little it touched.
     if (dirty.length === 4 && dirty[2] === canvas.width && dirty[3] === canvas.height) {
@@ -6175,9 +6205,43 @@ export function App() {
     [session, refresh],
   );
 
+  /** The view as the engine is given it at full size, while no draft of it
+   * is up; what the last frame drawn at full size took; and when the last
+   * preview was. */
+  const fullViewRef = useRef<[number, number, number, number, number] | null>(null);
+  const editMsRef = useRef(0);
+  const lastPreviewAt = useRef(0);
+  const editDraft = useRef(false);
+  /** A slider or a drag over a heavy page goes on at half the resolution once
+   * a frame of it is slow, as a zoom does, and is drawn sharp once it is
+   * still: a tone slider over eight adjustments of a 24-megapixel photograph
+   * gave two pictures a second. */
+  const draftAnEdit = (s: WasmSession) => {
+    const now = performance.now();
+    const running = now - lastPreviewAt.current < 600;
+    lastPreviewAt.current = now;
+    const view = fullViewRef.current;
+    if (gpuOnRef.current || !view || !(editDraft.current || (running && editMsRef.current > EDIT_DRAFT_MS))) return;
+    const [k, x, y, w, h] = view;
+    if (!editDraft.current) {
+      editDraft.current = true;
+      s.set_viewport(k / 2, x / 2, y / 2, Math.ceil(w / 2), Math.ceil(h / 2));
+      s.invalidate();
+    }
+    if (settleRef.current !== null) window.clearTimeout(settleRef.current);
+    settleRef.current = window.setTimeout(() => {
+      settleRef.current = null;
+      editDraft.current = false;
+      if (liveSession.current !== s || !fullViewRef.current) return;
+      s.set_viewport(...fullViewRef.current);
+      s.invalidate();
+      present(s);
+    }, 2 * SETTLE_MS);
+  };
   const preview = useCallback(
     (cmd: Command) => {
       if (!session) return;
+      draftAnEdit(session);
       sendPreview(session, cmd);
       refresh(session);
     },
@@ -8471,6 +8535,8 @@ export function App() {
     const drafting = !gpuOnRef.current && frameMsRef.current > threshold && !panned;
     if (settleRef.current !== null) window.clearTimeout(settleRef.current);
     settleRef.current = null;
+    editDraft.current = false;
+    fullViewRef.current = full();
     if (drafting) {
       const [k, x, y, w, h] = full();
       session.set_viewport(k / 2, x / 2, y / 2, Math.ceil(w / 2), Math.ceil(h / 2));
@@ -9929,7 +9995,9 @@ export function App() {
 
   useEffect(() => {
     if (!session) return;
-    const id = setTimeout(() => {
+    let stopped = false;
+    const mark = `${saveTick}|${session.history_mark()}`;
+    const id = setTimeout(async () => {
       const canvas = document.createElement("canvas");
       canvas.width = THUMB;
       canvas.height = THUMB;
@@ -9953,6 +10021,8 @@ export function App() {
       if (kept.session !== session) {
         kept.session = session;
         kept.byKey.clear();
+        kept.fresh.clear();
+        kept.first = true;
         // Nothing of the last document's stays on a row of the same id: a
         // new page's first adjustment wore the old page's picture.
         kept.drawn = false;
@@ -9963,9 +10033,7 @@ export function App() {
         return true;
       };
       let changed = false;
-      const seen = new Set<string>();
       const made = (key: string, px: Uint8Array): string => {
-        seen.add(key);
         const was = kept.byKey.get(key);
         if (was && same(was.px, px)) return was.url;
         changed = true;
@@ -9975,7 +10043,44 @@ export function App() {
       };
       const next: Record<number, string> = {};
       const masks: Record<number, string> = {};
-      for (const l of layers) {
+      // Those of the rows in sight, a few at a time so that nothing waits for
+      // them; the rest as they are scrolled to. Every layer's was drawn after
+      // every edit in one go: two and a half seconds on a map of five thousand
+      // paths, one on a poster of six photographs.
+      const list = layerListRef.current;
+      const box = list?.getBoundingClientRect();
+      const inSight = new Set<number>();
+      for (const li of list?.querySelectorAll<HTMLElement>("li[data-id]") ?? []) {
+        const r = li.getBoundingClientRect();
+        if (!box || (r.bottom > box.top - 150 && r.top < box.bottom + 150)) inSight.add(Number(li.dataset.id));
+      }
+      if (kept.mark !== mark) {
+        kept.mark = mark;
+        kept.fresh.clear();
+      }
+      const todo = layers.filter((l) => inSight.has(l.id) && !kept.fresh.has(l.id));
+      const lay = () => {
+        if (!changed && kept.drawn) return;
+        changed = false;
+        kept.drawn = true;
+        const [some, someMasks] = [{ ...next }, { ...masks }];
+        const here = new Set(layers.map((l) => l.id as number));
+        const over = (was: Record<number, string>, now: Record<number, string>) =>
+          Object.fromEntries(Object.entries({ ...was, ...now }).filter(([k]) => here.has(Number(k))));
+        const first = kept.first;
+        kept.first = false;
+        setThumbs((was) => over(first ? {} : was, some));
+        setMaskThumbs((was) => over(first ? {} : was, someMasks));
+      };
+      for (let i = 0, from = performance.now(); i < todo.length; i++) {
+        if (performance.now() - from > 24) {
+          lay();
+          await new Promise((done) => setTimeout(done, 0));
+          if (stopped) return;
+          from = performance.now();
+        }
+        const l = todo[i];
+        kept.fresh.add(l.id);
         try {
           const px = session.thumbnail(l.id, THUMB);
           if (px.length === THUMB * THUMB * 4) next[l.id] = made(`l${l.id}`, px);
@@ -9987,19 +10092,24 @@ export function App() {
           continue;
         }
       }
-      for (const key of [...kept.byKey.keys()]) {
-        if (!seen.has(key)) {
-          kept.byKey.delete(key);
-          changed = true;
-        }
-      }
-      if (!changed && kept.drawn) return;
-      kept.drawn = true;
-      setThumbs(next);
-      setMaskThumbs(masks);
-    }, 350);
-    return () => clearTimeout(id);
-  }, [session, layers, saveTick]);
+      const alive = new Set(layers.map((l) => `${l.id}`));
+      for (const key of [...kept.byKey.keys()]) if (!alive.has(key.slice(1))) kept.byKey.delete(key);
+      lay();
+    }, thumbsKept.current.session === session && thumbsKept.current.mark === mark ? 0 : 350);
+    const list = layerListRef.current;
+    let later = 0;
+    const scrolled = () => {
+      window.clearTimeout(later);
+      later = window.setTimeout(() => setThumbsFor((n) => n + 1), 60);
+    };
+    list?.addEventListener("scroll", scrolled, { passive: true });
+    return () => {
+      stopped = true;
+      clearTimeout(id);
+      window.clearTimeout(later);
+      list?.removeEventListener("scroll", scrolled);
+    };
+  }, [session, layers, saveTick, thumbsFor, collapsed, layerQuery, layerKind]);
 
   /** The ring follows the brush; nothing else needs it, and a stale ring
    * left behind by a tool change or a pointer leaving the canvas would
@@ -10225,6 +10335,9 @@ export function App() {
     y0: number;
     add: NodeId[];
     band: [number, number, number, number];
+    /** The frame whose bare ground it was begun on: let go of without a
+     * drag, that is what is picked. */
+    ground?: NodeId;
     /** The Text tool's, for how wide a block of text is to be. */
     text?: boolean;
     /** The Node tool's, round the picked path's anchors: those held before
@@ -10235,9 +10348,10 @@ export function App() {
     [number, number, number, number] | null
   >(null);
 
-  /** Every top-level layer the band touches, topmost first. Nested layers
-   * are not offered: a band picks the objects on the page, and a group is
-   * one object. Locked layers, and the adjustment and filter layers that
+  /** Every object the band touches, topmost first: a group is one, and a
+   * frame is a page of its own, whose objects are offered as the page's are.
+   * The frame itself is one only where all of it is in the band: touched, it
+   * was picked in place of what was meant in it. Locked layers, and the adjustment and filter layers that
    * have no box of their own, are not picked. */
   const layersInBand = (band: [number, number, number, number]): NodeId[] => {
     if (!session) return [];
@@ -10246,18 +10360,45 @@ export function App() {
     // group: a band over the bare page picked what nobody could see, for
     // an arrow or Delete.
     const seen = seenLayers();
+    const by = new Map(layers.map((l) => [l.id as number, l] as const));
+    const onPage = (l: LayerInfo): boolean => {
+      let up = l.depth === 0 ? undefined : by.get(l.parent);
+      for (let hops = 0; up && hops <= layers.length; hops++) {
+        if (up.kind !== "artboard" || up.locked) return false;
+        up = up.depth === 0 ? undefined : by.get(up.parent);
+      }
+      return true;
+    };
     const over = layers
       .filter(
         (l) =>
-          l.depth === 0 &&
           !l.locked &&
           seen.has(l.id) &&
           l.kind !== "adjustment" &&
-          l.kind !== "filter",
+          l.kind !== "filter" &&
+          onPage(l),
       );
     const boxes = seenBoxes(over.map((l) => l.id));
+    const whole = new Set(
+      over
+        .filter((l) => {
+          const b = boxes.get(l.id);
+          return l.kind === "artboard" && !!b && b[0] >= x0 && b[1] >= y0 && b[2] <= x1 && b[3] <= y1;
+        })
+        .map((l) => l.id as number),
+    );
+    const inWhole = (l: LayerInfo): boolean => {
+      let up = l.depth === 0 ? undefined : by.get(l.parent);
+      for (let hops = 0; up && hops <= layers.length; hops++) {
+        if (whole.has(up.id)) return true;
+        up = up.depth === 0 ? undefined : by.get(up.parent);
+      }
+      return false;
+    };
     return over
       .filter((l) => {
+        if (l.kind === "artboard" && !whole.has(l.id)) return false;
+        if (inWhole(l)) return false;
         // (Where it is seen; and a live copy of an adjustment is one, which
         // a band over any bare corner picked.)
         const b = boxes.get(l.id);
@@ -10276,6 +10417,9 @@ export function App() {
    * stroke is kept the two are folded into one (one Undo takes the stroke
    * and its layer away together, not the stroke and then an empty layer
    * left behind), and when it is let go of, so is what it made. */
+  /** Whether the stroke being painted is a heal that finds its own place to
+   * take from: found again for the whole of it as it ends. */
+  const healed = useRef(false);
   const strokeMade = useRef(false);
 
   /** Whether a layer is a photograph or work done over one, or a group of
@@ -10312,7 +10456,12 @@ export function App() {
   /** The layer a paint stroke should land on: the picked one when it is a
    * paint layer, and a fresh one when it is not — so the first stroke of a
    * session makes its own layer and every stroke after it joins that one. */
-  const paintTarget = (s: WasmSession, clone: boolean, at: [number, number]): NodeId | null => {
+  const paintTarget = (
+    s: WasmSession,
+    clone: boolean,
+    at: [number, number],
+    from: [number, number] = at,
+  ): NodeId | null => {
     const want = clone ? "clone" : "paint";
     const picked = layerAt(selected);
     // Asked of the engine as well as the list: a palm's stroke let go of
@@ -10359,6 +10508,14 @@ export function App() {
       return at?.index ?? -1;
     };
     const hidden = here !== under && picked !== undefined && placeOf(picked.id as NodeId) < placeOf(under as NodeId);
+    // (And on the photograph it is on: spots on the one lying over the one
+    // healed first went under it, where nobody saw them.)
+    const there = clone && picked?.kind === "clone" ? s.clone_layer_for(at[0], at[1], picked.id) : undefined;
+    if (there !== undefined && there !== picked?.id && !heldByLock(there as NodeId)) {
+      setSelected(there as NodeId);
+      setMultiSel([]);
+      return there as NodeId;
+    }
     // A frame with a photograph lying over it there is not where the work on
     // that photograph goes: thirty spots healed were thirty layers.
     const covered =
@@ -10374,6 +10531,7 @@ export function App() {
       picked &&
       !hidden &&
       picked.kind === want &&
+      (!clone || there === picked.id) &&
       !heldByLock(picked.id as NodeId) &&
       still(picked.id) &&
       (covered || frameOf(picked.parent as NodeId | undefined) === here)
@@ -10388,7 +10546,7 @@ export function App() {
       const id = (
         clone
           ? // A heal is named for what it does: it made "Clone 1".
-            s.add_clone_layer_at(`${tool === "Heal" ? "Heal" : "Clone"} ${paintCount.current}`, at[0], at[1], above)
+            s.add_clone_layer_at(`${tool === "Heal" ? "Heal" : "Clone"} ${paintCount.current}`, at[0], at[1], above, from[0], from[1])
           : s.add_paint_layer_at(`Paint ${paintCount.current}`, at[0], at[1], above)
       ) as NodeId;
       strokeMade.current = true;
@@ -10811,6 +10969,20 @@ export function App() {
     // The zoom tool looks closer at where it is pressed, and steps back
     // from there with alt held — the convention every editor shares.
     if (tool === "Crop") cropHeld.current = { frame: cropNow.current };
+    // With no frame drawn, the page's own corners and sides are there to be
+    // pulled in, as in every other editor: a drag from one drew a small frame
+    // in that corner, of what was to be cut away.
+    if (tool === "Crop" && !cropNow.current && e.pointerType !== "touch") {
+      const [hx, hy] = canvasPoint(e);
+      const [W, H] = docSize;
+      const near = pageCropHandles().find(([px, py]) => Math.hypot(view.x + px * view.zoom - hx, view.y + py * view.zoom - hy) <= 10);
+      if (near) {
+        const edges = { l: near[0] === 0, r: near[0] === W, t: near[1] === 0, b: near[1] === H };
+        cropEditRef.current = { edges, from: [x, y], frame0: [0, 0, W, H] };
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
+    }
     if (tool === "Crop" && cropNow.current) {
       const [hx, hy] = canvasPoint(e);
       // Within a fingertip's reach for a finger, as an anchor is: within
@@ -11127,7 +11299,7 @@ export function App() {
         return;
       }
       strokeMade.current = false;
-      const layer = paintTarget(session, true, [x, y]);
+      const layer = paintTarget(session, true, [x, y], from);
       if (layer === null) return;
       try {
         session.paint_begin(
@@ -11141,6 +11313,7 @@ export function App() {
           false,
         );
         session.paint_source(from[0] - x, from[1] - y, healing);
+        healed.current = healing && cloneFrom === null;
         if (paintOpacity < 1) session.paint_opacity(paintOpacity);
       } catch (err) {
         alert(`Clone: ${said(err)}`);
@@ -11563,7 +11736,22 @@ export function App() {
     }
     if (tool === "Move") {
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
-      if (hit === undefined) {
+      // The bare ground of a frame with something in it, not picked yet, is
+      // as the page is: a drag picks what is in it, and a press the frame. A
+      // drag there took the whole page away with it.
+      const ground =
+        hit !== undefined &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        layerAt(hit)?.kind === "artboard" &&
+        !pickedSet.has(hit) &&
+        pickedAround(hit) === null &&
+        pressTakes(hit) === hit &&
+        layers.some((l) => l.parent === hit)
+          ? (hit as NodeId)
+          : undefined;
+      if (hit === undefined || ground !== undefined) {
         // Empty canvas: drag a band over what should be picked. Shift
         // keeps what is already picked and adds to it.
         marqueeRef.current = {
@@ -11571,6 +11759,7 @@ export function App() {
           y0: y,
           add: e.shiftKey ? selectionSet : [],
           band: [x, y, x, y],
+          ground,
         };
         setMarquee([x, y, x, y]);
         if (!e.shiftKey) {
@@ -11598,6 +11787,12 @@ export function App() {
       // it does everywhere, and what was picked is what goes. So the taking
       // out waits for the release (`drag.shifted`).
       const wasIn = selectionSet.includes(target);
+      // On something in a picked frame, a press without a drag is of that: a
+      // page once picked was all that a click on it could pick.
+      if (target !== hit && !e.shiftKey && !e.altKey && layerAt(target)?.kind === "artboard") {
+        const its = pressTakes(hit, target);
+        if (its !== target && !heldByLock(its)) drag.inFrame = its;
+      }
       if (e.shiftKey) drag.shifted = { id: target, out: wasIn };
       const pickedNow = e.shiftKey && !wasIn ? [...selectionSet, target] : selectionSet;
       // Grabbing any member of a multi-selection drags the whole of it;
@@ -11786,6 +11981,12 @@ export function App() {
       return { l: true, r: true, t: true, b: true };
     }
     return null;
+  };
+
+  /** The page's corners and the middles of its sides. */
+  const pageCropHandles = (): [number, number][] => {
+    const [W, H] = docSize;
+    return [[0, 0], [W / 2, 0], [W, 0], [0, H / 2], [W, H / 2], [0, H], [W / 2, H], [W, H]];
   };
 
   /** The frame as a press on it has dragged it: moved whole, or its
@@ -12524,6 +12725,9 @@ export function App() {
     }
     if (cropEditRef.current) {
       cropEditRef.current = null;
+      // The whole page is no crop.
+      const now = cropNow.current;
+      if (now && now[2] >= docSize[0] - 0.01 && now[3] >= docSize[1] - 0.01) setCropFrame(null);
       return;
     }
     const zb = zoomBoxRef.current;
@@ -12627,6 +12831,14 @@ export function App() {
     if (paintingRef.current && session) {
       paintingRef.current = null;
       strokeEnd.current = lastPaint.current;
+      if (healed.current) {
+        healed.current = false;
+        try {
+          session.heal_settled();
+        } catch {
+          // As it was painted, then.
+        }
+      }
       session.commit_preview();
       if (strokeMade.current) session.merge_last();
       strokeMade.current = false;
@@ -12678,6 +12890,10 @@ export function App() {
         // all has it, so the panel and the properties follow the layer a
         // second click would grab — or the one that led already, added to.
         setSelected(picked[0] ?? null);
+        setMultiSel(picked.length > 1 ? picked : []);
+      } else if (band.ground !== undefined) {
+        const picked = [...band.add, band.ground];
+        setSelected(picked[0]);
         setMultiSel(picked.length > 1 ? picked : []);
       }
       return;
@@ -12770,6 +12986,9 @@ export function App() {
         const rest = selectionSet.filter((id) => id !== drag.shifted!.id);
         setSelected(rest.length > 0 ? rest[0] : null);
         setMultiSel(rest.slice(1));
+      } else if (drag.inFrame !== undefined && !drag.moved) {
+        setSelected(drag.inFrame);
+        setMultiSel([]);
       } else if (drag.among && !drag.moved) {
         // Pressed and let go of where it was: a click on one of several is
         // of that one. With all of them kept, shift on the next took it out
@@ -13122,6 +13341,13 @@ export function App() {
     if (handleRefuses(e)) return;
     if (!session || selected === null || !selLocal) return;
     e.stopPropagation();
+    // The words being typed are set down first: the pull picked words in
+    // the box over it, and the next key wrote over them.
+    if (inlineText) {
+      const empty = inlineText.value.trim() === "";
+      closeInlineText(true);
+      if (empty) return;
+    }
     // A picture's corner held with Ctrl moves on its own: the picture is
     // distorted, or put into perspective, rather than scaled. The corner
     // that moves is the picture's own nearest this one of the box.
@@ -13173,7 +13399,7 @@ export function App() {
     }
     const [snapX, snapY] = snapTargets([selected]);
     const kind: NodeKind | null =
-      selectedLayer?.kind === "artboard"
+      selectedLayer?.kind === "artboard" || selectedLayer?.kind === "text"
         ? (JSON.parse(session.kind_json(selected)) as NodeKind)
         : null;
     handleDragRef.current = {
@@ -13187,6 +13413,7 @@ export function App() {
         kind && typeof kind === "object" && "Artboard" in kind
           ? { background: kind.Artboard.background }
           : undefined,
+      text: kind && typeof kind === "object" && "Text" in kind && !kind.Text.along ? kind.Text : undefined,
     };
     grabHandle(handleDragRef.current, e);
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -13459,6 +13686,11 @@ export function App() {
       return;
     }
     if (drag.frame) return;
+    if (drag.text && across && !skew) {
+      const wide = ((sideOnLine ?? spanX(lx) / w0) * w0 * (e.altKey ? 2 : 1));
+      preview(wrappedTo(drag.id, drag.text, t, x1 - x0, wide, e.altKey ? 0.5 : west ? 1 : 0));
+      return;
+    }
 
     /** The change, written in the space the box is in. */
     let M: Transform;
@@ -13551,11 +13783,35 @@ export function App() {
     }
   };
 
+  /** A block of words `is` wide given `wide` to wrap in, in its own pixels,
+   * its left edge (`held` 0), its middle or its right staying where it is. */
+  const wrappedTo = (id: NodeId, text: TextSpec, t: Transform, is: number, wide: number, held: number): Command => {
+    // (From as wide as it shows: pulled in past its longest word, it was
+    // wider than its wrap, and pulled out again nothing moved till then.)
+    const width = Math.max(1, Math.round(wide * 10) / 10);
+    const grown = width - is;
+    return {
+      Batch: [
+        { SetKind: { id, kind: { Text: { ...text, width } } } },
+        { SetTransform: { id, transform: composeT(t, { a: 1, b: 0, c: 0, d: 1, e: -grown * held, f: 0 }) } },
+      ],
+    };
+  };
+  /** Words scaled whole are type of that size: said by the panel, and what
+   * the next text is matched by. In the same step as the scaling. */
+  const textSized = (ids: NodeId[]) => {
+    if (!session?.previewing()) return;
+    const sized = session.text_sized(new Float64Array(ids));
+    if (sized) session.preview(sized);
+  };
+
   const onHandlePointerUp = () => {
     if (warpDragRef.current) {
       onWarpUp();
       return;
     }
+    const sized = handleDragRef.current;
+    if (sized) textSized(sized.many ? sized.many.map((m) => m.id) : [sized.id]);
     handleDragRef.current = null;
     setGuides({ x: [], y: [] });
     setSpacing([]);
@@ -14264,6 +14520,9 @@ export function App() {
     timer?: number;
   } | null>(null);
   const layerListRef = useRef<HTMLUListElement>(null);
+  /** Where a windowed list starts, in rows, and how tall a row is. */
+  const [listAt, setListAt] = useState(0);
+  const rowTall = useRef(34);
   /** The history list, kept scrolled to the step the document is at:
    * past a dozen steps the newest had gone under the list's foot, out
    * of sight as it was taken. */
@@ -17656,6 +17915,31 @@ export function App() {
     }
     return out;
   })();
+  /** A list of very many layers has rows only for what is in sight of it and
+   * a little past: five thousand rows were drawn again at every key typed. */
+  const windowed = panelRows.length > ROWS_ALL;
+  const rowsFrom = windowed ? Math.max(0, Math.min(listAt, panelRows.length - ROWS_DRAWN)) : 0;
+  const rowsShown = windowed ? panelRows.slice(rowsFrom, rowsFrom + ROWS_DRAWN) : panelRows;
+  const measureRows = () => {
+    const rows = layerListRef.current?.querySelectorAll<HTMLElement>("li[data-id]");
+    if (rows && rows.length > 1) rowTall.current = (rows[rows.length - 1].offsetTop - rows[0].offsetTop) / (rows.length - 1) || rowTall.current;
+  };
+  // The list grown long again (a search let go of) begins where it is
+  // scrolled to: left where it had been, it showed nothing but its gap.
+  useLayoutEffect(() => {
+    const list = layerListRef.current;
+    if (!windowed || !list) return;
+    const at = Math.max(0, Math.floor((list.scrollTop / rowTall.current - 20) / 10) * 10);
+    if (at !== listAt) setListAt(at);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [windowed, panelRows.length, session]);
+  const showRowAt = (at: number) => {
+    const list = layerListRef.current;
+    if (!windowed || !list) return;
+    measureRows();
+    list.scrollTop = Math.max(0, at * rowTall.current - list.clientHeight / 2);
+    setListAt(Math.max(0, Math.floor((at - ROWS_DRAWN / 2) / 10) * 10));
+  };
   /** The group each row sits in, for what a screen reader says of it:
    * the nesting was only an indent, and every row was heard at the top. */
   const rowParentName = new Map<number, string>();
@@ -18361,8 +18645,25 @@ export function App() {
     // stretched about the outline's corner, X and Y moved by the stroke's
     // share of the stretch.
     if (back) {
+      // Words are given the width to wrap in, and scaled only with both
+      // sides tied.
+      if (selectedLayer?.kind === "text" && field === "w" && !keepRatio && Math.abs(placed.b) < 1e-6 && Math.abs(placed.c) < 1e-6 && placed.a > 0) {
+        const spec = JSON.parse(session.kind_json(selected)) as { Text: TextSpec };
+        if (!spec.Text.along) {
+          run(wrappedTo(selected, spec.Text, t0, from / placed.a, value / placed.a, 0));
+          return;
+        }
+      }
       const stretch: Transform = { a: sx, b: 0, c: 0, d: sy, e: (1 - sx) * x, f: (1 - sy) * y };
-      run({ SetTransform: { id: selected, transform: composeT(back, composeT(stretch, placed)) } });
+      const scaled: Command = { SetTransform: { id: selected, transform: composeT(back, composeT(stretch, placed)) } };
+      if (selectedLayer?.kind !== "text" || sx !== sy) {
+        run(scaled);
+        return;
+      }
+      preview(scaled);
+      textSized([selected]);
+      keptPreview(session);
+      refresh(session);
       return;
     }
     const [fx, fy] = [selLocal[0], selLocal[1]];
@@ -18408,6 +18709,22 @@ export function App() {
         alert(`Duplicate: ${said(err)}`);
       }
       return;
+    }
+    // A page stands beside the last, as one added does.
+    if (ids.length === 1 && layerAt(ids[0])?.kind === "artboard") {
+      try {
+        const copy = session.copy_page(ids[0]) as NodeId | undefined;
+        if (copy !== undefined) {
+          madeOver(session, copy, selected, selectionSet);
+          setSelected(copy);
+          setMultiSel([]);
+          refresh(session);
+          fitView();
+          return;
+        }
+      } catch {
+        // No room for one more: copied as any layer is.
+      }
     }
     try {
       const copies = Array.from(
@@ -18670,6 +18987,10 @@ export function App() {
     if (selected === null || !list) return;
     const row = list.querySelector<HTMLElement>(`li[data-id="${selected}"]`);
     rowOwed.current = row ? null : selected;
+    if (!row) {
+      const at = panelRows.findIndex((l) => l.id === selected);
+      if (at >= 0) showRowAt(at);
+    }
     let box: HTMLElement | null = list;
     while (box && !(box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY))) {
       box = box.parentElement;
@@ -18679,7 +19000,8 @@ export function App() {
     const bottom = top + row.offsetHeight;
     if (top < box.scrollTop) box.scrollTop = top;
     else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
-  }, [selected, collapsed, pickedAt]);
+    // (And again once the rows round where it is have been drawn.)
+  }, [selected, collapsed, pickedAt, listAt, rowsFrom]);
   // Or where the buttons for several layers come in over the list and
   // leave it shorter: the row the keys are on, in sight till then, went
   // below its foot. (One scrolled out of sight by hand stays out.)
@@ -19047,6 +19369,19 @@ export function App() {
    * the other by where they had stood, scrambled two such runs. A clipped
    * layer picked without its base steps on its own. Worked out on the
    * parent's order as a whole, then said as moves. */
+  /** What is clipped to one base, a photograph with what is healed on it as
+   * one piece: raised by itself over the title held to the same shape, it
+   * left its healing under it. */
+  const piecesOf = (run: number[], picked: Set<number>): number[][] => {
+    const pieces: number[][] = [];
+    for (const id of run) {
+      const last = pieces[pieces.length - 1];
+      if (last && layerAt(id as NodeId)?.kind === "clone" && !picked.has(id) && layerAt(last[0] as NodeId)?.kind === "raster")
+        last.push(id);
+      else pieces.push([id]);
+    }
+    return pieces;
+  };
   const reorderCommands = (direction: 1 | -1): Command[] => {
     const ids = selectionSet;
     if (ids.length === 0) return [];
@@ -19085,13 +19420,14 @@ export function App() {
       // steps past the next clipped one, and no further.
       for (const unit of units) {
         if (unit.picked) continue;
-        const run = unit.ids;
-        const idx = run.map((_, i) => i).slice(1);
+        const run = piecesOf(unit.ids.slice(1), picked);
+        const idx = run.map((_, i) => i);
         for (const i of direction > 0 ? idx.reverse() : idx) {
           const j = i + direction;
-          if (!picked.has(run[i]) || j < 1 || j >= run.length || picked.has(run[j])) continue;
+          if (!picked.has(run[i][0]) || j < 0 || j >= run.length || picked.has(run[j][0])) continue;
           [run[i], run[j]] = [run[j], run[i]];
         }
+        unit.ids = [unit.ids[0], ...run.flat()];
       }
       const want = order.flatMap((u) => units[u].ids);
       const now = siblings.map((l) => l.id as number);
@@ -19183,8 +19519,9 @@ export function App() {
       for (const unit of units) {
         if (unit.picked) continue;
         const [base, ...run] = unit.ids;
-        const going = run.filter((id) => picked.has(id));
-        const staying = run.filter((id) => !picked.has(id));
+        const pieces = piecesOf(run, picked);
+        const going = pieces.filter((p) => picked.has(p[0])).flat();
+        const staying = pieces.filter((p) => !picked.has(p[0])).flat();
         unit.ids = [base, ...(toFront ? [...staying, ...going] : [...going, ...staying])];
       }
       const moved = units.filter((u) => u.picked);
@@ -19403,41 +19740,89 @@ export function App() {
     });
   };
 
+  /** One more page, beside the last. */
+  const addPage = () => {
+    if (!session) return;
+    letHeldGo();
+    try {
+      const id = session.add_page() as NodeId;
+      // What the Export window then offers first is the pages, a file or a
+      // sheet each: the whole canvas had them side by side on one.
+      if (prefs.exportArea === "page") setPrefs({ exportArea: "frames" });
+      setSelected(id);
+      setMultiSel([]);
+      refresh(session);
+      fitView();
+    } catch (err) {
+      alert(`Add a page: ${said(err)}`);
+    }
+  };
+
   /** The page on paper: its picture, handed to the browser's own print
    * window on a sheet of the page's size. The browser's Print of the page
    * it stands in printed the panels. */
   const printPage = () => {
     if (!session) return;
     letHeldGo();
-    let png: Uint8Array;
+    const dpi = session.dpi > 0 ? session.dpi : 72;
+    // Frames side by side are the pages, a sheet each: twelve pages of a
+    // brochure were printed as one sheet, a stamp each.
+    const boards = Array.from(session.frames_in_order()).flatMap((id) => {
+      const [l, b] = [layerAt(id as NodeId), session.bounds_of(id)];
+      return l && l.depth === 0 && b.length === 4 && b[2] > 0 && b[3] > 0 ? [{ l, b: Array.from(b) }] : [];
+    });
+    // Only where there is nothing on the page but they: photographs cropped by
+    // frames on a flyer were printed a sheet each, and its words not at all.
+    const frames = new Set(boards.map(({ l }) => l.id));
+    const beside = layers.some((l) => {
+      if (l.depth > 0 || !l.visible || frames.has(l.id) || l.kind === "adjustment" || l.kind === "filter") return false;
+      const b = session.shown_bounds_of(l.id);
+      // (One lying on a frame and nowhere else is on that frame's sheet.)
+      if (b.length === 4 && boards.some(({ b: f }) => b[0] >= f[0] - 0.5 && b[1] >= f[1] - 0.5 && b[0] + b[2] <= f[0] + f[2] + 0.5 && b[1] + b[3] <= f[1] + f[3] + 0.5))
+        return false;
+      return b.length === 4 && b[0] < session.width && b[1] < session.height && b[0] + b[2] > 0 && b[1] + b[3] > 0;
+    });
+    const sheets: { url: string; w: string; h: string }[] = [];
+    const sheet = (png: Uint8Array, w: number, h: number) => {
+      const mm = (v: number) => `${((v / dpi) * 25.4).toFixed(2)}mm`;
+      sheets.push({ url: URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" })), w: mm(w), h: mm(h) });
+    };
     try {
-      png = session.export_png();
+      if (boards.length > 1 && !beside) {
+        for (const { l, b } of boards) {
+          const alone = lyingOver(l).length === 0;
+          try {
+            if (alone) session.only_these(new Float64Array([l.id]));
+            sheet(session.export_png_at(1, b[0], b[1], b[2], b[3]), b[2], b[3]);
+          } finally {
+            if (alone) session.all_again();
+          }
+        }
+      } else sheet(session.export_png(), session.width, session.height);
     } catch (err) {
+      sheets.forEach((s) => URL.revokeObjectURL(s.url));
       alert(`Print: ${said(err)}`);
       return;
     }
-    const url = URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" }));
-    const dpi = session.dpi > 0 ? session.dpi : 72;
-    const [w, h] = [session.width, session.height].map((v) => `${((v / dpi) * 25.4).toFixed(2)}mm`);
     const frame = document.createElement("iframe");
     frame.setAttribute("aria-hidden", "true");
     frame.title = "Print";
     frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none";
     const done = () => {
       frame.remove();
-      URL.revokeObjectURL(url);
+      sheets.forEach((s) => URL.revokeObjectURL(s.url));
     };
     frame.onload = () => {
       const inside = frame.contentWindow;
-      const picture = inside?.document.querySelector("img");
-      if (!inside || !picture) return done();
+      const pictures = [...(inside?.document.querySelectorAll("img") ?? [])];
+      if (!inside || pictures.length === 0) return done();
       const print = () => {
         // (Taken away as the next is printed, where nothing says it is over.)
         inside.addEventListener("afterprint", () => window.setTimeout(done, 0));
         inside.focus();
         inside.print();
       };
-      picture.decode().then(print, () => {
+      Promise.all(pictures.map((p) => p.decode())).then(print, () => {
         done();
         alert("Print: the picture of the page could not be read back.");
       });
@@ -19445,7 +19830,11 @@ export function App() {
     document.querySelectorAll("iframe[title=Print]").forEach((old) => old.remove());
     const title = fileName().replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
     // (A hair under the sheet's height, or a second one comes out blank.)
-    frame.srcdoc = `<!doctype html><title>${title}</title><style>@page{size:${w} ${h};margin:0}html,body{margin:0}img{display:block;width:${w};max-width:100vw;max-height:99.9vh;object-fit:contain}</style><img alt="" src="${url}">`;
+    frame.srcdoc = `<!doctype html><title>${title}</title><style>@page{size:${sheets[0].w} ${sheets[0].h};margin:0}${sheets
+      .map(({ w, h }, i) => (sheets.length > 1 ? `@page s${i}{size:${w} ${h};margin:0}.s${i}{page:s${i};width:${w};height:calc(${h} - 0.2mm)}` : `.s${i}{width:${w}}`))
+      .join("")}html,body{margin:0}img{display:block;max-width:100vw;max-height:99.9vh;object-fit:contain}img+img{break-before:page}</style>${sheets
+      .map(({ url }, i) => `<img class="s${i}" alt="" src="${url}">`)
+      .join("")}`;
     document.body.append(frame);
   };
 
@@ -19515,6 +19904,18 @@ export function App() {
     const said = [...new Set(over.map((l) => `“${l.name}”`))];
     return said.length > 3 ? `${said.slice(0, 2).join(", ")} and ${said.length - 2} other layers` : said.join(said.length === 2 ? " and " : ", ");
   };
+  /** The frames that show as the Export window lists them: pages, in the order
+   * they stand. Worked out as it is open, over a page that does not change. */
+  const exportFrames = useMemo(() => {
+    if (!exportOpen || !session) return [];
+    return Array.from(session.frames_in_order()).flatMap((id) => {
+      const [l, b] = [layerAt(id as NodeId), session.bounds_of(id)];
+      if (!l || b.length !== 4 || !(b[2] > 0 && b[3] > 0)) return [];
+      const box: [number, number, number, number] = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
+      return [{ id, name: l.name, box, over: lyingOver(l).map((o) => o.name) }];
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportOpen, session, layers]);
   /** Whether frames are written as the page shows them, asked where that is
    * not what they hold. */
   const asThePageShows = async (boards: LayerInfo[]): Promise<Set<number>> => {
@@ -20069,9 +20470,17 @@ export function App() {
   } | null>(null);
   /** A PDF or Illustrator file waiting to be told which page, and at
    * what resolution, it comes in as. */
+  const [pdfLocked, setPdfLocked] = useState<{
+    name: string;
+    /** One typed already was not it. */
+    wrong: boolean;
+    /** With what was typed, or nothing where it is put away. */
+    answer: (said: string | null) => void;
+  } | null>(null);
   const [pdfAsk, setPdfAsk] = useState<{
     name: string;
     bytes: Uint8Array;
+    password: string;
     sizes: [number, number][];
     /** Opened as a document rather than placed into one: said so. */
     opening?: boolean;
@@ -20171,6 +20580,8 @@ export function App() {
       Math.max(0, Math.min(session.height, (seen[1] + seen[3]) / 2)),
     ];
   };
+  /** What has been placed of a run of files placed together, while one goes. */
+  const placedRun = useRef<NodeId[] | null>(null);
   const placed = useCallback(
     (id: number, was: [number, number], at?: [number, number]) => {
       if (!session) return;
@@ -20191,6 +20602,7 @@ export function App() {
         setSelected(id);
         setMultiSel([]);
       }
+      placedRun.current?.push(id as NodeId);
       refresh(session);
       // A picture that took the page's size with it was a picture
       // being opened, and the view was framed for the page that is
@@ -20244,7 +20656,8 @@ export function App() {
             // Read in the reader's worker, which can be stopped.
             // Shown only once it takes a moment: a small file's flashed up
             // and away on every open.
-            const reading = readPdfPageSizes(raw);
+            let password = "";
+            let reading = readPdfPageSizes(raw);
             // And not under a hand, whose stroke or words it took away, nor
             // under a raw's window, let go of by the same hand.
             let readIt = false;
@@ -20261,7 +20674,26 @@ export function App() {
             );
             let sizes: [number, number][];
             try {
-              sizes = await reading.done;
+              for (let again = false; ; again = true) {
+                try {
+                  sizes = await reading.done;
+                  break;
+                } catch (err) {
+                  if (!wantsPassword(err)) throw err;
+                }
+                // Asked for, as often as it takes: refused, a statement or
+                // a proof sent locked could not be opened at all.
+                window.clearTimeout(shown);
+                setPdfDrawing(null);
+                setImporting(null);
+                await roomForWindow(name, () => !!document.querySelector(".modal-scrim:not(:has(.pdf-drawing)), .sheet-scrim"));
+                if (gone()) return;
+                const typed = await new Promise<string | null>((answer) => setPdfLocked({ name, wrong: again, answer }));
+                setPdfLocked(null);
+                if (typed === null) throw new Error(PDF_STOPPED);
+                password = typed;
+                reading = readPdfPageSizes(raw, password);
+              }
             } finally {
               readIt = true;
               window.clearTimeout(shown);
@@ -20295,7 +20727,7 @@ export function App() {
                 pristine = false;
               }
               windowComing.current = Date.now();
-              setPdfAsk({ name, bytes: raw, sizes, opening: !!undoOpen, fills: pristine });
+              setPdfAsk({ name, bytes: raw, password, sizes, opening: !!undoOpen, fills: pristine });
             });
           } catch (err) {
             // Stopped by the person: said nothing, as a stopped drawing.
@@ -21099,7 +21531,7 @@ export function App() {
     const gone = () => liveSession.current !== session;
     try {
       const was: [number, number] = [session.width, session.height];
-      const drawing = drawPdfPage(ask.bytes, page, dpi);
+      const drawing = drawPdfPage(ask.bytes, page, dpi, ask.password);
       setPdfDrawing({ name: ask.name, stop: drawing.stop });
       let drawn: Awaited<typeof drawing.done>;
       try {
@@ -21407,6 +21839,45 @@ export function App() {
     }
   };
 
+  /** Pictures placed together, set beside one another in the frame they went
+   * into, or in what is seen of the page, and all picked: they lay on one
+   * another, and only the last was seen. Not where they are photographs the
+   * size of the page, one over the other as exposures to blend are; and
+   * Undo puts them back so. */
+  const laySideBySide = (ids: NodeId[]) => {
+    if (!session || liveSession.current !== session || ids.length < 2) return;
+    try {
+      const rows = (JSON.parse(session.layers_json()) as LayerInfo[]).filter((l) => ids.includes(l.id));
+      const boxes = rows.map((l) => Array.from(session.bounds_of(l.id) ?? [])).filter((b) => b.length === 4);
+      if (boxes.length < 2) return;
+      const [W, H] = [session.width, session.height];
+      if (boxes.every(([x, y, w, h]) => Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - W) < 1 && Math.abs(h - H) < 1)) return;
+      const over = boxes.some(([x, y, w, h], i) => boxes.slice(i + 1).some(([a, b, c, d]) => a < x + w && x < a + c && b < y + h && y < b + d));
+      if (!over) return;
+      const parent = rows[0].parent as NodeId;
+      const frame = rows.every((l) => l.parent === parent) && parent !== session.root_id ? Array.from(session.bounds_of(parent) ?? []) : [];
+      const host = hostRef.current?.getBoundingClientRect();
+      const v = view;
+      let area = [0, 0, W, H];
+      if (frame.length === 4) area = frame;
+      else if (host) {
+        const [x0, y0] = [Math.max(0, -v.x / v.zoom), Math.max(0, -v.y / v.zoom)];
+        const [x1, y1] = [Math.min(W, (host.width - v.x) / v.zoom), Math.min(H, (host.height - v.y) / v.zoom)];
+        if (x1 - x0 > 0.05 * W && y1 - y0 > 0.05 * H) area = [x0, y0, x1 - x0, y1 - y0];
+      }
+      if (!session.lay_out(new Float64Array(ids), area[0], area[1], area[2], area[3])) return;
+      if (!typedIn.current?.isConnected || typedIn.current !== document.activeElement) {
+        setSelected(ids[ids.length - 1]);
+        setMultiSel(ids.slice(0, -1));
+      }
+      refresh(session);
+    } catch (err) {
+      console.warn("pictures not laid side by side:", err);
+    }
+  };
+  const laySideBySideRef = useRef(laySideBySide);
+  laySideBySideRef.current = laySideBySide;
+
   /** Files handed to the page — dropped on it, shared to it from another
    * app, opened with it from a phone's files: a document opens, and
    * every picture is placed. */
@@ -21587,7 +22058,10 @@ export function App() {
       // made close after the first took the first's messages ("4 of the 2
       // files"), and the first said nothing.
       if (gathering) {
-        const start = () => gatherAlerts(gathered);
+        const start = () => {
+          gatherAlerts(gathered);
+          placedRun.current = [];
+        };
         placing.current = placing.current.then(start, start);
       }
       // What is on the page is kept before a pile of files is taken in.
@@ -21601,11 +22075,14 @@ export function App() {
         placing.current = placing.current.then(
           () => {
             stopGathering(gathered);
+            laySideBySideRef.current(placedRun.current ?? []);
+            placedRun.current = null;
             if (gathered.length === 1) alert(gathered[0]);
             else if (gathered.length > 1) alert(`${gathered.length} of the ${placed.length} files were not placed:\n\n${gathered.join("\n")}`);
           },
           () => {
             stopGathering(gathered);
+            placedRun.current = null;
           },
         );
       }
@@ -22775,6 +23252,10 @@ export function App() {
       id: "page",
       label: "Page",
       entries: [
+        // The other side of a card, the next page of a leaflet: asked for
+        // here, where there was nothing, and nobody knew a frame was one.
+        item("add-page", "frame", "Add a page", addPage),
+        SEP,
         item("canvas-size", "crop", "Canvas size…", () => setCanvasSizeOpen(true)),
         // Canvas size is the same artwork on a page of another size;
         // this is the same design at another size — Photoshop's Image
@@ -24227,6 +24708,7 @@ export function App() {
           onClose={() => setBatch(null)}
         />
       )}
+      {pdfLocked && <PdfPassword name={pdfLocked.name} wrong={pdfLocked.wrong} onAnswer={pdfLocked.answer} />}
       {pdfAsk && (
         <PdfDialog
           name={pdfAsk.name}
@@ -24292,6 +24774,7 @@ export function App() {
           hasIcc={hasIcc}
           keptRegions={kept}
           keptComps={comps.map((c) => c.name)}
+          frames={exportFrames}
           onClose={() => setExportOpen(false)}
         />
       )}
@@ -25629,6 +26112,13 @@ export function App() {
             onPointerMove={onCanvasPointerMove}
             onPointerUp={onCanvasPointerUp}
           />
+          {tool === "Crop" && !cropFrame && !coarse && (
+            <svg className="crop-overlay crop-rest" aria-hidden="true">
+              {pageCropHandles().map(([px, py], i) => (
+                <rect key={i} className="crop-handle" x={view.x + px * view.zoom - 4} y={view.y + py * view.zoom - 4} width={8} height={8} />
+              ))}
+            </svg>
+          )}
           {cropFrame && (() => {
             // The frame on the screen, from where it is on the page, so it
             // stays on the picture as the view is zoomed and moved.
@@ -26019,7 +26509,7 @@ export function App() {
               const past = spec.width > 0 ? extra - trail : 0;
               const before =
                 padBefore - roomLeft + (spec.align === "Right" ? past : spec.align === "Center" ? past / 2 : 0);
-              const columns = spec.width === 0 && spec.text.includes("\t");
+              const columns = spec.align !== "Justify" && spec.text.includes("\t");
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
@@ -26219,6 +26709,14 @@ export function App() {
                       e.preventDefault();
                       e.stopPropagation();
                       stepInline(fired === "undo");
+                      return;
+                    }
+                    // A tab is typed, for a price beside its dish: it went on
+                    // to the panel, and what was typed next to the tools.
+                    if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      document.execCommand("insertText", false, "\t");
                       return;
                     }
                     if (e.key === "Escape") {
@@ -26578,7 +27076,7 @@ export function App() {
                       "Path" in selectedKind.Vector.shape
                         ? " over-anchors"
                         : ""
-                    }`}
+                    }${inlineText ? " over-typing" : ""}`}
                     data-handle={c}
                     style={{
                       left: selQuad![HANDLE_CORNER[i]][0],
@@ -26624,14 +27122,32 @@ export function App() {
               {grabbable &&
                 SIDES.map((side, i) => {
                   const [p, q] = SIDE_CORNERS[i].map((k) => selQuad![k]);
-                  if (Math.hypot(q[0] - p[0], q[1] - p[1]) < 36) return null;
+                  // Words in a box of their own have as many lines as they
+                  // take: its foot has nothing to pull but the letters.
+                  const words =
+                    selectedKind && typeof selectedKind === "object" && "Text" in selectedKind && !selectedKind.Text.along ? selectedKind.Text : null;
+                  if (words && words.width > 0 && (side === "n" || side === "s")) return null;
+                  // A line of words is lower than that at any ordinary size,
+                  // and its sides are what it is wrapped by: they stand out
+                  // from it, clear of its corners. As they do from the box it
+                  // is typed in.
+                  const low = Math.hypot(q[0] - p[0], q[1] - p[1]) < 36;
+                  const wraps = words !== null && (side === "e" || side === "w");
+                  if (low && !wraps) return null;
+                  const mid = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+                  if (wraps && (low || inlineText)) {
+                    const [cx, cy] = [0, 1].map((k) => selQuad!.reduce((s, at) => s + at[k] / 4, 0));
+                    const far = Math.hypot(mid[0] - cx, mid[1] - cy) || 1;
+                    mid[0] += ((mid[0] - cx) / far) * 11;
+                    mid[1] += ((mid[1] - cy) / far) * 11;
+                  }
                   return (
                     <div
                       key={side}
-                      className={`handle side ${side}`}
+                      className={`handle side ${side}${inlineText ? " over-typing" : ""}`}
                       data-handle={side}
-                      title={macWords("Stretch (hold Ctrl to skew)")}
-                      style={{ left: (p[0] + q[0]) / 2, top: (p[1] + q[1]) / 2 }}
+                      title={macWords(words && (side === "e" || side === "w") ? "How wide the text is (hold Ctrl to skew)" : "Stretch (hold Ctrl to skew)")}
+                      style={{ left: mid[0], top: mid[1] }}
                       onPointerDown={(e) => onHandlePointerDown(e, side)}
                       onPointerMove={onHandlePointerMove}
                       onPointerUp={onHandlePointerUp}
@@ -27120,8 +27636,18 @@ export function App() {
               </button>
             </p>
           )}
-          <ul ref={layerListRef} className="layer-list">
-            {panelRows.map((l) => (
+          <ul
+            ref={layerListRef}
+            className="layer-list"
+            onScroll={(e) => {
+              if (!windowed) return;
+              measureRows();
+              const at = Math.max(0, Math.floor((e.currentTarget.scrollTop / rowTall.current - 20) / 10) * 10);
+              if (at !== listAt) setListAt(at);
+            }}
+          >
+            {rowsFrom > 0 && <li className="layer-gap" aria-hidden="true" style={{ height: rowsFrom * rowTall.current }} />}
+            {rowsShown.map((l) => (
               <li
                 key={l.id}
                 data-id={l.id}
@@ -27428,6 +27954,9 @@ export function App() {
                 )}
               </li>
             ))}
+            {windowed && rowsFrom + ROWS_DRAWN < panelRows.length && (
+              <li className="layer-gap" aria-hidden="true" style={{ height: (panelRows.length - rowsFrom - ROWS_DRAWN) * rowTall.current }} />
+            )}
             {layers.length === 0 && (
               <li className="muted empty">
                 {/* The ways in, for a first look at an empty page: it
@@ -30285,6 +30814,63 @@ function RawDevelopDialog({
   );
 }
 
+/** The password a PDF is locked with, asked for. It opens the file and is
+ * kept nowhere. */
+function PdfPassword({
+  name,
+  wrong,
+  onAnswer,
+}: {
+  name: string;
+  wrong: boolean;
+  onAnswer: (said: string | null) => void;
+}) {
+  const [typed, setTyped] = useState("");
+  const cancel = () => onAnswer(null);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onAnswer(null);
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [onAnswer]);
+  return (
+    <div className="modal-scrim" onPointerDown={cancel}>
+      <div className="modal" role="dialog" aria-label="Password" onPointerDown={(e) => e.stopPropagation()}>
+        <h2>{name} is locked with a password</h2>
+        <label className="row">
+          Password
+          <input
+            type="password"
+            autoFocus
+            autoComplete="off"
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => {
+              if (!e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation();
+              if (e.key === "Escape") cancel();
+              if (e.key === "Enter" && typed) {
+                e.preventDefault();
+                onAnswer(typed);
+              }
+            }}
+            aria-label="Password"
+          />
+        </label>
+        <p className="modal-aside" role="status">
+          {wrong ? "That is not its password." : "It is used to open the file, and not kept."}
+        </p>
+        <div className="modal-actions">
+          <button className="mask-button" onClick={cancel}>Cancel</button>
+          <button className="mask-button primary" disabled={!typed} onClick={() => onAnswer(typed)}>
+            Open
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Which page of a PDF (or an Illustrator file) comes in, and at what
  * resolution: a page is drawn, not unpicked into shapes, so what it is
  * drawn at is the most detail it will ever have. The size it comes to
@@ -31281,7 +31867,7 @@ function MenuButton({
           const lost = document.activeElement === null || document.activeElement === document.body;
           if (!lost) return;
           const picked = document.querySelector<HTMLElement>("aside.panel .layer-list li.selected");
-          const first = document.querySelector<HTMLElement>("aside.panel .layer-list li");
+          const first = document.querySelector<HTMLElement>("aside.panel .layer-list li[data-id]");
           (picked ?? (back.isConnected ? back : first))?.focus({ preventScroll: true });
         });
         return;
@@ -32728,6 +33314,8 @@ function KindProps({
   /** The run of typing under way in the Text box: when its last letter came,
    * and how many have. */
   const typingRun = useRef({ at: 0, letters: 0 });
+  /** Whether the Text box has been typed in since it was come to. */
+  const typedHere = useRef(false);
   /** The Text box, and the words it last showed: undone or redone, its value
    * is set from outside and the browser puts the caret at the end, so a slip
    * put right in the middle of a paragraph was typed after its last word. The
@@ -33621,6 +34209,7 @@ function KindProps({
             onChange={(e) => {
               const el = e.target;
               textTyped.current = true;
+              typedHere.current = true;
               // Typing is written down a run at a time — a breath between two,
               // a new line, a word's end once there are a few — each a step
               // to take back. All of it since the box was clicked into was
@@ -33659,7 +34248,27 @@ function KindProps({
               );
             }}
             onSelect={(e) => textSelections.set(e.currentTarget, [e.currentTarget.selectionStart, e.currentTarget.selectionEnd])}
-            onBlur={onGestureEnd}
+            onBlur={() => {
+              typedHere.current = false;
+              onGestureEnd();
+            }}
+            // Done with, as on the page: either keeps what is typed. Ctrl+Enter
+            // did nothing here, and the Escape after it threw the words away.
+            onKeyDown={(e) => {
+              // A tab, once something has been typed: before that the key goes
+              // on to the next field, as it does from every other.
+              if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && typedHere.current && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.stopPropagation();
+                document.execCommand("insertText", false, "\t");
+                return;
+              }
+              if (e.nativeEvent.isComposing || !(e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey)))) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onGestureEnd();
+              e.currentTarget.blur();
+            }}
             // Each paragraph read the way its first letter goes, as the
             // page sets it: Hebrew came out left to right here.
             dir="auto"
@@ -34034,9 +34643,19 @@ function KindProps({
         {/* Zero is a block that fits its text; anything else wraps to it. */}
         {/* To ten thousand: 2000 was 169 mm on an A4 page at 300 dpi,
             short of a column of 180. */}
-        {slider("Wrap width", t.width ?? 0, 0, 10000, 10, (v) => ({
-          Text: { ...t, width: v },
-        }))}
+        {slider(
+          "Wrap width",
+          t.width ?? 0,
+          0,
+          10000,
+          10,
+          (v) => ({ Text: { ...t, width: v } }),
+          undefined,
+          1,
+          // As W beside it says it: 61 typed on a page in millimetres was
+          // sixty-one pixels, a column a word wide.
+          units === "px" ? undefined : { unit: ` ${units}`, per: perPixel(units, typedAt) },
+        )}
         <label className="row">
           Colour
           <input

@@ -11,22 +11,22 @@ import init, { missing_fonts, page_sizes, render_page } from "./wasm-pdf/chitrak
 /** A page to draw, or (`sizes`) only how large each page is: read on the
  * page's own thread, a file of forty thousand pages whose index was cut
  * off held the editor six seconds with nothing to stop it. */
-export type PdfRequest = { bytes: Uint8Array; page: number; dpi: number; sizes?: boolean };
+export type PdfRequest = { bytes: Uint8Array; page: number; dpi: number; sizes?: boolean; password?: string };
 export type PdfAnswer = { out: Uint8Array; missing: string } | { sizes: string } | { error: string };
 
 let ready: Promise<unknown> | null = null;
 
 self.onmessage = async (e: MessageEvent<PdfRequest>) => {
-  const { bytes, page, dpi, sizes } = e.data;
+  const { bytes, page, dpi, sizes, password = "" } = e.data;
   try {
     ready ??= init();
     await ready;
     if (sizes) {
-      const answer: PdfAnswer = { sizes: page_sizes(bytes) };
+      const answer: PdfAnswer = { sizes: page_sizes(bytes, password) };
       (self as unknown as Worker).postMessage(answer);
       return;
     }
-    const out = render_page(bytes, page, dpi);
+    const out = render_page(bytes, page, dpi, password);
     const answer: PdfAnswer = { out, missing: missing_fonts() };
     (self as unknown as Worker).postMessage(answer, [out.buffer]);
   } catch (err) {

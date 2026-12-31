@@ -179,6 +179,9 @@ fn blend_key(b: BlendMode) -> &'static [u8; 4] {
         BlendMode::PinLight => b"pLit",
         BlendMode::Subtract => b"fsub",
         BlendMode::Divide => b"fdiv",
+        BlendMode::HardMix => b"hMix",
+        BlendMode::DarkerColor => b"dkCl",
+        BlendMode::LighterColor => b"lgCl",
     }
 }
 
@@ -598,6 +601,9 @@ mod tests {
             B::PinLight,
             B::Subtract,
             B::Divide,
+            B::HardMix,
+            B::DarkerColor,
+            B::LighterColor,
         ] {
             assert_eq!(crate::psd::blend_of(blend_key(b)), Some(b));
         }

@@ -26,6 +26,7 @@ mod svg_css;
 pub mod svg_import;
 mod svg_labels;
 mod svg_vars;
+mod svg_words;
 pub mod tiff_export;
 pub mod tiff_import;
 
@@ -40,7 +41,7 @@ pub use pdf::{
 };
 pub use resolution::picture_dpi;
 pub use svg::export_svg;
-pub use svg_import::{import_svg, ImportedSvg};
+pub use svg_import::{import_svg, import_svg_with_words, ImportedSvg};
 pub use tiff_export::{export_cmyk_tiff, export_rgb_tiff, TiffError};
 
 /// How many threads the engine's parallel work runs on: the machine's

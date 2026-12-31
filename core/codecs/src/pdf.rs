@@ -428,22 +428,129 @@ fn grow_frame(
     Ok(())
 }
 
-/// The document's frames as the pages of one file, in the order they sit
-/// on the page — a brochure laid out as artboards comes out a brochure.
-///
-/// Each page shows one frame and is that frame's own size; what lies
-/// outside it is off the page rather than drawn, which is what a frame
-/// means. A document with no frames has one page, as before.
-pub fn export_pdf_frames(doc: &Document) -> Result<Vec<u8>, PdfError> {
-    export_pdf_frames_marked(doc, PrintMarks::default())
+/// A frame that is a page by itself, taken off what is in it, which is then on
+/// the page as it would be with no frame: a frame with an adjustment in it goes
+/// down as one picture, and a leaflet's words, which were text while it had one
+/// page, were a photograph of them once it had two. The page cuts what is on
+/// it as the frame did. Only an upright one of its own size at the top, with
+/// nothing of its own but a solid ground or none.
+fn lay_bare(doc: &mut Document, frame: NodeId) -> Result<(), PdfError> {
+    let node = doc.node(frame)?.clone();
+    let NodeKind::Artboard {
+        width,
+        height,
+        background,
+        ..
+    } = &node.kind
+    else {
+        return Ok(());
+    };
+    let t = node.transform;
+    let root = doc.root();
+    let plain = doc.parent_of(frame) == Some(root)
+        && node.opacity >= 1.0
+        && node.blend == BlendMode::Normal
+        && node.mask.is_none()
+        && node.effects.is_empty()
+        && !node.clipped
+        && (t.a - 1.0).abs() < 1e-6
+        && (t.d - 1.0).abs() < 1e-6
+        && t.b.abs() < 1e-6
+        && t.c.abs() < 1e-6
+        && background.as_ref().is_none_or(|c| c.alpha() >= 1.0)
+        // (A copy of it is drawn from it.)
+        && !doc
+            .nodes()
+            .any(|(_, n)| matches!(n.kind, NodeKind::Instance { of, .. } if of == frame));
+    if !plain {
+        return Ok(());
+    }
+    let kids = doc.children_of(frame)?.to_vec();
+    let mut at = doc
+        .children_of(root)?
+        .iter()
+        .position(|c| *c == frame)
+        .unwrap_or(0);
+    let shape = chitrakar_doc::VectorShape::Rect {
+        width: *width,
+        height: *height,
+        radius: 0.0,
+    };
+    if let Some(ground) = background {
+        let mut under = chitrakar_doc::Node::vector("Ground", shape);
+        if let NodeKind::Vector { fill, .. } = &mut under.kind {
+            *fill = Some(ground.clone());
+        }
+        under.transform = t;
+        doc.apply(Command::AddNode {
+            parent: root,
+            index: at,
+            node: Box::new(under),
+        })?;
+        at += 1;
+    }
+    for (i, kid) in kids.iter().enumerate() {
+        let was = doc.node(*kid)?.clone();
+        doc.apply(Command::MoveNode {
+            id: *kid,
+            parent: root,
+            index: at + i,
+        })?;
+        doc.apply(Command::SetTransform {
+            id: *kid,
+            transform: t.compose(was.transform),
+        })?;
+        if let Some(mask) = was.mask {
+            doc.apply(Command::SetMask {
+                id: *kid,
+                mask: Some(Box::new(mask.carried_through(t))),
+            })?;
+        }
+        // (The lowest has nothing under it to be held to.)
+        if i == 0 && was.clipped {
+            doc.apply(Command::SetClipped {
+                id: *kid,
+                clipped: false,
+            })?;
+        }
+    }
+    doc.apply(Command::RemoveNode { id: frame })?;
+    Ok(())
 }
 
-/// The frames as pages for the press, each carried past its edge and
-/// marked as `export_pdf_document_marked` marks the document.
-pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
-    let grouped = doc.runs_as_groups();
-    let doc = grouped.as_ref().unwrap_or(doc);
-    let root = doc.root();
+/// `frames` in the order they stand on the page: along each row, and the rows
+/// down. By which was made after which, a page added in the middle of a
+/// brochure was its last sheet, and only moving rows of the layers list put it
+/// back. Two are in a row where they are level for half of the shorter one.
+fn in_reading_order(doc: &Document, frames: &mut Vec<NodeId>) {
+    let mut left: Vec<(NodeId, [f32; 4])> = frames
+        .iter()
+        .map(|id| {
+            let at = match chitrakar_render::node_visual_bounds(doc, *id) {
+                Ok(chitrakar_render::Bounds::Rect(x0, y0, x1, y1)) => [x0, y0, x1, y1],
+                _ => [0.0; 4],
+            };
+            (*id, at)
+        })
+        .collect();
+    // (Stable: of two in the one place, the one under first, as before.)
+    left.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    let mut out = Vec::with_capacity(left.len());
+    while let Some((_, first)) = left.first().copied() {
+        let level = |b: &[f32; 4]| {
+            let shared = b[3].min(first[3]) - b[1].max(first[1]);
+            shared >= 0.5 * (b[3] - b[1]).min(first[3] - first[1])
+        };
+        let (mut row, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, b)| level(b));
+        row.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        out.extend(row.into_iter().map(|(id, _)| id));
+        left = rest;
+    }
+    *frames = out;
+}
+
+/// The frames of a document that show, as pages: in the order they stand.
+pub fn frames_of(doc: &Document) -> Vec<NodeId> {
     // Every frame that shows, wherever it is: in a group, or inside
     // another frame, as Each frame as a picture finds them. Only those at
     // the top were pages, so frames kept in a group came out as the whole
@@ -466,7 +573,28 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         }
     }
     let mut frames: Vec<NodeId> = Vec::new();
-    gather(doc, root, 0, &mut frames);
+    gather(doc, doc.root(), 0, &mut frames);
+    in_reading_order(doc, &mut frames);
+    frames
+}
+
+/// The document's frames as the pages of one file, in the order they stand
+/// on the page — a brochure laid out as artboards comes out a brochure.
+///
+/// Each page shows one frame and is that frame's own size; what lies
+/// outside it is off the page rather than drawn, which is what a frame
+/// means. A document with no frames has one page, as before.
+pub fn export_pdf_frames(doc: &Document) -> Result<Vec<u8>, PdfError> {
+    export_pdf_frames_marked(doc, PrintMarks::default())
+}
+
+/// The frames as pages for the press, each carried past its edge and
+/// marked as `export_pdf_document_marked` marks the document.
+pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec<u8>, PdfError> {
+    let grouped = doc.runs_as_groups();
+    let doc = grouped.as_ref().unwrap_or(doc);
+    let root = doc.root();
+    let frames = frames_of(doc);
     if frames.is_empty() {
         return export_pdf_document_marked(doc, marks);
     }
@@ -607,6 +735,7 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
             let (bx, by) = (bleed / sx, bleed / sy);
             grow_frame(&mut alone, frame, [bx, by, bx, by])?;
         }
+        lay_bare(&mut alone, frame)?;
         page.doc = alone;
         page.view = view;
         page.size = size;
@@ -5655,6 +5784,26 @@ mod tests {
     /// Frames become the pages of one file: each page its frame's own
     /// size, showing that frame and nothing else, in the order the
     /// frames sit on the document.
+    /// Pages go in the order they stand — along a row, the rows down — whatever
+    /// order they were made in, a page a little out of line in its row still.
+    #[test]
+    fn frames_are_pages_in_the_order_they_stand() {
+        let mut doc = Document::new(1000, 1000, chitrakar_color::ColorMode::Rgb);
+        let mut put = |x: f32, y: f32, h: f32| {
+            add(
+                &mut doc,
+                chitrakar_doc::Node::artboard("p", 100.0, h, None),
+                [x, y],
+            )
+        };
+        let four = put(10.0, 300.0, 140.0);
+        let one = put(10.0, 20.0, 140.0);
+        let three = put(300.0, 0.0, 140.0);
+        let five = put(150.0, 320.0, 60.0);
+        let two = put(150.0, 40.0, 140.0);
+        assert_eq!(frames_of(&doc), [one, two, three, four, five]);
+    }
+
     #[test]
     fn frames_become_the_pages_of_one_file() {
         let mut doc = Document::new(300, 200, chitrakar_color::ColorMode::Rgb);

@@ -14,7 +14,7 @@ import init, {
 
 export type NodeId = number;
 /** The W3C compositing modes, which is what SVG's mix-blend-mode and
- * PDF's /BM name too, and seven of Photoshop's that neither does. */
+ * PDF's /BM name too, and ten of Photoshop's that neither does. */
 export type BlendMode =
   | "Normal"
   | "Multiply"
@@ -38,7 +38,10 @@ export type BlendMode =
   | "LinearLight"
   | "PinLight"
   | "Subtract"
-  | "Divide";
+  | "Divide"
+  | "HardMix"
+  | "DarkerColor"
+  | "LighterColor";
 
 /** A colour with components of its own, as opposed to one standing for a
  * swatch. */

@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// `mix-blend-mode` and PDF's `/BM` say too — so a page blends the same
 /// way in the engine and in what it exports.
 ///
-/// The last seven are Photoshop's and no part of the spec: a file of
+/// The last ten are Photoshop's and no part of the spec: a file of
 /// either kind says the nearest it has ([`BlendMode::in_the_spec`]), or
 /// is given a picture.
 ///
@@ -62,6 +62,14 @@ pub enum BlendMode {
     Subtract,
     /// The backdrop over the layer.
     Divide,
+    /// Each part of the colour all or nothing, by whether the two together
+    /// come to white.
+    HardMix,
+    /// Whichever of the two is the darker, whole; Darken takes the darker of
+    /// each part.
+    DarkerColor,
+    /// Whichever is the lighter.
+    LighterColor,
 }
 
 impl BlendMode {
@@ -70,9 +78,12 @@ impl BlendMode {
         match self {
             BlendMode::LinearBurn => BlendMode::ColorBurn,
             BlendMode::LinearDodge => BlendMode::Screen,
-            BlendMode::VividLight | BlendMode::LinearLight | BlendMode::PinLight => {
-                BlendMode::HardLight
-            }
+            BlendMode::VividLight
+            | BlendMode::LinearLight
+            | BlendMode::PinLight
+            | BlendMode::HardMix => BlendMode::HardLight,
+            BlendMode::DarkerColor => BlendMode::Darken,
+            BlendMode::LighterColor => BlendMode::Lighten,
             BlendMode::Subtract => BlendMode::Difference,
             BlendMode::Divide => BlendMode::ColorDodge,
             own => own,

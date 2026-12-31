@@ -178,6 +178,7 @@ export function ExportDialog({
   hasIcc,
   keptRegions,
   keptComps,
+  frames,
   write,
   share,
   onClose,
@@ -206,6 +207,9 @@ export function ExportDialog({
   /** The layer comps, in the order the engine holds them: the page once
    * for each, when the area asked for is all of them. */
   keptComps: string[];
+  /** The frames that show, in the order they stand on the page, each a page
+   * of its own: with what lies over it on the page and is not in it. */
+  frames: { id: number; name: string; box: [number, number, number, number]; over: string[] }[];
   /** Write the files out, the way the platform writes them; false is a
    * panel cancelled, a failure throws. */
   write: (files: Outgoing[]) => Promise<boolean>;
@@ -219,13 +223,17 @@ export function ExportDialog({
   const open = useRef(true);
   const format = prefs.exportFormat;
   const spec = FORMATS[format];
-  const asked: ExportArea = spec.area || (spec.picked && prefs.exportArea === "selection") ? prefs.exportArea : "page";
+  const asked: ExportArea =
+    spec.area || (spec.picked && prefs.exportArea === "selection") || (format === "pdf" && prefs.exportArea === "frames")
+      ? prefs.exportArea
+      : "page";
   // Regions only where there are some, and only in a format that can
   // carry less than the whole page: a setup kept when there were
   // regions must not ask a PDF for one now.
   const area: ExportArea =
     (asked === "regions" && keptRegions.length === 0) ||
-    (asked === "comps" && keptComps.length === 0)
+    (asked === "comps" && keptComps.length === 0) ||
+    (asked === "frames" && frames.length === 0)
       ? "page"
       : asked;
   /** Layers picked, and only they going out (no region): their own
@@ -243,7 +251,7 @@ export function ExportDialog({
   const beyondSvg = useMemo(
     () =>
       (JSON.parse(session.layers_json()) as { name: string; blend: string; visible: boolean }[])
-        .filter((l) => l.visible && ["LinearBurn", "LinearDodge", "VividLight", "LinearLight", "PinLight", "Subtract", "Divide"].includes(l.blend))
+        .filter((l) => l.visible && ["LinearBurn", "LinearDodge", "VividLight", "LinearLight", "PinLight", "Subtract", "Divide", "HardMix", "DarkerColor", "LighterColor"].includes(l.blend))
         .map((l) => l.name),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [session],
@@ -254,7 +262,19 @@ export function ExportDialog({
   const pageIsClear = useMemo(() => session.page_is_clear(), [session]);
   /** The names a file each is written for, when the area is one of the
    * two that write several: the regions, or the comps. */
-  const many: string[] = area === "regions" ? keptRegions : area === "comps" ? keptComps : [];
+  // (Two frames of a name are told apart by a number: the second file wrote
+  // over the first.)
+  const frameNames = useMemo(() => {
+    const had = new Map<string, number>();
+    return frames.map(({ name }) => {
+      const n = (had.get(name) ?? 0) + 1;
+      had.set(name, n);
+      return n > 1 ? `${name} ${n}` : name;
+    });
+  }, [frames]);
+  // (A PDF is one file with a page for each frame.)
+  const framesApart = area === "frames" && format !== "pdf";
+  const many: string[] = area === "regions" ? keptRegions : area === "comps" ? keptComps : framesApart ? frameNames : [];
   const boxes = useMemo(
     () => new Map<number, [number, number, number, number] | null>(),
     // Nothing on the page changes while the window is over it.
@@ -265,6 +285,10 @@ export function ExportDialog({
    * knows where it is, and the window only needs its size. Nothing for
    * a region that is not on the page. */
   const regionBox = (at: number): [number, number, number, number] | null => {
+    if (area === "frames") {
+      const f = frames[at]?.box;
+      return f ? [0, 0, f[2] - f[0], f[3] - f[1]] : null;
+    }
     // Asked of the engine once: a region that is a matte is looked at
     // over the whole page, and every render asked of each several times.
     const had = boxes.get(at);
@@ -280,7 +304,7 @@ export function ExportDialog({
    * file, so a region that was there was never written either. */
   const ats: number[] = many.map((_, i) => i).filter((i) => area !== "regions" || regionBox(i) !== null);
   /** How many kept regions are on the page, whichever area is chosen. */
-  const onPageRegions = keptRegions.filter((_, i) => regionBox(i) !== null).length;
+  const onPageRegions = area === "frames" ? keptRegions.length : keptRegions.filter((_, i) => regionBox(i) !== null).length;
   /** The regions left out for being off the page, said by name. */
   const offPage: string[] = area === "regions" ? many.filter((_, i) => !ats.includes(i)) : [];
   /** Every slice that will be written, with where it is among `many`,
@@ -300,7 +324,8 @@ export function ExportDialog({
    * region sits in, since a region is exported in the shape it was
    * picked in. */
   const baseSize = (): [number, number] => {
-    if (area === "regions") {
+    if (area === "frames" && !framesApart) return [frames[0].box[2] - frames[0].box[0], frames[0].box[3] - frames[0].box[1]];
+    if (area === "regions" || framesApart) {
       // The first slice stands for the set here, as the first of the
       // `@1x` set does: they are different sizes and the window has one
       // line to say it in.
@@ -372,7 +397,7 @@ export function ExportDialog({
    * region's own, since they are different sizes; anything else is the
    * one scale. */
   const scaleFor = (at: number | null): number => {
-    if (longEdge > 0 && !set && area === "regions" && at !== null) {
+    if (longEdge > 0 && !set && (area === "regions" || framesApart) && at !== null) {
       const box = regionBox(at);
       if (box) {
         const [bw, bh] = [box[2] - box[0], box[3] - box[1]];
@@ -383,7 +408,7 @@ export function ExportDialog({
   };
   /** The long edge a slice comes out at, which its file is named for. */
   const edgeOf = (at: number | null): number => {
-    if (at !== null && area === "regions") {
+    if (at !== null && (area === "regions" || framesApart)) {
       const box = regionBox(at);
       if (box) return px(Math.max(box[2] - box[0], box[3] - box[1]), scaleFor(at));
     }
@@ -401,7 +426,7 @@ export function ExportDialog({
    * first region alone, a page-sized second region at 3× was refused only
    * once it was pressed, and at 2× encoded 48 megapixels unasked. */
   const slicesOut: [number, number][] =
-    area === "regions" && ats.length > 0
+    (area === "regions" || framesApart) && ats.length > 0
       ? ats.map((i) => {
           const b = regionBox(i);
           const k = scaleFor(i);
@@ -439,7 +464,7 @@ export function ExportDialog({
     const files = slicesOut.map(([w, h], i) => ({
       w: w * most,
       h: h * most,
-      at: (area === "regions" ? scaleFor(ats[i] ?? null) : scale) * most,
+      at: (area === "regions" || framesApart ? scaleFor(ats[i] ?? null) : scale) * most,
     }));
     const past = files.find(({ w, h }) => w > side || h > side || w * h > 100_000_000);
     if (past) {
@@ -468,6 +493,15 @@ export function ExportDialog({
    * encode, not two that might differ. */
   const encodePlain = useCallback(
     (scale: number, slice: number | null = null): Uint8Array => {
+      if (slice !== null && area === "frames") {
+        const [x0, y0, x1, y1] = frames[slice].box;
+        const [w, h] = [x1 - x0, y1 - y0];
+        return format === "webp"
+          ? session.export_webp_at(scale, x0, y0, w, h)
+          : format === "jpeg"
+            ? session.export_jpeg_at(scale, x0, y0, w, h, prefs.jpegQuality)
+            : session.export_png_at(scale, x0, y0, w, h);
+      }
       if (slice !== null && area === "comps") {
         return format === "webp"
           ? session.comp_webp(slice, scale)
@@ -488,7 +522,7 @@ export function ExportDialog({
       return encodeOne(scale);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [session, format, area, hasRegion, prefs.jpegQuality, selectionBounds],
+    [session, format, area, frames, hasRegion, prefs.jpegQuality, selectionBounds],
   );
   /** A JPEG goes out saying how its photograph was taken — the camera,
    * the lens, the exposure, when; never where — unless asked not to. In
@@ -510,11 +544,14 @@ export function ExportDialog({
       session.set_output_watermark(pixels ? watermarkJson(prefs.exportWatermark) : "");
       session.set_output_on_white(canBeClear && prefs.exportOnWhite);
       let bytes: Uint8Array;
+      // A frame by itself, but where something lies over it: then as the page
+      // shows it there.
+      const byItself = slice !== null && area === "frames" && frames[slice].over.length === 0 ? [frames[slice].id] : alone ? pickedIds() : null;
       try {
-        if (alone) session.only_these(new Float64Array(pickedIds()));
+        if (byItself) session.only_these(new Float64Array(byItself));
         bytes = encodePlain(scale, slice);
       } finally {
-        if (alone) session.all_again();
+        if (byItself) session.all_again();
         session.set_output_sharpen(0);
         session.set_output_watermark("");
         session.set_output_on_white(false);
@@ -531,7 +568,7 @@ export function ExportDialog({
       made.set(key, out);
       return out;
     };
-  }, [area, alone, canBeClear, encodePlain, format, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportOnWhite, prefs.exportSharpen, prefs.exportWatermark, session]);
+  }, [area, alone, canBeClear, encodePlain, format, frames, pixels, pickedOnly, pickedIds, prefs.exportCameraData, prefs.exportOnWhite, prefs.exportSharpen, prefs.exportWatermark, session]);
   /** How many layers a Photoshop file draws, each alone over the page. */
   const layerCount = useMemo(() => {
     try {
@@ -592,6 +629,7 @@ export function ExportDialog({
     () => JSON.parse(session.export_lacks()) as { unread: string[]; boxes: string[] },
     [session],
   );
+  const covered = [...new Set(frames.flatMap((f) => f.over))];
   const listed = (names: string[]) =>
     names.length > 3
       ? `${names.slice(0, 2).map((n) => `“${n}”`).join(", ")} and ${names.length - 2} other layers`
@@ -620,7 +658,7 @@ export function ExportDialog({
             );
         }
         // Asked for no bleed and no marks, this is the PDF it always was.
-        return session.export_pdf_marked(false, prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures);
+        return session.export_pdf_marked(area === "frames", prefs.pdfBleed, prefs.pdfCropMarks, prefs.pdfPictures);
       case "svg": {
         const box = area === "selection" ? selectionBounds() : null;
         return box ? session.export_svg_of(box[0], box[1], box[2] - box[0], box[3] - box[1]) : session.export_svg();
@@ -685,7 +723,7 @@ export function ExportDialog({
   ]);
   /** A picture of what goes out, for a format no browser shows. */
   const pictureOfIt = (): Uint8Array => {
-    const box = area === "selection" ? selectionBounds() : null;
+    const box = area === "selection" ? selectionBounds() : area === "frames" ? frames[0].box : null;
     if (!box) return session.export_png_at(1, 0, 0, 0, 0);
     try {
       if (alone) session.only_these(new Float64Array(pickedIds()));
@@ -708,6 +746,8 @@ export function ExportDialog({
   /** What a Photoshop file carries across differently, once made. */
   const [psdNotes, setPsdNotes] = useState<string[]>([]);
   const [failed, setFailed] = useState<string | null>(null);
+  /** The files are being made, which holds the window. */
+  const [busy, setBusy] = useState(false);
   /** The files a share made are ready and wait for a second press. */
   const [ready, setReady] = useState(false);
   /** The picture beside the settings: a URL the browser can show, and
@@ -804,7 +844,7 @@ export function ExportDialog({
   // than for the scale that came to, which is a fraction nobody chose.
   // Shown as it will be written: a region's slash or colon made safe.
   const nameAt = (s: number, slice: string | null = null, at: number | null = null) =>
-    fileSafe(`${fileName()}${slice !== null ? `-${slice}` : area === "selection" ? "-selection" : ""}${
+    fileSafe(`${fileName()}${slice !== null ? `-${slice}` : area === "selection" ? "-selection" : area === "frames" ? "-pages" : ""}${
       longEdge > 0 && !set ? `-${edgeOf(at)}` : s !== 1 || set ? `@${s}x` : ""
     }.${spec.ext}`);
   const more = slices.length > 1 ? `, and ${slices.length - 1} more` : "";
@@ -828,6 +868,16 @@ export function ExportDialog({
         make: () => encodeAt(set ? s : scaleFor(at), at),
       })),
     );
+    // Said first, and drawn, before what holds the window: a large photograph
+    // took ten seconds with nothing to show that it had been asked for.
+    if (allPixels > AUTO_LIMIT) {
+      setBusy(true);
+      await new Promise((done) => {
+        requestAnimationFrame(() => setTimeout(done, 0));
+        // (In a tab behind another nothing is drawn.)
+        setTimeout(done, 300);
+      });
+    }
     try {
       // A panel put away leaves the window up, with what was in it:
       // nobody who cancels a save panel meant to start again.
@@ -840,6 +890,8 @@ export function ExportDialog({
       // Made, but too late for the press that asked: kept for the next.
       if (err instanceof ShareAgain) setReady(true);
       else setFailed(said(err));
+    } finally {
+      setBusy(false);
     }
     // `scales` and `nameAt` are made afresh each render from what the
     // dependencies below say.
@@ -1015,7 +1067,7 @@ export function ExportDialog({
                 format === "jpeg" ? `q${prefs.jpegQuality}` : "",
                 format === "pdf" && prefs.pdfBleed > 0 ? `${prefs.pdfBleed} mm` : "",
                 format === "pdf" && prefs.pdfCropMarks ? "marks" : "",
-                area === "selection" ? "picked" : "",
+                area === "selection" ? "picked" : area === "frames" ? "frames" : "",
               ]
                 .filter(Boolean)
                 .join(" ");
@@ -1113,6 +1165,11 @@ export function ExportDialog({
           >
             <option value="page">Whole page</option>
             <option value="selection">What is picked</option>
+            {(spec.area || format === "pdf") && frames.length > 0 && (
+              <option value="frames">
+                {format === "pdf" ? `Every frame, a page each (${frames.length})` : `Each frame (${frames.length})`}
+              </option>
+            )}
             {spec.area && keptRegions.length > 0 && (
               <option value="regions">
                 {/* How many will be written, of how many kept: the ones off
@@ -1159,6 +1216,15 @@ export function ExportDialog({
             White behind it
             {!prefs.exportOnWhite && <span className="hint">clear where there is nothing</span>}
           </label>
+        )}
+
+        {area === "frames" && covered.length > 0 && (
+          <p className="modal-aside export-notes" role="status" aria-label="What lies over">
+            {listed(covered)} {covered.length > 1 ? "lie" : "lies"} over the frames on the page and {covered.length > 1 ? "are" : "is"} not in{" "}
+            {format === "pdf"
+              ? "any: the PDF is without. Dragged onto its frame in the layers list, a layer goes in."
+              : "any: what is written there is what the page shows."}
+          </p>
         )}
 
         <div className="row export-scale-row" role="group" aria-label="Scale">
@@ -1217,8 +1283,8 @@ export function ExportDialog({
               ? "as drawn"
               : set
                 ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, ×2, ×3`
-                : area === "regions"
-                  ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, and each other region's own`
+                : area === "regions" || (framesApart && frames.length > 1)
+                  ? `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px, and each other ${framesApart ? "frame" : "region"}'s own`
                   : `${(outW).toLocaleString()} × ${(outH).toLocaleString()} px${capped ? ` — as large as it goes, ${+scale.toFixed(2)} times ${area === "page" ? "the page" : "its size"}` : ""}`}
           </span>
         </div>
@@ -1330,7 +1396,9 @@ export function ExportDialog({
         </div>
 
         <p className="export-size" role="status">
-          {refusal ? (
+          {busy ? (
+            <span>Writing {name}: this takes some seconds…</span>
+          ) : refusal ? (
             <span className="export-refusal">{refusal}</span>
           ) : failed ? (
             <span className="export-refusal">Could not be made: {failed}</span>

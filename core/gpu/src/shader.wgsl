@@ -906,7 +906,7 @@ fn set_sat(c: vec3f, most: f32) -> vec3f {
 // kept on top: `past_white` and its fellows in core/render.)
 fn blended(mode: i32, layer: vec3f, page: vec3f) -> vec3f {
     // (Normal, and anything that is no blend, is the layer as it is.)
-    if mode < 1 || mode > 22 {
+    if mode < 1 || mode > 25 {
         return layer;
     }
     if mode == 4 {
@@ -916,6 +916,14 @@ fn blended(mode: i32, layer: vec3f, page: vec3f) -> vec3f {
         return max(layer, page);
     }
     let one = vec3f(1.0);
+    // Whole colours, the darker or the lighter; the page's where they are as
+    // light as each other.
+    if mode == 24 || mode == 25 {
+        let ours = w3c_lum(min(layer, one));
+        let theirs = w3c_lum(min(page, one));
+        let takes = select(ours > theirs, ours < theirs, mode == 24);
+        return select(page, layer, takes);
+    }
     let s = min(layer, one);
     let past = max(page - one, vec3f(0.0));
     var kept = past;
@@ -962,6 +970,7 @@ fn blended_shown(mode: i32, s: vec3f, d: vec3f) -> vec3f {
         case 20: { return max(min(d, 2.0 * s), 2.0 * s - vec3f(1.0)); }
         case 21: { return max(d - s, vec3f(0.0)); }
         case 22: { return vec3f(dodge1(1.0 - s.r, d.r), dodge1(1.0 - s.g, d.g), dodge1(1.0 - s.b, d.b)); }
+        case 23: { return select(vec3f(0.0), vec3f(1.0), s + d >= vec3f(254.5 / 255.0)); }
         default: { return s; }
     }
 }

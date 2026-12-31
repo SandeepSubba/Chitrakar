@@ -104,6 +104,31 @@ fn jpeg_says(bytes: &[u8]) -> Option<[usize; 2]> {
 /// The largest a tile is made of a picture smaller than it, in pixels.
 const TILE_MOST: usize = 4096 * 4096;
 
+/// How many pages a TIFF has: its pictures, but for the smaller copies and
+/// the masks of others.
+pub fn tiff_pages(bytes: &[u8]) -> usize {
+    if !is_tiff(bytes) {
+        return 0;
+    }
+    let Ok(mut dec) = decoder(bytes) else {
+        return 0;
+    };
+    let mut pages = 0;
+    for _ in 0..1000 {
+        let kind = dec
+            .find_tag(Tag::NewSubfileType)
+            .ok()
+            .flatten()
+            .and_then(|v| v.into_u32().ok())
+            .unwrap_or(0);
+        pages += usize::from(kind & 0b101 == 0);
+        if !dec.more_images() || dec.next_image().is_err() {
+            break;
+        }
+    }
+    pages
+}
+
 /// The first picture in a TIFF, as 8-bit sRGB with straight alpha.
 pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     let (mut dec, nth) = decoder_at(bytes)?;
@@ -1336,5 +1361,26 @@ mod tests {
         let mut bytes = b"II*\0".to_vec();
         bytes.extend_from_slice(&[0xff; 32]);
         assert!(crate::decode(&bytes).is_err());
+    }
+
+    /// The pages of a TIFF are counted, smaller copies and masks aside.
+    #[test]
+    fn a_tiffs_pages_are_counted() {
+        let made = |kinds: &[u32]| {
+            let mut out = Cursor::new(Vec::new());
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut out).unwrap();
+            for kind in kinds {
+                let mut one = enc
+                    .new_image::<tiff::encoder::colortype::Gray8>(4, 4)
+                    .unwrap();
+                one.encoder().write_tag(Tag::NewSubfileType, *kind).unwrap();
+                one.write_data(&[128; 16]).unwrap();
+            }
+            out.into_inner()
+        };
+        assert_eq!(super::tiff_pages(&made(&[0])), 1);
+        assert_eq!(super::tiff_pages(&made(&[2, 2, 2])), 3);
+        assert_eq!(super::tiff_pages(&made(&[1, 0, 4])), 1);
+        assert_eq!(super::tiff_pages(b"not one"), 0);
     }
 }

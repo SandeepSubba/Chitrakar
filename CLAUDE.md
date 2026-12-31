@@ -182,6 +182,9 @@ shows them, and one used is registered with the engine
 IndexedDB for the next visit. An SVG's text is set in whatever is
 registered, and `core/codecs/src/svg_labels.rs` turns a diagram's
 `<foreignObject>` labels into text before it is read.
+A placed SVG's words come in as text layers where ours come out with the
+same box and ink as the reader's outlines (`svg_words.rs`,
+`import_svg_with_words`), and as those outlines where they do not.
 
 The keyboard has three shared pieces in `app/src`: `windowFocus.ts`
 watches the page for windows (a dialog's scrim, the phone's drawer, the
@@ -259,6 +262,16 @@ A mask is written in its layer's *parent's* space, so a move of the layer
 has to bring it along: `Session::with_masks` adds that to any step that only
 moves layers, and `prefs.masksStay` leaves it out.
 
+A heal or a clone begun on a photograph is clipped to it, like a red-eye
+fix (`place_on_photograph`, `clone_layer_for`), so it goes where the
+photograph goes; older files' loose ones are still taken along by
+`goes_along` where they lie within it.
+
+A document's pages are frames: Page › Add a page (`Session::add_page`)
+puts what is on the bare page into a first one, and `frames_are_pages`
+tells them from frames that crop a photograph on a flyer. A PDF of them
+unwraps each (`lay_bare` in `pdf.rs`), so it is drawn as a bare page is.
+
 A mask can also be a gradient (`MaskKind::Gradient`: all at `from`,
 none at `to`, linear or radial), which is what Lightroom's graduated
 and radial filters are when an adjustment layer wears one. It is a
@@ -296,10 +309,10 @@ is how a layer copied while following a style is told whether to follow
 it when pasted. A layer given one follows it (`Node::style`,
 `Command::SetStyleLink`): keeping the style again under the same name
 gives its new look to every follower in the same step, forgetting it
-lets them go with their look, and the panel's Detach lets one go. A style keeps its colours *flat*
-(`keep_style` reads past every name), so it is outside the settling
-above by design: it names a look, not the entries the look was made
-from.
+lets them go with their look, and the panel's Detach lets one go. A style's colours
+go on standing for the palette's entries, and are settled with it
+(`Look::each_color_mut`): an entry changed changes the style and its
+followers. (Styles in older files hold plain colours until kept again.)
 
 ## Settings, and getting a picture out
 
