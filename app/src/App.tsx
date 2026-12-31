@@ -12,9 +12,9 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
-import { styledFromHtml } from "./pastedText";
+import { styledFromHtml, wordsAsHtml, wordsFromHtml } from "./pastedText";
 import { caretAt, indexAt, lineEnd, lineOf, lineStep, paragraphAt, pickBoxes, readCaretLines, wordAt, type CaretLine } from "./caretLines";
-import { alignOver, alignSays, byteAt, editOf, inFont, listOver, listSays, listsTyped, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, type Styling } from "./runs";
+import { alignOver, alignSays, byteAt, editOf, inFont, listOver, listSays, listsTyped, putWords, rangePieces, rangeSays, sizeBlock, styleBlock, styleRange, typedRuns, withTabs, wordsOf, type Styling } from "./runs";
 import { accentAsText, labelledAccent, onColour, readPrefs, usePrefs, withRecent, withRecentColor, withSettingsReset, type AlignTo } from "./prefs";
 import {
   DOCUMENTS,
@@ -25,7 +25,16 @@ import {
   chooseToSave,
   folderName,
   imageType,
+  cameBy,
+  handleOf,
+  keepsFiles,
+  mayWrite,
   openedFiles,
+  stampOfFile,
+  whereToKeep,
+  whichToOpen,
+  writeBack,
+  type FileHandle,
   readPath,
   writeFiles,
   graphemes,
@@ -176,7 +185,6 @@ import {
   sendCommand,
   sendPreview,
   type TextSpec,
-  type StyleRun,
 } from "./engine";
 
 /** How much of a colour there is, as the two digits that end `#rrggbbaa`. */
@@ -705,7 +713,10 @@ function sayPartsGone(names: string[]) {
  * `path`, the file it had in the desktop shell, so Save writes back to
  * it; `saved`, whether that file already held it. Written with the draft
  * in the same step. */
-type DraftNotes = { name: string; path: string; saved: boolean };
+type DraftNotes = { name: string; path: string; saved: boolean; pen: string; file: KeptFile | null };
+/** The file a browser lets the document be written back to, and what it was
+ * when it was last read or written. */
+type KeptFile = { handle: FileHandle; stamp: string | null };
 /** What this tab is called to the others, kept with its session's storage:
  * the same through a reload, and through the browser closed and opened
  * again with its tabs. `tabWasHere` is whether it had one already, and so
@@ -723,7 +734,7 @@ let [TAB_NAME, tabWasHere] = ((): [string, boolean] => {
   return [fresh, false];
 })();
 /** A slot's records, beside its parts. */
-const SLOT_KEYS = ["current", "parts", "pending", "name", "path", "saved", "owner"];
+const SLOT_KEYS = ["current", "parts", "pending", "name", "path", "saved", "owner", "pen", "file"];
 /** Where a tab asks for its own draft back from one that is offering it. */
 const draftTalk: BroadcastChannel | null =
   typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("chitrakar:draft-tabs") : null;
@@ -756,11 +767,13 @@ function askForMine(): Promise<number | null> {
     ask();
   });
 }
-function noteRecords(notes: DraftNotes): [string, string][] {
+function noteRecords(notes: DraftNotes): [string, unknown][] {
   return [
     [slotKey(draftSlot, "name"), notes.name],
     [slotKey(draftSlot, "path"), notes.path],
     [slotKey(draftSlot, "saved"), notes.saved ? "yes" : "no"],
+    [slotKey(draftSlot, "pen"), notes.pen],
+    [slotKey(draftSlot, "file"), notes.file],
     [slotKey(draftSlot, "owner"), TAB_NAME],
   ];
 }
@@ -1207,13 +1220,32 @@ type Draft = {
   /** The tab whose work it is (`TAB_NAME`); none for one kept before that
    * was written down. */
   owner: string | null;
+  /** The path half drawn with the Pen, as it was written down. */
+  pen: PenDrawn | null;
+  file: KeptFile | null;
 };
+/** A path half drawn: its anchors, their handles, and the path it carries
+ * on, if it is one already. In no document till it is done, a cut-out traced
+ * for ten minutes was in no draft either. */
+type PenDrawn = { points: [number, number][]; handles: [number, number, number, number][]; on: { id: NodeId; had: number; front: boolean } | null };
+function penSaid(said: unknown): PenDrawn | null {
+  if (typeof said !== "string" || !said) return null;
+  try {
+    const p = JSON.parse(said) as PenDrawn;
+    const numbers = (a: unknown, n: number) => Array.isArray(a) && a.length === n && a.every((v) => Number.isFinite(v));
+    if (!Array.isArray(p?.points) || p.points.length === 0 || !p.points.every((q) => numbers(q, 2))) return null;
+    const handles = Array.isArray(p.handles) && p.handles.length === p.points.length && p.handles.every((h) => numbers(h, 4));
+    return { points: p.points, handles: handles ? p.handles : p.points.map(() => [0, 0, 0, 0]), on: p.on ?? null };
+  } catch {
+    return null;
+  }
+}
 async function getDraft(slot: number): Promise<Draft | null> {
   const db = await draftDb();
   if (!db) return null;
-  const [bytes, parts, name, path, saved, owner] = await draftRead<unknown>(
+  const [bytes, parts, name, path, saved, owner, pen, file] = await draftRead<unknown>(
     db,
-    ["current", "parts", "name", "path", "saved", "owner"].map((k) => slotKey(slot, k)),
+    ["current", "parts", "name", "path", "saved", "owner", "pen", "file"].map((k) => slotKey(slot, k)),
   );
   const whole = await wholeRecord(db, slotKey(slot, "current"), bytes);
   if (!whole || whole.length === 0) return null;
@@ -1236,6 +1268,8 @@ async function getDraft(slot: number): Promise<Draft | null> {
     // question too many is cheaper than work lost twice.
     saved: saved === "yes",
     owner: typeof owner === "string" && owner ? owner : null,
+    pen: penSaid(pen),
+    file: file && typeof file === "object" && "handle" in file ? (file as KeptFile) : null,
   };
 }
 /** The first draft no open tab is keeping: this tab's own slot first
@@ -2236,6 +2270,12 @@ let lastMenuPress = 0;
  * menu it closed is gone, and the typing box blurred by one was held
  * open for the menus with nothing to give it its caret back. */
 let lastPressInMenus = false;
+/** Whether it was on what styles the words typed: the panel of the picked
+ * layer, the palette and the colour in hand. The box typed in is held open
+ * for those as for the menus, and has the caret back after. */
+let lastPressInLooks = false;
+const inLooks = (el: Element | null | undefined): boolean =>
+  !!el?.closest(".layer-props, .palette, .fill-swatch") && !(el instanceof HTMLTextAreaElement);
 /** Whether the press going on began on a window's scrim: the rest of it
  * — the mouse's own press and the click, which land on whatever the
  * window was over, gone by then — reaches nothing. Let through, the
@@ -2290,7 +2330,8 @@ if (typeof window !== "undefined") {
       kind,
       (e) => {
         lastPressInMenus = e.target instanceof Element && e.target.closest(MENU_PARTS) !== null;
-        if (lastPressInMenus) lastMenuPress = Date.now();
+        lastPressInLooks = e.target instanceof Element && inLooks(e.target);
+        if (lastPressInMenus || lastPressInLooks) lastMenuPress = Date.now();
       },
       true,
     );
@@ -4096,6 +4137,7 @@ export function App() {
     session: WasmSession;
     name: string;
     path: string | null;
+    file: KeptFile | null;
     savedAt: number;
     proofing: boolean;
     gamutWarn: boolean;
@@ -5223,6 +5265,10 @@ export function App() {
    * the same shape a path keeps them in. A drag on a new anchor pulls
    * them out, as it does in every editor with a pen. */
   const [penHandles, setPenHandles] = useState<[number, number, number, number][]>([]);
+  /** That path as a draft keeps it; nothing where none is being drawn. */
+  const penNow = (): string => (penPoints.length > 0 ? JSON.stringify({ points: penPoints, handles: penHandles, on: penCarries.current }) : "");
+  /** Whether words are being typed on the canvas. */
+  const inlineOpenRef = useRef(false);
   /** The anchor a pen drag is pulling handles out of, and where it is. */
   const penDragRef = useRef<{
     index: number;
@@ -5302,9 +5348,10 @@ export function App() {
   }, [docName]);
   /** Where the document lives on disk, in the desktop shell, once it has
    * been opened from or saved to a file: Save writes back there. A
-   * browser never learns a path, so there this stays null and every
-   * save is a download. */
+   * browser never learns a path: there it is `docFile`, or nothing. */
   const [docPath, setDocPath] = useState<string | null>(null);
+  /** The same in a browser that gives one (`keepsFiles`). */
+  const docFile = useRef<KeptFile | null>(null);
   /** Which draft is being kept: one begun later makes an earlier one
    * stop rather than write an older skeleton over it. */
   const draftRun = useRef(0);
@@ -5523,7 +5570,7 @@ export function App() {
     // was offering, and with two tabs each swept the other's pictures
     // away. Until something is done on it, it keeps nothing.
     if (untouchedStart.current) {
-      if (session.history_mark() === 0) return;
+      if (session.history_mark() === 0 && penPoints.length === 0) return;
       untouchedStart.current = false;
     }
     // The draft the bar offers, if it is in this tab's own slot, moved out
@@ -5555,7 +5602,7 @@ export function App() {
     }
     const wait = fresh ? 0 : Math.max(0, Math.min(1500, draftWaiting.current + 10_000 - now));
     let done = false;
-    const notes: DraftNotes = { name: docName, path: docPath ?? "", saved: !unsaved };
+    const notes: DraftNotes = { name: docName, path: docPath ?? "", saved: !unsaved, pen: penNow(), file: docFile.current };
     // `again`: as the page is left, even if a draft of this edit has
     // begun — begun at once for a new picture, it was cut off by the
     // leaving, and the page went with nothing of the edit kept.
@@ -5659,7 +5706,7 @@ export function App() {
     };
     // `unsaved` is declared further down, with the history it reads;
     // `savedAt` is what moves it when nothing else here does.
-  }, [session, saveTick, layers.length, docName, docPath, savedAt, prefs.keepDraft]);
+  }, [session, saveTick, layers.length, docName, docPath, savedAt, prefs.keepDraft, penPoints, penHandles]);
 
   /** Faces a text block can be set in. The bundled one is always there;
    * the rest are fetched from /fonts once per page load and registered
@@ -6224,6 +6271,7 @@ export function App() {
       setCloneFrom(null);
       setDocName("untitled");
       setDocPath(null);
+      docFile.current = null;
       setSavedAt(0);
       // What was said about the document before goes with it: a missing
       // picture's note stayed over the new empty page.
@@ -9125,6 +9173,17 @@ export function App() {
     return [x + sx.delta, y + sy.delta];
   };
 
+  /** The same of a point a line is drawn from or to: another shape's anchor
+   * near it first, which is what a line to a shape is meant to meet; by the
+   * lines round their boxes, it met the edge of a stroke. */
+  const snapToAnchor = (x: number, y: number, xs: number[], ys: number[], free: boolean): [number, number] => {
+    const near = free || !session ? [] : session.anchor_near(x, y, prefs.snap / view.zoom);
+    if (near.length !== 2) return snapPoint(x, y, xs, ys, free);
+    const at: [number, number] = [near[0]!, near[1]!];
+    setGuides((g) => (g.x[0] === at[0] && g.y[0] === at[1] ? g : { x: [at[0]], y: [at[1]] }));
+    return at;
+  };
+
   /** The document-space box around a set of layers, as two corners.
    * `bounds_of` answers [x, y, w, h]; everything here works in corners. */
   const unionBounds = (
@@ -11783,7 +11842,7 @@ export function App() {
         const [ax, ay] =
           e.shiftKey && last
             ? onEighths(last, [x, y])
-            : snapPoint(x, y, ...snapTargets([]), e.ctrlKey || e.metaKey);
+            : snapToAnchor(x, y, ...snapTargets([]), e.ctrlKey || e.metaKey);
         // The second press of a double-click lands where the first did:
         // it finishes the path (onCanvasDoubleClick) rather than adding
         // an anchor on top of the last one. Counted from the presses
@@ -11984,7 +12043,7 @@ export function App() {
       // ends: a rect laid against the page's edge is drawn from that
       // edge.
       [drag.snapX, drag.snapY] = snapTargets([]);
-      [drag.startX, drag.startY] = snapPoint(
+      [drag.startX, drag.startY] = (tool === "Line" ? snapToAnchor : snapPoint)(
         x,
         y,
         drag.snapX,
@@ -12582,7 +12641,7 @@ export function App() {
     // and a square nudged onto a line would be neither square nor on
     // it — so the guide never says a corner is somewhere it is not.
     if (drag.snapX && drag.snapY && drag.tool !== "Move" && !e.shiftKey) {
-      [drag.lastX, drag.lastY] = snapPoint(
+      [drag.lastX, drag.lastY] = (drag.tool === "Line" ? snapToAnchor : snapPoint)(
         drag.lastX,
         drag.lastY,
         drag.snapX,
@@ -14443,6 +14502,8 @@ export function App() {
     // Ended here as the focus left a colour well, a turn previewed by
     // Straighten was kept while its window still stood, and its Cancel
     // undid nothing.
+    // Nor words still being typed, which are kept as the box closes.
+    if (inlineOpenRef.current) return;
     if (session?.previewing() && keptPreview(session)) refresh(session);
   };
   // A press anywhere but an effect's own controls finishes its gesture:
@@ -15137,6 +15198,7 @@ export function App() {
   } | null>(null);
   const inlineRef = useRef<HTMLTextAreaElement>(null);
   typingRef.current = inlineText !== null;
+  inlineOpenRef.current = inlineText !== null;
   // While text is typed on the canvas, the block stays in sight. An
   // on-screen keyboard coming up shrinks the window under it, and the
   // view did not move: the block went under the tool rail. The browser
@@ -15324,6 +15386,7 @@ export function App() {
       const el = inlineRef.current;
       if (!el || document.activeElement !== el) return;
       const now: [number, number, boolean] = [el.selectionStart, el.selectionEnd, el.selectionDirection === "backward"];
+      inlineSel.current = [now[0], now[1]];
       setInlinePick((was) => (was.every((v, i) => v === now[i]) ? was : now));
     };
     const box = inlineRef.current;
@@ -15425,7 +15488,7 @@ export function App() {
   /** The canvas editor's own steps, each the words, their styling and
    * what was picked: the box's own undo put the letters back and not
    * their styling ("Hello wo**rld**" for "Hello **world**"). */
-  type InlineStep = { text: string; runs: StyleRun[]; sel: [number, number] };
+  type InlineStep = { spec: TextSpec; sel: [number, number] };
   const inlineBack = useRef<InlineStep[]>([]);
   const inlineOn = useRef<InlineStep[]>([]);
   /** A word being made through an input method: its readings ("n", "に",
@@ -15437,9 +15500,6 @@ export function App() {
    * is the other half of the one step: undone by halves, the word was
    * gone from the text until a second Undo. */
   const draggedOut = useRef(false);
-  /** What a change made for the person by the editor itself is, where the
-   * box would call it by another name. */
-  const typedHow = useRef<string | null>(null);
   /** Where words carried in the box would land. */
   const [inlineDrop, setInlineDrop] = useState<number | null>(null);
   /** The key typed last, and where it left the caret. */
@@ -15450,38 +15510,60 @@ export function App() {
   const laidLines = useRef<{ spec: TextSpec; font: string; lines: CaretLine[] } | null>(null);
   /** Where across the block Up and Down keep to, past shorter lines. */
   const upDownX = useRef<number | null>(null);
-  /** Words pasted with their bold, their italics and their lists. */
-  const pasteStyled = (html: string, plain: string): boolean => {
+  /** The block as the box's steps last knew it. */
+  const inlineSpec = useRef<TextSpec | null>(null);
+  /** The block typed in made another at one go, as one step of the box's,
+   * with what is then picked in it. */
+  const setInlineSpec = (next: TextSpec, pick: [number, number]): boolean => {
     if (!inlineText || !selectedKind || typeof selectedKind !== "object" || !("Text" in selectedKind)) return false;
-    const said = styledFromHtml(html, plain);
-    if (!said) return false;
     const was = selectedKind.Text;
-    const [from, to] = inlineSel.current;
-    const value = was.text.slice(0, from) + said.text + was.text.slice(to);
-    const caret = from + said.text.length;
-    inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [from, to] });
+    try {
+      preview({ SetKind: { id: inlineText.id, kind: { Text: next } } });
+    } catch {
+      // Not what the engine takes (another program's idea of these words).
+      return false;
+    }
+    inlineBack.current.push({ spec: was, sel: [...inlineSel.current] as [number, number] });
     inlineOn.current = [];
     typedRun.current = null;
-    let next: TextSpec = {
-      ...was,
-      text: value,
-      runs: listsTyped(was, value, typedRuns(was.text, value, was.runs ?? [], [from, to], typedOn), [from, to]),
-    };
-    for (const { from: a, to: b, styling } of said.spans) {
-      const range: [number, number] = [byteAt(value, from + a), byteAt(value, from + b)];
-      const { list, ...letters } = styling;
-      if (Object.keys(letters).length > 0) next = styleBlock(next, range, letters);
-      if (list) next = listOver(next, range, list);
-    }
-    setInlineText({ ...inlineText, value, start: undefined });
-    preview({ SetKind: { id: inlineText.id, kind: { Text: next } } });
+    typedOn.at = null;
+    setInlineText({ ...inlineText, value: next.text, start: undefined });
     requestAnimationFrame(() => {
-      inlineRef.current?.setSelectionRange(caret, caret);
-      inlineSel.current = [caret, caret];
-      setInlinePick([caret, caret, false]);
+      inlineRef.current?.setSelectionRange(pick[0], pick[1]);
+      inlineSel.current = pick;
+      setInlinePick([pick[0], pick[1], false]);
     });
     return true;
   };
+  /** Words pasted with their looks: all of them the editor's own words have,
+   * and of any other's their bold, their italics, their lines and lists. */
+  const pasteStyled = (html: string, plain: string): boolean => {
+    if (!inlineText || !selectedKind || typeof selectedKind !== "object" || !("Text" in selectedKind)) return false;
+    const own = wordsFromHtml(html, plain);
+    const said = own ?? styledFromHtml(html, plain);
+    if (!said) return false;
+    const [from, to] = inlineSel.current;
+    const caret = from + said.text.length;
+    return setInlineSpec(putWords(selectedKind.Text, from, to, said, own !== null), [caret, caret]);
+  };
+  // A look given in the middle of typing (Ctrl+B, the panel, the palette) is
+  // a step of the box's as a word is: Undo took back the word typed before
+  // it, bold and all, or did nothing.
+  const styledAt = useRef(0);
+  useEffect(() => {
+    const now = inlineText && selected === inlineText.id && selectedKind && typeof selectedKind === "object" && "Text" in selectedKind ? selectedKind.Text : null;
+    const was = inlineSpec.current;
+    inlineSpec.current = now;
+    if (!now || !was || was === now || was.text !== now.text || JSON.stringify(was) === JSON.stringify(now)) return;
+    const at = performance.now();
+    // (A slider's drag is one.)
+    const goesOn = pressHeld && at - styledAt.current < 1000;
+    styledAt.current = at;
+    if (goesOn) return;
+    inlineBack.current.push({ spec: was, sel: [...inlineSel.current] as [number, number] });
+    inlineOn.current = [];
+    typedRun.current = null;
+  });
   const typeInlineText = (value: string, caret?: number, how?: string) => {
     if (
       !inlineText ||
@@ -15513,7 +15595,7 @@ export function App() {
     if (goesOn) {
       // (The step before the first of them is kept.)
     } else if (composing.current !== "kept" && !dropped) {
-      inlineBack.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
+      inlineBack.current.push({ spec: was, sel: [...inlineSel.current] as [number, number] });
       if (composing.current === "begun") composing.current = "kept";
     }
     inlineOn.current = [];
@@ -15550,14 +15632,15 @@ export function App() {
     const step = from.current.pop();
     if (!step) return;
     const was = selectedKind.Text;
-    to.current.push({ text: was.text, runs: was.runs ?? [], sel: [...inlineSel.current] as [number, number] });
+    to.current.push({ spec: was, sel: [...inlineSel.current] as [number, number] });
+    inlineSpec.current = step.spec;
     typedOn.at = null;
     // Back to where it was opened: nothing of it is typed now, and a
     // block just put down goes on Escape as one never typed into does —
     // it stayed, its placeholder a step of its own.
     const opened = back && from.current.length === 0;
-    setInlineText({ ...inlineText, value: step.text, start: opened ? inlineText.origin : undefined });
-    preview({ SetKind: { id: inlineText.id, kind: { Text: { ...was, text: step.text, runs: step.runs } } } });
+    setInlineText({ ...inlineText, value: step.spec.text, start: opened ? inlineText.origin : undefined });
+    preview({ SetKind: { id: inlineText.id, kind: { Text: step.spec } } });
     requestAnimationFrame(() => {
       const el = inlineRef.current;
       if (!el) return;
@@ -15639,15 +15722,30 @@ export function App() {
         menuHeld.current = false;
         return;
       }
-      if (t?.closest(MENU_PARTS)) return;
+      if (t?.closest(MENU_PARTS) || inLooks(t)) return;
       // Anywhere else — the page, a window a row opened — the words are
       // set down, as the focus leaving the box sets them down.
       menuHeld.current = false;
       closeInlineRef.current(true);
     };
+    // The panel done with, the caret goes back to the words; not out of a
+    // field being typed in there, nor from under a list dropped down.
+    const done = (e: Event) => {
+      if (!menuHeld.current || !inLooks(e.target instanceof Element ? e.target : null)) return;
+      requestAnimationFrame(() => {
+        const [box, at] = [inlineRef.current, document.activeElement];
+        if (!menuHeld.current || !box || aWindowIsUp() || isTextEntry(at)) return;
+        if (e.type === "click" && (at instanceof HTMLSelectElement || (at instanceof HTMLInputElement && at.type === "color"))) return;
+        box.focus({ preventScroll: true });
+      });
+    };
+    window.addEventListener("click", done, true);
+    window.addEventListener("change", done, true);
     document.addEventListener("focusin", away, true);
     window.addEventListener("pointerdown", away, true);
     return () => {
+      window.removeEventListener("click", done, true);
+      window.removeEventListener("change", done, true);
       document.removeEventListener("focusin", away, true);
       window.removeEventListener("pointerdown", away, true);
       menuHeld.current = false;
@@ -16389,9 +16487,9 @@ export function App() {
             openDocument();
             return;
           case "save-as":
-            // In a browser every save is a new file, so this is Save: it did
+            // Where every save is a new file, this is Save: it did
             // nothing at all, and work was thought saved that was not.
-            if (isTauri()) saveFileAs();
+            if (isTauri() || keepsFiles()) saveFileAs();
             else saveFile();
             return;
           case "to-front":
@@ -19640,7 +19738,8 @@ export function App() {
     // are made like it, and it is no step of its own.)
     if (from && more.length === 0) return;
     const cmd: Command = more.length > 0 ? { Batch: from ? more : [{ SetKind: { id: selectedLayer.id, kind } }, ...more] } : { SetKind: { id: selectedLayer.id, kind } };
-    if (gesture) preview(cmd);
+    // (In the middle of typing it is part of that, one step with it.)
+    if (gesture || (more.length === 0 && inlineText?.id === selectedLayer.id)) preview(cmd);
     else run(cmd);
   };
   /** Whether the picked layers differ in what `from` and `kind` do: said as
@@ -20123,6 +20222,59 @@ export function App() {
     }
     letHeldGo();
     if (isTauri()) return saveToPath(docPath);
+    if (keepsFiles()) return saveToFile(docFile.current);
+    return saveCopy();
+  };
+  /** Save where the browser lets the document's own file be written, as the
+   * shell does by its path: each save a new download, the file opened stayed
+   * as it was, and opened again the week after had none of the work. */
+  const saveToFile = async (to: KeptFile | null) => {
+    if (!session || saving.current || session !== liveSession.current) return;
+    letHeldGo();
+    saving.current = true;
+    try {
+      let handle = to?.handle ?? null;
+      if (handle && !(await mayWrite(handle))) handle = null;
+      if (!handle) {
+        const asked = await whereToKeep(`${fileName()}.chitra`);
+        if (asked === null) return;
+        if (asked === undefined) {
+          saving.current = false;
+          return await saveCopy();
+        }
+        handle = asked;
+      } else if (to?.stamp) {
+        const now = await stampOfFile(handle);
+        if (
+          now !== null &&
+          now !== to.stamp &&
+          !(await ask(
+            `${handle.name} has been changed by another program, or in another window, since it was opened here. Save over it? (Save as keeps both.)`,
+          ))
+        )
+          return;
+      }
+      if (session !== liveSession.current) return;
+      const bytes = fileOf(session);
+      const written = session.history_mark();
+      await whileWritten(session, writeBack(handle, bytes));
+      const stamp = await stampOfFile(handle);
+      savedOnce.current.add(session);
+      if (session !== liveSession.current) return;
+      const fresh = to?.handle !== handle;
+      docFile.current = { handle, stamp };
+      if (fresh) setDocName(handle.name.replace(/\.chitra$/i, "") || "untitled");
+      setSavedAt(written);
+      setSaveTick((t) => t + 1);
+    } catch (err) {
+      alert(`Save failed: ${said(err)}`);
+    } finally {
+      saving.current = false;
+    }
+  };
+  /** Save as a download, in a browser that knows of nothing else. */
+  const saveCopy = async () => {
+    if (!session) return;
     const at = session.history_mark();
     const written = await saveAs(
       "Save",
@@ -20134,8 +20286,8 @@ export function App() {
     if (written && session === liveSession.current) setSavedAt(at);
   };
   /** Save somewhere else, and carry on there. Only where there is a
-   * somewhere: a browser's every save is already a new file. */
-  const saveFileAs = () => saveToPath(null);
+   * somewhere: elsewhere every save is already a new file. */
+  const saveFileAs = () => (isTauri() ? saveToPath(null) : saveToFile(null));
 
   const exportPng = () => {
     if (!session) return;
@@ -20724,6 +20876,7 @@ export function App() {
       // Bytes come with no path; one opened by path is given it back by
       // the caller.
       setDocPath(null);
+      docFile.current = null;
       // A picture the file names and does not hold is said, rather than
       // opening as a blank layer that saving then writes down for good.
       // And a font of the file's kept under a name of its own, because
@@ -20798,6 +20951,7 @@ export function App() {
           session,
           name: docName,
           path: docPath,
+          file: docFile.current,
           savedAt,
           proofing,
           gamutWarn,
@@ -20820,7 +20974,9 @@ export function App() {
   const openDocument = async () => {
     if (!mayDiscard(() => void openDocument())) return;
     if (!isTauri()) {
-      pick(openInputRef);
+      const file = await whichToOpen(["chitra", ...PLACE_EXTENSIONS]);
+      if (file === undefined) pick(openInputRef);
+      else if (file) openChosen(file);
       return;
     }
     try {
@@ -20897,7 +21053,9 @@ export function App() {
   const openFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (file) openChosen(file);
+  };
+  const openChosen = (file: File) => {
     // Once the engine is there: a file chosen in the moments after the
     // page appeared found it not yet started, and failed in its words. And
     // after what was asked for before it: a draft being restored, or a new
@@ -20908,6 +21066,11 @@ export function App() {
     const opened = whenStarted(file.name).then((ok) => (ok ? openFileNow.current(file, still) : undefined));
     if (waits) starting.current = Promise.all([starting.current, opened]);
   };
+  /** The document just opened is this file's, if it can be written back. */
+  const isTheFile = (file: File) => {
+    const handle = handleOf(file);
+    if (handle) docFile.current = { handle, stamp: `${file.lastModified} ${file.size}` };
+  };
   const openFileRead = (file: File, still: () => boolean | Promise<boolean>): Promise<void> =>
     (async () => {
       // One of the editor's own past what a browser hands over at once.
@@ -20917,6 +21080,7 @@ export function App() {
         if (taken) {
           const keptUp = await roomForLarge();
           if (!(await saidOpening(file.name, file.size, still, () => openDocumentBytes(taken.skeleton, file.name, undefined, taken)))) keptUp();
+          else isTheFile(file);
           return;
         }
       }
@@ -20927,7 +21091,7 @@ export function App() {
       // opened document's history was a move nobody had made there. And
       // what the drag did is then asked about, being a step by now.
       if (importKind(file.name, bytes.subarray(0, 1024), file.type) === "document") {
-        await openRead(bytes, file.name, still);
+        if (await openRead(bytes, file.name, still)) isTheFile(file);
       } else {
         await handsFree(file.name, true);
         if (!(await still())) return;
@@ -21385,6 +21549,7 @@ export function App() {
             setHasIcc(s.has_cmyk_profile);
             setDocName(before.name);
             setDocPath(before.path);
+            docFile.current = before.file;
             setSavedAt(before.savedAt);
             // The session kept its proof; the buttons say so again.
             setProofing(before.proofing);
@@ -22194,7 +22359,15 @@ export function App() {
     // save — it is a draft because it was not written down,
     // and coming back must not make it look as if it had been.
     setDocPath(draft.path);
+    docFile.current = draft.file;
     if (!draft.saved) setSavedAt(-1);
+    // And the path half drawn goes on from where it was.
+    if (draft.pen) {
+      setTool("Pen");
+      setPenPoints(draft.pen.points);
+      setPenHandles(draft.pen.handles);
+      penCarries.current = draft.pen.on;
+    }
     // A closed tab's draft is this tab's now: kept in its slot
     // at once, and only then let go of by the old one. Let go
     // of first, its pictures were listed by no draft until this
@@ -22203,7 +22376,7 @@ export function App() {
     // lost the whole document.
     if (draft.slot !== draftSlot) {
       const restored = liveSession.current;
-      const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved };
+      const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved, pen: draft.pen ? JSON.stringify(draft.pen) : "", file: draft.file };
       void (async () => {
         await (slotReady.current ?? Promise.resolve(0));
         // Not over a draft this tab is still offering from its
@@ -22292,7 +22465,21 @@ export function App() {
         );
       void takeFiles(all);
     };
-    if (files.length > 0) return dropped(files);
+    if (files.length > 0) {
+      // (And the way to write a document back, where the browser gives it:
+      // asked for now or not at all.)
+      const by = keepsFiles()
+        ? Array.from(e.dataTransfer.items)
+            .filter((i) => i.kind === "file")
+            .map((i) => (i as DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileHandle | null> }).getAsFileSystemHandle?.() ?? null)
+        : [];
+      if (by.length !== files.length || !files.some((f) => /\.chitra$/i.test(f.name))) return dropped(files);
+      void Promise.all(by.map((h) => Promise.resolve(h).catch(() => null))).then((all) => {
+        all.forEach((h, i) => h && "createWritable" in h && cameBy(files[i]!, h));
+        dropped(files);
+      });
+      return;
+    }
     // A picture dragged from another page comes as its address, or as the
     // picture's own bytes written out in one: neither was taken, unsaid.
     const html = e.dataTransfer.getData("text/html");
@@ -22499,6 +22686,7 @@ export function App() {
         if (!got) keptUp?.();
         if (all && got === null) return;
         opened = !!got;
+        if (opened) isTheFile(doc);
         if (!opened) {
           files = files.filter((_, i) => i !== at);
           kinds.splice(at, 1);
@@ -23459,8 +23647,8 @@ export function App() {
             ]
           : []),
         item("save", "save", "Save", saveFile, hint("save")),
-        // Save in a browser is already a new file every time.
-        ...(isTauri()
+        // Save in a browser that keeps no files is a new one every time.
+        ...(isTauri() || keepsFiles()
           ? [item("save-as", "save", "Save as…", saveFileAs, hint("save-as"))]
           : []),
         SEP,
@@ -27131,18 +27319,20 @@ export function App() {
               const laid = !mirrored && spec.along == null;
               const lift = mirrored ? (step - spec.size) / 2 : 0;
               const scale = z * Math.hypot(t.a, t.b);
-              const lines = (() => {
-                if (!laid && scale >= 0.999) return [];
+              // (Read as they are needed: a block a browser's box does lay out
+              // needs them only where it is pressed.)
+              const readLines = (): CaretLine[] => {
                 const kept = laidLines.current;
                 const font = String(session.words_face(selected));
                 if (kept && kept.spec === spec && kept.font === font) return kept.lines;
                 const read = readCaretLines(session.caret_lines(selected));
                 laidLines.current = { spec, font, lines: read };
                 return read;
-              })();
+              };
+              const lines = laid ? readLines() : [];
               // Where a press is in the words, by the page's lines: a browser
               // drawing the box smaller than it is puts it letters away.
-              const pressedAt = (e: { clientX: number; clientY: number }) => {
+              const pressedAt = (lines: CaretLine[], e: { clientX: number; clientY: number }) => {
                 const [x, y] = docPoint(e);
                 const det = t.a * t.d - t.b * t.c || 1;
                 const [dx, dy] = [x - t.e, y - t.f];
@@ -27156,7 +27346,9 @@ export function App() {
                 setInlinePick([Math.min(start, end), Math.max(start, end), end < start]);
               };
               const pressInText = (e: React.MouseEvent<HTMLTextAreaElement>) => {
-                if (e.button !== 0 || lines.length === 0) return;
+                if (e.button !== 0) return;
+                const lines = readLines();
+                if (lines.length === 0) return;
                 e.preventDefault();
                 const el = e.currentTarget;
                 el.focus({ preventScroll: true });
@@ -27165,7 +27357,7 @@ export function App() {
                 const words = inlineText.value;
                 const unit = (at: number): [number, number] =>
                   e.detail >= 3 ? paragraphAt(words, at) : e.detail === 2 ? wordAt(words, at) : [at, at];
-                const at = pressedAt(e);
+                const at = pressedAt(lines, e);
                 // On what is picked, it may be carried elsewhere in the text, as
                 // in any box; let go where it was, the caret goes there.
                 const [first, last] = inlineSel.current;
@@ -27174,7 +27366,7 @@ export function App() {
                   let drop: number | null = null;
                   const carry = (m: MouseEvent) => {
                     if (drop === null && Math.hypot(m.clientX - from[0]!, m.clientY - from[1]!) < 4) return;
-                    drop = pressedAt(m);
+                    drop = pressedAt(lines, m);
                     setInlineDrop(drop);
                   };
                   const put = (m: MouseEvent) => {
@@ -27184,20 +27376,10 @@ export function App() {
                     if (drop === null) return pickTo(at, at);
                     const copy = m.ctrlKey || m.altKey;
                     if (!copy && drop >= first && drop <= last) return;
-                    const said = inlineText.value.slice(first, last);
+                    const said = wordsOf(spec, first, last);
                     const to = copy || drop < first ? drop : drop - (last - first);
-                    const drawn = () => {
-                      pickTo(to, to);
-                      typedHow.current = "insertFromDrop";
-                      document.execCommand("insertText", false, said);
-                      typedHow.current = null;
-                      pickTo(to, to + said.length);
-                    };
-                    if (copy) return drawn();
-                    typedHow.current = "deleteByDrag";
-                    document.execCommand("delete");
-                    typedHow.current = null;
-                    requestAnimationFrame(drawn);
+                    const without = copy ? spec : putWords(spec, first, last, { text: "", spans: [] }, true);
+                    setInlineSpec(putWords(without, to, to, said, true), [to, to + said.text.length]);
                   };
                   window.addEventListener("mousemove", carry, true);
                   window.addEventListener("mouseup", put, true);
@@ -27210,7 +27392,7 @@ export function App() {
                   pickTo(from, at);
                 } else pickTo(held[0], held[1]);
                 const move = (m: MouseEvent) => {
-                  const [a, b] = unit(pressedAt(m));
+                  const [a, b] = unit(pressedAt(lines, m));
                   if (a < held[0]) pickTo(held[1], a);
                   else pickTo(held[0], Math.max(b, held[1]));
                 };
@@ -27255,7 +27437,7 @@ export function App() {
               const matrix = (x: number, y: number) =>
                 `matrix(${t.a * z}, ${t.b * z}, ${t.c * z}, ${t.d * z}, ${view.x + (t.e + t.a * x + t.c * y) * z}, ${view.y + (t.f + t.b * x + t.d * y) * z})`;
               const caretPlace = laid ? caretAt(lines, inlinePick[2] ? inlinePick[0] : inlinePick[1]) : null;
-              const dropPlace = inlineDrop !== null ? caretAt(lines, inlineDrop) : null;
+              const dropPlace = inlineDrop !== null ? caretAt(readLines(), inlineDrop) : null;
               const handed = isPagesOwn(face)
                 ? []
                 : [face, own]
@@ -27308,7 +27490,7 @@ export function App() {
                 <textarea
                   ref={inlineRef}
                   className={mirrored ? "inline-text" : laid ? "inline-text laid" : "inline-text as-typed"}
-                  onMouseDown={lines.length > 0 ? pressInText : undefined}
+                  onMouseDown={spec.along == null ? pressInText : undefined}
                   onPaste={(e) => {
                     const html = e.clipboardData.getData("text/html");
                     if (html && pasteStyled(html, e.clipboardData.getData("text/plain"))) e.preventDefault();
@@ -27330,19 +27512,22 @@ export function App() {
                     const said = inlineText.value.slice(from, to);
                     if (said.includes("\t")) e.dataTransfer.setData("text/plain", said);
                   }}
+                  // And with the looks its words have.
                   onCopy={(e) => {
                     const { selectionStart: from, selectionEnd: to } = e.currentTarget;
-                    const said = inlineText.value.slice(from, to);
-                    if (!said.includes("\t")) return;
+                    const said = wordsOf(spec, from, to);
+                    if (!said.text.includes("\t") && said.spans.length === 0) return;
                     e.preventDefault();
-                    e.clipboardData.setData("text/plain", said);
+                    e.clipboardData.setData("text/plain", said.text);
+                    e.clipboardData.setData("text/html", wordsAsHtml(said));
                   }}
                   onCut={(e) => {
                     const { selectionStart: from, selectionEnd: to } = e.currentTarget;
-                    const said = inlineText.value.slice(from, to);
-                    if (!said.includes("\t")) return;
+                    const said = wordsOf(spec, from, to);
+                    if (!said.text.includes("\t") && said.spans.length === 0) return;
                     e.preventDefault();
-                    e.clipboardData.setData("text/plain", said);
+                    e.clipboardData.setData("text/plain", said.text);
+                    e.clipboardData.setData("text/html", wordsAsHtml(said));
                     document.execCommand("delete");
                   }}
                   style={{
@@ -27432,7 +27617,7 @@ export function App() {
                     typeInlineText(
                       said,
                       caret,
-                      typedHow.current ?? (e.nativeEvent as InputEvent).inputType,
+                      (e.nativeEvent as InputEvent).inputType,
                     );
                     inlineSel.current = [e.target.selectionStart, e.target.selectionEnd];
                     setInlinePick([...inlineSel.current, false]);
@@ -27469,7 +27654,9 @@ export function App() {
                     // Into the menus, the box is held open for their rows
                     // (`inlineMenuRow`), its words still picked.
                     const to = e.relatedTarget instanceof Element ? e.relatedTarget : null;
-                    if (to?.closest(MENU_PARTS) || (!to && lastPressInMenus && Date.now() - lastMenuPress < 600)) {
+                    // (And to the panel, whose Bold shut the box: the next keys
+                    // were the editor's, and Backspace took the layer.)
+                    if (to?.closest(MENU_PARTS) || inLooks(to) || (!to && (lastPressInMenus || lastPressInLooks) && Date.now() - lastMenuPress < 600)) {
                       menuHeld.current = true;
                       return;
                     }

@@ -105,6 +105,21 @@ const browser = await chromium.launch({
   executablePath: process.env.CHITRAKAR_CHROMIUM || undefined,
   args: ["--no-sandbox"],
 });
+// No panel of the system's can be answered from here, so the pages are those
+// of a browser that has none, whose Save is a download; the block that is
+// about saving to a file (9gx) puts stand-ins in their place.
+{
+  const none = () => {
+    if (!window.__pickers) for (const k of ["showSaveFilePicker", "showOpenFilePicker"]) delete window[k];
+  };
+  const open = browser.newContext.bind(browser);
+  browser.newContext = async (o) => {
+    const c = await open(o);
+    await c.addInitScript(none);
+    return c;
+  };
+  browser.newPage = async (o) => (await browser.newContext(o)).newPage();
+}
 // A dark machine, said outright: Playwright's default is a machine
 // that prefers light, and the theme follows the machine unless told
 // otherwise, so without this every chrome pixel below would be read
@@ -34439,6 +34454,252 @@ assert(
     return out;
   }, svg);
   assert(svg.length < 24000 && set > 300 && (whole === 0 || Math.abs(set - whole) < 0.5), `a word's SVG is small and set the same (${svg.length} bytes; ${set}, ${whole})`);
+}
+
+// 9gx. The hundred-and-eighty-sixth audit's. The panel's Bold leaves the
+// words being typed; Undo while typing knows a look from a word; words
+// carried or cut keep theirs; one Arabic word leaves a menu its columns; a
+// path half drawn comes back with the draft; and the Pen and the Line meet
+// another shape's anchor, and not the edge of the box round its stroke.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 850 } });
+  await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://localhost:8123" }).catch(() => {});
+  const p = await ctx.newPage();
+  const ready = async () => {
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(1200);
+  };
+  await p.goto("http://localhost:8123/");
+  await ready();
+  const r = await p.locator("#engine-page").boundingBox();
+  const at = (x, y) => [r.x + r.width * x, r.y + r.height * y];
+  const T = p.locator('textarea[aria-label="Text on canvas"]');
+  const typed = () => T.evaluate((e) => [e.value, e.selectionStart, e.selectionEnd]);
+  const pick = async (word) => {
+    await T.evaluate((e, w) => e.setSelectionRange(e.value.indexOf(w), e.value.indexOf(w) + w.length), word);
+    await p.waitForTimeout(120);
+  };
+  const bold = async (word) => {
+    await pick(word);
+    return (await p.locator('button[aria-label="Bold"]').getAttribute("aria-pressed")) === "true";
+  };
+  await p.keyboard.press("t");
+  await p.mouse.click(...at(0.1, 0.1));
+  await p.keyboard.type("Summer sale starts Friday");
+  await pick("Summer");
+  await p.locator('button[aria-label="Bold"]').click();
+  await p.waitForTimeout(200);
+  const held = (await T.count()) === 1 && (await T.evaluate((e) => document.activeElement === e));
+  await p.keyboard.press("End");
+  await p.keyboard.type(" brh");
+  await p.waitForTimeout(150);
+  assert(held && (await typed())[0] === "Summer sale starts Friday brh" && (await bold("Summer")) && !(await bold("sale")), `the panel's Bold leaves the box the caret (${held}; ${(await typed())[0]})`);
+  // The size too, dragged; and Undo, a look and then a word.
+  await pick("Summer");
+  const size = p.locator('input[aria-label="Size"]').first();
+  await size.fill("80");
+  await p.waitForTimeout(300);
+  const big = await T.count();
+  await T.evaluate((e) => e.focus());
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  const less = (await typed())[0];
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  const plain = [(await typed())[0], await bold("Summer")];
+  await p.keyboard.press("Control+Shift+z");
+  await p.keyboard.press("Control+y");
+  await p.waitForTimeout(150);
+  assert(big === 1 && less === "Summer sale starts Friday" && plain[0] === less && plain[1] === false && (await bold("Summer")), `Undo in the box takes back a size, a word, and the bold, each by itself (${big}; ${less}; ${plain})`);
+  // Cut and put elsewhere, and carried.
+  await pick("Summer ");
+  await p.keyboard.press("Control+x");
+  await p.keyboard.press("Control+End");
+  await p.keyboard.press("Control+v");
+  await p.waitForTimeout(250);
+  const cut = [(await typed())[0], await bold("Summer"), await bold("Friday")];
+  await pick("Summer");
+  const place = await p.locator(".text-pick i").first().boundingBox();
+  const start = await T.boundingBox();
+  await p.mouse.move(place.x + place.width / 2, place.y + place.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(start.x + 60, place.y + place.height / 2, { steps: 5 });
+  await p.mouse.move(start.x + 1, place.y + place.height / 2, { steps: 5 });
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  const carried = [(await typed())[0], await bold("Summer"), await bold("sale")];
+  assert(/^sale starts Friday.*Summer $/.test(cut[0]) && cut[1] && !cut[2] && carried[0].startsWith("Summersale") && carried[1] && !carried[2], `words cut or carried keep their look (${cut}; ${carried})`);
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Escape");
+  // A menu with an Arabic line in it.
+  await p.keyboard.press("t");
+  await p.mouse.click(...at(0.1, 0.5));
+  for (const [i, cell] of ["Tea", "2.50\nDouble chocolate cake", "12.00\n\u0645\u0631\u062d\u0628\u0627"].entries()) {
+    if (i) await p.keyboard.press("Tab");
+    await p.keyboard.type(cell);
+  }
+  const left = async (word) => {
+    await pick(word);
+    return (await p.locator(".text-pick i").first().boundingBox()).x;
+  };
+  const [a, b] = [await left("2.50"), await left("12.00")];
+  assert(Math.abs(a - b) < 1, `one Arabic word leaves a menu its columns (${a}, ${b})`);
+  await p.keyboard.press("Control+Enter");
+  await p.waitForTimeout(200);
+  // A path half drawn, and the page gone.
+  await p.keyboard.press("p");
+  for (const [x, y] of [[0.6, 0.2], [0.8, 0.25], [0.75, 0.5], [0.62, 0.45]]) {
+    await p.mouse.click(...at(x, y));
+    await p.waitForTimeout(550);
+  }
+  await p.waitForTimeout(1900);
+  p.on("dialog", (d) => d.accept());
+  await p.reload();
+  await ready();
+  await p.locator('button:text-is("Restore")').click();
+  await p.waitForTimeout(1500);
+  const anchors = await p.locator(".pen-anchor").count();
+  await p.mouse.click(...at(0.55, 0.3));
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(300);
+  const rows = await p.locator(".layer-list li[data-id]").allTextContents();
+  assert(anchors === 4 && rows.length === 3 && /Path/.test(rows[0]), `a path half drawn comes back with the draft (${anchors} anchors; ${rows})`);
+  await ctx.close();
+}
+{
+  // Where the browser lets a file be written back, Save writes the file the
+  // document came from; one changed elsewhere since is asked about; and a
+  // draft brought back is still that file's.
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  await ctx.addInitScript(() => {
+    window.__asked = [];
+    const file = async (name) => (await navigator.storage.getDirectory()).getFileHandle(name, { create: true });
+    window.showSaveFilePicker = async (o) => {
+      window.__asked.push(`save ${o.suggestedName}`);
+      if (window.__put) throw new DOMException("no", "AbortError");
+      return file(window.__name ?? "Poster.chitra");
+    };
+    window.showOpenFilePicker = async () => [await file("Poster.chitra")];
+  });
+  const p = await ctx.newPage();
+  const said = [];
+  let answer = true;
+  p.on("dialog", (d) => {
+    said.push(d.message());
+    void (answer ? d.accept() : d.dismiss());
+  });
+  let downloads = 0;
+  p.on("download", () => downloads++);
+  const ready = async () => {
+    await p.goto("http://localhost:8123/");
+    await p.waitForSelector("#engine-canvas");
+    await p.waitForTimeout(1200);
+  };
+  await ready();
+  const size = (name) => p.evaluate(async (n) => (await (await (await navigator.storage.getDirectory()).getFileHandle(n)).getFile()).size, name).catch(() => -1);
+  const r = await p.locator("#engine-page").boundingBox();
+  const rect = async (x) => {
+    await p.keyboard.press("r");
+    await p.mouse.move(r.x + x, r.y + 50);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x + 60, r.y + 110, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(150);
+  };
+  const name = () => p.title();
+  const dot = async () => /^[*\u2022\u25cf]/.test(await p.title()) || (await p.locator(".doc-unsaved, .unsaved-dot, .unsaved").count()) > 0;
+  await rect(50);
+  await p.evaluate(() => (window.__put = true));
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(400);
+  const kept = [await dot(), await size("Poster.chitra")];
+  await p.evaluate(() => (window.__put = false));
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(700);
+  const one = await size("Poster.chitra");
+  const first = [await p.evaluate(() => window.__asked.length), await dot(), await name()];
+  for (let i = 0; i < 6; i++) await rect(130 + i * 70);
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(700);
+  const two = await size("Poster.chitra");
+  assert(
+    kept[0] && kept[1] < 1 && one > 200 && first[0] === 2 && !first[1] && /Poster/.test(first[2]) && two > one && (await p.evaluate(() => window.__asked.length)) === 2 && downloads === 0,
+    `Save asks once and then writes the document's own file (${kept}; ${one} -> ${two}; ${first}; ${downloads} downloads)`,
+  );
+  // Written by something else since.
+  const elsewhere = () =>
+    p.evaluate(async () => {
+      const h = await (await navigator.storage.getDirectory()).getFileHandle("Poster.chitra");
+      const was = await (await h.getFile()).arrayBuffer();
+      const w = await h.createWritable();
+      await w.write(was);
+      await w.close();
+    });
+  await p.waitForTimeout(30);
+  await elsewhere();
+  await rect(560);
+  answer = false;
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(500);
+  const refused = [said.length, await size("Poster.chitra"), await dot()];
+  answer = true;
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(700);
+  assert(refused[0] === 1 && /changed by another program/.test(said[0]) && refused[1] === two && refused[2] && (await size("Poster.chitra")) > two && !(await dot()), `one changed elsewhere since is asked about (${refused}; ${said})`);
+  // Save as goes on in the other; and a draft restored is still that file's.
+  await p.evaluate(() => (window.__name = "Other.chitra"));
+  await p.keyboard.press("Control+Shift+s");
+  await p.waitForTimeout(700);
+  const other = await size("Other.chitra");
+  await rect(620);
+  await p.waitForTimeout(2200);
+  await ready();
+  await p.locator('button:text-is("Restore")').click();
+  await p.waitForTimeout(1200);
+  const three = await size("Poster.chitra");
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(700);
+  const back = [await p.evaluate(() => window.__asked.length), await size("Other.chitra"), await size("Poster.chitra")];
+  assert(other > two && back[0] === 0 && back[1] > other && back[2] === three, `Save as goes on in the other file, and a draft brought back is still its own (${other}; ${back}; ${three})`);
+  // Opened by the panel, saved back to the file it is.
+  await p.keyboard.press("Control+o");
+  await p.waitForTimeout(1200);
+  await rect(300);
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(700);
+  assert(/Poster/.test(await name()) && (await p.evaluate(() => window.__asked.length)) === 0 && (await size("Poster.chitra")) !== three && !(await dot()), `one opened is saved back to its file (${await name()}; ${three} -> ${await size("Poster.chitra")})`);
+  await ctx.close();
+}
+{
+  await newDocument(400, 300, "rgb");
+  await page.waitForTimeout(300);
+  const r = await page.locator("#engine-page").boundingBox();
+  const k = r.width / 400;
+  const at = (x, y) => [r.x + x * k, r.y + y * k];
+  await pickTool("Line");
+  await page.mouse.move(...at(60, 60));
+  await page.mouse.down();
+  await page.mouse.move(...at(200, 137), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await page.locator('input[aria-label="Stroke width"]').first().fill("20").catch(() => {});
+  await page.waitForTimeout(150);
+  await pickTool("Line");
+  await page.mouse.move(...at(201.5, 138));
+  await page.mouse.down();
+  await page.mouse.move(...at(330, 250), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  const svg = readFileSync(await (await exportAs("SVG")).path(), "utf8");
+  const ends = [...svg.matchAll(/<path[^>]* d="M ?([-\d.]+)[ ,]([-\d.]+) L ?([-\d.]+)[ ,]([-\d.]+)[^>]*>/g)].map((m) => {
+    const t = /matrix\(([^)]+)\)|translate\(([^)]+)\)/.exec(m[0]);
+    const v = (t?.[1] ?? `1 0 0 1 ${t?.[2] ?? "0 0"}`).split(/[ ,]+/).map(Number);
+    const on = (x, y) => [v[0] * x + v[2] * y + v[4], v[1] * x + v[3] * y + v[5]];
+    return [on(+m[1], +m[2]), on(+m[3], +m[4])];
+  });
+  const met = ends.length === 2 && Math.hypot(ends[0][1][0] - ends[1][0][0], ends[0][1][1] - ends[1][0][1]);
+  assert(met !== false && met < 0.02, `a line drawn from another's end starts on it (${JSON.stringify(ends)}: ${met} off)`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

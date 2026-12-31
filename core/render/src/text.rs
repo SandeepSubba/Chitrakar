@@ -2278,7 +2278,7 @@ fn tab_stops(
     if spec.along.is_some()
         || spec.align_at(at) == chitrakar_doc::TextAlign::Justify
         || spec.text.get(at..at + line.len()) != Some(line)
-        || (!spec.text.is_ascii() && unicode_bidi::BidiInfo::new(&spec.text, None).has_rtl())
+        || line.chars().any(reads_leftward)
     {
         return None;
     }
@@ -2369,7 +2369,12 @@ fn tab_stops(
                         cells.push(shape_line_in(cell, cell_at, spec, scale, None).1);
                         cell_at += cell.len() + 1;
                     }
-                    rows.push((from, cells));
+                    // (One with a word read right to left is set as a line of
+                    // its own: one Arabic name in a menu took every price of
+                    // it out of its column.)
+                    if !row.chars().any(reads_leftward) {
+                        rows.push((from, cells));
+                    }
                 } else {
                     close(&mut open, from);
                 }
@@ -4956,7 +4961,45 @@ struct Layout {
     marks: Vec<Option<Mark>>,
 }
 
-fn layout(spec: &TextSpec, scale: f32) -> Layout {
+/// The last few blocks laid out, by all that says how: a letter typed has its
+/// block asked for its size, its raster, its boxes and its carets, and each
+/// laid all its lines out afresh, ten times over a key.
+fn layout(spec: &TextSpec, scale: f32) -> std::rc::Rc<Layout> {
+    type Kept = (TextSpec, u32, u64, std::rc::Rc<Layout>);
+    const MOST: usize = 4;
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let changed = faces_changed();
+    let found = KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        let at = k.iter().position(|(s, by, faces, _)| {
+            *by == scale.to_bits() && *faces == changed && s == spec
+        })?;
+        let one = k.remove(at);
+        let l = one.3.clone();
+        k.push(one);
+        Some(l)
+    });
+    if let Some(l) = found {
+        return l;
+    }
+    let l = std::rc::Rc::new(laid_out(spec, scale));
+    // (A few words are laid out as soon as looked for, and would put the
+    // long blocks out of it.)
+    if spec.text.len() > 200 {
+        KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.len() >= MOST {
+                k.remove(0);
+            }
+            k.push((spec.clone(), scale.to_bits(), changed, l.clone()));
+        });
+    }
+    l
+}
+
+fn laid_out(spec: &TextSpec, scale: f32) -> Layout {
     let _held = hold_pieces(spec);
     let font = fonts_for(spec).font.as_scaled(spec.size.max(0.1) * scale);
     let step = line_step(&font, spec);
@@ -6241,6 +6284,45 @@ mod tests {
         assert_eq!(carets[3], rights[3]);
         assert!(lefts[3] > lefts[6], "{lefts:?}");
         assert!(read(&spec("", 20.0))[0].4.len() == 1);
+    }
+
+    /// How long a long block takes to be laid out, drawn and given its
+    /// carets, a letter typed into it each time: run by hand.
+    #[test]
+    #[ignore = "a timing, not an assertion"]
+    fn typing_into_a_long_block() {
+        let para = "The quick brown fox jumps over the lazy dog, and then once more for all to see, till the day is done. ".repeat(4);
+        for paragraphs in [2usize, 12, 30] {
+            let mut s = spec(
+                &format!("Heading\n{}", format!("{para}\n").repeat(paragraphs)),
+                24.0,
+            );
+            let mut run = chitrakar_doc::StyleRun::over(0, 7);
+            run.size = Some(48.0);
+            s.runs.push(run);
+            s.width = 600.0;
+            let mut took = [0f64; 4];
+            for k in 0..10 {
+                s.text.insert(60 + k, 'x');
+                let mut time = |i: usize, f: &mut dyn FnMut()| {
+                    let t = std::time::Instant::now();
+                    f();
+                    took[i] += t.elapsed().as_secs_f64() * 100.0;
+                };
+                time(0, &mut || assert!(measure(&s).0 > 0.0));
+                time(1, &mut || assert!(measure(&s).0 > 0.0));
+                time(2, &mut || drop(caret_lines(&s)));
+                time(3, &mut || drop(rasterize_at(&s, 0.5)));
+            }
+            eprintln!(
+                "{} letters: laid out {:.2} ms, again {:.2}, carets {:.2}, drawn {:.2}",
+                s.text.len(),
+                took[0],
+                took[1],
+                took[2],
+                took[3]
+            );
+        }
     }
 
     /// A heading set in the middle over text set left, spread by its own

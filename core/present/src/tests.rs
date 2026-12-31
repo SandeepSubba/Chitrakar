@@ -3,13 +3,39 @@ use chitrakar_color::{AuthoredColor, ColorMode};
 use chitrakar_doc::{Command, Node, VectorShape};
 use chitrakar_engine::Session;
 
-/// A presenter, or a note that this machine has no adapter to ask.
-fn presenter() -> Option<Presenter> {
-    let p = Presenter::new();
-    if p.is_none() {
+/// A presenter, or a note that this machine has no adapter to ask. One at a
+/// time: Mesa's software Vulkan faults now and then with several being made
+/// at once, as the renderer's own tests found.
+fn presenter() -> Option<Held> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(presenter) = Presenter::new() else {
         eprintln!("no graphics adapter here: the presenter's tests ask nothing");
+        return None;
+    };
+    Some(Held {
+        presenter,
+        _held: held,
+    })
+}
+
+/// A presenter and its turn, given back once the presenter has gone.
+struct Held {
+    presenter: Presenter,
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Presenter;
+    fn deref(&self) -> &Presenter {
+        &self.presenter
     }
-    p
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Presenter {
+        &mut self.presenter
+    }
 }
 
 fn srgb(r: f32, g: f32, b: f32) -> AuthoredColor {

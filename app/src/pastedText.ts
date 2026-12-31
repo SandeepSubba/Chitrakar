@@ -3,23 +3,56 @@
  * paragraphs are a list's. Read from the HTML that comes with them, and
  * trusted only where its letters are the plain text's own. */
 import type { TextList } from "./engine";
-import type { Styling } from "./runs";
+import type { StyledWords, Styling } from "./runs";
 
-export interface PastedText {
-  text: string;
-  /** Stretches of it (UTF-16) and what each says. */
-  spans: { from: number; to: number; styling: Styling }[];
+/** The editor's own words written out for the clipboard: as a page says
+ * them for others, and all their looks for this one. */
+export function wordsAsHtml(said: StyledWords): string {
+  const safe = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  let html = "";
+  let at = 0;
+  const plain = (to: number) => {
+    html += safe(said.text.slice(at, to)).replace(/\n/g, "<br>");
+    at = to;
+  };
+  for (const { from, to, styling } of said.spans) {
+    plain(from);
+    const tags = (["bold", "italic", "underline", "strike"] as const).filter((k) => styling[k]).map((k) => ({ bold: "b", italic: "i", underline: "u", strike: "s" })[k]);
+    html += tags.map((t) => `<${t}>`).join("");
+    plain(to);
+    html += tags.reverse().map((t) => `</${t}>`).join("");
+  }
+  plain(said.text.length);
+  return `<span data-chitrakar-text="${safe(JSON.stringify(said))}" style="white-space:pre-wrap">${html}</span>`;
+}
+
+/** The editor's own words read back out of it; null for anybody else's. */
+export function wordsFromHtml(html: string, plain: string): StyledWords | null {
+  if (!html.includes("data-chitrakar-text")) return null;
+  try {
+    const at = new DOMParser().parseFromString(html, "text/html").querySelector("[data-chitrakar-text]");
+    const said = JSON.parse(at?.getAttribute("data-chitrakar-text") ?? "null") as StyledWords | null;
+    const lines = (s: string) => s.replace(/\r\n?/g, "\n");
+    if (!said || typeof said.text !== "string" || !Array.isArray(said.spans) || lines(plain) !== said.text) return null;
+    const spans = said.spans.filter(
+      (s) => Number.isInteger(s?.from) && Number.isInteger(s?.to) && 0 <= s.from && s.from < s.to && s.to <= said.text.length && !!s.styling && typeof s.styling === "object",
+    );
+    return { text: said.text, spans };
+  } catch {
+    return null;
+  }
 }
 
 const BLOCKS = new Set("P DIV H1 H2 H3 H4 H5 H6 LI UL OL BLOCKQUOTE PRE TR TABLE SECTION ARTICLE HEADER FOOTER DT DD FIGCAPTION".split(" "));
 const LEFT_OUT = new Set("STYLE SCRIPT HEAD TITLE META LINK TEMPLATE NOSCRIPT".split(" "));
 
-export function styledFromHtml(html: string, plain: string): PastedText | null {
+export function styledFromHtml(html: string, plain: string): StyledWords | null {
   if (!html || typeof DOMParser === "undefined") return null;
   // (A clipboard's own marks of where what was picked begins and ends.)
   const doc = new DOMParser().parseFromString(html, "text/html");
   let text = "";
-  const spans: PastedText["spans"] = [];
+  const spans: StyledWords["spans"] = [];
   const letters = (words: string, look: Styling) => {
     if (!words) return;
     const from = text.length;

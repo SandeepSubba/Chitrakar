@@ -1827,6 +1827,13 @@ impl WasmSession {
         self.inner.ungroup_node(NodeId(id as u64)).map_err(to_js)
     }
 
+    /// The seen shape's anchor nearest to a point, `[x, y]`; empty for none
+    /// within `reach` (see `Session::anchor_near`).
+    pub fn anchor_near(&self, x: f32, y: f32, reach: f32) -> Vec<f32> {
+        let at = self.inner.anchor_near(x, y, reach);
+        at.map_or_else(Vec::new, |p| p.to_vec())
+    }
+
     /// Topmost clickable node at a document-space point, or undefined.
     pub fn hit_test_near(&self, x: f32, y: f32, reach: f32) -> Option<f64> {
         self.inner.hit_test_near(x, y, reach).map(|id| id.0 as f64)

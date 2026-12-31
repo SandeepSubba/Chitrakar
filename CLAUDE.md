@@ -104,7 +104,10 @@ own thread as before (smoke 9cn checks the threads).
 
 In the desktop shell a document has a file: Save writes back to it,
 Save as and Open use the system's panels, exports ask where (a folder
-for several files), and File › Open recent keeps `prefs.recent`.
+for several files), and File › Open recent keeps `prefs.recent`. In a
+browser with the File System Access API (`keepsFiles`: Chrome, Edge) a
+document has a file too, `docFile`, kept with its draft; elsewhere Save is
+a download, as in the smoke suite, whose pages have the pickers taken off.
 `app/src/files.ts` is the one place that knows whether it is in a
 browser or the shell; the shell's commands are in
 `shells/tauri/src-tauri/src/lib.rs`, and smoke block 9ca drives all of

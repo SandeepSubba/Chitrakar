@@ -194,17 +194,7 @@ export function styleBlock(t: TextSpec, range: [number, number] | null, change: 
   if (range && !whole) {
     return {
       ...t,
-      runs: styleRange(t.text, t.runs ?? [], range[0], range[1], change, {
-        fill: t.fill,
-        bold: !!t.bold,
-        italic: !!t.italic,
-        underline: !!t.underline,
-        strike: !!t.strike,
-        font: t.font ?? "",
-        size: t.size,
-        baseline: 0,
-        letter_spacing: t.letter_spacing ?? 0,
-      }),
+      runs: styleRange(t.text, t.runs ?? [], range[0], range[1], change, blockLook(t)),
     };
   }
   const block: Record<string, unknown> = {};
@@ -484,6 +474,71 @@ function saidTyped<K extends keyof OfParagraph>(
   if (last > first && begun === 0 && (from === 0 || before[from - 1] === "\n")) lists[first] = lists[last] ?? block;
   const now = [...lists.slice(0, first + 1), ...Array<OfParagraph[K]>(begun).fill(lists[first] ?? block), ...lists.slice(last + 1)];
   return withSaid(after, runs, key, now, block);
+}
+
+/** Words with the looks their stretches have (UTF-16 places in them). */
+export type StyledWords = { text: string; spans: { from: number; to: number; styling: Styling }[] };
+
+/** The words between two places of a block, with what its runs say of them. */
+export function wordsOf(t: TextSpec, from: number, to: number): StyledWords {
+  const enc = new TextEncoder();
+  const text = t.text.slice(from, to);
+  const [a, b] = [byteAt(t.text, from), byteAt(t.text, to)];
+  // (Bytes into them said again as a script counts.)
+  const dec = new TextDecoder();
+  const bytes = enc.encode(text);
+  const place = (at: number) => dec.decode(bytes.subarray(0, at)).length;
+  const spans = rangePieces(t.text, t.runs ?? [], a, b).flatMap(({ start, end, run }) => {
+    const styling: Styling = {};
+    for (const k of KEYS) if (run && run[k] !== undefined && run[k] !== null) (styling as Record<string, unknown>)[k] = run[k];
+    return says(styling) ? [{ from: place(start - a), to: place(end - a), styling }] : [];
+  });
+  return { text, spans };
+}
+
+/** A block with the words between two places replaced by others in their own
+ * looks. `whole` where those looks are all there is to say of them (words
+ * out of this editor); else they are laid over what the place itself says
+ * (bold and italics off a page). */
+export function putWords(t: TextSpec, from: number, to: number, said: StyledWords, whole: boolean): TextSpec {
+  const text = t.text.slice(0, from) + said.text + t.text.slice(to);
+  const shifted = typedRuns(t.text, text, t.runs ?? [], [from, to], { at: null });
+  let next: TextSpec = { ...t, text, runs: listsTyped(t, text, shifted, [from, to]) };
+  const at = (i: number) => byteAt(text, from + i);
+  const over = (a: number, b: number, change: Styling) => {
+    next = {
+      ...next,
+      runs: styleRange(text, next.runs ?? [], at(a), at(b), change, { ...blockLook(t) }),
+    };
+  };
+  if (whole && said.text) {
+    const bare: Styling = {};
+    for (const k of KEYS) if (k !== "list" && k !== "align") (bare as Record<string, unknown>)[k] = null;
+    over(0, said.text.length, bare);
+  }
+  for (const { from: a, to: b, styling } of said.spans) {
+    const { list, align, ...letters } = styling;
+    if (Object.keys(letters).length > 0) over(a, b, letters);
+    // (What is said of a paragraph goes with a whole one only.)
+    if (list && (!whole || said.text.includes("\n"))) next = listOver(next, [at(a), at(b)], list);
+    if (align && said.text.includes("\n")) next = alignOver(next, [at(a), at(b)], align);
+  }
+  return next;
+}
+
+/** What a block itself says of its letters, which a run need not repeat. */
+function blockLook(t: TextSpec): Styling {
+  return {
+    fill: t.fill,
+    bold: !!t.bold,
+    italic: !!t.italic,
+    underline: !!t.underline,
+    strike: !!t.strike,
+    font: t.font ?? "",
+    size: t.size,
+    baseline: 0,
+    letter_spacing: t.letter_spacing ?? 0,
+  };
 }
 
 /** The runs carried across an edit to the block's text.

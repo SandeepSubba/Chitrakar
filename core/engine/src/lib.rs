@@ -23724,6 +23724,62 @@ impl Session {
         self.hit_test_near(x, y, 0.0)
     }
 
+    /// The anchor of a shape that is seen nearest to a point of the page,
+    /// within `reach` of it: what a line drawn to another one is meant to
+    /// meet. A rectangle's are its corners, an ellipse's its four sides.
+    pub fn anchor_near(&self, x: f32, y: f32, reach: f32) -> Option<[f32; 2]> {
+        use chitrakar_doc::VectorShape::{Ellipse, Path, Rect};
+        let mut best: Option<([f32; 2], f32)> = None;
+        let mut within = vec![(self.doc.root(), Transform::default())];
+        while let Some((group, space)) = within.pop() {
+            for id in self.doc.children_of(group).unwrap_or_default() {
+                let Ok(node) = self.doc.node(*id) else {
+                    continue;
+                };
+                if !node.visible {
+                    continue;
+                }
+                let t = space.compose(node.transform);
+                if self.doc.children_of(*id).is_ok_and(|c| !c.is_empty()) {
+                    within.push((*id, t));
+                }
+                let NodeKind::Vector { shape, .. } = &node.kind else {
+                    continue;
+                };
+                let as_path = shape.as_path();
+                let mut look = |p: [f32; 2]| {
+                    let at = [t.a * p[0] + t.c * p[1] + t.e, t.b * p[0] + t.d * p[1] + t.f];
+                    let far = (at[0] - x).hypot(at[1] - y);
+                    if far <= reach && best.is_none_or(|(_, b)| far < b) {
+                        best = Some((at, far));
+                    }
+                };
+                match as_path.as_ref().unwrap_or(shape) {
+                    Rect { width, height, .. } => {
+                        for p in [[0.0, 0.0], [*width, 0.0], [*width, *height], [0.0, *height]] {
+                            look(p);
+                        }
+                    }
+                    Ellipse { rx, ry } => {
+                        for p in [[*rx, 0.0], [2.0 * rx, *ry], [*rx, 2.0 * ry], [0.0, *ry]] {
+                            look(p);
+                        }
+                    }
+                    Path {
+                        points, subpaths, ..
+                    } => {
+                        points.iter().for_each(|p| look(*p));
+                        for s in subpaths {
+                            s.points.iter().for_each(|p| look(*p));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best.map(|b| b.0)
+    }
+
     /// The same, a line thinner than twice `reach` picked from that far
     /// off its middle — but not from on something as small itself, or on
     /// another line: pressed squarely, each of three rules two pixels apart
@@ -57733,6 +57789,42 @@ mod tests {
             );
         }
         assert!(text(false, 0.0, true).contains("/TrimBox [18.000 18.000"));
+    }
+
+    /// The anchor nearest to a point, of the shapes that are seen: through a
+    /// group's turn, a hidden one's never, and none too far off.
+    #[test]
+    fn a_line_finds_the_anchors_near_it() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let a = add_rect(&mut s, "a", 100.0, 50.0);
+        s.apply(Command::SetTransform {
+            id: a,
+            transform: Transform::translation(20.0, 30.0),
+        })
+        .unwrap();
+        assert_eq!(s.anchor_near(118.0, 81.0, 6.0), Some([120.0, 80.0]));
+        assert_eq!(s.anchor_near(110.0, 81.0, 6.0), None);
+        let g = s.group_nodes(&[a], "g").unwrap();
+        s.apply(Command::SetTransform {
+            id: g,
+            transform: Transform {
+                a: 0.0,
+                b: 1.0,
+                c: -1.0,
+                d: 0.0,
+                e: 200.0,
+                f: 0.0,
+            },
+        })
+        .unwrap();
+        let near = s.anchor_near(121.0, 119.0, 6.0).unwrap();
+        assert!((near[0] - 120.0).abs() < 1e-3 && (near[1] - 120.0).abs() < 1e-3);
+        s.apply(Command::SetVisible {
+            id: g,
+            visible: false,
+        })
+        .unwrap();
+        assert_eq!(s.anchor_near(121.0, 119.0, 6.0), None);
     }
 
     fn text_in(font: &str) -> Node {

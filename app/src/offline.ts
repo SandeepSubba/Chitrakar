@@ -3,6 +3,7 @@
  * page in a browser — the shell's files are on the machine already,
  * and the dev server's change on every save. */
 
+import { cameBy, type FileHandle } from "./files";
 import { isTauri } from "./nativeMenu";
 
 export function keepForOffline() {
@@ -132,7 +133,9 @@ export function onLaunch(take: (files: File[]) => void, lost: (names: string[]) 
     const gone: string[] = [];
     for (const h of params.files ?? []) {
       try {
-        files.push(await h.getFile());
+        const file = await h.getFile();
+        if ("createWritable" in h) cameBy(file, h as FileHandle);
+        files.push(file);
       } catch {
         gone.push(h.name || "a file");
       }

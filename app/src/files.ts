@@ -1,7 +1,8 @@
 /** Files, the way the app is running.
  *
  * In a browser a file is written by being downloaded and read by being
- * chosen in an `<input>`: the page never learns where anything is. In
+ * chosen in an `<input>`: the page never learns where anything is — but
+ * in Chrome and Edge, which hand it the file itself to write back to. In
  * the desktop shell the system's own panels answer, a document knows
  * the path it came from, and Save writes back over it. This is the one
  * place that knows which of the two is happening; the commands it calls
@@ -127,6 +128,95 @@ export const stampOf = (path: string) => call<string | null>("stamp_of", { path 
  * and the path beside them in a header, which has to be ASCII. */
 export const writePath = (path: string, bytes: Uint8Array | Uint8Array[]) =>
   call<void>("write_path", Array.isArray(bytes) ? joined(bytes) : bytes, { headers: { path: encodeURIComponent(path) } });
+
+/** A file a browser lets this page write back to (Chrome and Edge do; the
+ * person says yes once a visit). */
+export type FileHandle = {
+  name: string;
+  getFile(): Promise<File>;
+  createWritable(): Promise<{ write(part: BlobPart): Promise<void>; close(): Promise<void>; abort?(): Promise<void> }>;
+  queryPermission?(o: { mode: "readwrite" }): Promise<string>;
+  requestPermission?(o: { mode: "readwrite" }): Promise<string>;
+};
+type Pickers = {
+  showSaveFilePicker?: (o: unknown) => Promise<FileHandle>;
+  showOpenFilePicker?: (o: unknown) => Promise<FileHandle[]>;
+};
+/** Whether Save can write a document back to the file it came from here. */
+export const keepsFiles = (): boolean =>
+  !isTauri() && typeof window !== "undefined" && typeof (window as Pickers).showSaveFilePicker === "function";
+
+/** Which files came with a way to write them back. */
+const handles = new WeakMap<File, FileHandle>();
+export const handleOf = (file: File): FileHandle | null => handles.get(file) ?? null;
+export const cameBy = (file: File, handle: FileHandle) => void handles.set(file, handle);
+
+/** A panel put away, which is an answer; anything else thrown by one is the
+ * browser not giving it here (a frame, no press behind it). */
+const putAway = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
+
+/** Ask where a document is to go: a file, `null` for the panel put away, or
+ * `undefined` where the browser would not ask and it is to be downloaded. */
+export async function whereToKeep(name: string): Promise<FileHandle | null | undefined> {
+  try {
+    return await (window as Pickers).showSaveFilePicker!({
+      id: "chitrakar",
+      suggestedName: fileSafe(name),
+      types: [{ description: KINDS.chitra.name, accept: { "application/x-chitrakar": [".chitra"] } }],
+    });
+  } catch (err) {
+    return putAway(err) ? null : undefined;
+  }
+}
+
+/** The browser's panel for a file to open, answered as `whereToKeep` is. */
+export async function whichToOpen(extensions: string[]): Promise<File | null | undefined> {
+  const pickOne = (window as Pickers).showOpenFilePicker;
+  if (!keepsFiles() || !pickOne) return undefined;
+  try {
+    const [handle] = await pickOne({
+      id: "chitrakar",
+      types: [{ description: "Everything Chitrakar opens", accept: { "application/x-chitrakar": extensions.map((e) => `.${e}`) } }],
+    });
+    if (!handle) return null;
+    const file = await handle.getFile();
+    cameBy(file, handle);
+    return file;
+  } catch (err) {
+    return putAway(err) ? null : undefined;
+  }
+}
+
+/** When a file was last written, to be told from it changed since. */
+export const stampOfFile = (handle: FileHandle): Promise<string | null> =>
+  handle.getFile().then(
+    (f) => `${f.lastModified} ${f.size}`,
+    () => null,
+  );
+
+/** Whether it may be written to, the person asked where they have not been. */
+export async function mayWrite(handle: FileHandle): Promise<boolean> {
+  try {
+    if (!handle.queryPermission) return true;
+    if ((await handle.queryPermission({ mode: "readwrite" })) === "granted") return true;
+    return (await handle.requestPermission?.({ mode: "readwrite" })) === "granted";
+  } catch {
+    return false;
+  }
+}
+
+/** Write it, whole or not at all: the browser puts the new one in the place
+ * of the old once it is all there. */
+export async function writeBack(handle: FileHandle, bytes: Uint8Array | Uint8Array[]): Promise<void> {
+  const to = await handle.createWritable();
+  try {
+    for (const part of Array.isArray(bytes) ? bytes : [bytes]) await to.write(part as BlobPart);
+    await to.close();
+  } catch (err) {
+    await to.abort?.().catch(() => {});
+    throw err;
+  }
+}
 
 /** One file to write: its name, its type, and how to make it — made
  * only once it is known where it is going, so a cancelled panel costs

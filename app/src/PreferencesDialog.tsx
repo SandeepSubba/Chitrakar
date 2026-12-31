@@ -22,6 +22,7 @@
  * which is not the document's size but the size the next one starts at.
  */
 
+import { keepsFiles } from "./files";
 import { confirmed } from "./ask";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { NumberField } from "./NumberField";
@@ -769,8 +770,8 @@ export function PreferencesDialog({
                   const found = COMMANDS.filter(
                     (c) =>
                       c.group === section &&
-                      // (Only the desktop app has a file to save as another.)
-                      (c.id !== "save-as" || isTauri()) &&
+                      // (Only where a document has a file to save as another.)
+                      (c.id !== "save-as" || isTauri() || keepsFiles()) &&
                       (!q || `${section} ${c.label}`.toLowerCase().includes(q)),
                   );
                   if (found.length === 0) return null;

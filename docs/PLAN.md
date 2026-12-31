@@ -877,6 +877,9 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-sixth, nothing lost: Save writes the file that was opened, in a
+     browser that lets it; styling leaves the text box open and is a step of its Undo; words
+     moved keep their looks; a path half drawn is in the draft; long texts typed twice as fast.
      The hundred-and-eighty-fifth, type: every block typed in over the page as it is set,
      paragraphs aligned and letters spaced by themselves, prices that keep their column, Undo
      by the word, pasted words with their looks, a family's every weight, variable fonts.
@@ -13838,6 +13841,31 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-sixth audit (December 2026).** A week of bad luck: tabs closed, killed
+  and reloaded in the middle of everything, disks full, files cut short, 253 documents of
+  earlier rounds, six photographs of 45 megapixels. No saved or committed work was lost.
+  *Save in a browser* (`keepsFiles` in `files.ts`; Chrome and Edge): asks once where, then
+  writes that file, as the desktop app does; one opened, dropped or launched is written back
+  to where it came from, one changed elsewhere since is asked about, Save as goes on in the
+  other, and the draft keeps the file's handle with it. Every save had been one more
+  download, and the file somebody opened the week after was the old one. Elsewhere it is a
+  download still.
+  *Typing*: a press on the panel or the palette leaves the box open and gives it the caret
+  back (`inLooks`); it shut, and Backspace then took the whole layer. A look given is a step
+  of the box's own Undo, which took words instead. Words cut, copied or carried about keep
+  all their looks (`wordsOf`, `putWords`; on the clipboard as `data-chitrakar-text`).
+  *Drafts* keep a path half drawn with the Pen, and it goes on from there.
+  *Columns*: a line with a word read right to left is set by itself, and leaves the others
+  theirs.
+  *Speed*: a block is laid out once a key and not ten times (`layout` keeps the last few): a
+  letter into 12,000 took 135 ms, 294 after round 185, and takes 68.
+  *Pen and Line* catch other shapes' anchors (`Session::anchor_near`) before the lines round
+  their boxes.
+  *CI*: the presenter's tests take turns on the software driver, which crashed on them once.
+  Left: Restore on a second draft takes the first one's place in the tab, asked about and then
+  gone; a browser that refuses its database says nothing of there being no draft; Ctrl+B
+  with a bare caret styles the whole block; a tracked right-to-left line in an SVG is ten
+  pixels narrow.
   **A hundred-and-eighty-fifth audit (December 2026).** Type, set by somebody who does it for a
   living: menus, brochures, badges, in several languages; and the round before checked.
   *Typing on the page*: the engine says where the caret stands and what a pick covers
@@ -15899,8 +15927,7 @@ without reading anything else.*
   Its files pass, drafts and tabs: Restore, New and Place wait for the
   engine, in the order they were asked for (`whenStarted`), and a name typed
   meanwhile is kept; a draft that will not open is moved out of this tab's
-  slot and offered again on the next visit. Limits: a path half drawn is in
-  no draft; Save, New and close leaves an empty page to be offered; two tabs
+  slot and offered again on the next visit. Limits: Save, New and close leaves an empty page to be offered; two tabs
   closed back to back with no question asked can lose the second's last
   second.
   Its interface pass, menus and dialogs: a window opens with its first box
