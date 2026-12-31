@@ -167,6 +167,12 @@ export const RAW_DEFAULTS: RawSettings = {
   curve: true,
 };
 
+/** What a raw file opens at: Colour noise at Lightroom's own 25, which takes
+ * the speckle of an indoor photograph and leaves what is coloured; at none,
+ * every evening's pictures came in blotched. Kept apart from the defaults a
+ * picture developed before is read with. */
+export const RAW_FIRST: RawSettings = { ...RAW_DEFAULTS, color_noise: 25 };
+
 /** Settings kept by name, to be given to another photograph in one
  * press: a look, or a way a camera's files want developing. About the
  * person, so kept in `prefs` rather than in a document. */

@@ -364,6 +364,8 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
         // through a conversion — is shown as its plain inks, as browsers
         // show it: taken through that profile, its colours were the inks
         // made RGB and then read as Adobe RGB, a hundred levels off.)
+    } else if exif::says_adobe_rgb(bytes) && !jpeg_holds_inks(bytes) {
+        chitrakar_color::cms::adobe_rgba8_to_srgb(&mut rgba8);
     }
     Ok(upright(
         SourceImage {

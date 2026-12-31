@@ -22,6 +22,10 @@ pub(crate) struct Rows {
     of: usize,
     gap: [f32; 2],
     from: [f32; 2],
+    /// Whether they fill the canvas from its corner, which is then theirs:
+    /// a frame drawn on a page, and nothing else yet, is no page, and one
+    /// pulled wider cut the canvas down to itself.
+    fill: bool,
 }
 
 /// How far a page may stand from where it would be and stand there still.
@@ -131,7 +135,7 @@ impl Session {
 
     /// How these pages stand, taken from the first of them, and whether all
     /// of them stand so.
-    fn rows_of(pages: &[Page]) -> (Rows, bool) {
+    fn rows_of(&self, pages: &[Page]) -> (Rows, bool) {
         let first = pages.first().copied();
         let from = first.map_or([0.0; 2], |p| p.at);
         let size = first.map_or([0.0; 2], |p| p.size);
@@ -153,12 +157,16 @@ impl Session {
             let tall = pages[..row].iter().fold(0.0f32, |t, p| t.max(p.size[1]));
             space(p.at[1] - from[1] - tall)
         });
+        let sizes: Vec<_> = pages.iter().map(|p| p.size).collect();
+        let far = reach(&pages.iter().map(|p| p.at).collect::<Vec<_>>(), &sizes);
+        let canvas = [self.doc.meta.width as f32, self.doc.meta.height as f32];
         let rows = Rows {
             of: if row == pages.len() { usize::MAX } else { row },
             gap: [across, down],
             from,
+            fill: from.iter().all(|v| v.abs() <= NEAR)
+                && far.iter().zip(canvas).all(|(f, c)| (f - c).abs() <= NEAR),
         };
-        let sizes: Vec<_> = pages.iter().map(|p| p.size).collect();
         let even = rows
             .places(&sizes)
             .iter()
@@ -167,12 +175,12 @@ impl Session {
         (rows, even)
     }
 
-    /// The pages in their order, where they stand in even rows: what is given
-    /// back to [`Session::settle_pages`] once one has been changed.
+    /// The pages in their order, where they stand in even rows and fill the
+    /// canvas: what is given back to [`Session::settle_pages`] once one has been changed.
     pub fn pages_laid(&self) -> Vec<NodeId> {
         let pages = self.pages();
-        let (rows, even) = Self::rows_of(&pages);
-        if pages.is_empty() || !even {
+        let (rows, even) = self.rows_of(&pages);
+        if pages.is_empty() || !even || !rows.fill {
             return Vec::new();
         }
         self.pages_stood.set(Some(rows));
@@ -187,7 +195,7 @@ impl Session {
         // it lies over the next.)
         let rows = match self.pages_stood.take() {
             Some(rows) => rows,
-            None => Self::rows_of(&self.pages()).0,
+            None => self.rows_of(&self.pages()).0,
         };
         let Some(cmd) = self.settled(order, rows)? else {
             return Ok(false);
@@ -279,7 +287,7 @@ impl Session {
             });
         }
         // The canvas is theirs where they are all there is on it.
-        let alone = now.len() == pages.len();
+        let alone = now.len() == pages.len() && rows.fill;
         let size = match alone {
             true => size,
             false => (size.0.max(pw), size.1.max(ph)),
@@ -377,7 +385,7 @@ impl Session {
     /// A page like the one it goes after, and how many steps that was.
     fn page_after(&mut self, after: Option<NodeId>) -> Result<(NodeId, usize), EngineError> {
         let pages = self.pages();
-        let (rows, even) = Self::rows_of(&pages);
+        let (rows, even) = self.rows_of(&pages);
         let at = after
             .and_then(|id| pages.iter().position(|p| p.id == id))
             .or(pages.len().checked_sub(1))
@@ -498,7 +506,7 @@ impl Session {
         }
         at.sort_unstable();
         at.dedup();
-        let (rows, even) = Self::rows_of(&pages);
+        let (rows, even) = self.rows_of(&pages);
         let asked: Vec<NodeId> = at.iter().map(|i| pages[*i].id).collect();
         let copies = self.duplicate_nodes(&asked, false)?;
         let more = self.stand_after(&pages, rows, even, at[at.len() - 1], &copies)?;
@@ -538,7 +546,7 @@ impl Session {
         if pages.is_empty() {
             return Ok(false);
         }
-        let (rows, even) = Self::rows_of(&pages);
+        let (rows, even) = self.rows_of(&pages);
         let at = after
             .and_then(|id| pages.iter().position(|p| p.id == id))
             .unwrap_or(pages.len() - 1);
@@ -564,7 +572,7 @@ impl Session {
         }
         let mut order: Vec<NodeId> = pages.iter().map(|p| p.id).collect();
         order.swap(at, to);
-        let (rows, even) = Self::rows_of(&pages);
+        let (rows, even) = self.rows_of(&pages);
         // (Scattered, the two change places, and the rest stay.)
         let cmd = if even {
             self.settled(&order, rows)?
@@ -596,7 +604,7 @@ impl Session {
     /// one taken out of the middle left a hole that looked like a blank page.
     pub fn delete_layers(&mut self, ids: &[NodeId]) -> Result<(), EngineError> {
         let laid = self.pages_laid();
-        let rows = Self::rows_of(&self.pages()).0;
+        let rows = self.rows_of(&self.pages()).0;
         self.delete_only(ids)?;
         if laid.len() > 1 && laid.iter().any(|p| ids.contains(p)) {
             if let Some(cmd) = self.settled(&laid, rows)? {

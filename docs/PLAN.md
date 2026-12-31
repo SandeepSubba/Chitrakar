@@ -877,6 +877,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-eighty-second, a photographer's day: noise reduction that takes a
+     high ISO's noise, a crop laid by its ratio, a camera's Adobe RGB, a shoot named and
+     numbered, frames on a page left alone; and what is see-through as dark in a PDF as on
+     the page.
      The hundred-and-eighty-first, documents of several pages: a page added after the one
      picked, made again, moved among the others by the menu or by its row, closed up on when
      it goes; Page Down; a thing pasted on every page picked; and one click of Heal settled
@@ -13825,6 +13829,31 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-eighty-second audit (December 2026).** A photographer's day: raws of
+  several speeds, camera JPEGs of every kind, retouching, a crop for a print, twenty files
+  out; and the round before checked.
+  *Noise reduction* (`quieten` in `develop.rs`): worked size by size of grain, the coarser at
+  half the size, each let through by how strong the picture is round there. It had been one
+  pass over three pixels, judged on low speeds, and the noisier a photograph the less it
+  took. `noise_against_truth` (ignored; a photograph of your own) gives, at ISO 6400 on what
+  is flat, 7.0 levels of brightness and 5.1 of colour before, 3.6 and 1.9 at half. A raw file
+  opens with Colour noise at 25 (`RAW_FIRST`), as Lightroom's does; one developed before
+  keeps its own.
+  *Crop*: a ratio picked lays the largest crop of it, to be moved and taken (it did nothing
+  until a handle was pulled); 3:4, 4:3, 5:7 and 7:5 are in the list, and Other… takes any.
+  *Colour*: a camera's JPEG that says Adobe RGB in its EXIF alone (`says_adobe_rgb`) is read
+  as it.
+  *Batch*: a shoot's files can go out under one name, numbered.
+  *Frames*: only frames that fill the canvas from its corner are pages whose size it follows
+  (`Rows::fill`): one frame drawn on a page and pulled wider cut the canvas to itself. A
+  page's row dropped among another page's layers goes under that page, and not into it.
+  *PDF* (`Meets` in `pdf.rs`): what is see-through is written with the share that shows as it
+  does on the page, over what is really under it; the page mixes in light and a reader as
+  colours are shown, so black at half was 127 for the page's 188 and every shadow was as
+  much too dark. Exact over white and greys, near over colours, where no one share is right
+  for red, green and blue.
+  Left: a wire healed a piece at a time across a sky can leave its band two or three levels
+  darker; page numbers are typed by hand.
   **A hundred-and-eighty-first audit (December 2026).** Whole jobs of several pages (a
   card, a booklet of eight, six pictures alike), and the round before checked.
   *Pages* (`core/engine/src/pages.rs`): where frames stand says their order, so pages that

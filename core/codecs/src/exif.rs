@@ -71,6 +71,47 @@ pub fn jpeg_said_orientation(file: &[u8]) -> Option<Option<u8>> {
     Some(orientation_in(t))
 }
 
+/// Whether a JPEG's EXIF says its colours are Adobe RGB's: a camera set to it
+/// often puts no profile in the file, and says so by a colour space of its own
+/// ("uncalibrated", or an older 2) and the interoperability rule `R03`. Read
+/// as sRGB, the greens and the skin of every such photograph came in greyed.
+pub fn says_adobe_rgb(file: &[u8]) -> bool {
+    let Some(t) = exif_of_jpeg(file) else {
+        return false;
+    };
+    let little = t.starts_with(b"II*\0");
+    if !little && !t.starts_with(b"MM\0*") {
+        return false;
+    }
+    let read = |at: usize, len: usize| -> Option<usize> {
+        let b = t.get(at..at.checked_add(len)?)?;
+        let add = |n: usize, b: &u8| n << 8 | *b as usize;
+        Some(if little {
+            b.iter().rev().fold(0, add)
+        } else {
+            b.iter().fold(0, add)
+        })
+    };
+    // Where a directory's entry for a tag has its value.
+    let entry = |ifd: usize, tag: usize| -> Option<usize> {
+        (0..read(ifd, 2)?.min(512))
+            .map(|i| ifd + 2 + i * 12)
+            .find(|e| read(*e, 2) == Some(tag))
+            .map(|e| e + 8)
+    };
+    let within = |ifd: usize, tag: usize| read(entry(ifd, tag)?, 4);
+    let said = || -> Option<bool> {
+        let exif = within(read(4, 4)?, 0x8769)?;
+        let space = read(entry(exif, 0xA001)?, 2)?;
+        if space == 2 {
+            return Some(true);
+        }
+        let rule = entry(within(exif, 0xA005)?, 1)?;
+        Some(space != 1 && t.get(rule..rule + 3)? == b"R03")
+    };
+    said().unwrap_or(false)
+}
+
 fn orientation_in(t: &[u8]) -> Option<u8> {
     let little = match t.get(..4)? {
         [b'I', b'I', 42, 0] => true,
@@ -540,5 +581,56 @@ mod tests {
             assert_eq!(capture_of(bytes), None);
         }
         assert!(read_tiff(b"II*\0\x08\0\0\0\xFF\xFF").is_some_and(|c| c.is_empty()));
+    }
+
+    /// A camera's Adobe RGB, said in the EXIF and by no profile, is read as
+    /// what it is; one that says sRGB, or says nothing sure, is left.
+    #[test]
+    fn a_cameras_adobe_rgb_is_read_as_it() {
+        let photo = |space: u16, rule: &[u8; 4]| {
+            let mut t = b"II*\0\x08\0\0\0".to_vec();
+            let entry = |t: &mut Vec<u8>, tag: u16, kind: u16, count: u32, v: [u8; 4]| {
+                t.extend(tag.to_le_bytes());
+                t.extend(kind.to_le_bytes());
+                t.extend(count.to_le_bytes());
+                t.extend(v);
+            };
+            t.extend(1u16.to_le_bytes());
+            entry(&mut t, 0x8769, 4, 1, 26u32.to_le_bytes());
+            t.extend([0; 4]);
+            t.extend(2u16.to_le_bytes());
+            let [a, b] = space.to_le_bytes();
+            entry(&mut t, 0xA001, 3, 1, [a, b, 0, 0]);
+            entry(&mut t, 0xA005, 4, 1, 56u32.to_le_bytes());
+            t.extend([0; 4]);
+            t.extend(1u16.to_le_bytes());
+            entry(&mut t, 1, 2, 4, *rule);
+            t.extend([0; 4]);
+            let mut plain = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, 95)
+                .encode(
+                    &[60, 170, 60].repeat(256),
+                    16,
+                    16,
+                    image::ColorType::Rgb8.into(),
+                )
+                .unwrap();
+            let mut out = plain[..2].to_vec();
+            out.extend([0xFF, 0xE1]);
+            out.extend((t.len() as u16 + 8).to_be_bytes());
+            out.extend(b"Exif\0\0");
+            out.extend(t);
+            out.extend(&plain[2..]);
+            crate::decode(&out).unwrap().rgba8[..3].to_vec()
+        };
+        let adobe = photo(65535, b"R03\0");
+        assert!(
+            adobe[0] < 20 && adobe[1] > 160,
+            "greener than sRGB's: {adobe:?}"
+        );
+        for (space, rule) in [(1, b"R03\0"), (65535, b"R98\0")] {
+            let left = photo(space, rule);
+            assert!(left[0].abs_diff(60) < 4, "{space} left as it is: {left:?}");
+        }
     }
 }

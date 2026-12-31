@@ -93,6 +93,7 @@ import {
   lightOf,
   markClipping,
   RAW_DEFAULTS,
+  RAW_FIRST,
   type DevelopPreset,
   type RawInfo,
   type RawSettings,
@@ -3400,16 +3401,36 @@ const CROP_RATIOS: Record<string, number | null> = {
   "1:1": 1,
   "4:5": 4 / 5,
   "5:4": 5 / 4,
+  "3:4": 3 / 4,
+  "4:3": 4 / 3,
+  "5:7": 5 / 7,
+  "7:5": 7 / 5,
   "3:2": 3 / 2,
   "2:3": 2 / 3,
   "16:9": 16 / 9,
   "9:16": 9 / 16,
 };
 
+/** A ratio typed, as its two sides: 30x40, 8.5 by 11, 1.91:1. */
+const ratioTyped = (said: string): [number, number] | null => {
+  const sides = said.replace(/,/g, ".").match(/^\s*(\d+(?:\.\d+)?)\s*(?:[:x×/*]|by|to)\s*(\d+(?:\.\d+)?)\s*$/i);
+  if (!sides) return null;
+  const [w, h] = [Number(sides[1]), Number(sides[2])];
+  return w > 0 && h > 0 && w / h <= 100 && h / w <= 100 ? [w, h] : null;
+};
+
+/** What a name in the crop's list comes to: one of the list's own, or a
+ * ratio typed. */
+const namedRatio = (name: string): number | null | undefined => {
+  if (name in CROP_RATIOS) return CROP_RATIOS[name];
+  const typed = ratioTyped(name);
+  return typed && typed[0] / typed[1];
+};
+
 /** The ratio a name asks for, as width over height: nothing for a free
  * crop, and the page's own for "Original". */
 const cropRatioOf = (name: string, page: [number, number]): number | null => {
-  const r = CROP_RATIOS[name];
+  const r = namedRatio(name);
   if (r === null || r === undefined) return null;
   return r === 0 ? page[0] / Math.max(1, page[1]) : r;
 };
@@ -3418,11 +3439,13 @@ const cropRatioOf = (name: string, page: [number, number]): number | null => {
  * "16:9" is 16 and 9, "Original" the page's own sides over their common
  * divisor. Nothing for a free crop. */
 const cropTermsOf = (name: string, page: [number, number]): [number, number] | null => {
-  const r = CROP_RATIOS[name];
+  const r = namedRatio(name);
   if (r === null || r === undefined) return null;
   const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
   const [p, q] =
-    r === 0 ? [Math.max(1, page[0]), Math.max(1, page[1])] : name.split(":").map(Number);
+    r === 0
+      ? [Math.max(1, page[0]), Math.max(1, page[1])]
+      : (ratioTyped(name) ?? [1, 1]).map((v) => Math.max(1, Math.round(v * 100)));
   const g = gcd(p, q) || 1;
   return [p / g, q / g];
 };
@@ -5739,9 +5762,12 @@ export function App() {
    * is asked of in the same press that puts the palm's frame back. */
   const cropNow = useRef(cropFrame);
   cropNow.current = cropFrame;
-  // A frame belongs to the crop tool: putting it down lets it go.
+  // A frame belongs to the crop tool: putting it down lets it go. Taken up
+  // with a ratio still in hand, it lays one of that ratio.
+  const layCrop = useRef<() => void>(() => {});
   useEffect(() => {
     if (tool !== "Crop") setCropFrame(null);
+    else layCrop.current();
   }, [tool]);
   /** The tool in hand now, for a drag begun with another: a key pressed
    * mid-crop put the crop down, and the drag drew its frame again on
@@ -12000,6 +12026,14 @@ export function App() {
     return null;
   };
 
+  const wholePage = (): [number, number, number, number] => [0, 0, docSize[0], docSize[1]];
+  /** The largest box of a ratio inside another, about its middle. */
+  const heldTo = (f: [number, number, number, number], ratio: number | null): [number, number, number, number] => {
+    if (!ratio) return f;
+    const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
+    return [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
+  };
+
   /** The page's corners and the middles of its sides. */
   const pageCropHandles = (): [number, number][] => {
     const [W, H] = docSize;
@@ -14713,7 +14747,7 @@ export function App() {
         // The middle of a group's (or a frame's) row drops into it; the
         // edges of any row drop beside it.
         where =
-          HOLDS_CHILDREN.has(row.dataset.kind ?? "") && t > 0.3 && t < 0.7
+          HOLDS_CHILDREN.has(row.dataset.kind ?? "") && t > 0.3 && t < 0.7 && !arePages(rowsCarried(drag.id))
             ? "into"
             : t < 0.5
               ? "above"
@@ -14803,6 +14837,9 @@ export function App() {
     act();
     if (laid.length > 1 && laid.join() === rows.join()) session.settle_rows(Float64Array.from(laid));
   };
+  /** Whether these are pages, of a document of several: their rows are put in
+   * order, and never one into another. */
+  const arePages = (ids: NodeId[]) => pageIds.length > 1 && ids.every((id) => pageIds.includes(id));
   const dropLayer = (
     id: NodeId,
     over: NodeId,
@@ -14810,10 +14847,21 @@ export function App() {
   ) => {
     if (!session) return;
     const carried = rowsCarried(id);
+    // Dropped among what is on another page, or under its open row, a page
+    // goes under all of that page: it went into it, cut away there, and was
+    // gone from the document's pages.
+    const ordered = arePages(carried);
+    if (ordered) {
+      for (let up = layerAt(over); up && up.parent !== session.root_id; up = layerAt(over)) {
+        over = up.parent;
+        where = "below";
+      }
+      if (carried.includes(over)) return;
+    }
     if (carried.length > 1) {
       const target = layerAt(over);
       if (!target) return;
-      const inside = where === "into" || (where === "below" && shownOpen(target.id));
+      const inside = where === "into" || (where === "below" && !ordered && shownOpen(target.id));
       if (inside && carried.includes(target.id)) return;
       const into = inside ? target.id : target.parent;
       const slot = inside
@@ -14840,7 +14888,7 @@ export function App() {
       parent = target.id;
       index = layers.filter((l) => l.parent === target.id).length;
       if (me.parent === parent) index -= 1;
-    } else if (where === "below" && shownOpen(target.id)) {
+    } else if (where === "below" && !ordered && shownOpen(target.id)) {
       // Just under an open group's row is where its top layer is, and
       // the line is drawn there: the top of the group, not under it.
       parent = target.id;
@@ -21225,7 +21273,7 @@ export function App() {
       // The pool's workers start while the sliders are moved.
       void startDeveloper();
       windowComing.current = Date.now();
-      setDeveloping({ name: next.name, info, initial: RAW_DEFAULTS, layer: null });
+      setDeveloping({ name: next.name, info, initial: RAW_FIRST, layer: null });
     } catch (err) {
       // The reader is fetched the first time a raw file is opened; with
       // no network and no copy kept, it is the reader that is missing,
@@ -23790,36 +23838,49 @@ export function App() {
               data-own-undo=""
             />
   );
+  /** The crop held to a ratio. A frame already drawn takes it: the largest of
+   * that ratio inside what is framed, about its middle. Left as it was, it
+   * showed one crop and Crop made another. Inside the frame as it was drawn,
+   * not as the last ratio tried left it: each tried cut it down further, to a
+   * stamp by the end of the list. With none drawn it is laid on the whole
+   * page: a ratio picked did nothing to be seen, and Enter took no crop. */
+  const holdCrop = (name: string) => {
+    setCropRatio(name);
+    const drawn = cropFrame && cropFrame[2] > 0 && cropFrame[3] > 0 ? cropFrame : null;
+    const f = drawn ? (cropRefit.current?.shown === drawn ? cropRefit.current.drawn : drawn) : wholePage();
+    // (The whole page held to nothing is no crop, and the next drag draws one.)
+    if ((name === "Free" || name === "Original") && f.join() === wholePage().join()) return setCropFrame(null);
+    const shown = heldTo(f, cropRatioOf(name, docSize));
+    cropRefit.current = { drawn: f, shown };
+    setCropFrame(shown);
+  };
+  layCrop.current = () => {
+    if (session && !cropFrame && !["Free", "Original"].includes(cropRatio)) holdCrop(cropRatio);
+  };
+  const askRatio = (typed?: string) => {
+    const said = typed ?? askFor("Crop to which ratio, width to height?", ratioTyped(cropRatio) ? cropRatio : "30:40", askRatio);
+    if (said === null) return;
+    const sides = ratioTyped(said);
+    if (!sides) return alert(`"${said}" is not a ratio: type two numbers, such as 30:40.`);
+    holdCrop(sides.join(":"));
+  };
   const cropRatioBox = (
             <select
               className="tool-ratio"
               value={cropRatio}
               onChange={(e) => {
-                setCropRatio(e.target.value);
-                // A frame already drawn takes it: the largest of that ratio
-                // inside what is framed, about its middle. Left as it was, it
-                // showed one crop and Crop made another. Inside the frame as
-                // it was drawn, not as the last ratio tried left it: each
-                // tried cut it down further, to a stamp by the end of the list.
-                if (!cropFrame || cropFrame[2] <= 0 || cropFrame[3] <= 0) return;
-                const f = cropRefit.current?.shown === cropFrame ? cropRefit.current.drawn : cropFrame;
-                const ratio = cropRatioOf(e.target.value, docSize);
-                let shown = f;
-                if (ratio) {
-                  const [w, h] = f[2] / f[3] > ratio ? [f[3] * ratio, f[3]] : [f[2], f[2] / ratio];
-                  shown = [f[0] + (f[2] - w) / 2, f[1] + (f[3] - h) / 2, w, h];
-                }
-                cropRefit.current = { drawn: f, shown };
-                setCropFrame(shown);
+                if (e.target.value === "Other") askRatio();
+                else holdCrop(e.target.value);
               }}
               title="Hold the crop to a ratio"
               aria-label="Crop ratio"
             >
-              {Object.keys(CROP_RATIOS).map((name) => (
+              {[...Object.keys(CROP_RATIOS), ...(cropRatio in CROP_RATIOS ? [] : [cropRatio])].map((name) => (
                 <option key={name} value={name}>
                   {name}
                 </option>
               ))}
+              <option value="Other">Other…</option>
             </select>
   );
 
@@ -30941,7 +31002,7 @@ function RawDevelopDialog({
           </p>
         )}
         <div className="modal-actions">
-          <button className="mask-button" onClick={() => setS(RAW_DEFAULTS)}>Reset</button>
+          <button className="mask-button" onClick={() => setS(RAW_FIRST)}>Reset</button>
           <button className="mask-button" type="button" aria-disabled={past.current.length === 0} onClick={() => undoRef.current()} title="Undo the last change here">
             Undo
           </button>

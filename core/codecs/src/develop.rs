@@ -1817,14 +1817,14 @@ impl RawPhoto {
             }
             None => (cx, cy),
         };
-        // The square on the sensor, and three sites round it for Detail.
+        // The square on the sensor, and round it what Detail reads.
         let x0 = cx.saturating_sub(size / 2).min(self.width - size);
         let y0 = cy.saturating_sub(size / 2).min(self.height - size);
-        const M: usize = 3;
-        let (mx0, my0) = (x0.saturating_sub(M), y0.saturating_sub(M));
+        let round = 3 + noise_reach(s.noise, s.colour_noise());
+        let (mx0, my0) = (x0.saturating_sub(round) & !1, y0.saturating_sub(round) & !1);
         let (mx1, my1) = (
-            (x0 + size + M).min(self.width),
-            (y0 + size + M).min(self.height),
+            (x0 + size + round).min(self.width),
+            (y0 + size + round).min(self.height),
         );
         let (mw, mh) = (mx1 - mx0, my1 - my0);
         let mut px = vec![0u8; mw * mh * 4];
@@ -2357,30 +2357,11 @@ pub fn detail(
     {
         return None;
     }
-    const BAND: usize = 128;
-    // How far the colour blur reaches: a tent of two boxes of this radius.
-    let radius = if colour > 0.0 {
-        1 + (colour * 3.0).round() as usize
-    } else {
-        0
-    };
-    // How far, in levels, a pixel's brightness stands from the blur of
-    // the brightness round it before its colour is kept as its own: past
-    // grain, short of an edge.
-    const BESIDE_EDGE: f32 = 12.0;
-    // The same for colour, in levels of a colour difference, at the
-    // slider's foot (twice this at its top).
-    const BESIDE_COLOUR_EDGE: f32 = 24.0;
-    let reach = 2 * radius + 2;
+    // (An even number of rows, for the coarser grain is taken at half the size,
+    // two by two from the picture's corner.)
+    let reach = noise_reach(noise, colour) + 2;
+    const BAND: usize = 256;
     let mut out = rgba[..w * h * 4].to_vec();
-    // The likeness weights for brightness, tabled at a quarter of a level.
-    let range = 2.0 + noise * 14.0;
-    let like: Vec<f32> = (0..1024)
-        .map(|i| {
-            let d = i as f32 / 4.0;
-            (-(d * d) / (2.0 * range * range)).exp()
-        })
-        .collect();
     // Each band reads the picture as it came and writes only its own
     // rows, so the bands go on as many threads as there are.
     out.par_chunks_mut(BAND * w * 4)
@@ -2400,42 +2381,8 @@ pub fn detail(
                 cb[i] = b - l;
                 cr[i] = r - l;
             }
-            if colour > 0.0 {
-                let around = tent(&y, w, rows, radius);
-                let (bb, rb) = (tent(&cb, w, rows, radius), tent(&cr, w, rows, radius));
-                // Blotches stand further from their surroundings as the
-                // slider goes up (it is asked to take bigger ones), so
-                // the colour an edge is told by grows with it.
-                let colour_edge = BESIDE_COLOUR_EDGE * (1.0 + colour);
-                for i in 0..n {
-                    let dl = (y[i] - around[i]) / BESIDE_EDGE;
-                    let (db, dr) = (bb[i] - cb[i], rb[i] - cr[i]);
-                    let dc2 = (db * db + dr * dr) / (colour_edge * colour_edge);
-                    let k = colour.sqrt() * (-(dl * dl) - dc2).exp();
-                    cb[i] += db * k;
-                    cr[i] += dr * k;
-                }
-            }
-            if noise > 0.0 {
-                let src = y.clone();
-                for ly in 0..rows {
-                    let (up, down) = (ly.saturating_sub(1), (ly + 1).min(rows - 1));
-                    for x in 0..w {
-                        let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                        let c = src[ly * w + x];
-                        let (mut sum, mut weight) = (0f32, 0f32);
-                        for (yy, ky) in [(up, 0.5f32), (ly, 1.0), (down, 0.5)] {
-                            let row = &src[yy * w..yy * w + w];
-                            for (xx, kx) in [(left, 0.5f32), (x, 1.0), (right, 0.5)] {
-                                let v = row[xx];
-                                let k = ky * kx * like[(((v - c).abs() * 4.0) as usize).min(1023)];
-                                sum += k * v;
-                                weight += k;
-                            }
-                        }
-                        y[ly * w + x] = c + (sum / weight - c) * noise;
-                    }
-                }
+            if noise > 0.0 || colour > 0.0 {
+                [y, cb, cr] = quieten([y, cb, cr], w, rows, noise, colour);
             }
             for py in top..bottom {
                 let ly = py - r0;
@@ -2478,42 +2425,273 @@ pub fn detail(
 /// sharpened at all.
 pub const MASKING_LEVELS: f32 = 40.0;
 
-/// A box blur of `radius` run twice each way over a `w` by `h` channel —
-/// a tent, near enough a gaussian — with the edges held. A running sum,
-/// so as cheap at radius four as at one.
-fn tent(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    let run = |line: &mut [f32], scratch: &mut Vec<f32>| {
-        let n = line.len();
-        scratch.clear();
-        scratch.extend_from_slice(line);
-        let at = |i: isize| scratch[i.clamp(0, n as isize - 1) as usize];
-        let r = radius as isize;
-        let k = 1.0 / (2 * r + 1) as f32;
-        let mut sum: f32 = (-r..=r).map(at).sum();
-        for (i, v) in line.iter_mut().enumerate() {
-            *v = sum * k;
-            let i = i as isize;
-            sum += at(i + r + 1) - at(i - r);
-        }
+/// How far from a pixel noise reduction reads.
+fn noise_reach(noise: f32, colour: f32) -> usize {
+    // The steps up to the coarsest, three of that for its strength, and a
+    // pixel of half the size to lay it back by; even, as `detail` asks.
+    if colour > 0.0 {
+        15 + 24 + 3
+    } else if noise > 0.0 {
+        7 + 12 + 3
+    } else {
+        0
+    }
+}
+
+/// Noise taken off a band's brightness and its two colour differences: each
+/// told apart into finer and coarser grain, and at each size what stands no
+/// higher than noise of the strength asked for would is taken off, by how
+/// strong the picture is round there. A flat wall is all grain and is left
+/// flat; an edge or cloth stands well above it and is kept. A pixel's colour
+/// is kept too where its brightness says there is something there, so a red
+/// jumper ends where it ends.
+fn quieten(planes: [Vec<f32>; 3], w: usize, h: usize, noise: f32, colour: f32) -> [Vec<f32>; 3] {
+    let coloured = colour > 0.0;
+    let used = if coloured { 3 } else { 1 };
+    // The finest as it is; the rest at half the size, where there is a quarter
+    // as much of it, and what that took off laid back.
+    let mut top = Size::new(planes, w, h, 1, 0, noise, colour);
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut tmp = vec![0f32; w * h];
+    let was: [Vec<f32>; 3] = std::array::from_fn(|c| match c < used {
+        true => halved(&top.low[c], w, h),
+        false => Vec::new(),
+    });
+    let mut below: Vec<Size> = Vec::new();
+    let mut from = was.clone();
+    let sizes: &[usize] = if coloured { &[1, 2, 4] } else { &[1, 2] };
+    for (i, step) in sizes.iter().enumerate() {
+        let size = Size::new(from, hw, hh, *step, i + 1, noise, colour);
+        from = std::array::from_fn(|c| size.low[c].clone());
+        below.push(size);
+    }
+    let first = |keep: &[f32], tmp: &mut Vec<f32>| {
+        let mut out = vec![0f32; w * h];
+        doubled(keep, &mut out, tmp, w, h);
+        out
     };
-    let mut out = src.to_vec();
-    let mut scratch = Vec::new();
-    for _ in 0..2 {
-        for row in out.chunks_mut(w) {
-            run(row, &mut scratch);
+    top.look_on(
+        &first(&below[0].bright, &mut tmp),
+        &match coloured {
+            true => first(&below[0].colour, &mut tmp),
+            false => Vec::new(),
+        },
+    );
+    for i in 1..below.len() {
+        let (a, b) = below.split_at_mut(i);
+        a[i - 1].look_on(&b[0].bright, &b[0].colour);
+    }
+    // Put together again, the coarsest first.
+    let mut whole = from;
+    for size in below.iter().rev() {
+        size.lay_on(&mut whole);
+    }
+    let mut out = std::mem::take(&mut top.low);
+    for c in 0..used {
+        for (v, was) in whole[c].iter_mut().zip(&was[c]) {
+            *v -= was;
         }
-        let mut column = vec![0f32; h];
-        for x in 0..w {
-            for y in 0..h {
-                column[y] = out[y * w + x];
+        let taken = first(&whole[c], &mut tmp);
+        out[c].iter_mut().zip(&taken).for_each(|(v, t)| *v += t);
+    }
+    top.lay_on(&mut out);
+    if !coloured {
+        [out[1], out[2]] = [
+            std::mem::take(&mut top.apart[1]),
+            std::mem::take(&mut top.apart[2]),
+        ];
+    }
+    out
+}
+
+/// One size of grain in a band's brightness and colour.
+struct Size {
+    /// What is this size, and what is coarser.
+    apart: [Vec<f32>; 3],
+    low: [Vec<f32>; 3],
+    /// How much of the brightness and of the colour here is the picture's.
+    bright: Vec<f32>,
+    colour: Vec<f32>,
+    /// And of the colour, by its brightness.
+    beside: Vec<f32>,
+}
+
+impl Size {
+    fn new(
+        mut planes: [Vec<f32>; 3],
+        w: usize,
+        h: usize,
+        step: usize,
+        level: usize,
+        noise: f32,
+        colour: f32,
+    ) -> Size {
+        // Noise's own strength, in levels, at the slider's end; and how much of
+        // it is left at each size, the sites' colours being worked out of their
+        // neighbours', which makes a photograph's grain coarser than sand.
+        const BRIGHT: f32 = 12.0;
+        const COLOURED: f32 = 24.0;
+        const LEFT: [f32; 4] = [0.75, 0.55, 0.36, 0.21];
+        let of = |slider: f32, full: f32| {
+            let t = slider * full * LEFT[level];
+            1.2 * t * t + 1e-6
+        };
+        let n = w * h;
+        let coloured = colour > 0.0;
+        let mut tmp = vec![0f32; n];
+        let mut low = [Vec::new(), Vec::new(), Vec::new()];
+        for c in 0..if coloured { 3 } else { 1 } {
+            low[c] = vec![0f32; n];
+            spread(&planes[c], &mut low[c], &mut tmp, w, h, step);
+            for (v, l) in planes[c].iter_mut().zip(&low[c]) {
+                *v -= l;
             }
-            run(&mut column, &mut scratch);
-            for y in 0..h {
-                out[y * w + x] = column[y];
+        }
+        let mut square: Vec<f32> = planes[0].iter().map(|d| d * d).collect();
+        let mut own = vec![0f32; n];
+        strength(&mut square, &mut own, &mut tmp, w, h, step);
+        let (mut told, mut beside) = (Vec::new(), Vec::new());
+        if coloured {
+            for ((s, b), r) in square.iter_mut().zip(&planes[1]).zip(&planes[2]) {
+                *s = b * b + r * r;
+            }
+            told = vec![0f32; n];
+            strength(&mut square, &mut told, &mut tmp, w, h, step);
+            let t = 2.0 * of(colour, COLOURED);
+            told.iter_mut()
+                .for_each(|v| *v = (1.0 - t / (*v + 1e-6)).max(0.0));
+            let t = 2.0 * of(colour, BRIGHT);
+            beside = own
+                .iter()
+                .map(|v| (1.0 - t / (v + 1e-6)).max(0.0))
+                .map(|k| k * k)
+                .collect();
+        }
+        let t = of(noise, BRIGHT);
+        own.iter_mut()
+            .for_each(|v| *v = (1.0 - t / (*v + 1e-6)).max(0.0));
+        Size {
+            apart: planes,
+            low,
+            bright: own,
+            colour: told,
+            beside,
+        }
+    }
+
+    /// What the next size says is kept here too: an edge is an edge at every
+    /// size, and at the finest no higher than noise is.
+    fn look_on(&mut self, bright: &[f32], colour: &[f32]) {
+        for (k, next) in self.bright.iter_mut().zip(bright) {
+            *k = k.max(*next);
+        }
+        for (k, next) in self.colour.iter_mut().zip(colour) {
+            *k = k.max(*next);
+        }
+    }
+
+    /// What is kept of this size, on what is coarser.
+    fn lay_on(&self, on: &mut [Vec<f32>; 3]) {
+        for ((v, d), k) in on[0].iter_mut().zip(&self.apart[0]).zip(&self.bright) {
+            *v += d * k;
+        }
+        if self.colour.is_empty() {
+            return;
+        }
+        for (on, apart) in on.iter_mut().zip(&self.apart).skip(1) {
+            let kept = self.colour.iter().zip(&self.beside);
+            for ((v, d), (k, b)) in on.iter_mut().zip(apart).zip(kept) {
+                *v += d * k.max(*b);
             }
         }
     }
+}
+
+/// A plane at half its size, two by two.
+fn halved(from: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = Vec::with_capacity(hw * hh);
+    for y in 0..hh {
+        let a = &from[2 * y * w..][..w];
+        let b = &from[(2 * y + 1).min(h - 1) * w..][..w];
+        for (a, b) in a.chunks(2).zip(b.chunks(2)) {
+            out.push(0.25 * (a[0] + a[a.len() - 1] + b[0] + b[b.len() - 1]));
+        }
+    }
     out
+}
+
+/// And back to its size, eased between.
+fn doubled(from: &[f32], to: &mut [f32], tmp: &mut Vec<f32>, w: usize, h: usize) {
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    tmp.clear();
+    tmp.resize(hw, 0.0);
+    for (y, out) in to.chunks_exact_mut(w).enumerate() {
+        let near = y / 2;
+        let far = match y % 2 {
+            0 => near.saturating_sub(1),
+            _ => (near + 1).min(hh - 1),
+        };
+        let (a, b) = (&from[near * hw..][..hw], &from[far * hw..][..hw]);
+        for ((t, a), b) in tmp.iter_mut().zip(a).zip(b) {
+            *t = 0.75 * a + 0.25 * b;
+        }
+        for (x, pair) in out.chunks_mut(2).enumerate() {
+            let own = 0.75 * tmp[x];
+            pair[0] = own + 0.25 * tmp[x.saturating_sub(1)];
+            if let Some(v) = pair.get_mut(1) {
+                *v = own + 0.25 * tmp[(x + 1).min(hw - 1)];
+            }
+        }
+    }
+}
+
+/// How strong what is `square` its own size is round each pixel.
+fn strength(
+    square: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+    tmp: &mut [f32],
+    w: usize,
+    h: usize,
+    step: usize,
+) {
+    spread(square, out, tmp, w, h, step);
+    std::mem::swap(square, out);
+    spread(square, out, tmp, w, h, 2 * step);
+}
+
+/// A quarter, a half and a quarter of the pixels `step` apart each way, the
+/// edges held.
+fn spread(from: &[f32], to: &mut [f32], tmp: &mut [f32], w: usize, h: usize, step: usize) {
+    for (y, out) in tmp.chunks_exact_mut(w).enumerate() {
+        let row = |y: usize| &from[y * w..y * w + w];
+        let (a, b, c) = (
+            row(y.saturating_sub(step)),
+            row(y),
+            row((y + step).min(h - 1)),
+        );
+        for (((o, a), b), c) in out.iter_mut().zip(a).zip(b).zip(c) {
+            *o = 0.25 * (a + c) + 0.5 * b;
+        }
+    }
+    for (row, out) in tmp.chunks_exact(w).zip(to.chunks_exact_mut(w)) {
+        let at = |x: usize| {
+            0.25 * (row[x.saturating_sub(step)] + row[(x + step).min(w - 1)]) + 0.5 * row[x]
+        };
+        if w <= 2 * step {
+            for (x, o) in out.iter_mut().enumerate() {
+                *o = at(x);
+            }
+            continue;
+        }
+        for x in (0..step).chain(w - step..w) {
+            out[x] = at(x);
+        }
+        let inner = out[step..w - step].iter_mut();
+        for (((o, a), b), c) in inner.zip(row).zip(&row[step..]).zip(&row[2 * step..]) {
+            *o = 0.25 * (a + c) + 0.5 * b;
+        }
+    }
 }
 
 /// Settings worked out from the picture, as a raw developer's Auto: the
@@ -4454,6 +4632,114 @@ mod tests {
         }
     }
 
+    /// How much of a photograph's noise Detail takes, and how much of the
+    /// photograph: one named in `CHITRAKAR_TEST_PHOTO`, given a sensor's own
+    /// noise at several speeds, against the same with none. Run by name:
+    /// `cargo test --release -p chitrakar-codecs noise_against_truth
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn noise_against_truth() {
+        let Ok(file) = std::env::var("CHITRAKAR_TEST_PHOTO") else {
+            return;
+        };
+        let img = crate::decode(&std::fs::read(file).unwrap()).unwrap();
+        let (w, h) = (1024u32, 1024u32);
+        let by = (img.width.min(img.height) / 1024).max(1);
+        let light = |x: u32, y: u32| {
+            let mut c = [0f32; 3];
+            for (dx, dy) in (0..by * by).map(|i| (i % by, i / by)) {
+                let at = (((y * by + dy) * img.width + x * by + dx) * 4) as usize;
+                for (k, c) in c.iter_mut().enumerate() {
+                    *c += chitrakar_color::srgb_to_linear(img.rgba8[at + k] as f32 / 255.0);
+                }
+            }
+            c.map(|v| v / (by * by) as f32 * 0.45)
+        };
+        let neutral = [0.46f32, 1.0, 0.82];
+        let shot = |strength: f32| {
+            let dng = sample::packed(w, h, 16383, neutral, |x, y| {
+                let mut seed = (y * w + x).wrapping_mul(2_654_435_761) ^ 0x9e37;
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as f32 / u32::MAX as f32
+                };
+                next();
+                let mut c = light(x, y);
+                for (c, n) in c.iter_mut().zip(neutral) {
+                    let normal = (0..6).map(|_| next()).sum::<f32>() - 3.0;
+                    let normal = normal * std::f32::consts::SQRT_2;
+                    let v = *c * n;
+                    let far = (v * strength + (strength * 2.5).powi(2)).sqrt();
+                    *c = ((v + normal * far).max(0.0)) / n;
+                }
+                c
+            });
+            crate::raw::unpack(&dng).unwrap()
+        };
+        let settings = |noise: f32, color: f32| RawDevelop {
+            curve: true,
+            noise,
+            color_noise: Some(color),
+            ..Default::default()
+        };
+        let truth = shot(0.0).develop(&settings(0.0, 0.0)).rgba8;
+        // Where the photograph is flat, and where there is something on it.
+        let luma = |p: &[u8]| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        let flat: Vec<Option<bool>> = (0..(w * h) as usize)
+            .map(|i| {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                if x < 8 || y < 8 || x >= w - 8 || y >= h - 8 {
+                    return None;
+                }
+                let at = |dx: i32, dy: i32| {
+                    let i = ((y as i32 + dy) * w as i32 + x as i32 + dx) as usize * 4;
+                    luma(&truth[i..i + 3])
+                };
+                let steep = (at(3, 0) - at(-3, 0)).abs() + (at(0, 3) - at(0, -3)).abs();
+                match steep {
+                    s if s < 3.0 => Some(true),
+                    s if s > 20.0 => Some(false),
+                    _ => None,
+                }
+            })
+            .collect();
+        for iso in [0.0f32, 1600.0, 3200.0, 6400.0] {
+            let photo = shot(iso / 6400.0 * 0.00077);
+            for (noise, color) in [
+                (0.0, 0.0),
+                (0.0, 25.0),
+                (25.0, 25.0),
+                (50.0, 50.0),
+                (100.0, 100.0),
+            ] {
+                let started = std::time::Instant::now();
+                let got = photo.develop(&settings(noise, color)).rgba8;
+                let took = started.elapsed().as_millis();
+                let mut say = format!("iso {iso} noise {noise} colour {color}, {took} ms:");
+                for (what, which) in [("flat", true), ("detail", false)] {
+                    let (mut l, mut c, mut n) = (0f64, 0f64, 0f64);
+                    for (i, f) in flat.iter().enumerate() {
+                        if *f != Some(which) {
+                            continue;
+                        }
+                        let (a, b) = (&got[i * 4..i * 4 + 3], &truth[i * 4..i * 4 + 3]);
+                        let (la, lb) = (luma(a), luma(b));
+                        l += ((la - lb) as f64).powi(2);
+                        for k in [0, 2] {
+                            c += ((a[k] as f32 - la - b[k] as f32 + lb) as f64).powi(2) / 2.0;
+                        }
+                        n += 1.0;
+                    }
+                    say += &format!(" {what} {:.1} / {:.1}", (l / n).sqrt(), (c / n).sqrt());
+                }
+                println!("{say}");
+            }
+        }
+    }
+
     /// How close each demosaic comes to a photograph whose every colour
     /// was measured — files written by `core/rawin`'s `truth` example (a
     /// Bayer raw's 2×2 blocks, one pixel each), named in
@@ -5477,7 +5763,7 @@ mod tests {
     #[test]
     fn detail_in_bands_is_detail_all_at_once() {
         // Taller than a band: the seams must not show.
-        let (w, h) = (24usize, 300usize);
+        let (w, h) = (24usize, 400usize);
         let mut seed = 3u32;
         let px: Vec<u8> = (0..w * h * 4)
             .map(|i| {
@@ -5491,15 +5777,15 @@ mod tests {
             .collect();
         let whole = detail(&px, w, h, 80.0, 60.0, 60.0, 0.0).unwrap();
         // Rows either side of the first seam, worked out on their own.
-        let piece = &px[(100 * w * 4)..(160 * w * 4)];
-        let part = detail(piece, w, 60, 80.0, 60.0, 60.0, 0.0).unwrap();
-        for y in 10..50 {
+        let piece = &px[(200 * w * 4)..(320 * w * 4)];
+        let part = detail(piece, w, 120, 80.0, 60.0, 60.0, 0.0).unwrap();
+        for y in 42..78 {
             for x in 0..w * 4 {
                 assert_eq!(
-                    whole[(100 + y) * w * 4 + x],
+                    whole[(200 + y) * w * 4 + x],
                     part[y * w * 4 + x],
                     "row {}",
-                    100 + y
+                    200 + y
                 );
             }
         }

@@ -11248,6 +11248,10 @@ assert(
   );
   await picker.selectOption("1:1");
   await page.waitForTimeout(150);
+  // (The frame laid is let go of, for one to be drawn.)
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(100);
 
   // A wide drag comes out square, and says so while it is being dragged.
   await page.mouse.move(...at(40, 40));
@@ -17560,6 +17564,9 @@ assert(
   await page.setInputFiles('input[accept^="image/*,"]', { name: "blotched.dng", mimeType: "", buffer: blotched });
   await win.waitFor();
   await settle();
+  assert((await win.locator('input[aria-label="Colour noise"]').inputValue()) === "25", "a raw file opens with its colour noise taken");
+  await win.locator('input[aria-label="Colour noise"]').fill("0");
+  await page.waitForTimeout(500);
   const blotchy = await offGrey("At its own size");
   await win.locator('input[aria-label="Luminance noise"]').fill("100");
   await page.waitForTimeout(800);
@@ -33804,6 +33811,116 @@ assert(
   const picked = await page.locator(".layer-list li.selected .layer-name, .layer-list li.multi .layer-name").allTextContents();
   assert(picked.length === 3 && picked.every((n) => n === "Rect 1"), `three rectangles and no pages (${picked})`);
   await page.locator('input[aria-label="Find layers"]').fill("");
+}
+
+// 9gt. The hundred-and-eighty-second audit, a photographer's day. A frame
+// drawn on a page, and pulled wider, leaves the canvas as it is; a page's row
+// carried under the first page's open row makes it the first page, and not a
+// thing inside it; a ratio picked for the crop lays a crop of it, which Enter
+// takes, and one can be typed; and a shoot goes out under a name, numbered.
+{
+  await newDocument(600, 400, "rgb");
+  await pickTool("Frame");
+  await page.waitForTimeout(300);
+  let r = await page.locator("#engine-page").boundingBox();
+  const k = r.width / 600;
+  await page.mouse.move(r.x + 150 * k, r.y + 100 * k);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 350 * k, r.y + 250 * k, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const boxes = page.locator(".geometry input");
+  await boxes.nth(2).fill("260");
+  await boxes.nth(2).press("Enter");
+  await page.waitForTimeout(300);
+  const canvas = async () => (await page.locator("body").innerText()).replace(/\s/g, "").match(/(\d+)×(\d+)/)?.[0];
+  const box = await boxes.evaluateAll((all) => all.slice(0, 4).map((i) => Math.round(Number(i.value))));
+  assert((await canvas()) === "600×400" && Math.abs(box[0] - 150) < 4 && box[2] === 260, `a frame made wider is no page cut to it (${await canvas()}; ${box})`);
+
+  await newDocument(300, 200, "rgb");
+  await pickTool("Rect");
+  await page.waitForTimeout(300);
+  r = await page.locator("#engine-page").boundingBox();
+  await page.mouse.move(r.x + 40, r.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 120, r.y + 90, { steps: 4 });
+  await page.mouse.up();
+  await menuClick("Page", "Add a page");
+  await menuClick("Page", "Add a page");
+  await page.waitForTimeout(300);
+  const rows = page.locator(".layer-list .layer-name");
+  const row = (name) => rows.filter({ hasText: new RegExp(`^${name}$`) });
+  if (!(await row("Rect 1").count())) await page.locator(".layer-list li[data-id]").last().locator("button").first().click();
+  assert(await row("Rect 1").count(), "the first page's row is open");
+  const from = await row("Page 3").boundingBox();
+  const to = await row("Rect 1").boundingBox();
+  await page.mouse.move(from.x + 10, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 12, from.y + 24, { steps: 4 });
+  await page.mouse.move(to.x + 10, to.y + to.height - 3, { steps: 8 });
+  await page.waitForTimeout(150);
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const names = await rows.allTextContents();
+  assert(names.filter((n) => /^Page/.test(n)).length === 3, `three pages still (${names})`);
+  await row("Page 1").click();
+  await page.waitForTimeout(150);
+  // (The first now is the one with nothing on it: the rectangle's is second.)
+  assert(names.indexOf("Rect 1") === names.indexOf("Page 2") + 1, `and the one carried down is the first of them (${names})`);
+
+  await newDocument(600, 400, "rgb");
+  await pickTool("Crop");
+  await page.waitForTimeout(200);
+  const ratio = page.locator('select[aria-label="Crop ratio"]');
+  await ratio.selectOption("3:4");
+  await page.waitForTimeout(200);
+  assert(await page.locator(".crop-overlay:not(.crop-rest)").count(), "a ratio picked is a crop laid");
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(400);
+  assert((await canvas()) === "300×400", `and Enter takes it (${await canvas()})`);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(300);
+  await pickTool("Crop");
+  await page.waitForTimeout(200);
+  assert(await page.locator(".crop-overlay:not(.crop-rest)").count(), "taken up again, it is laid again");
+  promptAnswer = "2.4 x 1";
+  await ratio.selectOption("Other");
+  promptAnswer = "";
+  await page.waitForTimeout(300);
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(400);
+  assert((await canvas()) === "600×250", `a ratio typed (${await canvas()})`);
+  await pickTool("Crop");
+  await ratio.selectOption("Free");
+  await page.keyboard.press("Escape");
+  await pickTool("Move");
+
+  const photo = Buffer.from(
+    await page.evaluate(() => {
+      const c = document.createElement("canvas");
+      [c.width, c.height] = [40, 30];
+      c.getContext("2d").fillRect(0, 0, 40, 30);
+      return c.toDataURL("image/png").split(",")[1];
+    }),
+    "base64",
+  );
+  await page.setInputFiles('input[aria-label="Photographs to export"]', [
+    { name: "DSC_1.png", mimeType: "image/png", buffer: photo },
+    { name: "DSC_2.png", mimeType: "image/png", buffer: photo },
+  ]);
+  const shoot = page.locator('[role="dialog"][aria-label="Batch export"]');
+  await shoot.waitFor();
+  await shoot.locator('input[aria-label="Batch name"]').fill("Smith wedding");
+  const got = [];
+  const onDownload = (d) => got.push(d.suggestedFilename());
+  page.on("download", onDownload);
+  await shoot.locator("button.primary").click();
+  await shoot.waitFor({ state: "detached", timeout: 20000 });
+  for (let i = 0; i < 40 && got.length < 2; i++) await page.waitForTimeout(100);
+  page.off("download", onDownload);
+  assert(got.join() === "Smith wedding-001.jpg,Smith wedding-002.jpg", `a shoot under one name (${got})`);
 }
 
 // 9de. The twenty-fourth audit's interface pass. Ctrl+Z with a number

@@ -16,7 +16,7 @@
 import { confirmed } from "./ask";
 import { whileHeld } from "./leaving";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { withDefaults, type DevelopPreset } from "./develop";
+import { RAW_FIRST, withDefaults, type DevelopPreset } from "./develop";
 import { importKind, said } from "./imports";
 import { enginePicture } from "./picture";
 import { WasmSession } from "./engine";
@@ -131,6 +131,11 @@ export function BatchDialog({
     choosePreset(name);
     setPrefs({ batchPreset: name });
   };
+  /** What they are called, numbered; blank for each its file's own name. */
+  const [called, setCalled] = useState("");
+  const named = (i: number) =>
+    // (Nothing a file's name cannot hold.)
+    `${called.trim().replace(/[\\/:*?"<>|]+/g, "-")}-${String(i + 1).padStart(Math.max(3, String(files.length).length), "0")}`;
   const anyRaw = files.some((f) => importKind(f.name) === "raw");
   /** What the page's adjustments are, by name, and how many are of its own
    * photograph alone. */
@@ -186,7 +191,7 @@ export function BatchDialog({
   const run = () => whileHeld(runNow);
   const runNow = async () => {
     const kept = presets.find((p) => p.name === preset);
-    const settings = JSON.stringify(withDefaults(kept?.settings ?? {}));
+    const settings = JSON.stringify(kept ? withDefaults(kept.settings) : RAW_FIRST);
     const opts = {
       longEdge: prefs.exportLongEdge,
       quality: prefs.jpegQuality,
@@ -199,7 +204,7 @@ export function BatchDialog({
     // What was developed and not written — a folder panel put away, a
     // Replace answered No — is kept, so asking again writes it rather
     // than developing the whole shoot again.
-    const key = JSON.stringify([settings, opts, files.map((f) => f.name)]);
+    const key = JSON.stringify([settings, opts, called.trim(), files.map((f) => f.name)]);
     const waiting = unwritten.current?.key === key ? unwritten.current : null;
     const done: Outgoing[] = waiting ? [...waiting.done] : [];
     const failed: string[] = waiting ? [...waiting.failed] : [];
@@ -216,7 +221,7 @@ export function BatchDialog({
       setRunning(`${importKind(f.name) === "raw" ? "Developing" : "Making"} ${i + 1} of ${files.length}: ${f.name}`);
       try {
         const { smaller, ...made } = await developToJpeg(f, settings, opts);
-        done.push(made);
+        done.push(called.trim() ? { ...made, name: `${named(i)}.jpg` } : made);
         if (smaller) failed.push(smaller);
       } catch (err) {
         // As Place says it, in words a person reads (`said`): the
@@ -306,6 +311,18 @@ export function BatchDialog({
             </span>
           </label>
         )}
+        <label className="row">
+          Name
+          <input
+            type="text"
+            value={called}
+            disabled={!!running}
+            placeholder="Each its own"
+            onChange={(e) => setCalled(e.target.value)}
+            aria-label="Batch name"
+          />
+          {called.trim() && <span className="hint">{named(0)}{files.length > 1 ? "…" : ""}</span>}
+        </label>
         <label className="row">
           Long edge
           <NumberField

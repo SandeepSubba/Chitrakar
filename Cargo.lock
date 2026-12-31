@@ -336,6 +336,7 @@ dependencies = [
  "chitrakar-codecs",
  "chitrakar-color",
  "chitrakar-doc",
+ "chitrakar-render",
  "hayro",
  "serde_json",
  "wasm-bindgen",

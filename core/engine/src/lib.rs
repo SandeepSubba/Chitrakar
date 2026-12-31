@@ -59654,6 +59654,27 @@ mod tests {
         s.undo().unwrap();
         s.undo().unwrap();
         assert_eq!((kids(&s, root), s.document().meta.width), (had, 300));
+        // Frames drawn on a page are no pages of it: one made wider, or one of
+        // two taken out, leaves the canvas and the other where they are.
+        let mut s = Session::new(1200, 800, ColorMode::Rgb);
+        let root = s.document().root();
+        for x in [100.0, 540.0] {
+            let mut frame = Node::artboard("Frame", 400.0, 300.0, None);
+            (frame.transform.e, frame.transform.f) = (x, 100.0);
+            let index = kids(&s, root).len();
+            s.apply(Command::AddNode {
+                parent: root,
+                index,
+                node: Box::new(frame),
+            })
+            .unwrap();
+        }
+        assert!(s.pages_laid().is_empty());
+        let two = kids(&s, root);
+        s.delete_layers(&two[..1]).unwrap();
+        assert!(s.pages_laid().is_empty());
+        assert_eq!(at(&s, two[1])[0], 540.0);
+        assert_eq!(s.document().meta.width, 1200);
     }
 
     /// A leaflet of two pages is as much its layers as it was with one: its

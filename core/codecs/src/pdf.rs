@@ -291,6 +291,9 @@ pub fn export_pdf_document_marked(doc: &Document, marks: PrintMarks) -> Result<V
         forms: Vec::new(),
         plain: None,
         lighting: None,
+        meets: None,
+        apart: 0,
+        looks_left: looks_for(doc),
         shadings: Vec::new(),
         gstates: Vec::new(),
         content: String::new(),
@@ -612,6 +615,9 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         forms: Vec::new(),
         plain: None,
         lighting: None,
+        meets: None,
+        apart: 0,
+        looks_left: looks_for(doc),
         shadings: Vec::new(),
         gstates: Vec::new(),
         content: String::new(),
@@ -946,6 +952,14 @@ struct Page {
     /// is laid down by (`draw_node_held`): what goes under it is already
     /// down outside.
     lighting: Option<NodeId>,
+    /// What the layer being drawn is laid over, for its fade to be written as
+    /// what it comes to there (`Meets`).
+    meets: Option<std::rc::Rc<Meets>>,
+    /// How many groups of their own what is drawn is inside, where what is
+    /// under it is not the page.
+    apart: usize,
+    /// How many more layers are looked at for it.
+    looks_left: usize,
     /// Gradients, as shadings the content paints with `sh`.
     shadings: Vec<(String, usize)>,
     gstates: Vec<(String, usize)>,
@@ -1133,7 +1147,236 @@ fn stream_object(dict_head: &str, data: &[u8]) -> Vec<u8> {
     body
 }
 
+/// A see-through layer's own colours and those under it, point by point.
+///
+/// The page mixes the two in light, and a reader of the file as they are
+/// shown: black at half over white is 188 on the page and was 127 in the file,
+/// and every shadow in it was as much too dark. So a fade is written as the
+/// one that comes to the page's colour over what is really there.
+#[derive(Default)]
+struct Meets {
+    pairs: Vec<([f32; 3], [f32; 3])>,
+}
+
+impl Meets {
+    /// The share of a layer to write where the page lets `a` of it through.
+    fn share(&self, a: f32) -> f32 {
+        if !(a > 0.0 && a < 1.0) {
+            return a;
+        }
+        let (mut on, mut of) = (0.0f32, 0.0f32);
+        for (own, under) in &self.pairs {
+            for k in 0..3 {
+                let light = |v: f32| chitrakar_color::srgb_to_linear(v);
+                let shown = chitrakar_color::linear_to_srgb(
+                    light(own[k]) * a + light(under[k]) * (1.0 - a),
+                );
+                let apart = own[k] - under[k];
+                on += (shown - under[k]) * apart;
+                of += apart * apart;
+            }
+        }
+        if of < 1e-4 {
+            return a;
+        }
+        (on / of).clamp(0.0, 1.0)
+    }
+}
+
+/// How many layers a document's PDF looks under: each look draws a little of
+/// it, from a copy with what is over the layer put away.
+fn looks_for(doc: &Document) -> usize {
+    (200_000 / doc.nodes().count().max(1)).clamp(20, 300)
+}
+
 impl Page {
+    /// The document with nothing of `id` in it, nor of what lies over it.
+    fn beneath(&self, id: NodeId) -> Result<Document, PdfError> {
+        let mut out = self.doc.clone();
+        let mut at = id;
+        while let Some(up) = self.doc.parent_of(at) {
+            let kids = self.doc.children_of(up)?;
+            let from = kids.iter().position(|k| *k == at).unwrap_or(0) + usize::from(at != id);
+            for kid in &kids[from..] {
+                out.apply(Command::SetVisible {
+                    id: *kid,
+                    visible: false,
+                })?;
+            }
+            at = up;
+        }
+        Ok(out)
+    }
+
+    /// `doc` drawn small over a box of the page, on white paper, as it shows.
+    fn glance(
+        doc: &Document,
+        [x0, y0, x1, y1]: [f32; 4],
+        [w, h]: [u32; 2],
+        showing: chitrakar_render::Showing,
+    ) -> Result<Vec<([f32; 3], f32)>, PdfError> {
+        let mut surface = chitrakar_render::Surface::new(w, h);
+        let clip = chitrakar_render::ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        let (sx, sy) = (w as f32 / (x1 - x0), h as f32 / (y1 - y0));
+        let at = Transform {
+            a: sx,
+            d: sy,
+            e: -x0 * sx,
+            f: -y0 * sy,
+            ..Default::default()
+        };
+        chitrakar_render::render_showing_at(doc, &mut surface, clip, at, showing)?;
+        let shown = |v: f32| chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0));
+        Ok(surface
+            .pixels
+            .iter()
+            .map(|p| ([shown(p.r), shown(p.g), shown(p.b)], p.a))
+            .collect())
+    }
+
+    /// The part of the page a layer and its effects show on.
+    fn seen_box(&self, id: NodeId) -> Option<[f32; 4]> {
+        let Ok(chitrakar_render::Bounds::Rect(x0, y0, x1, y1)) =
+            chitrakar_render::node_visual_bounds(&self.doc, id)
+        else {
+            return None;
+        };
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let b = [x0.max(0.0), y0.max(0.0), x1.min(w), y1.min(h)];
+        (b[2] - b[0] > 0.01 && b[3] - b[1] > 0.01).then_some(b)
+    }
+
+    /// What is under a layer over a box of the page, as it shows on paper.
+    fn under(&self, id: NodeId, at: [f32; 4], grid: [u32; 2]) -> Result<Vec<[f32; 3]>, PdfError> {
+        let doc = self.beneath(id)?;
+        let light = chitrakar_color::srgb_to_linear;
+        Ok(
+            Self::glance(&doc, at, grid, chitrakar_render::Showing::Everything)?
+                .into_iter()
+                .map(|(c, a)| {
+                    c.map(|v| chitrakar_color::linear_to_srgb((light(v) + 1.0 - a).min(1.0)))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a layer laid down now meets the page, and there are looks left
+    /// to see what of it.
+    fn looks(&mut self, blend: BlendMode) -> bool {
+        if self.apart > 0 || self.looks_left == 0 || blend != BlendMode::Normal {
+            return false;
+        }
+        self.looks_left -= 1;
+        true
+    }
+
+    /// What a layer meets, where it lets something through.
+    fn meets_of(&mut self, id: NodeId) -> Result<Option<std::rc::Rc<Meets>>, PdfError> {
+        let node = self.doc.node(id)?;
+        let seen_through = node.opacity < 1.0
+            || node.mask.is_some()
+            || match &node.kind {
+                NodeKind::Vector {
+                    fill,
+                    stroke,
+                    gradient,
+                    ..
+                } => {
+                    let clear = |c: &AuthoredColor| c.alpha() < 1.0;
+                    fill.as_ref().is_some_and(clear)
+                        || stroke.as_ref().is_some_and(|s| clear(&s.color))
+                        || gradient
+                            .as_ref()
+                            .is_some_and(|g| g.stops().iter().any(|s| clear(&s.color)))
+                }
+                NodeKind::Text(t) => {
+                    t.fill.alpha() < 1.0
+                        || t.runs
+                            .iter()
+                            .any(|r| r.fill.as_ref().is_some_and(|c| c.alpha() < 1.0))
+                }
+                NodeKind::Paint { strokes } => strokes
+                    .iter()
+                    .any(|s| s.opacity < 1.0 || s.color.alpha() < 1.0),
+                NodeKind::Artboard {
+                    background: Some(c),
+                    ..
+                } => c.alpha() < 1.0,
+                _ => false,
+            };
+        // A frame's own is its ground: what stands on it meets it by itself.
+        let ground = match &node.kind {
+            NodeKind::Artboard {
+                background: Some(c),
+                ..
+            } if node.opacity >= 1.0 && node.mask.is_none() => {
+                let c = chitrakar_color::to_working(&c.with_alpha(1.0));
+                Some([c.r, c.g, c.b].map(chitrakar_color::linear_to_srgb))
+            }
+            _ => None,
+        };
+        let blend = landing_blend(&self.doc, id, node);
+        let Some(at) = self.seen_box(id).filter(|_| seen_through) else {
+            return Ok(None);
+        };
+        if !self.looks(blend) {
+            return Ok(None);
+        }
+        const GRID: [u32; 2] = [20, 20];
+        let mut bare = self.doc.clone();
+        for cmd in [
+            Command::SetOpacity { id, opacity: 1.0 },
+            Command::SetMask { id, mask: None },
+            Command::SetEffects {
+                id,
+                effects: Vec::new(),
+            },
+            Command::SetClipped { id, clipped: false },
+        ] {
+            bare.apply(cmd)?;
+        }
+        let own = Self::glance(&bare, at, GRID, chitrakar_render::Showing::Alone(id))?;
+        let under = self.under(id, at, GRID)?;
+        let light = chitrakar_color::srgb_to_linear;
+        let pairs = own
+            .iter()
+            .zip(under)
+            .filter(|((_, a), _)| *a > 0.02)
+            .map(|((c, a), under)| {
+                let whole = c.map(|v| chitrakar_color::linear_to_srgb((light(v) / a).min(1.0)));
+                (ground.unwrap_or(whole), under)
+            })
+            .collect::<Vec<_>>();
+        Ok((!pairs.is_empty()).then(|| std::rc::Rc::new(Meets { pairs })))
+    }
+
+    /// See-through pixels as they are to be written, over what `under` says is
+    /// beneath each.
+    fn pixels_met(rgba8: &mut [u8], w: usize, under: impl Fn(usize, usize) -> [f32; 3]) {
+        // (The same few colours over the same few others, over and over.)
+        let mut told: std::collections::HashMap<([u8; 4], [u8; 3]), u8> = Default::default();
+        for (i, p) in rgba8.chunks_exact_mut(4).enumerate() {
+            if p[3] == 0 || p[3] == 255 {
+                continue;
+            }
+            let below = under(i % w, i / w);
+            let coarse = [p[0] & 0xf8, p[1] & 0xf8, p[2] & 0xf8, p[3]];
+            let key = (coarse, below.map(|v| (v * 31.0).round() as u8));
+            p[3] = *told.entry(key).or_insert_with(|| {
+                let own = [coarse[0], coarse[1], coarse[2]].map(|v| f32::from(v) / 255.0);
+                let one = Meets {
+                    pairs: vec![(own, below)],
+                };
+                (one.share(f32::from(p[3]) / 255.0) * 255.0).round() as u8
+            });
+        }
+    }
+
     fn push(&mut self, body: &[u8]) -> usize {
         self.objects.push(body.to_vec());
         self.objects.len()
@@ -1884,6 +2127,26 @@ impl Page {
                 rgba.extend_from_slice(&surface.pixels[y * w + x].to_srgb8());
             }
         }
+        if let Some(first) = shown.first().filter(|_| {
+            rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255)
+                && self.view.b == 0.0
+                && self.view.c == 0.0
+        }) {
+            if self.looks(blend) {
+                // Each part of it over that part of what is under it.
+                const CELLS: usize = 32;
+                let back = chitrakar_render::invert(self.view).unwrap_or_default();
+                let on = |x: usize, y: usize| {
+                    let (x, y) = (x as f32 / over - bleed, y as f32 / over - bleed);
+                    [back.a * x + back.e, back.d * y + back.f]
+                };
+                let ([l, t], [r, b]) = (on(x0, y0), on(x1, y1));
+                let under = self.under(*first, [l, t, r, b], [CELLS as u32; 2])?;
+                Self::pixels_met(&mut rgba, cw, |x, y| {
+                    under[(y * CELLS / ch).min(CELLS - 1) * CELLS + (x * CELLS / cw).min(CELLS - 1)]
+                });
+            }
+        }
         let name = self.image(cw as u32, ch as u32, &rgba)?;
         let gs = self
             .gstate(1.0, 1.0, blend)
@@ -2028,6 +2291,12 @@ impl Page {
         blend: BlendMode,
         mask: Option<(usize, &str)>,
     ) -> Option<String> {
+        let (fill_alpha, stroke_alpha) = match &self.meets {
+            Some(meets) if blend == BlendMode::Normal => {
+                (meets.share(fill_alpha), meets.share(stroke_alpha))
+            }
+            _ => (fill_alpha, stroke_alpha),
+        };
         if fill_alpha >= 1.0 && stroke_alpha >= 1.0 && blend == BlendMode::Normal && mask.is_none()
         {
             return None;
@@ -2454,6 +2723,10 @@ impl Page {
             || (paints_twice && node.blend != BlendMode::Normal)
             || (many && (node.opacity < 1.0 || node.blend != BlendMode::Normal));
         let outer = isolate.then(|| std::mem::take(&mut self.content));
+        // (Inside a group of its own it meets nothing; the group does.)
+        let meets = self.meets_of(id)?;
+        self.meets = if isolate { None } else { meets.clone() };
+        self.apart += usize::from(isolate);
         // Inside the group, what it draws goes down plainly and the blend
         // is the group's, taken as it lands. So is the fade of a layer the
         // engine fades once, over the whole of it; a shape, a picture or
@@ -2978,6 +3251,8 @@ impl Page {
                 unreachable!("not live: see is_live")
             }
         }
+        self.apart -= usize::from(isolate);
+        self.meets = meets;
         if let Some(outer) = outer {
             let inner = std::mem::replace(&mut self.content, outer);
             // The number now, the stream at the end (`finish`).
@@ -2985,14 +3260,14 @@ impl Page {
             let name = format!("Fm{}", self.forms.len());
             self.xobjects.push((name.clone(), obj));
             self.forms.push((obj, inner, false));
-            let mask = match node.mask {
-                Some(_) => Some(self.soft_mask(id, node.transform)?),
-                None => None,
-            };
             let alpha = if composite {
                 node.opacity * text_fade
             } else {
                 1.0
+            };
+            let mask = match node.mask {
+                Some(_) => Some(self.soft_mask(id, node.transform, alpha)?),
+                None => None,
             };
             let mask = mask.map(|g| (g, "Luminosity"));
             // Held and masked both, the layer wants two soft masks and a
@@ -3027,6 +3302,7 @@ impl Page {
             }
             let _ = writeln!(self.content, "/{name} Do");
         }
+        self.meets = None;
         self.content.push_str("Q\n");
         // And the ones it draws over the layer, an inner shadow's shading.
         self.effect_image(id, true, node.blend)?;
@@ -3492,10 +3768,36 @@ impl Page {
         let scale = self.print_scale() * self.parent_scale(id);
         // At as fine a scale as the engine can hold the picture at, which
         // it says, and which places it.
-        let Some((px, scale)) = chitrakar_render::effect_pixels_held(&self.doc, id, over, scale)?
+        let Some((mut px, scale)) =
+            chitrakar_render::effect_pixels_held(&self.doc, id, over, scale)?
         else {
             return Ok(());
         };
+        // A shadow meets what is under the layer; what is laid over it, the
+        // layer.
+        if let Some(at) = self.seen_box(id) {
+            if self.looks(blend) {
+                let met: Vec<[f32; 3]> = if over {
+                    Self::glance(
+                        &self.doc,
+                        at,
+                        [12, 12],
+                        chitrakar_render::Showing::Alone(id),
+                    )?
+                    .into_iter()
+                    .filter(|(_, a)| *a > 0.9)
+                    .map(|(c, _)| c)
+                    .collect()
+                } else {
+                    self.under(id, at, [12, 12])?
+                };
+                if !met.is_empty() {
+                    let mean =
+                        [0, 1, 2].map(|k| met.iter().map(|c| c[k]).sum::<f32>() / met.len() as f32);
+                    Self::pixels_met(&mut px.rgba8, px.width as usize, |_, _| mean);
+                }
+            }
+        }
         let name = self.image(px.width, px.height, &px.rgba8)?;
         self.content.push_str("q\n");
         if let Some(gs) = self.gstate(1.0, 1.0, blend) {
@@ -3558,7 +3860,9 @@ impl Page {
     fn as_group(&mut self, id: NodeId) -> Result<usize, PdfError> {
         let outer = std::mem::take(&mut self.content);
         let was = self.plain.replace(id);
+        self.apart += 1;
         let drawn = self.draw_node(id);
+        self.apart -= 1;
         self.plain = was;
         let inner = std::mem::replace(&mut self.content, outer);
         drawn?;
@@ -3599,7 +3903,7 @@ impl Page {
     /// layer rather than in the layer's. Outside the picture it is black,
     /// and lets nothing through; a mask the engine can make no picture of
     /// is black everywhere, which is what it shows.
-    fn soft_mask(&mut self, id: NodeId, t: Transform) -> Result<usize, PdfError> {
+    fn soft_mask(&mut self, id: NodeId, t: Transform, fade: f32) -> Result<usize, PdfError> {
         let mut content = String::new();
         // As fine as the pictures placed for print (`place_rendered`).
         let over = self.print_scale() * self.parent_scale(id);
@@ -3607,7 +3911,19 @@ impl Page {
             chitrakar_render::mask_pixels_at(&self.doc, id, over)?,
             chitrakar_render::invert(t),
         ) {
-            let grey: Vec<u8> = m.rgba8.chunks(4).map(|p| p[3]).collect();
+            let mut grey: Vec<u8> = m.rgba8.chunks(4).map(|p| p[3]).collect();
+            // What it lets through as it comes to what is under it, the
+            // layer's own fade being written beside it.
+            if let Some(meets) = &self.meets {
+                let whole = meets.share(fade).max(1e-3);
+                let as_met: Vec<u8> = (0..=255u8)
+                    .map(|v| {
+                        let v = meets.share(f32::from(v) / 255.0 * fade) / whole;
+                        (v.min(1.0) * 255.0).round() as u8
+                    })
+                    .collect();
+                grey.iter_mut().for_each(|v| *v = as_met[*v as usize]);
+            }
             let img = self.push(&stream_object(
                 &format!(
                     "<< /Type /XObject /Subtype /Image /Width {} /Height {} \
@@ -5621,8 +5937,8 @@ mod tests {
             "text in a see-through colour goes into a group of its own"
         );
         assert!(
-            see_through.contains("/ca 0.5"),
-            "faded by the group at the colour's alpha"
+            see_through.contains("/ca 0.26"),
+            "faded by the group at the colour's alpha, as black at half shows"
         );
         // And so does a frame's ground, which went out solid; what stands
         // on it stays as it is.
@@ -5641,6 +5957,7 @@ mod tests {
         };
         add(&mut framed, frame, [10.0, 10.0]);
         let ground = String::from_utf8_lossy(&export_pdf_document(&framed).unwrap()).to_string();
+        // (White over white paper: any share of it is the page's.)
         assert!(ground.contains("/ca 0.4"), "the ground is see-through");
         // A run of its own keeps its own see-through: faded in solid text,
         // and solid in faded text.
@@ -5678,12 +5995,12 @@ mod tests {
             String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).to_string()
         };
         assert!(
-            with_run(1.0, 0.4).contains("/ca 0.4"),
+            with_run(1.0, 0.4).contains("/ca 0.20"),
             "a faded run in solid text"
         );
         let solid_run = with_run(0.3, 1.0);
         assert!(
-            solid_run.contains("/ca 1 /CA 1") && solid_run.contains("/ca 0.3"),
+            solid_run.contains("/ca 1 /CA 1") && solid_run.contains("/ca 0.14"),
             "a solid run in faded text is solid"
         );
     }
@@ -5704,8 +6021,7 @@ mod tests {
             content.contains("/GS1 gs\n1 0 0 rg\n0 0 40 30 re"),
             "{content}"
         );
-        assert!(String::from_utf8_lossy(&export_pdf_document(&doc).unwrap())
-            .contains("/ca 0.5 /CA 0.5 /BM /Normal"));
+        assert!(String::from_utf8_lossy(&export_pdf_document(&doc).unwrap()).contains("/CA 0.26"));
         // A soft brush stroke: pixels.
         add(&mut doc, shaded("shaded"), [100.0, 0.0]);
         let content = content_of(&export_pdf_document(&doc).unwrap());

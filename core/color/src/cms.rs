@@ -54,6 +54,12 @@ pub fn normalize_rgba8_to_srgb(icc: &[u8], pixels: &mut [u8]) -> bool {
     rgb_through(&profile, pixels)
 }
 
+/// RGBA8 pixels in Adobe RGB, which a camera set to it says in a JPEG's EXIF
+/// and gives no profile for, into sRGB, in place.
+pub fn adobe_rgba8_to_srgb(pixels: &mut [u8]) {
+    rgb_through(&ColorProfile::new_adobe_rgb(), pixels);
+}
+
 /// Pixels of light already put on sRGB's curve — a 32-bit picture's,
 /// which Photoshop takes to be light whatever its profile's curve says —
 /// taken from the profile's primaries to sRGB's. Left alone, a linear

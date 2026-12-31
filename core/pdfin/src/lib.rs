@@ -1847,7 +1847,7 @@ mod tests {
             let head = at(170, 50);
             let beside = at(170, 46);
             assert!(
-                line[3] > 100 && line[3] < 160,
+                line[3] > 60 && line[3] < 160,
                 "the line is see-through: {line:?}"
             );
             for (what, got) in [("over the line", head), ("beside it", beside)] {
@@ -1934,5 +1934,149 @@ mod tests {
             .to_string();
         assert!(ps.contains("PDF-compatible"), "{ps}");
         assert!(render_pdf_page(&one_page(), 3, 72.0).is_err());
+    }
+
+    /// What is see-through is as dark in the file as on the page, which
+    /// mixes in light where a reader mixes the colours as they are shown:
+    /// a black shadow at 60 per cent was 151 for the page's 208.
+    #[test]
+    fn what_is_see_through_is_as_dark_as_on_the_page() {
+        use chitrakar_color::{AuthoredColor, ColorMode};
+        use chitrakar_doc::{
+            Command, Document, Effect, Mask, MaskKind, Node, NodeId, NodeKind, VectorShape,
+        };
+        let c = |r: f32, g: f32, b: f32, a: f32| AuthoredColor::Srgb { r, g, b, a };
+        let mut doc = Document::new(300, 200, ColorMode::Rgb);
+        let add = |doc: &mut Document, mut node: Node, [x, y]: [f32; 2]| -> NodeId {
+            (node.transform.e, node.transform.f) = (x, y);
+            let id = doc.peek_next_id();
+            let index = doc.children_of(doc.root()).unwrap().len();
+            doc.apply(Command::AddNode {
+                parent: doc.root(),
+                index,
+                node: Box::new(node),
+            })
+            .unwrap();
+            id
+        };
+        let rect = |width: f32, height: f32, fill: AuthoredColor| {
+            let shape = VectorShape::Rect {
+                width,
+                height,
+                radius: 0.0,
+            };
+            let mut node = Node::vector("r", shape);
+            if let NodeKind::Vector { fill: f, .. } = &mut node.kind {
+                *f = Some(fill);
+            }
+            node
+        };
+        add(
+            &mut doc,
+            rect(300.0, 60.0, c(0.1, 0.3, 0.7, 1.0)),
+            [0.0, 0.0],
+        );
+        // Half black over white, by its colour and by its layer's fade.
+        add(
+            &mut doc,
+            rect(30.0, 30.0, c(0.0, 0.0, 0.0, 0.5)),
+            [10.0, 80.0],
+        );
+        let faded = add(
+            &mut doc,
+            rect(30.0, 30.0, c(0.0, 0.0, 0.0, 1.0)),
+            [50.0, 80.0],
+        );
+        // Half white over blue.
+        add(
+            &mut doc,
+            rect(30.0, 30.0, c(1.0, 1.0, 1.0, 0.5)),
+            [10.0, 10.0],
+        );
+        // A shadow, and a mask that fades across.
+        let shadowed = add(
+            &mut doc,
+            rect(40.0, 30.0, c(1.0, 1.0, 1.0, 1.0)),
+            [110.0, 80.0],
+        );
+        let masked = add(
+            &mut doc,
+            rect(100.0, 30.0, c(0.0, 0.0, 0.0, 1.0)),
+            [180.0, 80.0],
+        );
+        let mut in_group = rect(30.0, 30.0, c(0.0, 0.0, 0.0, 0.5));
+        in_group.transform.e = 10.0;
+        let group = add(&mut doc, Node::group("g"), [0.0, 140.0]);
+        doc.apply(Command::AddNode {
+            parent: group,
+            index: 0,
+            node: Box::new(in_group),
+        })
+        .unwrap();
+        for cmd in [
+            Command::SetOpacity {
+                id: faded,
+                opacity: 0.5,
+            },
+            Command::SetEffects {
+                id: shadowed,
+                effects: vec![Effect::DropShadow {
+                    dx: 20.0,
+                    dy: 20.0,
+                    blur: 0.0,
+                    color: c(0.0, 0.0, 0.0, 1.0),
+                    opacity: 0.6,
+                    spread: 0.0,
+                }],
+            },
+            Command::SetMask {
+                id: masked,
+                mask: Some(Box::new(Mask {
+                    kind: MaskKind::Gradient {
+                        radial: false,
+                        from: [180.0, 95.0],
+                        to: [280.0, 95.0],
+                    },
+                    invert: false,
+                    feather: 0.0,
+                })),
+            },
+        ] {
+            doc.apply(cmd).unwrap();
+        }
+        let page = render_pdf_page(
+            &chitrakar_codecs::export_pdf_document(&doc).unwrap(),
+            0,
+            72.0,
+        )
+        .unwrap();
+        let surface = chitrakar_render::render(&doc).unwrap();
+        let mut worst = Vec::new();
+        for (what, x, y) in [
+            ("half black", 25usize, 95usize),
+            ("a faded layer", 65, 95),
+            ("half white over blue", 25, 25),
+            ("a shadow", 165, 115),
+            ("a mask's quarter", 205, 95),
+            ("a mask's middle", 230, 95),
+            ("a mask's end", 265, 95),
+            ("in a group", 25, 155),
+        ] {
+            let i = (y * page.width as usize + x) * 4;
+            let file = [0, 1, 2].map(|k| {
+                let a = i32::from(page.rgba8[i + 3]);
+                (i32::from(page.rgba8[i + k]) * a + 255 * (255 - a)) / 255
+            });
+            let p = surface.pixels[y * 300 + x];
+            let paper = 1.0 - p.a;
+            let shown = [p.r, p.g, p.b]
+                .map(|v| i32::from(chitrakar_color::linear_to_srgb8((v + paper).min(1.0))));
+            let off = (0..3).map(|k| (file[k] - shown[k]).abs()).max().unwrap();
+            // (Over a colour no one share is right for red, green and blue.)
+            if off > if what.ends_with("blue") { 12 } else { 8 } {
+                worst.push(format!("{what}: {file:?} for the page's {shown:?}"));
+            }
+        }
+        assert!(worst.is_empty(), "{}", worst.join("\n"));
     }
 }
