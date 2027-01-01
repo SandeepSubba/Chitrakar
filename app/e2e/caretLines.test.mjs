@@ -38,13 +38,20 @@ same([0, 2, 3, 5, 6, 10].map((i) => c.lineOf(lines, i)), [0, 0, 1, 1, 2, 3], "th
 same([0, 1].map((i) => c.lineEnd(lines, i)), [2, 5], "a broken line ends before its space");
 same(c.caretAt(lines, 4), { x: 10, top: 20, height: 18 }, "the caret before a letter");
 same(c.caretAt(lines, 8).x, 20, "and of a line read leftward at its right");
-same([[-5, -9], [14, 4], [16, 4], [99, 4], [99, 25], [0, 43], [0, 46], [19, 75], [1, 999]].map(([x, y]) => c.indexAt(lines, x, y)), [0, 1, 2, 2, 5, 3, 6, 8, 10], "the place nearest to a point");
+same([[-5, -9], [14, 4], [16, 4], [99, 4], [99, 25], [0, 43], [0, 46], [19, 75], [1, 999]].map(([x, y]) => c.indexAt(lines, x, y, "")), [0, 1, 2, 2, 5, 3, 6, 8, 10], "the place nearest to a point");
 same(c.pickBoxes(lines, 1, 4), [[10, 0, 20, 18], [0, 20, 10, 18]], "a pick over two lines");
 same(c.pickBoxes(lines, 5, 7), [[20, 20, 4.5, 18], [0, 50, 10, 18]], "and over a line break, which shows");
 same(c.pickBoxes(lines, 8, 10), [[0, 70, 20, 18]], "a word read leftward is one box");
-same([c.lineStep(lines, 1, 1, 10), c.lineStep(lines, 0, -1, 0), c.lineStep(lines, 9, 1, 0), c.lineStep(lines, 4, 1, 10)], [4, 0, 10, 7], "up and down");
+same([c.lineStep(lines, 1, 1, 10, ""), c.lineStep(lines, 0, -1, 0, ""), c.lineStep(lines, 9, 1, 0, ""), c.lineStep(lines, 4, 1, 10, "")], [4, 0, 10, 7], "up and down");
 same([c.wordAt("Tea, don’t go", 5), c.wordAt("Tea, don’t go", 3), c.wordAt("a  b", 2), c.wordAt("ab\ncd", 2), c.wordAt("", 0)], [[5, 10], [0, 3], [1, 3], [0, 2], [0, 0]], "a word pressed twice");
 same([c.paragraphAt("ab\ncd\n", 4), c.paragraphAt("ab\ncd\n", 0), c.paragraphAt("ab\ncd\n", 6)], [[3, 5], [0, 2], [6, 6]], "a paragraph pressed three times");
+
+// कि in two of a script's letters, and é in two.
+const hindi = c.readCaretLines(new Float32Array(line(0, 5, 0)));
+same([9, 11, 29, 31].map((x) => c.indexAt(hindi, x, 5, "किताब")), [0, 2, 2, 4], "never inside a letter");
+same([4, 12, 24].map((x) => c.indexAt(hindi, x, 5, "abcde")), [0, 1, 2], "every place of plain letters");
+same([c.wordAt("東京都に住んでいます。", 0), c.wordAt("東京に hello", 5)], [[0, 2], [4, 9]], "a word of Japanese, not the sentence");
+same(c.wordAt("ภาษาไทยง่าย", 0), [0, 4], "and of Thai");
 
 for (const f of fails) console.error("FAIL: " + f);
 console.log(`caretLines: ${fails.length ? `${fails.length} of ${ran} failed` : `all ${ran} passed`}`);

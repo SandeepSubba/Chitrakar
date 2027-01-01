@@ -25,7 +25,7 @@ export interface FindOptions {
  * for nothing to find. */
 function pattern(find: string, opts: FindOptions): RegExp | null {
   if (find.length === 0) return null;
-  const literal = find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const literal = `${find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\u0300-\\u036f])`;
   // A mark (a vowel sign, a nikkud point, an accent typed on its own)
   // is part of the word it sits in.
   const word = "[\\p{L}\\p{M}\\p{N}_]";
@@ -33,15 +33,50 @@ function pattern(find: string, opts: FindOptions): RegExp | null {
   return new RegExp(body, opts.matchCase ? "gu" : "giu");
 }
 
+/** One character as it is looked for: an accent apart from its letter, so
+ * that "é" is found however it was typed (a Mac writes it in two), and where
+ * case does not count, İ and ı as the i they are. Korean is left whole, or a
+ * syllable would be found in another it begins. */
+function alike(c: string, matchCase: boolean): string {
+  if (c >= "\uac00" && c <= "\ud7a3") return c;
+  if (!matchCase && (c === "\u0130" || c === "\u0131")) return "i";
+  return c.normalize("NFD");
+}
+
+/** A name as one typed to find it may be written. */
+export function plainly(text: string): string {
+  return [...text].map((c) => alike(c, false)).join("").toLowerCase().replace(/i\u0307/g, "i");
+}
+
 /** Where `find` is in `text`, left to right and never overlapping, as
  * [start, end) in the string's own (UTF-16) offsets. */
 export function matchesIn(text: string, find: string, opts: FindOptions): [number, number][] {
-  const re = pattern(find, opts);
+  const plain = (s: string) => /^[\u0000-\u007f]*$/.test(s);
+  const same = plain(text) && plain(find);
+  const re = pattern(same ? find : [...find].map((c) => alike(c, opts.matchCase)).join(""), opts);
   if (!re) return [];
   const out: [number, number][] = [];
-  for (const m of text.matchAll(re)) {
-    const at = m.index ?? 0;
-    out.push([at, at + m[0].length]);
+  if (same) {
+    for (const m of text.matchAll(re)) out.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+    return out;
+  }
+  // Looked for in the text taken apart, and said where that is in the text:
+  // where each character begins in both, and both ends.
+  const places = new Map<number, number>();
+  const parts: string[] = [];
+  let [at, here] = [0, 0];
+  for (const c of text) {
+    places.set(at, here);
+    const part = alike(c, opts.matchCase);
+    parts.push(part);
+    at += part.length;
+    here += c.length;
+  }
+  places.set(at, here);
+  for (const m of parts.join("").matchAll(re)) {
+    const from = places.get(m.index ?? 0);
+    const to = places.get((m.index ?? 0) + m[0].length);
+    if (from !== undefined && to !== undefined && to > from) out.push([from, to]);
   }
   return out;
 }

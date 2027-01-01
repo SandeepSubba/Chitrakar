@@ -1759,6 +1759,16 @@ impl Page {
                     self.draw_siblings(run)?;
                     continue;
                 }
+                if self.healed(&children, i, end)? {
+                    self.flush(&mut pending)?;
+                    self.draw_node(child)?;
+                    for &clone in &run[1..] {
+                        if self.doc.node(clone)?.visible {
+                            self.place_healing(&children, i, end, clone)?;
+                        }
+                    }
+                    continue;
+                }
                 let mut whole = false;
                 for &c in run {
                     let n = self.doc.node(c)?;
@@ -1834,7 +1844,7 @@ impl Page {
             next = end;
             if end > i + 1 {
                 let run = &children[i..end];
-                if self.siblings_live(run)? {
+                if self.siblings_live(run)? || self.healed(children, i, end)? {
                     continue;
                 }
                 let mut whole = false;
@@ -1902,6 +1912,72 @@ impl Page {
         {
             return Ok(false);
         }
+        self.covers_what_is_under(children, i, i + 1, id)
+    }
+
+    /// Whether the run `children[i..end]` is a photograph with nothing over
+    /// it but healing and cloning small enough that the photograph can go
+    /// down as it is, in the inks it came with and at its own size, and only
+    /// what was healed as pictures on it. One spot healed made a picture of
+    /// the whole photograph, separated again.
+    fn healed(&self, children: &[NodeId], i: usize, end: usize) -> Result<bool, PdfError> {
+        let base = self.doc.node(children[i])?;
+        if !matches!(base.kind, NodeKind::Raster(_))
+            || !base.visible
+            || base.opacity <= 0.0
+            || !self.is_live(children[i])?
+        {
+            return Ok(false);
+        }
+        for &id in &children[i + 1..end] {
+            let node = self.doc.node(id)?;
+            if !matches!(node.kind, NodeKind::Clone { .. }) {
+                return Ok(false);
+            }
+            if node.visible && !self.covers_what_is_under(children, i + 1, end, id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// What a layer of healing changes of the photograph `children[i]`, as a
+    /// picture of those pixels and no others.
+    fn place_healing(
+        &mut self,
+        children: &[NodeId],
+        i: usize,
+        end: usize,
+        id: NodeId,
+    ) -> Result<(), PdfError> {
+        let Some(on) = self.patch_box(id) else {
+            return Ok(());
+        };
+        let (before, ..) = self.pixels_within(&children[..=i], on)?;
+        let (mut rgba, w, h, over) = self.pixels_within(&children[..end], on)?;
+        for (p, was) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(before.as_chunks::<4>().0)
+        {
+            if p == was {
+                p[3] = 0;
+            }
+        }
+        self.lay_patch(rgba, w, h, over, on)
+    }
+
+    /// Whether the picture of the part of the page `id` lies over, as
+    /// `children[..end]` make it, can go down over `children[..drawn]` drawn
+    /// as they are: [`Self::patchable`]'s conditions.
+    fn covers_what_is_under(
+        &self,
+        children: &[NodeId],
+        drawn: usize,
+        end: usize,
+        id: NodeId,
+    ) -> Result<bool, PdfError> {
         let Some([x0, y0, x1, y1]) = self.patch_box(id) else {
             return Ok(false);
         };
@@ -1910,12 +1986,12 @@ impl Page {
         }
         // Where what it reads is more than a picture of the page holds, the
         // page is that picture.
-        let read = self.read_round(&self.alone(&children[..=i])?, [x0, y0, x1, y1]);
+        let read = self.read_round(&self.alone(&children[..end])?, [x0, y0, x1, y1]);
         let over = self.print_over();
         if (read[2] - read[0]) * (read[3] - read[1]) * over * over > PRINT_PIXELS_MOST {
             return Ok(false);
         }
-        let (under, ..) = self.pixels_within(&children[..i], [x0, y0, x1, y1])?;
+        let (under, ..) = self.pixels_within(&children[..drawn], [x0, y0, x1, y1])?;
         let alphas = |rgba: &[u8]| rgba.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
         let under = alphas(&under);
         if under.iter().any(|a| *a != 0 && *a != 255) {
@@ -1927,7 +2003,7 @@ impl Page {
         if under.iter().all(|a| *a == under[0]) {
             return Ok(true);
         }
-        let (over, ..) = self.pixels_within(&children[..=i], [x0, y0, x1, y1])?;
+        let (over, ..) = self.pixels_within(&children[..end], [x0, y0, x1, y1])?;
         Ok(under
             .iter()
             .zip(alphas(&over))
@@ -1941,6 +2017,17 @@ impl Page {
             return Ok(());
         };
         let (rgba, w, h, over) = self.pixels_within(shown, on)?;
+        self.lay_patch(rgba, w, h, over, on)
+    }
+
+    fn lay_patch(
+        &mut self,
+        rgba: Vec<u8>,
+        w: u32,
+        h: u32,
+        over: f32,
+        on: [f32; 4],
+    ) -> Result<(), PdfError> {
         if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
             return Ok(());
         }
@@ -2510,16 +2597,33 @@ impl Page {
     /// becomes a soft mask when any of it is short of opaque. Returns the
     /// resource name the content stream draws it by.
     fn image(&mut self, width: u32, height: u32, rgba8: &[u8]) -> Result<String, PdfError> {
+        self.image_of(width, height, rgba8, None)
+    }
+
+    /// The same, in the inks the picture `of` came with where they can be
+    /// used ([`Self::own_inks`]). Written once however often it is used: a
+    /// card eight up wrote its photograph eight times.
+    fn image_of(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+        of: Option<(&str, &chitrakar_doc::Resource)>,
+    ) -> Result<String, PdfError> {
+        // (Two pictures may look alike and be separated otherwise.)
+        let of = of.filter(|(id, _)| self.doc.resource(id).is_some_and(|r| r.inks.is_some()));
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             rgba8.hash(&mut h);
+            of.map(|(id, _)| id).hash(&mut h);
             (width, height, h.finish())
         };
         if let Some(name) = self.pictures.get(&key) {
             return Ok(name.clone());
         }
-        let name = self.image_once(width, height, rgba8)?;
+        let inks = of.and_then(|(id, drawn)| self.own_inks(id, drawn));
+        let name = self.image_in(width, height, rgba8, inks)?;
         self.pictures.insert(key, name.clone());
         Ok(name)
     }
@@ -2535,10 +2639,6 @@ impl Page {
             size == (drawn.width, drawn.height) && drawn.rgba8.chunks_exact(4).all(|p| p[3] == 255);
         let original = self.doc.original(kept.inks.as_ref()?)?;
         crate::inks::kept_for(&original.bytes, id, size, icc).filter(|_| whole)
-    }
-
-    fn image_once(&mut self, width: u32, height: u32, rgba8: &[u8]) -> Result<String, PdfError> {
-        self.image_in(width, height, rgba8, None)
     }
 
     /// The picture in the inks given, or in those its colours come to.
@@ -3578,13 +3678,8 @@ impl Page {
                         if let Some(gs) = self.gstate(opacity, opacity, blend) {
                             let _ = writeln!(self.content, "/{gs} gs");
                         }
-                        let inks = self.own_inks(&raster.resource_id, &res);
-                        let name = match inks {
-                            Some(inks) => {
-                                self.image_in(res.width, res.height, &res.rgba8, Some(inks))?
-                            }
-                            None => self.image(res.width, res.height, &res.rgba8)?,
-                        };
+                        let of = Some((raster.resource_id.as_str(), &res));
+                        let name = self.image_of(res.width, res.height, &res.rgba8, of)?;
                         // The unit square's top row is the image's first
                         // row: with y downwards here, that is a flip.
                         let _ = writeln!(

@@ -49,7 +49,7 @@ import { SHAPE_PRESETS, presetPath } from "./shapes";
 import { boxOf, gapsBetween, union, type Box, type Gap } from "./measure";
 import { brushPath } from "./brushStroke";
 import { equalSpacing } from "./spacing";
-import { matchesIn, replaceIn, type FindOptions } from "./findReplace";
+import { matchesIn, plainly, replaceIn, type FindOptions } from "./findReplace";
 import { FingerTaps, NONE_HELD, afterPress, wear, type Held } from "./touch";
 import { hostAnswers, onLaunch, takeShared } from "./offline";
 import {
@@ -2878,7 +2878,7 @@ function SliderHead({
     const slider = sliderOf();
     if (!slider) return;
     const begin = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || !/^[-0-9.,]$/.test(e.key)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || !/^[-0-9.,]$/.test(plainDigits(e.key))) return;
       e.preventDefault();
       e.stopPropagation();
       whole.current = false;
@@ -2889,9 +2889,10 @@ function SliderHead({
   }, []);
   /** Given to the slider as a hand gives it, so that whatever the slider
    * does — a preview, a step in the history, every picked layer — is done. */
-  const give = (text: string) => {
+  const give = (written: string) => {
     if (!box.current) return;
     box.current = null;
+    const text = plainDigits(written);
     const slider = sliderOf();
     const long = FREE_LENGTHS.test(slider?.getAttribute("aria-label") ?? "") ? withUnit(text) : null;
     const said = Number(text.replace(",", ".").replace(/[^-0-9.]/g, ""));
@@ -3032,6 +3033,10 @@ const DRAFT_MS = 70;
 const EDIT_DRAFT_MS = 180;
 /** How long the view keeps still before the draft is drawn sharp. */
 const SETTLE_MS = 160;
+/** And past this, in milliseconds, not drawn at all while it zooms: what
+ * was on the canvas is stretched to follow, and drawn when it is still. A
+ * map of five thousand lines costs the same at half the size. */
+const HEAVY_MS = 400;
 
 /** Where the page's origin is put for the engine, in device pixels.
  *
@@ -5233,6 +5238,11 @@ export function App() {
   const frameMsRef = useRef(0);
   /** The sharp frame waiting for the view to keep still. */
   const settleRef = useRef<number | null>(null);
+  /** The frame being stretched over a zoom (`HEAVY_MS`), and its view; let
+   * go of as soon as the canvas is drawn afresh. */
+  const stretched = useRef<{ frame: HTMLCanvasElement; scale: number; x: number; y: number } | null>(null);
+  const stretchCanvas = useRef<HTMLCanvasElement | null>(null);
+  const viewedRef = useRef<{ session: unknown; size: unknown }>({ session: null, size: null });
   /** A gradient being dragged across a shape with the gradient tool:
    * which shape, what it held before, how a document point lands in its
    * unit box, and where the drag began. */
@@ -6003,6 +6013,7 @@ export function App() {
     if (!canvas) return;
     const ctx = canvas.getContext("2d")!;
     const started = performance.now();
+    stretched.current = null;
     const dirty = s.render_frame();
     // A frame smaller than the canvas is a draft (`DRAFT_MS`): laid whole
     // onto a canvas of its own size and stretched over this one. Timed
@@ -7285,8 +7296,12 @@ export function App() {
       )
     )
       return false;
-    mergeLost();
+    // One step, by the name of the cut: undone, it took two presses.
+    let merged = mergeLost();
     cut();
+    const label = (JSON.parse(session.history_json()) as { past: string[] }).past.at(-1);
+    for (; merged > 0; merged--) session.merge_last();
+    if (label) session.name_last(label);
     return true;
   };
 
@@ -8773,11 +8788,39 @@ export function App() {
     // that frame away for a whole one at half size. On a slow machine
     // every pan drafted, and a drag was slower than it had been.
     const drafting = !gpuOnRef.current && frameMsRef.current > threshold && !panned;
+    const canvas = canvasRef.current;
+    const seen = viewedRef.current;
+    viewedRef.current = { session, size: docSize };
+    const stretching =
+      !gpuOnRef.current &&
+      canvas !== null &&
+      frameMsRef.current >
+        ((window as unknown as { __chitrakarHeavyMs?: number }).__chitrakarHeavyMs ?? HEAVY_MS) &&
+      seen.session === session &&
+      seen.size === docSize &&
+      canvas.width === backing[0] &&
+      canvas.height === backing[1] &&
+      engineViewRef.current.w === backing[0] &&
+      engineViewRef.current.h === backing[1] &&
+      (stretched.current !== null || (!panned && engineViewRef.current.scale !== view.zoom * dpr));
+    if (stretching && !stretched.current) {
+      const frame = (stretchCanvas.current ??= document.createElement("canvas"));
+      [frame.width, frame.height] = backing;
+      frame.getContext("2d")!.drawImage(canvas, 0, 0);
+      const { scale, x, y } = engineViewRef.current;
+      stretched.current = { frame, scale, x, y };
+    }
     if (settleRef.current !== null) window.clearTimeout(settleRef.current);
     settleRef.current = null;
     editDraft.current = false;
     fullViewRef.current = full();
-    if (drafting) {
+    if (stretching) {
+      session.set_viewport(...full());
+      settleRef.current = window.setTimeout(() => {
+        settleRef.current = null;
+        if (stretched.current) present(session);
+      }, 2 * SETTLE_MS);
+    } else if (drafting) {
       const [k, x, y, w, h] = full();
       session.set_viewport(k / 2, x / 2, y / 2, Math.ceil(w / 2), Math.ceil(h / 2));
       settleRef.current = window.setTimeout(() => {
@@ -8806,7 +8849,19 @@ export function App() {
     // Resizing the element clears its backing store, and the engine tracks
     // what it has already presented, so it has to be told — unless the
     // view only panned, when the engine presents the whole frame anyway.
-    if (!panned) session.invalidate();
+    if (!panned || stretching) session.invalidate();
+    if (stretching && stretched.current) {
+      const from = stretched.current;
+      const k = (view.zoom * dpr) / from.scale;
+      const ctx = canvas.getContext("2d")!;
+      ctx.imageSmoothingEnabled = true;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.setTransform(k, 0, 0, k, ox - from.x * k, oy - from.y * k);
+      ctx.drawImage(from.frame, 0, 0);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      canvas.dataset.draft = "1";
+      return;
+    }
     present(session);
   }, [session, view, viewport, canvasAt, dpr, docSize, present]);
 
@@ -10581,7 +10636,7 @@ export function App() {
     // The caret where the words were pressed, or the word that was: all of
     // them picked, the first key typed took them all.
     const [x, y] = docPoint(e);
-    const at = selectedKind && typeof selectedKind === "object" && "Text" in selectedKind ? placeInText(selected, x, y) : null;
+    const at = selectedKind && typeof selectedKind === "object" && "Text" in selectedKind ? placeInText(selected, selectedKind.Text.text, x, y) : null;
     if (at !== null && selectedKind && typeof selectedKind === "object" && "Text" in selectedKind) {
       beginInlineText(false, wordAt(selectedKind.Text.text, at));
     } else beginInlineText();
@@ -15676,14 +15731,14 @@ export function App() {
   const typePress = useRef<{ x: number; y: number; word?: boolean } | null>(null);
   /** The place in a text layer's words nearest to a point of the page; null
    * where it has no lines (along a path). */
-  const placeInText = (id: NodeId, x: number, y: number): number | null => {
+  const placeInText = (id: NodeId, text: string, x: number, y: number): number | null => {
     if (!session) return null;
     const lines = readCaretLines(session.caret_lines(id));
     const to = composeT(toTransform(session.parent_space_of(id)), toTransform(session.transform_of(id)));
     const det = to.a * to.d - to.b * to.c;
     if (lines.length === 0 || Math.abs(det) < 1e-12) return null;
     const [dx, dy] = [x - to.e, y - to.f];
-    return indexAt(lines, (dx * to.d - dy * to.c) / det, (dy * to.a - dx * to.b) / det);
+    return indexAt(lines, (dx * to.d - dy * to.c) / det, (dy * to.a - dx * to.b) / det, text);
   };
   useEffect(() => {
     const entered = enterText.current;
@@ -15698,7 +15753,7 @@ export function App() {
       const at = typePress.current;
       typePress.current = null;
       const end = selectedKind.Text.text.length;
-      const index = (at && placeInText(selected, at.x, at.y)) ?? end;
+      const index = (at && placeInText(selected, selectedKind.Text.text, at.x, at.y)) ?? end;
       beginInlineText(false, at?.word ? wordAt(selectedKind.Text.text, index) : [index, index]);
     }
   });
@@ -18741,10 +18796,10 @@ export function App() {
   const found = new Set<number>();
   const around = new Set<number>();
   if (searching) {
-    const q = layerQuery.trim().toLowerCase();
+    const q = plainly(layerQuery.trim());
     const byId = new Map(layers.map((l) => [l.id as number, l]));
     for (const l of layers) {
-      const named = q === "" || l.name.toLowerCase().includes(q);
+      const named = q === "" || plainly(l.name).includes(q);
       const kinded = layerKind === "" || (LAYER_KINDS[layerKind] ?? []).includes(l.kind);
       if (named && kinded) {
         found.add(l.id as number);
@@ -27845,7 +27900,7 @@ export function App() {
                 const [x, y] = docPoint(e);
                 const det = t.a * t.d - t.b * t.c || 1;
                 const [dx, dy] = [x - t.e, y - t.f];
-                return indexAt(lines, (dx * t.d - dy * t.c) / det, (dy * t.a - dx * t.b) / det);
+                return indexAt(lines, (dx * t.d - dy * t.c) / det, (dy * t.a - dx * t.b) / det, inlineText.value);
               };
               const pickTo = (start: number, end: number) => {
                 const el = inlineRef.current;
@@ -27936,7 +27991,7 @@ export function App() {
                   const by = e.key === "ArrowUp" ? -1 : 1;
                   const start = !e.shiftKey && from !== to ? (by < 0 ? Math.min(from, to) : Math.max(from, to)) : to;
                   const x = upDownX.current ?? caretAt(lines, start)?.x ?? 0;
-                  next = lineStep(lines, start, by, x);
+                  next = lineStep(lines, start, by, x, inlineText.value);
                   upDownX.current = x;
                 }
                 e.preventDefault();
@@ -28005,6 +28060,9 @@ export function App() {
                     if (html && pasteStyled(html, e.clipboardData.getData("text/plain"))) e.preventDefault();
                   }}
                   aria-label="Text on canvas"
+                  // The way its first words read: told only through the
+                  // style, Shift and an arrow went the other way in Hebrew.
+                  dir="auto"
                   // The box's own menu, of the words picked in it: let on
                   // to the canvas, its Copy, Cut and Delete took the
                   // whole layer.

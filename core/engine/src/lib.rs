@@ -3491,10 +3491,34 @@ impl Session {
                 )
             })
         })?;
-        self.doc
-            .node(*under)
-            .is_ok_and(|n| matches!(n.kind, NodeKind::Raster(_)))
-            .then_some(*under)
+        // (Or a photograph in a group with an adjustment of its own.)
+        let is_one = |id: NodeId| {
+            self.doc
+                .node(id)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Raster(_)))
+        };
+        let toned = || {
+            self.doc
+                .node(*under)
+                .is_ok_and(|n| matches!(n.kind, NodeKind::Group))
+                && self.doc.children_of(*under).is_ok_and(|c| {
+                    c.split_first().is_some_and(|(first, rest)| {
+                        is_one(*first)
+                            && !rest.is_empty()
+                            && rest.iter().all(|r| {
+                                self.doc.node(*r).is_ok_and(|n| {
+                                    matches!(
+                                        n.kind,
+                                        NodeKind::Adjustment(_)
+                                            | NodeKind::Filter(_)
+                                            | NodeKind::Clone { .. }
+                                    )
+                                })
+                            })
+                    })
+                })
+        };
+        (is_one(*under) || toned()).then_some(*under)
     }
 
     /// The photograph a stroke at a point of the page is on: the topmost
@@ -7818,6 +7842,23 @@ impl Session {
             .iter()
             .position(|s| *s == id)
             .ok_or_else(|| EngineError::BadCommand("layer is not in its parent".into()))?;
+        // A photograph's healing and cloning goes in with it, under the
+        // adjustment, and what is held to it among them: left outside, the
+        // spots stayed on the page as the photograph was moved, and were
+        // left behind by every copy of it.
+        // (Up to the first over it that is loose and not its own.)
+        let mut retouched: Vec<NodeId> = Vec::new();
+        if matches!(self.doc.node(id)?.kind, NodeKind::Raster(_)) {
+            let its = self.retouching_of(id);
+            retouched = (self.work_on(id).into_iter())
+                .take_while(|s| self.doc.node(*s).is_ok_and(|n| n.clipped) || its.contains(s))
+                .collect();
+            let last = retouched.iter().rposition(|s| {
+                its.contains(s)
+                    || self.photograph_under(*s) == Some(id) && self.lifts_from_below(*s)
+            });
+            retouched.truncate(last.map_or(0, |i| i + 1));
+        }
         let name = format!("{} + {}", self.doc.node(id)?.name, node.name);
         let group_id = self.doc.peek_next_id();
         let label = format!("Adjust {}", self.doc.node(id)?.name);
@@ -7882,6 +7923,13 @@ impl Session {
                 index: 0,
             },
         ];
+        for (k, over) in retouched.iter().enumerate() {
+            cmds.push(Command::MoveNode {
+                id: *over,
+                parent: group_id,
+                index: k + 1,
+            });
+        }
         if held.blend != chitrakar_doc::BlendMode::Normal {
             cmds.push(Command::SetBlendMode {
                 id,
@@ -7909,11 +7957,14 @@ impl Session {
         }
         cmds.push(Command::AddNode {
             parent: group_id,
-            index: 1,
+            index: retouched.len() + 1,
             node: Box::new(node),
         });
         // The comps keep the wrapper, as they keep a group made by Group.
-        cmds.extend(self.comps_with_group(group_id, &[id], fade_goes));
+        let within: Vec<NodeId> = std::iter::once(id)
+            .chain(retouched.iter().copied())
+            .collect();
+        cmds.extend(self.comps_with_group(group_id, &within, fade_goes));
         self.apply_labeled(Command::Batch(cmds), Some(label))?;
         Ok(group_id)
     }
@@ -55556,8 +55607,161 @@ mod tests {
         plain.place_image(&bytes, "ad.tif").unwrap();
         assert!(plain.doc.cmyk_profile_bytes().is_none());
         assert_eq!(plain.import_notes().len(), 1);
-        plain.set_cmyk_profile(icc).unwrap();
+        plain.set_cmyk_profile(icc.clone()).unwrap();
         assert_eq!(written(&plain), inks);
+        // Used again and again it is written once.
+        let at = |s: &Session| s.document().children_of(s.document().root()).unwrap()[0];
+        plain.duplicate_node(at(&plain)).unwrap();
+        plain.duplicate_node(at(&plain)).unwrap();
+        let count = |pdf: &[u8]| pdf.windows(14).filter(|w| w == b"/Subtype /Imag").count();
+        assert_eq!(count(&plain.export_pdf().unwrap()), 1);
+        // One spot of it healed, the rest keeps its inks.
+        let mut healed = Session::new(50, 50, ColorMode::Rgb);
+        healed.keep_page();
+        healed.set_cmyk_profile(icc.clone()).unwrap();
+        healed.place_image(&bytes, "ad.tif").unwrap();
+        let photo = at(&healed);
+        healed
+            .apply(Command::SetTransform {
+                id: photo,
+                transform: Transform {
+                    a: 10.0,
+                    d: 10.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let stroke: chitrakar_doc::PaintStroke = serde_json::from_value(serde_json::json!({
+            "points": [[4.0, 4.0], [5.0, 4.0]],
+            "radii": [2.0, 2.0],
+            "color": srgb(0.0, 0.0, 0.0),
+            "source": [12.0, 0.0],
+            "heal": false,
+        }))
+        .unwrap();
+        healed
+            .apply(Command::AddNode {
+                parent: healed.document().root(),
+                index: 1,
+                node: Box::new(Node {
+                    kind: NodeKind::Clone {
+                        strokes: vec![stroke],
+                    },
+                    clipped: true,
+                    ..Node::group("Clone 1")
+                }),
+            })
+            .unwrap();
+        assert_eq!(written(&healed), inks);
+        let pdf = healed.export_pdf().unwrap();
+        // (The picture, and what was healed with how much of it shows.)
+        assert_eq!(count(&pdf), 3);
+        if let Ok(dir) = std::env::var("CHITRAKAR_KEEP") {
+            std::fs::write(format!("{dir}/healed.pdf"), &pdf).unwrap();
+        }
+    }
+
+    /// A photograph toned by an adjustment of its own takes its healing into
+    /// the group with it: left over the group, the spots stayed on the page
+    /// as the photograph was moved.
+    #[test]
+    fn a_healed_photograph_is_toned_with_its_healing() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        s.keep_page();
+        let mut px = Vec::new();
+        for y in 0..100i32 {
+            for x in 0..100i32 {
+                let mole = (x - 50).pow(2) + (y - 50).pow(2) <= 25;
+                px.extend(if mole {
+                    [60, 30, 20, 255]
+                } else {
+                    [205, 165, 120, 255]
+                });
+            }
+        }
+        let photo = s.place_rendered(100, 100, px, "face").unwrap();
+        let photo = NodeId(photo.0);
+        let root = s.document().root();
+        s.apply(Command::SetTransform {
+            id: photo,
+            transform: Transform::translation(20.0, 20.0),
+        })
+        .unwrap();
+        let heal = |clipped| {
+            let stroke: chitrakar_doc::PaintStroke = serde_json::from_value(serde_json::json!({
+                "points": [[70.0, 70.0], [71.0, 70.0]],
+                "radii": [9.0, 9.0],
+                "color": srgb(0.0, 0.0, 0.0),
+                "source": [25.0, 0.0],
+                "heal": true,
+            }))
+            .unwrap();
+            Command::AddNode {
+                parent: root,
+                index: 1,
+                node: Box::new(Node {
+                    kind: NodeKind::Clone {
+                        strokes: vec![stroke],
+                    },
+                    clipped,
+                    ..Node::group("Heal 1")
+                }),
+            }
+        };
+        let tone = || {
+            Node::adjustment(
+                "Brightness",
+                chitrakar_doc::Adjustment::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                },
+            )
+        };
+        let seen = |s: &Session, x: usize| s.render().unwrap().to_srgb8()[(70 * 400 + x) * 4];
+        for outside in [false, true] {
+            s.apply(heal(true)).unwrap();
+            assert!(seen(&s, 70) > 190);
+            let group = if outside {
+                // As a file from before this was: the spots over the group.
+                let id = s.adjust_node(photo, tone()).unwrap();
+                let spots = s.document().children_of(id).unwrap()[1];
+                s.apply(Command::MoveNode {
+                    id: spots,
+                    parent: root,
+                    index: 1,
+                })
+                .unwrap();
+                s.apply(Command::SetClipped {
+                    id: spots,
+                    clipped: true,
+                })
+                .unwrap();
+                id
+            } else {
+                let id = s.adjust_node(photo, tone()).unwrap();
+                assert_eq!(s.document().children_of(root).unwrap(), &[id]);
+                assert_eq!(s.document().children_of(id).unwrap().len(), 3);
+                let spots = s.document().children_of(id).unwrap()[1];
+                assert!(s.document().node(spots).unwrap().clipped);
+                id
+            };
+            assert!(seen(&s, 70) > 190);
+            let steps = s.undo.len();
+            s.preview_held(Command::SetTransform {
+                id: group,
+                transform: Transform::translation(200.0, 0.0),
+            })
+            .unwrap();
+            assert!(s.commit_preview());
+            assert!(seen(&s, 270) > 190, "healed where it went ({outside})");
+            while s.undo.len() > steps {
+                s.undo().unwrap();
+            }
+            if !outside {
+                s.undo().unwrap();
+                s.undo().unwrap();
+            }
+        }
     }
 
     /// Needs a real CMYK press profile (CHITRAKAR_TEST_CMYK_ICC).

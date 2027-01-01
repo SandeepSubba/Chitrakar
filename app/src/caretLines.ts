@@ -56,15 +56,38 @@ export function lineEnd(lines: CaretLine[], i: number): number {
   return next && next.from === line.to && line.to > line.from ? line.to - 1 : line.to;
 }
 
-/** The place in the text nearest to a point of the block. */
-export function indexAt(lines: CaretLine[], x: number, y: number, on = lineAt(lines, y)): number {
+type Pieces = { segment(t: string): Iterable<{ index: number; segment: string }> };
+/** The browser's own cutter of text into letters or words, where it has one. */
+function cutter(granularity: "grapheme" | "word"): Pieces | null {
+  const Seg = (Intl as unknown as { Segmenter?: new (l?: string, o?: { granularity: string }) => Pieces }).Segmenter;
+  return Seg ? new Seg(undefined, { granularity }) : null;
+}
+
+let stopsOf: { text: string; stops: Set<number> | null } = { text: "", stops: null };
+/** The places between the letters of a text, as a person counts letters: a
+ * Hindi or Thai consonant with its signs is one, and so is an accent typed
+ * after its letter. Null where every place is one. */
+function letterStops(text: string): Set<number> | null {
+  if (stopsOf.text !== text) {
+    // (Below the first combining mark there is none.)
+    const cut = /[^\u0000-\u02ff]/.test(text) ? cutter("grapheme") : null;
+    stopsOf = { text, stops: cut ? new Set([...cut.segment(text)].map((g) => g.index)).add(text.length) : null };
+  }
+  return stopsOf.stops;
+}
+
+/** The place in `text` nearest to a point of the block, never inside a
+ * letter: a pick that ended there made bold half of one, and it came apart. */
+export function indexAt(lines: CaretLine[], x: number, y: number, text: string, on = lineAt(lines, y)): number {
   const line = lines[on];
   if (!line) return 0;
   const last = lineEnd(lines, on) - line.from;
+  const stops = letterStops(text);
   let [best, near] = [0, Infinity];
   for (let k = 0; k <= last; k++) {
     // (Not into the middle of a letter that is two of a script's.)
     if (k > 0 && k < last && line.lefts[k] === line.lefts[k - 1] && line.rights[k] === line.rights[k - 1] && line.rights[k]! > line.lefts[k]!) continue;
+    if (k > 0 && k < last && stops && !stops.has(line.from + k)) continue;
     const far = Math.abs(line.carets[k]! - x);
     if (far < near) [best, near] = [k, far];
   }
@@ -113,13 +136,16 @@ export function pickBoxes(lines: CaretLine[], start: number, end: number): [numb
 
 /** Up or down a line, to the place nearest to where the caret was; past the
  * first line or the last, to the text's own end. */
-export function lineStep(lines: CaretLine[], index: number, by: 1 | -1, x: number): number {
+export function lineStep(lines: CaretLine[], index: number, by: 1 | -1, x: number, text: string): number {
   const to = lineOf(lines, index) + by;
   if (to < 0) return 0;
   if (to >= lines.length) return lines[lines.length - 1]?.to ?? 0;
-  return indexAt(lines, x, 0, to);
+  return indexAt(lines, x, 0, text, to);
 }
 
+/** Written with no space between its words. */
+const UNSPACED =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 const LETTER = /[\p{L}\p{N}\p{M}'’_]/u;
 
 /** The word `index` is in, as two presses pick it, or what is between. */
@@ -136,7 +162,16 @@ export function wordAt(text: string, index: number): [number, number] {
   let [a, b] = [k, k];
   while (a > 0 && kind(letters[a - 1]![1]) === of) a--;
   while (b + 1 < letters.length && kind(letters[b + 1]![1]) === of) b++;
-  return [letters[a]![0], letters[b]![0] + letters[b]![1].length];
+  const [from, to] = [letters[a]![0], letters[b]![0] + letters[b]![1].length];
+  // Of Japanese, Chinese or Thai that is the whole sentence: the word in it,
+  // by the browser's own dictionary.
+  const run = text.slice(from, to);
+  const cut = of === 1 && UNSPACED.test(run) ? cutter("word") : null;
+  for (const w of cut ? cut.segment(run) : []) {
+    const [s, e] = [from + w.index, from + w.index + w.segment.length];
+    if (index < e || e === to) return [s, e];
+  }
+  return [from, to];
 }
 
 /** The paragraph it is in, as three presses pick it. */

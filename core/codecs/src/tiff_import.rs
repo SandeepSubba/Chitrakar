@@ -33,6 +33,20 @@ pub fn is_tiff(b: &[u8]) -> bool {
 }
 
 fn bad(what: impl std::fmt::Display) -> CodecError {
+    let mut what = what.to_string();
+    // By name, where the reader has only the number.
+    for (number, name) in [
+        ("50000", "Zstandard"),
+        ("50001", "WebP"),
+        ("34925", "LZMA"),
+        ("34712", "JPEG 2000"),
+    ] {
+        if what.contains(&format!("Unknown({number})")) {
+            what = format!(
+                "packed with {name}, which is not read here. Saved again with LZW or ZIP compression, it opens"
+            );
+        }
+    }
     CodecError::Format(format!("TIFF: {what}"))
 }
 

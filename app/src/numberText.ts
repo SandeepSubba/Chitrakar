@@ -1,6 +1,6 @@
 /**
- * How a number written by a person is read into a number box: digits in
- * Arabic-Indic or Persian as digits, and a comma as whichever mark it
+ * How a number written by a person is read into a number box: digits of
+ * any writing, and full-width ones, as digits, and a comma as whichever mark it
  * must be. A comma before exactly three digits, or one of several, is a
  * thousands mark ("1,920" is 1920, "1,920,000" a million) — unless the
  * browser's own language writes its decimals with a comma, where it is
@@ -8,13 +8,23 @@
  * With both a comma and a point, the later of them is the decimal
  * ("1.234,5" and "1,234.5" are both 1234.5).
  */
+const ZEROS = [
+  // Arabic, Persian, Devanagari, Bengali, Gurmukhi, Gujarati, Tamil, Telugu,
+  // Kannada, Malayalam, Thai, Lao, Burmese, Khmer.
+  0x0660, 0x06f0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0be6, 0x0c66, 0x0ce6, 0x0d66, 0x0e50, 0x0ed0, 0x1040, 0x17e0,
+];
+
 export function plainDigits(text: string): string {
   return text
     // Arabic's own decimal and thousands marks.
     .replace(/\u066b/g, ".")
     .replace(/\u066c/g, "")
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+    // Full width, as an input method left on writes them: １２０, ５０．５.
+    .replace(/[\uff01-\uff5e]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[^\u0000-\u065f]/g, (c) => {
+      const zero = ZEROS.find((z) => c.charCodeAt(0) >= z && c.charCodeAt(0) < z + 10);
+      return zero === undefined ? c : String(c.charCodeAt(0) - zero);
+    });
 }
 
 /** Whether the browser's language writes 1.5 as "1,5". */

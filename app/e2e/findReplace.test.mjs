@@ -51,6 +51,12 @@ const loose = { matchCase: false, wholeWord: false };
   check(matchesIn("aaaa", "aa", loose).length === 2, "never overlapping");
   check(matchesIn("café cafés", "café", { matchCase: false, wholeWord: true }).length === 1, "a word boundary knows accents");
   check(matchesIn("कमी है कम", "कम", { matchCase: false, wholeWord: true }).length === 1, "a vowel sign is part of its word");
+  check(JSON.stringify(matchesIn("un cafe\u0301, café", "café", loose)) === "[[3,8],[10,14]]", "an accent however it was typed");
+  check(JSON.stringify(matchesIn("café", "cafe\u0301", { matchCase: true, wholeWord: true })) === "[[0,4]]", "and the other way");
+  check(matchesIn("cafe\u0301", "cafe", loose).length === 0, "a letter is not found without its accent");
+  check(matchesIn("İstanbul ISPARTA", "istanbul", loose).length === 1 && matchesIn("İstanbul ISPARTA", "ısparta", loose).length === 1, "Turkish letters in either case");
+  check(matchesIn("İstanbul", "istanbul", { matchCase: true, wholeWord: false }).length === 0, "but not where case counts");
+  check(matchesIn("각 가", "가", loose).length === 1, "a Korean syllable is whole");
   check(matchesIn("cafe\u0301 cafe", "cafe", { matchCase: false, wholeWord: true }).length === 1, "and so is an accent typed on its own");
 }
 

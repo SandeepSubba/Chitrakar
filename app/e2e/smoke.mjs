@@ -18171,8 +18171,40 @@ assert(
     inAfter.every((v, i) => v === inside[i]) && outAfter.every((v, i) => v === outside[i]),
     `sharp to the byte: ${inAfter}/${outAfter} against ${inside}/${outside}`,
   );
+  // A page far slower still is not drawn at all while it zooms: the frame it
+  // had is stretched to follow.
   await page.evaluate(() => {
-    delete window.__chitrakarDraftMs;
+    window.__chitrakarHeavyMs = -1;
+  });
+  const sharp = await page.evaluate(() => document.getElementById("engine-canvas").toDataURL());
+  await page.mouse.wheel(0, -120);
+  await page.mouse.wheel(0, -120);
+  await page.waitForTimeout(40);
+  assert((await draft()) === "1", "a very slow page follows the zoom undrawn");
+  const shown = await page.evaluate(() => {
+    const c = document.getElementById("engine-canvas");
+    const [p, b] = [document.getElementById("engine-page").getBoundingClientRect(), c.getBoundingClientRect()];
+    const k = c.width / b.width;
+    const read = (x, y) =>
+      Array.from(c.getContext("2d").getImageData(Math.round((p.left - b.left + x * p.width) * k), Math.round((p.top - b.top + y * p.height) * k), 1, 1).data);
+    return [read(0.5, 0.5), read(0.27, 0.5), read(0.23, 0.5)];
+  });
+  assert(
+    shown[0].every((v, i) => Math.abs(v - inside[i]) <= 3) &&
+      shown[1].every((v, i) => Math.abs(v - inside[i]) <= 3) &&
+      shown[2].every((v, i) => Math.abs(v - outside[i]) <= 3),
+    `the shape where it now is (${JSON.stringify(shown)})`,
+  );
+  await page.mouse.wheel(0, 120);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(700);
+  assert((await draft()) === "0", "and is drawn once the view keeps still");
+  assert(
+    (await page.evaluate(() => document.getElementById("engine-canvas").toDataURL())) === sharp,
+    "the very frame it was",
+  );
+  await page.evaluate(() => {
+    delete window.__chitrakarHeavyMs;
   });
 }
 
@@ -35579,6 +35611,47 @@ assert(
   const now = await p.evaluate(() => document.querySelector(".status, footer, [aria-label='Document size']")?.textContent ?? "");
   const after = await p.locator("body").innerText();
   assert(/450\s*[×x]\s*300/.test(now + after), `the first drag crops a page held to its own ratio (${now}; ${(after.match(/\d+\s*[×x]\s*\d+/g) ?? []).slice(0, 4)}; ${said})`);
+  await ctx.close();
+}
+
+// 9hh. Words of other languages picked with the mouse and the keys: an accent
+// typed after its letter stays with it, a word of Japanese is a word, and
+// Shift and an arrow pick the way the arrow points in Hebrew.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
+  const p = await ctx.newPage();
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const box = await p.locator("#engine-page").boundingBox();
+  await p.keyboard.press("t");
+  await p.mouse.click(box.x + 60, box.y + 60);
+  await p.waitForSelector("textarea.inline-text");
+  const held = () => p.evaluate(() => {
+    const t = document.querySelector("textarea.inline-text");
+    return [t.selectionStart, t.selectionEnd];
+  });
+  const write = async (words) => {
+    await p.keyboard.press("Control+a");
+    await p.evaluate((w) => document.execCommand("insertText", false, w), words);
+    await p.waitForTimeout(250);
+  };
+  await write("e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301");
+  const area = await p.locator("textarea.inline-text").boundingBox();
+  const odd = [];
+  // (Past the handles at either end.)
+  for (let x = area.x + 10; x < area.x + 108; x += 5) {
+    await p.mouse.click(x, area.y + 18);
+    const [at] = await held();
+    if (at % 2) odd.push(at);
+    await p.waitForTimeout(12);
+  }
+  assert(odd.length === 0, `no press lands between a letter and its accent (${odd})`);
+  await p.waitForTimeout(600);
+  await write("שלום עולם טוב");
+  await p.evaluate(() => document.querySelector("textarea.inline-text").setSelectionRange(5, 5));
+  await p.keyboard.press("Shift+ArrowLeft");
+  assert(JSON.stringify(await held()) === "[5,6]", `Shift and the left arrow pick leftward in Hebrew (${await held()})`);
   await ctx.close();
 }
 

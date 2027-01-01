@@ -7006,15 +7006,20 @@ mod tests {
             at.elapsed()
         };
         let _ = timed(500);
-        // The least of five of each, taken turn about: a machine busy with
+        // The least of some of each, taken turn about: a machine busy with
         // the rest of the workspace's tests only ever adds time, and taken
         // in turn both sizes share whatever else is running. Read three
         // times one size and then the other, a full run of the gate put
-        // the ratio past its ceiling twice.
+        // the ratio past its ceiling twice; five of each on a machine with
+        // three times the work it has cores for did again, so it goes on
+        // until both have had it to themselves for once.
         let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
+        for _ in 0..60 {
             small = small.min(timed(1500));
             large = large.min(timed(6000));
+            if large < small * 8 {
+                break;
+            }
         }
         let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
         assert!(

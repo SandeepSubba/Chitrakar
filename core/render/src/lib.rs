@@ -6277,7 +6277,11 @@ fn render_child(
                         None => (stroke, paint),
                     };
                     let pieces = stroke_pieces(shape, stroke);
-                    let index = PieceIndex::of(&pieces)
+                    // (Only what is asked about point by point needs one.)
+                    let by_rows = laid_by_rows(shape, stroke_align(shape, stroke), &pieces);
+                    let index = (!by_rows)
+                        .then(|| PieceIndex::of(&pieces))
+                        .flatten()
                         .map(|i| i.beside(shape, stroke_align(shape, stroke)));
                     let fine = thin.as_ref().is_some_and(|(_, _, fine)| *fine);
                     let thinnest = {
@@ -6317,7 +6321,7 @@ fn render_child(
                     };
                     // A device pixel either side, in the layer's units
                     // the way they are thinnest.
-                    let around = fine.then(|| {
+                    let around = (fine && !by_rows).then(|| {
                         // Centred and doubled, so a band laid inside
                         // or outside the outline is within it as well.
                         chitrakar_doc::Stroke {
@@ -12669,6 +12673,212 @@ fn fill_path_scanlines(
     });
 }
 
+/// Whether a stroke is filled by rows, as a shape is: one of pieces. (A
+/// band held to one side of a path's outline is asked about a point at a
+/// time, since which side a point is on is the outline's to say.)
+fn laid_by_rows(shape: &VectorShape, align: StrokeAlign, pieces: &[StrokePiece]) -> bool {
+    !pieces.is_empty()
+        && (align == StrokeAlign::Centre
+            || !matches!(
+                shape,
+                VectorShape::Path { .. } | VectorShape::Polygon { .. }
+            ))
+}
+
+/// Fill what a stroke's pieces hold between them, row by row.
+///
+/// Every piece is convex, so a sub-row crosses it once, from one edge to
+/// another: those spans put in order and joined where they meet are the
+/// union the pieces state, with each pixel's share of it exact across and
+/// sixteen deep down, as a path's fill is. Asked of sixteen samples a pixel,
+/// each of every piece that might hold it, a map of five thousand lines took
+/// most of a second a frame, and its edges came out in quarters.
+#[allow(clippy::too_many_arguments)]
+fn fill_pieces_scanlines(
+    dst: &mut Surface,
+    doc: &Document,
+    pieces: &[StrokePiece],
+    t: Transform,
+    inv: Inverse,
+    paint: &Paint,
+    mode: BlendMode,
+    bbox: ClipRect,
+    mask: MaskRef<'_>,
+) {
+    const N: usize = 16;
+    /// A piece on the page: a convex outline, or a disc, which is an ellipse
+    /// where the transform leans.
+    enum Laid {
+        Outline([(f32, f32); 4], usize),
+        Disc((f32, f32), f32),
+    }
+    struct Piece {
+        top: f32,
+        bottom: f32,
+        laid: Laid,
+    }
+    let on_page = |p: [f32; 2]| to_device(t, p[0], p[1]);
+    let outline = |pts: [[f32; 2]; 4], n: usize| {
+        let at = pts.map(on_page);
+        let (top, bottom) = at[..n].iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+            (lo.min(p.1), hi.max(p.1))
+        });
+        Piece {
+            top,
+            bottom,
+            laid: Laid::Outline(at, n),
+        }
+    };
+    let mut laid: Vec<Piece> = pieces
+        .iter()
+        .filter_map(|p| match *p {
+            StrokePiece::Band { a, b, ha, hb } => {
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len = dx.hypot(dy);
+                // (None as short as `covers` passes over.)
+                if len * len <= 1e-12 || (ha <= 0.0 && hb <= 0.0) {
+                    return None;
+                }
+                let (nx, ny) = (-dy / len, dx / len);
+                let (ha, hb) = (ha.max(0.0), hb.max(0.0));
+                Some(outline(
+                    [
+                        [a[0] + nx * ha, a[1] + ny * ha],
+                        [b[0] + nx * hb, b[1] + ny * hb],
+                        [b[0] - nx * hb, b[1] - ny * hb],
+                        [a[0] - nx * ha, a[1] - ny * ha],
+                    ],
+                    4,
+                ))
+            }
+            StrokePiece::Disc { at, r } => {
+                let (x, y) = on_page(at);
+                let tall = r * t.b.hypot(t.d);
+                (r > 0.0).then_some(Piece {
+                    top: y - tall,
+                    bottom: y + tall,
+                    laid: Laid::Disc((x, y), r),
+                })
+            }
+            StrokePiece::Corner(pts, n) => Some(outline(pts, n)),
+        })
+        .filter(|p| {
+            p.top.is_finite()
+                && p.bottom.is_finite()
+                && p.bottom > bbox.y0 as f32
+                && p.top < bbox.y1 as f32
+        })
+        .collect();
+    laid.sort_unstable_by(|a, b| a.top.total_cmp(&b.top));
+    // A disc's two ends on a row `dy` from its middle, by its equation in
+    // the shape's own space: `a x² + 2 b x dy + c dy² = r²`.
+    let (qa, qb, qc) = (
+        inv.a * inv.a + inv.b * inv.b,
+        inv.a * inv.c + inv.b * inv.d,
+        inv.c * inv.c + inv.d * inv.d,
+    );
+    let mut cov = vec![0f32; (bbox.x1 - bbox.x0) as usize];
+    let mut live: Vec<usize> = Vec::new();
+    let mut waiting = 0;
+    let mut spans: [Vec<(f32, f32)>; N] = Default::default();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut joined: Vec<f32> = Vec::new();
+    for py in bbox.y0..bbox.y1 {
+        let (top, bottom) = (py as f32, py as f32 + 1.0);
+        while waiting < laid.len() && laid[waiting].top < bottom {
+            live.push(waiting);
+            waiting += 1;
+        }
+        live.retain(|&i| laid[i].bottom > top);
+        if live.is_empty() {
+            if waiting == laid.len() {
+                break;
+            }
+            continue;
+        }
+        let rows: [f32; N] = std::array::from_fn(|j| top + (j as f32 + 0.5) / N as f32);
+        runs.clear();
+        for &i in &live {
+            let (mut lo, mut hi) = ([f32::MAX; N], [f32::MIN; N]);
+            match &laid[i].laid {
+                Laid::Outline(pts, n) => {
+                    for k in 0..*n {
+                        let (a, b) = (pts[k], pts[(k + 1) % n]);
+                        let (a, b) = if a.1 < b.1 { (a, b) } else { (b, a) };
+                        // (A level edge crosses no row.)
+                        if a.1 >= bottom || b.1 <= top || a.1 == b.1 {
+                            continue;
+                        }
+                        let slope = (b.0 - a.0) / (b.1 - a.1);
+                        // (Compared, not `min` and `max`, which are calls
+                        // in a browser and are not done four at a time.)
+                        for j in 0..N {
+                            let x = a.0 + (rows[j] - a.1) * slope;
+                            let on = (a.1 <= rows[j]) & (rows[j] < b.1);
+                            lo[j] = if on & (x < lo[j]) { x } else { lo[j] };
+                            hi[j] = if on & (x > hi[j]) { x } else { hi[j] };
+                        }
+                    }
+                }
+                Laid::Disc((x, y), r) => {
+                    for j in 0..N {
+                        let dy = rows[j] - y;
+                        let under = qb * qb * dy * dy - qa * (qc * dy * dy - r * r);
+                        if under > 0.0 {
+                            let (mid, half) = (x - qb * dy / qa, under.sqrt() / qa);
+                            (lo[j], hi[j]) = (mid - half, mid + half);
+                        }
+                    }
+                }
+            }
+            let (mut from, mut to) = (f32::MAX, f32::MIN);
+            for j in 0..N {
+                if lo[j] < hi[j] {
+                    spans[j].push((lo[j], hi[j]));
+                    from = if lo[j] < from { lo[j] } else { from };
+                    to = if hi[j] > to { hi[j] } else { to };
+                }
+            }
+            let within = |x: f32| x.clamp(bbox.x0 as f32, bbox.x1 as f32) as u32;
+            let run = (within(from.floor()), within(to.ceil()));
+            if from < to && run.0 < run.1 {
+                runs.push(run);
+            }
+        }
+        for spans in &mut spans {
+            spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            joined.clear();
+            for &(lo, hi) in spans.iter() {
+                match joined.last_mut() {
+                    Some(end) if lo <= *end => *end = if hi > *end { hi } else { *end },
+                    _ => joined.extend([lo, hi]),
+                }
+            }
+            add_spans(&mut cov, &joined, bbox, N as u32);
+            spans.clear();
+        }
+        // Only the pixels some piece reaches: a line from corner to corner
+        // reaches few of a row's.
+        runs.sort_unstable();
+        let mut at = 0;
+        while at < runs.len() {
+            let (from, mut to) = runs[at];
+            while at < runs.len() && runs[at].0 <= to {
+                to = to.max(runs[at].1);
+                at += 1;
+            }
+            let run = ClipRect {
+                x0: from,
+                x1: to,
+                ..bbox
+            };
+            let cov = &mut cov[(from - bbox.x0) as usize..(to - bbox.x0) as usize];
+            blend_row(dst, doc, inv, paint, mode, mask, cov, run, py);
+            cov.fill(0.0);
+        }
+    }
+}
+
 /// What the polygons cover of every row of `bbox` one of them reaches, even-
 /// odd, handed to `row` a row at a time.
 fn scan_polygons(polys: &[Vec<(f32, f32)>], bbox: ClipRect, mut row: impl FnMut(u32, &[f32])) {
@@ -13479,6 +13689,10 @@ fn paint_shape(
             .chain(subpaths.iter().map(|r| r.points.as_slice()))
             .collect();
         fill_path_scanlines(dst, doc, &rings, t, inv, paint, mode, bbox, mask);
+        return;
+    }
+    if let Some(s) = stroke.filter(|s| laid_by_rows(shape, s.align, s.pieces)) {
+        fill_pieces_scanlines(dst, doc, s.pieces, t, inv, paint, mode, bbox, mask);
         return;
     }
     let mut lay = |px: u32, py: u32| {
@@ -43669,6 +43883,66 @@ mod tests {
             x0 < 4.0 && y0 < 4.0 && y1 > 20.0,
             "stroke overhang in bounds"
         );
+    }
+
+    /// A line lays down as much ink as it is long and wide, whatever way it
+    /// runs and however it is turned: filled by rows, not sampled.
+    #[test]
+    fn a_line_lays_its_own_area_whatever_way_it_runs() {
+        let pts = [[20.0f32, 30.0], [70.0, 34.0], [90.0, 80.0]];
+        let long: f32 = pts
+            .windows(2)
+            .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]))
+            .sum();
+        for (width, turn) in [(1.0f32, 0.0f32), (1.3, 0.4), (2.7, 1.1), (6.0, 0.02)] {
+            let mut doc = Document::new(160, 160, ColorMode::Rgb);
+            let root = doc.root();
+            let mut line = Node::vector(
+                "line",
+                VectorShape::Path {
+                    points: pts.to_vec(),
+                    closed: false,
+                    smooth: false,
+                    handles: Vec::new(),
+                    subpaths: Vec::new(),
+                },
+            );
+            if let NodeKind::Vector { fill, stroke, .. } = &mut line.kind {
+                *fill = None;
+                *stroke = Some(chitrakar_doc::Stroke {
+                    color: RED,
+                    width,
+                    widths: Vec::new(),
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    cap: Default::default(),
+                    join: Default::default(),
+                    start_marker: Default::default(),
+                    end_marker: Default::default(),
+                    miter: None,
+                    gradient: None,
+                    align: None,
+                });
+            }
+            line.transform = Transform {
+                a: turn.cos(),
+                b: turn.sin(),
+                c: -turn.sin(),
+                d: turn.cos(),
+                e: 50.0,
+                f: 20.0,
+            };
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: 0,
+                node: Box::new(line),
+            })
+            .unwrap();
+            let ink: f32 = render(&doc).unwrap().pixels.iter().map(|p| p.a).sum();
+            // And its two round ends.
+            let area = long * width + std::f32::consts::PI * width * width / 4.0;
+            assert!((ink - area).abs() < 0.01 * area + 0.15, "{ink} for {area}");
+        }
     }
 
     /// A rectangle's stroke: exact along its runs, and round where it

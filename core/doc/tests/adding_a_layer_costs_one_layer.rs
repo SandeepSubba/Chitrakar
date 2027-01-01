@@ -103,16 +103,21 @@ fn adding_a_layer_costs_one_layer() {
     // parallel run of the workspace — the GPU's tests among it — moved
     // a two-millisecond reading past any ceiling that was not slack.
     let _ = build(400);
-    // The fastest of five of each, taken turn about: a busy machine only
+    // The fastest of some of each, taken turn about: a busy machine only
     // ever adds time, so the least a size took is the nearest reading of
     // what the work costs, and taking them in turn puts whatever else is
     // running on both. Read once each, a full parallel run of the
     // workspace pushed the ratio past its ceiling twice in a day, with
     // nothing in this crate changed.
     let (mut small, mut large) = (Duration::MAX, Duration::MAX);
-    for _ in 0..5 {
+    // (Five were not enough with three times the work there are cores for:
+    // it goes on until both have had the machine to themselves for once.)
+    for _ in 0..60 {
         small = small.min(build(800));
         large = large.min(build(3200));
+        if large < small * 6 {
+            break;
+        }
     }
     // Four times the layers. Linear is four times the work; the walks
     // this replaced made it sixteen, and measured they made it more —
@@ -136,9 +141,13 @@ fn adding_a_layer_beside_a_copy_costs_one_layer() {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let _ = build_beside(400, true);
     let (mut small, mut large) = (Duration::MAX, Duration::MAX);
-    for _ in 0..5 {
+    // (On until both have had the machine to themselves for once.)
+    for _ in 0..60 {
         small = small.min(build_beside(800, true));
         large = large.min(build_beside(3200, true));
+        if large < small * 6 {
+            break;
+        }
     }
     let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
     assert!(

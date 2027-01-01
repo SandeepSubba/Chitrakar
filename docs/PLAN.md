@@ -878,6 +878,9 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-ninety-sixth, other languages: a press never lands inside a Hindi or Thai
+     letter, a double press picks a word of Japanese, full-width digits are numbers; and a
+     page slow to draw follows a zoom stretched.
      The hundred-and-ninety-fifth, other programs' files: a CMYK picture keeps its own inks,
      and a PDF for the same press writes them as they came.
      The hundred-and-ninety-fourth, photographs: a piece of one comes retouched; a page held to
@@ -13861,6 +13864,26 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-ninety-sixth audit (January 2027).** Words, numbers and keys of
+  elsewhere. A press or a drag in text typed on the canvas could end between a Hindi
+  consonant and its vowel sign, a Thai letter and its mark or an e and the accent typed
+  after it, and Bold then pulled the letter apart in the document: `indexAt` stops only
+  between letters as a person counts them. A double press in Japanese, Chinese or Thai,
+  which write no spaces, took the whole sentence and now takes the browser's own word. The
+  box the words are typed in reads the way its words do (`dir="auto"`), so Shift and an
+  arrow pick the way the arrow points in Hebrew and Arabic. Full-width digits (an input
+  method left on) and those of ten more writings are digits in every box, sliders' too.
+  Find and replace and Find layers look past how an accent was typed and know İ and ı.
+  Left: brush sizes have no keys of their own on German, French and Turkish keyboards;
+  lengths say 57,98 in German and turns 12.5.
+
+  **Large drawings (January 2027, the hundred-and-ninety-eighth's own work).** A map of
+  five thousand curves was redrawn whole at each step of a zoom, 1.4 s a step in a browser.
+  A line's pieces are now filled by rows (`fill_pieces_scanlines`), which halves a frame and
+  more where the lines are long, and a page that took over 0.4 s to draw is not drawn while
+  it zooms: the frame it had is stretched to follow (`HEAVY_MS` in App.tsx) and the page
+  drawn when the view is still. Five steps went from 6.7 s to 1.1 s.
+
   **A hundred-and-ninety-fifth audit (January 2027).** Other programs' files again.
   *A CMYK picture keeps its inks* (a TIFF or a JPEG with the profile it was separated for):
   beside what it shows as, its inks are kept among the document's originals (`Resource::inks`,
@@ -13868,7 +13891,16 @@ without reading anything else.*
   place of its colours separated again: black type was black ink alone, and came out in four.
   Opened on its own, it brings its press's profile with it. Only where the whole of the picture
   is drawn as it is: with an adjustment over it or an effect on it, it is separated anew.
-  Tests: `a_cmyk_picture_keeps_its_inks`, `inks_are_kept_for_their_picture_and_their_press`.
+  Found by its tester (seventy-five pictures, forty SVGs, PDFs and PSDs, each against another
+  program) and mended: a picture with inks used eight times was written eight times; one spot
+  healed on a photograph made a picture of all of it at four times its size, where only what was
+  healed is laid on it now (`healed`, `place_healing`), its inks kept; and a photograph healed and
+  then toned by an adjustment only on it left the healing outside the group the two went into,
+  on the page when it was moved and behind when it was copied (`adjust_node`; a file made before
+  is read right, `photograph_under`). A TIFF packed with what is not read here says so by name.
+  Tests: `a_cmyk_picture_keeps_its_inks`, `inks_are_kept_for_their_picture_and_their_press`,
+  `a_healed_photograph_is_toned_with_its_healing`. Left: TIFFs packed with Zstandard, WebP, LZMA
+  or JPEG 2000, and CMYK ones with transparency or a spot colour.
   **A hundred-and-ninety-fourth audit (January 2027).** Editing photographs: seventeen
   corrections and filters against their formulas, healing, red eyes, crops, a batch, comps.
   *A piece of a photograph* (Ctrl+J, a copy, or dragged off by Move) left the healed spots and the
@@ -13880,7 +13912,7 @@ without reading anything else.*
   Tests: `a_piece_of_a_photograph_comes_retouched`,
   `a_comp_is_shown_without_an_adjustment_laid_since`; smoke 9hg. Left: two photographs edge to
   edge show a faint light line where their join falls inside a pixel (at Fit, or exported at
-  another size); a crop asked to merge its heals first is two steps.
+  another size).
   **A hundred-and-ninety-third audit (January 2027).** Taking apart and putting together.
   *Move inside what is picked out* takes that part of the picked layer off as a layer of its own
   and carries it, the region with it (`region_cuts`, `float_region`); with Alt a copy of it; once
